@@ -1,18 +1,18 @@
-//! Spike: a decision-engine plugin as one pure function,
-//! `step(state, event) -> (state, requests)`, on the generator ABI as built.
+//! Spike: a harness plugin as one pure function on the contract's wire
+//! (`sparksmith_generator_abi::step`, `docs/decision-engine.md`).
 //!
 //! The module imports nothing. The host calls `sparksmith_invoke` with the
-//! ABI's own `Invoke` envelope (`capability: "step"`, the state and the
-//! event as two text parameters) and reads back the next state and the
-//! requests it should carry out: calls through the surface, a model
-//! request, a decision for the person, a chat item, or the end. Loops,
-//! retries and the policy live here; every effect is the host's.
+//! ABI's own `Invoke` (`capability: "step"`, the state and the event as two
+//! text parameters) and reads back the next state and the requests it
+//! should carry out. Loops, retries and the policy's use live here; every
+//! effect is the host's.
 //!
 //! The plugin is a toy part design: read two datasheet pages (a parallel
-//! group), ask a model for a pin table, check it with a rule of its own
+//! group), ask the model for a pin table, check it with a rule of its own
 //! and with an engine check, ask again with the refusal while the policy
 //! allows, hand the case to the person when it does not, let the person
-//! choose the generator, then make the part.
+//! choose the generator, then make the part. Settled decisions go to the
+//! host's ledger; the state keeps what is open.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 extern crate alloc;
@@ -25,100 +25,54 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
+use sparksmith_generator_abi::codec;
+use sparksmith_generator_abi::step::{
+    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, Request, Source, Status,
+    Usage, Verified,
+};
 
-/// The capability this plugin offers.
-pub const STEP: &str = "step";
-/// The text parameters of the `Invoke` envelope.
-pub const PARAM_STATE: &str = "state";
-pub const PARAM_EVENT: &str = "event";
 /// The state format this module writes.
 pub const STATE_VERSION: u32 = 1;
+/// The decision kinds this plugin makes.
+pub const KIND_PIN_TABLE: &str = "pin.table";
+pub const KIND_GENERATOR: &str = "package.generator";
 
-/// How the run reacts to refusals: data the host gives at the start, not
-/// logic in the module.
+/// The run's inputs, as the `start` event's `inputs` text holds them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Policy {
-    /// Model attempts at the pin table before the case goes to the person.
-    pub max_attempts: u32,
+pub struct Inputs {
+    pub part: String,
+    pub document: String,
+    /// The package's terminals: what the plugin's own rule checks.
+    pub terminals: u32,
+    pub pages: Vec<u32>,
+    /// The generators that could make the package, with what speaks for
+    /// each.
+    pub candidates: Vec<Choice>,
+    /// Ballast carried in the state, for the size measurements only.
+    pub pad: String,
 }
 
-/// One answer a decision may take, with what speaks for it.
+/// A generator the person may choose.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Candidate {
+pub struct Choice {
     pub value: String,
     pub title: String,
-    pub evidence: String,
+    pub page: u32,
+    pub quote: String,
 }
 
-/// What the host tells the plugin.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Event {
-    /// The run starts.
-    Start {
-        part: String,
-        document: String,
-        /// The package's terminals: what the plugin's own rule checks.
-        terminals: u32,
-        pages: Vec<u32>,
-        policy: Policy,
-        candidates: Vec<Candidate>,
-        /// Ballast carried in the state, for the size measurements only.
-        pad: String,
-    },
-    /// The reply to the request `id`. Content stays with the host: the
-    /// plugin gets a handle and the few facts it decides on.
-    Reply {
-        id: u32,
-        ok: bool,
-        handle: String,
-        /// A model reply's pin count.
-        count: u32,
-        problems: Vec<String>,
-    },
-    /// The person's answer to the decision `id`.
-    Answer { id: u32, choice: String },
-    /// The person pressed Stop.
-    Cancel,
-    /// The host lost what it had open (a restart): say again what is open.
-    Resume,
+/// The part of a harness's policies this plugin reads: per decision kind,
+/// how many attempts a method gets before the next is tried.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+struct Policies {
+    #[serde(default)]
+    decisions: BTreeMap<String, Policy>,
 }
 
-/// What the plugin asks the host to do.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Request {
-    /// One call through the front door.
-    Call {
-        id: u32,
-        entry: String,
-        params: BTreeMap<String, String>,
-    },
-    /// One model request: the tier, the goal, the handles it may read, the
-    /// answer's schema by name, and what the last attempt was refused for.
-    Model {
-        id: u32,
-        tier: String,
-        goal: String,
-        context: Vec<String>,
-        schema: String,
-        attempt: u32,
-        note: String,
-    },
-    /// A decision for the person.
-    Decide {
-        id: u32,
-        decision: String,
-        question: String,
-        candidates: Vec<Candidate>,
-        recommended: String,
-    },
-    /// A chat item that takes no answer.
-    Item { kind: String, text: String },
-    /// The run ended.
-    Done { outcome: String, summary: String },
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+struct Policy {
+    #[serde(default)]
+    attempts: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,17 +107,8 @@ pub struct PageRead {
     pub handle: String,
 }
 
-/// One settled decision: what was asked, the answer, who gave it and why.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Decision {
-    pub decision: String,
-    pub answer: String,
-    pub by: String,
-    pub why: String,
-}
-
-/// Everything the plugin remembers. Handles and decisions, no content.
+/// Everything the plugin remembers: what is open and the handles and few
+/// values later logic needs. No content, no settled decisions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct State {
@@ -172,8 +117,9 @@ pub struct State {
     pub part: String,
     pub document: String,
     pub terminals: u32,
-    pub policy: Policy,
-    pub candidates: Vec<Candidate>,
+    /// Model attempts at the pin table before the case goes to the person.
+    pub max_attempts: u32,
+    pub candidates: Vec<Choice>,
     pub next_id: u32,
     pub open: Vec<Open>,
     pub pages: Vec<PageRead>,
@@ -182,16 +128,10 @@ pub struct State {
     pub attempts_total: u32,
     pub proposal: String,
     pub problems: Vec<String>,
-    pub decisions: Vec<Decision>,
+    /// The generator the person chose; empty until then.
+    pub generator: String,
+    pub tokens: u64,
     pub pad: String,
-}
-
-/// What one step returns.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StepOut {
-    pub state: State,
-    pub requests: Vec<Request>,
 }
 
 fn open(state: &mut State, what: &str, page: u32) -> Open {
@@ -205,56 +145,103 @@ fn open(state: &mut State, what: &str, page: u32) -> Open {
     entry
 }
 
-fn decided(state: &State, decision: &str) -> String {
-    state
-        .decisions
-        .iter()
-        .rev()
-        .find(|d| d.decision == decision)
-        .map(|d| d.answer.clone())
+fn json<T: Serialize>(value: &T) -> String {
+    codec::encode(value)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .unwrap_or_default()
 }
 
-/// The request an open entry stands for, from the state alone: what makes
-/// `Resume` possible without the host keeping anything but the state.
-fn request_for(state: &State, entry: &Open) -> Request {
-    let params = |pairs: &[(&str, String)]| -> BTreeMap<String, String> {
-        pairs
+fn text_map(pairs: &[(&str, String)]) -> String {
+    let map: BTreeMap<&str, &str> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    json(&map)
+}
+
+fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
+    Decision {
+        id: "package/generator".into(),
+        kind: KIND_GENERATOR.into(),
+        question: format!("Which generator makes the package of {}?", state.part),
+        candidates: state
+            .candidates
             .iter()
-            .map(|(k, v)| ((*k).to_string(), v.clone()))
-            .collect()
-    };
+            .map(|c| Candidate {
+                value: c.value.clone(),
+                title: c.title.clone(),
+                evidence: vec![Evidence {
+                    source: Source::Document,
+                    reference: state.document.clone(),
+                    page: c.page,
+                    location: String::new(),
+                    quote: c.quote.clone(),
+                }],
+            })
+            .collect(),
+        answer,
+        status,
+    }
+}
+
+fn pin_table_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
+    Decision {
+        id: "pins/table".into(),
+        kind: KIND_PIN_TABLE.into(),
+        question: format!("What are the {} pins of {}?", state.terminals, state.part),
+        candidates: vec![
+            Candidate {
+                value: "again".into(),
+                title: "Try again".into(),
+                evidence: Vec::new(),
+            },
+            Candidate {
+                value: "stop".into(),
+                title: "Stop: nothing is made".into(),
+                evidence: Vec::new(),
+            },
+        ],
+        answer,
+        status,
+    }
+}
+
+/// The request an open entry stands for, from the state alone: what makes
+/// `resume` possible without the host keeping anything but the state.
+fn request_for(state: &State, entry: &Open) -> Request {
     match entry.what.as_str() {
         "read" => Request::Call {
             id: entry.id,
             entry: "assist.document_text".into(),
-            params: params(&[
+            params: text_map(&[
                 ("document", state.document.clone()),
                 ("pages", entry.page.to_string()),
             ]),
+            want: Vec::new(),
+            dry_run: false,
         },
         "model" => Request::Model {
             id: entry.id,
-            tier: if state.attempt > 1 { "large" } else { "small" }.into(),
-            goal: format!(
-                "Give the pin table of {}: {} terminals, each with number and name.",
-                state.part, state.terminals
-            ),
+            prompt: "pin-table".into(),
+            values: text_map(&[
+                ("attempt", state.attempt.to_string()),
+                ("note", state.problems.join(" ")),
+                ("part", state.part.clone()),
+                ("terminals", state.terminals.to_string()),
+            ]),
             context: state.pages.iter().map(|p| p.handle.clone()).collect(),
-            schema: "pin_table".into(),
-            attempt: state.attempt,
-            note: state.problems.join(" "),
+            schema: "pin-table".into(),
+            tools: Vec::new(),
+            samples: 1,
         },
         "check" => Request::Call {
             id: entry.id,
             entry: "library.pinout_preview".into(),
-            params: params(&[("document", state.proposal.clone())]),
+            params: text_map(&[("document", state.proposal.clone())]),
+            want: vec!["/findings".into()],
+            dry_run: false,
         },
         "choose" => Request::Decide {
             id: entry.id,
-            decision: "generator".into(),
-            question: format!("Which generator makes the package of {}?", state.part),
-            candidates: state.candidates.clone(),
+            decision: generator_decision(state, None, Status::Person),
             recommended: state
                 .candidates
                 .first()
@@ -263,34 +250,26 @@ fn request_for(state: &State, entry: &Open) -> Request {
         },
         "escalate" => Request::Decide {
             id: entry.id,
-            decision: "pin_table".into(),
-            question: format!(
-                "The pin table is still refused after {} tries: {}",
-                state.attempt,
-                state.problems.join(" ")
-            ),
-            candidates: vec![
-                Candidate {
-                    value: "again".into(),
-                    title: "Try again".into(),
-                    evidence: "The larger model, with the refusal.".into(),
-                },
-                Candidate {
-                    value: "stop".into(),
-                    title: "Stop".into(),
-                    evidence: "Nothing is made.".into(),
-                },
-            ],
+            decision: Decision {
+                question: format!(
+                    "The pin table is still refused after {} tries: {}",
+                    state.attempt,
+                    state.problems.join(" ")
+                ),
+                ..pin_table_decision(state, None, Status::Person)
+            },
             recommended: "again".into(),
         },
         _ => Request::Call {
             id: entry.id,
             entry: "library.generate_part".into(),
-            params: params(&[
-                ("generator", decided(state, "generator")),
+            params: text_map(&[
                 ("document", state.proposal.clone()),
+                ("generator", state.generator.clone()),
                 ("name", state.part.clone()),
             ]),
+            want: Vec::new(),
+            dry_run: false,
         },
     }
 }
@@ -311,19 +290,20 @@ fn propose(state: &mut State) -> Vec<Request> {
 /// ask again while the policy allows, else hand it to the person.
 fn refused(state: &mut State, problems: Vec<String>) -> Vec<Request> {
     state.problems = problems;
-    if state.attempt < state.policy.max_attempts {
+    if state.attempt < state.max_attempts {
         propose(state)
     } else {
         ask(state, "escalate", Phase::Escalated)
     }
 }
 
-fn end(state: &mut State, phase: Phase, outcome: &str, summary: String) -> Vec<Request> {
+fn end(state: &mut State, phase: Phase, outcome: Outcome, summary: String) -> Vec<Request> {
     state.phase = phase;
     state.open.clear();
     vec![Request::Done {
-        outcome: outcome.into(),
+        outcome,
         summary,
+        result: "{}".into(),
     }]
 }
 
@@ -331,30 +311,49 @@ fn finished(state: &State) -> bool {
     matches!(state.phase, Phase::Done | Phase::Cancelled | Phase::Failed)
 }
 
+fn answer(value: &str, by: &str, why: String, verified: Vec<Verified>, tokens: u64) -> Answer {
+    Answer {
+        value: value.into(),
+        by: by.into(),
+        why,
+        verified,
+        confidence: Confidence::High,
+        usage: Usage {
+            requests: 0,
+            input_tokens: 0,
+            output_tokens: tokens,
+        },
+        revision: 0,
+    }
+}
+
 /// The whole plugin: the next state and the requests, from the state and
 /// one event. No clock, no randomness, no host call.
-pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
+pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), String> {
     let (mut state, requests) = match (state, event) {
         (
             None,
             Event::Start {
-                part,
-                document,
-                terminals,
-                pages,
-                policy,
-                candidates,
-                pad,
+                inputs, policies, ..
             },
         ) => {
+            let limit = sparksmith_generator_abi::step::limits::EVENT_BYTES;
+            let inputs: Inputs = codec::read(inputs.as_bytes(), limit)
+                .map_err(|e| format!("the inputs do not read: {e}"))?;
+            let policies: Policies = codec::read(policies.as_bytes(), limit)
+                .map_err(|e| format!("the policies do not read: {e}"))?;
+            let max_attempts = policies
+                .decisions
+                .get(KIND_PIN_TABLE)
+                .map_or(1, |p| p.attempts.max(1));
             let mut state = State {
                 v: STATE_VERSION,
                 phase: Phase::Reading,
-                part,
-                document,
-                terminals,
-                policy,
-                candidates,
+                part: inputs.part,
+                document: inputs.document,
+                terminals: inputs.terminals,
+                max_attempts,
+                candidates: inputs.candidates,
                 next_id: 1,
                 open: Vec::new(),
                 pages: Vec::new(),
@@ -362,15 +361,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
                 attempts_total: 0,
                 proposal: String::new(),
                 problems: Vec::new(),
-                decisions: Vec::new(),
-                pad,
+                generator: String::new(),
+                tokens: 0,
+                pad: inputs.pad,
             };
-            let mut requests = vec![Request::Item {
-                kind: "progress".into(),
-                text: format!("Reading {} pages", pages.len()),
-            }];
+            let mut requests = Vec::new();
             // A parallel group: the replies may come in any order.
-            for page in pages {
+            for page in inputs.pages {
                 let entry = open(&mut state, "read", page);
                 requests.push(request_for(&state, &entry));
             }
@@ -394,7 +391,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
                 end(
                     &mut state,
                     Phase::Cancelled,
-                    "cancelled",
+                    Outcome::Cancelled,
                     "Stopped. Nothing was made.".into(),
                 )
             };
@@ -412,25 +409,23 @@ pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
             Some(mut state),
             Event::Reply {
                 id,
-                ok,
                 handle,
-                count,
-                problems,
+                refusal,
+                ..
             },
         ) => {
             // A reply nothing waits for (it came after Stop) changes nothing.
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
-                return Ok(StepOut {
-                    state,
-                    requests: Vec::new(),
-                });
+                return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            let problems: Vec<String> = refusal.iter().map(|r| r.message.clone()).collect();
+            let ok = refusal.is_none();
             let requests = match entry.what.as_str() {
                 "read" if !ok => end(
                     &mut state,
                     Phase::Failed,
-                    "failed",
+                    Outcome::Failed,
                     format!("Page {} could not be read.", entry.page),
                 ),
                 "read" => {
@@ -446,71 +441,148 @@ pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
                         propose(&mut state)
                     }
                 }
-                "model" if !ok => refused(&mut state, problems),
-                // The plugin's own rule, before any engine call: exact
-                // values are never the model's alone.
-                "model" if count != state.terminals => {
-                    let why = format!(
-                        "The table has {count} pins; the package has {} terminals.",
-                        state.terminals
-                    );
-                    refused(&mut state, vec![why])
-                }
-                "model" => {
-                    state.proposal = handle;
-                    ask(&mut state, "check", Phase::Checking)
-                }
                 "check" if ok => {
                     state.problems.clear();
-                    state.decisions.push(Decision {
-                        decision: "pin_table".into(),
-                        answer: state.proposal.clone(),
-                        by: "model+rule+check".into(),
-                        why: format!("Accepted on attempt {}.", state.attempts_total),
-                    });
-                    ask(&mut state, "choose", Phase::Choosing)
+                    // Settled: it goes to the host's ledger, not the state.
+                    let settled = pin_table_decision(
+                        &state,
+                        Some(answer(
+                            &state.proposal,
+                            "model",
+                            format!("Accepted on attempt {}.", state.attempts_total),
+                            vec![
+                                Verified {
+                                    by: "terminal-count".into(),
+                                    ok: true,
+                                    note: String::new(),
+                                },
+                                Verified {
+                                    by: "pinout-preview".into(),
+                                    ok: true,
+                                    note: String::new(),
+                                },
+                            ],
+                            state.tokens,
+                        )),
+                        Status::Settled,
+                    );
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![settled],
+                    }];
+                    requests.extend(ask(&mut state, "choose", Phase::Choosing));
+                    requests
                 }
                 "check" => refused(&mut state, problems),
                 "apply" if ok => {
                     let summary = format!("Made {}.", state.part);
-                    end(&mut state, Phase::Done, "made", summary)
+                    end(&mut state, Phase::Done, Outcome::Made, summary)
                 }
-                _ => end(&mut state, Phase::Failed, "failed", problems.join(" ")),
+                _ => end(
+                    &mut state,
+                    Phase::Failed,
+                    Outcome::Failed,
+                    problems.join(" "),
+                ),
             };
             (state, requests)
         }
-        (Some(mut state), Event::Answer { id, choice }) => {
+        (
+            Some(mut state),
+            Event::Model {
+                id,
+                answers,
+                handles,
+                refusals,
+                usage,
+            },
+        ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
-                return Ok(StepOut {
-                    state,
-                    requests: Vec::new(),
-                });
+                return Ok((state, Vec::new()));
+            };
+            state.open.remove(at);
+            state.tokens += usage.output_tokens;
+            #[derive(Deserialize)]
+            struct PinTable {
+                count: u32,
+            }
+            let limit = sparksmith_generator_abi::step::limits::EVENT_BYTES;
+            let table = answers
+                .first()
+                .and_then(|text| codec::read::<PinTable>(text.as_bytes(), limit).ok());
+            let requests = match (table, handles.first()) {
+                // The plugin's own rule, before any engine call: an exact
+                // value is never the model's alone.
+                (Some(table), _) if table.count != state.terminals => {
+                    let why = format!(
+                        "The table has {} pins; the package has {} terminals.",
+                        table.count, state.terminals
+                    );
+                    refused(&mut state, vec![why])
+                }
+                (Some(_), Some(handle)) => {
+                    state.proposal = handle.clone();
+                    ask(&mut state, "check", Phase::Checking)
+                }
+                _ => refused(
+                    &mut state,
+                    refusals.iter().map(|r| r.message.clone()).collect(),
+                ),
+            };
+            (state, requests)
+        }
+        (Some(mut state), Event::Answer { id, values, .. }) => {
+            let Some(at) = state.open.iter().position(|o| o.id == id) else {
+                return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            #[derive(Deserialize)]
+            struct Chosen {
+                value: String,
+            }
+            let limit = sparksmith_generator_abi::step::limits::EVENT_BYTES;
+            let choice = codec::read::<Chosen>(values.as_bytes(), limit)
+                .map(|c| c.value)
+                .unwrap_or_default();
+            let by_person = |value: &str, why: String| answer(value, "person", why, Vec::new(), 0);
             let requests = match (entry.what.as_str(), choice.as_str()) {
                 ("choose", _) if state.candidates.iter().any(|c| c.value == choice) => {
-                    state.decisions.push(Decision {
-                        decision: "generator".into(),
-                        answer: choice,
-                        by: "person".into(),
-                        why: "Chosen on the card.".into(),
-                    });
-                    ask(&mut state, "apply", Phase::Applying)
+                    state.generator = choice.clone();
+                    let settled = generator_decision(
+                        &state,
+                        Some(by_person(&choice, "Chosen on the card.".into())),
+                        Status::Settled,
+                    );
+                    let mut requests = vec![
+                        Request::Record {
+                            decisions: vec![settled],
+                        },
+                        Request::Checkpoint {
+                            label: format!("Part design: {}", state.part),
+                        },
+                    ];
+                    requests.extend(ask(&mut state, "apply", Phase::Applying));
+                    requests
                 }
                 ("escalate", "again") => {
-                    state.decisions.push(Decision {
-                        decision: "pin_table.retry".into(),
-                        answer: "again".into(),
-                        by: "person".into(),
-                        why: state.problems.join(" "),
-                    });
+                    let noted = Decision {
+                        id: "pins/table/retry".into(),
+                        ..pin_table_decision(
+                            &state,
+                            Some(by_person("again", state.problems.join(" "))),
+                            Status::Settled,
+                        )
+                    };
                     state.attempt = 0;
-                    propose(&mut state)
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![noted],
+                    }];
+                    requests.extend(propose(&mut state));
+                    requests
                 }
                 ("escalate", "stop") => end(
                     &mut state,
                     Phase::Failed,
-                    "failed",
+                    Outcome::Failed,
                     "Stopped at the pin table. Nothing was made.".into(),
                 ),
                 // An answer that is no candidate: ask again, changing nothing.
@@ -521,21 +593,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<StepOut, String> {
             };
             (state, requests)
         }
+        // This toy has no child and reads no object the person can touch.
+        (Some(state), Event::Changed { .. } | Event::Child { .. }) => (state, Vec::new()),
     };
     state.open.sort_by_key(|o| o.id);
-    Ok(StepOut { state, requests })
+    Ok((state, requests))
 }
 
-/// The ABI's exports. `step` rides in the ABI's own `Invoke`: its state and
-/// event are two text parameters, so no wire type changes.
+/// The ABI's exports. `step` rides in the ABI's own `Invoke`
+/// (`sparksmith_generator_abi::step::read`), so no wire type changes.
 pub mod abi {
-    use super::{Event, PARAM_EVENT, PARAM_STATE, STEP, State, step};
-    use alloc::string::ToString;
+    use super::{State, step};
+    use alloc::string::{String, ToString};
     use alloc::vec;
     use alloc::vec::Vec;
+    use sparksmith_generator_abi::step::{self as wire, Output};
     use sparksmith_generator_abi::{codec, v1};
     use spin::Mutex;
-    use v1::{Capability, Description, Effect, ErrorBody, Invoke, ParamValue, Problem};
+    use v1::{Capability, Description, Effect, ErrorBody, Invoke, Problem};
 
     static INPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
     static OUTPUT: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -569,9 +644,9 @@ pub mod abi {
             licence: "MIT OR Apache-2.0".into(),
             deterministic: true,
             capabilities: vec![Capability {
-                name: STEP.into(),
+                name: wire::STEP.into(),
                 effect: Effect::None,
-                title: Some("One step of a decision run".into()),
+                title: Some("One step of a harness run".into()),
                 params: Vec::new(),
                 rules: Vec::new(),
                 presets: Vec::new(),
@@ -585,17 +660,7 @@ pub mod abi {
         reply(codec::encode(&description()).unwrap_or_default())
     }
 
-    fn text<'a>(invoke: &'a Invoke, key: &str) -> Result<&'a str, Problem> {
-        match invoke.params.get(key) {
-            Some(ParamValue::Text(text)) => Ok(text),
-            _ => Err(problem(
-                "request.invalid",
-                alloc::format!("The step needs the text parameter \"{key}\"."),
-            )),
-        }
-    }
-
-    fn problem(code: &str, message: alloc::string::String) -> Problem {
+    fn problem(code: &str, message: String) -> Problem {
         Problem {
             code: code.into(),
             field: None,
@@ -605,27 +670,22 @@ pub mod abi {
 
     /// One step, from request bytes to reply bytes (status byte first).
     pub fn run(request: &[u8]) -> Vec<u8> {
-        let limit = v1::limits::REQUEST_BYTES;
         let answer = (|| -> Result<Vec<u8>, Problem> {
-            let invoke: Invoke = codec::decode(request, limit)
+            let invoke: Invoke = codec::decode(request, v1::limits::REQUEST_BYTES)
                 .map_err(|e| problem("request.invalid", e.to_string()))?;
-            if invoke.capability != STEP {
-                return Err(problem(
-                    "capability.unknown",
-                    alloc::format!("This plugin offers \"{STEP}\" only."),
-                ));
-            }
-            let state = match text(&invoke, PARAM_STATE)? {
-                "" => None,
-                bytes => Some(
-                    codec::decode::<State>(bytes.as_bytes(), limit)
-                        .map_err(|e| problem("state.invalid", e.to_string()))?,
-                ),
-            };
-            let event: Event = codec::decode(text(&invoke, PARAM_EVENT)?.as_bytes(), limit)
-                .map_err(|e| problem("event.invalid", e.to_string()))?;
-            let out = step(state, event).map_err(|why| problem("step.refused", why))?;
-            codec::encode(&out).map_err(|e| problem("step.encode", e.to_string()))
+            let (state, event) = wire::read(&invoke)?;
+            let state = state
+                .map(|text| codec::decode::<State>(text.as_bytes(), wire::limits::STATE_BYTES))
+                .transpose()
+                .map_err(|e| problem("state.invalid", e.to_string()))?;
+            let (state, requests) =
+                step(state, event).map_err(|why| problem("step.refused", why))?;
+            let state = codec::encode(&state)
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .ok_or_else(|| problem("step.encode", "the state did not encode".into()))?;
+            codec::encode(&Output { state, requests })
+                .map_err(|e| problem("step.encode", e.to_string()))
         })();
         match answer {
             Ok(body) => {

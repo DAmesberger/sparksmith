@@ -1,6 +1,6 @@
 # Decision engine: plugins in the AI flow
 
-**Status:** design, revised after the founder's decisions of 25 November 2026 (§9). Nothing here is built except the spike in `spikes/decision-engine/` (not product). Estimates are agent hours. Line numbers are this branch (`decision-engine`, from `integ-11` 798a2831). Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [datasheet assistant](../datasheet-assistant.md), [generator plugins](../generator-plugins.md).
+**Status:** design, revised after the founder's decisions of 25 November 2026 (§9). Built so far: the contract (slice E0, [decision engine](../decision-engine.md): the wire types, the manifest's plugin fields, the harness files, the item layouts) and the spike in `spikes/decision-engine/` (not product). Nothing runs a plugin yet. Estimates are agent hours. Line numbers are this branch (`decision-engine`, from `integ-11` 798a2831). Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [datasheet assistant](../datasheet-assistant.md), [generator plugins](../generator-plugins.md).
 
 Founder (25 November, verbatim): "we need the decision engine now. it should be invoked like skills are, but with neurosymbolic options. so basically we have plugins that can plug into the AI flow, and get triggered like skills are. but they can have custom logic, loops, etc, etc. (basically custom harnesses). one of them should be part design, one of them should be kicad import, etc, etc." Earlier: "a decision engine that drives some neurosymbolic path (modular, in WASM) for that part. so that we can tune and test that path! (the wasm plugin should aso be able to have custom items in the chat when decisions are required, etc)". 24 November: "precisely tune any model until it performs best, then run it on a vast array of parts that we can easily confirm … none of that prompt-tuning, harness-tuning and symbolic AI stuff can be hardcoded."
 
@@ -24,10 +24,10 @@ Founder (25 November, verbatim): "we need the decision engine now. it should be 
 | Resume in a new runtime from the saved state alone | The run ends in the same final state, byte for byte, and makes the part once |
 | A parallel group answered in the other order | The same final state, byte for byte |
 | Policy as data (two attempts allowed instead of three) | The same module hands the case to the person. No code changed |
-| Cost of one step | 1.2–1.6 ms and 1.4–2.7 M fuel with a state under 1 KB (the bound is 500 M). 31–40 ms and 140 M fuel with a 57 KB state. Module 230 KB; memory 1.2–1.5 MiB of 32 |
-| Where it breaks | State and event together must fit the host's 64 KiB request bound: a 70 KB request is refused. And the host's description check refuses a plugin without `generate-part`: one check to relax |
+| Cost of one step | 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB (the bound is 500 M). 14–15 ms and 59–77 M fuel with a 22.6 KB state, near the contract's 24 KiB cap. Module 288 KB; memory 1.2–1.4 MiB of 32 |
+| Where it breaks | A state past 24 KiB is refused by the host's check of the output and an event past 24 KiB by the module, each in plain words. And the host's description check refuses a plugin without `generate-part`: one check to relax |
 
-**What the step function costs** (§2.4): the module is a hand-written state machine (the toy flow is 332 lines of logic); the state is decoded and encoded on every step, so it must stay small: it holds what is open, and content and settled decisions stay with the host under handles; the plugin sees no streamed text and no clock; heavy computing does not belong in a step. None of these stops the two plugins below.
+**What the step function costs** (§2.4): the module is a hand-written state machine (the toy flow is 466 lines of logic); the state is decoded and encoded on every step, so it must stay small: it holds what is open, and content and settled decisions stay with the host under handles; the plugin sees no streamed text and no clock; heavy computing does not belong in a step. None of these stops the two plugins below.
 
 **Decided** (§9): all workflows are plugins, and one without a module of its own runs on a shipped module that interprets its step list; the step function is the execution model; a run writes to the live document in named undo steps; KiCad import is a plugin and always works with a model.
 
@@ -74,8 +74,8 @@ What the measurements of 23–24 November add (`review/local-models-report.md`):
 ### 1.1 The bundle
 
 ```
-library/assist/plugins/part-design/
-  plugin.json        the manifest: what it is, when to offer it, what it may reach, its harnesses
+library/assist/workflows/part-design/
+  workflow.json      the manifest: what it is, when to offer it, what it may reach, its harnesses
   part-design.wasm   the module: the logic, shared by every harness; one capability, `step`, effect none
   method.md          the text an external agent gets (the MCP prompt), as today
   harnesses/
@@ -91,7 +91,7 @@ library/assist/plugins/part-design/
                      rule templates, the chat items' layouts
 ```
 
-The manifest is today's `workflow.json` as format 2, renamed, with three additions; the folder `library/assist/workflows/` becomes `library/assist/plugins/`. Everything else (`id`, `version`, `title`, `summary`, `intents`, `offer_when`, `needs`, `reach`, `inputs`) keeps its meaning and its load check.
+The manifest is today's `workflow.json` with three additions; the file, its folder and its format number stay as they are (the contract is [decision engine](../decision-engine.md)). Everything else (`id`, `version`, `title`, `summary`, `intents`, `offer_when`, `needs`, `reach`, `inputs`) keeps its meaning and its load check.
 
 | Field | Meaning |
 |---|---|
@@ -127,11 +127,11 @@ A skill is found by a one-line description and loaded only when it fits. A plugi
 
 | Place | Path | Runs when |
 |---|---|---|
-| Shipped | `library/assist/plugins/<id>/` | Always: it came with the program |
-| The person's | `<config>/assist/plugins/<id>/` | A bundle with its own module asks once, by bundle hash, showing id, reach and needs. A changed bundle asks again and says what changed (`plugin_approvals::changes`). A bundle without a module is checked on load, as a workflow is today |
+| Shipped | `library/assist/workflows/<id>/` | Always: it came with the program |
+| The person's | `<config>/assist/workflows/<id>/` | A bundle with its own module asks once, by bundle hash, showing id, reach and needs. A changed bundle asks again and says what changed (`plugin_approvals::changes`). A bundle without a module is checked on load, as a workflow is today |
 | A project's | Not in version 1 (§10): a plugin that arrives with someone else's project is the case that needs the most care |
 
-**A person's own harness** for a shipped plugin is data only and needs no approval: `<config>/assist/plugins/<id>/harnesses/<name>/` adds a harness or takes the place of the shipped one of that name (§1.6).
+**A person's own harness** for a shipped plugin is data only and needs no approval: `<config>/assist/workflows/<id>/harnesses/<name>/` adds a harness or takes the place of the shipped one of that name (§1.6).
 
 ### 1.4 Skills
 
@@ -202,7 +202,7 @@ Several requests from one step are a **parallel group**: the host runs them at o
 
 - **The state holds what is open, not content and not history.** It holds the phase, the open requests, the few values later logic needs, and handles. Datasheet text, page images, pinout documents, file tables and model replies stay in the host's run store under handles. A model request names handles; the host assembles the prompt. When the module must compute on content (compare a pin table's type codes with a map), it asks for the rows it needs through `want`.
 - **Settled decisions go to the host's ledger** with a `record` request and come back as a view when a later step needs them. The ESP32 module has 271 pin functions; at about 350 bytes a decision that ledger is near 95 KB, more than a state can carry.
-- **Why:** the spike measured that a step costs 1.2–1.6 ms and about 2 M fuel with a state under 1 KB, and that each further kilobyte of state adds about 0.6 ms and 2.4 M fuel, because the state is decoded, checked and encoded on every step. So the contract keeps the host's limits as built: state and event together at most 64 KiB, 500 M fuel a step, 32 MiB of memory. At that size a step takes 31–40 ms and under a third of the fuel bound. No limit of the host changes in version 1.
+- **Why:** the spike measured that a step costs 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB, and that each further kilobyte of state adds about 0.6 ms and 2.6 M fuel, because the state is decoded, checked and encoded on every step. So the contract caps the state and the event at 24 KiB each, which keeps both inside the host's 64 KiB request as built (the spike's first version measured 31–40 ms and 140 M fuel a step at 57 KB). At the cap a step takes about 15 ms and 15 % of the fuel bound. No limit of the host changes in version 1.
 - **The run record** is the list of (event, state hash, requests) plus the blobs. The state is saved after every step. Resume is: load the state, send `resume`, and the module says again what is open; the spike did this in a new runtime and ended in the same state byte for byte.
 - **A run is pinned to its bundle hash.** A state names its format version; a module refuses a format it does not read (the spike's module does). An updated bundle starts new runs; a run in flight finishes on the bundle it started with, which the run store keeps.
 
@@ -210,8 +210,8 @@ Several requests from one step are a **parallel group**: the host runs them at o
 
 | # | Loss | How much | Answer |
 |---|---|---|---|
-| 1 | Authoring. Logic that reads as a loop in a blocking style is a hand-written state machine here | The spike's six-phase flow is 332 lines of logic, 193 of them the step function, beside about 200 lines of wire types | An SDK: phases as an enum, `ask`/`refused`/`end` helpers as in the spike, `Resume` generated from the open list |
-| 2 | The whole state is decoded and encoded each step | About 2.4 M fuel and 0.6 ms per kilobyte of state per step (measured): 1.2–1.6 ms at 0.8 KB, 31–40 ms at 57 KB | The ledger rule above, and a state cap in the contract |
+| 1 | Authoring. Logic that reads as a loop in a blocking style is a hand-written state machine here | The spike's six-phase flow is 466 lines of logic, 271 of them the step function, beside about 100 lines of its own types | An SDK: phases as an enum, `ask`/`refused`/`end` helpers as in the spike, `Resume` generated from the open list |
+| 2 | The whole state is decoded and encoded each step | About 2.6 M fuel and 0.6 ms per kilobyte of state per step (measured): 1.3–1.4 ms at 0.6 KB, 14–15 ms at 22.6 KB | The rule above, and the contract's 24 KiB cap |
 | 3 | No streamed text reaches the plugin | It sees a model's finished answer only | The host streams to the chat itself; a plugin does not need the pieces |
 | 4 | No clock, no randomness | By design | Waiting limits are the host's settings; sampling is `samples: n` |
 | 5 | Heavy computing in a step | 500 M fuel was 0.11–0.14 s of this machine's time in the spike | Solvers and enumerations over the design are engine entries (§3.4). A long pure computation splits over steps |
@@ -532,7 +532,7 @@ Contract first, then two or three agents in parallel. Each slice ends with its t
 
 | # | Slice | Delivers | Test | Hours | Needs |
 |---|---|---|---|---|---|
-| **E0** | Contract | `docs/decision-engine.md` (the contract), the wire types for `step` in the ABI crate (events, requests, the state envelope, limits for the capability), the manifest (workflow format 2) with its harnesses, `harness.json` and `results.json`, the item primitives' schema, the decision and policy schemas, the run record | Types build for wasm32 without `std`; schemas pinned; the spike's module, moved onto the contract types, passes its ten scenarios | 6–8 | — |
+| **E0** | Contract | `docs/decision-engine.md` (the contract), the wire types for `step` in the ABI crate (events, requests, the state envelope, limits for the capability), the manifest's plugin fields with its harnesses, `harness.json`, `policies.json` and `results.json`, the item primitives' schema, the decision and policy schemas, the run record | Types build for wasm32 without `std`; schemas pinned; the spike's module, moved onto the contract types, passes its ten scenarios | 6–8 (built, 25 November) | — |
 | **E1** | Host loop | Drives `step` on the existing host (the description check no longer demands `generate-part`); calls through the `Desk`; model requests on the existing backends, typed and with tools; the harness chosen by model id; state saved every step; cancel, resume, the repeat-state guard | The spike's scenarios as product tests on scripted backends; a killed process resumes; a recording replays to the same state hashes | 10–14 | E0 |
 | **E2** | `steps` module | The five step kinds as a shipped module; both workflows run on it, in the chat and through `design-part` as today; the Rust step interpreter deleted | Today's `workflow_run` and `body_run` tests unchanged; on a scripted run the requests sent to the model are byte-equal before and after | 6–9 | E0, E1 |
 | **E3** | Items | `table`, `options`, `excerpt`, `ledger`, `progress` in `crates/ui` with keys and accessible names; the adapter; text forms | Accessibility-harness flows: edit a cell by keyboard and answer; both themes | 10–14 | E0 |
@@ -583,37 +583,31 @@ Order: E0; then E1, E3 and K0 in parallel; V1 falls out of the first three as so
 
 ## Appendix: the spike
 
-`spikes/decision-engine/` is its own small workspace, so no workspace member, gate or lock file of the product changed. `module/` is the plugin (a toy part design: read two pages as a parallel group, ask a model for a pin table, check it with a rule of its own and an engine check, ask again with the refusal while the policy allows, hand it to the person when not, let the person choose the generator, make the part). `host/` drives it on `sparksmith_generators::WasmiRuntime` with `Limits::DEFAULT`, through `Loaded::generate_raw`, with the ABI's own `Invoke` envelope: the state and the event are two text parameters, so no wire type changed either.
+`spikes/decision-engine/` is its own small workspace, so no workspace member, gate or lock file of the product changed. `module/` is the plugin, written on the contract's wire types (`sparksmith_generator_abi::step`, [the contract](../decision-engine.md)): a toy part design that reads two pages as a parallel group, asks the model for a pin table, checks it with a rule of its own and an engine check, asks again with the refusal while the harness's policy allows, hands it to the person when not, lets the person choose the generator, records its settled decisions in the host's ledger, names an undo step and makes the part. `host/` drives it on `sparksmith_generators::WasmiRuntime` with `Limits::DEFAULT`, through `Loaded::generate_raw`, with the ABI's own `Invoke` envelope (`step::invoke`), and holds every output to `Output::check`.
 
-Built and run on 25 November 2026 on the shared build machine (load 20–37 while measuring, so the times are a range; fuel is exact and was the same in every run). Module: 229 529 bytes, no imports, no float instruction (it loads under the host's strict configuration), loaded and compiled in 5–9 ms.
+Built and run on 25 November 2026 on the shared build machine (under load, so the times are a range; fuel is exact). Module: 287 897 bytes, no imports, no float instruction (it loads under the host's strict configuration), loaded and compiled in 7–10 ms.
 
 | Scenario | Checks | Result |
 |---|---|---|
-| A. The full run: the engine check refuses twice, the person chooses the generator | Ends made; three model requests, the second and third carrying the refusal and going to the larger tier; three checks, one generate; one card; the ledger holds the pin table and the person's choice | Pass, 11 steps |
+| A. The full run: the engine check refuses twice, the person chooses the generator | Ends made; three model requests, the second and third carrying the refusal; three checks, one generate; one card; the host's ledger holds the pin table, twice verified, and the person's choice; the state holds no decision; one undo step named | Pass, 11 steps |
 | B. Replay of the 11 recorded events, no model, no surface | Each reply byte-identical; each step's fuel equal; again in a second runtime | Pass |
 | C. Stop while the second check is out | Ends cancelled; nothing open; nothing made; a late reply changes nothing | Pass |
 | D. The host dies with a model request out; the state is written to a file, a new runtime loads the module and reads it | `resume` says again exactly what was open and leaves the state as it was; the run ends in scenario A's final state byte for byte; the part is made once | Pass |
 | E. The two page reads answered in the other order | The same final state, byte for byte | Pass |
-| F. The policy allows two attempts instead of three | The person is asked about the pin table, then the generator; the go-ahead is in the ledger | Pass |
+| F. The harness's policy allows two attempts instead of three | The person is asked about the pin table, then the generator; the go-ahead is in the ledger | Pass |
 | G. The model gives four pins for five terminals | The plugin's own rule refuses before any engine call; asked again; checked once | Pass |
 | H. Cost, 25 runs each | See below | Measured |
-| I. A state past the request bound | 56, 60, 62 and 64 kB of ballast run; a 70 kB request is refused: "The request is 70465 bytes, more than the 65536 a generator accepts" | As expected |
-| J. The host's description check | `describe_raw` gives the ABI's description with one capability `step` of effect none; `describe` refuses it: "The plugin offers no \"generate-part\" capability" | One check to relax |
+| I. Past the contract's bounds | 22 and 23 kB of ballast run; with 24 kB the host refuses the output: "The plugin's state is 24582 bytes, more than the 24576 a step carries"; a 30 kB start event is refused by the module | As the contract says |
+| J. The host's description check | `describe_raw` gives the ABI's description with one capability `step` of effect none; `describe` refuses it: "The plugin offers no \"generate-part\" capability" | One check to relax (slice E1) |
 
 | State carried | Fuel per step | Time per step (median) | Memory at the end |
 |---|---|---|---|
-| 0.5–0.8 KB (the toy's own) | 1.38–2.74 M; the 11-step run 24.97 M | 1.2–1.6 ms | 1.18 MiB |
-| 1.8 KB | 3.8–5.2 M | 1.8–2.2 ms | 1.18 MiB |
-| 8.8 KB | 21–22 M | 5.6–7.4 ms | 1.25 MiB |
-| 24.8 KB | 60–62 M | 14–19 ms | 1.38 MiB |
-| 56.8 KB | 139–140 M (28 % of the bound) | 31–40 ms | 1.51 MiB |
+| 0.6 KB (the toy's own) | 2.08–2.82 M; the 11-step run 27.6 M | 1.3–1.4 ms | 1.18 MiB |
+| 1.6 KB | 4.7–5.5 M | 1.9–2.1 ms | 1.18 MiB |
+| 8.6 KB | 22.8–29.5 M | 6.0–6.3 ms | 1.25 MiB |
+| 16.6 KB | 43.6–56.9 M | 10.6–11.4 ms | 1.31 MiB |
+| 22.6 KB | 59.1–77.5 M (15 % of the bound) | 13.8–14.7 ms | 1.38 MiB |
 
-The bound is 500 M fuel and 32 MiB. The time includes creating the instance, which every step does.
+The bound is 500 M fuel and 32 MiB. The time includes creating the instance, which every step does. The spike's first version (commit `1d0b784c`, on its own wire types and without the contract's caps) carried a state up to 57 KB: 31–40 ms and 139–140 M fuel a step, and the host refused a request past its 64 KiB.
 
-**What the host needs changed for the engine, from this:** the description check must accept a plugin without `generate-part` (`validate.rs:714`), and the byte-level invoke (`Loaded::generate_raw`, `lib.rs:558`) wants a name that is not about generating. Nothing else: no import, no limit, no interpreter setting.
-
-**The toy and the design differ in one thing:** the toy's model request names a tier and its retries go to a larger one; the design has one model per run (§1.6).
-
-**What the spike did not test:** a real model or surface; harness selection; `want` views, `record`, `sub`, `checkpoint` and `changed` (the toy kept its two decisions in the state and its fakes gave only handles); items beyond one decision card; a state near the bound with real content instead of ballast; the same run under the wasm32 build of the host. The ballast is a single string, which is the cheapest thing to decode: a state of the same size made of many small records will cost more per kilobyte, so the contract slice should repeat the measurement with a real ledger.
-
-**Time spent:** inside the six hours allowed; most of the wall time was waiting for a build slot.
+**What the spike did not test:** a real model or surface; harness selection; `want` views of real replies; `data`, `sub`, items and the `changed` event (the toy answers the last two by doing nothing); a state near the cap made of many small records instead of one ballast string, which will cost more per kilobyte, so slice E1 should repeat the measurement with a real plugin; the same run under the wasm32 build of the host.

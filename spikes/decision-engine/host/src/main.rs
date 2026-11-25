@@ -1,18 +1,20 @@
 //! Spike driver: runs the step module on the wasmi host as built
-//! (`sparksmith_generators`, unchanged, its default limits) with a fake
-//! model, a fake surface and a scripted person, and checks the claims of
+//! (`sparksmith_generators`, unchanged, its default limits) on the
+//! contract's wire (`sparksmith_generator_abi::step`), with a fake model, a
+//! fake surface and a scripted person, and checks the claims of
 //! `docs/design/decision-engine.md` §2: a loop with a refusing verifier, a
 //! person's decision, cancel in the middle, resume from the saved state
 //! alone, a byte-identical replay, and what each step costs.
 //!
 //! `decision-host-spike MODULE.wasm [OUT.json]`
-use decision_step_spike::{
-    Candidate, Event, PARAM_EVENT, PARAM_STATE, Phase, Policy, Request, STEP, State, StepOut,
-};
+use decision_step_spike::{Choice, Inputs, KIND_PIN_TABLE};
 use serde_json::{Value, json};
+use sparksmith_generator_abi::step::{
+    self as wire, Decision, Event, Host, Outcome, Output, Refusal, Request, Usage,
+};
 use sparksmith_generator_abi::{codec, v1};
 use sparksmith_generators::{Limits, Loaded, WasmiRuntime};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::time::Instant;
 
 type Fallible<T> = Result<T, String>;
@@ -20,60 +22,44 @@ type Fallible<T> = Result<T, String>;
 /// One step as the host saw it.
 #[derive(Clone)]
 struct Stepped {
-    event: Vec<u8>,
+    event: Event,
     request_bytes: usize,
-    /// The reply's body: the canonical `StepOut`.
+    /// The reply's body: the canonical `Output`.
     body: Vec<u8>,
-    state: Vec<u8>,
-    out: StepOut,
+    out: Output,
     fuel: u64,
     memory: usize,
     micros: u128,
 }
 
-fn canon<T: serde::Serialize>(value: &T) -> Fallible<Vec<u8>> {
-    codec::encode(value).map_err(|e| e.to_string())
-}
-
-fn text(bytes: &[u8]) -> Fallible<String> {
-    String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())
-}
-
-/// The ABI's own envelope, unchanged: the state and the event are two text
-/// parameters of an `Invoke` for the capability `step`.
-fn envelope(state: Option<&[u8]>, event: &[u8]) -> Fallible<Vec<u8>> {
-    let mut params = v1::Params::new();
-    params.insert(
-        PARAM_STATE.into(),
-        v1::ParamValue::Text(text(state.unwrap_or_default())?),
-    );
-    params.insert(PARAM_EVENT.into(), v1::ParamValue::Text(text(event)?));
-    canon(&v1::Invoke {
-        abi: v1::ABI,
-        capability: STEP.into(),
-        params,
-        scope: None,
-    })
+fn text<T: serde::Serialize>(value: &T) -> Fallible<String> {
+    let bytes = codec::encode(value).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
 /// One invoke of the module: a fresh instance, the host's fuel and memory
-/// bounds, raw bytes in and out.
-fn step_bytes(loaded: &Loaded<'_>, state: Option<&[u8]>, event: &[u8]) -> Fallible<Stepped> {
-    let request = envelope(state, event)?;
+/// bounds, the ABI's own envelope in and the contract's output back, held
+/// to the contract's bounds.
+fn step(loaded: &Loaded<'_>, state: &str, event: &Event) -> Fallible<Stepped> {
+    let invoke = wire::invoke(state, event).map_err(|e| e.to_string())?;
+    let request = codec::encode(&invoke).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let raw = loaded
         .generate_raw(&request)
         .map_err(|failure| failure.to_string())?;
     let micros = started.elapsed().as_micros();
     if raw.status != v1::STATUS_OK {
-        return Err(format!("the module refused: {}", text(&raw.body)?));
+        return Err(format!(
+            "the module refused: {}",
+            String::from_utf8_lossy(&raw.body)
+        ));
     }
-    let out: StepOut =
+    let out: Output =
         codec::decode(&raw.body, v1::limits::RESPONSE_BYTES).map_err(|e| e.to_string())?;
+    out.check().map_err(|p| p.message)?;
     Ok(Stepped {
-        event: event.to_vec(),
+        event: event.clone(),
         request_bytes: request.len(),
-        state: canon(&out.state)?,
         body: raw.body,
         out,
         fuel: raw.fuel_used,
@@ -82,23 +68,21 @@ fn step_bytes(loaded: &Loaded<'_>, state: Option<&[u8]>, event: &[u8]) -> Fallib
     })
 }
 
-fn step(loaded: &Loaded<'_>, state: Option<&[u8]>, event: &Event) -> Fallible<Stepped> {
-    step_bytes(loaded, state, &canon(event)?)
-}
-
-/// Everything outside the plugin: a model that answers by attempt, a
-/// surface whose check refuses a set number of times, and a person who
-/// answers from a script. All of it deterministic.
+/// Everything outside the plugin: a model that answers by request, a
+/// surface whose check refuses a set number of times, a person who answers
+/// from a script, and the host's own ledger and undo labels. All of it
+/// deterministic.
 struct World {
-    /// The pin count the model gives on each attempt (the last repeats).
+    /// The pin count the model gives on each request (the last repeats).
     model_counts: Vec<u32>,
     check_refusals: u32,
-    answers: BTreeMap<String, String>,
     calls: Vec<String>,
-    model_requests: Vec<(String, u32, String)>,
+    /// The values each model request carried.
+    model_requests: Vec<String>,
     decisions_shown: Vec<String>,
-    items: Vec<String>,
-    done: Option<(String, String)>,
+    ledger: Vec<Decision>,
+    labels: Vec<String>,
+    done: Option<(Outcome, String)>,
 }
 
 impl World {
@@ -106,59 +90,58 @@ impl World {
         Self {
             model_counts: model_counts.to_vec(),
             check_refusals,
-            answers: BTreeMap::from([
-                ("generator".to_owned(), "tabbed".to_owned()),
-                ("pin_table".to_owned(), "again".to_owned()),
-            ]),
             calls: Vec::new(),
             model_requests: Vec::new(),
             decisions_shown: Vec::new(),
-            items: Vec::new(),
+            ledger: Vec::new(),
+            labels: Vec::new(),
             done: None,
         }
     }
 
     /// Carry out one request; the event it answers with, when it takes one.
     fn perform(&mut self, request: &Request) -> Option<Event> {
+        let reply = |id: u32, handle: &str, view: &str, refusal: Option<Refusal>| Event::Reply {
+            id,
+            handle: handle.to_owned(),
+            view: view.to_owned(),
+            cut: false,
+            revision: None,
+            refusal,
+        };
         match request {
-            Request::Call { id, entry, params } => {
+            Request::Call {
+                id, entry, params, ..
+            } => {
                 self.calls.push(entry.clone());
-                let reply = |ok: bool, handle: String, problems: Vec<String>| Event::Reply {
-                    id: *id,
-                    ok,
-                    handle,
-                    count: 0,
-                    problems,
-                };
                 Some(match entry.as_str() {
                     "assist.document_text" => {
-                        let page = params.get("pages").cloned().unwrap_or_default();
-                        reply(true, format!("blob:page-{page}"), Vec::new())
+                        let page = serde_json::from_str::<Value>(params)
+                            .ok()
+                            .and_then(|v| v["pages"].as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        reply(*id, &format!("blob:page-{page}"), "", None)
                     }
                     "library.pinout_preview" if self.check_refusals > 0 => {
                         self.check_refusals -= 1;
                         reply(
-                            false,
-                            String::new(),
-                            vec![
-                                "Pin 4 has no function; a no-connect pin is of class device_nc."
-                                    .to_owned(),
-                            ],
+                            *id,
+                            "",
+                            "",
+                            Some(Refusal {
+                                code: "pinout.blocking".into(),
+                                message:
+                                    "Pin 4 has no function; a no-connect pin is of class device_nc."
+                                        .into(),
+                            }),
                         )
                     }
-                    "library.pinout_preview" => reply(true, "plan:1".to_owned(), Vec::new()),
-                    _ => reply(true, "revision:2".to_owned(), Vec::new()),
+                    "library.pinout_preview" => reply(*id, "plan:1", r#"{"/findings":[]}"#, None),
+                    _ => reply(*id, "revision:2", "", None),
                 })
             }
-            Request::Model {
-                id,
-                tier,
-                attempt,
-                note,
-                ..
-            } => {
-                self.model_requests
-                    .push((tier.clone(), *attempt, note.clone()));
+            Request::Model { id, values, .. } => {
+                self.model_requests.push(values.clone());
                 let n = self.model_requests.len();
                 let count = self
                     .model_counts
@@ -166,54 +149,97 @@ impl World {
                     .or(self.model_counts.last())
                     .copied()
                     .unwrap_or(0);
-                Some(Event::Reply {
+                Some(Event::Model {
                     id: *id,
-                    ok: true,
-                    handle: format!("blob:proposal-{n}"),
-                    count,
-                    problems: Vec::new(),
+                    answers: vec![format!("{{\"count\":{count}}}")],
+                    handles: vec![format!("blob:proposal-{n}")],
+                    refusals: Vec::new(),
+                    usage: Usage {
+                        requests: 1,
+                        input_tokens: 9_000,
+                        output_tokens: 400,
+                    },
                 })
             }
             Request::Decide { id, decision, .. } => {
-                self.decisions_shown.push(decision.clone());
+                self.decisions_shown.push(decision.id.clone());
+                let choice = if decision.kind == KIND_PIN_TABLE {
+                    "again"
+                } else {
+                    "tabbed"
+                };
                 Some(Event::Answer {
                     id: *id,
-                    choice: self.answers.get(decision).cloned().unwrap_or_default(),
+                    action: "choose".into(),
+                    values: format!("{{\"value\":\"{choice}\"}}"),
                 })
             }
-            Request::Item { text, .. } => {
-                self.items.push(text.clone());
+            Request::Record { decisions } => {
+                for decision in decisions {
+                    self.ledger.retain(|d| d.id != decision.id);
+                    self.ledger.push(decision.clone());
+                }
                 None
             }
-            Request::Done { outcome, summary } => {
-                self.done = Some((outcome.clone(), summary.clone()));
+            Request::Checkpoint { label } => {
+                self.labels.push(label.clone());
                 None
             }
+            Request::Done {
+                outcome, summary, ..
+            } => {
+                self.done = Some((*outcome, summary.clone()));
+                None
+            }
+            Request::Item { .. } => None,
+            // The toy asks for neither.
+            Request::Data { id, .. } | Request::Sub { id, .. } => Some(reply(
+                *id,
+                "",
+                "",
+                Some(Refusal {
+                    code: "host.unavailable".into(),
+                    message: "This driver has no such thing.".into(),
+                }),
+            )),
         }
     }
 }
 
-fn start(max_attempts: u32, pad: usize) -> Event {
-    Event::Start {
+fn start(max_attempts: u32, pad: usize) -> Fallible<Event> {
+    let inputs = Inputs {
         part: "TLV75733PDBVR".into(),
         document: "tlv757p.pdf".into(),
         terminals: 5,
         pages: vec![3, 32],
-        policy: Policy { max_attempts },
         candidates: vec![
-            Candidate {
+            Choice {
                 value: "tabbed".into(),
                 title: "Tabbed small-outline (SOT-23-5)".into(),
-                evidence: "p.31: DBV0005A, 5 leads, 0.95 mm pitch".into(),
+                page: 31,
+                quote: "DBV0005A, 5 leads, 0.95 mm pitch".into(),
             },
-            Candidate {
+            Choice {
                 value: "gull-wing".into(),
                 title: "Gull-wing (SOIC, SOP)".into(),
-                evidence: "p.31: gull-wing leads on two sides".into(),
+                page: 31,
+                quote: "gull-wing leads on two sides".into(),
             },
         ],
         pad: "x".repeat(pad),
-    }
+    };
+    // The harness's policies as the module gets them: canonical text. The
+    // toy reads one number of them.
+    let policies =
+        json!({"decisions": {KIND_PIN_TABLE: {"attempts": max_attempts}}, "format": 1}).to_string();
+    Ok(Event::Start {
+        inputs: text(&inputs)?,
+        policies,
+        host: Host {
+            window: true,
+            vision: true,
+        },
+    })
 }
 
 /// How a run is driven.
@@ -227,13 +253,13 @@ struct Drive {
     die_after: Option<usize>,
 }
 
-/// Drive a run from `state` (or from `first`) to its end, or to where the
-/// drive says to stop. The steps taken, in order.
+/// Drive a run from `state` with `first` to its end, or to where the drive
+/// says to stop. The steps taken, in order.
 fn drive(
     loaded: &Loaded<'_>,
     world: &mut World,
     first: &Event,
-    mut state: Option<Vec<u8>>,
+    mut state: String,
     how: Drive,
 ) -> Fallible<Vec<Stepped>> {
     let mut trace = Vec::new();
@@ -262,8 +288,8 @@ fn drive(
         } else {
             event
         };
-        let stepped = step(loaded, state.as_deref(), &event)?;
-        state = Some(stepped.state.clone());
+        let stepped = step(loaded, &state, &event)?;
+        state.clone_from(&stepped.out.state);
         pending.extend(stepped.out.requests.iter().cloned());
         trace.push(stepped);
         if how.die_after == Some(trace.len()) {
@@ -275,6 +301,20 @@ fn drive(
 
 fn last(trace: &[Stepped]) -> Fallible<&Stepped> {
     trace.last().ok_or_else(|| "an empty run".to_owned())
+}
+
+fn phase(stepped: &Stepped) -> String {
+    serde_json::from_str::<Value>(&stepped.out.state)
+        .ok()
+        .and_then(|v| v["phase"].as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+fn attempt(stepped: &Stepped) -> u64 {
+    serde_json::from_str::<Value>(&stepped.out.state)
+        .ok()
+        .and_then(|v| v["attempt"].as_u64())
+        .unwrap_or(0)
 }
 
 fn check(what: &str, ok: bool) -> Fallible<()> {
@@ -300,73 +340,89 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     let loaded = runtime.load(&module).map_err(|f| f.to_string())?;
     let load_micros = loading.elapsed().as_micros();
     let mut report = serde_json::Map::new();
-
-    println!("module: {} bytes, loaded in {load_micros} µs", module.len());
-    println!("A. the full run: the check refuses twice, the person chooses the generator");
-    let mut world = World::new(&[5], 2);
-    let full = drive(&loaded, &mut world, &start(3, 0), None, Drive::default())?;
-    let end = last(&full)?;
-    check(
-        "ends made",
-        world.done.as_ref().map(|d| d.0.as_str()) == Some("made"),
-    )?;
-    check("the phase is done", end.out.state.phase == Phase::Done)?;
-    check("three model requests", world.model_requests.len() == 3)?;
-    check(
-        "the second and third carry the refusal",
-        world.model_requests[1].2.contains("device_nc")
-            && world.model_requests[2].2.contains("device_nc"),
-    )?;
-    check(
-        "the retries go to the larger tier",
-        world.model_requests[0].0 == "small" && world.model_requests[1].0 == "large",
-    )?;
-    check(
-        "three checks, then one generate",
+    let made = |world: &World| {
+        world
+            .calls
+            .iter()
+            .filter(|c| *c == "library.generate_part")
+            .count()
+    };
+    let checks = |world: &World| {
         world
             .calls
             .iter()
             .filter(|c| *c == "library.pinout_preview")
             .count()
-            == 3
-            && world
-                .calls
-                .iter()
-                .filter(|c| *c == "library.generate_part")
-                .count()
-                == 1,
+    };
+
+    println!("module: {} bytes, loaded in {load_micros} µs", module.len());
+    println!("A. the full run: the check refuses twice, the person chooses the generator");
+    let mut world = World::new(&[5], 2);
+    let full = drive(
+        &loaded,
+        &mut world,
+        &start(3, 0)?,
+        String::new(),
+        Drive::default(),
+    )?;
+    let end = last(&full)?;
+    check(
+        "ends made",
+        world.done.as_ref().map(|d| d.0) == Some(Outcome::Made),
+    )?;
+    check("the phase is done", phase(end) == "done")?;
+    check("three model requests", world.model_requests.len() == 3)?;
+    check(
+        "the second and third carry the refusal",
+        world.model_requests[1].contains("device_nc")
+            && world.model_requests[2].contains("device_nc"),
+    )?;
+    check(
+        "three checks, then one generate",
+        checks(&world) == 3 && made(&world) == 1,
     )?;
     check(
         "the person was asked once, for the generator",
-        world.decisions_shown == ["generator"],
+        world.decisions_shown == ["package/generator"],
     )?;
     check(
-        "the ledger holds the pin table and the person's choice",
-        end.out.state.decisions.len() == 2
-            && end.out.state.decisions[1].by == "person"
-            && end.out.state.decisions[1].answer == "tabbed",
+        "the host's ledger holds the pin table, twice verified, and the person's choice",
+        world.ledger.len() == 2
+            && world.ledger[0].id == "pins/table"
+            && world.ledger[0]
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.by == "model" && a.verified.len() == 2)
+            && world.ledger[1]
+                .answer
+                .as_ref()
+                .is_some_and(|a| a.by == "person" && a.value == "tabbed"),
+    )?;
+    check(
+        "the state holds no decision, and one undo step was named",
+        !end.out.state.contains("Chosen on the card") && world.labels.len() == 1,
     )?;
 
     println!("B. replay: the recorded events alone, no model, no surface");
-    let mut state: Option<Vec<u8>> = None;
+    let mut state = String::new();
     let mut same_bytes = true;
     let mut same_fuel = true;
     for row in &full {
-        let again = step_bytes(&loaded, state.as_deref(), &row.event)?;
+        let again = step(&loaded, &state, &row.event)?;
         same_bytes &= again.body == row.body;
         same_fuel &= again.fuel == row.fuel;
-        state = Some(again.state);
+        state = again.out.state;
     }
     check("every step's reply is byte-identical", same_bytes)?;
     check("every step takes the same fuel", same_fuel)?;
     let other = WasmiRuntime::new(limits);
     let reloaded = other.load(&module).map_err(|f| f.to_string())?;
-    let mut state: Option<Vec<u8>> = None;
+    let mut state = String::new();
     let mut same_elsewhere = true;
     for row in &full {
-        let again = step_bytes(&reloaded, state.as_deref(), &row.event)?;
+        let again = step(&reloaded, &state, &row.event)?;
         same_elsewhere &= again.body == row.body && again.fuel == row.fuel;
-        state = Some(again.state);
+        state = again.out.state;
     }
     check("and in a second runtime", same_elsewhere)?;
 
@@ -374,7 +430,7 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     let at = full
         .iter()
         .enumerate()
-        .filter(|(_, s)| s.out.state.phase == Phase::Checking)
+        .filter(|(_, s)| phase(s) == "checking")
         .nth(1)
         .map(|(i, _)| i + 2)
         .ok_or("no second check")?;
@@ -382,8 +438,8 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     let cancelled = drive(
         &loaded,
         &mut world,
-        &start(3, 0),
-        None,
+        &start(3, 0)?,
+        String::new(),
         Drive {
             cancel_at: Some(at),
             ..Drive::default()
@@ -392,41 +448,39 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     let end = last(&cancelled)?;
     check(
         "ends cancelled",
-        world.done.as_ref().map(|d| d.0.as_str()) == Some("cancelled"),
+        world.done.as_ref().map(|d| d.0) == Some(Outcome::Cancelled),
     )?;
-    check("nothing is open", end.out.state.open.is_empty())?;
-    check(
-        "nothing was made",
-        !world.calls.iter().any(|c| c == "library.generate_part"),
-    )?;
+    check("nothing is open", end.out.state.contains("\"open\":[]"))?;
+    check("nothing was made", made(&world) == 0)?;
     let late = step(
         &loaded,
-        Some(&end.state),
+        &end.out.state,
         &Event::Reply {
             id: 99,
-            ok: true,
             handle: "plan:late".into(),
-            count: 0,
-            problems: Vec::new(),
+            view: String::new(),
+            cut: false,
+            revision: None,
+            refusal: None,
         },
     )?;
     check(
         "a late reply changes nothing",
-        late.state == end.state && late.out.requests.is_empty(),
+        late.out.state == end.out.state && late.out.requests.is_empty(),
     )?;
 
     println!("D. resume: the host dies with a model request out; only the state is kept");
     let die = full
         .iter()
-        .position(|s| s.out.state.phase == Phase::Proposing && s.out.state.attempt == 2)
+        .position(|s| phase(s) == "proposing" && attempt(s) == 2)
         .map(|i| i + 1)
         .ok_or("no second proposal")?;
     let mut world = World::new(&[5], 2);
     let before = drive(
         &loaded,
         &mut world,
-        &start(3, 0),
-        None,
+        &start(3, 0)?,
+        String::new(),
         Drive {
             die_after: Some(die),
             ..Drive::default()
@@ -435,54 +489,40 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     let dir = std::env::temp_dir().join(format!("decision-spike-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let file = dir.join("state.json");
-    std::fs::write(&file, &last(&before)?.state).map_err(|e| e.to_string())?;
+    std::fs::write(&file, &last(&before)?.out.state).map_err(|e| e.to_string())?;
     // A new process would start here: a new runtime, the module loaded
     // again, the state read from disk.
     let fresh = WasmiRuntime::new(limits);
     let again = fresh.load(&module).map_err(|f| f.to_string())?;
-    let saved = std::fs::read(&file).map_err(|e| e.to_string())?;
+    let saved = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dir);
     // The model request of the last step never reached the fake model: the
     // host died first. Resume has the plugin say it again.
-    let after = drive(
-        &again,
-        &mut world,
-        &Event::Resume,
-        Some(saved),
-        Drive::default(),
-    )?;
+    let after = drive(&again, &mut world, &Event::Resume, saved, Drive::default())?;
     check(
         "resume says again what was open",
         matches!(
             after.first().map(|s| s.out.requests.as_slice()),
-            Some([Request::Model { attempt: 2, .. }])
+            Some([Request::Model { .. }])
         ),
     )?;
     check(
         "resume leaves the state as it was",
-        after.first().map(|s| &s.state) == before.last().map(|s| &s.state),
+        after.first().map(|s| &s.out.state) == before.last().map(|s| &s.out.state),
     )?;
     check(
         "the resumed run ends in the same state, byte for byte",
-        last(&after)?.state == last(&full)?.state,
+        last(&after)?.out.state == last(&full)?.out.state,
     )?;
-    check(
-        "and made the part once",
-        world
-            .calls
-            .iter()
-            .filter(|c| *c == "library.generate_part")
-            .count()
-            == 1,
-    )?;
+    check("and made the part once", made(&world) == 1)?;
 
     println!("E. the parallel group answered in the other order");
     let mut world = World::new(&[5], 2);
     let swapped = drive(
         &loaded,
         &mut world,
-        &start(3, 0),
-        None,
+        &start(3, 0)?,
+        String::new(),
         Drive {
             last_first: true,
             ..Drive::default()
@@ -490,53 +530,61 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     )?;
     check(
         "the same final state, byte for byte",
-        last(&swapped)?.state == last(&full)?.state,
+        last(&swapped)?.out.state == last(&full)?.out.state,
     )?;
 
-    println!("F. policy is data: two attempts allowed, so the person gets the case");
+    println!("F. policy is data: the harness allows two attempts, so the person gets the case");
     let mut world = World::new(&[5], 2);
-    let strict = drive(&loaded, &mut world, &start(2, 0), None, Drive::default())?;
+    let strict = drive(
+        &loaded,
+        &mut world,
+        &start(2, 0)?,
+        String::new(),
+        Drive::default(),
+    )?;
     check(
         "the person is asked about the pin table, then the generator",
-        world.decisions_shown == ["pin_table", "generator"],
+        world.decisions_shown == ["pins/table", "package/generator"],
     )?;
-    check(
-        "and it ends made",
-        last(&strict)?.out.state.phase == Phase::Done,
-    )?;
+    check("and it ends made", phase(last(&strict)?) == "done")?;
     check(
         "with the person's go-ahead in the ledger",
-        last(&strict)?
-            .out
-            .state
-            .decisions
-            .iter()
-            .any(|d| d.decision == "pin_table.retry" && d.by == "person"),
+        world.ledger.iter().any(|d| {
+            d.id == "pins/table/retry" && d.answer.as_ref().is_some_and(|a| a.by == "person")
+        }),
     )?;
+
     println!("G. the plugin's own rule refuses before any engine call");
     let mut world = World::new(&[4, 5], 0);
-    let ruled = drive(&loaded, &mut world, &start(3, 0), None, Drive::default())?;
+    let ruled = drive(
+        &loaded,
+        &mut world,
+        &start(3, 0)?,
+        String::new(),
+        Drive::default(),
+    )?;
     check(
         "four pins for five terminals: asked again, checked once",
         world.model_requests.len() == 2
-            && world.model_requests[1].2.contains("4 pins")
-            && world
-                .calls
-                .iter()
-                .filter(|c| *c == "library.pinout_preview")
-                .count()
-                == 1
-            && last(&ruled)?.out.state.phase == Phase::Done,
+            && world.model_requests[1].contains("4 pins")
+            && checks(&world) == 1
+            && phase(last(&ruled)?) == "done",
     )?;
 
     println!("H. what a step costs (state carried in and out), median of 25 runs");
     let mut rows = Vec::new();
-    for pad in [0usize, 1_000, 8_000, 24_000, 56_000] {
+    for pad in [0usize, 1_000, 8_000, 16_000, 22_000] {
         let mut per_step: Vec<Vec<u128>> = Vec::new();
         let mut one = Vec::new();
         for _ in 0..25 {
             let mut world = World::new(&[5], 2);
-            one = drive(&loaded, &mut world, &start(3, pad), None, Drive::default())?;
+            one = drive(
+                &loaded,
+                &mut world,
+                &start(3, pad)?,
+                String::new(),
+                Drive::default(),
+            )?;
             per_step.push(one.iter().map(|s| s.micros).collect());
         }
         let steps = one.len();
@@ -544,44 +592,51 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
             .map(|k| median(per_step.iter().map(|run| run[k]).collect()))
             .collect();
         let fuel: Vec<u64> = one.iter().map(|s| s.fuel).collect();
-        let state_bytes = one.iter().map(|s| s.state.len()).max().unwrap_or(0);
-        let request_bytes = one.iter().map(|s| s.request_bytes).max().unwrap_or(0);
-        let memory = one.iter().map(|s| s.memory).max().unwrap_or(0);
         let row = json!({
             "pad_bytes": pad,
             "steps": steps,
-            "state_bytes_max": state_bytes,
-            "request_bytes_max": request_bytes,
+            "state_bytes_max": one.iter().map(|s| s.out.state.len()).max(),
+            "request_bytes_max": one.iter().map(|s| s.request_bytes).max(),
             "fuel_per_step_min": fuel.iter().min(),
             "fuel_per_step_max": fuel.iter().max(),
             "fuel_run_total": fuel.iter().sum::<u64>(),
             "micros_per_step_median": median(micros.clone()),
             "micros_per_step_max": micros.iter().max(),
             "micros_run_total": micros.iter().sum::<u128>(),
-            "memory_bytes_max": memory,
+            "memory_bytes_max": one.iter().map(|s| s.memory).max(),
         });
         println!("  {row}");
         rows.push(row);
     }
     report.insert("cost".into(), Value::Array(rows));
 
-    println!("I. where the bound bites: the state rides in a request of at most 64 KiB");
+    println!(
+        "I. where the contract's bounds bite: state at most {} bytes, event at most {}",
+        wire::limits::STATE_BYTES,
+        wire::limits::EVENT_BYTES
+    );
     let mut bound = Vec::new();
-    for pad in [56_000usize, 60_000, 62_000, 64_000, 70_000] {
+    for pad in [22_000usize, 23_000, 24_000, 30_000] {
         let mut world = World::new(&[5], 2);
-        let outcome = match drive(&loaded, &mut world, &start(3, pad), None, Drive::default()) {
+        let outcome = match drive(
+            &loaded,
+            &mut world,
+            &start(3, pad)?,
+            String::new(),
+            Drive::default(),
+        ) {
             Ok(trace) => format!("ran, {} steps", trace.len()),
             Err(why) => why,
         };
         println!("  ballast {pad} bytes: {outcome}");
         bound.push(json!({"pad_bytes": pad, "outcome": outcome}));
     }
-    let refused = step(&loaded, None, &start(3, 70_000))
+    let refused = step(&loaded, "", &start(3, 30_000)?)
         .err()
         .unwrap_or_default();
     check(
-        "a 70 000-byte event is refused by the host, naming the limit",
-        refused.contains("65536"),
+        "a start event past the bound is refused, in words",
+        !refused.is_empty(),
     )?;
     report.insert("bound".into(), Value::Array(bound));
 
@@ -592,7 +647,7 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     check(
         "the description is the ABI's, one capability `step` of effect none",
         description.capabilities.len() == 1
-            && description.capabilities[0].name == STEP
+            && description.capabilities[0].name == wire::STEP
             && description.capabilities[0].effect == v1::Effect::None,
     )?;
     let refusal = loaded
@@ -612,19 +667,18 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
         .map(|(k, s)| {
             json!({
                 "step": k + 1,
-                "event": serde_json::from_slice::<Value>(&s.event).unwrap_or(Value::Null),
-                "phase": serde_json::to_value(s.out.state.phase).unwrap_or(Value::Null),
+                "event": serde_json::to_value(&s.event).unwrap_or(Value::Null),
+                "phase": phase(s),
                 "requests": s.out.requests.len(),
-                "state_bytes": s.state.len(),
+                "state_bytes": s.out.state.len(),
                 "request_bytes": s.request_bytes,
                 "fuel": s.fuel,
                 "memory_bytes": s.memory,
                 "micros": s.micros,
-                "state_sha256": codec::hex(&codec::sha256(&s.state)),
+                "state_sha256": codec::hex(&codec::sha256(s.out.state.as_bytes())),
             })
         })
         .collect();
-    let final_state: State = last(&full)?.out.state.clone();
     report.insert("module_bytes".into(), json!(module.len()));
     report.insert(
         "module_sha256".into(),
@@ -634,12 +688,13 @@ fn run(module_path: &str, out_path: Option<&str>) -> Fallible<()> {
     report.insert(
         "limits".into(),
         json!({"fuel": limits.fuel, "memory_bytes": limits.memory_bytes,
-        "request_bytes": limits.request_bytes, "response_bytes": limits.response_bytes}),
+        "request_bytes": limits.request_bytes, "response_bytes": limits.response_bytes,
+        "state_bytes": wire::limits::STATE_BYTES, "event_bytes": wire::limits::EVENT_BYTES}),
     );
     report.insert("full_run".into(), Value::Array(trace));
     report.insert(
         "final_state".into(),
-        serde_json::to_value(&final_state).map_err(|e| e.to_string())?,
+        serde_json::from_str(&last(&full)?.out.state).map_err(|e| e.to_string())?,
     );
     if let Some(path) = out_path {
         let text =

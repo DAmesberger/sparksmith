@@ -135,9 +135,15 @@ impl Workflow {
     }
 
     /// The inputs a run starts from: those of the input steps before its
-    /// first other step, in order. The chat's one confirmation shows these;
+    /// first other step, in order (every input, for a workflow with a
+    /// module of its own). The chat's one confirmation shows these;
     /// an input step later in the run asks for its own when it comes.
     pub fn start_inputs(&self) -> Vec<&str> {
+        // A workflow with a module of its own has no steps: its start
+        // inputs are its inputs, in name order.
+        if self.module.is_some() {
+            return self.inputs.keys().map(String::as_str).collect();
+        }
         self.steps
             .iter()
             .take_while(|s| s.kind == super::StepKind::Input)

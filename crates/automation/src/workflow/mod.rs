@@ -22,8 +22,10 @@ pub mod ask;
 pub mod control;
 pub mod entries;
 pub mod event;
+pub mod items;
 pub mod load;
 pub mod offer;
+pub mod plugin;
 
 pub use control::{Control, ControlCard};
 pub use load::{Catalog, HostCatalog, Listed, Loaded, Source};
@@ -117,7 +119,26 @@ pub struct Workflow {
     /// The answer shapes of its model steps, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, Output>,
+    /// The steps the shipped `steps` module runs; none when the workflow
+    /// has a module of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
+    /// The module that runs it (`docs/decision-engine.md`): one capability,
+    /// `step`. Absent: the shipped `steps` module runs `steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<plugin::ModuleRef>,
+    /// The kinds of decision it makes; its harnesses' policies and the
+    /// evaluation runner are held to this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<plugin::DecisionKind>,
+    /// Its tuned harnesses: folders under `harnesses/`, each for the
+    /// models its `harness.json` lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<String>,
+    /// The harness a model without one of its own runs on, with a
+    /// warning; none: the workflow is not run on such a model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 /// A signal that offers a workflow's card without a model (§3.3). Never
@@ -611,7 +632,10 @@ impl Workflow {
         self.check_head(&mut out);
         self.check_inputs(&mut out);
         self.check_outputs(&mut out);
-        self.check_steps(&mut out);
+        plugin::check_manifest(self, &mut out);
+        if self.module.is_none() {
+            self.check_steps(&mut out);
+        }
         if out.is_empty() { Ok(()) } else { Err(out) }
     }
 
