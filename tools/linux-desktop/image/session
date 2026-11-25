@@ -1,0 +1,54 @@
+#!/bin/bash
+# The container's main process: session bus, AT-SPI, headless sway at
+# 1920x1080 on the GPU render node, and wayvnc. Exits when sway exits.
+set -u
+umask 022
+mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR"
+log=/tmp/session.log
+exec >>"$log" 2>&1
+echo "session start $(date -Is)"
+
+dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile --syslog-only &
+
+# GPU when a render node is passed in, else software (pixman + llvmpipe).
+node=${LINUX_DESKTOP_RENDER_NODE:-/dev/dri/renderD128}
+if [ "${LINUX_DESKTOP_SOFTWARE:-0}" != 1 ] && [ -r "$node" ] && [ -w "$node" ]; then
+    export WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=$node
+    echo "gpu: wlroots gles2 on $node" >"$XDG_RUNTIME_DIR/renderer"
+else
+    export WLR_RENDERER=pixman LIBGL_ALWAYS_SOFTWARE=1
+    echo "software: wlroots pixman, Mesa llvmpipe" >"$XDG_RUNTIME_DIR/renderer"
+fi
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_LIBINPUT_NO_DEVICES=1
+
+sway --config /etc/linux-desktop/sway.config &
+sway_pid=$!
+for _ in $(seq 100); do
+    [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+    sleep 0.1
+done
+
+# Input devices: the headless seat has none, so clients would get no
+# pointer or keyboard. A resident virtual pointer and an idle virtual
+# keyboard keep both capabilities; input is then sent with sway's seat
+# commands (pointer) and wtype (keys), and no first event is lost while a
+# client binds a keyboard that just appeared.
+(while :; do virtual-pointer; sleep 1; done) &
+(while :; do wtype -s 2000000000; sleep 1; done) &
+
+# Accessibility: the AT-SPI bus, switched on so AccessKit exposes the app.
+for l in /usr/lib/at-spi-bus-launcher /usr/libexec/at-spi-bus-launcher; do [ -x "$l" ] && { "$l" --launch-immediately & break; }; done
+for _ in $(seq 50); do
+    dbus-send --session --print-reply --dest=org.a11y.Bus /org/a11y/bus \
+        org.freedesktop.DBus.Properties.Set string:org.a11y.Status \
+        string:IsEnabled variant:boolean:true >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+# VNC for watching; the port is published on the host's loopback only.
+wayvnc --render-cursor 0.0.0.0 5900 &
+
+echo "session ready $(date -Is)"
+touch "$XDG_RUNTIME_DIR/ready"
+wait "$sway_pid"
+echo "sway exited $? $(date -Is)"

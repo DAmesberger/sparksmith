@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# linux-desktop: build, deploy and drive Sparksmith in the Linux test desktop
+# (a Docker container on the Linux host: headless sway at 1920x1080 on the GPU,
+# VNC, AT-SPI, screenshots and recording). On a machine without the
+# container (the Mac), every command runs on the Linux host over SSH, and
+# screenshots and recordings are copied back. See skill/SKILL.md.
+set -euo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "${BASH_SOURCE[0]}")
+ROOT=$(cd "$(dirname "$SELF")/.." && pwd)
+
+REMOTE_HOST=${LINUX_DESKTOP_HOST:-}
+REMOTE_BIN=${LINUX_DESKTOP_REMOTE_BIN:-.local/bin/linux-desktop}
+PULL_DIR=${LINUX_DESKTOP_PULL_DIR:-${TMPDIR:-/tmp}}; PULL_DIR=${PULL_DIR%/}/linux-desktop
+
+NAME=${LINUX_DESKTOP_CONTAINER:-sparksmith-desktop}
+IMAGE=${LINUX_DESKTOP_IMAGE:-sparksmith-linux-desktop:latest}
+HOME_DIR=${LINUX_DESKTOP_HOME:-$HOME/linux-desktop}
+VNC_PORT=${LINUX_DESKTOP_VNC_PORT:-5901}
+REPO_DEFAULT=${LINUX_DESKTOP_REPO:-$HOME/dev/dev/sparksmith}
+TARGET_DIR=target/linux-desktop
+LABEL=dev.sparksmith.linux-desktop=1
+
+usage() {
+    cat <<'EOF'
+usage: linux-desktop COMMAND [ARGS]
+
+Container
+  image                       build the image (tools/linux-desktop/image)
+  up [--software]             start the desktop (GPU; --software: llvmpipe)
+  down                        stop and remove the desktop container
+  status                      container, renderer, app and recording state
+  gpu                         Vulkan and GL drivers seen inside the desktop
+  vnc                         how to watch over VNC from the Mac
+  logs [session|app|N]        session log, or the app log (last N lines)
+
+App
+  build [REPO]                cargo build --profile ci (nix develop) into REPO/target/linux-desktop
+  deploy [REPO] [--no-launch] install REPO's build + library/ into the desktop, then launch
+  launch [ARGS...]            start sparksmith-desktop (paths are container paths)
+  quit [--force]              close the app's window and wait for it to exit
+  exec CMD...                 run a command in the desktop session (as tester)
+  shell                       interactive shell in the desktop
+  mcp                         stdio MCP into the open window (sparksmith mcp --live)
+
+See and act (screen pixels, 1920x1080)
+  screenshot [NAME]           PNG of the whole screen (results/NAME.png); prints its path
+  click X Y [right|middle] [--double]
+  move X Y | drag X1 Y1 X2 Y2 | scroll X Y up|down [N]
+  type TEXT                   type text into the focused field
+  key COMBO...                e.g. key ctrl+s   key Escape   key shift+Tab
+  record-start [NAME]         start recording the screen (results/NAME.mp4)
+  record-stop                 stop; prints the video's path
+
+Accessibility (AT-SPI; TEXT is a name substring or @path from tree)
+  apps | tree [--depth N] [--json] | find TEXT [--role R]
+  press TEXT [--role R] [--index I] | focus TEXT | set-text TEXT VALUE | bounds TEXT
+
+Setup
+  install                     install this copy (~/.local/bin, ~/.claude/skills)
+  install-remote              copy this folder to the Linux host and install it there
+  pull PATH [DIR]             (Mac) copy a results file from the Linux host
+EOF
+}
+
+die() { echo "linux-desktop: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- remote --
+is_remote() { [ "$(uname -s)" = Darwin ] || ! command -v docker >/dev/null 2>&1; }
+
+remote() {
+    # Arguments travel as base64 so the remote login shell (fish) never parses them.
+    local b64
+    b64=$(printf '%s\0' "$@" | base64 | tr -d '\n')
+    ssh -T "$REMOTE_HOST" "$REMOTE_BIN --argv-b64 $b64"
+}
+
+pull() {
+    local src=$1 dir=${2:-$PULL_DIR}
+    mkdir -p "$dir"
+    scp -q "$REMOTE_HOST:$src" "$dir/" || die "cannot copy $src"
+    echo "$dir/$(basename "$src")"
+}
+
+forward() {
+    [ -n "$REMOTE_HOST" ] || die "set LINUX_DESKTOP_HOST to the ssh name of the Linux host"
+    local cmd=${1:-}
+    case $cmd in
+        install) local_install; return ;;
+        install-remote) install_remote; return ;;
+        pull) shift; pull "$@"; return ;;
+        screenshot | record-stop)
+            local out path
+            out=$(remote "$@")
+            path=$(printf '%s\n' "$out" | tail -n 1)
+            printf '%s\n' "$out" | sed '$d'
+            pull "$path"
+            return ;;
+        mcp | shell) # stdin passthrough
+            local b64
+            b64=$(printf '%s\0' "$@" | base64 | tr -d '\n')
+            if [ "$cmd" = shell ]; then
+                ssh -t "$REMOTE_HOST" "$REMOTE_BIN --argv-b64 $b64"
+            else
+                exec ssh -T "$REMOTE_HOST" "$REMOTE_BIN --argv-b64 $b64"
+            fi
+            return ;;
+    esac
+    remote "$@"
+}
+
+# ------------------------------------------------------------- container --
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ]; }
+need_up() { running || die "the desktop is not running (linux-desktop up)"; }
+
+# Run in the session as tester, with the session's environment.
+dx() { docker exec -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh; "$@"' bash "$@"; }
+dxi() { docker exec -i -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh; "$@"' bash "$@"; }
+
+cmd_image() {
+    docker build -t "$IMAGE" "$ROOT/image"
+}
+
+cmd_up() {
+    local software=0
+    [ "${1:-}" = --software ] && software=1
+    if running; then echo "already running"; return; fi
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || cmd_image
+    docker rm "$NAME" >/dev/null 2>&1 || true
+    mkdir -p "$HOME_DIR/app/bin" "$HOME_DIR/results/logs"
+    local dev=()
+    if [ "$software" = 0 ] && [ -e /dev/dri/renderD128 ]; then
+        dev=(--device /dev/dri/renderD128 --group-add "$(stat -c %g /dev/dri/renderD128)")
+    fi
+    docker run -d --name "$NAME" --hostname linux-desktop --label "$LABEL" --init \
+        "${dev[@]}" --cap-add SYS_PTRACE -e LINUX_DESKTOP_SOFTWARE="$software" \
+        --shm-size 2g -p "127.0.0.1:$VNC_PORT:5900" \
+        -v "$HOME_DIR/app:/opt/sparksmith" -v "$HOME_DIR/results:/results" \
+        "$IMAGE" >/dev/null
+    for _ in $(seq 100); do
+        docker exec "$NAME" test -e /tmp/runtime-tester/ready 2>/dev/null && break
+        sleep 0.1
+    done
+    docker exec "$NAME" test -e /tmp/runtime-tester/ready || { cmd_logs session; die "the session did not start"; }
+    echo "up: $(dx swaymsg -t get_outputs -r | jq -r '.[0] | "\(.name) \(.current_mode.width)x\(.current_mode.height) scale \(.scale)"'), renderer $(dx cat /tmp/runtime-tester/renderer)"
+    echo "VNC: 127.0.0.1:$VNC_PORT on $(hostname)"
+}
+
+cmd_down() {
+    running && { app_pid >/dev/null 2>&1 && cmd_quit || true; }
+    docker rm -f "$NAME" >/dev/null 2>&1 && echo "down" || echo "not running"
+}
+
+cmd_status() {
+    if ! running; then echo "container: not running"; return; fi
+    echo "container: $NAME running ($(docker inspect -f '{{.Config.Image}}' "$NAME"))"
+    echo "output: $(dx swaymsg -t get_outputs -r | jq -r '.[0] | "\(.name) \(.current_mode.width)x\(.current_mode.height) scale \(.scale)"')"
+    echo "compositor renderer: $(dx cat /tmp/runtime-tester/renderer)"
+    local pid
+    if pid=$(app_pid 2>/dev/null); then
+        echo "app: running, pid $pid; windows:"
+        windows
+    else
+        echo "app: not running"
+    fi
+    dx test -e /tmp/runtime-tester/record.pid && echo "recording: $(dx cat /tmp/runtime-tester/record.path)" || true
+}
+
+windows() {
+    dx swaymsg -t get_tree -r | jq -r '.. | objects | select(.pid? and (.type=="con" or .type=="floating_con")) | "  \(.app_id // .window_properties.class) pid=\(.pid) \(.rect.x),\(.rect.y) \(.rect.width)x\(.rect.height) \(if .fullscreen_mode==1 then "fullscreen" else "" end) \(.name)"'
+}
+
+cmd_gpu() {
+    need_up
+    echo "compositor (sway): $(dx cat /tmp/runtime-tester/renderer)"
+    echo "--- Vulkan"
+    dx vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverName|driverInfo|apiVersion' || echo "(no Vulkan device)"
+    echo "--- EGL (Wayland)"
+    dx eglinfo -B -p wayland 2>/dev/null | grep -E 'OpenGL core profile (renderer|version):' || echo "(no EGL)"
+}
+
+cmd_vnc() {
+    cat <<EOF
+The desktop's VNC listens on 127.0.0.1:$VNC_PORT on the Linux host only (no password; loopback only).
+From the Mac:  ssh -N -L $VNC_PORT:127.0.0.1:$VNC_PORT $REMOTE_HOST
+then open  vnc://127.0.0.1:$VNC_PORT  in a VNC viewer (TigerVNC, RealVNC; macOS Screen Sharing
+needs a password and may refuse a server without one).
+EOF
+}
+
+cmd_logs() {
+    need_up
+    case ${1:-session} in
+        session) dx tail -n 80 /tmp/session.log ;;
+        app) dx tail -n 80 /results/logs/app.log ;;
+        *) dx tail -n "$1" /results/logs/app.log ;;
+    esac
+}
+
+# ------------------------------------------------------------------- app --
+cmd_build() {
+    local repo=${1:-$REPO_DEFAULT}
+    [ -f "$repo/Cargo.toml" ] || die "$repo is not a Sparksmith checkout"
+    cd "$repo"
+    nix develop -c cargo build --locked --profile ci -p sparksmith -p sparksmith-cli --target-dir "$TARGET_DIR"
+    ls -l "$repo/$TARGET_DIR/ci/sparksmith-desktop" "$repo/$TARGET_DIR/ci/sparksmith"
+}
+
+cmd_deploy() {
+    local repo=$REPO_DEFAULT launch=1
+    for a in "$@"; do
+        case $a in
+            --no-launch) launch=0 ;;
+            *) repo=$a ;;
+        esac
+    done
+    local out=$repo/$TARGET_DIR/ci
+    [ -x "$out/sparksmith-desktop" ] && [ -x "$out/sparksmith" ] || die "no build in $out (linux-desktop build $repo)"
+    [ -f "$repo/library/sparksmith-shipped.json" ] || die "no shipped library in $repo/library"
+    need_up
+    if app_pid >/dev/null 2>&1; then cmd_quit; fi
+    mkdir -p "$HOME_DIR/app/bin" "$HOME_DIR/app/share/sparksmith"
+    install -m 0755 "$out/sparksmith-desktop" "$out/sparksmith" "$HOME_DIR/app/bin/"
+    rsync -a --delete "$repo/library/" "$HOME_DIR/app/share/sparksmith/library/"
+    # The Nix build names Nix's loader and library paths; the desktop's own
+    # glibc and Mesa serve it instead.
+    dx bash -c 'for b in /opt/sparksmith/bin/*; do patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$b"; done
+        missing=$(ldd /opt/sparksmith/bin/* | grep "not found" || true)
+        [ -z "$missing" ] || { echo "missing libraries: $missing" >&2; exit 1; }'
+    git -C "$repo" log -1 --format='%h %s' >"$HOME_DIR/app/REVISION" 2>/dev/null || true
+    echo "deployed $(cat "$HOME_DIR/app/REVISION" 2>/dev/null) to /opt/sparksmith"
+    [ "$launch" = 1 ] && cmd_launch
+    return 0
+}
+
+app_pid() {
+    docker exec "$NAME" pgrep -x -u tester sparksmith-desk | head -n 1 | grep .
+}
+
+cmd_launch() {
+    need_up
+    [ -x "$HOME_DIR/app/bin/sparksmith-desktop" ] || die "nothing deployed (linux-desktop deploy)"
+    if app_pid >/dev/null 2>&1; then die "the app is already running (pid $(app_pid)); quit it first"; fi
+    dx bash -c 'rm -f /tmp/runtime-tester/app.exit; echo "--- launch $(date -Is) $*" >>/results/logs/app.log' bash "$@"
+    docker exec -d -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh; cd ~; sparksmith-desktop "$@" >>/results/logs/app.log 2>&1; echo $? >/tmp/runtime-tester/app.exit' bash "$@"
+    for _ in $(seq 150); do
+        if dx swaymsg -t get_tree -r | jq -e '[.. | objects | select(.pid? and .type=="con")] | length > 0' >/dev/null; then
+            sleep 0.5
+            echo "launched: pid $(app_pid)"
+            windows
+            return 0
+        fi
+        if dx test -e /tmp/runtime-tester/app.exit; then
+            cmd_logs 30
+            die "the app exited with status $(dx cat /tmp/runtime-tester/app.exit)"
+        fi
+        sleep 0.2
+    done
+    die "no window after 30 s (linux-desktop logs app)"
+}
+
+cmd_quit() {
+    need_up
+    local force=0 pid
+    [ "${1:-}" = --force ] && force=1
+    pid=$(app_pid 2>/dev/null) || { echo "the app is not running"; return 0; }
+    if [ "$force" = 0 ]; then
+        dx swaymsg "[pid=$pid] kill" >/dev/null 2>&1 || true
+        for _ in $(seq 100); do
+            app_pid >/dev/null 2>&1 || { echo "quit: exit status $(dx cat /tmp/runtime-tester/app.exit 2>/dev/null || echo '?')"; return 0; }
+            sleep 0.1
+        done
+        echo "the app is still running after closing its window (a question open?); screenshot, answer it, or quit --force" >&2
+        return 1
+    fi
+    docker exec "$NAME" kill -TERM "$pid" || true
+    for _ in $(seq 50); do app_pid >/dev/null 2>&1 || { echo "terminated"; return 0; }; sleep 0.1; done
+    docker exec "$NAME" kill -KILL "$pid" || true
+    echo "killed"
+}
+
+# ---------------------------------------------------------- see and act --
+cursor() { dx swaymsg seat seat0 cursor "$@" >/dev/null; }
+
+cmd_screenshot() {
+    need_up
+    local name=${1:-screen}
+    dx grim -c "/results/$name.png"
+    echo "$HOME_DIR/results/$name.png"
+}
+
+cmd_click() {
+    need_up
+    local x=${1:?x} y=${2:?y} button=button1 double=0
+    shift 2
+    for a in "$@"; do
+        case $a in
+            right) button=button3 ;;
+            middle) button=button2 ;;
+            left) button=button1 ;;
+            --double) double=1 ;;
+            *) die "click: unknown $a" ;;
+        esac
+    done
+    # egui reads the hover position from a frame before the press: let one pass.
+    cursor set "$x" "$y"; sleep 0.05
+    cursor press "$button"; sleep 0.03; cursor release "$button"
+    if [ "$double" = 1 ]; then sleep 0.05; cursor press "$button"; sleep 0.03; cursor release "$button"; fi
+}
+
+cmd_drag() {
+    need_up
+    local x1=$1 y1=$2 x2=$3 y2=$4 steps=12 i
+    cursor set "$x1" "$y1"; sleep 0.05; cursor press button1
+    for i in $(seq 1 $steps); do
+        cursor set $((x1 + (x2 - x1) * i / steps)) $((y1 + (y2 - y1) * i / steps))
+        sleep 0.02
+    done
+    cursor release button1
+}
+
+cmd_scroll() {
+    need_up
+    local x=$1 y=$2 dir=$3 n=${4:-3} b i
+    case $dir in up) b=button4 ;; down) b=button5 ;; left) b=button6 ;; right) b=button7 ;; *) die "scroll up|down|left|right" ;; esac
+    cursor set "$x" "$y"
+    for i in $(seq "$n"); do cursor press "$b"; cursor release "$b"; done
+}
+
+cmd_key() {
+    need_up
+    local combo parts mods key args
+    for combo in "$@"; do
+        IFS=+ read -r -a parts <<<"$combo"
+        key=${parts[${#parts[@]}-1]}
+        args=()
+        mods=("${parts[@]:0:${#parts[@]}-1}")
+        for m in "${mods[@]}"; do
+            case ${m,,} in
+                ctrl | control) m=ctrl ;; shift) m=shift ;; alt | opt | option) m=alt ;;
+                super | logo | cmd | meta) m=logo ;; *) die "unknown modifier $m" ;;
+            esac
+            args+=(-M "$m")
+        done
+        args+=(-k "$key")
+        for ((i = ${#mods[@]} - 1; i >= 0; i--)); do
+            args+=(-m "$(case ${mods[$i],,} in ctrl | control) echo ctrl ;; shift) echo shift ;; alt | opt | option) echo alt ;; *) echo logo ;; esac)")
+        done
+        dx wtype "${args[@]}"
+    done
+}
+
+cmd_record_start() {
+    need_up
+    local name=${1:-recording-$(date +%Y%m%d-%H%M%S)}
+    dx test -e /tmp/runtime-tester/record.pid && die "already recording ($(dx cat /tmp/runtime-tester/record.path))"
+    docker exec -d -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh
+        echo "/results/$1.mp4" >"$XDG_RUNTIME_DIR/record.path"
+        wf-recorder -y -o HEADLESS-1 -r 30 -c libx264 -p preset=veryfast -p crf=20 -x yuv420p \
+            -f "/results/$1.mp4" >/tmp/record.log 2>&1 &
+        echo $! >"$XDG_RUNTIME_DIR/record.pid"; wait' bash "$name"
+    sleep 1
+    dx test -e /tmp/runtime-tester/record.pid || die "recording did not start"
+    echo "recording to $HOME_DIR/results/$name.mp4"
+}
+
+cmd_record_stop() {
+    need_up
+    dx test -e /tmp/runtime-tester/record.pid || die "not recording"
+    local pid path
+    pid=$(dx cat /tmp/runtime-tester/record.pid)
+    path=$(dx cat /tmp/runtime-tester/record.path)
+    docker exec "$NAME" kill -INT "$pid" 2>/dev/null || true
+    for _ in $(seq 100); do docker exec "$NAME" kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    dx rm -f /tmp/runtime-tester/record.pid /tmp/runtime-tester/record.path
+    echo "$(dx ffprobe -v error -show_entries format=duration:stream=width,height,avg_frame_rate -of compact=p=0:nk=0 "$path" | tr '\n' ' ')"
+    echo "$HOME_DIR/results/${path#/results/}"
+}
+
+# ----------------------------------------------------------------- setup --
+local_install() {
+    mkdir -p "$HOME/.local/bin" "$HOME/.claude/skills"
+    if is_remote; then
+        # The Mac: link this checkout's CLI and skill.
+        ln -sfn "$ROOT/bin/linux-desktop" "$HOME/.local/bin/linux-desktop"
+        ln -sfn "$ROOT/skill" "$HOME/.claude/skills/linux-desktop"
+    else
+        # The Linux host: a stable copy, so a checkout's branch switch does not move it.
+        local dest=$HOME/.local/share/linux-desktop
+        [ "$ROOT" = "$dest" ] || rsync -a --delete "$ROOT/" "$dest/"
+        ln -sfn "$dest/bin/linux-desktop" "$HOME/.local/bin/linux-desktop"
+        ln -sfn "$dest/skill" "$HOME/.claude/skills/linux-desktop"
+    fi
+    echo "installed: ~/.local/bin/linux-desktop, ~/.claude/skills/linux-desktop"
+}
+
+install_remote() {
+    rsync -a --delete --exclude .DS_Store "$ROOT/" "$REMOTE_HOST:.local/share/linux-desktop/"
+    ssh -T "$REMOTE_HOST" "bash .local/share/linux-desktop/bin/linux-desktop install"
+}
+
+# ------------------------------------------------------------------ main --
+if [ "${1:-}" = --argv-b64 ]; then
+    mapfile -d '' -t argv < <(printf '%s' "$2" | base64 -d)
+    set -- "${argv[@]}"
+fi
+
+[ $# -gt 0 ] || { usage; exit 1; }
+if is_remote; then forward "$@"; exit $?; fi
+
+cmd=$1; shift
+case $cmd in
+    -h | --help | help) usage ;;
+    image) cmd_image ;;
+    up) cmd_up "$@" ;;
+    down) cmd_down ;;
+    status) cmd_status ;;
+    gpu) cmd_gpu ;;
+    vnc) cmd_vnc ;;
+    logs) cmd_logs "$@" ;;
+    build) cmd_build "$@" ;;
+    deploy) cmd_deploy "$@" ;;
+    launch) cmd_launch "$@" ;;
+    quit) cmd_quit "$@" ;;
+    exec) need_up; dx "$@" ;;
+    shell) need_up; docker exec -it -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh; exec bash -i' ;;
+    mcp) need_up; dxi sparksmith mcp --live "$@" ;;
+    screenshot) cmd_screenshot "$@" ;;
+    click) cmd_click "$@" ;;
+    move) need_up; cursor set "$1" "$2" ;;
+    drag) cmd_drag "$@" ;;
+    scroll) cmd_scroll "$@" ;;
+    type) need_up; dx wtype -d 8 -- "$*" ;;
+    key) cmd_key "$@" ;;
+    record-start) cmd_record_start "$@" ;;
+    record-stop) cmd_record_stop ;;
+    apps | tree | find | press | focus | set-text | bounds) need_up; dx at "$cmd" "$@" ;;
+    install) local_install ;;
+    install-remote) die "install-remote runs from the Mac" ;;
+    pull) die "pull runs from the Mac" ;;
+    *) usage; exit 1 ;;
+esac
