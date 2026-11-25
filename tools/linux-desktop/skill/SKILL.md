@@ -129,14 +129,21 @@ linux-desktop focus "Net name"; linux-desktop type "GND"
 linux-desktop set-text "Width" "0.25"      # when the field supports it; else focus + type
 linux-desktop bounds "OK"                  # centre "X Y" for a pixel click
 linux-desktop click X Y [right|middle] [--double]
-linux-desktop move X Y; linux-desktop drag X1 Y1 X2 Y2; linux-desktop scroll X Y up|down [N]
+linux-desktop move X Y
+linux-desktop drag X1 Y1 X2 Y2 [right|middle] [--steps N] [--hold SECONDS]
+linux-desktop scroll X Y up|down|left|right [N]   # N wheel notches
+                                           # --mod ctrl+shift with click, move, drag, scroll
 linux-desktop type "text"                  # into the focused field (wtype)
 linux-desktop key ctrl+s Escape shift+Tab  # one or more combos; ctrl, shift, alt, super
 ```
 
-Read the tree or a screenshot again after acting. Pointer input goes through
-sway's seat (`swaymsg seat seat0 cursor …`) and keys through the Wayland
-virtual keyboard (`wtype`). The session keeps a virtual pointer and an idle
+Read the tree or a screenshot again after acting. Pointer input is one
+gesture of a wlr virtual pointer (`bin/pointer.py`, piped into the desktop, so a
+running container needs no new image); `--mod` holds modifiers on the virtual
+keyboard meanwhile, and `--hold` keeps the button down at the end of a drag so
+that another shell can take a screenshot of it. Do not use `swaymsg seat … cursor`
+for drags or the wheel: sway sends no motion while a button is down and no axis
+events. Keys go through `wtype`. The session keeps a virtual pointer and an idle
 virtual keyboard attached (the headless seat has no devices of its own), so
 `swaymsg -t get_seats` shows capabilities 3. xdotool works only for X11
 (Xwayland) windows, and ydotool is unavailable (no `/dev/uinput` on

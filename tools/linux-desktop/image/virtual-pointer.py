@@ -2,10 +2,10 @@
 """Keep one virtual pointer attached to sway's seat for the session.
 
 The headless backend has no input devices, so the seat has no pointer
-capability and clients get no wl_pointer: `swaymsg seat seat0 cursor ...`
-moves a cursor no client hears. This client creates a
+capability and clients get no wl_pointer. This client creates a
 zwlr_virtual_pointer_v1 (the device itself, never used to send events) and
-stays connected; pointer input is then driven with sway's seat commands.
+stays connected, so no client loses its wl_pointer between the gestures that
+`linux-desktop` sends (bin/pointer.py).
 """
 import sys
 import time

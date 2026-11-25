@@ -46,7 +46,11 @@ App
 See and act (screen pixels, 1920x1080)
   screenshot [NAME]           PNG of the whole screen (results/NAME.png); prints its path
   click X Y [right|middle] [--double]
-  move X Y | drag X1 Y1 X2 Y2 | scroll X Y up|down [N]
+  move X Y
+  drag X1 Y1 X2 Y2 [right|middle] [--steps N] [--hold SECONDS]
+  scroll X Y up|down|left|right [N]
+                              --mod ctrl+shift with any of these holds modifiers;
+                              --hold keeps the button down at the end of a drag
   type TEXT                   type text into the focused field
   key COMBO...                e.g. key ctrl+s   key Escape   key shift+Tab
   record-start [NAME]         start recording the screen (results/NAME.mp4)
@@ -280,51 +284,18 @@ cmd_quit() {
 }
 
 # ---------------------------------------------------------- see and act --
-cursor() { dx swaymsg seat seat0 cursor "$@" >/dev/null; }
+# move, click, drag and scroll: one gesture of the virtual pointer, piped in
+# so that a running desktop needs no new image.
+cmd_pointer() {
+    need_up
+    dxi python3 - "$@" <"$ROOT/bin/pointer.py"
+}
 
 cmd_screenshot() {
     need_up
     local name=${1:-screen}
     dx grim -c "/results/$name.png"
     echo "$HOME_DIR/results/$name.png"
-}
-
-cmd_click() {
-    need_up
-    local x=${1:?x} y=${2:?y} button=button1 double=0
-    shift 2
-    for a in "$@"; do
-        case $a in
-            right) button=button3 ;;
-            middle) button=button2 ;;
-            left) button=button1 ;;
-            --double) double=1 ;;
-            *) die "click: unknown $a" ;;
-        esac
-    done
-    # egui reads the hover position from a frame before the press: let one pass.
-    cursor set "$x" "$y"; sleep 0.05
-    cursor press "$button"; sleep 0.03; cursor release "$button"
-    if [ "$double" = 1 ]; then sleep 0.05; cursor press "$button"; sleep 0.03; cursor release "$button"; fi
-}
-
-cmd_drag() {
-    need_up
-    local x1=$1 y1=$2 x2=$3 y2=$4 steps=12 i
-    cursor set "$x1" "$y1"; sleep 0.05; cursor press button1
-    for i in $(seq 1 $steps); do
-        cursor set $((x1 + (x2 - x1) * i / steps)) $((y1 + (y2 - y1) * i / steps))
-        sleep 0.02
-    done
-    cursor release button1
-}
-
-cmd_scroll() {
-    need_up
-    local x=$1 y=$2 dir=$3 n=${4:-3} b i
-    case $dir in up) b=button4 ;; down) b=button5 ;; left) b=button6 ;; right) b=button7 ;; *) die "scroll up|down|left|right" ;; esac
-    cursor set "$x" "$y"
-    for i in $(seq "$n"); do cursor press "$b"; cursor release "$b"; done
 }
 
 cmd_key() {
@@ -426,10 +397,7 @@ case $cmd in
     shell) need_up; docker exec -it -u tester "$NAME" bash -c '. /etc/linux-desktop/env.sh; exec bash -i' ;;
     mcp) need_up; dxi sparksmith mcp --live "$@" ;;
     screenshot) cmd_screenshot "$@" ;;
-    click) cmd_click "$@" ;;
-    move) need_up; cursor set "$1" "$2" ;;
-    drag) cmd_drag "$@" ;;
-    scroll) cmd_scroll "$@" ;;
+    move | click | drag | scroll) cmd_pointer "$cmd" "$@" ;;
     type) need_up; dx wtype -d 8 -- "$*" ;;
     key) cmd_key "$@" ;;
     record-start) cmd_record_start "$@" ;;

@@ -30,8 +30,8 @@ done
 
 # Input devices: the headless seat has none, so clients would get no
 # pointer or keyboard. A resident virtual pointer and an idle virtual
-# keyboard keep both capabilities; input is then sent with sway's seat
-# commands (pointer) and wtype (keys), and no first event is lost while a
+# keyboard keep both capabilities; input is then sent with a virtual pointer
+# per gesture (bin/pointer.py) and wtype (keys), and no first event is lost while a
 # client binds a keyboard that just appeared.
 (while :; do virtual-pointer; sleep 1; done) &
 (while :; do wtype -s 2000000000; sleep 1; done) &
