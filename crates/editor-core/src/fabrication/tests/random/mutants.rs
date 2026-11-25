@@ -426,6 +426,28 @@ fn open_board(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     invariants::all(&open, PIXEL)
 }
 
+/// A track off the board, told as reaching half as far as it does.
+fn overhang_halved(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
+    let off = after(&seen.project, |p| {
+        if let Some(t) = p.tracks.last_mut() {
+            t.end = [t.start[0], super::plan::BOARD[1] + 3.0];
+        }
+    });
+    let mut off = Seen::board(&off)?;
+    if invariants::all(&off, PIXEL)?
+        .iter()
+        .any(|b| b.rule == Rule::Overhang)
+    {
+        return Err("the product's own number is not taken".into());
+    }
+    for f in &mut off.findings {
+        for m in &mut f.measured {
+            m.value /= 2.0;
+        }
+    }
+    invariants::all(&off, PIXEL)
+}
+
 /// The tie's bridge, left out of its layer.
 fn bridge_not_drawn(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
     let seen = filed(seen, "copper-l1-top.gbr", |l| {
@@ -476,7 +498,12 @@ fn redo_lost(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
     Ok(invariants::history(a, b, a, a).into_iter().collect())
 }
 
-const FAULTS: [(&str, &[Rule], Fault); 24] = [
+const FAULTS: [(&str, &[Rule], Fault); 27] = [
+    (
+        "copper off the board told as nearer",
+        &[Rule::Overhang],
+        overhang_halved,
+    ),
     (
         "copper too close that no finding tells",
         &[Rule::Close],
@@ -573,6 +600,16 @@ const FAULTS: [(&str, &[Rule], Fault); 24] = [
         &[Rule::Image, Rule::ReadBack],
         pour_not_drawn,
     ),
+    (
+        "a locked block's part moved",
+        &[Rule::Block],
+        locked_part_moved,
+    ),
+    (
+        "a block moved and a part of it left",
+        &[Rule::Block],
+        block_torn,
+    ),
 ];
 
 fn swapped_masks(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
@@ -596,6 +633,46 @@ fn pour_not_drawn(_: &Engine, seen: &Seen) -> Fallible<Vec<Broken>> {
         },
     )?;
     invariants::all(&seen, PIXEL)
+}
+
+/// The board with a block of both its parts, and that block's id.
+fn blocked(engine: &Engine, locked: bool) -> Fallible<(Engine, crate::ids::Id)> {
+    let mut engine = engine.fork();
+    let add = edits::operation(&engine, &Edit::Block { pick: 0, count: 2 })?.ok_or("no parts")?;
+    engine.apply(engine.revision(), add)?;
+    let id = edits::block(engine.project(), 0).ok_or("no block")?;
+    if locked {
+        let lock = edits::operation(
+            &engine,
+            &Edit::LockBlock {
+                pick: 0,
+                locked: true,
+            },
+        )?
+        .ok_or("no block")?;
+        engine.apply(engine.revision(), lock)?;
+    }
+    Ok((engine, id))
+}
+
+fn locked_part_moved(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
+    let (engine, _) = blocked(engine, true)?;
+    let torn = after(engine.project(), |p| {
+        if let Some(p) = p.placements.first_mut() {
+            p.position[0] += 1.0;
+        }
+    });
+    Ok(invariants::layout_blocks(engine.project(), &torn, None))
+}
+
+fn block_torn(engine: &Engine, _: &Seen) -> Fallible<Vec<Broken>> {
+    let (engine, id) = blocked(engine, false)?;
+    let torn = after(engine.project(), |p| {
+        if let Some(p) = p.placements.first_mut() {
+            p.position[0] += 1.0;
+        }
+    });
+    Ok(invariants::layout_blocks(engine.project(), &torn, Some(id)))
 }
 
 #[test]

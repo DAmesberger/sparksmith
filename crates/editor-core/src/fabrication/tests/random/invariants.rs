@@ -39,6 +39,9 @@ pub(super) enum Rule {
     Connectivity,
     /// No edit loses copper without saying so.
     Silent,
+    /// A locked block's parts stay, a moved block keeps its shape, and a
+    /// part is in one block.
+    Block,
     /// Copper of two nets that meets is a finding no waiver accepts.
     Short,
     /// Copper of two nets nearer than the rules allow is told.
@@ -47,6 +50,8 @@ pub(super) enum Rule {
     Blocks,
     /// A board without a valid outline gives no files.
     Outline,
+    /// Copper off the board is told with how far it reaches past it.
+    Overhang,
     /// A fill is the board's now, or told as stale.
     Stale,
     /// A fill has the islands that join its net, and no others.
@@ -188,6 +193,7 @@ pub(super) fn all(seen: &Seen, pixel: f64) -> Fallible<Vec<Broken>> {
     connectivity(seen, &mut out);
     shorts(seen, &mut out);
     close(seen, &mut out);
+    overhang(seen, &mut out);
     blocks(seen, &mut out)?;
     stale(seen, &mut out);
     clearance(&seen.made, None, &mut out)?;
@@ -418,6 +424,59 @@ fn close(seen: &Seen, out: &mut Vec<Broken>) {
                     format!("{x:?} and {y:?} are {gap:.4} mm apart, {need:.4} needed"),
                 ));
             }
+        }
+    }
+}
+
+/// Pads, tracks and vias reaching past the board, measured again by points
+/// along their outlines at most `STEP` apart: each is a finding naming it
+/// that says how far, within the chords of both and the step.
+fn overhang(seen: &Seen, out: &mut Vec<Broken>) {
+    const STEP: f64 = 0.005;
+    const NEAR: f64 = 0.02;
+    let board = seen.project.board();
+    let outer = Shape::of_outline(&board.outer);
+    let cutouts: Vec<Shape> = board
+        .cutouts
+        .iter()
+        .map(|c| Shape::of_outline(&c.outline))
+        .collect();
+    let off = |p: Point| {
+        let mut off: f64 = if outer.inside(p) { 0.0 } else { outer.edge(p) };
+        for c in cutouts.iter().filter(|c| c.inside(p)) {
+            off = off.max(c.edge(p));
+        }
+        off
+    };
+    for piece in truth::copper(&seen.project) {
+        let Some(object) = piece.object else {
+            continue;
+        };
+        let mut far: f64 = 0.0;
+        for ring in &piece.shape.rings {
+            for (k, a) in ring.iter().enumerate() {
+                let b = ring[(k + 1) % ring.len()];
+                let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / STEP).ceil().max(1.0);
+                for i in 0..n as usize {
+                    let t = i as f64 / n;
+                    far = far.max(off([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+                }
+            }
+        }
+        if far <= NEAR {
+            continue;
+        }
+        let told = seen.findings.iter().any(|f| {
+            f.code == FindingCode::BoardCheckLimit
+                || f.code == FindingCode::BoardOutsideOutline
+                    && f.objects.contains(&object)
+                    && f.measured.iter().any(|m| (m.value - far).abs() <= NEAR)
+        });
+        if !told {
+            out.push(broken(
+                Rule::Overhang,
+                format!("{object:?} reaches {far:.4} mm past the board, not told so"),
+            ));
         }
     }
 }
@@ -1250,6 +1309,75 @@ pub(super) fn lost(
                     vias(before)
                 ),
             ));
+        }
+    }
+    out
+}
+
+/// [`Rule::Block`]: an edit moved a part of a block that is locked, or moved
+/// the block `moved` and not all of its parts alike, or another part with
+/// it; or a part is in two blocks, or in one and not in the design.
+pub(super) fn layout_blocks(before: &Project, after: &Project, moved: Option<Id>) -> Vec<Broken> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for block in after.blocks.iter() {
+        for id in &block.members {
+            if !seen.insert(*id) || !after.instances.iter().any(|i| i.id == *id) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("part {id} is in two blocks, or not in the design"),
+                ));
+            }
+        }
+    }
+    let pose = |p: &Project, id: Id| {
+        p.placements
+            .iter()
+            .find(|q| q.instance == id)
+            .map(|q| (q.position, q.rotation_deg, q.layer))
+    };
+    for block in before.blocks.iter().filter(|b| b.locked) {
+        for id in &block.members {
+            if pose(before, *id).is_some() && pose(before, *id) != pose(after, *id) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("part {id} of the locked {} moved", block.name),
+                ));
+            }
+        }
+    }
+    let Some(block) = moved.and_then(|id| before.blocks.iter().find(|b| b.id == id)) else {
+        return out;
+    };
+    for p in before.placements.iter() {
+        if !block.members.contains(&p.instance)
+            && pose(after, p.instance) != pose(before, p.instance)
+        {
+            out.push(broken(
+                Rule::Block,
+                format!("part {} is in no moved block and moved", p.instance),
+            ));
+        }
+    }
+    let of = |p: &Project| -> Vec<(Point, Layer)> {
+        block
+            .members
+            .iter()
+            .filter_map(|id| pose(p, *id))
+            .map(|(at, _, layer)| (at, layer))
+            .collect()
+    };
+    let (was, now) = (of(before), of(after));
+    let apart = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]);
+    for (i, (a, b)) in was.iter().zip(&now).enumerate() {
+        for (c, d) in was.iter().zip(&now).skip(i + 1) {
+            let same = (apart(a.0, c.0) - apart(b.0, d.0)).abs() < 1e-6;
+            if !same || (a.1 == c.1) != (b.1 == d.1) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("{} moved and is not what it was", block.name),
+                ));
+            }
         }
     }
     out
