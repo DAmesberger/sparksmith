@@ -561,6 +561,11 @@ impl Screen {
         }
     }
 
+    /// Keep the font atlas of a frame run elsewhere on this screen's context.
+    pub(crate) fn keep(&self, out: &mut FullOutput) {
+        self.atlas.borrow_mut().take(out);
+    }
+
     /// One frame with `events`; `add` draws into the screen's root Ui.
     pub(crate) fn run(&self, events: Vec<Event>, add: impl FnMut(&mut Ui)) -> FullOutput {
         let mut out = self.ctx.run_ui(

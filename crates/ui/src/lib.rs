@@ -31,6 +31,7 @@ mod dim_label;
 mod font_setup;
 mod icon_paint;
 mod icon_set;
+pub mod items;
 mod kit;
 pub mod list;
 mod proj;

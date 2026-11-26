@@ -870,6 +870,78 @@ impl ItemLayout {
     }
 }
 
+/// A value as an item shows it, in the window and in its text form: text
+/// as it is, a number in its decimal form, a toggle as `on` or `off`, an
+/// evidence object as its page and reference ("p.26 Table 2-3").
+pub fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "on".into(),
+        Value::Bool(false) => "off".into(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(o) if o.contains_key("quote") || o.contains_key("page") => {
+            evidence_line(value)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// "p.26 Table 2-3" for an evidence object.
+pub fn evidence_line(evidence: &Value) -> String {
+    let page = match &evidence["page"] {
+        Value::Number(n) => format!("p.{n}"),
+        Value::String(s) if !s.is_empty() => format!("p.{s}"),
+        _ => String::new(),
+    };
+    let reference = evidence["reference"].as_str().unwrap_or_default();
+    [page.as_str(), reference]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A row's state as it reads: `✓ ok`, `? check`, `○ open`.
+pub fn state_word(value: &Value) -> String {
+    match value.as_str() {
+        Some("ok") => "\u{2713} ok".into(),
+        Some("check") => "? check".into(),
+        Some("open") => "\u{25cb} open".into(),
+        _ => shown(value),
+    }
+}
+
+/// A component's name as a layout writes it (`"table"`).
+pub fn name_of(part: &Part) -> &'static str {
+    match part {
+        Part::Stack { .. } => "stack",
+        Part::Row { .. } => "row",
+        Part::Grid { .. } => "grid",
+        Part::Tabs { .. } => "tabs",
+        Part::Section { .. } => "section",
+        Part::Each { .. } => "each",
+        Part::Text { .. } => "text",
+        Part::Fields { .. } => "fields",
+        Part::Table { .. } => "table",
+        Part::Options { .. } => "options",
+        Part::Excerpt { .. } => "excerpt",
+        Part::Image { .. } => "image",
+        Part::Preview2d { .. } => "preview2d",
+        Part::Preview3d { .. } => "preview3d",
+        Part::Canvas { .. } => "canvas",
+        Part::Pinmap { .. } => "pinmap",
+        Part::Diff { .. } => "diff",
+        Part::Chart { .. } => "chart",
+        Part::Drawing { .. } => "drawing",
+        Part::Progress { .. } => "progress",
+        Part::Ledger => "ledger",
+        Part::Button { .. } => "button",
+        Part::Separator => "separator",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

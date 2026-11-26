@@ -2279,6 +2279,9 @@ mod flow_tests;
 #[path = "app/generator_wait_tests.rs"]
 mod generator_wait_tests;
 #[cfg(test)]
+#[path = "app/items_tests.rs"]
+mod items_tests;
+#[cfg(test)]
 #[path = "app/keepout_tests.rs"]
 mod keepout_tests;
 #[cfg(test)]
