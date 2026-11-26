@@ -104,6 +104,9 @@ impl Ax {
     ) -> Fallible<Self> {
         let mut engine = engine;
         engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+        // The icons the window installs at startup (`App::new`), once per
+        // process; without them a test's frames draw none.
+        sparksmith_ui::icon_svg::install();
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut files = FileUi::with_directory(
@@ -235,7 +238,6 @@ impl Ax {
         }
     }
 
-    /// The tree as text, one node per line, for failure messages.
     /// With `SPARKSMITH_TEXT_PICTURES=<dir>`, the last frame as
     /// `<name>.png` there (the window at one pixel per point; a canvas
     /// drawn by the GPU is left empty).
@@ -249,6 +251,7 @@ impl Ax {
         Ok(())
     }
 
+    /// The tree as text, one node per line, for failure messages.
     pub(crate) fn dump(&self) -> String {
         self.nodes
             .iter()
