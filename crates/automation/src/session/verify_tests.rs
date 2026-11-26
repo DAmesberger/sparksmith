@@ -9,6 +9,7 @@ use sparksmith_core::library::PadShape;
 use sparksmith_core::library::lands::{
     ExposedBy, StatedLands, StatedSize, compare, land_size, lands,
 };
+use sparksmith_core::units::{Length, Nm};
 
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -70,7 +71,8 @@ fn the_lands_hold_what_their_drawing_states_and_a_made_fault_is_told() -> Fallib
     let span =
         xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min);
     let stated = json!({
-        "pitch": {"value": 0.5},
+        // Lengths as a plugin sends them, as text with a unit.
+        "pitch": {"value": "500um"},
         "count": 16,
         "exposed_pad": {"width": exposed[0], "length": exposed[1]},
         "row_span": {"value": span},
@@ -94,8 +96,8 @@ fn the_lands_hold_what_their_drawing_states_and_a_made_fault_is_told() -> Fallib
     // lands.
     let wrong = json!({
         "count": 20,
-        "exposed_pad": {"width": exposed[0] - 0.02, "length": exposed[1] - 0.02, "tolerance": 0.005},
-        "pitch": {"value": 0.5},
+        "exposed_pad": {"width": exposed[0] - 0.02, "length": exposed[1] - 0.02, "tolerance": "5um"},
+        "pitch": {"value": "0.5mm"},
     });
     let told = call(
         &mut session,
@@ -146,9 +148,9 @@ fn a_pad_made_wrong_on_a_draft_is_told() -> Fallible {
         &definition,
         &StatedLands {
             pad: Some(StatedSize {
-                width: want[0],
-                length: want[1],
-                tolerance: Some(0.01),
+                width: Length(Nm::from_mm_f64_rounded(want[0])?),
+                length: Length(Nm::from_mm_f64_rounded(want[1])?),
+                tolerance: Some(Length(Nm::from_mm_f64_rounded(0.01)?)),
             }),
             ..StatedLands::default()
         },
@@ -321,6 +323,19 @@ fn a_value_in_a_min_nom_max_table_or_a_range_is_found_with_its_kind() -> Fallibl
     let outside = on_page(&mut session, 1, 1.80, Some("mm"));
     assert_eq!(outside["result"]["found"], false, "{outside}");
     assert_eq!(outside["result"]["matches"], json!([]));
+    // A value as a plugin sends it: its digits as text.
+    let text = call(
+        &mut session,
+        "library.value_on_page",
+        json!({"page": 1, "value": "1,68", "unit": "mm"}),
+    );
+    assert_eq!(kind(&text)?.1, "nom", "{text}");
+    let junk = call(
+        &mut session,
+        "library.value_on_page",
+        json!({"page": 1, "value": "about 2"}),
+    );
+    assert_eq!(junk["ok"], false, "{junk}");
     // A unit the page never prints does not hold a row's value.
     assert_eq!(
         on_page(&mut session, 1, 1.68, Some("V"))["result"]["found"],

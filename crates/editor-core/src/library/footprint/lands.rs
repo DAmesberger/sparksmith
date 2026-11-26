@@ -6,6 +6,7 @@
 use super::{FootprintDefinition, Pad, PadKind};
 use crate::diagnostics::{Error, Result};
 use crate::rules::requirement::number;
+use crate::units::{Length, Nm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,24 +21,26 @@ pub const EXPOSED_AREA: f64 = 4.0;
 /// Positions within this are one row or column, mm.
 const SAME_LINE_MM: f64 = 0.001;
 
-/// One stated length, mm, with how far a built one may be from it.
+/// One stated length, with how far a built one may be from it. Lengths
+/// are [`Length`]s, as the surface's other length parameters: a number of
+/// millimetres or text with a unit (`"0.5mm"`, `"500um"`).
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Stated {
-    pub value: f64,
+    pub value: Length,
     /// Either way; exact (to rounding) when left out.
     #[serde(default)]
-    pub tolerance: Option<f64>,
+    pub tolerance: Option<Length>,
 }
 
-/// A stated land size, mm: its two sides in either order.
+/// A stated land size: its two sides in either order.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StatedSize {
-    pub width: f64,
-    pub length: f64,
+    pub width: Length,
+    pub length: Length,
     #[serde(default)]
-    pub tolerance: Option<f64>,
+    pub tolerance: Option<Length>,
 }
 
 /// What a land pattern states; any may be left out.
@@ -69,7 +72,7 @@ pub struct LandRow {
     /// What the footprint has, in words (`1.7 × 1.7 mm`).
     pub built: String,
     pub stated: String,
-    pub tolerance: f64,
+    pub tolerance: Length,
     pub ok: bool,
     /// The row for a person: "Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68
     /// mm stated".
@@ -215,19 +218,25 @@ fn pitch(pads: &[&Pad]) -> Option<f64> {
     least
 }
 
-fn tolerance(t: Option<f64>) -> Result<f64> {
+/// A tolerance in mm, and as a [`Length`] for the row: at least
+/// [`EXACT_MM`].
+fn tolerance(t: Option<Length>) -> Result<(f64, Length)> {
+    let t = t.map_or(EXACT_MM, |t| t.0.to_mm_f64());
     match t {
-        None => Ok(EXACT_MM),
-        Some(t) if t.is_finite() && (0.0..100.0).contains(&t) => Ok(t.max(EXACT_MM)),
-        Some(_) => Err(Error::Invalid(
+        t if (0.0..100.0).contains(&t) => {
+            let t = t.max(EXACT_MM);
+            Ok((t, Length(Nm::from_mm_f64_rounded(t)?)))
+        }
+        _ => Err(Error::Invalid(
             "library.compare_lands: give a tolerance as a length of 0 to 100 mm".into(),
         )),
     }
 }
 
-fn length(what: &str, v: f64) -> Result<()> {
-    if v.is_finite() && v > 0.0 && v < 1e3 {
-        Ok(())
+fn length(what: &str, v: Length) -> Result<f64> {
+    let v = v.0.to_mm_f64();
+    if v > 0.0 && v < 1e3 {
+        Ok(v)
     } else {
         Err(Error::Invalid(format!(
             "library.compare_lands: give the {what} as a positive length below 1000 mm"
@@ -254,7 +263,7 @@ pub fn compare(footprint: &FootprintDefinition, stated: &StatedLands) -> Result<
     let exposed_words = found.exposed_words();
     let mut rows = Vec::new();
     let mut row =
-        |what: &str, label: &str, built: String, stated: String, tolerance: f64, ok: bool| {
+        |what: &str, label: &str, built: String, stated: String, tolerance: Length, ok: bool| {
             rows.push(LandRow {
                 what: what.to_owned(),
                 words: format!("{label} {built} built, {stated} stated"),
@@ -265,10 +274,11 @@ pub fn compare(footprint: &FootprintDefinition, stated: &StatedLands) -> Result<
             });
         };
     if let Some(s) = stated.pad {
-        length("pad width", s.width)?;
-        length("pad length", s.length)?;
-        let t = tolerance(s.tolerance)?;
-        let want = sorted(s.width, s.length);
+        let want = sorted(
+            length("pad width", s.width)?,
+            length("pad length", s.length)?,
+        );
+        let (t, tl) = tolerance(s.tolerance)?;
         let mut built: Vec<[f64; 2]> = Vec::new();
         for pad in pads {
             let got = land_size(pad);
@@ -286,39 +296,47 @@ pub fn compare(footprint: &FootprintDefinition, stated: &StatedLands) -> Result<
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        row("pad", "Pad size", words, size_words(want), t, ok);
+        row("pad", "Pad size", words, size_words(want), tl, ok);
     }
     if let Some(s) = stated.exposed_pad {
-        length("exposed pad width", s.width)?;
-        length("exposed pad length", s.length)?;
-        let t = tolerance(s.tolerance)?;
-        let want = sorted(s.width, s.length);
+        let want = sorted(
+            length("exposed pad width", s.width)?,
+            length("exposed pad length", s.length)?,
+        );
+        let (t, tl) = tolerance(s.tolerance)?;
         let (words, ok) = match found.exposed {
             Some(pad) => (size_words(land_size(pad)), same(land_size(pad), want, t)),
             None => ("no exposed pad".to_owned(), false),
         };
-        row("exposed_pad", "Exposed pad", words, size_words(want), t, ok);
+        row(
+            "exposed_pad",
+            "Exposed pad",
+            words,
+            size_words(want),
+            tl,
+            ok,
+        );
     }
     if let Some(s) = stated.pitch {
-        length("pitch", s.value)?;
-        let t = tolerance(s.tolerance)?;
+        let value = length("pitch", s.value)?;
+        let (t, tl) = tolerance(s.tolerance)?;
         let (words, ok) = match pitch(pads) {
-            Some(p) => (mm(p), (p - s.value).abs() <= t),
+            Some(p) => (mm(p), (p - value).abs() <= t),
             None => ("no two lands in a row".to_owned(), false),
         };
-        row("pitch", "Pitch", words, mm(s.value), t, ok);
+        row("pitch", "Pitch", words, mm(value), tl, ok);
     }
     if let Some(s) = stated.row_span {
-        length("row span", s.value)?;
-        let t = tolerance(s.tolerance)?;
+        let value = length("row span", s.value)?;
+        let (t, tl) = tolerance(s.tolerance)?;
         let built = spans(pads);
-        let ok = built.iter().any(|b| (b - s.value).abs() <= t);
+        let ok = built.iter().any(|b| (b - value).abs() <= t);
         let words = if built.is_empty() {
             "no opposite rows".to_owned()
         } else {
             built.iter().map(|b| mm(*b)).collect::<Vec<_>>().join(", ")
         };
-        row("row_span", "Row span", words, mm(s.value), t, ok);
+        row("row_span", "Row span", words, mm(value), tl, ok);
     }
     if let Some(count) = stated.count {
         let n = pads.len();
@@ -327,7 +345,7 @@ pub fn compare(footprint: &FootprintDefinition, stated: &StatedLands) -> Result<
             "Lands",
             n.to_string(),
             count.to_string(),
-            0.0,
+            Length::default(),
             n == count,
         );
     }

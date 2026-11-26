@@ -1125,7 +1125,7 @@ impl Request {
             entry!(
                 CompareLands,
                 "A footprint's lands against the numbers its land pattern states, each value ok or not.",
-                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\". The footprint model has no exposed or thermal pad kind, so the exposed pad is the largest land with at least 4 times the next one's area; `exposed_by` and `exposed_words` say so.",
+                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Lengths are given as the surface takes them: millimetres, or text with a unit such as \"0.5mm\" or \"500um\". Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\". The footprint model has no exposed or thermal pad kind, so the exposed pad is the largest land with at least 4 times the next one's area; `exposed_by` and `exposed_words` say so.",
             ),
             entry!(
                 ValueOnPage,
