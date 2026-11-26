@@ -23,6 +23,7 @@
 mod containers;
 mod diff;
 mod fields;
+mod image;
 mod options;
 mod pinmap;
 mod preview2d;
@@ -103,6 +104,12 @@ pub trait Host {
     fn preview3d(&self, _ui: &mut Ui, _size: egui::Vec2, _handle: &str) -> Option<(egui::Response, String)> {
         None
     }
+    /// The picture a handle names (an attached file, a rendering), as a
+    /// texture with its size in points and the words that name it; `None`
+    /// when the host holds no such picture.
+    fn image(&self, _ui: &Ui, _handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
+        None
+    }
 }
 
 /// How one pin of a `pinmap` is drawn.
@@ -179,7 +186,7 @@ pub struct ItemState {
 }
 
 /// The components this app draws. The rest of the contract's
-/// (`image`, `canvas`, `chart`,
+/// (`canvas`, `chart`,
 /// `drawing`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
@@ -201,6 +208,7 @@ pub const DRAWN: &[&str] = &[
     "preview2d",
     "diff",
     "preview3d",
+    "image",
 ];
 
 pub use sparksmith_items::name_of;
