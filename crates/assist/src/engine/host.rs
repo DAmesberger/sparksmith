@@ -545,6 +545,10 @@ impl Host for AppHost<'_> {
         desk::with(self.desk, |session| session.engine().revision())
     }
 
+    fn touched(&mut self, revision: u64) -> Option<Vec<String>> {
+        desk::with(self.desk, move |session| session.touched_since(revision)).flatten()
+    }
+
     fn stepped(&mut self, run: &Run) {
         if let Err(why) = self.keep(run) {
             self.person

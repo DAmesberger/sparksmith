@@ -777,6 +777,10 @@ fn the_plugin_hears_of_a_document_that_moved_under_it() -> Fallible {
         fn revision(&mut self) -> Option<u64> {
             self.0.revision
         }
+        fn touched(&mut self, revision: u64) -> Option<Vec<String>> {
+            // Since the run's own call left it at 4.
+            (revision == 4).then(|| vec!["/drafts/26".into(), "/drafts/27".into()])
+        }
     }
     let script = Script(|state: &str, event: &Event| match (state, event) {
         ("", _) => vec![call(1, "project.status", json!({}), &[])],
@@ -802,7 +806,7 @@ fn the_plugin_hears_of_a_document_that_moved_under_it() -> Fallible {
                 Event::Start { .. },
                 Event::Changed {
                     revision: 7,
-                    more: true,
+                    more: false,
                     ..
                 },
                 Event::Reply {
@@ -812,6 +816,10 @@ fn the_plugin_hears_of_a_document_that_moved_under_it() -> Fallible {
             ]
         ),
         "{events:?}"
+    );
+    // The plugin is told which objects, so it can mark what rests on them.
+    assert!(
+        matches!(events[1], Event::Changed { touched, .. } if touched == &["/drafts/26", "/drafts/27"])
     );
     Ok(())
 }

@@ -131,6 +131,13 @@ pub trait Host {
     fn checkpoint(&mut self, label: &str) -> Result<(), String>;
     /// The document's revision now, when the host has one.
     fn revision(&mut self) -> Option<u64>;
+    /// What another hand touched since the document was at `revision`:
+    /// each object as its collection's path and its id. `None` when the
+    /// host cannot say; the plugin then hears only that the document moved.
+    fn touched(&mut self, revision: u64) -> Option<Vec<String>> {
+        let _ = revision;
+        None
+    }
     /// A step was taken: `n`, the requests it made and what it cost. For
     /// progress and for the record; the default keeps nothing.
     fn stepped(&mut self, run: &Run) {
@@ -179,10 +186,21 @@ impl Drive<'_> {
             && known != now
         {
             self.revision = Some(now);
+            // The objects, as far as an event lists them; `more` says the
+            // list is not all of it.
+            let (touched, more) = match self.host.touched(known) {
+                Some(mut touched) => {
+                    let more = touched.len() > limits::LIST;
+                    touched.truncate(limits::LIST);
+                    touched.retain(|name| name.len() <= limits::NAME_BYTES);
+                    (touched, more)
+                }
+                None => (Vec::new(), true),
+            };
             self.step(Event::Changed {
                 revision: now,
-                touched: Vec::new(),
-                more: true,
+                touched,
+                more,
             })?;
         }
         self.step(event)

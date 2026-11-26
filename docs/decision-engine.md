@@ -66,7 +66,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 | `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
 | `input` | To an item that stays `open`: one thing the person did in it. `action` (an action's id, or the id of the part that changed), `values` (text: an `ItemAnswer` holding that one change) |
 | `signal` | To `listen`: `name`, `values` (text) |
-| `changed` | The document moved by another hand: `revision`, `touched` ids, `more`. Sent to every run, without a `listen` |
+| `changed` | The document moved by another hand: `revision`; `touched`, each object added, changed or removed as its collection's path and its id (`/drafts/26`), at most 64; `more` when that is not all of them or the host cannot say which. Sent to every run, without a `listen`, before the next event |
 | `child` | To `sub`: `outcome`, `result` (text), `ledger` (handle) |
 | `cancel`, `resume` | Stop; the host restarted |
 
@@ -312,6 +312,8 @@ Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
 **A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on.
 
 **The results** (`bench::results`, `write_results`) are the harness's `results.json`: the counts per decision kind over the `dev` and `held` cases, both splits' totals, the medians per case and per path (the `path` of a run's `done` result), the model as declared, the harness's digest, the module's hash, and the corpus's id with the digest of its case files. `bench::table` prints one line per `train` and `dev` case and only the total of `held`.
+
+**The command** runs a corpus on a configured model: `sparksmith plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR] [--write-results yes]`, with the model options of `design-part`. Each case runs on a project of its own; its run (`run.json`, `record.jsonl`) and its score (`score.json`) are kept under `NEW_DIR/<case id>/`. It prints the table and the results, and with `--write-results yes` writes `results.json` into the harness that ran (a person's own harness in their folder, else the plugin's). Nothing is uploaded.
 
 **The cache** (`bench::ModelCache`, `FolderCache`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
 

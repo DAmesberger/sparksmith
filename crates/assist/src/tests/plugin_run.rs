@@ -777,3 +777,27 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
     }
     Ok(())
 }
+
+#[test]
+fn the_session_says_what_was_touched_since_a_state_it_kept() -> Fallible {
+    use crate::desk::Desk;
+    let config = local_config(131_072)?;
+    let mut session = profiled_session();
+    let grant = caller(&config);
+    // A run's call finds the document at `before`; then it is renamed.
+    let before = session.engine().revision();
+    let renamed = Desk::call(
+        &mut session,
+        &grant,
+        None,
+        "project.rename",
+        json!({"name": "Moved"}),
+    );
+    assert_eq!(renamed["ok"], true, "{renamed}");
+    assert_ne!(session.engine().revision(), before);
+    // The state the call found is kept, so what changed since can be told.
+    assert!(session.touched_since(before).is_some());
+    // A revision the session never answered at is not.
+    assert!(session.touched_since(before + 1000).is_none());
+    Ok(())
+}
