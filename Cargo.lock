@@ -7418,6 +7418,7 @@ dependencies = [
  "sparksmith-generators",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-kicad",
  "sparksmith-parts-contract",
  "sparksmith-solidcraft",
@@ -7716,6 +7717,15 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "sparksmith-items"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

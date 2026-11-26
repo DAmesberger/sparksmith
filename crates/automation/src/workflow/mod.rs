@@ -22,7 +22,8 @@ pub mod ask;
 pub mod control;
 pub mod entries;
 pub mod event;
-pub mod items;
+/// Items a plugin shows: the `sparksmith-items` crate.
+pub use sparksmith_items as items;
 pub mod load;
 pub mod offer;
 pub mod plugin;
@@ -55,7 +56,7 @@ pub fn valid_profile_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
-const MAX_TITLE: usize = 60;
+use sparksmith_items::MAX_TITLE;
 const MAX_SUMMARY: usize = 200;
 const MAX_TEXT: usize = 400;
 const MIN_INTENTS: usize = 3;
@@ -549,30 +550,10 @@ pub struct Step {
     pub actions: Vec<ResultAction>,
 }
 
-/// A refusal of a workflow file: where, and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Problem {
-    /// The field, as a JSON pointer into `workflow.json` (`/steps/3/call`).
-    pub at: String,
-    pub message: String,
-}
-
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.at.is_empty() {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "{}: {}", self.at, self.message)
-        }
-    }
-}
-
-fn problem(at: impl Into<String>, message: impl Into<String>) -> Problem {
-    Problem {
-        at: at.into(),
-        message: message.into(),
-    }
-}
+/// A refusal of a workflow file: where (a JSON pointer into
+/// `workflow.json`), and why.
+pub use sparksmith_items::Problem;
+use sparksmith_items::{problem, text_rule};
 
 /// A pointer a step uses: into the inputs, an earlier step's result, or
 /// the item of `each`.
@@ -1764,12 +1745,6 @@ fn entry_rule(out: &mut Vec<Problem>, at: &str, name: &str) {
             at,
             format!("{name:?} is not an entry name such as library.generators"),
         ));
-    }
-}
-
-fn text_rule(out: &mut Vec<Problem>, at: &str, text: &str, max: usize) {
-    if text.trim().is_empty() || text.len() > max {
-        out.push(problem(at, format!("give 1 to {max} bytes of text")));
     }
 }
 

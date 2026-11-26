@@ -29,7 +29,7 @@ Slice E0 of the [design](design/decision-engine.md). This is what the slices aft
 | A contribution | `plugin::{Contribution, ContributionKind}` | `crates/automation/src/workflow/plugin.rs` | `Workflow::check` |
 | `harness.json`, `policies.json`, `results.json` | `plugin::{HarnessFile, Policies, Results}` | same | each type's `parse` |
 | Which harness a model gets; whether it is tuned | `plugin::{select, Selected, standing, Standing, harness_digest}` | same | tests there |
-| An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/automation/src/workflow/items.rs` | `ItemLayout::check`, `Drawing::check` |
+| An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/items/src/lib.rs` (`sparksmith-items`, re-exported as `workflow::items`) | `ItemLayout::check`, `Drawing::check` |
 | A worked module and a driver | the spike, on these types | `spikes/decision-engine/` | its ten scenarios |
 
 `step.rs` is behind the ABI crate's feature `step`, which a harness plugin and its host turn on and a generator module leaves off. That keeps the shipped generator modules the bytes they are: without the feature gate the same 20 modules build about 3.3 KB smaller each, and `cargo xtask generators check` refuses them.
