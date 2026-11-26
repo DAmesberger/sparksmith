@@ -179,9 +179,11 @@ pub struct MatchParams {
     /// Its terminal count.
     #[serde(default)]
     pub terminals: Option<usize>,
-    /// Its pitch, mm: the least distance between two land centres.
+    /// Its pitch: the least distance between two land centres. A length
+    /// as the surface takes one: millimetres, or text with a unit
+    /// (`"0.5mm"`, `"500um"`).
     #[serde(default)]
-    pub pitch: Option<f64>,
+    pub pitch: Option<sparksmith_core::units::Length>,
     /// A package name it should carry (`SOT-23-5`).
     #[serde(default)]
     pub package: Option<String>,
@@ -451,10 +453,8 @@ impl Session {
         {
             named("a package, part number or prefix", text)?;
         }
-        if params
-            .pitch
-            .is_some_and(|p| !(p.is_finite() && p > 0.0 && p < 1e3))
-        {
+        let pitch = params.pitch.map(|p| p.0.to_mm_f64());
+        if pitch.is_some_and(|p| !(p > 0.0 && p < 1e3)) {
             return Err(refused(
                 "kicad.match",
                 "give the pitch as a positive length below 1000 mm".into(),
@@ -464,7 +464,7 @@ impl Session {
             pads: params.lands.as_deref(),
             prefix: params.prefix.as_deref(),
             terminals: params.terminals,
-            pitch_mm: params.pitch,
+            pitch_mm: pitch,
             package: params.package.as_deref(),
             mpn: params.part_number.as_deref(),
         };

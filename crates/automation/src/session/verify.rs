@@ -60,11 +60,32 @@ pub struct ValueOnPageParams {
     pub document: Option<String>,
     /// The page it is cited to, 1-based.
     pub page: u32,
-    /// The value, as a number.
-    pub value: f64,
+    /// The value: a number, or the number as text (`"1.68"`, `"1,68"`),
+    /// since a plugin's wire carries integers and text only.
+    pub value: GivenValue,
     /// Its unit as printed (`mm`, `V`), when the match should name it.
     #[serde(default)]
     pub unit: Option<String>,
+}
+
+/// A value given to `library.value_on_page`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum GivenValue {
+    Number(f64),
+    Text(String),
+}
+
+impl GivenValue {
+    /// The number, a decimal comma read as a point.
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(v) => Some(*v),
+            Self::Text(t) if t.len() <= MAX_NAME => t.trim().replace(',', ".").parse::<f64>().ok(),
+            Self::Text(_) => None,
+        }
+        .filter(|v| v.is_finite())
+    }
 }
 
 /// How a value was found printed.
@@ -355,12 +376,12 @@ impl Session {
 
     /// `library.value_on_page`.
     pub(super) fn value_on_page(&mut self, params: ValueOnPageParams) -> Result<Value> {
-        if !params.value.is_finite() {
+        let Some(value) = params.value.number() else {
             return Err(refused(
                 "library.value_on_page",
-                "give the value as a number".into(),
+                "give the value as a number, or as its digits in text".into(),
             ));
-        }
+        };
         if params
             .unit
             .as_ref()
@@ -380,7 +401,7 @@ impl Session {
         };
         let unit = params.unit.as_deref();
         let on_page = |text: &str| unit.is_some_and(|u| unit_printed(text, u));
-        let hits = printed(text, params.value, unit);
+        let hits = printed(text, value, unit);
         let unit_on_page = on_page(text);
         let found = holds(&hits, unit, unit_on_page);
         let page_chars = text.chars().filter(|c| !c.is_whitespace()).count();
@@ -405,7 +426,7 @@ impl Session {
             pages
                 .iter()
                 .filter(|(n, _)| *n != params.page)
-                .filter(|(_, t)| holds(&printed(t, params.value, unit), unit, on_page(t)))
+                .filter(|(_, t)| holds(&printed(t, value, unit), unit, on_page(t)))
                 .map(|(n, _)| *n)
                 .take(MAX_ELSEWHERE)
                 .collect()

@@ -2163,7 +2163,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "a25fd1536f4ff6da",
+      "schema_digest": "c901aa2b5fcae4eb",
       "examples": []
     }
   },
@@ -2578,7 +2578,7 @@
       "module": "generators",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "1b208abef0481581",
+      "schema_digest": "11152c97b1c55cc3",
       "examples": []
     }
   },
@@ -3082,7 +3082,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "74c773c9a4801678",
+      "schema_digest": "89ffe1277003338b",
       "examples": []
     }
   },
