@@ -9,12 +9,14 @@ use egui::{Painter, Rect, Stroke};
 use sparksmith_core::Engine;
 use sparksmith_core::ids::DefinitionId;
 use sparksmith_core::library::Definition;
-use sparksmith_ui::items::{Host, PinLook};
+use sparksmith_ui::items::{Host, LedgerRow, PinLook};
 use sparksmith_ui::theme::Tokens;
 
-/// The window's items host over the open document.
+/// The window's items host over the open document, with the run's
+/// recorded decisions for `ledger`.
 pub struct AppItemsHost<'a> {
     pub engine: &'a Engine,
+    pub ledger: &'a [LedgerRow],
 }
 
 /// The draft a handle names: `draft:26`.
@@ -58,6 +60,10 @@ impl AppItemsHost<'_> {
 }
 
 impl Host for AppItemsHost<'_> {
+    fn ledger(&self) -> Vec<LedgerRow> {
+        self.ledger.to_vec()
+    }
+
     fn pinmap(
         &self,
         painter: &Painter,

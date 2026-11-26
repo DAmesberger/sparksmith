@@ -119,7 +119,10 @@ fn drafted() -> Fallible<(Engine, String)> {
 #[test]
 fn a_pinmap_paints_the_package_and_a_pin_answers_its_row() -> Fallible {
     let (engine, handle) = drafted()?;
-    let host = AppItemsHost { engine: &engine };
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
     let layout = layout(json!([{"part": "pinmap", "id": "map", "at": "/package",
         "rows_at": "/rows", "key": "number"}]))?;
     let data = json!({"package": handle, "rows": [
