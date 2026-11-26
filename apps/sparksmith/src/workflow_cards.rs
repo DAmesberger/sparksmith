@@ -213,12 +213,6 @@ pub(crate) struct WorkflowCards {
 }
 
 impl WorkflowCards {
-    /// The conversation's folder: documents are copied, and plugin runs
-    /// kept, in it.
-    pub(crate) fn folder(&self) -> Option<&std::path::Path> {
-        self.folder.as_deref()
-    }
-
     /// Cards over `listed` workflows, documents copied into `folder`.
     #[cfg(test)]
     pub(crate) fn with(listed: Vec<Listed>, folder: Option<PathBuf>) -> Self {

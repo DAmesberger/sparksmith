@@ -176,6 +176,16 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
             1,
             "drawn in one place"
         );
+        // Esc puts it back in the chat, as it closes the other panes;
+        // Larger opens it again.
+        ax.key(egui::Key::Escape);
+        ax.settle();
+        assert!(
+            ax.app.assistant.blocks.larger.is_none(),
+            "Esc: back in the chat"
+        );
+        ax.button(&format!("Open {QUESTION} larger"))?;
+        ax.settle();
         // The second generator, chosen there.
         ax.click(Role::RadioButton, "Gull-wing (SOIC, SOP)")?;
         ax.settle();
@@ -249,6 +259,12 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         let kept = block(&ax)
             .and_then(|b| b.folder.clone())
             .ok_or("the run was kept")?;
+        // Kept in the app's own folder, never the project's: the record
+        // holds the model's replies.
+        assert!(
+            kept.starts_with(ax.dir.path().join("config").join("runs")),
+            "{kept:?}"
+        );
         let again = RunBlock::from_folder(&kept)?;
         assert_eq!(again.summary(), Some(summary.as_str()));
         assert_eq!(

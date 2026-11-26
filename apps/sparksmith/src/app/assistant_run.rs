@@ -36,6 +36,8 @@ const PER_FRAME: usize = 64;
 const RESULT_CHARS: usize = 4_000;
 /// How a plugin run's id starts: its block's key follows.
 const PLUGIN_RUN: &str = "plugin:";
+/// Where plugin runs are kept, in the app's config folder.
+const RUNS_FOLDER: &str = "runs";
 
 fn plugin_run_id(key: u64) -> String {
     format!("{PLUGIN_RUN}{key}")
@@ -217,7 +219,7 @@ impl App {
 
     /// Start the plugin of `loaded` (a workflow with a module of its own) on
     /// the engine's host loop: one block in the chat, kept in a folder of
-    /// the conversation's.
+    /// the app's own ([`RUNS_FOLDER`]).
     fn start_plugin(
         &mut self,
         loaded: sparksmith_assist::workflow::Loaded,
@@ -229,10 +231,16 @@ impl App {
     ) -> Result<worker::RunJob, String> {
         let title = loaded.workflow.title.clone();
         let key = self.assistant.blocks.add(RunBlock::new(&title));
-        let folder = self
-            .workflow_cards
-            .folder()
-            .map(|folder| folder.join("runs").join(format!("run-{key}")));
+        // In the app's own folder, never the project's: a record holds
+        // the model's replies.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let folder = self.settings_window.ai.config_dir().map(|config| {
+            config
+                .join(RUNS_FOLDER)
+                .join(format!("run-{started}-{key}"))
+        });
         let mut job = plugin_worker::start_plugin_run(
             PluginStart {
                 loaded,
@@ -381,6 +389,19 @@ impl App {
             note.push_str(&format!(" Its result: {result}"));
         }
         self.assistant.notes.push(note);
+    }
+
+    /// Esc puts an item open larger back in the chat, as it closes a
+    /// dialog (`kit::dialog::keyboard`); a field being typed in keeps its
+    /// own Esc. Taken before any canvas sees it.
+    pub(super) fn larger_keys(&mut self, ctx: &egui::Context) {
+        if self.assistant.blocks.larger.is_some()
+            && !ctx.text_edit_focused()
+            && crate::kit::dialog::keyboard(ctx, false)
+                == Some(crate::kit::dialog::DialogAction::Cancel)
+        {
+            self.assistant.blocks.larger = None;
+        }
     }
 
     /// What the person did in the run blocks: answers and Stop reach the
