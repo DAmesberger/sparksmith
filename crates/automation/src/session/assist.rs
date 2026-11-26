@@ -380,6 +380,38 @@ impl Session {
         }
     }
 
+    /// Every page's text of an attached document (`asked`, or the one
+    /// attached), by page number, with its title: what a verifier reads.
+    pub(super) fn document_pages(
+        &mut self,
+        asked: Option<&str>,
+    ) -> Result<(String, Vec<(u32, String)>)> {
+        let title = self.document_title(bounded(asked)?)?;
+        let documents =
+            self.assist.documents.as_mut().ok_or_else(|| {
+                refused("assist.no_documents", "no documents are attached".into())
+            })?;
+        let text = documents
+            .text(&title, &[])
+            .map_err(|why| refused("assist.document", why))?;
+        let mut pages: Vec<(u32, String)> = Vec::new();
+        for line in text.lines() {
+            let marked = line
+                .strip_prefix("=== page ")
+                .and_then(|rest| rest.strip_suffix(" ==="))
+                .and_then(|n| n.trim().parse::<u32>().ok());
+            match (marked, pages.last_mut()) {
+                (Some(n), _) => pages.push((n, String::new())),
+                (None, Some((_, page))) => {
+                    page.push_str(line);
+                    page.push('\n');
+                }
+                (None, None) => {}
+            }
+        }
+        Ok((title, pages))
+    }
+
     pub(super) fn document_text(&mut self, params: DocumentTextParams) -> Result<Value> {
         let title = self.document_title(bounded(params.document.as_deref())?)?;
         let pages = match params.pages.as_deref() {
