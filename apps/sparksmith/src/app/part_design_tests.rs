@@ -17,7 +17,9 @@ use std::path::Path;
 
 /// A three-page datasheet: the pin table, the drawing with the package's
 /// code and its land pattern, the ordering table (as the plugin's own tests
-/// write it).
+/// write it). The drawing prints a lead width of 0.5 mm, so
+/// the model's wrong pitch (it reads that width) stands on its page and
+/// only the made lands give it away.
 fn datasheet(dir: &Path) -> Fallible<std::path::PathBuf> {
     let path = dir.join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
@@ -26,7 +28,7 @@ fn datasheet(dir: &Path) -> Fallible<std::path::PathBuf> {
         sparksmith_assist::fixtures::text_pdf(&[
             &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
             &words(
-                "PACKAGE OUTLINE SOT-23 6 LEADS 0.95 MM PITCH",
+                "PACKAGE OUTLINE SOT-23 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(
@@ -61,7 +63,8 @@ fn started() -> Fallible<Ax> {
                 "package",
                 json!({"code": "SOT-23", "terminals": 0, "pitch": "0.95mm"}),
             ),
-            // A wrong pitch off the land pattern, then the right one.
+            // A wrong pitch off the land pattern (the lead width the page
+            // prints), then the right one.
             values(0.5),
             values(0.95),
             text("The package is made."),
