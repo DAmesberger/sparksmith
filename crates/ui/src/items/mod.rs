@@ -22,6 +22,7 @@
 //! name before anything is shown ([`supported`]).
 mod containers;
 mod diff;
+mod drawing;
 mod fields;
 mod image;
 mod options;
@@ -188,9 +189,8 @@ pub struct ItemState {
     focused: bool,
 }
 
-/// The components this app draws. The rest of the contract's
-/// (`canvas`, `chart`,
-/// `drawing`: slice E5) are refused by name.
+/// The components this app draws. The rest of the contract's (`canvas`,
+/// `chart`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
     "row",
@@ -212,6 +212,7 @@ pub const DRAWN: &[&str] = &[
     "diff",
     "preview3d",
     "image",
+    "drawing",
 ];
 
 pub use sparksmith_items::name_of;

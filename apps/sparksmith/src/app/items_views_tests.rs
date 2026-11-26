@@ -564,3 +564,85 @@ fn a_3d_preview_shows_a_drafts_body() -> Fallible {
     );
     Ok(())
 }
+
+/// `drawing`: typed shapes in the theme's roles, fitted to the room; a
+/// click on a shape with an id, then an arrow, chooses shapes, and the
+/// answer names the last; a drawing out of bounds says why. Both themes
+/// (pictures item-drawing-*).
+#[test]
+fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
+    let layout = layout(json!([{"part": "drawing", "id": "loop", "at": "/drawing"},
+        {"part": "drawing", "id": "bad", "at": "/bad"}]))?;
+    let data = json!({
+        "drawing": {"width": 1000, "height": 500, "shapes": [
+            {"draw": {"path": {"points": [[100, 100], [400, 100], [400, 400], [100, 400]], "closed": true, "filled": true}}, "role": "first", "id": "input"},
+            {"draw": {"label": {"at": [120, 420], "text": "Input capacitor"}}, "role": "ink", "id": "input"},
+            {"draw": {"circle": {"centre": [700, 250], "radius": 120, "filled": true}}, "role": "second", "id": "switch"},
+            {"draw": {"line": {"from": [400, 250], "to": [580, 250]}}, "role": "muted"},
+            {"draw": {"arc": {"centre": [700, 250], "radius": 180, "start": 0, "sweep": 180000}}, "role": "warn"},
+            {"draw": {"path": {"points": [[50, 50], [200, 30], [350, 60], [500, 20], [650, 70], [950, 40]], "closed": false, "filled": false}}, "role": "accent"}]},
+        "bad": {"width": 10, "height": 10, "shapes": [{"draw": {"circle": {"centre": [0, 0], "radius": 0, "filled": false}}, "role": "ink"}]}});
+    let engine = Engine::demo()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
+    let item = Item {
+        id: egui::Id::unique("drawing"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(Role::Group, "Drawing, 6 shapes")?;
+        assert!(
+            views.texts.iter().any(|t| t == "Input capacitor"),
+            "{:?}",
+            views.texts
+        );
+        assert!(
+            views
+                .texts
+                .iter()
+                .any(|t| t.starts_with("The drawing cannot be shown: shape 0")),
+            "{:?}",
+            views.texts
+        );
+        let input = views.find(Role::RadioButton, "input")?;
+        views.frame(click(input.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loop"),
+            Some(&vec!["input".to_owned()])
+        );
+        views.frame(key(Key::ArrowRight), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loop"),
+            Some(&vec!["switch".to_owned()])
+        );
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(Role::Group, "Drawing, 6 shapes, switch chosen")?;
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-drawing-dark"
+            } else {
+                "item-drawing-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
