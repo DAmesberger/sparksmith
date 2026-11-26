@@ -457,3 +457,58 @@ fn the_model_tests_boards_build_through_the_entries_as_imported() -> Fallible {
     }
     Ok(())
 }
+
+/// The live demo's input (TLV757P): the model gave the package as
+/// "SOT-23 (DBV)" with five terminals on 0.95 mm. The vendor code in
+/// brackets and the family name without its pin-count suffix still name
+/// the SOT-23-5 preset, which is the one that fits.
+#[test]
+fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23 (DBV)".into()),
+        terminals: Some(5),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    let fitting: Vec<&str> = rows
+        .iter()
+        .filter(|r| r["fits"] == true)
+        .filter_map(|r| r["preset"].as_str())
+        .collect();
+    assert!(fitting.contains(&"tabbed-sot-23-5"), "{matched}");
+    match fitting.as_slice() {
+        [one] => assert_eq!(
+            matched["chosen"].as_str().map(|c| c.ends_with(one)),
+            Some(true),
+            "{matched}"
+        ),
+        _ => assert!(
+            matched["chosen"].is_null() && matched["unchosen"].is_string(),
+            "several fit: none is picked silently: {matched}"
+        ),
+    }
+    // A code that names no preset decides nothing: the terminals and the
+    // pitch still find it.
+    let unknown = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("XQZ-77".into()),
+        terminals: Some(5),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let row = unknown["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .find(|r| r["preset"] == "tabbed-sot-23-5")
+        .ok_or("the SOT-23-5 row")?;
+    assert_eq!(row["fits"], true, "{row}");
+    assert!(
+        row["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("decides nothing")),
+        "{row}"
+    );
+    Ok(())
+}
