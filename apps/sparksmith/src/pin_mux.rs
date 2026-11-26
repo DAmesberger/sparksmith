@@ -21,8 +21,8 @@
 //! only from declared resource roles, never from matching names. State
 //! lives in egui memory, so no shared editor struct changes. [`reveal`]
 //! opens the panel at a pin (Issues locate of `config.*` rows).
-mod model;
-mod package;
+pub(crate) mod model;
+pub(crate) mod package;
 
 use crate::kit::{self, LIST_MAX_ROWS, severity::Level, severity_glyph};
 use crate::refusal::{self, Origin};

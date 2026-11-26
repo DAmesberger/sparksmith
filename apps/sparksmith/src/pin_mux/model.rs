@@ -88,6 +88,30 @@ pub struct PadView {
     pub terminal: Option<TerminalId>,
 }
 
+impl PadView {
+    /// A footprint's pad as the package view draws it, seen from the top;
+    /// `terminal` is what its binding joins it to.
+    pub fn of(pad: &sparksmith_core::library::Pad, terminal: Option<TerminalId>) -> Self {
+        let extent = pad.shape.extent();
+        let (sin, cos) = pad.rotation_deg().to_radians().sin_cos();
+        let size = [
+            (extent[0] * cos).abs() + (extent[1] * sin).abs(),
+            (extent[0] * sin).abs() + (extent[1] * cos).abs(),
+        ];
+        Self {
+            number: pad.number.clone(),
+            center: pad.position(),
+            size,
+            round: matches!(
+                pad.shape,
+                sparksmith_core::library::PadShape::Circle { .. }
+                    | sparksmith_core::library::PadShape::Oblong { .. }
+            ),
+            terminal,
+        }
+    }
+}
+
 /// Everything the panel shows that does not depend on staged edits.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Model {
@@ -194,25 +218,11 @@ pub fn build(project: &Project, instance: &ComponentInstance) -> Result<Model> {
             .pads
             .iter()
             .map(|pad| {
-                let extent = pad.shape.extent();
-                let (sin, cos) = pad.rotation_deg().to_radians().sin_cos();
-                let size = [
-                    (extent[0] * cos).abs() + (extent[1] * sin).abs(),
-                    (extent[0] * sin).abs() + (extent[1] * cos).abs(),
-                ];
-                PadView {
-                    number: pad.number.clone(),
-                    center: pad.position(),
-                    size,
-                    round: matches!(
-                        pad.shape,
-                        sparksmith_core::library::PadShape::Circle { .. }
-                            | sparksmith_core::library::PadShape::Oblong { .. }
-                    ),
-                    terminal: pad
-                        .terminal
+                PadView::of(
+                    pad,
+                    pad.terminal
                         .and_then(|pt| physical.binding.definition.terminal_of(pt)),
-                }
+                )
             })
             .collect()
     });
