@@ -75,13 +75,25 @@ const MAX_TEXT: usize = 64;
 /// row's part number and pinned component by its index (a list of an
 /// optional field would leave the rows without one out and misalign).
 const HITS: usize = 3;
-const HIT_POINTERS: [&str; 6] = [
+const HIT_POINTERS: [&str; 18] = [
     "/result/results/0/entry/mpn",
     "/result/results/1/entry/mpn",
     "/result/results/2/entry/mpn",
     "/result/results/0/entry/implements",
     "/result/results/1/entry/implements",
     "/result/results/2/entry/implements",
+    "/result/results/0/entry/source/library",
+    "/result/results/1/entry/source/library",
+    "/result/results/2/entry/source/library",
+    "/result/results/0/entry/source/online",
+    "/result/results/1/entry/source/online",
+    "/result/results/2/entry/source/online",
+    "/result/results/0/entry/source_lineage",
+    "/result/results/1/entry/source_lineage",
+    "/result/results/2/entry/source_lineage",
+    "/result/results/0/entry/revision",
+    "/result/results/1/entry/revision",
+    "/result/results/2/entry/revision",
 ];
 /// Designator prefixes of chip passives: one group row.
 const PASSIVES: &[&str] = &["R", "C", "L", "FB"];
@@ -169,6 +181,14 @@ pub struct Part {
     pub known: String,
     pub library_id: u64,
     pub library_revision: u64,
+    /// A folder's or the online library's Part that carries the part
+    /// number, while it is brought into the project: its library, its own
+    /// lineage and revision.
+    pub found_in: String,
+    pub found_lineage: String,
+    pub found_revision: u64,
+    /// Why such a Part could not be brought in, when it could not.
+    pub fetch_note: String,
     /// The preset it is made with (`generator/preset`).
     pub preset: String,
     pub fits: Vec<String>,
@@ -311,25 +331,47 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 },
             )
         }
-        "lookup" => {
+        "lookup" | "relookup" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Search {
                 query: String,
                 limit: u32,
             }
-            // The open project's own Parts only: a part placed from the
-            // library must be one the build can copy.
+            // Every library the person has (the project's, the folders, the
+            // online library), as the part plugin's step 0 searches; after a
+            // folder's part is brought in, the project's own Parts.
+            let mpn = this.map(|p| p.mpn.as_str()).unwrap_or_default();
             call(
                 "library.search",
                 json(&Search {
-                    query: format!(
-                        "src:project kind:part {}",
-                        this.map(|p| p.mpn.as_str()).unwrap_or_default()
-                    ),
+                    query: if entry.what == "relookup" {
+                        format!("src:project kind:part {mpn}")
+                    } else {
+                        mpn.to_string()
+                    },
                     limit: HITS as u32,
                 }),
                 &HIT_POINTERS,
+            )
+        }
+        "fetch" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Fetch<'a> {
+                library: &'a str,
+                lineage: &'a str,
+                revision: u64,
+            }
+            let p = this;
+            call(
+                "library.import_from_folder",
+                json(&Fetch {
+                    library: p.map(|p| p.found_in.as_str()).unwrap_or_default(),
+                    lineage: p.map(|p| p.found_lineage.as_str()).unwrap_or_default(),
+                    revision: p.map_or(0, |p| p.found_revision),
+                }),
+                &[],
             )
         }
         "match" | "recheck" => {
@@ -585,8 +627,13 @@ fn parts_data(state: &State) -> String {
             note
         } else {
             format!(
-                "{} is in a library folder, not this project's library; {note}",
-                p.known
+                "{} is in a library but could not be brought in ({}); {note}",
+                p.known,
+                if p.fetch_note.is_empty() {
+                    "no revision to copy"
+                } else {
+                    p.fetch_note.as_str()
+                }
             )
         };
         rows.push(Row {
@@ -1128,6 +1175,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 known: String::new(),
                                 library_id: 0,
                                 library_revision: 0,
+                                found_in: String::new(),
+                                found_lineage: String::new(),
+                                found_revision: 0,
+                                fetch_note: String::new(),
                                 preset: String::new(),
                                 fits: Vec::new(),
                                 code: String::new(),
@@ -1149,7 +1200,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         .collect();
                     next_part(&mut state, 0)
                 }
-                ("lookup", refusal) => {
+                (what @ ("lookup" | "relookup"), refusal) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Hits {
@@ -1165,6 +1216,30 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         i1: Option<Pinned>,
                         #[serde(rename = "/result/results/2/entry/implements", default)]
                         i2: Option<Pinned>,
+                        #[serde(rename = "/result/results/0/entry/source/library", default)]
+                        l0: Option<String>,
+                        #[serde(rename = "/result/results/1/entry/source/library", default)]
+                        l1: Option<String>,
+                        #[serde(rename = "/result/results/2/entry/source/library", default)]
+                        l2: Option<String>,
+                        #[serde(rename = "/result/results/0/entry/source/online", default)]
+                        o0: Option<String>,
+                        #[serde(rename = "/result/results/1/entry/source/online", default)]
+                        o1: Option<String>,
+                        #[serde(rename = "/result/results/2/entry/source/online", default)]
+                        o2: Option<String>,
+                        #[serde(rename = "/result/results/0/entry/source_lineage", default)]
+                        s0: Option<String>,
+                        #[serde(rename = "/result/results/1/entry/source_lineage", default)]
+                        s1: Option<String>,
+                        #[serde(rename = "/result/results/2/entry/source_lineage", default)]
+                        s2: Option<String>,
+                        #[serde(rename = "/result/results/0/entry/revision", default)]
+                        r0: Option<u64>,
+                        #[serde(rename = "/result/results/1/entry/revision", default)]
+                        r1: Option<u64>,
+                        #[serde(rename = "/result/results/2/entry/revision", default)]
+                        r2: Option<u64>,
                     }
                     #[derive(Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1172,25 +1247,77 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         id: u64,
                         revision: u64,
                     }
-                    let hits: Hits = match refusal {
+                    /// One search row, by its index.
+                    struct Row {
+                        mpn: Option<String>,
+                        pinned: Option<Pinned>,
+                        /// A folder's or the online library's id; none for
+                        /// the project's.
+                        library: Option<String>,
+                        lineage: Option<String>,
+                        revision: Option<u64>,
+                    }
+                    let h: Hits = match refusal {
                         None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
                         Some(_) => Hits::default(),
                     };
+                    let rows = [
+                        Row {
+                            mpn: h.m0,
+                            pinned: h.i0,
+                            library: h.l0.or(h.o0),
+                            lineage: h.s0,
+                            revision: h.r0,
+                        },
+                        Row {
+                            mpn: h.m1,
+                            pinned: h.i1,
+                            library: h.l1.or(h.o1),
+                            lineage: h.s1,
+                            revision: h.r1,
+                        },
+                        Row {
+                            mpn: h.m2,
+                            pinned: h.i2,
+                            library: h.l2.or(h.o2),
+                            lineage: h.s2,
+                            revision: h.r2,
+                        },
+                    ];
                     let k = position(&state, entry.part);
                     let mut requests = Vec::new();
+                    let mut fetch = false;
                     if let Some(p) = state.parts.get_mut(k) {
-                        // Each row by its index: a row's part number and
-                        // the component revision its Part pins.
-                        let rows = [(hits.m0, hits.i0), (hits.m1, hits.i1), (hits.m2, hits.i2)];
-                        let found = rows.into_iter().find(|(m, _)| {
-                            m.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&p.mpn))
-                        });
-                        if let Some((mpn, pinned)) = found {
-                            p.known = clip(mpn.as_deref().unwrap_or_default());
-                            if let Some(pinned) = pinned {
-                                p.standing = Standing::Library;
-                                p.library_id = pinned.id;
-                                p.library_revision = pinned.revision;
+                        // The project's own Part first; else a folder's or
+                        // the online library's, which is brought in.
+                        let mut matching: Vec<Row> = rows
+                            .into_iter()
+                            .filter(|r| {
+                                r.mpn
+                                    .as_deref()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(&p.mpn))
+                            })
+                            .collect();
+                        matching.sort_by_key(|r| r.library.is_some());
+                        if let Some(row) = matching.into_iter().next() {
+                            p.known = clip(row.mpn.as_deref().unwrap_or_default());
+                            match (row.library, row.pinned) {
+                                (None, Some(pinned)) => {
+                                    p.standing = Standing::Library;
+                                    p.library_id = pinned.id;
+                                    p.library_revision = pinned.revision;
+                                }
+                                (Some(library), _) if what == "lookup" => {
+                                    if let (Some(lineage), Some(revision)) =
+                                        (row.lineage, row.revision)
+                                    {
+                                        p.found_in = clip_to(&library, limits::NAME_BYTES);
+                                        p.found_lineage = clip_to(&lineage, limits::NAME_BYTES);
+                                        p.found_revision = revision;
+                                        fetch = true;
+                                    }
+                                }
+                                _ => {}
                             }
                             requests.push(Request::Record {
                                 decisions: vec![decision(
@@ -1209,7 +1336,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             });
                         }
                     }
-                    if state
+                    if fetch {
+                        requests.extend(ask(&mut state, "fetch", entry.part, Phase::Deciding));
+                    } else if state
                         .parts
                         .get(k)
                         .is_some_and(|p| p.standing == Standing::Library)
@@ -1219,6 +1348,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         requests.extend(ask(&mut state, "match", entry.part, Phase::Deciding));
                     }
                     requests
+                }
+                ("fetch", refusal) => {
+                    // Brought in: the project's own Part now carries it.
+                    // Refused: made from the file, and the parts item says
+                    // why.
+                    let k = position(&state, entry.part);
+                    if let Some(p) = state.parts.get_mut(k) {
+                        if let Some(refusal) = &refusal {
+                            p.fetch_note = clip_to(&refusal.message, 160);
+                        }
+                        p.found_in.clear();
+                        p.found_lineage.clear();
+                    }
+                    if refusal.is_none() {
+                        ask(&mut state, "relookup", entry.part, Phase::Deciding)
+                    } else {
+                        ask(&mut state, "match", entry.part, Phase::Deciding)
+                    }
                 }
                 (what @ ("match" | "recheck"), refusal) => {
                     #[derive(Default, Deserialize)]
@@ -1487,6 +1634,10 @@ mod tests {
             known: String::new(),
             library_id: 0,
             library_revision: 0,
+            found_in: String::new(),
+            found_lineage: String::new(),
+            found_revision: 0,
+            fetch_note: String::new(),
             preset: "chip/chip-0603".into(),
             fits: Vec::new(),
             code: String::new(),
@@ -1498,5 +1649,142 @@ mod tests {
             ..part
         };
         assert!(!passive(&open));
+    }
+
+    use sparksmith_generator_sdk::step::wire::Host;
+
+    fn start() -> Result<(State, Vec<Request>), String> {
+        step(
+            None,
+            Event::Start {
+                inputs: r#"{"project":{"title":"demo"}}"#.into(),
+                policies: "{}".into(),
+                host: Host {
+                    window: true,
+                    vision: false,
+                },
+                via: String::new(),
+            },
+        )
+    }
+
+    fn reply(state: State, id: u32, view: &str) -> Result<(State, Vec<Request>), String> {
+        step(
+            Some(state),
+            Event::Reply {
+                id,
+                handle: "blob:1".into(),
+                view: view.into(),
+                cut: false,
+                revision: None,
+                refusal: None,
+            },
+        )
+    }
+
+    /// The one call among `requests`: its id, entry and parameters.
+    fn called(requests: &[Request]) -> Option<(u32, String, String)> {
+        requests.iter().find_map(|r| match r {
+            Request::Call {
+                id, entry, params, ..
+            } => Some((*id, entry.clone(), params.clone())),
+            _ => None,
+        })
+    }
+
+    /// A part number found in a library folder (or the online library) is
+    /// brought into the project, then found among the project's own Parts
+    /// and placed as that part: one lookup over every library.
+    #[test]
+    fn a_folder_s_part_is_brought_in_and_placed_as_that_part() -> Result<(), String> {
+        let (state, requests) = start()?;
+        let (id, entry, _) = called(&requests).ok_or("a read")?;
+        assert_eq!(entry, "kicad.read");
+        let (state, requests) = reply(
+            state,
+            id,
+            r#"{"/handle":"kicad-1","/parts/*/index":[0],"/parts/*/prefix":["U"],"/parts/*/value":["Regulator"],"/parts/*/part_number":["EXR-6DBVR"],"/parts/*/uses":[["U1"]]}"#,
+        )?;
+        let (id, entry, params) = called(&requests).ok_or("a lookup")?;
+        assert_eq!(entry, "library.search");
+        // Every library: the plain part number, as part design's step 0.
+        assert!(params.contains(r#""query":"EXR-6DBVR""#), "{params}");
+        let (state, requests) = reply(
+            state,
+            id,
+            r#"{"/result/results/0/entry/mpn":"EXR-6DBVR","/result/results/0/entry/source/library":"000000000000000000000000000000a2","/result/results/0/entry/source_lineage":"000000000000000000000000000000b7","/result/results/0/entry/revision":2}"#,
+        )?;
+        let (id, entry, params) = called(&requests).ok_or("a fetch")?;
+        assert_eq!(entry, "library.import_from_folder");
+        assert!(params.contains(r#""revision":2"#), "{params}");
+        let (state, requests) = reply(state, id, "")?;
+        let (id, entry, params) = called(&requests).ok_or("a second lookup")?;
+        assert_eq!(entry, "library.search");
+        assert!(
+            params.contains("src:project kind:part EXR-6DBVR"),
+            "{params}"
+        );
+        let (state, _) = reply(
+            state,
+            id,
+            r#"{"/result/results/0/entry/mpn":"EXR-6DBVR","/result/results/0/entry/implements":{"id":41,"revision":1}}"#,
+        )?;
+        let part = state.parts.first().ok_or("the part")?;
+        assert_eq!(part.standing, Standing::Library);
+        assert_eq!((part.library_id, part.library_revision), (41, 1));
+        Ok(())
+    }
+
+    /// A part number the model names a package for, whose lands one preset
+    /// of that package fits, is made with it, unverified until the copper.
+    #[test]
+    fn a_named_package_that_fits_is_taken_unverified() -> Result<(), String> {
+        let (state, requests) = start()?;
+        let (id, _, _) = called(&requests).ok_or("a read")?;
+        let (state, requests) = reply(
+            state,
+            id,
+            r#"{"/handle":"kicad-1","/parts/*/index":[0],"/parts/*/prefix":["U"],"/parts/*/value":["Amp"],"/parts/*/part_number":["EXA-5"],"/parts/*/uses":[["U1"]]}"#,
+        )?;
+        let (id, _, _) = called(&requests).ok_or("a lookup")?;
+        let (state, requests) = reply(state, id, "{}")?;
+        let (id, entry, _) = called(&requests).ok_or("a match")?;
+        assert_eq!(entry, "library.match_generators");
+        let (state, requests) = reply(
+            state,
+            id,
+            r#"{"/presets/*/fits":[false,false],"/presets/*/name":["a/x","b/y"]}"#,
+        )?;
+        let asked = requests
+            .iter()
+            .find_map(|r| match r {
+                Request::Model { id, values, .. } => Some((*id, values.clone())),
+                _ => None,
+            })
+            .ok_or("a model request")?;
+        assert_eq!(asked.1, r#"{"attempt":"1","part_number":"EXA-5"}"#);
+        let (state, requests) = step(
+            Some(state),
+            Event::Model {
+                id: asked.0,
+                answers: vec![r#"{"code":"SOT-23-5"}"#.into()],
+                handles: vec!["blob:2".into()],
+                refusals: Vec::new(),
+                usage: Usage::default(),
+            },
+        )?;
+        let (id, entry, params) = called(&requests).ok_or("a recheck")?;
+        assert_eq!(entry, "library.match_generators");
+        assert!(params.contains(r#""package":"SOT-23-5""#), "{params}");
+        let (state, _) = reply(
+            state,
+            id,
+            r#"{"/chosen":"tabbed/tabbed-sot-23-5","/presets/*/fits":[true],"/presets/*/name":["tabbed/tabbed-sot-23-5"]}"#,
+        )?;
+        let part = state.parts.first().ok_or("the part")?;
+        assert_eq!(part.standing, Standing::Named);
+        let made = make_decision(part);
+        assert_eq!(made.status, Status::Unverified);
+        Ok(())
     }
 }

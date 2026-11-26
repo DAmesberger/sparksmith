@@ -12,10 +12,6 @@ use sparksmith_core::{
 };
 use sparksmith_kicad::models::{Generated, PartRequest};
 
-/// How far a library footprint's land centres may lie from the file's and
-/// still be posed on them, nanometres: lands farther off are another
-/// package, not the same part drawn by another hand.
-const POSE_NM: f64 = 250_000.0;
 
 /// `component` of `source` placed for `request`'s footprint: `Ok(Err(why))`
 /// when it cannot be (nothing changed).
@@ -50,7 +46,14 @@ pub(super) fn place(
     };
     let theirs = Lands::new(request.pads, Polarity::of);
     let ours = Lands::new(&footprint.definition.pads, Polarity::of);
-    let Some(fit) = lands::fit(&theirs, &ours, POSE_NM) else {
+    // The bound the preset match holds land centres to (presets.rs:
+    // 0.15 mm, or 15% of the smallest centre distance when larger), so a
+    // library part is posed exactly as a preset would be.
+    let tolerance = ours.tolerance_nm(
+        super::presets::CENTRE_FLOOR_NM,
+        super::presets::CENTRE_FRACTION,
+    );
+    let Some(fit) = lands::fit(&theirs, &ours, tolerance) else {
         return refuse("the library part's lands do not pair with the file's".into());
     };
     if fit.error_nm > fit.tolerance_nm {

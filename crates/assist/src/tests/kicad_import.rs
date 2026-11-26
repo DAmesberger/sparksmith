@@ -125,6 +125,11 @@ fn odd(name: &str, at: [f64; 2], value: &str, mpn: &str) -> String {
 /// passives in five values, 20 SOT-23-6 parts in three, two odd parts with
 /// a part number no preset makes, and six odd ones with none.
 fn sixty() -> String {
+    sixty_with(&|name, at| six(name, at, "Regulator", "EXR-6DBVR"))
+}
+
+/// [`sixty`] with the regulators' footprints `regulator` writes.
+fn sixty_with(regulator: &dyn Fn(&str, [f64; 2]) -> String) -> String {
     let mut footprints = Vec::new();
     let mut slot = 0usize;
     let mut at = || {
@@ -153,7 +158,12 @@ fn sixty() -> String {
         ("Buffer", "", 10),
     ] {
         for _ in 0..count {
-            footprints.push(six(&n("U", &mut u), at(), value, mpn));
+            let name = n("U", &mut u);
+            footprints.push(if value == "Regulator" {
+                regulator(&name, at())
+            } else {
+                six(&name, at(), value, mpn)
+            });
         }
     }
     for _ in 0..2 {
@@ -175,7 +185,12 @@ fn sixty() -> String {
 
 /// The project folder the person drops: the board and its project file.
 fn project(dir: &Path) -> Fallible<PathBuf> {
-    std::fs::write(dir.join("sixty.kicad_pcb"), sixty())?;
+    project_of(dir, &sixty())
+}
+
+/// The project folder of the board `text`.
+fn project_of(dir: &Path, text: &str) -> Fallible<PathBuf> {
+    std::fs::write(dir.join("sixty.kicad_pcb"), text)?;
     let pro = dir.join("sixty.kicad_pro");
     std::fs::write(&pro, "{}")?;
     Ok(pro)
@@ -431,19 +446,109 @@ fn the_chat_is_refused_kicad_read_and_a_plugin_run_reaches_it() -> Fallible {
     Ok(())
 }
 
-/// A part the project's library has already, by its part number, is placed
-/// as that part: copied with its closure, never made again from the file,
-/// and its copper compared with the file's after the build.
-#[test]
-fn a_part_already_in_the_library_is_placed_as_that_part() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let project = project(dir.path())?;
+/// A session whose library holds the generator's SOT-23-6 part for the
+/// regulator's part number, and that part's footprint pads.
+fn stocked() -> Fallible<(Session, Vec<sparksmith_core::library::Pad>)> {
     let mut session = profiled_session();
     let made = session.dispatch(json!({"command": "library.generate_part", "params": {
         "generator": "tabbed", "scope": "component", "preset": "tabbed-sot-23-6",
         "params": {"part_numbers": ["ExampleCo=EXR-6DBVR"]},
         "expected_revision": session.engine().revision()}}));
     assert_eq!(made["ok"], true, "{made}");
+    let library = &session.engine().project().library;
+    let footprint = library
+        .generated
+        .last()
+        .ok_or("the part")?
+        .refs()?
+        .footprint;
+    let pads = library
+        .footprint(footprint)
+        .ok_or("its footprint")?
+        .definition
+        .pads
+        .clone();
+    Ok((session, pads))
+}
+
+/// A KiCad footprint drawing `pads` (a library footprint's), each grown by
+/// `grow` mm on both sides: the file a designer would have for that part.
+fn drawn(name: &str, at: [f64; 2], pads: &[sparksmith_core::library::Pad], grow: f64) -> String {
+    use sparksmith_core::library::PadShape;
+    let mut out = format!(
+        r#"(footprint "Original:Drawn" (layer "F.Cu") (at {} {})
+        (property "Reference" "{name}") (property "Value" "Regulator") (property "MPN" "EXR-6DBVR")"#,
+        at[0], at[1]
+    );
+    for (k, pad) in pads.iter().enumerate() {
+        let [x, y] = pad.position.to_mm_f64();
+        let angle = pad.rotation_mdeg.to_degrees_f64();
+        let shape = match &pad.shape {
+            PadShape::Rect { size } => {
+                let [w, h] = size.to_mm_f64();
+                format!(
+                    "rect (at {x} {} {angle}) (size {} {})",
+                    -y,
+                    w + grow,
+                    h + grow
+                )
+            }
+            PadShape::RoundRect {
+                size, radius_ratio, ..
+            } => {
+                let [w, h] = size.to_mm_f64();
+                format!(
+                    "roundrect (at {x} {} {angle}) (size {} {}) (roundrect_rratio {radius_ratio})",
+                    -y,
+                    w + grow,
+                    h + grow
+                )
+            }
+            other => format!("rect (at {x} {}) (size 0.5 0.5) ; {other:?}", -y),
+        };
+        out.push_str(&format!(
+            r#"(pad "{}" smd {shape} (layers "F.Cu" "F.Paste" "F.Mask") (net {} "{}"))"#,
+            pad.number,
+            k % 4 + 1,
+            ["A", "B", "C", "D"][k % 4]
+        ));
+    }
+    out.push(')');
+    out
+}
+
+/// The regulator's make decision and whether its copper compared identical.
+fn regulator_copper(ran: &Ran) -> Fallible<bool> {
+    let make = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .find(|d| {
+            d.answer
+                .as_ref()
+                .is_some_and(|a| a.value.starts_with("library "))
+        })
+        .ok_or("the regulator's make decision")?;
+    let copper = make
+        .answer
+        .as_ref()
+        .and_then(|a| a.verified.iter().find(|v| v.by == "copper-identical"))
+        .ok_or(format!("{make:?}"))?;
+    Ok(copper.ok)
+}
+
+/// A part the project's library has already, by its part number, is placed
+/// as that part, never made again from the file. Drawn in the file as the
+/// library draws it, its copper compares identical.
+#[test]
+fn a_part_already_in_the_library_is_placed_as_that_part() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, pads) = stocked()?;
+    let project = project_of(
+        dir.path(),
+        &sixty_with(&|name, at| drawn(name, at, &pads, 0.0)),
+    )?;
     let ran = run(
         &project,
         vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
@@ -481,35 +586,52 @@ fn a_part_already_in_the_library_is_placed_as_that_part() -> Fallible {
             .any(|o| o.local.id == u1.component.id),
         "U1 pins the copied library part"
     );
-    // Its copper was compared with the file's: identical, or a finding.
-    let make = ran
-        .outcome
-        .ledger
-        .decisions()
+    assert!(regulator_copper(&ran)?, "identical copper\n{}", ran.record);
+    Ok(())
+}
+
+/// The same library part against a file whose lands are drawn 0.1 mm
+/// larger: still placed as the library's part, and the difference listed
+/// after the build.
+#[test]
+fn a_library_part_whose_copper_differs_from_the_file_is_listed() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, pads) = stocked()?;
+    let project = project_of(
+        dir.path(),
+        &sixty_with(&|name, at| drawn(name, at, &pads, 0.1)),
+    )?;
+    let ran = run(
+        &project,
+        vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
+        &mut session,
+    )?;
+    let result = match &ran.outcome.end {
+        End::Ended(ended) => serde_json::from_str::<Value>(&ended.result)?,
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    assert_eq!(result["library"], 1, "{result}");
+    assert!(!regulator_copper(&ran)?, "{}", ran.record);
+    let built = ran
+        .person
+        .items
         .iter()
-        .find(|d| {
-            d.answer
-                .as_ref()
-                .is_some_and(|a| a.value.starts_with("library "))
-        })
-        .ok_or("the regulator's make decision")?;
-    let copper = make
-        .answer
-        .as_ref()
-        .and_then(|a| a.verified.iter().find(|v| v.by == "copper-identical"))
-        .ok_or(format!("{make:?}"))?;
-    if !copper.ok {
-        let built = ran
-            .person
-            .items
-            .iter()
-            .find(|(layout, _)| layout == "built")
-            .ok_or("the build's findings")?;
-        assert!(
-            built.1.to_string().contains("copper differs"),
-            "{}",
-            built.1
-        );
-    }
+        .find(|(layout, _)| layout == "built")
+        .ok_or("the build's findings")?;
+    assert!(
+        built
+            .1
+            .to_string()
+            .contains("Regulator: the built copper differs"),
+        "{}",
+        built.1
+    );
+    let open: Vec<&str> = result["open"]
+        .as_array()
+        .ok_or("open")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(open.iter().any(|o| o.ends_with("Regulator")), "{open:?}");
     Ok(())
 }
