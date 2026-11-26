@@ -795,6 +795,8 @@ pub enum Placeholder {
     /// The lands are a preset's package, but its generator cannot take
     /// them as its land pattern (the reason in details).
     GeneratorRefused,
+    /// The build's caller chose the source's own lands (`kicad.build`).
+    ChosenSourceLands,
 }
 
 impl Placeholder {
@@ -815,6 +817,7 @@ impl Placeholder {
             Self::GeneratorRefused => {
                 "needs recreation (the package's generator cannot take these lands)"
             }
+            Self::ChosenSourceLands => "needs recreation (its own lands, as chosen)",
         }
     }
 }

@@ -147,6 +147,64 @@ fn import_with(
     runtime: Option<Runtime>,
     presets: &mut crate::kicad_models::presets::Presets,
 ) -> Result<KicadImport, String> {
+    build(
+        &read(source)?,
+        profile,
+        runtime.map(|runtime| runtime()),
+        presets,
+        &Choices::new(),
+    )
+}
+
+/// A KiCad project's files, read once: its board, its project file and its
+/// schematic sheets, each within the reader's bound. What a build is made
+/// from, and what [`Source::inventory`] tells of.
+#[derive(Clone)]
+pub struct Source {
+    /// The board file read.
+    pub board: PathBuf,
+    bytes: Vec<u8>,
+    project: Option<Vec<u8>>,
+    /// The root sheet's name and every sheet file it reaches.
+    schematic: Option<(String, std::collections::BTreeMap<String, Vec<u8>>)>,
+}
+
+impl Source {
+    /// The bytes held, all files together.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+            + self.project.as_ref().map_or(0, Vec::len)
+            + self
+                .schematic
+                .as_ref()
+                .map_or(0, |(_, files)| files.values().map(Vec::len).sum())
+    }
+
+    /// Whether it holds no bytes (never, once read).
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn schematic(&self) -> Option<sparksmith_kicad::schematic::SchematicFiles<'_>> {
+        self.schematic
+            .as_ref()
+            .map(|(root, files)| sparksmith_kicad::schematic::SchematicFiles { root, files })
+    }
+
+    /// What the project holds, grouped into parts as a build groups them.
+    pub fn inventory(&self) -> Result<sparksmith_kicad::inventory::Inventory, String> {
+        sparksmith_kicad::inventory::inventory(
+            &self.bytes,
+            self.project.as_deref(),
+            self.schematic(),
+        )
+        .map_err(|e| e.to_string())
+    }
+}
+
+/// Read the KiCad project at `source` (a board, the board a project file
+/// names, or the one board in a folder): every file it is built from, once.
+pub fn read(source: &Path) -> Result<Source, String> {
     let board = board_file(source)?;
     let size = |path: &Path| std::fs::metadata(path).map(|m| m.len());
     if size(&board).map_err(|e| e.to_string())? > MAX_BOARD {
@@ -162,7 +220,6 @@ fn import_with(
     } else {
         None
     };
-    let folder = sparksmith_io::kicad_files::folder(&board);
     let schematic = sparksmith_io::kicad_files::root_schematic(&board)
         .map(|root| {
             let mut sheets = sparksmith_io::kicad_files::SheetReader::new(&board)?;
@@ -171,21 +228,56 @@ fn import_with(
         })
         .transpose()
         .map_err(|e| e.to_string())?;
+    Ok(Source {
+        board,
+        bytes,
+        project,
+        schematic,
+    })
+}
+
+/// How one distinct part (by its index among an inventory's parts) is made.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Choice {
+    /// As the import decides: the one shipped preset its lands identify,
+    /// else a project part of its lands.
+    Auto,
+    /// A project part of the source's own lands, whatever fits.
+    SourceLands,
+    /// This shipped preset (`generator/preset`), when its lands fit; else
+    /// a project part of the source's lands, saying why.
+    Preset(String),
+}
+
+/// The choices of a build, by part index; a part not named is [`Choice::Auto`].
+pub type Choices = std::collections::BTreeMap<usize, Choice>;
+
+/// Build the project `source` holds into a new project on `profile`, each
+/// part made as `choices` say. Today's import is this with no choices.
+pub(crate) fn build(
+    source: &Source,
+    profile: &sparksmith_core::rules::RuleProfile,
+    runtime: Option<
+        std::sync::Arc<dyn sparksmith_core::library::generated::GeneratorRuntime + Send + Sync>,
+    >,
+    presets: &mut crate::kicad_models::presets::Presets,
+    choices: &Choices,
+) -> Result<KicadImport, String> {
+    let folder = sparksmith_io::kicad_files::folder(&source.board);
     let defaults = sparksmith_io::new_project::shipped().map_err(|e| e.to_string())?;
     let mut models = runtime
         .map(|runtime| crate::kicad_models::Models::new(folder, runtime, presets))
-        .transpose()?;
+        .transpose()?
+        .map(|m| m.with_choices(choices.clone()));
     let imported = sparksmith_kicad::import::import_with_models(
-        &bytes,
+        &source.bytes,
         &sparksmith_kicad::Setup {
             board: &defaults.board,
             presets: &defaults.presets,
             profile: Some(profile),
             evaluators: crate::session::hosted(),
-            project_file: project.as_deref(),
-            schematic: schematic
-                .as_ref()
-                .map(|(root, files)| sparksmith_kicad::schematic::SchematicFiles { root, files }),
+            project_file: source.project.as_deref(),
+            schematic: source.schematic(),
         },
         models
             .as_mut()
@@ -195,7 +287,7 @@ fn import_with(
     Ok(KicadImport {
         engine: imported.engine,
         report: imported.report,
-        board,
+        board: source.board.clone(),
         pads: imported.pads,
     })
 }
