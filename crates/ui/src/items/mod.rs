@@ -106,7 +106,10 @@ pub trait Host {
     }
     /// The picture a handle names (an attached file, a rendering), as a
     /// texture with its size in points and the words that name it; `None`
-    /// when the host holds no such picture.
+    /// when the host holds no such picture. `handle` is exactly the text
+    /// at the part's `at`: one the host itself issued to the plugin (a
+    /// run's blob, `blob:41`). A document page never comes this way: the
+    /// plugin gives an evidence object, drawn through [`Host::page`].
     fn image(&self, _ui: &Ui, _handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
         None
     }
