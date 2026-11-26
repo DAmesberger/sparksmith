@@ -21,6 +21,7 @@
 //! (one the contract knows but this app does not draw yet) is refused by
 //! name before anything is shown ([`supported`]).
 mod containers;
+mod diff;
 mod fields;
 mod options;
 mod pinmap;
@@ -171,7 +172,7 @@ pub struct ItemState {
 }
 
 /// The components this app draws. The rest of the contract's
-/// (`image`, `preview3d`, `canvas`, `diff`, `chart`,
+/// (`image`, `preview3d`, `canvas`, `chart`,
 /// `drawing`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
@@ -191,6 +192,7 @@ pub const DRAWN: &[&str] = &[
     "separator",
     "pinmap",
     "preview2d",
+    "diff",
 ];
 
 pub use sparksmith_items::name_of;
