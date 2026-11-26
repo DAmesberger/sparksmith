@@ -1,24 +1,17 @@
 //! Verifiers of a part's values against its datasheet, with no model
 //! (decision engine §3.3): `library.compare_lands` holds a footprint's lands
-//! to the numbers its land pattern states, and `library.value_on_page` finds
-//! a value's text on the page it is cited to.
+//! to the numbers its land pattern states (the core's
+//! [`sparksmith_core::library::lands`]), and
+//! `library.value_on_page` finds a value's text on the page it is cited to,
+//! alone, in a min/nom/max row or inside a printed range.
 use super::{Error, Result, Session};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sparksmith_core::library::{Definition, FootprintDefinition, Pad};
+use sparksmith_core::library::Definition;
+use sparksmith_core::library::lands::{self, StatedLands};
 use sparksmith_core::{DefinitionId, FootprintRef};
-use std::collections::BTreeMap;
 
-/// A stated value equals a built one within this when no tolerance is
-/// given, mm: stored lengths are whole nanometres, so the two differ by
-/// rounding alone.
-const EXACT_MM: f64 = 0.001;
-/// An exposed pad is the largest pad, at least this many times the area of
-/// the next largest.
-const EXPOSED_AREA: f64 = 4.0;
-/// Positions within this are one row or column, mm.
-const SAME_LINE_MM: f64 = 0.001;
 /// The longest document title or value text, bytes.
 const MAX_NAME: usize = 256;
 /// The matches a page answers at most.
@@ -27,6 +20,12 @@ const MAX_MATCHES: usize = 32;
 const MAX_ELSEWHERE: usize = 64;
 /// The words kept on each side of a match, characters.
 const CONTEXT_CHARS: usize = 40;
+/// A page with less text than this, characters, is read as a drawing whose
+/// numbers are graphics rather than text (local models' first part-plugin
+/// run: drawing pages carried under about 300).
+const SPARSE_CHARS: usize = 300;
+/// What may stand between the two ends of a printed range, trimmed.
+const RANGE_MARKS: [&str; 7] = ["-", "–", "—", "~", "to", "...", "…"];
 
 fn refused(code: &str, message: String) -> Error {
     Error::refused(Box::new(crate::front::Error {
@@ -44,74 +43,12 @@ pub enum FootprintTarget {
     Revision(FootprintRef),
 }
 
-/// One stated length, mm, with how far a built one may be from it.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Stated {
-    pub value: f64,
-    /// Either way; exact (to rounding) when left out.
-    #[serde(default)]
-    pub tolerance: Option<f64>,
-}
-
-/// A stated land size, mm: its two sides in either order.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StatedSize {
-    pub width: f64,
-    pub length: f64,
-    #[serde(default)]
-    pub tolerance: Option<f64>,
-}
-
-/// What a land pattern states; any may be left out.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StatedLands {
-    /// Each terminal land's size.
-    #[serde(default)]
-    pub pad: Option<StatedSize>,
-    /// The least centre distance of two neighbouring lands in a row.
-    #[serde(default)]
-    pub pitch: Option<Stated>,
-    /// The centre distance of two opposite rows.
-    #[serde(default)]
-    pub row_span: Option<Stated>,
-    /// The exposed (thermal) pad's size.
-    #[serde(default)]
-    pub exposed_pad: Option<StatedSize>,
-    /// The terminal lands, the exposed pad not counted.
-    #[serde(default)]
-    pub count: Option<usize>,
-}
-
 /// `library.compare_lands`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompareLandsParams {
     pub footprint: FootprintTarget,
     pub stated: StatedLands,
-}
-
-/// One stated value against what was built.
-#[derive(Serialize, JsonSchema)]
-pub(super) struct LandRow {
-    /// `pad`, `pitch`, `row_span`, `exposed_pad` or `count`.
-    what: String,
-    /// What the footprint has, in words (`1.70 × 1.70 mm`).
-    built: String,
-    stated: String,
-    tolerance: f64,
-    ok: bool,
-    /// The row for a person: "Exposed pad 1.70 mm built, 1.68 mm stated".
-    words: String,
-}
-
-#[derive(Serialize, JsonSchema)]
-pub(super) struct CompareLandsReply {
-    /// Every stated value matches.
-    ok: bool,
-    rows: Vec<LandRow>,
 }
 
 /// `library.value_on_page`.
@@ -130,12 +67,43 @@ pub struct ValueOnPageParams {
     pub unit: Option<String>,
 }
 
+/// How a value was found printed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchKind {
+    /// A number on its own.
+    Exact,
+    /// The first of a min/nom/max row (`1.63 1.68 1.73`) or the low end of
+    /// a range (`1.63–1.73`).
+    Min,
+    /// The middle of a min/nom/max row.
+    Nom,
+    /// The last of a min/nom/max row or the high end of a range.
+    Max,
+    /// Between the ends of a min/nom/max row or a range, equal to neither.
+    InRange,
+}
+
+/// How much text a page has to check against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageText {
+    /// None: an image or vector drawing with no text layer.
+    None,
+    /// Under 300 characters: likely a drawing whose dimensions are graphics.
+    Sparse,
+    Text,
+}
+
 /// One place a value is printed.
 #[derive(Serialize, JsonSchema)]
 pub(super) struct PageMatch {
     /// The words around it.
     words: String,
-    /// The unit follows it.
+    /// The numbers as printed: the one number, the row or the range.
+    printed: String,
+    kind: MatchKind,
+    /// The unit follows the number, row or range.
     with_unit: bool,
 }
 
@@ -143,232 +111,38 @@ pub(super) struct PageMatch {
 pub(super) struct ValueOnPageReply {
     document: String,
     page: u32,
-    /// The value is printed on the page (with its unit, when one is given).
+    /// The value is printed on the page: alone with its unit following
+    /// (when one is given), or in a row or range with its unit following
+    /// or printed elsewhere on the page (a column heading).
     found: bool,
     matches: Vec<PageMatch>,
+    /// The unit is printed on the page as a word; false when none is given.
+    unit_on_page: bool,
+    /// How well the page could be checked: a value not found on a page
+    /// with no or little text is unverified, not wrong.
+    page_text: PageText,
+    /// The page's text, characters, spaces left out.
+    page_chars: usize,
+    /// The answer for a person: "page 41 has no text to check against".
+    words: String,
     /// Other pages that print it, when the cited one does not.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     elsewhere: Vec<u32>,
 }
 
-/// A length for a row: at most three decimals.
-fn mm(v: f64) -> String {
-    sparksmith_core::layout::limits::mm(v)
+/// One printed number: its value and where it stands, in characters.
+struct Number {
+    value: f64,
+    begin: usize,
+    end: usize,
 }
 
-fn sorted(a: f64, b: f64) -> [f64; 2] {
-    if a <= b { [a, b] } else { [b, a] }
-}
-
-/// A pad's two sides in its own frame, shorter first, mm.
-fn size(pad: &Pad) -> [f64; 2] {
-    let [w, l] = pad.shape.extent();
-    sorted(w, l)
-}
-
-fn area(pad: &Pad) -> f64 {
-    let [w, l] = pad.shape.extent();
-    w * l
-}
-
-/// The terminal lands (numbered surface or plated pads) and the exposed pad.
-fn lands(footprint: &FootprintDefinition) -> (Vec<&Pad>, Option<&Pad>) {
-    let mut pads: Vec<&Pad> = footprint
-        .pads
-        .iter()
-        .filter(|p| !p.number.trim().is_empty())
-        .filter(|p| !matches!(p.kind, sparksmith_core::library::PadKind::NonPlatedHole))
-        .collect();
-    pads.sort_by(|a, b| area(b).total_cmp(&area(a)));
-    let exposed = match pads.as_slice() {
-        [first, second, ..] if area(first) >= EXPOSED_AREA * area(second) => Some(*first),
-        _ => None,
-    };
-    if exposed.is_some() {
-        pads.remove(0);
-    }
-    (pads, exposed)
-}
-
-/// The centre distances of opposite rows: per axis, between the outermost
-/// lines of two or more lands across it.
-fn spans(pads: &[&Pad]) -> Vec<f64> {
-    let mut out = Vec::new();
-    for axis in 0..2 {
-        let mut lines: BTreeMap<i64, usize> = BTreeMap::new();
-        for pad in pads {
-            let at = pad.position.to_mm_f64()[axis];
-            *lines.entry((at / SAME_LINE_MM).round() as i64).or_default() += 1;
-        }
-        let rows: Vec<i64> = lines
-            .into_iter()
-            .filter(|(_, n)| *n >= 2)
-            .map(|(k, _)| k)
-            .collect();
-        if let (Some(first), Some(last)) = (rows.first(), rows.last())
-            && first != last
-        {
-            out.push((last - first) as f64 * SAME_LINE_MM);
-        }
-    }
-    out
-}
-
-/// The least centre distance of two lands on one line, mm.
-fn pitch(pads: &[&Pad]) -> Option<f64> {
-    let mut least: Option<f64> = None;
-    for (k, a) in pads.iter().enumerate() {
-        let [ax, ay] = a.position.to_mm_f64();
-        for b in &pads[k + 1..] {
-            let [bx, by] = b.position.to_mm_f64();
-            let on_line = (ax - bx).abs() <= SAME_LINE_MM || (ay - by).abs() <= SAME_LINE_MM;
-            if on_line {
-                let d = (ax - bx).hypot(ay - by);
-                least = Some(least.map_or(d, |l| l.min(d)));
-            }
-        }
-    }
-    least
-}
-
-fn tolerance(t: Option<f64>) -> Result<f64> {
-    match t {
-        None => Ok(EXACT_MM),
-        Some(t) if t.is_finite() && (0.0..100.0).contains(&t) => Ok(t.max(EXACT_MM)),
-        Some(_) => Err(refused(
-            "library.compare_lands",
-            "give a tolerance as a length of 0 to 100 mm".into(),
-        )),
-    }
-}
-
-fn length(what: &str, v: f64) -> Result<()> {
-    if v.is_finite() && v > 0.0 && v < 1e3 {
-        Ok(())
-    } else {
-        Err(refused(
-            "library.compare_lands",
-            format!("give the {what} as a positive length below 1000 mm"),
-        ))
-    }
-}
-
-/// `stated` against what `footprint` has.
-pub(super) fn compare_lands(
-    footprint: &FootprintDefinition,
-    stated: &StatedLands,
-) -> Result<Vec<LandRow>> {
-    let (pads, exposed) = lands(footprint);
-    let mut rows = Vec::new();
-    let mut row =
-        |what: &str, label: &str, built: String, stated: String, tolerance: f64, ok: bool| {
-            rows.push(LandRow {
-                what: what.to_owned(),
-                words: format!("{label} {built} built, {stated} stated"),
-                built,
-                stated,
-                tolerance,
-                ok,
-            });
-        };
-    let size_words = |s: [f64; 2]| format!("{} × {} mm", mm(s[0]), mm(s[1]));
-    let same =
-        |a: [f64; 2], b: [f64; 2], t: f64| (a[0] - b[0]).abs() <= t && (a[1] - b[1]).abs() <= t;
-    if let Some(s) = stated.pad {
-        length("pad width", s.width)?;
-        length("pad length", s.length)?;
-        let t = tolerance(s.tolerance)?;
-        let want = sorted(s.width, s.length);
-        let mut built: Vec<[f64; 2]> = Vec::new();
-        for pad in &pads {
-            let got = size(pad);
-            if !built.iter().any(|b| same(*b, got, 1e-9)) {
-                built.push(got);
-            }
-        }
-        let ok = !built.is_empty() && built.iter().all(|b| same(*b, want, t));
-        let words = if built.is_empty() {
-            "no terminal lands".to_owned()
-        } else {
-            built
-                .iter()
-                .map(|b| size_words(*b))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        row("pad", "Pad size", words, size_words(want), t, ok);
-    }
-    if let Some(s) = stated.exposed_pad {
-        length("exposed pad width", s.width)?;
-        length("exposed pad length", s.length)?;
-        let t = tolerance(s.tolerance)?;
-        let want = sorted(s.width, s.length);
-        let (words, ok) = match exposed {
-            Some(pad) => (size_words(size(pad)), same(size(pad), want, t)),
-            None => ("no exposed pad".to_owned(), false),
-        };
-        row("exposed_pad", "Exposed pad", words, size_words(want), t, ok);
-    }
-    if let Some(s) = stated.pitch {
-        length("pitch", s.value)?;
-        let t = tolerance(s.tolerance)?;
-        let (words, ok) = match pitch(&pads) {
-            Some(p) => (format!("{} mm", mm(p)), (p - s.value).abs() <= t),
-            None => ("no two lands in a row".to_owned(), false),
-        };
-        row(
-            "pitch",
-            "Pitch",
-            words,
-            format!("{} mm", mm(s.value)),
-            t,
-            ok,
-        );
-    }
-    if let Some(s) = stated.row_span {
-        length("row span", s.value)?;
-        let t = tolerance(s.tolerance)?;
-        let built = spans(&pads);
-        let ok = built.iter().any(|b| (b - s.value).abs() <= t);
-        let words = if built.is_empty() {
-            "no opposite rows".to_owned()
-        } else {
-            built
-                .iter()
-                .map(|b| format!("{} mm", mm(*b)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        row(
-            "row_span",
-            "Row span",
-            words,
-            format!("{} mm", mm(s.value)),
-            t,
-            ok,
-        );
-    }
-    if let Some(count) = stated.count {
-        let n = pads.len();
-        row(
-            "count",
-            "Lands",
-            n.to_string(),
-            count.to_string(),
-            0.0,
-            n == count,
-        );
-    }
-    Ok(rows)
-}
-
-/// Each number printed in `text` equal to `value`, with the words around it
-/// and whether `unit` follows it. A decimal comma reads as a point.
-pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<(String, bool)> {
-    let chars: Vec<char> = text.chars().collect();
+/// The unsigned numbers printed in `chars`. A decimal comma reads as a
+/// point; a digit run joined to a letter or another number is no number.
+fn numbers(chars: &[char]) -> Vec<Number> {
     let mut out = Vec::new();
     let mut k = 0;
-    while k < chars.len() && out.len() < MAX_MATCHES {
+    while k < chars.len() {
         let starts = chars[k].is_ascii_digit()
             && (k == 0
                 || !(chars[k - 1].is_ascii_alphanumeric() || matches!(chars[k - 1], '.' | ',')));
@@ -394,29 +168,150 @@ pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<(String
             }
             k += 1;
         }
-        let Ok(number) = digits.parse::<f64>() else {
-            continue;
-        };
-        let negative = begin > 0 && matches!(chars[begin - 1], '-' | '−');
-        let number = if negative { -number } else { number };
-        if (number - value).abs() <= value.abs().max(1.0) * 1e-9 {
-            let rest: String = chars[k..]
-                .iter()
-                .skip_while(|c| **c == ' ')
-                .take(16)
-                .collect();
-            let with_unit =
-                unit.is_some_and(|u| rest.to_lowercase().starts_with(&u.to_lowercase()));
-            let from = begin.saturating_sub(CONTEXT_CHARS);
-            let to = (k + CONTEXT_CHARS).min(chars.len());
-            let words: String = chars[from..to].iter().collect();
-            out.push((
-                words.split_whitespace().collect::<Vec<_>>().join(" "),
-                with_unit,
-            ));
+        if let Ok(value) = digits.parse::<f64>() {
+            out.push(Number {
+                value,
+                begin,
+                end: k,
+            });
         }
     }
     out
+}
+
+/// How two numbers printed one after the other are joined.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Join {
+    /// Only spaces or tabs: neighbouring table columns.
+    Column,
+    /// A range mark (`–`, `-`, `~`, `to`).
+    Range,
+    None,
+}
+
+fn join(chars: &[char], a: &Number, b: &Number) -> Join {
+    let gap: String = chars[a.end..b.begin].iter().collect();
+    if !gap.is_empty() && gap.chars().all(|c| c == ' ' || c == '\t') {
+        Join::Column
+    } else if !gap.contains('\n') && RANGE_MARKS.contains(&gap.trim()) {
+        Join::Range
+    } else {
+        Join::None
+    }
+}
+
+fn equal(a: f64, b: f64) -> bool {
+    (a - b).abs() <= b.abs().max(1.0) * 1e-9
+}
+
+/// How `value` stands to a min/nom/max row or a range.
+fn within(ends: [f64; 2], nom: Option<f64>, value: f64) -> Option<MatchKind> {
+    if equal(ends[0], value) {
+        Some(MatchKind::Min)
+    } else if nom.is_some_and(|n| equal(n, value)) {
+        Some(MatchKind::Nom)
+    } else if equal(ends[1], value) {
+        Some(MatchKind::Max)
+    } else if ends[0] < value && value < ends[1] {
+        Some(MatchKind::InRange)
+    } else {
+        None
+    }
+}
+
+/// One place `value` is printed in `text`.
+pub(super) struct Hit {
+    pub(super) words: String,
+    pub(super) printed: String,
+    pub(super) kind: MatchKind,
+    pub(super) with_unit: bool,
+}
+
+/// Each place `value` is printed in `text`: a number equal to it, or a
+/// min/nom/max row (three ascending numbers apart by spaces only) or a
+/// range (two ascending numbers about a range mark) that holds it, with the
+/// words around it and whether `unit` follows. A number alone may carry a
+/// minus sign; a row or range is read unsigned.
+pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<Hit> {
+    let chars: Vec<char> = text.chars().collect();
+    let found = numbers(&chars);
+    let mut out = Vec::new();
+    let hit = |begin: usize, end: usize, kind: MatchKind| {
+        let rest: String = chars[end..]
+            .iter()
+            .skip_while(|c| **c == ' ')
+            .take(16)
+            .collect();
+        let with_unit = unit.is_some_and(|u| rest.to_lowercase().starts_with(&u.to_lowercase()));
+        let from = begin.saturating_sub(CONTEXT_CHARS);
+        let to = (end + CONTEXT_CHARS).min(chars.len());
+        let words: String = chars[from..to].iter().collect();
+        Hit {
+            words: words.split_whitespace().collect::<Vec<_>>().join(" "),
+            printed: chars[begin..end].iter().collect(),
+            kind,
+            with_unit,
+        }
+    };
+    let mut k = 0;
+    while k < found.len() && out.len() < MAX_MATCHES {
+        // The run of numbers joined to this one.
+        let mut run = k + 1;
+        while run < found.len() && join(&chars, &found[run - 1], &found[run]) != Join::None {
+            run += 1;
+        }
+        let group = &found[k..run];
+        let joins: Vec<Join> = group
+            .windows(2)
+            .map(|w| join(&chars, &w[0], &w[1]))
+            .collect();
+        let v: Vec<f64> = group.iter().map(|n| n.value).collect();
+        let (first, last) = (&group[0], &group[group.len() - 1]);
+        let row = group.len() == 3
+            && joins.iter().all(|j| *j == Join::Column)
+            && v[0] <= v[1]
+            && v[1] <= v[2]
+            && v[0] < v[2];
+        let range = group.len() == 2 && joins == [Join::Range] && v[0] < v[1];
+        if row || range {
+            let nom = row.then_some(v[1]);
+            if let Some(kind) = within([v[0], v[group.len() - 1]], nom, value) {
+                out.push(hit(first.begin, last.end, kind));
+            }
+        } else {
+            for n in group {
+                let negative = n.begin > 0 && matches!(chars[n.begin - 1], '-' | '−');
+                let number = if negative { -n.value } else { n.value };
+                if equal(number, value) && out.len() < MAX_MATCHES {
+                    let begin = if negative { n.begin - 1 } else { n.begin };
+                    out.push(hit(begin, n.end, MatchKind::Exact));
+                }
+            }
+        }
+        k = run;
+    }
+    out
+}
+
+/// `unit` printed in `text` as a word of its own, any case.
+fn unit_printed(text: &str, unit: &str) -> bool {
+    let text = text.to_lowercase();
+    let unit = unit.to_lowercase();
+    text.match_indices(&unit).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + unit.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
+    })
+}
+
+/// The page holds the value: see [`ValueOnPageReply::found`].
+fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool) -> bool {
+    match unit {
+        None => !hits.is_empty(),
+        Some(_) => hits
+            .iter()
+            .any(|h| h.with_unit || (h.kind != MatchKind::Exact && unit_on_page)),
+    }
 }
 
 impl Session {
@@ -452,11 +347,10 @@ impl Session {
                     )
                 })?,
         };
-        let rows = compare_lands(&footprint, &params.stated)?;
-        Ok(serde_json::to_value(CompareLandsReply {
-            ok: rows.iter().all(|r| r.ok),
-            rows,
-        })?)
+        Ok(serde_json::to_value(lands::compare(
+            &footprint,
+            &params.stated,
+        )?)?)
     }
 
     /// `library.value_on_page`.
@@ -485,22 +379,33 @@ impl Session {
             ));
         };
         let unit = params.unit.as_deref();
+        let on_page = |text: &str| unit.is_some_and(|u| unit_printed(text, u));
         let hits = printed(text, params.value, unit);
-        let counts = |hits: &[(String, bool)]| {
-            if unit.is_some() {
-                hits.iter().any(|(_, u)| *u)
-            } else {
-                !hits.is_empty()
-            }
+        let unit_on_page = on_page(text);
+        let found = holds(&hits, unit, unit_on_page);
+        let page_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+        let page_text = match page_chars {
+            0 => PageText::None,
+            n if n < SPARSE_CHARS => PageText::Sparse,
+            _ => PageText::Text,
         };
-        let found = counts(&hits);
+        let page = params.page;
+        let words = match (found, page_text) {
+            (true, _) => format!("page {page} prints it"),
+            (false, PageText::None) => format!("page {page} has no text to check against"),
+            (false, PageText::Sparse) => format!(
+                "page {page} has only {page_chars} characters of text, so a drawing may print \
+                 it as graphics: unverified, not wrong"
+            ),
+            (false, PageText::Text) => format!("page {page} does not print it"),
+        };
         let elsewhere = if found {
             Vec::new()
         } else {
             pages
                 .iter()
                 .filter(|(n, _)| *n != params.page)
-                .filter(|(_, t)| counts(&printed(t, params.value, unit)))
+                .filter(|(_, t)| holds(&printed(t, params.value, unit), unit, on_page(t)))
                 .map(|(n, _)| *n)
                 .take(MAX_ELSEWHERE)
                 .collect()
@@ -511,8 +416,17 @@ impl Session {
             found,
             matches: hits
                 .into_iter()
-                .map(|(words, with_unit)| PageMatch { words, with_unit })
+                .map(|h| PageMatch {
+                    words: h.words,
+                    printed: h.printed,
+                    kind: h.kind,
+                    with_unit: h.with_unit,
+                })
                 .collect(),
+            unit_on_page,
+            page_text,
+            page_chars,
+            words,
             elsewhere,
         })?)
     }

@@ -6,6 +6,9 @@ use crate::session::assist::{Documents, PageImage};
 use serde_json::json;
 use sparksmith_core::Engine;
 use sparksmith_core::library::PadShape;
+use sparksmith_core::library::lands::{
+    ExposedBy, StatedLands, StatedSize, compare, land_size, lands,
+};
 
 type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -56,9 +59,14 @@ fn the_lands_hold_what_their_drawing_states_and_a_made_fault_is_told() -> Fallib
     // What the drawing states, read off independently: the preset's name
     // gives 16 lands at 0.5 mm; the exposed pad and row span are measured
     // here from the pad list itself.
-    let (pads, exposed) = lands(&definition);
-    let exposed = size(exposed.ok_or("an exposed pad")?);
-    let xs: Vec<f64> = pads.iter().map(|p| p.position.to_mm_f64()[0]).collect();
+    let found = lands(&definition);
+    assert_eq!(found.exposed_by, ExposedBy::LargestArea);
+    let exposed = land_size(found.exposed.ok_or("an exposed pad")?);
+    let xs: Vec<f64> = found
+        .terminals
+        .iter()
+        .map(|p| p.position.to_mm_f64()[0])
+        .collect();
     let span =
         xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min);
     let stated = json!({
@@ -74,6 +82,14 @@ fn the_lands_hold_what_their_drawing_states_and_a_made_fault_is_told() -> Fallib
     );
     assert_eq!(held["result"]["ok"], true, "{held}");
     assert_eq!(rows(&held)?.len(), 4);
+    // The footprint model states no exposed pad kind, so the answer says
+    // it was taken by area, and that nothing stated it.
+    assert_eq!(held["result"]["exposed_by"], "largest_area", "{held}");
+    let why = held["result"]["exposed_words"].as_str().ok_or("words")?;
+    assert!(
+        why.contains("the largest land") && why.contains("no exposed or thermal pad kind"),
+        "{why}"
+    );
     // A drawing that says otherwise: a 0.02 mm smaller exposed pad and 20
     // lands.
     let wrong = json!({
@@ -118,14 +134,15 @@ fn a_pad_made_wrong_on_a_draft_is_told() -> Fallible {
         .ok_or("the footprint")?
         .definition
         .clone();
-    let (pads, _) = lands(&definition);
-    let want = size(pads.first().ok_or("a land")?);
+    let found = lands(&definition);
+    let pads = &found.terminals;
+    let want = land_size(pads.first().ok_or("a land")?);
     // One terminal land 0.05 mm longer than the others.
     let number = pads.first().map(|p| p.number.clone()).ok_or("a land")?;
     for pad in definition.pads.iter_mut().filter(|p| p.number == number) {
         pad.shape = PadShape::rect_mm([want[0], want[1] + 0.05])?;
     }
-    let rows = compare_lands(
+    let compared = compare(
         &definition,
         &StatedLands {
             pad: Some(StatedSize {
@@ -136,7 +153,7 @@ fn a_pad_made_wrong_on_a_draft_is_told() -> Fallible {
             ..StatedLands::default()
         },
     )?;
-    let [row] = rows.as_slice() else {
+    let [row] = compared.rows.as_slice() else {
         return Err("one row".into());
     };
     assert!(!row.ok, "{}", row.words);
@@ -216,5 +233,123 @@ fn a_value_is_found_on_its_page_and_not_on_another() -> Fallible {
     );
     // A page the document lacks is refused.
     assert_eq!(on_page(&mut session, 9, 1.68, None)["ok"], false);
+    Ok(())
+}
+
+/// A drawing's dimension table, original and synthetic: min/nom/max
+/// columns, the unit only in the heading, and printed ranges.
+struct Table;
+
+impl Documents for Table {
+    fn titles(&self) -> Vec<String> {
+        vec!["drawing.pdf".into()]
+    }
+    fn text(&mut self, _: &str, pages: &[u32]) -> std::result::Result<String, String> {
+        let all = [
+            (
+                1,
+                "Package dimensions (mm)\nDIM MIN NOM MAX\nA 0.80 0.85 0.90\n\
+                 D2 1.63 1.68 1.73\nL 0.30–0.50\nb 0.18 - 0.30\ne 0.50 BSC",
+            ),
+            (2, "Revision history. 3 pages."),
+            // A drawing with no text layer.
+            (3, ""),
+        ];
+        Ok(all
+            .iter()
+            .filter(|(n, _)| pages.is_empty() || pages.contains(n))
+            .map(|(n, t)| format!("=== page {n} ===\n{t}\n"))
+            .collect())
+    }
+    fn page(&mut self, _: &str, _: u32) -> std::result::Result<PageImage, String> {
+        Err("no images".into())
+    }
+}
+
+#[test]
+fn a_value_in_a_min_nom_max_table_or_a_range_is_found_with_its_kind() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    session.attach_documents(Some(Box::new(Table)));
+    let kind = |reply: &Value| -> Fallible<(bool, String, String)> {
+        let first = &reply["result"]["matches"][0];
+        Ok((
+            reply["result"]["found"] == true,
+            first["kind"].as_str().ok_or(format!("{reply}"))?.to_owned(),
+            first["printed"]
+                .as_str()
+                .ok_or(format!("{reply}"))?
+                .to_owned(),
+        ))
+    };
+    // The columns of one row: the unit is in the heading only.
+    let row = "1.63 1.68 1.73".to_owned();
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 1.68, Some("mm")))?,
+        (true, "nom".into(), row.clone())
+    );
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 1.63, Some("mm")))?,
+        (true, "min".into(), row.clone())
+    );
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 1.73, None))?,
+        (true, "max".into(), row.clone())
+    );
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 1.70, Some("mm")))?,
+        (true, "in_range".into(), row)
+    );
+    // Printed ranges, with an en dash and with a spaced hyphen.
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 0.4, Some("mm")))?,
+        (true, "in_range".into(), "0.30–0.50".into())
+    );
+    assert_eq!(
+        kind(&on_page(&mut session, 1, 0.18, None))?,
+        (true, "min".into(), "0.18 - 0.30".into())
+    );
+    // 0.5 is the end of L's range and, alone, e: each with its kind.
+    let both = on_page(&mut session, 1, 0.5, None);
+    let kinds: Vec<(&str, &str)> = both["result"]["matches"]
+        .as_array()
+        .ok_or(format!("{both}"))?
+        .iter()
+        .filter_map(|m| Some((m["kind"].as_str()?, m["printed"].as_str()?)))
+        .collect();
+    assert_eq!(kinds, [("max", "0.30–0.50"), ("exact", "0.50")], "{both}");
+    // Outside every row and range is not found.
+    let outside = on_page(&mut session, 1, 1.80, Some("mm"));
+    assert_eq!(outside["result"]["found"], false, "{outside}");
+    assert_eq!(outside["result"]["matches"], json!([]));
+    // A unit the page never prints does not hold a row's value.
+    assert_eq!(
+        on_page(&mut session, 1, 1.68, Some("V"))["result"]["found"],
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn a_page_with_no_text_is_unverified_not_wrong() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    session.attach_documents(Some(Box::new(Table)));
+    let blank = on_page(&mut session, 3, 1.68, Some("mm"));
+    assert_eq!(blank["ok"], true, "{blank}");
+    let result = &blank["result"];
+    assert_eq!(result["found"], false);
+    assert_eq!(result["page_text"], "none");
+    assert_eq!(result["page_chars"], 0);
+    assert_eq!(result["words"], "page 3 has no text to check against");
+    // Not on page 3, so the page that prints it is named.
+    assert_eq!(result["elsewhere"], json!([1]));
+    // Little text: told apart from a page that has text and lacks it.
+    let sparse = on_page(&mut session, 2, 1.68, Some("mm"));
+    assert_eq!(sparse["result"]["found"], false, "{sparse}");
+    assert_eq!(sparse["result"]["page_text"], "sparse");
+    let words = sparse["result"]["words"].as_str().ok_or("words")?;
+    assert!(words.contains("unverified, not wrong"), "{words}");
+    // Found on a page is found, whatever its length.
+    let found = on_page(&mut session, 1, 1.68, Some("mm"));
+    assert_eq!(found["result"]["words"], "page 1 prints it", "{found}");
     Ok(())
 }
