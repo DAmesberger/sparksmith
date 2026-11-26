@@ -126,14 +126,11 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
         Part::Excerpt { at, value_at } => super::run::excerpt(ui, draw, at, value_at.as_deref(), data),
         Part::Progress { at } => super::run::progress(ui, draw, at, data),
         Part::Ledger => super::run::ledger(ui, draw),
+        Part::Preview2d { at } => super::preview2d::show(ui, draw.host, at, data),
+        Part::Pinmap { id, at, rows_at, key } => {
+            super::pinmap::show(ui, draw, &super::pinmap::Spec { id, at, rows_at, key }, data, suffix);
+        }
         // Refused before drawing (`supported`).
-        Part::Image { .. }
-        | Part::Preview2d { .. }
-        | Part::Preview3d { .. }
-        | Part::Canvas { .. }
-        | Part::Pinmap { .. }
-        | Part::Diff { .. }
-        | Part::Chart { .. }
-        | Part::Drawing { .. } => {}
+        Part::Image { .. } | Part::Preview3d { .. } | Part::Canvas { .. } | Part::Diff { .. } | Part::Chart { .. } | Part::Drawing { .. } => {}
     }
 }

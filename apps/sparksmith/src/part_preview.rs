@@ -19,7 +19,7 @@ mod source;
 #[cfg(test)]
 mod tests;
 
-pub use source::{FootprintDrawing, PreviewSource};
+pub use source::{FootprintDrawing, PreviewSource, drawing};
 
 use egui::{Color32, ColorImage, Rect, Response, Sense, Stroke, TextureHandle, Ui, Vec2, vec2};
 use raster::Model;
@@ -450,50 +450,101 @@ fn fitted(bounds: sparksmith_core::geometry::Bounds, rect: Rect) -> crate::symbo
 }
 
 fn paint_footprint(ui: &Ui, rect: Rect, footprint: &FootprintDrawing) {
-    let Some(bounds) = footprint.bounds else {
-        return;
+    paint_footprints(&ui.painter_at(rect), rect, &[(footprint, None)]);
+}
+
+/// Paint `footprints` over each other, fitted together into `rect`, y up:
+/// the one footprint thumbnail of the Place palette and of a plugin's
+/// preview. Without a tint a footprint is in the canvas's colours; with
+/// one (a candidate compared with another) its strokes and land outlines
+/// are in that colour, and only the first one's lands are lightly filled,
+/// so that one under another still shows. Whether anything was drawn.
+pub fn paint_footprints(
+    painter: &egui::Painter,
+    rect: Rect,
+    footprints: &[(&FootprintDrawing, Option<Color32>)],
+) -> bool {
+    let Some(bounds) = footprints
+        .iter()
+        .filter_map(|(f, _)| f.bounds)
+        .reduce(|a, b| a.union(b))
+    else {
+        return false;
     };
     let t = Tokens::get();
     let view = fitted(bounds, rect);
-    let painter = ui.painter_at(rect);
-    for (shape, width, layer) in &footprint.lines {
-        let ink = match layer {
-            DrawingLayer::Silkscreen => t.text,
-            DrawingLayer::Courtyard | DrawingLayer::Assembly => t.text_dim,
+    let painter = painter.with_clip_rect(rect);
+    for (index, (footprint, tint)) in footprints.iter().enumerate() {
+        for (shape, width, layer) in &footprint.lines {
+            let ink = tint.unwrap_or(match layer {
+                DrawingLayer::Silkscreen => t.text,
+                DrawingLayer::Courtyard | DrawingLayer::Assembly => t.text_dim,
+            });
+            let stroke = Stroke::new((*width as f32 * view.scale).max(1.0), ink);
+            crate::symbol_view::paint_shape(&painter, view, shape, None, Some(stroke));
+        }
+        // Lands in the footprint canvas's copper colour, holes in the well's.
+        let (fill, outline) = match tint {
+            Some(tint) if index == 0 => (tint.gamma_multiply(0.3), Some(Stroke::new(1.5, *tint))),
+            Some(tint) => (Color32::TRANSPARENT, Some(Stroke::new(1.5, *tint))),
+            None => (crate::palette::board().copper_top, None),
         };
-        let stroke = Stroke::new((*width as f32 * view.scale).max(1.0), ink);
-        crate::symbol_view::paint_shape(&painter, view, shape, None, Some(stroke));
+        for ring in &footprint.pads {
+            let shape = Shape::polygon(ring.clone());
+            crate::symbol_view::paint_shape(&painter, view, &shape, Some(fill), outline);
+        }
+        for ring in &footprint.holes {
+            let shape = Shape::polygon(ring.clone());
+            crate::symbol_view::paint_shape(&painter, view, &shape, Some(t.control_fill), None);
+        }
     }
-    // Lands in the footprint canvas's copper colour, holes in the well's.
-    let copper = crate::palette::board().copper_top;
-    for ring in &footprint.pads {
-        let shape = Shape::polygon(ring.clone());
-        crate::symbol_view::paint_shape(&painter, view, &shape, Some(copper), None);
-    }
-    for ring in &footprint.holes {
-        let shape = Shape::polygon(ring.clone());
-        crate::symbol_view::paint_shape(&painter, view, &shape, Some(t.control_fill), None);
-    }
+    true
 }
 
 fn paint_symbol(ui: &Ui, rect: Rect, unit: &PlacedUnit) {
-    let painter = ui.painter_at(rect);
-    let Some(bounds) = unit.bounds(crate::symbol_view::metric(&painter)) else {
-        return;
+    paint_symbols(&ui.painter_at(rect), rect, &[(unit, None)]);
+}
+
+/// Paint symbol `units` over each other, fitted together into `rect`: the
+/// one symbol thumbnail of the Place palette and of a plugin's preview.
+/// With a tint a unit's strokes and pins are in that colour. Whether
+/// anything was drawn.
+pub fn paint_symbols(
+    painter: &egui::Painter,
+    rect: Rect,
+    units: &[(&PlacedUnit, Option<Color32>)],
+) -> bool {
+    let painter = painter.with_clip_rect(rect);
+    let metric = crate::symbol_view::metric(&painter);
+    let Some(bounds) = units
+        .iter()
+        .filter_map(|(u, _)| u.bounds(metric))
+        .reduce(|a, b| a.union(b))
+    else {
+        return false;
     };
     let t = Tokens::get();
-    crate::symbol_view::paint(
-        &painter,
-        fitted(bounds, rect),
-        unit,
-        crate::symbol_view::Ink {
-            stroke: t.text,
-            body: t.control_fill,
-            text: t.text,
-            pin: t.accent,
-            pin_text: t.text_dim,
-        },
-    );
+    let view = fitted(bounds, rect);
+    for (unit, tint) in units {
+        let ink = match tint {
+            Some(tint) => crate::symbol_view::Ink {
+                stroke: *tint,
+                body: Color32::TRANSPARENT,
+                text: *tint,
+                pin: *tint,
+                pin_text: *tint,
+            },
+            None => crate::symbol_view::Ink {
+                stroke: t.text,
+                body: t.control_fill,
+                text: t.text,
+                pin: t.accent,
+                pin_text: t.text_dim,
+            },
+        };
+        crate::symbol_view::paint(&painter, view, unit, ink);
+    }
+    true
 }
 
 struct Worker {

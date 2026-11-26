@@ -97,6 +97,8 @@ use sparksmith_ui::ui_kit::type_face;
 use std::sync::Arc;
 #[cfg(test)]
 pub use working_set::Template;
+#[cfg(test)]
+pub use working_set::open_drafts;
 pub use working_set::{WorkingSet, create_blank};
 
 /// `footprint` with a sketched 1 × 1.4 mm pad at `at` that lands `terminal`.

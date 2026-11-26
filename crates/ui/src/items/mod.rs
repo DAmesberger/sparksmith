@@ -23,6 +23,8 @@
 mod containers;
 mod fields;
 mod options;
+mod pinmap;
+mod preview2d;
 mod run;
 mod table;
 
@@ -72,6 +74,52 @@ pub trait Host {
     /// The run's decisions, for `ledger`.
     fn ledger(&self) -> Vec<LedgerRow> {
         Vec::new()
+    }
+    /// Paint the package `handle` names from above in `rect`, with the
+    /// app's own package view, each pin as `look` says by its number; the
+    /// pins' numbers and screen rectangles in the package's order, for
+    /// choosing. `None` when the host has no such package.
+    fn pinmap(
+        &self,
+        _painter: &egui::Painter,
+        _rect: egui::Rect,
+        _handle: &str,
+        _look: &dyn Fn(&str) -> PinLook,
+    ) -> Option<Vec<(String, egui::Rect)>> {
+        None
+    }
+    /// Paint, with the app's own renderer, what `handles` name over each
+    /// other in `rect`, each in its tint (`None`: its own colours); the
+    /// name of each one drawn, in order. `None` when the host cannot draw
+    /// them (an unknown handle, a footprint with a symbol).
+    fn preview2d(&self, _painter: &egui::Painter, _rect: egui::Rect, _handles: &[(&str, Option<egui::Color32>)]) -> Option<Vec<String>> {
+        None
+    }
+}
+
+/// How one pin of a `pinmap` is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PinLook {
+    /// Its row's state in the theme's colour.
+    pub fill: egui::Color32,
+    /// The chosen pin, drawn with a ring.
+    pub chosen: bool,
+}
+
+/// The theme's colour of `role`: the one place an item's roles become
+/// colours.
+pub fn role_ink(role: sparksmith_items::Role) -> egui::Color32 {
+    use sparksmith_items::Role;
+    let t = crate::theme::Tokens::get();
+    match role {
+        Role::Ink => t.form_ink,
+        Role::Muted => t.form_dim,
+        Role::Accent => t.form_primary,
+        Role::Ok => crate::severity::ink(crate::severity::Level::Ok),
+        Role::Warn => crate::severity::ink(crate::severity::Level::Warning),
+        Role::Error => crate::severity::ink(crate::severity::Level::Error),
+        Role::First => t.sketch_accent,
+        Role::Second => t.render_accent,
     }
 }
 
@@ -123,8 +171,8 @@ pub struct ItemState {
 }
 
 /// The components this app draws. The rest of the contract's
-/// (`image`, `preview2d`, `preview3d`, `canvas`, `pinmap`, `diff`,
-/// `chart`, `drawing`: slice E5) are refused by name.
+/// (`image`, `preview3d`, `canvas`, `diff`, `chart`,
+/// `drawing`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
     "row",
@@ -141,6 +189,8 @@ pub const DRAWN: &[&str] = &[
     "ledger",
     "button",
     "separator",
+    "pinmap",
+    "preview2d",
 ];
 
 pub use sparksmith_items::name_of;

@@ -2284,6 +2284,9 @@ mod generator_wait_tests;
 #[path = "app/items_tests.rs"]
 mod items_tests;
 #[cfg(test)]
+#[path = "app/items_views_tests.rs"]
+mod items_views_tests;
+#[cfg(test)]
 #[path = "app/keepout_tests.rs"]
 mod keepout_tests;
 #[cfg(test)]

@@ -65,6 +65,42 @@ pub fn pad_rect(area: Rect, bounds: ([f64; 2], [f64; 2]), pad: &PadView) -> Rect
     Rect::from_center_size(centre, size)
 }
 
+/// Paint `pads` from above, fitted into `area`, each filled and ringed as
+/// `look` says: the one package view of the pin-mux panel and of a
+/// plugin's pin map. The pads' screen rectangles, in their order; `None`
+/// without pads.
+pub fn paint(
+    painter: &egui::Painter,
+    area: Rect,
+    pads: &[PadView],
+    look: impl Fn(&PadView) -> (Color32, Option<Stroke>),
+) -> Option<Vec<Rect>> {
+    let extent = bounds(pads)?;
+    Some(
+        pads.iter()
+            .map(|pad| {
+                let shape = pad_rect(area, extent, pad);
+                let radius = if pad.round {
+                    shape.width().min(shape.height()) / 2.0
+                } else {
+                    1.0
+                };
+                let (fill, ring) = look(pad);
+                painter.rect_filled(shape, radius, fill);
+                if let Some(stroke) = ring {
+                    painter.rect_stroke(
+                        shape.expand(1.5),
+                        radius + 1.5,
+                        stroke,
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                shape
+            })
+            .collect(),
+    )
+}
+
 /// Draw the pads in a square of the available width (at most `max`) and
 /// return the terminal of a clicked pad.
 pub fn show(
@@ -85,41 +121,30 @@ pub fn show(
         t.container_border(t.dialog_rule),
         egui::StrokeKind::Inside,
     );
-    let extent = bounds(&model.pads)?;
     let area = rect.shrink(t.space_12);
     let mut clicked = None;
     let mut hovered = None;
     let pointer = response.hover_pos();
-    for pad in &model.pads {
-        let shape = pad_rect(area, extent, pad);
+    let shapes = paint(&painter, area, &model.pads, |pad| {
         let role = pad.terminal.and_then(|term| preview.role(model, term));
         let fill = match role.and_then(|r| model.tint_index(r.resource)) {
             Some(index) => tint(index),
             None => t.form_dim.gamma_multiply(0.45),
         };
-        let radius = if pad.round {
-            shape.width().min(shape.height()) / 2.0
-        } else {
-            1.0
-        };
-        painter.rect_filled(shape, radius, fill);
         let focused = focus.is_some() && pad.terminal == focus;
         let changed = pad
             .terminal
             .is_some_and(|term| preview.changed.contains(&term));
-        if focused || changed {
-            let stroke = if focused {
-                Stroke::new(2.0, t.form_ink)
-            } else {
-                Stroke::new(1.0, t.form_primary)
-            };
-            painter.rect_stroke(
-                shape.expand(1.5),
-                radius + 1.5,
-                stroke,
-                egui::StrokeKind::Outside,
-            );
-        }
+        let ring = if focused {
+            Some(Stroke::new(2.0, t.form_ink))
+        } else if changed {
+            Some(Stroke::new(1.0, t.form_primary))
+        } else {
+            None
+        };
+        (fill, ring)
+    })?;
+    for (pad, shape) in model.pads.iter().zip(&shapes) {
         if pointer.is_some_and(|p| shape.expand(1.0).contains(p)) {
             hovered = Some(pad);
         }
