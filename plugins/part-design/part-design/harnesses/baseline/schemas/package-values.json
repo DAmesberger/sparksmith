@@ -4,6 +4,10 @@
     "params": {
       "type": "object",
       "help": "The generator's parameters by key, each with the value the drawing or the land pattern states"
+    },
+    "stated": {
+      "type": "object",
+      "help": "What the land pattern states, in millimetres: count, pitch, row_span, pad, exposed_pad, each when stated"
     }
   }
 }

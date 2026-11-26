@@ -41,7 +41,7 @@ The founder's brief (25 November 2026): "we need the decision engine now. it sho
 
 **Open for you** (§10): nothing that version 1 waits for. One question is for later: whether the app should limit what a hosted model may read.
 
-**Whole plan:** version 1 is the contract (built), the host loop (built), the rest of the engine and what it shows 44–63 h, part design 40–59 h, KiCad import 28–39 h, tuning tools 26–37 h, MCP 8–10 h: about 145–210 agent hours in 17 slices, two or three in parallel. The order is the contract, then the part plugin. The app's side of the extensions is 60–89 h after that (§9).
+**Whole plan:** version 1 is about 180–250 agent hours in all, in four milestones, each ending in a demonstration on the Linux desktop: plugins run in the app; the part plugin; KiCad import; tuning and MCP. Three agents work beside each other. The app's side of the extensions is 60–89 h after that (§9).
 
 ---
 
@@ -110,6 +110,8 @@ The manifest is the `workflow.json` of the [workflow format](../workflow-format.
 | `contributes` | What it adds to the app beside its offer in the chat (§5) |
 
 A `harness.json` holds, per plugin, what a run profile and a harness profile hold for the chat: `models` (the exact model ids it is for), `title`, the read entries a model request may use, and the reply, condensing, nudge and repeat settings. The module is the same for every harness; a harness changes what the model is told, in which pieces, and in which order the methods are tried.
+
+**Where a plugin's source lives.** A generator's source is a crate in `generators/<name>/`; its bundle is generated from it (the manifest from the module's description, the part files) and ships in `library/generators/<name>/`. A harness plugin's source is in `plugins/<name>/`: its crate, and beside it its bundle `plugins/<name>/<name>/`, because that bundle is mostly hand-written data (the manifest, the method, the harnesses with their prompts and measured results) that is edited with the code and holds the built module. `generators/` stays what it is, a folder in which every crate is a generator with golden cases. Both are plugins of the one ABI, built and held to their committed modules by the same command (`cargo xtask generators`). A plugin's bundle ships in `library/assist/workflows/<name>/` once the window can run it.
 
 This is the plugin of the extension ABI ("a plugin is a bundle", §2.6 there): the same four exports, the same description, the same approval by hash. A generator is a plugin that offers `generate-part`. A harness plugin offers `step`. Both are effect `none`.
 
@@ -736,16 +738,16 @@ Contract first, then two or three agents in parallel. Each slice ends with its t
 
 **What E1 leaves to the slices named:** a group's requests are carried out one after the other, not at once (T1, where it is measured); `sub` answers that children are not run yet (K2); `listen` waits and no signal arrives (X2); a model request's context is text and JSON, not page images (P1); the window's desk does not rehearse a `dry_run` call yet (E4); the step rows and the model recording are two files (T1).
 
-Version 1 is about 145–210 hours from here, in four milestones. Each ends with a demonstration in the app.
+Version 1 is about 180–250 hours in all, the first visible slice counted, in four milestones. Each ends with a demonstration on the Linux desktop.
 
-| Milestone | Slices | Shows |
+| Milestone | Slices | Demonstration |
 |---|---|---|
-| M1 Plugins run in the app | E1, E2, E3, V1 | The two shipped workflows running as plugins; the land-pattern mismatch item |
-| M2 The part plugin | E4, E5, P1–P6, T1 | A part made from a datasheet on both package paths, in one block of the chat, with its measured results. The alpha waits for this |
-| M3 KiCad import | K0 (in parallel from the start), K1, K2 | A KiCad project imported with real parts |
+| M1 Plugins run in the app | E1, E2, E3, V1 | The datasheet workflow runs as a plugin, and a wrong pad size shows the mismatch item with the page excerpt, which Apply fixes |
+| M2 The part plugin | E4, E5, P1–P6, T1 | A real part from a datasheet, end to end; made again, it is found at step 0 with no model request; the mistakes of the 24 November runs are caught from their recordings. The alpha waits for this |
+| M3 KiCad import | K0 (in parallel from the start), K1, K2 | A board of 60 parts imported, with at most three cards before the build |
 | M4 Tuning and MCP | T2, T3, M1 | A person's own harness; the same run from an MCP client |
 
-Three agents work beside each other: one on the host (E1, E2, E4, T1), one on the components (E3, E5), one on engine entries (K0, then the verifier entries). Live model runs on a hosted model need your go and a budget; runs on the local models need none.
+After M4 come the extension slices X1–X6. Three agents work beside each other: the host agent (E1, E2, E4, T1), the UI agent (E3, E5) and the engine-entries agent (K0, then the verifier entries such as `library.compare_lands` and `library.match_generators`). P1–P6 go to whoever is free once E1 and E3 are in. Live model runs on a hosted model need your go and a budget; runs on the local models need none.
 
 **After version 1: the app's side of the extensions** (§5). The contract needs no change for them.
 
@@ -778,9 +780,10 @@ About 60–89 hours. X1 and X3 are independent of the rest; X5 and resident runs
 
 ### Decided, 26 November 2026
 
-12. **A plugin composes the app's components and typed drawings, and nothing else.** No plugin-drawn pixels (§4.2).
-13. **Every run records its tokens and how its decisions came out,** for benchmarking and tuning. Runs on local models need no budget; runs on a hosted model need a go and a budget (§6).
-14. **The alpha waits for the part plugin** (milestone M2, §9). KiCad's translator entries (K0) are built in parallel from the start.
+12. **The alpha waits for the part plugin** (milestone M2, §9). "1. yes"
+13. **A plugin composes the app's components and typed drawings, and nothing else:** no plugin-drawn pixels (§4.2). "2. yes"
+14. **Every run records the tokens it spent and the quality of its output per decision kind,** for benchmarking and tuning; a run on a hosted model needs a go and a budget (§6). "3. yes, but local models dont need a budget request. they need tokens spend and quality of output to benchmark the performance and tune the harness"
+15. **KiCad's translator entries (K0) are built in parallel from the start** (§9). "4. yes"
 
 ### Open
 

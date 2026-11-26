@@ -147,9 +147,14 @@ fn package(id: &str, code: &str) -> Value {
     says(id, "package", json!({"code": code, "terminals": 6}))
 }
 
-/// The values the model read off the drawing, by the generator's keys.
-fn values(id: &str, params: Value) -> Value {
-    says(id, "package-values", json!({"params": params}))
+/// The values the model read off the drawing: none beyond the preset's,
+/// and what the land pattern states, here six lands at this pitch (mm).
+fn values(id: &str, pitch: f64) -> Value {
+    says(
+        id,
+        "package-values",
+        json!({"params": {}, "stated": {"count": 6, "pitch": {"value": pitch}}}),
+    )
 }
 
 /// The run's result, as the plugin's `done` gave it.
@@ -170,7 +175,7 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         vec![
             pages("a1", 2),
             package("a2", "SOT-23-6"),
-            values("a3", json!({})),
+            values("a3", 0.95),
         ],
         &mut session,
     )?;
@@ -237,21 +242,25 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
             .is_some_and(|a| a.verified.iter().any(|v| v.by == "written-on-page" && v.ok))
     );
     assert_eq!(
-        by("package/generator").map(|(value, _)| value),
-        Some("tabbed".into())
+        by("package/generator"),
+        Some((
+            "tabbed/tabbed-sot-23-6".into(),
+            "check:library.match_generators".into()
+        ))
     );
-    // The generator took the values, and nothing has compared its lands
-    // with the drawing yet: the decision says so.
+    // The generator took the values, and the engine held the made lands
+    // to what the land pattern states: both verifiers passed.
     let made = ledger.get("package/values").ok_or("no values decision")?;
-    assert_eq!(made.status, Status::Unverified);
+    assert_eq!(made.status, Status::Settled, "{}", ran.record);
     assert!(made.answer.as_ref().is_some_and(|a| {
         a.verified
             .iter()
             .any(|v| v.by == "generator-accepts" && v.ok)
             && a.verified
                 .iter()
-                .any(|v| v.by == "lands-match-drawing" && !v.ok)
+                .any(|v| v.by == "lands-match-drawing" && v.ok)
     }));
+    assert_eq!(result["lands"], "match", "{result}");
     // The part is in the project's library, made in one undo step that
     // carries the run's name.
     let engine = session.engine();
@@ -277,7 +286,7 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
             pages("a2", 2),
             package("a3", "VQFN-16"),
             package("a4", "SOT-23-6"),
-            values("a5", json!({})),
+            values("a5", 0.95),
         ],
         &mut session,
     )?;
@@ -339,7 +348,7 @@ fn a_code_read_off_a_drawing_without_text_stays_unverified() -> Fallible {
         vec![
             pages("a1", 2),
             package("a2", "SOT-23-6"),
-            values("a3", json!({})),
+            values("a3", 0.95),
         ],
         &mut session,
     )?;
@@ -354,5 +363,46 @@ fn a_code_read_off_a_drawing_without_text_stays_unverified() -> Fallible {
             .any(|v| !v.ok && v.note.contains("drawings with no text"))
     }));
     assert_eq!(result["generator"], "tabbed", "{result}");
+    Ok(())
+}
+
+#[test]
+fn lands_that_are_not_what_the_drawing_states_go_back_and_the_part_is_made_again() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The model first reads a pitch of 0.5 mm off the land pattern; the
+    // generator's lands are 0.95 mm apart.
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.5),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.sent.len(), 4, "{}", ran.record);
+    // The engine's words about what differs reached the model.
+    assert!(
+        ran.sent[3].contains("are not what the land pattern states"),
+        "{}",
+        ran.sent[3]
+    );
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Settled);
+    // Made again in place: one component lineage, not two parts.
+    let library = &session.engine().project().library;
+    let mut lineages: Vec<_> = library.components.iter().map(|c| c.id).collect();
+    lineages.dedup();
+    assert_eq!(lineages.len(), 1, "{}", ran.record);
     Ok(())
 }

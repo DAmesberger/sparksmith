@@ -11,16 +11,20 @@
 //!    holds each page to its document.
 //! 2. **The package.** The model reads the package's code off the drawing
 //!    and ordering pages; a rule holds that the code is written there.
-//! 3. **Does a generator fit?** A rule: the generators are asked for the
-//!    presets that carry the code. One: it is taken. Several: the person
-//!    chooses. None: the package is worked out from scratch (a later
-//!    step of the flow; the run ends there for now).
+//! 3. **Does a generator fit?** An engine check, the one matching there is:
+//!    `library.match_generators` says which presets carry the code and have
+//!    the terminal count. One: it is taken. Several: the person chooses.
+//!    None: the package is worked out from scratch (a later step of the
+//!    flow; the run ends there for now).
 //! 4. **The generator as a tool.** The model reads the values the drawing
 //!    states and gives them by the generator's parameter keys; the
 //!    generator makes the component, symbol, package, footprint, binding
 //!    and 3D model in one call. What the generator refuses goes back to
-//!    the model with the generator's words. The lands are not compared
-//!    with the land pattern yet, so the values stay unverified.
+//!    the model with the generator's words.
+//! 5. **The lands against the drawing.** `library.compare_lands` holds the
+//!    made footprint to what the land pattern states. A mismatch goes back
+//!    to the model with the values that differ, and the part is made again
+//!    in place; one that stays is recorded, unverified, with its words.
 //!
 //! The pins, their functions and modes, the rule script and the marking
 //! are the flow's next steps.
@@ -103,11 +107,12 @@ pub enum Phase {
     Reading,
     Package,
     Verifying,
-    Generators,
+    Matching,
     Choosing,
     Describing,
     Values,
     Making,
+    Comparing,
     Done,
     Cancelled,
     Failed,
@@ -145,6 +150,13 @@ pub struct Choice {
     pub preset: String,
 }
 
+impl Choice {
+    /// The choice as a decision's value: `generator/preset`.
+    fn value(&self) -> String {
+        format!("{}/{}", self.generator, self.preset)
+    }
+}
+
 /// What the plugin remembers: what is open and the few values later steps
 /// need. No page text, no settled decisions.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +192,15 @@ pub struct State {
     /// off the drawing.
     pub described: String,
     pub values: String,
+    /// The made part's root and its footprint, as the generator reported
+    /// them; 0 until it is made.
+    pub root_id: u64,
+    pub root_revision: u64,
+    pub footprint_id: u64,
+    pub footprint_revision: u64,
+    /// How the lands compare with the drawing: empty until compared, then
+    /// `match`, `mismatch` or `unchecked`.
+    pub lands: String,
     pub tokens: u64,
 }
 
@@ -224,15 +245,11 @@ fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> 
         .choices
         .iter()
         .map(|choice| Candidate {
-            value: choice.generator.clone(),
-            title: if choice.preset.is_empty() {
-                choice.generator.clone()
-            } else {
-                format!("{} · preset {}", choice.generator, choice.preset)
-            },
+            value: choice.value(),
+            title: format!("{} · preset {}", choice.generator, choice.preset),
             evidence: vec![Evidence {
                 source: Source::Check,
-                reference: "library.generators".into(),
+                reference: "library.match_generators".into(),
                 page: 0,
                 location: choice.preset.clone(),
                 quote: state.code.clone(),
@@ -326,15 +343,28 @@ fn request_for(state: &State, entry: &Open) -> Request {
             file: state.text.clone(),
             want: vec!["/text".into()],
         },
-        "generators" => call(
-            "library.generators",
-            text_map(&[("text", state.code.clone())]),
-            &[
-                "/shipped/*/name",
-                "/shipped/*/presets/*/key",
-                "/shipped/*/presets/*/name",
-            ],
-        ),
+        "match" => {
+            // What is known of the package: its code and its terminals.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Known<'a> {
+                package: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                terminals: Option<u32>,
+            }
+            call(
+                "library.match_generators",
+                json(&Known {
+                    package: &state.code,
+                    terminals: (state.terminals > 0).then_some(state.terminals),
+                }),
+                &[
+                    "/presets/*/fits",
+                    "/presets/*/generator",
+                    "/presets/*/preset",
+                ],
+            )
+        }
         "describe" => call(
             "library.generators",
             if state.preset.is_empty() {
@@ -375,12 +405,23 @@ fn request_for(state: &State, entry: &Open) -> Request {
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Made<'a> {
+                id: u64,
+                kind: &'a str,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Make<'a> {
                 generator: &'a str,
                 name: &'a str,
                 params: Held<'a>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 preset: Option<&'a str>,
+                /// Made again after a mismatch: the next revision of the
+                /// same part, not a second part.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                replaces: Option<Made<'a>>,
                 scope: &'a str,
             }
             Request::Call {
@@ -394,11 +435,63 @@ fn request_for(state: &State, entry: &Open) -> Request {
                         at: "/params",
                     },
                     preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
+                    replaces: (state.root_id > 0).then_some(Made {
+                        id: state.root_id,
+                        kind: "component",
+                        revision: state.root_revision,
+                    }),
                     scope: "component",
                 }),
-                want: vec!["/outcome/report/root".into()],
+                want: vec![
+                    "/outcome/report/root".into(),
+                    "/outcome/report/revisions/*/record/local".into(),
+                ],
                 dry_run: false,
             }
+        }
+        "lands" => {
+            // What the land pattern states stays with the host too, in the
+            // model's answer.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Revision {
+                id: u64,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Footprint {
+                revision: Revision,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Compare<'a> {
+                footprint: Footprint,
+                stated: Held<'a>,
+            }
+            call(
+                "library.compare_lands",
+                json(&Compare {
+                    footprint: Footprint {
+                        revision: Revision {
+                            id: state.footprint_id,
+                            revision: state.footprint_revision,
+                        },
+                    },
+                    stated: Held {
+                        handle: &state.values,
+                        at: "/stated",
+                    },
+                }),
+                &["/ok", "/rows/*/ok", "/rows/*/words"],
+            )
         }
         _ => Request::Decide {
             id: entry.id,
@@ -406,7 +499,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
             recommended: state
                 .choices
                 .first()
-                .map(|choice| choice.generator.clone())
+                .map(Choice::value)
                 .unwrap_or_else(|| FROM_SCRATCH.into()),
         },
     }
@@ -516,27 +609,6 @@ fn searchable(text: &str) -> bool {
         >= 40
 }
 
-/// The preset of a generator that is the package `code`: the one whose
-/// key ends with the code or whose name is the code, else the only one
-/// that has the code in its key or name; empty when none or several do
-/// (the code may be one of a preset's other names, or name a family).
-fn preset_for(code: &str, keys: &[String], titles: &[String]) -> String {
-    let code = code.trim().to_ascii_lowercase();
-    let exact = keys.iter().zip(titles).find(|(key, title)| {
-        key.to_ascii_lowercase().ends_with(&code) || title.eq_ignore_ascii_case(&code)
-    });
-    if let Some((key, _)) = exact {
-        return key.clone();
-    }
-    let mut holding = keys.iter().zip(titles).filter(|(key, title)| {
-        key.to_ascii_lowercase().contains(&code) || title.to_ascii_lowercase().contains(&code)
-    });
-    match (holding.next(), holding.next()) {
-        (Some((key, _)), None) => key.clone(),
-        _ => String::new(),
-    }
-}
-
 /// The run's result, as the bench and the result item read it.
 fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
     #[derive(Serialize)]
@@ -544,6 +616,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
     struct Shown<'a> {
         code: &'a str,
         generator: &'a str,
+        lands: &'a str,
         pages: &'a Pages,
         path: &'a str,
         preset: &'a str,
@@ -552,6 +625,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
     json(&Shown {
         code: &state.code,
         generator,
+        lands: &state.lands,
         pages: &state.pages,
         path,
         preset,
@@ -559,64 +633,105 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
     })
 }
 
-/// The generator is decided: record it and end this version's run.
+/// The generator is decided (`choice` is a candidate's value, a
+/// `generator/preset` or [`FROM_SCRATCH`]): record it, and go on to the
+/// generator's values, or end where the package must be worked out from
+/// the drawing.
 fn decided(
     state: &mut State,
-    generator: &str,
+    choice: &str,
     by: &str,
     why: String,
     confidence: Confidence,
 ) -> Vec<Request> {
-    let preset = state
-        .choices
-        .iter()
-        .find(|choice| choice.generator == generator)
-        .map(|choice| choice.preset.clone())
-        .unwrap_or_default();
     let settled = generator_decision(
         state,
-        Some(answer(generator, by, why, Vec::new(), confidence)),
+        Some(answer(choice, by, why, Vec::new(), confidence)),
         Status::Settled,
     );
-    let (path, summary): (&str, String) = if generator == FROM_SCRATCH {
-        (
-            "from-scratch",
-            format!(
-                "{}: no generator makes the package {}; it is worked out from the drawing.",
-                state.part, state.code
-            ),
-        )
-    } else {
-        (
-            "generator",
-            if preset.is_empty() {
-                format!(
-                    "{}: the package {} is made by the generator {generator}.",
-                    state.part, state.code
-                )
-            } else {
-                format!(
-                    "{}: the package {} is made by the generator {generator} (preset {preset}).",
-                    state.part, state.code
-                )
-            },
-        )
-    };
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
     }];
-    if generator == FROM_SCRATCH {
-        // Working a package out from the drawing is a later step of the
-        // flow: what is decided so far is kept.
-        let result = result(state, path, generator, &preset);
-        requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
-    } else {
+    let taken = state
+        .choices
+        .iter()
+        .find(|offered| offered.value() == choice)
+        .cloned();
+    match taken {
         // The generator as a tool: its parameters first, then the values
         // the drawing states.
-        state.generator = generator.to_string();
-        state.preset = preset;
-        requests.extend(ask(state, "describe", Phase::Describing));
+        Some(taken) => {
+            state.generator = taken.generator;
+            state.preset = taken.preset;
+            requests.extend(ask(state, "describe", Phase::Describing));
+        }
+        // Working a package out from the drawing is a later step of the
+        // flow: what is decided so far is kept.
+        None => {
+            let summary = format!(
+                "{}: no generator makes the package {}; it is worked out from the drawing.",
+                state.part, state.code
+            );
+            let result = result(state, "from-scratch", FROM_SCRATCH, "");
+            requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+        }
     }
+    requests
+}
+
+/// The package is made and its lands are judged: record the values'
+/// decision and end this version's run (the pins are the flow's next
+/// steps).
+fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
+    state.lands = lands.to_string();
+    let settled = decision(
+        "package/values",
+        KIND_VALUES,
+        format!(
+            "Which values does the drawing state for the package {} of {}?",
+            state.code, state.part
+        ),
+        answer(
+            &state.values,
+            "model",
+            format!(
+                "Read off pages {}; made by the generator {}.",
+                pages_to_read(&state.pages),
+                state.generator
+            ),
+            vec![
+                verified("generator-accepts", true, ""),
+                verified("lands-match-drawing", ok, note),
+            ],
+            if ok {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+        ),
+        if ok {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    );
+    let summary = if ok {
+        format!(
+            "{}: the package {} was made by the generator {}, and its lands are what the drawing states. The pins come next.",
+            state.part, state.code, state.generator
+        )
+    } else {
+        format!(
+            "{}: the package {} was made by the generator {}; its lands are not borne out by the drawing ({note}). The pins come next.",
+            state.part, state.code, state.generator
+        )
+    };
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    let mut requests = vec![Request::Record {
+        decisions: vec![settled],
+    }];
+    requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
     requests
 }
 
@@ -685,6 +800,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 preset: String::new(),
                 described: String::new(),
                 values: String::new(),
+                root_id: 0,
+                root_revision: 0,
+                footprint_id: 0,
+                footprint_revision: 0,
+                lands: String::new(),
                 tokens: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
@@ -823,6 +943,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         format!("The generator refused these values: {}", refusal.message),
                     )
                 }
+                // The lands could not be compared (nothing stated, a
+                // footprint the engine does not find): the package stands,
+                // unverified, with the engine's words.
+                ("lands", Some(refusal)) => made(&mut state, "unchecked", false, &refusal.message),
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
                     end(
@@ -917,56 +1041,62 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         let mut requests = vec![Request::Record {
                             decisions: vec![settled],
                         }];
-                        requests.extend(ask(&mut state, "generators", Phase::Generators));
+                        requests.extend(ask(&mut state, "match", Phase::Matching));
                         requests
                     }
                 }
-                ("generators", None) => {
+                ("match", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-                    struct Listed {
-                        #[serde(rename = "/shipped/*/name", default)]
-                        names: Vec<String>,
-                        #[serde(rename = "/shipped/*/presets/*/key", default)]
-                        keys: Vec<Vec<String>>,
-                        #[serde(rename = "/shipped/*/presets/*/name", default)]
-                        titles: Vec<Vec<String>>,
+                    struct Matched {
+                        #[serde(rename = "/presets/*/fits", default)]
+                        fits: Vec<bool>,
+                        #[serde(rename = "/presets/*/generator", default)]
+                        generators: Vec<String>,
+                        #[serde(rename = "/presets/*/preset", default)]
+                        presets: Vec<String>,
                     }
-                    let listed: Listed = codec::read(view.as_bytes(), limit).unwrap_or_default();
-                    // A list that was cut, or names and presets that do not
-                    // pair up, decide nothing.
-                    let paired = !cut
-                        && listed.names.len() == listed.keys.len()
-                        && listed.names.len() == listed.titles.len();
-                    state.choices = if paired {
-                        listed
-                            .names
-                            .into_iter()
-                            .zip(listed.keys.iter().zip(&listed.titles))
-                            .map(|(generator, (keys, titles))| Choice {
-                                generator,
-                                preset: preset_for(&state.code, keys, titles),
-                            })
+                    let matched: Matched = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    // A list that was cut, or columns that do not pair up,
+                    // decide nothing.
+                    let whole = !cut
+                        && matched.fits.len() == matched.generators.len()
+                        && matched.fits.len() == matched.presets.len();
+                    state.choices = if whole {
+                        matched
+                            .fits
+                            .iter()
+                            .zip(matched.generators.into_iter().zip(matched.presets))
+                            .filter(|(fits, _)| **fits)
+                            .map(|(_, (generator, preset))| Choice { generator, preset })
                             .take(MAX_CHOICES)
                             .collect()
                     } else {
                         Vec::new()
                     };
-                    match state.choices.len() {
-                        0 => decided(
+                    match (whole, state.choices.len()) {
+                        (false, _) => decided(
                             &mut state,
                             FROM_SCRATCH,
-                            "rule:preset-for-code",
-                            "No generator has a preset for this package.".into(),
+                            "check:library.match_generators",
+                            "The presets could not be read whole, so none is taken.".into(),
+                            Confidence::Low,
+                        ),
+                        (true, 0) => decided(
+                            &mut state,
+                            FROM_SCRATCH,
+                            "check:library.match_generators",
+                            "No preset carries this package's code with its terminal count.".into(),
                             Confidence::Medium,
                         ),
-                        1 => {
-                            let generator = state.choices[0].generator.clone();
+                        (true, 1) => {
+                            let choice = state.choices[0].value();
                             decided(
                                 &mut state,
-                                &generator,
-                                "rule:preset-for-code",
-                                "One generator has a preset for this package.".into(),
+                                &choice,
+                                "check:library.match_generators",
+                                "One preset carries this package's code with its terminal count."
+                                    .into(),
                                 Confidence::High,
                             )
                         }
@@ -980,52 +1110,86 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     ask(&mut state, "values", Phase::Values)
                 }
                 ("make", None) => {
-                    // The generator took the values. Its lands are not
-                    // compared with the land pattern yet: unverified.
-                    let made = decision(
-                        "package/values",
-                        KIND_VALUES,
-                        format!(
-                            "Which values does the drawing state for the package {} of {}?",
-                            state.code, state.part
+                    // The generator took the values: what it made, and its
+                    // footprint, for the comparison with the land pattern.
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Made {
+                        #[serde(default)]
+                        id: u64,
+                        #[serde(default)]
+                        kind: String,
+                        #[serde(default)]
+                        revision: u64,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Report {
+                        #[serde(rename = "/outcome/report/root", default)]
+                        root: Made,
+                        #[serde(rename = "/outcome/report/revisions/*/record/local", default)]
+                        expansion: Vec<Made>,
+                    }
+                    let report: Report = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    state.root_id = report.root.id;
+                    state.root_revision = report.root.revision;
+                    match report
+                        .expansion
+                        .iter()
+                        .find(|made| made.kind == "footprint")
+                    {
+                        Some(footprint) => {
+                            state.footprint_id = footprint.id;
+                            state.footprint_revision = footprint.revision;
+                            ask(&mut state, "lands", Phase::Comparing)
+                        }
+                        None => made(
+                            &mut state,
+                            "unchecked",
+                            false,
+                            "the generator's report names no footprint to compare",
                         ),
-                        answer(
-                            &state.values,
-                            "model",
+                    }
+                }
+                ("lands", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Compared {
+                        #[serde(rename = "/ok", default)]
+                        ok: bool,
+                        #[serde(rename = "/rows/*/ok", default)]
+                        oks: Vec<bool>,
+                        #[serde(rename = "/rows/*/words", default)]
+                        words: Vec<String>,
+                    }
+                    let compared: Compared =
+                        codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let differing: Vec<&str> = compared
+                        .oks
+                        .iter()
+                        .zip(&compared.words)
+                        .filter(|(ok, _)| !**ok)
+                        .map(|(_, words)| words.as_str())
+                        .collect();
+                    let told = differing.join("; ");
+                    if compared.ok {
+                        made(&mut state, "match", true, "")
+                    } else if state.attempt < state.attempts_values {
+                        // Back to the model with what differs; the part is
+                        // made again in place.
+                        let limit = state.attempts_values;
+                        refused(
+                            &mut state,
+                            "values",
+                            Phase::Values,
+                            limit,
                             format!(
-                                "Read off pages {}; made by the generator {}.",
-                                pages_to_read(&state.pages),
-                                state.generator
+                                "The lands the generator made are not what the land pattern states: {told}. Give the generator's parameters that set them, or correct what you read off the land pattern."
                             ),
-                            vec![
-                                verified("generator-accepts", true, ""),
-                                verified(
-                                    "lands-match-drawing",
-                                    false,
-                                    "the lands are not compared with the land pattern yet",
-                                ),
-                            ],
-                            Confidence::Medium,
-                        ),
-                        Status::Unverified,
-                    );
-                    let summary = format!(
-                        "{}: the package {} was made by the generator {}. Its lands are not checked against the drawing yet; the pins come next.",
-                        state.part, state.code, state.generator
-                    );
-                    let (generator, preset) = (state.generator.clone(), state.preset.clone());
-                    let result = result(&state, "generator", &generator, &preset);
-                    let mut requests = vec![Request::Record {
-                        decisions: vec![made],
-                    }];
-                    requests.extend(end(
-                        &mut state,
-                        Phase::Done,
-                        Outcome::Partial,
-                        summary,
-                        result,
-                    ));
-                    requests
+                        )
+                    } else {
+                        made(&mut state, "mismatch", false, &told)
+                    }
                 }
                 _ => Vec::new(),
             };
@@ -1185,7 +1349,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 .map(|chosen| chosen.value)
                 .unwrap_or_default();
             let offered =
-                choice == FROM_SCRATCH || state.choices.iter().any(|c| c.generator == choice);
+                choice == FROM_SCRATCH || state.choices.iter().any(|c| c.value() == choice);
             let requests = if offered {
                 decided(
                     &mut state,
@@ -1256,19 +1420,6 @@ mod tests {
         assert!(searchable(
             "=== page 31 ===\nPACKAGE OUTLINE DBV0005A SOT-23 5 LEADS 0.95 MM PITCH\n"
         ));
-    }
-
-    #[test]
-    fn a_preset_is_the_code_s_own_or_the_only_one_that_holds_it() {
-        let keys: Vec<String> = ["tabbed-sot-23-3", "tabbed-sot-23-6", "tabbed-sot-223"]
-            .map(String::from)
-            .to_vec();
-        let titles: Vec<String> = ["SOT-23", "SOT-23-6", "SOT-223"].map(String::from).to_vec();
-        assert_eq!(preset_for("SOT-23-6", &keys, &titles), "tabbed-sot-23-6");
-        assert_eq!(preset_for("sot-223", &keys, &titles), "tabbed-sot-223");
-        // A family's name fits several, and another name fits none here.
-        assert_eq!(preset_for("SOT", &keys, &titles), "");
-        assert_eq!(preset_for("SC-74", &keys, &titles), "");
     }
 
     #[test]

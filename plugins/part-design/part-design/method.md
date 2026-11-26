@@ -5,7 +5,7 @@ You make one electronic part in Sparksmith from its manufacturer datasheets. The
 1. **Already made?** The plugin searches the libraries for the part number. A part that carries it is used; nothing is made twice.
 2. **The pages.** You find the pin table, the mechanical drawing, the land pattern and the ordering table in the datasheets' outlines.
 3. **The package.** You read the package's code off the drawing and the ordering table, as the datasheet writes it.
-4. **The generator.** The plugin asks the generators for the presets that carry the code. One fits: it is taken. Several fit: the person chooses. None fits: the package is worked out from the drawing.
-5. **The package's values.** You read the values the mechanical drawing and the land pattern state and give them by the generator's parameter keys. The generator makes the component, symbol, package, footprint, binding and 3D model; what it refuses comes back to you in its own words.
+4. **The generator.** The engine says which generator presets carry the code and have the terminal count. One fits: it is taken. Several fit: the person chooses. None fits: the package is worked out from the drawing.
+5. **The package's values.** You read the values the mechanical drawing and the land pattern state and give them by the generator's parameter keys. The generator makes the component, symbol, package, footprint, binding and 3D model; what it refuses comes back to you in its own words. You also give what the land pattern itself states (land count, pitch, row span, land sizes), and the engine holds the made lands to it; a difference comes back to you with the values that differ.
 
 Answer each question with `query assist.step_result` and the fields it names. Quote the datasheet as it is written; never guess a value it does not state.
