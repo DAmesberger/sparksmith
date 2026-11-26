@@ -1125,12 +1125,12 @@ impl Request {
             entry!(
                 CompareLands,
                 "A footprint's lands against the numbers its land pattern states, each value ok or not.",
-                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\".",
+                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\". The footprint model has no exposed or thermal pad kind, so the exposed pad is the largest land with at least 4 times the next one's area; `exposed_by` and `exposed_words` say so.",
             ),
             entry!(
                 ValueOnPage,
                 "Whether a value is printed on the page of an attached document it is cited to.",
-                "Finds every number on the cited page of a document attached to this session equal to the value (a decimal comma reads as a point; a number inside another word does not count), with the words around it and whether the unit given follows. Not found on that page, it names the other pages that print it. No model.",
+                "Finds every number on the cited page of a document attached to this session equal to the value (a decimal comma reads as a point; a number inside another word does not count), with the words around it and whether the unit given follows. A value that is the min, nom or max of a table row (three ascending numbers apart by spaces, as \"1.63 1.68 1.73\") or the low or high end of a printed range (\"1.63–1.73\"), or lies between, matches too; each match says its kind (exact, min, nom, max, in_range), and a row or range counts with its unit when the page prints the unit, as in a column heading. Not found on that page, it names the other pages that print it. No model.",
             ),
             entry!(
                 KicadCompare,
