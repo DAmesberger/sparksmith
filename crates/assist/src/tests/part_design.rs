@@ -25,19 +25,68 @@ fn bundle() -> Fallible<Bundle> {
     )?)
 }
 
-/// A person who takes the first generator offered.
+/// The bundle with its baseline policy for the package's values changed
+/// to go on without the person: a copy in `dir`.
+fn bundle_that_marks(dir: &tempfile::TempDir) -> Fallible<Bundle> {
+    fn copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    let folder = dir.path().join("part-design");
+    copy(&plugin_folder().join("part-design"), &folder)?;
+    let policies = folder.join("harnesses/baseline/policies.json");
+    let text = std::fs::read_to_string(&policies)?;
+    let marks = text.replace("\"unverified\": \"ask\"", "\"unverified\": \"mark\"");
+    assert_ne!(text, marks, "the baseline asks the person");
+    std::fs::write(&policies, marks)?;
+    Ok(Bundle::load(
+        load::load_folder(&folder, Source::Shipped)?,
+        None,
+    )?)
+}
+
+/// A person who takes the first generator offered, and answers each item
+/// that waits with the next of `acts`.
 #[derive(Default)]
 struct Chooser {
-    asked: Vec<(u32, String)>,
+    /// The actions to take in the items shown, in order.
+    acts: Vec<&'static str>,
+    asked: Vec<(u32, String, Value)>,
     shown: Vec<String>,
+    /// Each item shown: its layout and its data.
+    items: Vec<(String, Value)>,
 }
 
 impl Person for Chooser {
     fn show(&mut self, shown: &Shown<'_>) {
-        if let Shown::Decision { id, decision, .. } = shown {
-            self.shown.push(decision.id.clone());
-            let first = decision.candidates.first().map(|c| c.value.clone());
-            self.asked.push((*id, first.unwrap_or_default()));
+        match shown {
+            Shown::Decision { id, decision, .. } => {
+                self.shown.push(decision.id.clone());
+                let first = decision.candidates.first().map(|c| c.value.clone());
+                self.asked.push((
+                    *id,
+                    "choose".into(),
+                    json!({"value": first.unwrap_or_default()}),
+                ));
+            }
+            Shown::Item {
+                id, layout, data, ..
+            } => {
+                self.items.push(((*layout).to_owned(), (*data).clone()));
+                if !self.acts.is_empty() {
+                    let action = self.acts.remove(0);
+                    self.asked.push((*id, action.into(), json!({})));
+                }
+            }
         }
     }
 
@@ -47,12 +96,8 @@ impl Person for Chooser {
         if self.asked.is_empty() {
             return Waited::Gone;
         }
-        let (id, value) = self.asked.remove(0);
-        Waited::Did {
-            id,
-            action: "choose".into(),
-            values: json!({"value": value}),
-        }
+        let (id, action, values) = self.asked.remove(0);
+        Waited::Did { id, action, values }
     }
 }
 
@@ -116,17 +161,34 @@ struct Ran {
 }
 
 fn run(sheet: String, part: &str, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
-    let bundle = bundle()?;
+    run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        part,
+        replies,
+        session,
+    )
+}
+
+/// A run of `bundle` with `person` answering.
+fn run_as(
+    bundle: &Bundle,
+    mut person: Chooser,
+    sheet: String,
+    part: &str,
+    replies: Vec<Value>,
+    session: &mut Session,
+) -> Fallible<Ran> {
     let config = local_config(131_072)?;
     let mut backend = openai(replies, &config);
-    let mut person = Chooser::default();
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
     inputs.insert("datasheets".into(), json!([sheet]));
     inputs.insert("part".into(), json!(part));
     let outcome = run_plugin(
         PluginRun {
-            bundle: &bundle,
+            bundle,
             inputs,
             grant: config.reach.grant(),
             config: &config,
@@ -402,8 +464,11 @@ fn lands_that_are_not_what_the_drawing_states_go_back_and_the_part_is_made_again
     let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     // The model first reads a pitch of 0.5 mm off the land pattern; the
-    // generator's lands are 0.95 mm apart.
-    let ran = run(
+    // generator's lands are 0.95 mm apart. The harness's policy goes on
+    // without the person.
+    let ran = run_as(
+        &bundle_that_marks(&dir)?,
+        Chooser::default(),
         datasheet(&dir, "SOT-23-6")?,
         "Exemplar EXR-6DBVR",
         vec![
@@ -582,16 +647,17 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // oracle with the case's truth.
             "exr6-several-presets-fit: partial generator requests=3 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            // The wrong pitch cost one more model request, and no decision.
-            "exr6-wrong-pitch-first: partial generator requests=4 right=false missing=[] \
-             | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // The model read a wrong pitch off the land pattern: the person
+            // saw the difference and kept the generated lands.
+            "exr6-wrong-pitch-first: partial generator requests=3 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
              | part.known 1/0/0/0",
         ],
         "{records}"
     );
-    assert_eq!(backend.wire.posts.len(), 15);
+    assert_eq!(backend.wire.posts.len(), 14);
     Ok(())
 }
 
@@ -608,7 +674,9 @@ fn a_pad_size_the_made_lands_do_not_have_is_named_and_the_values_stay_unverified
             json!({"params": {}, "stated": {"count": 6, "pad": {"width": 3.0, "length": 3.0}}}),
         )
     };
-    let ran = run(
+    let ran = run_as(
+        &bundle_that_marks(&dir)?,
+        Chooser::default(),
         datasheet(&dir, "SOT-23-6")?,
         "Exemplar EXR-6DBVR",
         vec![
@@ -645,5 +713,147 @@ fn a_pad_size_the_made_lands_do_not_have_is_named_and_the_values_stay_unverified
     let mut lineages: Vec<_> = library.components.iter().map(|c| c.id).collect();
     lineages.dedup();
     assert_eq!(lineages.len(), 1, "{}", ran.record);
+    Ok(())
+}
+
+/// The baseline asks the person when the made lands differ from what the
+/// model read off the land pattern: the item shows each compared value
+/// beside the land pattern's page.
+#[test]
+fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["apply"],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.5),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    // One item, in the bundle's layout, with the data its parts read.
+    assert_eq!(ran.person.items.len(), 1, "{}", ran.record);
+    let (layout, data) = &ran.person.items[0];
+    assert_eq!(layout, "lands");
+    assert_eq!(data["decision"], "package/lands");
+    assert_eq!(
+        data["rows"][0],
+        json!({"what": "Pitch", "stated": "0.5 mm", "made": "0.95 mm", "state": "check"}),
+        "{data}"
+    );
+    assert_eq!(data["rows"][1]["what"], "Lands", "{data}");
+    assert_eq!(data["rows"][1]["state"], "ok", "{data}");
+    assert_eq!(
+        data["source"],
+        json!({"source": "document", "reference": "exr6.pdf", "page": 2,
+               "location": "Pitch", "quote": "0.5 mm"}),
+        "{data}"
+    );
+    assert_eq!(data["stated"], "0.5 mm");
+    let file = plugin_folder().join("part-design/data/items/lands.json");
+    let shipped = sparksmith_automation::workflow::items::ItemLayout::parse(
+        &std::fs::read_to_string(file)?,
+        "lands",
+    )?;
+    let actions: Vec<&str> = shipped.actions.iter().map(|a| a.id.as_str()).collect();
+    assert_eq!(actions, ["keep", "apply"]);
+    for pointer in ["/title", "/summary", "/rows", "/source", "/stated"] {
+        assert!(data.pointer(pointer).is_some(), "{pointer}: {data}");
+    }
+    // Apply: the model was asked for the drawing's values, the part was
+    // made again in place, and its lands are what the drawing states.
+    assert_eq!(ran.sent.len(), 4, "{}", ran.record);
+    assert!(
+        ran.sent[3].contains("The person chose the drawing's values"),
+        "{}",
+        ran.sent[3]
+    );
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let ledger = &ran.outcome.ledger;
+    let chosen = ledger.get("package/lands").ok_or("no lands decision")?;
+    assert!(
+        chosen
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.value == "apply" && a.by == "person")
+    );
+    let made = ledger.get("package/values").ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Settled);
+    let library = &session.engine().project().library;
+    let mut lineages: Vec<_> = library.components.iter().map(|c| c.id).collect();
+    lineages.dedup();
+    assert_eq!(lineages.len(), 1, "{}", ran.record);
+    Ok(())
+}
+
+#[test]
+fn the_person_keeps_the_generated_lands_and_the_values_stay_unverified() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let replies = || vec![pages("a1", 2), package("a2", "SOT-23-6"), values("a3", 0.5)];
+    // Nobody answers: the run waits at the item.
+    let mut session = profiled_session();
+    let waits = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        replies(),
+        &mut session,
+    )?;
+    assert!(
+        matches!(waits.outcome.end, End::Waiting),
+        "{:?}\n{}",
+        waits.outcome.end,
+        waits.record
+    );
+    assert_eq!(waits.person.items.len(), 1, "{}", waits.record);
+    // Keep: the part stands as generated, and the ledger says who decided
+    // and what differs.
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["keep"],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        replies(),
+        &mut session,
+    )?;
+    let (outcome, told) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{told}\n{}", ran.record);
+    assert_eq!(told["lands"], "kept", "{told}\n{}", ran.record);
+    assert_eq!(ran.sent.len(), 3, "{}", ran.record);
+    let ledger = &ran.outcome.ledger;
+    let chosen = ledger.get("package/lands").ok_or("no lands decision")?;
+    assert!(
+        chosen
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.value == "keep" && a.by == "person")
+    );
+    let made = ledger.get("package/values").ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Unverified);
+    assert!(
+        made.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "lands-match-drawing"
+                && !v.ok
+                && v.note.contains("Pitch 0.95 mm built, 0.5 mm stated"))),
+        "{:?}",
+        made.answer
+    );
     Ok(())
 }

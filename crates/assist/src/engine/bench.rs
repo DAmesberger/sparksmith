@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sparksmith_automation::{Grant, Session};
-use sparksmith_generator_abi::step::{Decision, Outcome, Status};
+use sparksmith_generator_abi::step::{Decision, Outcome, Status, Waits};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -261,10 +261,13 @@ pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
 
 /// The bench's person: a decision that reaches it is answered with the
 /// case's truth, so the run goes on and the decision counts as handed to
-/// the person. An item it cannot answer leaves the run waiting.
+/// the person. An item that waits and whose data names the decision it
+/// answers (`"decision": id`) is answered with the action whose id is that
+/// decision's truth. An item it cannot answer leaves the run waiting.
 pub struct Oracle<'a> {
     case: &'a Case,
-    asked: Vec<(u32, String)>,
+    /// What is open and answered: the id, the action, its values.
+    asked: Vec<(u32, String, Value)>,
 }
 
 impl<'a> Oracle<'a> {
@@ -278,45 +281,56 @@ impl<'a> Oracle<'a> {
 
 impl Person for Oracle<'_> {
     fn show(&mut self, shown: &Shown<'_>) {
-        if let Shown::Decision {
-            id,
-            decision,
-            recommended,
-        } = shown
-        {
-            let has = |value: &str| decision.candidates.iter().any(|c| c.value == value);
-            let value = match self.case.expected(&decision.id) {
-                Some(truth) if has(&truth.value) => truth.value.clone(),
-                _ if has(recommended) => (*recommended).to_owned(),
-                _ => decision
-                    .candidates
-                    .first()
-                    .map(|c| c.value.clone())
-                    .unwrap_or_default(),
-            };
-            self.asked.retain(|(open, _)| open != id);
-            self.asked.push((*id, value));
+        match shown {
+            Shown::Decision {
+                id,
+                decision,
+                recommended,
+            } => {
+                let has = |value: &str| decision.candidates.iter().any(|c| c.value == value);
+                let value = match self.case.expected(&decision.id) {
+                    Some(truth) if has(&truth.value) => truth.value.clone(),
+                    _ if has(recommended) => (*recommended).to_owned(),
+                    _ => decision
+                        .candidates
+                        .first()
+                        .map(|c| c.value.clone())
+                        .unwrap_or_default(),
+                };
+                self.asked.retain(|(open, _, _)| open != id);
+                self.asked
+                    .push((*id, "choose".into(), json!({"value": value})));
+            }
+            Shown::Item {
+                id, data, waits, ..
+            } => {
+                self.asked.retain(|(open, _, _)| open != id);
+                let truth = data["decision"]
+                    .as_str()
+                    .and_then(|decision| self.case.expected(decision));
+                if *waits != Waits::No
+                    && let Some(truth) = truth
+                {
+                    self.asked.push((*id, truth.value.clone(), json!({})));
+                }
+            }
         }
     }
 
     fn close(&mut self, id: u32) {
-        self.asked.retain(|(open, _)| *open != id);
+        self.asked.retain(|(open, _, _)| *open != id);
     }
 
     fn wait(&mut self, open: &[(u32, Open)]) -> Waited {
         let Some(at) = self
             .asked
             .iter()
-            .position(|(id, _)| open.iter().any(|(open, _)| open == id))
+            .position(|(id, _, _)| open.iter().any(|(open, _)| open == id))
         else {
             return Waited::Gone;
         };
-        let (id, value) = self.asked.remove(at);
-        Waited::Did {
-            id,
-            action: "choose".into(),
-            values: json!({"value": value}),
-        }
+        let (id, action, values) = self.asked.remove(at);
+        Waited::Did { id, action, values }
     }
 }
 

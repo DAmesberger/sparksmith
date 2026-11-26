@@ -310,7 +310,7 @@ Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
 
 `split` is `train` (what a harness is tuned on), `dev` (what a change is judged on) or `held` (what nobody tunes on). A truth names a decision by its id, where `*` stands for one segment; the first that fits holds. `tolerance` is for whole numbers.
 
-**A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on.
+**A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on. An item that waits is answered when its data names the decision it stands for (`"decision": id`): with the action whose id is that decision's truth. An item the oracle cannot answer leaves the run waiting.
 
 **The results** (`bench::results`, `write_results`) are the harness's `results.json`: the counts per decision kind over the `dev` and `held` cases, both splits' totals, the medians per case and per path (the `path` of a run's `done` result), the model as declared, the harness's digest, the module's hash, and the corpus's id with the digest of its case files. `bench::table` prints one line per `train` and `dev` case and only the total of `held`.
 

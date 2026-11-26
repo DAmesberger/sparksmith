@@ -46,8 +46,8 @@ use sparksmith_generator_sdk::export_plugin;
 use sparksmith_generator_sdk::step::Plugin;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, Request, Source, Status,
-    Usage, Verified, limits,
+    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, PLACE_CHAT, Request, Source,
+    Status, Usage, Verified, Waits, limits,
 };
 
 /// The state format this module writes.
@@ -59,6 +59,13 @@ pub const KIND_PAGES: &str = "pages";
 pub const KIND_CODE: &str = "package.code";
 pub const KIND_GENERATOR: &str = "package.generator";
 pub const KIND_VALUES: &str = "package.values";
+pub const KIND_LANDS: &str = "package.lands";
+
+/// The item layout that shows how the made lands differ from the drawing
+/// (`data/items/lands.json`), and its two actions.
+const LANDS_LAYOUT: &str = "lands";
+const APPLY: &str = "apply";
+const KEEP: &str = "keep";
 
 /// The value of the generator decision when no generator makes the
 /// package: it is worked out from the drawing.
@@ -97,6 +104,10 @@ struct Policies {
 struct Policy {
     #[serde(default)]
     attempts: u32,
+    /// What happens to an answer no verifier bears out: `mark`, `ask` or
+    /// `block`.
+    #[serde(default)]
+    unverified: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +126,7 @@ pub enum Phase {
     Values,
     Making,
     Comparing,
+    Asking,
     Done,
     Cancelled,
     Failed,
@@ -208,8 +220,14 @@ pub struct State {
     /// the land pattern states is compared again, not made again.
     pub asked_params: String,
     pub made_params: String,
+    /// Whether the person is asked when the made lands differ from what
+    /// the land pattern states (the values' policy: `unverified` is `ask`).
+    pub ask_lands: bool,
+    /// The data of the item that shows the difference, while it is open.
+    pub differ: String,
     /// How the lands compare with the drawing: empty until compared, then
-    /// `match`, `mismatch` or `unchecked`.
+    /// `match`, `mismatch`, `kept` (they differ and the person kept them)
+    /// or `unchecked`.
     pub lands: String,
     pub tokens: u64,
 }
@@ -509,9 +527,23 @@ fn request_for(state: &State, entry: &Open) -> Request {
                         at: "/stated",
                     },
                 }),
-                &["/ok", "/rows/*/ok", "/rows/*/words"],
+                &[
+                    "/ok",
+                    "/rows/*/ok",
+                    "/rows/*/words",
+                    "/rows/*/what",
+                    "/rows/*/built",
+                    "/rows/*/stated",
+                ],
             )
         }
+        "differ" => Request::Item {
+            id: entry.id,
+            layout: LANDS_LAYOUT.into(),
+            data: state.differ.clone(),
+            waits: Waits::Once,
+            place: PLACE_CHAT.into(),
+        },
         _ => Request::Decide {
             id: entry.id,
             decision: generator_decision(state, None, Status::Person),
@@ -698,6 +730,124 @@ fn decided(
     requests
 }
 
+/// The text at `at` of a column of a view, empty when the column is short.
+fn nth(list: &[String], at: usize) -> &str {
+    list.get(at).map_or("", String::as_str)
+}
+
+/// A name a person reads for what `library.compare_lands` compared.
+fn land_title(what: &str) -> &str {
+    match what {
+        "pad" => "Land size",
+        "pitch" => "Pitch",
+        "row_span" => "Row span",
+        "exposed_pad" => "Exposed pad",
+        "count" => "Lands",
+        other => other,
+    }
+}
+
+/// One compared value of the lands: what it is, what the footprint has,
+/// what the land pattern states, and whether they agree.
+struct Compared<'a> {
+    what: &'a str,
+    built: &'a str,
+    stated: &'a str,
+    ok: bool,
+}
+
+/// The data of the item that shows the difference (layout
+/// [`LANDS_LAYOUT`]): every compared value, the land pattern's page
+/// beside the first that differs, and the decision the item answers.
+fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Row<'a> {
+        made: &'a str,
+        state: &'a str,
+        stated: &'a str,
+        what: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Differ<'a> {
+        decision: &'a str,
+        rows: Vec<Row<'a>>,
+        source: Evidence,
+        stated: &'a str,
+        summary: String,
+        title: &'a str,
+    }
+    let differing = rows.iter().filter(|row| !row.ok).count();
+    let first = rows.iter().find(|row| !row.ok);
+    let stated = first.map_or("", |row| row.stated);
+    let page = if state.pages.land_pattern > 0 {
+        state.pages.land_pattern
+    } else {
+        state.pages.drawing
+    };
+    json(&Differ {
+        decision: "package/lands",
+        rows: rows
+            .iter()
+            .map(|row| Row {
+                made: row.built,
+                state: if row.ok { "ok" } else { "check" },
+                stated: row.stated,
+                what: land_title(row.what),
+            })
+            .collect(),
+        source: Evidence {
+            source: Source::Document,
+            reference: state.pages.document.clone(),
+            page,
+            location: first.map_or("", |row| land_title(row.what)).into(),
+            quote: stated.into(),
+        },
+        stated,
+        summary: format!(
+            "{differing} of {} values read off the land pattern differ from the lands the generator made.",
+            rows.len()
+        ),
+        title: "Lands against the drawing",
+    })
+}
+
+/// The person's choice between the drawing's values and the made lands.
+fn lands_decision(state: &State, choice: &str) -> Decision {
+    let differs = |title: &str, value: &str| Candidate {
+        value: value.into(),
+        title: title.into(),
+        evidence: vec![Evidence {
+            source: Source::Check,
+            reference: "library.compare_lands".into(),
+            page: 0,
+            location: String::new(),
+            quote: state.note.clone(),
+        }],
+    };
+    Decision {
+        id: "package/lands".into(),
+        kind: KIND_LANDS.into(),
+        question: format!(
+            "The lands the generator made for {} differ from what was read off the drawing. Which stand?",
+            state.part
+        ),
+        candidates: vec![
+            differs("The drawing's values", APPLY),
+            differs("The generated lands", KEEP),
+        ],
+        answer: Some(answer(
+            choice,
+            "person",
+            "Chosen by the person.".into(),
+            Vec::new(),
+            Confidence::High,
+        )),
+        status: Status::Settled,
+    }
+}
+
 /// The package is made and its lands are judged: record the values'
 /// decision and end this version's run (the pins are the flow's next
 /// steps).
@@ -737,6 +887,11 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     let summary = if ok {
         format!(
             "{}: the package {} was made by the generator {}, and its lands are what the drawing states. The pins come next.",
+            state.part, state.code, state.generator
+        )
+    } else if lands == "kept" {
+        format!(
+            "{}: the package {} was made by the generator {}; its lands differ from what was read off the drawing ({note}) and were kept as generated. The pins come next.",
             state.part, state.code, state.generator
         )
     } else {
@@ -826,6 +981,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 footprint_revision: 0,
                 asked_params: String::new(),
                 made_params: String::new(),
+                ask_lands: policies
+                    .decisions
+                    .get(KIND_VALUES)
+                    .is_some_and(|policy| policy.unverified == "ask"),
+                differ: String::new(),
                 lands: String::new(),
                 tokens: 0,
             };
@@ -1206,16 +1366,21 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("lands", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-                    struct Compared {
+                    struct Reply {
                         #[serde(rename = "/ok", default)]
                         ok: bool,
                         #[serde(rename = "/rows/*/ok", default)]
                         oks: Vec<bool>,
                         #[serde(rename = "/rows/*/words", default)]
                         words: Vec<String>,
+                        #[serde(rename = "/rows/*/what", default)]
+                        whats: Vec<String>,
+                        #[serde(rename = "/rows/*/built", default)]
+                        builts: Vec<String>,
+                        #[serde(rename = "/rows/*/stated", default)]
+                        stateds: Vec<String>,
                     }
-                    let compared: Compared =
-                        codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let compared: Reply = codec::read(view.as_bytes(), limit).unwrap_or_default();
                     let differing: Vec<&str> = compared
                         .oks
                         .iter()
@@ -1226,6 +1391,23 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     let told = differing.join("; ");
                     if compared.ok {
                         made(&mut state, "match", true, "")
+                    } else if state.ask_lands {
+                        // The person sees what differs beside the land
+                        // pattern's page, and says which stands.
+                        let rows: Vec<Compared<'_>> = compared
+                            .oks
+                            .iter()
+                            .enumerate()
+                            .map(|(at, ok)| Compared {
+                                what: nth(&compared.whats, at),
+                                built: nth(&compared.builts, at),
+                                stated: nth(&compared.stateds, at),
+                                ok: *ok,
+                            })
+                            .collect();
+                        state.differ = differ_data(&state, &rows);
+                        state.note = told;
+                        ask(&mut state, "differ", Phase::Asking)
                     } else if state.attempt < state.attempts_values {
                         // Back to the model with what differs; the part is
                         // made again in place.
@@ -1397,11 +1579,45 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             };
             (state, requests)
         }
-        (Some(mut state), Event::Answer { id, values, .. }) => {
+        (Some(mut state), Event::Answer { id, action, values }) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
                 return Ok((state, Vec::new()));
             };
-            state.open.remove(at);
+            let entry = state.open.remove(at);
+            if entry.what == "differ" {
+                let requests = match action.as_str() {
+                    APPLY => {
+                        // The drawing's values stand: the model gives the
+                        // generator's parameters for them, and the part is
+                        // made again in place.
+                        let mut requests = vec![Request::Record {
+                            decisions: vec![lands_decision(&state, APPLY)],
+                        }];
+                        state.differ.clear();
+                        // The person's go is a new round of tries.
+                        state.attempt = 1;
+                        state.note = format!(
+                            "The person chose the drawing's values over the lands the generator made: {}. Give the generator's parameters that make the lands as the land pattern states.",
+                            state.note
+                        );
+                        requests.extend(ask(&mut state, "values", Phase::Values));
+                        requests
+                    }
+                    KEEP => {
+                        let mut requests = vec![Request::Record {
+                            decisions: vec![lands_decision(&state, KEEP)],
+                        }];
+                        state.differ.clear();
+                        let told = state.note.clone();
+                        requests.extend(made(&mut state, "kept", false, &told));
+                        requests
+                    }
+                    // Not one of the item's actions: it is shown again.
+                    _ => ask(&mut state, "differ", Phase::Asking),
+                };
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
             #[derive(Deserialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Chosen {

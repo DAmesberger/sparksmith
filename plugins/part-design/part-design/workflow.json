@@ -33,14 +33,15 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "44de084867599e46ea8c832e90f92ccfd8c6fcea7166e9caad46550aca601a25"
+    "sha256": "9aff4e7b6df1c48450f39c67d361672ba0d99dbf530ed9e3141c8aea36f10359"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
     {"kind": "pages", "title": "The pages that hold what the part needs", "verifiers": ["page-in-document"]},
     {"kind": "package.code", "title": "The package's code", "verifiers": ["written-on-page"]},
     {"kind": "package.generator", "title": "The generator that makes the package"},
-    {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "lands-match-drawing"]}
+    {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "lands-match-drawing"]},
+    {"kind": "package.lands", "title": "The drawing's values or the generated lands"}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

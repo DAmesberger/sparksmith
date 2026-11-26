@@ -1,0 +1,18 @@
+{"format": 1, "name": "lands", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "lands", "at": "/rows", "key": "what", "columns": [
+    {"id": "what", "title": "Land", "kind": "text"},
+    {"id": "stated", "title": "Drawing", "kind": "text"},
+    {"id": "made", "title": "Generated", "kind": "text"},
+    {"id": "state", "title": "State", "kind": "state"}]},
+  {"part": "excerpt", "at": "/source", "value_at": "/stated"}],
+ "large": [{"part": "row", "parts": [
+  {"part": "table", "id": "lands", "at": "/rows", "key": "what", "columns": [
+    {"id": "what", "title": "Land", "kind": "text"},
+    {"id": "stated", "title": "Drawing", "kind": "text"},
+    {"id": "made", "title": "Generated", "kind": "text"},
+    {"id": "state", "title": "State", "kind": "state"}]},
+  {"part": "excerpt", "at": "/source", "value_at": "/stated"}]}],
+ "actions": [{"id": "keep", "title": "Keep the generated lands"},
+             {"id": "apply", "title": "Apply the drawing's values", "primary": true}]}
