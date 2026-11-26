@@ -260,7 +260,7 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
             {"number": "1", "name": "VIN", "state": "ok"},
             {"number": "2", "name": "SW", "state": "check"},
             {"number": "3", "name": "EN", "state": "open"}],
-            "source": {"page": 3, "reference": "Table 1", "quote": "1 VIN, 2 SW, 3 EN"}})
+            "source": {"page": 3, "location": "Table 1", "quote": "1 VIN, 2 SW, 3 EN"}})
         .to_string();
         *place = "window".into();
     }
@@ -319,5 +319,73 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
         screen.picture(&format!("run-block-folded-{theme}"), &out, 2.0)?;
     }
     sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
+
+/// An excerpt shows the page it cites, rendered from the document the run
+/// was given, beside the value it speaks for; a page of a document the run
+/// was not given shows the citation and the quoted words.
+#[test]
+fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
+    use crate::kit::text::tests::{Screen, painted};
+    let dir = tempfile::tempdir()?;
+    let pdf = dir.path().join("exr22.pdf");
+    sparksmith_assist::fixtures::exr22_datasheet(&pdf)?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("datasheets".into(), json!([pdf.to_string_lossy()]));
+    inputs.insert("part".into(), json!("EXR-22"));
+    let documents = Pages::from_inputs(&inputs);
+    assert_eq!(documents.keys().collect::<Vec<_>>(), ["exr22.pdf"]);
+
+    let lands = r#"{"format": 1, "name": "lands", "title": "Lands",
+        "parts": [{"part": "excerpt", "at": "/source", "value_at": "/stated"}],
+        "actions": [{"id": "apply", "title": "Apply", "primary": true}]}"#;
+    let mut block = RunBlock::new("Part design");
+    block.set_layouts(&BTreeMap::from([("lands".to_owned(), lands.to_owned())]));
+    block.pages.set_documents(documents);
+    block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Item {
+            id: 3,
+            layout: "lands".into(),
+            data: json!({"stated": "0.60 mm",
+                "source": {"source": "document", "reference": "exr22.pdf", "page": 1,
+                           "location": "", "quote": "EXR-22 PIN TABLE"}})
+            .to_string(),
+            waits: Waits::Once,
+            place: "chat".into(),
+        }],
+    ));
+    block.set_waiting(&[3]);
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(block);
+    let screen = Screen::new(egui::vec2(900.0, 1100.0));
+    let ready = |blocks: &RunBlocks| blocks.get(key).map_or(0, |b| b.pages.ready());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key));
+    // Until it is rendered, the quoted words.
+    let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("EXR-22 PIN TABLE")),
+        "{texts:?}"
+    );
+    while ready(&blocks) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key));
+    }
+    assert_eq!(ready(&blocks), 1, "the page, rendered");
+    // Drawn: the quoted words give way to the page.
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key));
+    let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("0.60 mm")),
+        "the value beside it: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("\u{201c}EXR-22 PIN TABLE")),
+        "the page instead of the quoted words: {texts:?}"
+    );
+    screen.picture("run-block-excerpt-page", &out, 1.0)?;
     Ok(())
 }

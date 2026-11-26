@@ -19,12 +19,15 @@
 //!   place, and it is drawn in one place at a time.
 use crate::assistant::{detail, disclosure};
 use serde_json::{Value, json};
+use sparksmith_assist::documents::PagePixels;
 use sparksmith_assist::engine::{RECORD_FILE, RUN_FILE, StepRow, Waited};
 use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Waits};
 use sparksmith_ui::chat_cards;
 use sparksmith_ui::items::{self, ItemAnswer, ItemEvent, ItemLayout, ItemState, LedgerRow};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What a run's folder holds beside the engine's files: the plugin's title
 /// and its item layouts by name, so its items draw without the plugin.
@@ -124,6 +127,8 @@ pub struct RunBlock {
     pub folder: Option<PathBuf>,
     /// The labels of the undo steps its checkpoints opened.
     pub labels: Vec<String>,
+    /// The pages its excerpts cite, from the documents it was given.
+    pub pages: Pages,
 }
 
 impl RunBlock {
@@ -146,6 +151,7 @@ impl RunBlock {
             ledger: Vec::new(),
             folder: None,
             labels: Vec::new(),
+            pages: Pages::default(),
         }
     }
 
@@ -174,6 +180,9 @@ impl RunBlock {
         let layouts: BTreeMap<String, String> =
             serde_json::from_value(kept["layouts"].clone()).unwrap_or_default();
         block.set_layouts(&layouts);
+        let documents: BTreeMap<String, PathBuf> =
+            serde_json::from_value(kept["documents"].clone()).unwrap_or_default();
+        block.pages.set_documents(documents);
         for line in read(RECORD_FILE)?.lines().take(MAX_ROWS) {
             let row: Value =
                 serde_json::from_str(line).map_err(|e| format!("{RECORD_FILE}: {e}"))?;
@@ -556,12 +565,135 @@ fn cut(text: &str) -> String {
     }
 }
 
-/// What a block's items get from the run.
+/// Pixels on the long side of a page an excerpt shows.
+const PAGE_PIXELS: f32 = 1400.0;
+
+/// One page an excerpt cites, as the window has it.
+enum Page {
+    Rendering,
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+/// A page rendered off the UI thread, waiting to become a texture.
+type Rendered = ((String, u32), Result<PagePixels, String>);
+
+/// The pages a run's excerpts cite: rendered from the documents the run was
+/// given, off the UI thread, and kept as textures. A page of a document the
+/// run was not given, or one that cannot be rendered, is not shown; the
+/// excerpt then shows its citation and quoted words.
+#[derive(Default)]
+pub struct Pages {
+    /// Each document by the title the run's evidence names it by
+    /// (`documents::file_title`).
+    documents: BTreeMap<String, PathBuf>,
+    shown: RefCell<BTreeMap<(String, u32), Page>>,
+    done: Arc<Mutex<Vec<Rendered>>>,
+}
+
+impl Pages {
+    /// The documents among a run's `inputs`: every PDF a list of paths names.
+    pub fn from_inputs(inputs: &serde_json::Map<String, Value>) -> BTreeMap<String, PathBuf> {
+        inputs
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            })
+            .map(|path| (sparksmith_assist::documents::file_title(&path), path))
+            .collect()
+    }
+
+    pub fn set_documents(&mut self, documents: BTreeMap<String, PathBuf>) {
+        self.documents = documents;
+    }
+
+    /// The pages rendered and shown as textures.
+    #[cfg(test)]
+    pub fn ready(&self) -> usize {
+        self.shown.try_borrow().map_or(0, |s| {
+            s.values().filter(|p| matches!(p, Page::Ready(_))).count()
+        })
+    }
+
+    /// The page `evidence` cites, once rendered; asked for the first time,
+    /// it starts rendering and the window is asked for a frame when done.
+    fn page(&self, ui: &egui::Ui, evidence: &Value) -> Option<(egui::TextureId, egui::Vec2)> {
+        let title = evidence["reference"].as_str()?;
+        let page = evidence["page"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())?;
+        let path = self.documents.get(title)?;
+        let mut shown = self.shown.try_borrow_mut().ok()?;
+        let finished =
+            std::mem::take(&mut *self.done.lock().unwrap_or_else(PoisonError::into_inner));
+        for (key, rendered) in finished {
+            let page = match rendered {
+                Ok(pixels) => {
+                    let size = [pixels.width as usize, pixels.height as usize];
+                    let image = egui::ColorImage::from_rgba_premultiplied(size, &pixels.rgba);
+                    let name = format!("run-page-{}-{}", key.0, key.1);
+                    Page::Ready(
+                        ui.ctx()
+                            .load_texture(name, image, egui::TextureOptions::LINEAR),
+                    )
+                }
+                Err(_) => Page::Failed,
+            };
+            shown.insert(key, page);
+        }
+        let key = (title.to_owned(), page);
+        match shown.get(&key) {
+            Some(Page::Ready(texture)) => Some((texture.id(), texture.size_vec2())),
+            Some(Page::Rendering | Page::Failed) => None,
+            None => {
+                shown.insert(key.clone(), Page::Rendering);
+                let path = path.clone();
+                let done = Arc::clone(&self.done);
+                let ctx = ui.ctx().clone();
+                let spawned =
+                    std::thread::Builder::new()
+                        .name("run-page".into())
+                        .spawn(move || {
+                            let rendered = std::fs::read(&path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|bytes| {
+                                    sparksmith_assist::documents::render_page_pixels(
+                                        Arc::new(bytes),
+                                        page,
+                                        PAGE_PIXELS,
+                                    )
+                                });
+                            done.lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .push((key, rendered));
+                            ctx.request_repaint();
+                        });
+                if spawned.is_err() {
+                    shown.insert((title.to_owned(), page), Page::Failed);
+                }
+                None
+            }
+        }
+    }
+}
+
+/// What a block's items get from the run: its decisions and the pages its
+/// excerpts cite.
 struct BlockHost<'a> {
     ledger: &'a [LedgerRow],
+    pages: &'a Pages,
 }
 
 impl items::Host for BlockHost<'_> {
+    fn page(&self, ui: &egui::Ui, evidence: &Value) -> Option<(egui::TextureId, egui::Vec2)> {
+        self.pages.page(ui, evidence)
+    }
+
     fn ledger(&self) -> Vec<LedgerRow> {
         self.ledger.to_vec()
     }
@@ -933,7 +1065,11 @@ fn draw_item(
         large,
         active,
     };
-    let event = items::show(ui, &shown, &BlockHost { ledger: &ledger }, &mut item.state);
+    let host = BlockHost {
+        ledger: &ledger,
+        pages: &block.pages,
+    };
+    let event = items::show(ui, &shown, &host, &mut item.state);
     if !large && closed.is_none() {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

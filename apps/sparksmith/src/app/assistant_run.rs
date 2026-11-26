@@ -270,11 +270,13 @@ impl App {
             FromPlugin::Started {
                 title,
                 layouts,
+                documents,
                 folder,
             } => {
                 if let Some(block) = self.assistant.blocks.get_mut(key) {
                     block.title = title;
                     block.set_layouts(&layouts);
+                    block.pages.set_documents(documents);
                     block.folder = folder;
                 }
                 let title = self

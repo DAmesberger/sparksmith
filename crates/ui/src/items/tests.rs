@@ -70,6 +70,9 @@ fn values_and_evidence_read_as_shown() {
     assert_eq!(shown(&json!("IO15")), "IO15");
     assert_eq!(shown(&json!(16)), "16");
     assert_eq!(shown(&json!(true)), "on");
-    assert_eq!(shown(&json!({"page": 26, "reference": "Table 2-3", "quote": "IO15"})), "p.26 Table 2-3");
+    assert_eq!(
+        shown(&json!({"page": 26, "location": "Table 2-3", "reference": "esp32-s31.pdf", "quote": "IO15"})),
+        "p.26 Table 2-3 \u{b7} esp32-s31.pdf"
+    );
     assert_eq!(shown(&Value::Null), "");
 }

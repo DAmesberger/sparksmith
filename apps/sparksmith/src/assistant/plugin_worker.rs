@@ -39,6 +39,9 @@ pub enum FromPlugin {
     Started {
         title: String,
         layouts: BTreeMap<String, String>,
+        /// The documents the run was given, by title, for the pages its
+        /// excerpts cite.
+        documents: BTreeMap<String, PathBuf>,
         folder: Option<PathBuf>,
     },
     /// The record's rows since the last.
@@ -158,17 +161,23 @@ pub fn start_plugin_run(
             let outcome = stop.scope(|| {
                 let bundle = Bundle::load(start.loaded, None)?;
                 let layouts = layouts(&bundle);
+                let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
                 if let Some(folder) = &start.folder {
                     std::fs::create_dir_all(folder)
                         .and_then(|()| {
-                            let kept = serde_json::json!({"title": bundle.loaded.workflow.title, "layouts": layouts});
-                            std::fs::write(folder.join(crate::run_blocks::ITEMS_FILE), kept.to_string())
+                            let kept = serde_json::json!({"title": bundle.loaded.workflow.title,
+                                "layouts": layouts, "documents": documents});
+                            std::fs::write(
+                                folder.join(crate::run_blocks::ITEMS_FILE),
+                                kept.to_string(),
+                            )
                         })
                         .map_err(|e| format!("{}: {e}", folder.display()))?;
                 }
                 person.send(FromPlugin::Started {
                     title: bundle.loaded.workflow.title.clone(),
                     layouts,
+                    documents,
                     folder: start.folder.clone(),
                 });
                 let mut backend = connect()?;
