@@ -89,26 +89,75 @@ impl AppItemsHost<'_> {
             }
             Definition::Symbol(symbol) => {
                 let set = WorkingSet::of(drafts, symbol.component)?;
-                let unit = symbol.units.first()?.id;
-                let placed = schematic::definition_unit(
-                    &self.engine.project().library,
-                    DefinitionUnit {
-                        symbol,
-                        unit,
-                        component: &set.component,
-                        component_name: &set.metas.component.name,
-                        physical: Some((&set.binding, &set.package)),
-                    },
-                )
-                .ok()?;
-                Some((Drawn::Symbol(placed), name))
+                Some((Drawn::Symbol(self.unit(&set, symbol)?), name))
             }
             _ => None,
         }
     }
 }
 
+impl AppItemsHost<'_> {
+    /// The first unit of `symbol`, a symbol of the working set `set`, as
+    /// the schematic draws it.
+    fn unit(
+        &self,
+        set: &WorkingSet,
+        symbol: &sparksmith_core::library::SymbolDefinition,
+    ) -> Option<PlacedUnit> {
+        let unit = symbol.units.first()?.id;
+        schematic::definition_unit(
+            &self.engine.project().library,
+            DefinitionUnit {
+                symbol,
+                unit,
+                component: &set.component,
+                component_name: &set.metas.component.name,
+                physical: Some((&set.binding, &set.package)),
+            },
+        )
+        .ok()
+    }
+}
+
+/// The window's 3D previews of plugin items: one worker and its textures,
+/// kept with the window's egui memory, as the Place palette keeps its own.
+type Previews3d = std::sync::Arc<std::sync::Mutex<crate::part_preview::PartPreviews>>;
+
 impl Host for AppItemsHost<'_> {
+    fn preview3d(
+        &self,
+        ui: &mut egui::Ui,
+        size: egui::Vec2,
+        handle: &str,
+    ) -> Option<(egui::Response, String)> {
+        use crate::part_preview::{PartPreviews, PreviewKey, PreviewSource, PreviewState};
+        let id = draft(handle)?;
+        let set = WorkingSet::of(self.engine.drafts(), id)?;
+        let key = PreviewKey::Draft {
+            component: id,
+            revision: self.engine.revision(),
+        };
+        let shared: Previews3d = ui.data_mut(|d| {
+            d.get_temp_mut_or_insert_with(egui::Id::unique("items-preview3d"), || {
+                std::sync::Arc::new(std::sync::Mutex::new(PartPreviews::new()))
+            })
+            .clone()
+        });
+        let mut previews = shared.lock().ok()?;
+        previews.set_motion(!crate::kit::list::tokens::prefs(ui.ctx()).reduced_motion);
+        if previews.state(&key) == PreviewState::Unknown {
+            let source = PreviewSource::from_draft(
+                &self.engine.project().library,
+                &set.package,
+                Some(&set.footprint),
+                self.unit(&set, &set.symbol),
+            );
+            previews.request(key, move || Ok(source));
+        }
+        let response = previews.pane(ui, &key, size);
+        Some((response, set.metas.component.name.clone()))
+    }
+
     fn preview2d(
         &self,
         painter: &Painter,

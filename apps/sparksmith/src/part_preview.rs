@@ -60,6 +60,11 @@ pub enum PreviewKey {
         component: ComponentRef,
         revision: u64,
     },
+    /// A component draft at a document revision (a plugin's preview).
+    Draft {
+        component: sparksmith_core::ids::DefinitionId,
+        revision: u64,
+    },
 }
 
 /// How a finished preview was made.
