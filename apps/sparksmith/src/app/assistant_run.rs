@@ -230,7 +230,11 @@ impl App {
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<worker::RunJob, String> {
         let title = loaded.workflow.title.clone();
-        let key = self.assistant.blocks.add(RunBlock::new(&title));
+        let mut block = RunBlock::new(&title);
+        block.started = Some(std::time::Instant::now());
+        let key = self.assistant.blocks.add(block);
+        // The chat's meter counts this run's model use from here.
+        self.assistant.conversation.usage = sparksmith_assist::chat::Use::default();
         // In the app's own folder, never the project's: a record holds
         // the model's replies.
         let started = std::time::SystemTime::now()
@@ -293,6 +297,7 @@ impl App {
             }
             FromPlugin::Rows(rows) => {
                 self.assistant.blocks.apply(key, &rows);
+                self.plugin_usage(key);
                 self.assistant.conversation.state = State::Running;
             }
             FromPlugin::Waiting(ids) => {
@@ -308,6 +313,28 @@ impl App {
             }
             FromPlugin::Done(result) => self.finish_plugin(key, *result),
         }
+    }
+
+    /// The chat's meter: what the run of block `key` used so far, its
+    /// model requests and tokens from the record and the time since it
+    /// started.
+    fn plugin_usage(&mut self, key: u64) {
+        let Some(block) = self.assistant.blocks.get(key) else {
+            return;
+        };
+        let used = block.used;
+        self.assistant.conversation.usage = sparksmith_assist::chat::Use {
+            requests: used.requests,
+            output_tokens: used.output_tokens,
+            tokens: used.input_tokens.saturating_add(used.output_tokens),
+            seconds: block.started.map_or(0.0, |s| s.elapsed().as_secs_f64()),
+            usage_estimated: false,
+            reported: sparksmith_assist::usage::Usage {
+                input_tokens: used.input_tokens,
+                output_tokens: used.output_tokens,
+                ..Default::default()
+            },
+        };
     }
 
     /// The block key of the plugin run going on.
@@ -378,6 +405,10 @@ impl App {
             }
             None => String::new(),
         };
+        // The run's model use counts in the conversation's.
+        self.plugin_usage(key);
+        let spent = self.assistant.conversation.usage.reported;
+        self.assistant.conversation.spent.add(&spent);
         // From now on the block is what its record says.
         if let Err(why) = self.assistant.blocks.reread(key)
             && let Some(block) = self.assistant.blocks.get_mut(key)

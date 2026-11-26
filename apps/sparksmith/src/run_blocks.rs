@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use sparksmith_assist::documents::PagePixels;
 use sparksmith_assist::engine::{RECORD_FILE, RUN_FILE, StepRow, Waited};
 use sparksmith_core::Engine;
-use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Waits};
+use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Usage, Waits};
 use sparksmith_ui::chat_cards;
 use sparksmith_ui::items::{self, ItemAnswer, ItemEvent, ItemLayout, ItemState, LedgerRow};
 use std::cell::RefCell;
@@ -130,6 +130,10 @@ pub struct RunBlock {
     pub labels: Vec<String>,
     /// The pages its excerpts cite, from the documents it was given.
     pub pages: Pages,
+    /// What its model requests used: requests, prompt and output tokens.
+    pub used: Usage,
+    /// When the run behind it started, in this window.
+    pub started: Option<std::time::Instant>,
     /// "Not tuned for your model; …": shown under the block's line, open
     /// or folded.
     pub warning: Option<String>,
@@ -157,6 +161,8 @@ impl RunBlock {
             labels: Vec::new(),
             pages: Pages::default(),
             warning: None,
+            used: Usage::default(),
+            started: None,
         }
     }
 
@@ -243,8 +249,13 @@ impl RunBlock {
                 id,
                 answers,
                 refusals,
+                usage,
                 ..
             } => {
+                self.used.requests = self.used.requests.saturating_add(usage.requests);
+                self.used.input_tokens = self.used.input_tokens.saturating_add(usage.input_tokens);
+                self.used.output_tokens =
+                    self.used.output_tokens.saturating_add(usage.output_tokens);
                 let mut text = answers.join("\n");
                 for refusal in refusals {
                     text.push_str(&format!("\nrefused: {}: {}", refusal.code, refusal.message));
