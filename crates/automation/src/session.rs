@@ -514,6 +514,18 @@ pub enum Request {
     /// Assembly link: link, update or relink, as previewed.
     #[serde(rename = "assembly.update")]
     AssemblyUpdate(sparksmith_core::interface::assembly_link::UpdateParams),
+    /// Read a KiCad project the host attached, once, into tables and a handle.
+    #[serde(rename = "kicad.read")]
+    KicadRead(kicad::ReadParams),
+    /// The shipped presets that make a package, each with why it fits or not.
+    #[serde(rename = "library.match_generators")]
+    MatchGenerators(kicad::MatchParams),
+    /// A footprint's copper against a read KiCad part's.
+    #[serde(rename = "kicad.compare_copper")]
+    KicadCompare(kicad::CompareParams),
+    /// Build the project a KiCad read holds, with the parts chosen.
+    #[serde(rename = "kicad.build")]
+    KicadBuild(kicad::BuildParams),
     /// The text of pages of a document the host attached.
     #[serde(rename = "assist.document_text")]
     DocumentText(assist::DocumentTextParams),
@@ -640,6 +652,10 @@ declare_requests! {
     AssemblyFollow "assembly.follow" Ask "Follow assembly geometry" [in model3d, returns(none)],
     AssemblyPreview "assembly.preview" Read "Preview a linked design update" [in model3d],
     AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none)],
+    KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World), since(1, 0)],
+    MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link, since(4, 1)],
+    KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
+    KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World), since(1, 0)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World), since(1, 0)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World), since(1, 0)],
@@ -1088,6 +1104,26 @@ impl Request {
                 "Read a STEP AP214/242, GLB or .solidcraft model file and report its bodies (keys, source colours, glTF materials), bounds and whether it has textures, for the import wizard's explicit mapping. Not a document change.",
             ),
             entry!(
+                KicadRead,
+                "Read a KiCad project attached to this session, by its title, into tables and a handle.",
+                "Reads the board, project file and schematic sheets of a KiCad project the host attached (by its title, never a path) once, and answers a handle with its sheets, symbols, footprints, the distinct parts they are with their uses, nets, rules and what it did not understand. The session keeps at most 4 reads and 64 MiB of their files; a newer read releases the oldest, kicad.build releases its own, and all go with the session.",
+            ),
+            entry!(
+                MatchGenerators,
+                "Which shipped generator presets make a package, each with why it fits or not.",
+                "Every shipped preset against what is given of a package: its lands (footprint-local pads, as kicad.read's parts give them), terminal count, pitch, package name, part number and designator prefix, each left out at will. Each preset says whether it fits and why; with lands, the preset an import would choose.",
+            ),
+            entry!(
+                KicadCompare,
+                "Compare a footprint of the project with a read KiCad part's copper: identical, or what differs.",
+                "A footprint revision of this project's library against a kicad.read part's lands: paired land by land in the frame that fits them best, then each pad's place (within a nanometre), shape, kind, hole and turn. Answers identical, or each difference in a sentence.",
+            ),
+            entry!(
+                KicadBuild,
+                "Build this session's project from a KiCad read, each part made as chosen.",
+                "Replaces the session's project with the one the kicad.read handle holds: board, copper, schematic and rules, on the fab profile given (else a new board's). Each part is made as chosen (auto, its source's own lands, or a shipped preset); a part not named is made as the import decides. The read is released.",
+            ),
+            entry!(
                 DocumentText,
                 "Read the text of pages of a document attached to this run, by its title.",
                 "The text taken from pages of a document the host attached to this session (an assistant run's datasheets), each marked === page N ===: every page, or pages such as 3-5 or 1, 4. By title, never by path; a session without attached documents refuses it.",
@@ -1290,6 +1326,8 @@ pub struct Session {
     shipped: Option<sparksmith_io::shipped::ShippedLibrary>,
     /// Attached documents and working pinout documents (`assist.*`).
     assist: assist::Assist,
+    /// Attached KiCad projects and what was read of them (`kicad.*`).
+    kicad: kicad::Kicad,
     /// The turns open in this session.
     pub(crate) turns: turns::Turns,
     /// The shipped generators' descriptions, once read (`library.search`'s
@@ -1347,6 +1385,7 @@ impl Session {
             help_search: Default::default(),
             shipped: None,
             assist: assist::Assist::default(),
+            kicad: kicad::Kicad::default(),
             turns: turns::Turns::default(),
             descriptions: std::sync::OnceLock::new(),
             online: None,
@@ -1924,6 +1963,10 @@ impl Session {
             Request::AssemblyFollow(params) => return self.assembly_follow(params),
             Request::AssemblyPreview(params) => return self.assembly_preview(params),
             Request::AssemblyUpdate(params) => return self.assembly_update(params),
+            Request::KicadRead(params) => return self.kicad_read(params),
+            Request::MatchGenerators(params) => return self.match_generators(params),
+            Request::KicadCompare(params) => return self.compare_copper(params),
+            Request::KicadBuild(params) => return self.kicad_build(params),
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
             Request::PinoutEdit(params) => return self.pinout_edit(*params),
@@ -2433,6 +2476,7 @@ pub mod help;
 #[cfg(test)]
 mod help_registry;
 mod interface;
+pub mod kicad;
 mod marking;
 pub mod mechanical_parts;
 pub mod metadata;

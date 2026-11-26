@@ -43,8 +43,9 @@ fn the_catalog_has_its_293_entries() {
     // schematic.check_intent; then layout.via_set; then layout.stackups and
     // layout.use_stackup; then the six block.* operations and
     // block.list; then layout.text_add, layout.text_edit and
-    // layout.text_delete.
-    assert_eq!(metadata::entries().len(), 314);
+    // layout.text_delete; then the KiCad translator's kicad.read,
+    // kicad.compare_copper, kicad.build and library.match_generators.
+    assert_eq!(metadata::entries().len(), 318);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

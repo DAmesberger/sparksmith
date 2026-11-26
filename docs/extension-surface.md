@@ -16,12 +16,13 @@ A **module** is the unit of identity and versioning. Each entry belongs to exact
 | `layout` | `layout.*`, `fill.*`, `keepout.*`, `board.*`, `diff_pair.*`, `length_group.*`, dimensions |
 | `rules` | `rules.*`, `net_class.*`, `impedance.*` |
 | `library` | definitions, drafts, publishing, folders and sources, updates (`project.preview_update`, `project.apply_update`, `update`), pinout import, markings |
-| `generators` | `library.generators`, `library.generate`, `library.generate_part`, `library.package_from_generator` (1.1) |
+| `generators` | `library.generators`, `library.generate`, `library.generate_part`, `library.package_from_generator` (1.1), `library.match_generators` (4.1) |
 | `checks` | `project.issues`, `fabrication.preflight`, the fabrication waivers |
 | `fab` | fabrication output, the schematic PDF, firmware pin configuration |
 | `model3d` | the exact 3D export, the board interface, the assembly link, part files |
 | `assist` | documents attached to an assistant run, its working pinout documents (S6) |
 | `view` | what the window shows (`view.context`), selecting in it (`view.select`), opening a workspace, sheet or PCB view (`view.open`) |
+| `kicad` | a KiCad project a host attached to the session, by title (`Session::attach_kicad`): `kicad.read` (tables and a handle; at most 4 reads and 64 MiB held, released by a newer read, the build or the session's end), `kicad.compare_copper`, `kicad.build` (1.0). Building blocks for a plugin's import: no menu, palette or command line imports KiCad (founder decision, 25 November 2026) |
 
 The per-entry assignment is `crates/automation/surface.lock`, generated from the declarations: every entry appears there under exactly one module. Names were not changed; a rename is a breaking change the lock makes deliberate. `settings` and `host` come with the slices that give them entries (S5 and later).
 
