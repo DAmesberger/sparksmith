@@ -1,0 +1,9 @@
+{
+  "help": "The values the datasheet states for the package.",
+  "fields": {
+    "params": {
+      "type": "object",
+      "help": "The generator's parameters by key, each with the value the drawing or the land pattern states"
+    }
+  }
+}

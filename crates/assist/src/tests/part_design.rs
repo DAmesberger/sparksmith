@@ -147,6 +147,11 @@ fn package(id: &str, code: &str) -> Value {
     says(id, "package", json!({"code": code, "terminals": 6}))
 }
 
+/// The values the model read off the drawing, by the generator's keys.
+fn values(id: &str, params: Value) -> Value {
+    says(id, "package-values", json!({"params": params}))
+}
+
 /// The run's result, as the plugin's `done` gave it.
 fn result(outcome: &PluginOutcome) -> Fallible<(Outcome, Value)> {
     match &outcome.end {
@@ -162,11 +167,16 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
     let ran = run(
         datasheet(&dir, "SOT-23-6")?,
         "Exemplar EXR-6DBVR",
-        vec![pages("a1", 2), package("a2", "SOT-23-6")],
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", json!({})),
+        ],
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    // This version decides and makes nothing yet: the run ends partial.
+    // The package is made; the pins are the flow's next steps, so the run
+    // ends partial.
     assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
     assert_eq!(result["path"], "generator", "{result}");
     assert_eq!(result["generator"], "tabbed", "{result}");
@@ -177,9 +187,20 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
     // with the warning.
     assert_eq!(ran.outcome.harness, "baseline");
     assert!(ran.outcome.warns);
-    // Two typed model requests, each with the harness's prompt and the
-    // pages as data: the outlines, then the drawing and ordering pages.
-    assert_eq!(ran.sent.len(), 2, "{:?}", ran.sent);
+    // Three typed model requests, each with the harness's prompt and its
+    // data: the outlines; the drawing and ordering pages; those pages again
+    // with the generator's parameters.
+    assert_eq!(ran.sent.len(), 3, "{:?}", ran.sent);
+    assert!(
+        ran.sent[2].contains("The generator tabbed makes this package (preset: tabbed-sot-23-6)"),
+        "{}",
+        ran.sent[2]
+    );
+    assert!(
+        ran.sent[2].contains("PACKAGE OUTLINE SOT-23-6"),
+        "{}",
+        ran.sent[2]
+    );
     assert!(
         ran.sent[0].contains("Below are the outlines"),
         "{}",
@@ -195,7 +216,7 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         !ran.sent[1].contains("EXR-6 PIN TABLE"),
         "only the pages asked for"
     );
-    // Four decisions, each with who answered and what verified it.
+    // Five decisions, each with who answered and what verified it.
     let ledger = &ran.outcome.ledger;
     let by = |id: &str| {
         ledger
@@ -219,8 +240,26 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         by("package/generator").map(|(value, _)| value),
         Some("tabbed".into())
     );
-    // It read and decided; it changed nothing.
-    assert!(session.engine().undo_step().is_none());
+    // The generator took the values, and nothing has compared its lands
+    // with the drawing yet: the decision says so.
+    let made = ledger.get("package/values").ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Unverified);
+    assert!(made.answer.as_ref().is_some_and(|a| {
+        a.verified
+            .iter()
+            .any(|v| v.by == "generator-accepts" && v.ok)
+            && a.verified
+                .iter()
+                .any(|v| v.by == "lands-match-drawing" && !v.ok)
+    }));
+    // The part is in the project's library, made in one undo step that
+    // carries the run's name.
+    let engine = session.engine();
+    assert_eq!(engine.project().library.components.len(), 1);
+    assert_eq!(
+        engine.undo_step().and_then(|step| step.label),
+        Some("Part design: Exemplar EXR-6DBVR".into())
+    );
     Ok(())
 }
 
@@ -238,13 +277,14 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
             pages("a2", 2),
             package("a3", "VQFN-16"),
             package("a4", "SOT-23-6"),
+            values("a5", json!({})),
         ],
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
     assert_eq!(result["generator"], "tabbed", "{result}");
-    assert_eq!(ran.sent.len(), 4);
+    assert_eq!(ran.sent.len(), 5);
     assert!(
         ran.sent[1].contains("drawing is page 9; exr6.pdf has pages 1 to 3."),
         "{}",
@@ -296,7 +336,11 @@ fn a_code_read_off_a_drawing_without_text_stays_unverified() -> Fallible {
     let ran = run(
         path.to_string_lossy().into_owned(),
         "Exemplar EXR-6DBVR",
-        vec![pages("a1", 2), package("a2", "SOT-23-6")],
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", json!({})),
+        ],
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;

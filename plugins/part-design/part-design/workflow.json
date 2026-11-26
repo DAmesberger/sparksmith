@@ -15,7 +15,7 @@
     {"module": "generators", "major": 4, "minor": 0},
     {"module": "assist", "major": 1, "minor": 4}
   ],
-  "reach": {"project": "read", "library": "read", "generators": "read", "assist": "read"},
+  "reach": {"project": "read", "library": "edit", "generators": "edit", "assist": "read"},
   "inputs": {
     "datasheets": {
       "type": "files",
@@ -33,13 +33,14 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "fd292eb14709eaa887a8a6b496beb13eb4c2e54ab39d71160dbe70e8433579a4"
+    "sha256": "fa4f22892338013e1becd18723261c3fc15d3e4fb13a07ebdfa29cad4906272d"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
     {"kind": "pages", "title": "The pages that hold what the part needs", "verifiers": ["page-in-document"]},
     {"kind": "package.code", "title": "The package's code", "verifiers": ["written-on-page"]},
-    {"kind": "package.generator", "title": "The generator that makes the package"}
+    {"kind": "package.generator", "title": "The generator that makes the package"},
+    {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "lands-match-drawing"]}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

@@ -2,7 +2,7 @@
 //! checked against the source (`docs/design/decision-engine.md`, "Part
 //! design: how the library fills").
 //!
-//! This version takes the flow's first steps and makes nothing yet:
+//! This version takes the flow's first steps, as far as the package:
 //!
 //! 0. **Already made?** A rule: the library is searched for the part
 //!    number. A part that carries it ends the run: nothing is made twice.
@@ -13,7 +13,17 @@
 //!    and ordering pages; a rule holds that the code is written there.
 //! 3. **Does a generator fit?** A rule: the generators are asked for the
 //!    presets that carry the code. One: it is taken. Several: the person
-//!    chooses. None: the package is worked out from scratch.
+//!    chooses. None: the package is worked out from scratch (a later
+//!    step of the flow; the run ends there for now).
+//! 4. **The generator as a tool.** The model reads the values the drawing
+//!    states and gives them by the generator's parameter keys; the
+//!    generator makes the component, symbol, package, footprint, binding
+//!    and 3D model in one call. What the generator refuses goes back to
+//!    the model with the generator's words. The lands are not compared
+//!    with the land pattern yet, so the values stay unverified.
+//!
+//! The pins, their functions and modes, the rule script and the marking
+//! are the flow's next steps.
 //!
 //! The module is one pure function ([`step`]). Every effect is the
 //! host's; the state keeps what is open and a few values, the ledger and
@@ -44,6 +54,7 @@ pub const KIND_KNOWN: &str = "part.known";
 pub const KIND_PAGES: &str = "pages";
 pub const KIND_CODE: &str = "package.code";
 pub const KIND_GENERATOR: &str = "package.generator";
+pub const KIND_VALUES: &str = "package.values";
 
 /// The value of the generator decision when no generator makes the
 /// package: it is worked out from the drawing.
@@ -94,6 +105,9 @@ pub enum Phase {
     Verifying,
     Generators,
     Choosing,
+    Describing,
+    Values,
+    Making,
     Done,
     Cancelled,
     Failed,
@@ -144,6 +158,7 @@ pub struct State {
     /// How often the model is asked for the pages and for the code.
     pub attempts_pages: u32,
     pub attempts_code: u32,
+    pub attempts_values: u32,
     pub attempt: u32,
     /// Why the last answer was refused, for the next request.
     pub note: String,
@@ -158,6 +173,13 @@ pub struct State {
     pub terminals: u32,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
+    /// The generator that makes the package and its preset, once decided.
+    pub generator: String,
+    pub preset: String,
+    /// The handles of the generator's parameters and of the values read
+    /// off the drawing.
+    pub described: String,
+    pub values: String,
     pub tokens: u64,
 }
 
@@ -245,19 +267,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
         dry_run: false,
     };
     match entry.what.as_str() {
-        // The part number is the last word of the part's name
-        // ("Texas Instruments TPS22990DMLR").
         "lookup" => call(
             "library.search",
-            text_map(&[(
-                "query",
-                state
-                    .part
-                    .split_whitespace()
-                    .last()
-                    .unwrap_or_default()
-                    .to_string(),
-            )]),
+            text_map(&[("query", part_number(&state.part).to_string())]),
             &["/results/*/entry/mpn"],
         ),
         "outline" => {
@@ -323,6 +335,71 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 "/shipped/*/presets/*/name",
             ],
         ),
+        "describe" => call(
+            "library.generators",
+            if state.preset.is_empty() {
+                text_map(&[("generator", state.generator.clone())])
+            } else {
+                text_map(&[
+                    ("generator", state.generator.clone()),
+                    ("preset", state.preset.clone()),
+                ])
+            },
+            &[],
+        ),
+        "values" => Request::Model {
+            id: entry.id,
+            prompt: "package-values".into(),
+            values: text_map(&[
+                ("attempt", state.attempt.to_string()),
+                ("code", state.code.clone()),
+                ("generator", state.generator.clone()),
+                ("note", state.note.clone()),
+                ("part", state.part.clone()),
+                ("preset", state.preset.clone()),
+            ]),
+            context: vec![state.text.clone(), state.described.clone()],
+            schema: "package-values".into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "make" => {
+            // The values stay with the host: the call names them by their
+            // handle.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Make<'a> {
+                generator: &'a str,
+                name: &'a str,
+                params: Held<'a>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                preset: Option<&'a str>,
+                scope: &'a str,
+            }
+            Request::Call {
+                id: entry.id,
+                entry: "library.generate_part".into(),
+                params: json(&Make {
+                    generator: &state.generator,
+                    name: part_number(&state.part),
+                    params: Held {
+                        handle: &state.values,
+                        at: "/params",
+                    },
+                    preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
+                    scope: "component",
+                }),
+                want: vec!["/outcome/report/root".into()],
+                dry_run: false,
+            }
+        }
         _ => Request::Decide {
             id: entry.id,
             decision: generator_decision(state, None, Status::Person),
@@ -333,6 +410,12 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 .unwrap_or_else(|| FROM_SCRATCH.into()),
         },
     }
+}
+
+/// The part number: the last word of the part's name ("Texas Instruments
+/// TPS22990DMLR").
+fn part_number(part: &str) -> &str {
+    part.split_whitespace().last().unwrap_or_default()
 }
 
 fn ask(state: &mut State, what: &str, phase: Phase) -> Vec<Request> {
@@ -495,7 +578,7 @@ fn decided(
         Some(answer(generator, by, why, Vec::new(), confidence)),
         Status::Settled,
     );
-    let (path, summary) = if generator == FROM_SCRATCH {
+    let (path, summary): (&str, String) = if generator == FROM_SCRATCH {
         (
             "from-scratch",
             format!(
@@ -519,13 +602,21 @@ fn decided(
             },
         )
     };
-    let result = result(state, path, generator, &preset);
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
     }];
-    // The package itself, the pins and the rest come with the next steps
-    // of the flow: what is decided so far is kept.
-    requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+    if generator == FROM_SCRATCH {
+        // Working a package out from the drawing is a later step of the
+        // flow: what is decided so far is kept.
+        let result = result(state, path, generator, &preset);
+        requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+    } else {
+        // The generator as a tool: its parameters first, then the values
+        // the drawing states.
+        state.generator = generator.to_string();
+        state.preset = preset;
+        requests.extend(ask(state, "describe", Phase::Describing));
+    }
     requests
 }
 
@@ -579,6 +670,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 sheets: inputs.datasheets,
                 attempts_pages: attempts(KIND_PAGES),
                 attempts_code: attempts(KIND_CODE),
+                attempts_values: attempts(KIND_VALUES),
                 attempt: 1,
                 note: String::new(),
                 next_id: 1,
@@ -589,6 +681,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 code: String::new(),
                 terminals: 0,
                 choices: Vec::new(),
+                generator: String::new(),
+                preset: String::new(),
+                described: String::new(),
+                values: String::new(),
                 tokens: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
@@ -715,6 +811,17 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             requests
                         }
                     }
+                }
+                ("make", Some(refusal)) => {
+                    // The generator's own words go back to the model.
+                    let limit = state.attempts_values;
+                    refused(
+                        &mut state,
+                        "values",
+                        Phase::Values,
+                        limit,
+                        format!("The generator refused these values: {}", refusal.message),
+                    )
                 }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
@@ -866,6 +973,60 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => ask(&mut state, "choose", Phase::Choosing),
                     }
                 }
+                ("describe", None) => {
+                    state.described = handle;
+                    state.attempt = 1;
+                    state.note.clear();
+                    ask(&mut state, "values", Phase::Values)
+                }
+                ("make", None) => {
+                    // The generator took the values. Its lands are not
+                    // compared with the land pattern yet: unverified.
+                    let made = decision(
+                        "package/values",
+                        KIND_VALUES,
+                        format!(
+                            "Which values does the drawing state for the package {} of {}?",
+                            state.code, state.part
+                        ),
+                        answer(
+                            &state.values,
+                            "model",
+                            format!(
+                                "Read off pages {}; made by the generator {}.",
+                                pages_to_read(&state.pages),
+                                state.generator
+                            ),
+                            vec![
+                                verified("generator-accepts", true, ""),
+                                verified(
+                                    "lands-match-drawing",
+                                    false,
+                                    "the lands are not compared with the land pattern yet",
+                                ),
+                            ],
+                            Confidence::Medium,
+                        ),
+                        Status::Unverified,
+                    );
+                    let summary = format!(
+                        "{}: the package {} was made by the generator {}. Its lands are not checked against the drawing yet; the pins come next.",
+                        state.part, state.code, state.generator
+                    );
+                    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+                    let result = result(&state, "generator", &generator, &preset);
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![made],
+                    }];
+                    requests.extend(end(
+                        &mut state,
+                        Phase::Done,
+                        Outcome::Partial,
+                        summary,
+                        result,
+                    ));
+                    requests
+                }
                 _ => Vec::new(),
             };
             (state, requests)
@@ -875,9 +1036,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             Event::Model {
                 id,
                 answers,
+                handles,
                 refusals,
                 usage,
-                ..
             },
         ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
@@ -992,6 +1153,18 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             ask(&mut state, "verify", Phase::Verifying)
                         }
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
+                    }
+                }
+                "values" => {
+                    let limit = state.attempts_values;
+                    match handles.first() {
+                        // The answer fits its schema; the generator's own
+                        // rules are its first check.
+                        Some(handle) => {
+                            state.values = handle.clone();
+                            ask(&mut state, "make", Phase::Making)
+                        }
+                        None => refused(&mut state, "values", Phase::Values, limit, said),
                     }
                 }
                 _ => Vec::new(),
