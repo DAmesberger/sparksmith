@@ -109,9 +109,44 @@ fn cut_once(value: &mut Value) -> bool {
     false
 }
 
-/// The view of `value` a request's `want` names: an object from each JSON
-/// pointer to what it reads there (a pointer that reads nothing is left
-/// out), as canonical text of at most `limit` bytes. A view that would
+/// What `segments` of a pointer read in `value`. A `*` segment reads
+/// every element of a list and gives the list of what the rest reads in
+/// each (an element in which it reads nothing is left out).
+fn walk(value: &Value, segments: &[&str]) -> Option<Value> {
+    let Some((segment, rest)) = segments.split_first() else {
+        return Some(value.clone());
+    };
+    if *segment == "*" {
+        return match value {
+            Value::Array(items) => Some(Value::Array(
+                items.iter().filter_map(|item| walk(item, rest)).collect(),
+            )),
+            _ => None,
+        };
+    }
+    let key = segment.replace("~1", "/").replace("~0", "~");
+    let next = match value {
+        Value::Object(map) => map.get(&key),
+        Value::Array(items) => key.parse::<usize>().ok().and_then(|n| items.get(n)),
+        _ => None,
+    }?;
+    walk(next, rest)
+}
+
+/// What `pointer` reads in `value`: a JSON pointer, in which a `*`
+/// segment stands for every element of a list (`/rows/*/name` is the
+/// list of the rows' names).
+pub fn read(value: &Value, pointer: &str) -> Option<Value> {
+    match pointer.strip_prefix('/') {
+        None if pointer.is_empty() => Some(value.clone()),
+        None => None,
+        Some(rest) => walk(value, &rest.split('/').collect::<Vec<_>>()),
+    }
+}
+
+/// The view of `value` a request's `want` names: an object from each
+/// pointer to what it reads there ([`read`]; a pointer that reads nothing
+/// is left out), as canonical text of at most `limit` bytes. A view that would
 /// pass the limit is cut, lists keeping their first items, and the second
 /// answer says so. No pointers: the empty text.
 pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, bool), String> {
@@ -120,8 +155,8 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
     }
     let mut out = Map::new();
     for pointer in want {
-        if let Some(found) = value.pointer(pointer) {
-            out.insert(pointer.clone(), canonical(found));
+        if let Some(found) = read(value, pointer) {
+            out.insert(pointer.clone(), canonical(&found));
         }
     }
     let mut out = Value::Object(out);
@@ -189,6 +224,30 @@ mod tests {
         let kept = back["/rows"].as_array().map_or(0, Vec::len);
         assert!(kept > 10 && kept < 400, "{kept}");
         assert_eq!(back["/rows"][0]["name"], "IO0");
+        // A star reads every element of a list: the names alone, and the
+        // lists inside lists.
+        let listed = json!({"shipped": [
+            {"name": "tabbed", "description": {"presets": [
+                {"key": "sot-23-6", "aliases": ["SOT-23-6", "SC-74"]},
+                {"key": "sot-223", "aliases": ["SOT-223"]}]}},
+            {"name": "broken"},
+            {"name": "chip", "description": {"presets": [{"key": "0603", "aliases": ["0603"]}]}}]});
+        let (seen, cut) = view(
+            &listed,
+            &[
+                "/shipped/*/name".into(),
+                "/shipped/*/description/presets/*/aliases".into(),
+                "/shipped/2/description/presets/*/key".into(),
+                "/shipped/*/absent".into(),
+                "/name/*".into(),
+            ],
+            1000,
+        )?;
+        assert!(!cut);
+        assert_eq!(
+            seen,
+            r#"{"/shipped/*/absent":[],"/shipped/*/description/presets/*/aliases":[[["SOT-23-6","SC-74"],["SOT-223"]],[["0603"]]],"/shipped/*/name":["tabbed","broken","chip"],"/shipped/2/description/presets/*/key":["0603"]}"#
+        );
         // One long text is shortened where there is no list.
         let (seen, cut) = view(&json!({"text": "é".repeat(4000)}), &["/text".into()], 500)?;
         assert!(cut && seen.len() <= 500);

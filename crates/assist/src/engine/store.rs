@@ -53,9 +53,7 @@ impl Blobs {
                         .get(handle)
                         .ok_or_else(|| format!("The handle {handle} is not one this run holds."))?;
                     let at = map.get("at").and_then(Value::as_str).unwrap_or("");
-                    return held
-                        .pointer(at)
-                        .cloned()
+                    return super::view::read(held, at)
                         .ok_or_else(|| format!("The handle {handle} holds nothing at {at:?}."));
                 }
                 map.iter()
