@@ -36,7 +36,7 @@ use sparksmith_core::fabrication::{
 };
 use sparksmith_core::issues::Severity;
 use sparksmith_core::model::Document;
-use sparksmith_core::model::production::accepted_words;
+use sparksmith_core::model::production::waiver_words;
 use sparksmith_core::rules::RuleProfile;
 use sparksmith_core::{Engine, Operation, ReportKey};
 use sparksmith_io::fabrication::{ExportReport, ExportRequest, Progress};
@@ -1296,6 +1296,13 @@ fn findings(
     required: bool,
 ) -> Option<Operation> {
     let under = dialog.profile().ok().flatten();
+    // What the fabricator does not state is accepted only with a reason.
+    let required = required
+        || report.items.iter().any(|i| {
+            dialog.waiving.ticked.contains(&i.key)
+                && (i.not_stated.is_some()
+                    || sparksmith_core::fabrication::preflight::needs_reason(&i.code))
+        });
     let w = &mut dialog.waiving;
     // Keep only ticks of findings that can still be waived.
     let can: BTreeSet<&str> = report
@@ -1499,7 +1506,7 @@ fn row_tip(item: &PreflightItem) -> String {
         } else {
             format!("Waived: {}", waiver.reason)
         });
-        tip.extend(accepted_words(&waiver.accepted).map(|a| format!("Accepted: {a}")));
+        tip.extend(waiver_words(waiver).map(|a| format!("Accepted: {a}")));
     }
     if let Some(lapsed) = &item.lapsed {
         tip.push(lapsed.text.clone());

@@ -2190,6 +2190,7 @@ impl Engine {
             }
             Operation::Layout(command) => {
                 let part = command.places_part();
+                let adds_text = command.adds_text();
                 let before = candidate.project.library.components.len();
                 let project = Arc::make_mut(&mut candidate.project);
                 match layout::apply_staged(project, command)? {
@@ -2202,6 +2203,7 @@ impl Engine {
                             created: project.library.components.len() > before,
                         }
                     }
+                    Some(text) if adds_text => Outcome::TextAdded { text },
                     Some(via) => Outcome::ViaAdded { via },
                     None => Outcome::None,
                 }
@@ -2471,17 +2473,22 @@ impl Engine {
             }
         }
         let scope = issues::IssueScope::All;
-        let rows = |p: &Project| -> Result<Vec<(String, String)>> {
+        let rows = |p: &Project| -> Result<Vec<rules::IssueRow>> {
             issues::report(p, &self.document.drafts, &scope, &self.check_settings)?
                 .rows
                 .into_iter()
                 .map(|r| {
                     let id = serde_json::to_string(&(&r.finding.code, &r.finding.objects))?;
-                    Ok((id, r.title))
+                    Ok((id, r.title, r.finding.measured))
                 })
                 .collect()
         };
-        rules::diff_issues(&mut impact, rows(current)?, rows(&candidate)?);
+        rules::diff_issues(
+            &mut impact,
+            rows(current)?,
+            rows(&candidate)?,
+            model::production::change_words,
+        );
         Ok(QueryResult::ProfileImpact(Box::new(impact)))
     }
 

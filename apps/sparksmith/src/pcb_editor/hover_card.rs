@@ -68,7 +68,12 @@ impl PcbEditor {
             Hit::Part(id) | Hit::Tie(id, _) => Subject::Part(id),
             Hit::Via(id, _) => Subject::Via(id),
             Hit::Track(id, _) => Subject::Track(id),
-            Hit::Hole(_) | Hit::Fill(..) | Hit::Block(_) | Hit::Keepout(_) | Hit::Nothing => {
+            Hit::Hole(_)
+            | Hit::Fill(..)
+            | Hit::Block(_)
+            | Hit::Keepout(_)
+            | Hit::BoardText(_)
+            | Hit::Nothing => {
                 return None;
             }
         };
@@ -108,11 +113,8 @@ impl PcbEditor {
                 Place::Corners(corners(pad.outline.bounds(0.0)).to_vec())
             }
             Subject::Via(id) => {
-                let via = project.via(id)?;
-                let (centre, r) = self
-                    .layout_copper
-                    .via_extent(id)
-                    .unwrap_or((via.position, via.diameter / 2.0));
+                // Only the copper Layout draws: a via the plan has not built yet shows no card.
+                let (centre, r) = self.layout_copper.via_extent(id)?;
                 around(centre, r)
             }
             Subject::Track(id) => {

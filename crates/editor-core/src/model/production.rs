@@ -115,6 +115,31 @@ fn words(value: f64, other: f64, unit: Unit) -> String {
     }
 }
 
+/// A measured number that got worse, in words: "positive 1.556 mm →
+/// 30.456 mm", or, when only its limit moved, "0.35 mm, needs at least
+/// 0.4 mm → at least 0.5 mm" (the number's name first when the check
+/// measures several).
+pub fn change_words(before: &Measured, now: &Measured) -> String {
+    let of = if now.of.is_empty() {
+        String::new()
+    } else {
+        format!("{} ", now.of)
+    };
+    if before.value == now.value {
+        return format!(
+            "{of}{}, needs {} → {}",
+            words(now.value, now.limit, now.unit),
+            limit_words(before, now.limit),
+            limit_words(now, before.limit)
+        );
+    }
+    format!(
+        "{of}{} → {}",
+        words(before.value, now.value, now.unit),
+        words(now.value, before.value, now.unit)
+    )
+}
+
 fn limit_words(m: &Measured, other: f64) -> String {
     let sense = match m.sense {
         Sense::AtLeast => "at least",
@@ -136,6 +161,28 @@ pub fn accepted_words(accepted: &[Measured]) -> Option<String> {
             };
             let (value, limit) = (words(m.value, m.limit, m.unit), limit_words(m, m.value));
             format!("{of}{value}, needs {limit}")
+        })
+        .collect();
+    (!each.is_empty()).then(|| each.join("; "))
+}
+
+/// What `waiver` accepted, in words: [`accepted_words`], but of a finding
+/// its profile does not state ([`Waiver::given_for`]) the values alone,
+/// since the profile states no limit the board needs.
+pub fn waiver_words(waiver: &Waiver) -> Option<String> {
+    if waiver.given_for.is_none() {
+        return accepted_words(&waiver.accepted);
+    }
+    let each: Vec<String> = waiver
+        .accepted
+        .iter()
+        .map(|m| {
+            let of = if m.of.is_empty() {
+                String::new()
+            } else {
+                format!("{}: ", m.of)
+            };
+            format!("{of}{}", words(m.value, m.limit, m.unit))
         })
         .collect();
     (!each.is_empty()).then(|| each.join("; "))

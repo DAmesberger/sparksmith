@@ -347,3 +347,137 @@ fn the_engine_never_waives_a_profile_limited_finding() -> Fallible<()> {
     assert!(engine.project().production.waivers.is_empty());
     Ok(())
 }
+
+/// JLCPCB states "NPTH to Track" and no value for pads (founder decision,
+/// 25 November 2026): under its shipped profile a pad 0.175 mm from an
+/// unplated hole is not stated, never an error of a borrowed track value.
+/// It says what JLCPCB does not state, asks no other profile, is offered a
+/// waiver, refuses one without a reason, and a waiver with a reason clears
+/// it for export.
+#[test]
+fn under_jlcpcb_a_pad_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
+    use crate::Operation;
+    use crate::fabrication::FabricationCommand;
+    let profile = fixtures::jlcpcb_example()?;
+    let name = profile.name.clone();
+    let project = connector_board(profile)?;
+    let items = |r: &PreflightReport| -> Vec<crate::fabrication::PreflightItem> {
+        r.items
+            .iter()
+            .filter(|i| i.code == "board.pad_hole_clearance")
+            .cloned()
+            .collect()
+    };
+    let found = items(&report(&project)?);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    for item in &found {
+        let said = item.not_stated.as_ref().ok_or("not stated")?;
+        assert_eq!(
+            said.text,
+            format!(
+                "{name} does not state {} between 0 mm and 0.2 mm",
+                key().label()
+            )
+        );
+        assert!(said.source.contains("NPTH to Track"), "{}", said.source);
+        assert!(item.needs.is_none() && item.offers_waiver() && item.blocks());
+    }
+    let mut file = Engine::demo()?.to_file();
+    file.project = project;
+    let mut engine = Engine::from_file(file)?;
+    // What the fabricator does not state is accepted with a reason only,
+    // whatever Settings say, as `board.drill_not_stated` is.
+    let keys: Vec<String> = found.iter().map(|i| i.key.clone()).collect();
+    let refused = engine.apply(
+        engine.revision(),
+        Operation::Fabrication(FabricationCommand::Waive {
+            keys,
+            reason: " ".into(),
+            profile: None,
+        }),
+    );
+    let said = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(said.contains("needs a reason"), "{said}");
+    engine.apply(
+        engine.revision(),
+        Operation::Fabrication(FabricationCommand::Waive {
+            keys: found.iter().map(|i| i.key.clone()).collect(),
+            reason: "The part's drawing places its locating pegs so".into(),
+            profile: None,
+        }),
+    )?;
+    let after = crate::fabrication::preflight::report(
+        engine.project(),
+        engine.drafts(),
+        None,
+        engine.check_settings(),
+    )?;
+    let found = items(&after);
+    assert_eq!(found.len(), 2);
+    assert!(found.iter().all(|i| i.waiver.is_some() && !i.blocks()));
+    Ok(())
+}
+
+/// No borrowed limits (founder decision, 25 November 2026): JLCPCB states
+/// "NPTH to Track" and nothing for vias or fills either, so a via that near
+/// an unplated hole is not stated too, and a finding says so in the one
+/// wording the production check uses, never the track's 0.2 mm as a need.
+#[test]
+fn under_jlcpcb_a_via_beside_an_unplated_hole_is_not_stated() -> Fallible<()> {
+    use crate::model::{Via, ViaSpan};
+    let profile = fixtures::jlcpcb_example()?;
+    for key in [CopperObject::Via, CopperObject::Fill, CopperObject::Pad] {
+        let key = RuleKey::Clearance {
+            a: key,
+            b: CopperObject::NpthHole,
+        }
+        .normalized();
+        assert_eq!(profile.unclear(key).map(|u| u.to), Some(0.0), "{key:?}");
+    }
+    let mut project = connector_board(profile)?;
+    let hole = placed_pads(&project)
+        .into_iter()
+        .find(|p| p.pad.kind == PadKind::NonPlatedHole)
+        .ok_or("the locating hole")?;
+    let at = hole.center();
+    let net = project.nets.first().ok_or("a net")?.id;
+    let id = project.allocate()?;
+    // 0.15 mm from the hole's edge to the via's copper, below it.
+    project.vias.push(Via {
+        id,
+        net,
+        position: [at[0], at[1] - HOLE / 2.0 - 0.15 - 0.3],
+        drill: 0.3,
+        diameter: 0.6,
+        span: ViaSpan::Through,
+        tented: true,
+        fill: Default::default(),
+        locked: false,
+    });
+    let report = report(&project)?;
+    let via = report
+        .items
+        .iter()
+        .find(|i| i.objects.contains(&ObjectRef::Via { id }))
+        .ok_or_else(|| format!("{:#?}", report.items))?;
+    let said = via.not_stated.as_ref().ok_or("not stated")?;
+    assert!(
+        said.text.contains("does not state via to unplated hole"),
+        "{}",
+        said.text
+    );
+    assert!(via.needs.is_none() && via.offers_waiver());
+    // The finding's own words are the same sentence, not a need.
+    let findings = crate::layout::checks(&project, &Default::default());
+    for f in findings
+        .iter()
+        .filter(|f| f.code == "board.pad_hole_clearance")
+    {
+        assert!(
+            f.message.contains("does not state") && !f.message.contains("needs 0.2"),
+            "{}",
+            f.message
+        );
+    }
+    Ok(())
+}
