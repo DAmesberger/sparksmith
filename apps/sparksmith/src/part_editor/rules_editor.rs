@@ -10,7 +10,7 @@ use egui::Ui;
 use sparksmith_core::functions::rules::{
     self, MAX_RULE_SOURCE, PinRule, RuleExplanations, RuleVerdict,
 };
-use sparksmith_core::functions::{self, FunctionSelections, PinConfigs, Resolution};
+use sparksmith_core::functions::{FunctionSelections, Resolution};
 use sparksmith_core::library::ComponentDefinition;
 use sparksmith_core::{FunctionId, RuleId, TerminalId};
 use sparksmith_ui::theme::Tokens;
@@ -43,7 +43,7 @@ pub fn rule_view(component: &ComponentDefinition, resolution: &Resolution) -> ru
         &component.declarations(),
         &component.resources,
         resolution,
-        &PinConfigs::default(),
+        &sparksmith_core::functions::PinConfigs::default(),
     )
 }
 
@@ -57,6 +57,7 @@ pub struct Explained {
 }
 
 /// `scratch` without selections that no longer name a declared function.
+#[cfg(test)]
 pub fn valid_scratch(
     component: &ComponentDefinition,
     scratch: &FunctionSelections,

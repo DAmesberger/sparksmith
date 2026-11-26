@@ -2331,6 +2331,20 @@
     }
   },
   {
+    "id": "entry/library.explain_rules",
+    "title": "Explain pin rules on a made selection",
+    "summary": "Each pin rule's own verdict on a made selection, through the rules panel's explain pipeline.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "d3d17707b5396f3d",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.facets",
     "title": "List search filters",
     "summary": "The fields, package labels and completeness badges that the entries matching a query carry, with value counts.",
@@ -2887,6 +2901,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "3fd7c89b2b88c852",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.rule_sweep",
+    "title": "Sweep pin rules for blocked pairs",
+    "summary": "What each pin rule blocks over every function and pair, and whether it cites a source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "b8df401c2fee2460",
       "examples": []
     }
   },
