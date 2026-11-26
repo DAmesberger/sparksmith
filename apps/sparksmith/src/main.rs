@@ -46,6 +46,7 @@ mod recent_projects;
 mod refusal;
 mod resolve_parts;
 mod reveal;
+mod run_blocks;
 mod scene;
 mod schematic_editor;
 mod shell;

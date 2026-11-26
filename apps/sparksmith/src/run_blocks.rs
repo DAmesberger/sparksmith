@@ -1,0 +1,988 @@
+//! A plugin run as one block of the chat (`docs/design/decision-engine.md`
+//! §4.3–§4.5, slice E4).
+//!
+//! A block is built from the run's record alone: each row's event and
+//! requests ([`RunBlock::apply`]). The same rows come from a run that is
+//! going on (`crate::assistant::plugin_worker`) and from a run's folder
+//! read back ([`RunBlock::from_folder`]), so a finished run draws again as
+//! it was, read-only, saying why.
+//!
+//! - **While it runs** the block is open: every step in order, the items
+//!   that wait, Stop.
+//! - **When it is done** it folds to one line, the plugin's summary, with
+//!   Undo run; it opens to every step: each item, each model request with
+//!   what it was given and what it answered, each call.
+//! - **A child run** is a block inside its parent's.
+//! - **Every item** can open larger, in a pane over the workspace, and go
+//!   back; an item the plugin places in the `window` opens there. It is
+//!   the same item with the same state, so it answers the same in either
+//!   place, and it is drawn in one place at a time.
+use crate::assistant::{detail, disclosure};
+use serde_json::{Value, json};
+use sparksmith_assist::engine::{RECORD_FILE, RUN_FILE, StepRow, Waited};
+use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Waits};
+use sparksmith_ui::chat_cards;
+use sparksmith_ui::items::{self, ItemAnswer, ItemEvent, ItemLayout, ItemState, LedgerRow};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// What a run's folder holds beside the engine's files: the plugin's title
+/// and its item layouts by name, so its items draw without the plugin.
+pub const ITEMS_FILE: &str = "items.json";
+/// The place that opens an item larger.
+const PLACE_WINDOW: &str = "window";
+/// Most rows a block reads from a run's record.
+const MAX_ROWS: usize = 100_000;
+/// Characters of a call's or a model request's text a step shows.
+const DETAIL_CHARS: usize = 4_000;
+
+/// The layout every decision is drawn with: the question over its
+/// candidates, one to choose.
+const DECISION_LAYOUT: &str = r#"{"format": 1, "name": "decision",
+    "title_at": "/question", "parts": [{"part": "options", "id": "choice", "at": "/candidates"}],
+    "actions": [{"id": "choose", "title": "Choose", "primary": true}]}"#;
+
+/// What the person did in a block, for the window to carry out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunAction {
+    /// An answer, an input or Stop for the run of block `key`.
+    Waited {
+        key: u64,
+        waited: Waited,
+    },
+    Stop {
+        key: u64,
+    },
+    UndoRun {
+        key: u64,
+    },
+}
+
+/// One item or decision of a run, as shown.
+struct Shown {
+    id: u32,
+    /// The layout's name; empty for a decision.
+    layout: String,
+    data: Value,
+    waits: Waits,
+    place: String,
+    state: ItemState,
+    /// The action it was answered with.
+    answered: Option<String>,
+    /// The plugin closed it.
+    closed: bool,
+    decision: bool,
+}
+
+/// One step of the run, in order.
+enum Step {
+    Item(u32),
+    Model {
+        prompt: String,
+        given: String,
+        answered: Option<String>,
+    },
+    Call {
+        entry: String,
+        params: String,
+        reply: Option<(String, bool)>,
+    },
+    Child(usize),
+    Note(String),
+}
+
+/// How a run ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Ending {
+    outcome: Outcome,
+    summary: String,
+}
+
+/// One plugin run in the chat.
+pub struct RunBlock {
+    pub title: String,
+    layouts: BTreeMap<String, Result<ItemLayout, String>>,
+    items: BTreeMap<u32, Shown>,
+    steps: Vec<Step>,
+    /// The items and decisions the run waits on now.
+    waiting: BTreeSet<u32>,
+    /// A run is going on behind the block.
+    pub live: bool,
+    ended: Option<Ending>,
+    failed: Option<String>,
+    /// The person folded or opened it; `None`: open while it runs.
+    folded: Option<bool>,
+    /// Model and call steps opened, by index.
+    opened: BTreeSet<usize>,
+    children: Vec<RunBlock>,
+    /// Calls and child runs by request id, for their answers.
+    calls: BTreeMap<u32, usize>,
+    /// Undo run is offered: the run changed the design in this window.
+    pub undo: bool,
+    ledger: Vec<LedgerRow>,
+    /// The folder the run is kept in.
+    pub folder: Option<PathBuf>,
+}
+
+impl RunBlock {
+    /// A block for a run starting now.
+    pub fn new(title: &str) -> Self {
+        Self {
+            title: title.to_owned(),
+            layouts: BTreeMap::new(),
+            items: BTreeMap::new(),
+            steps: Vec::new(),
+            waiting: BTreeSet::new(),
+            live: true,
+            ended: None,
+            failed: None,
+            folded: None,
+            opened: BTreeSet::new(),
+            children: Vec::new(),
+            calls: BTreeMap::new(),
+            undo: false,
+            ledger: Vec::new(),
+            folder: None,
+        }
+    }
+
+    /// The plugin's item layouts, by name, as their text.
+    pub fn set_layouts(&mut self, layouts: &BTreeMap<String, String>) {
+        self.layouts = layouts
+            .iter()
+            .map(|(name, text)| {
+                let origin = format!("data/items/{name}.json");
+                (name.clone(), items::load(text, &origin))
+            })
+            .collect();
+    }
+
+    /// A run read back from its folder: the record's rows, the kept run's
+    /// end and the layouts kept beside them. Nothing runs behind it.
+    pub fn from_folder(folder: &Path) -> Result<Self, String> {
+        let read = |name: &str| {
+            std::fs::read_to_string(folder.join(name))
+                .map_err(|e| format!("{}: {e}", folder.join(name).display()))
+        };
+        let kept: Value =
+            serde_json::from_str(&read(ITEMS_FILE)?).map_err(|e| format!("{ITEMS_FILE}: {e}"))?;
+        let mut block = Self::new(kept["title"].as_str().unwrap_or("Plugin run"));
+        block.live = false;
+        let layouts: BTreeMap<String, String> =
+            serde_json::from_value(kept["layouts"].clone()).unwrap_or_default();
+        block.set_layouts(&layouts);
+        for line in read(RECORD_FILE)?.lines().take(MAX_ROWS) {
+            let row: Value =
+                serde_json::from_str(line).map_err(|e| format!("{RECORD_FILE}: {e}"))?;
+            if row["record"] != "step" {
+                continue;
+            }
+            let row: StepRow =
+                serde_json::from_value(row).map_err(|e| format!("{RECORD_FILE}: {e}"))?;
+            block.apply(&row);
+        }
+        // The kept run says how it ended when its rows were cut short.
+        if block.ended.is_none()
+            && let Ok(text) = read(RUN_FILE)
+            && let Ok(run) = serde_json::from_str::<Value>(&text)
+            && let Ok(ended) = serde_json::from_value::<sparksmith_assist::engine::Ended>(
+                run["run"]["ended"].clone(),
+            )
+        {
+            block.ended = Some(Ending {
+                outcome: ended.outcome,
+                summary: ended.summary,
+            });
+        }
+        Ok(block)
+    }
+
+    /// One row of the record: the event the step was given, then what it
+    /// asked for.
+    pub fn apply(&mut self, row: &StepRow) {
+        self.event(&row.event);
+        for request in &row.requests {
+            self.request(request);
+        }
+    }
+
+    fn event(&mut self, event: &Event) {
+        match event {
+            Event::Reply {
+                id, view, refusal, ..
+            } => {
+                let reply = match refusal {
+                    Some(refusal) => (format!("{}: {}", refusal.code, refusal.message), false),
+                    None => (view.clone(), true),
+                };
+                if let Some(Step::Call { reply: slot, .. }) =
+                    self.calls.get(id).and_then(|at| self.steps.get_mut(*at))
+                {
+                    *slot = Some(reply);
+                }
+            }
+            Event::Model {
+                id,
+                answers,
+                refusals,
+                ..
+            } => {
+                let mut text = answers.join("\n");
+                for refusal in refusals {
+                    text.push_str(&format!("\nrefused: {}: {}", refusal.code, refusal.message));
+                }
+                if let Some(Step::Model { answered, .. }) =
+                    self.calls.get(id).and_then(|at| self.steps.get_mut(*at))
+                {
+                    *answered = Some(text);
+                }
+            }
+            Event::Answer { id, action, values } => {
+                let values = serde_json::from_str(values).unwrap_or(Value::Null);
+                if let Some(item) = self.items.get_mut(id) {
+                    item.answered = Some(action.clone());
+                    if !item.decision
+                        && let Ok(answer) = serde_json::from_value::<ItemAnswer>(values.clone())
+                    {
+                        item.state.answer = answer;
+                    }
+                    if item.decision
+                        && let Some(value) = values["value"].as_str()
+                    {
+                        item.state.answer.chosen =
+                            BTreeMap::from([("choice".to_owned(), vec![value.to_owned()])]);
+                    }
+                }
+                self.waiting.remove(id);
+                let title = self.item_title(*id);
+                self.steps
+                    .push(Step::Note(format!("{title}: answered with {action}")));
+            }
+            Event::Child {
+                id,
+                outcome,
+                result,
+                ..
+            } => {
+                if let Some(Step::Child(child)) =
+                    self.calls.get(id).and_then(|at| self.steps.get(*at))
+                    && let Some(child) = self.children.get_mut(*child)
+                {
+                    child.live = false;
+                    child.ended = Some(Ending {
+                        outcome: *outcome,
+                        summary: result.clone(),
+                    });
+                }
+            }
+            Event::Cancel => self.steps.push(Step::Note("Stopped by the person".into())),
+            Event::Start { .. }
+            | Event::Input { .. }
+            | Event::Signal { .. }
+            | Event::Changed { .. }
+            | Event::Resume => {}
+        }
+    }
+
+    fn request(&mut self, request: &Request) {
+        match request {
+            Request::Call {
+                id, entry, params, ..
+            } => {
+                self.calls.insert(*id, self.steps.len());
+                self.steps.push(Step::Call {
+                    entry: entry.clone(),
+                    params: params.clone(),
+                    reply: None,
+                });
+            }
+            Request::Data { id, file, .. } => {
+                self.calls.insert(*id, self.steps.len());
+                self.steps.push(Step::Call {
+                    entry: format!("data {file}"),
+                    params: String::new(),
+                    reply: None,
+                });
+            }
+            Request::Model {
+                id,
+                prompt,
+                values,
+                context,
+                ..
+            } => {
+                self.calls.insert(*id, self.steps.len());
+                let mut given = values.clone();
+                for part in context {
+                    given.push('\n');
+                    given.push_str(part);
+                }
+                self.steps.push(Step::Model {
+                    prompt: prompt.clone(),
+                    given,
+                    answered: None,
+                });
+            }
+            Request::Item {
+                id,
+                layout,
+                data,
+                waits,
+                place,
+            } => {
+                let data = serde_json::from_str(data).unwrap_or(Value::Null);
+                match self.items.get_mut(id) {
+                    // The same item with new data: its state stays.
+                    Some(item) => {
+                        item.data = data;
+                        item.place = place.clone();
+                    }
+                    None => {
+                        self.items.insert(
+                            *id,
+                            Shown {
+                                id: *id,
+                                layout: layout.clone(),
+                                data,
+                                waits: *waits,
+                                place: place.clone(),
+                                state: ItemState::default(),
+                                answered: None,
+                                closed: false,
+                                decision: false,
+                            },
+                        );
+                        self.steps.push(Step::Item(*id));
+                    }
+                }
+            }
+            Request::Decide {
+                id,
+                decision,
+                recommended,
+            } => {
+                let mut state = ItemState::default();
+                if !recommended.is_empty() {
+                    state
+                        .answer
+                        .chosen
+                        .insert("choice".into(), vec![recommended.clone()]);
+                }
+                self.items.insert(
+                    *id,
+                    Shown {
+                        id: *id,
+                        layout: String::new(),
+                        data: decision_data(decision),
+                        waits: Waits::Once,
+                        place: String::new(),
+                        state,
+                        answered: None,
+                        closed: false,
+                        decision: true,
+                    },
+                );
+                self.steps.push(Step::Item(*id));
+            }
+            Request::Sub { id, plugin, .. } => {
+                self.calls.insert(*id, self.steps.len());
+                let mut child = Self::new(plugin);
+                child.live = self.live;
+                self.children.push(child);
+                self.steps.push(Step::Child(self.children.len() - 1));
+            }
+            Request::Close { id } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.closed = true;
+                }
+                self.waiting.remove(id);
+            }
+            Request::Record { decisions } => {
+                for decision in decisions {
+                    let row = LedgerRow {
+                        id: decision.id.clone(),
+                        group: decision.kind.clone(),
+                        title: decision.question.clone(),
+                        status: serde_json::to_value(decision.status)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default(),
+                    };
+                    match self.ledger.iter_mut().find(|r| r.id == row.id) {
+                        Some(kept) => *kept = row,
+                        None => self.ledger.push(row),
+                    }
+                }
+            }
+            Request::Checkpoint { label } => self.steps.push(Step::Note(label.clone())),
+            Request::Done {
+                outcome, summary, ..
+            } => {
+                self.ended = Some(Ending {
+                    outcome: *outcome,
+                    summary: summary.clone(),
+                });
+                self.waiting.clear();
+            }
+            Request::Listen { .. } => {}
+        }
+    }
+
+    /// The items and decisions the run waits on now.
+    pub fn set_waiting(&mut self, ids: &[u32]) {
+        self.waiting = ids.iter().copied().collect();
+    }
+
+    /// The run behind the block is over: how it ended when the record does
+    /// not say (`failed`), and whether Undo run is offered.
+    pub fn finish(&mut self, failed: Option<String>, undo: bool) {
+        self.live = false;
+        self.waiting.clear();
+        if self.ended.is_none() {
+            self.failed = failed;
+        }
+        self.undo = undo;
+    }
+
+    /// Something the person should know, as a step.
+    pub fn note(&mut self, text: &str) {
+        self.steps.push(Step::Note(text.to_owned()));
+    }
+
+    /// The summary the plugin ended with.
+    pub fn summary(&self) -> Option<&str> {
+        self.ended.as_ref().map(|e| e.summary.as_str())
+    }
+
+    /// The items the block shows, in the order they appeared.
+    pub fn item_ids(&self) -> Vec<u32> {
+        self.steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Item(id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn layout(&self, item: &Shown) -> Result<ItemLayout, String> {
+        if item.decision {
+            return items::load(DECISION_LAYOUT, "decision");
+        }
+        match self.layouts.get(&item.layout) {
+            Some(Ok(layout)) => Ok(layout.clone()),
+            Some(Err(why)) => Err(why.clone()),
+            None => Err(format!(
+                "The plugin that made this item has no layout {}",
+                item.layout
+            )),
+        }
+    }
+
+    fn item_title(&self, id: u32) -> String {
+        let Some(item) = self.items.get(&id) else {
+            return format!("Item {id}");
+        };
+        match self.layout(item) {
+            Ok(layout) => match &layout.title_at {
+                Some(at) => sparksmith_items::shown(item.data.pointer(at).unwrap_or(&Value::Null)),
+                None => layout.title,
+            },
+            Err(_) => item.layout.clone(),
+        }
+    }
+
+    /// Why `item` takes no answer now, or `None` while it does.
+    fn closed(&self, item: &Shown) -> Option<String> {
+        if let Some(action) = &item.answered {
+            return Some(format!("Answered: {action}"));
+        }
+        if item.closed {
+            return Some("Closed by the plugin".into());
+        }
+        if self.live {
+            return None;
+        }
+        Some(
+            match (&self.ended, &self.failed) {
+                (Some(e), _) if e.outcome == Outcome::Cancelled => "This run was stopped",
+                (Some(e), _) if e.outcome == Outcome::Failed => "This run failed",
+                (Some(_), _) => "This run has ended",
+                (None, Some(_)) => "This run failed",
+                (None, None) => "This run is not running",
+            }
+            .into(),
+        )
+    }
+
+    /// Whether the block shows its steps.
+    fn open(&self) -> bool {
+        self.folded.map_or(self.live, |folded| !folded)
+    }
+
+    /// The block's one line: how far it is, or how it ended.
+    fn line(&self) -> String {
+        match (&self.ended, &self.failed) {
+            (Some(ending), _) => ending.summary.clone(),
+            (None, Some(why)) => format!("failed: {why}"),
+            (None, None) if self.live => {
+                if self.waiting.is_empty() {
+                    "running".into()
+                } else {
+                    "waits for you".into()
+                }
+            }
+            (None, None) => "not running".into(),
+        }
+    }
+}
+
+/// A decision as the standard options item's data.
+fn decision_data(decision: &Decision) -> Value {
+    json!({"question": decision.question, "candidates": decision.candidates})
+}
+
+/// `text` cut to [`DETAIL_CHARS`].
+fn cut(text: &str) -> String {
+    match text.char_indices().nth(DETAIL_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+/// What a block's items get from the run.
+struct BlockHost<'a> {
+    ledger: &'a [LedgerRow],
+}
+
+impl items::Host for BlockHost<'_> {
+    fn ledger(&self) -> Vec<LedgerRow> {
+        self.ledger.to_vec()
+    }
+}
+
+/// The chat's run blocks, by key.
+#[derive(Default)]
+pub struct RunBlocks {
+    blocks: BTreeMap<u64, RunBlock>,
+    next: u64,
+    /// The item open larger: its block's key and its id.
+    pub larger: Option<(u64, u32)>,
+    pub outbox: Vec<RunAction>,
+}
+
+impl RunBlocks {
+    /// Add `block`; its key.
+    pub fn add(&mut self, block: RunBlock) -> u64 {
+        self.next += 1;
+        self.blocks.insert(self.next, block);
+        self.next
+    }
+
+    pub fn get(&self, key: u64) -> Option<&RunBlock> {
+        self.blocks.get(&key)
+    }
+
+    pub fn get_mut(&mut self, key: u64) -> Option<&mut RunBlock> {
+        self.blocks.get_mut(&key)
+    }
+
+    /// New rows of block `key`'s run; an item the plugin places in the
+    /// window opens there.
+    pub fn apply(&mut self, key: u64, rows: &[StepRow]) {
+        let Some(block) = self.blocks.get_mut(&key) else {
+            return;
+        };
+        let before: BTreeSet<u32> = block.items.keys().copied().collect();
+        for row in rows {
+            block.apply(row);
+        }
+        let placed = block
+            .items
+            .values()
+            .find(|i| !before.contains(&i.id) && i.place == PLACE_WINDOW)
+            .map(|i| i.id);
+        if let Some(id) = placed {
+            self.larger = Some((key, id));
+        }
+    }
+
+    /// Draw block `key` again from its folder alone, as every finished run
+    /// is: what the person folded, opened and can undo stays.
+    pub fn reread(&mut self, key: u64) -> Result<(), String> {
+        let Some(block) = self.blocks.get(&key) else {
+            return Ok(());
+        };
+        let Some(folder) = block.folder.clone() else {
+            return Ok(());
+        };
+        let mut fresh = RunBlock::from_folder(&folder)?;
+        fresh.folder = Some(folder);
+        fresh.undo = block.undo;
+        fresh.folded = block.folded;
+        fresh.opened = block.opened.clone();
+        if fresh.ended.is_none() {
+            fresh.failed = block.failed.clone();
+        }
+        self.blocks.insert(key, fresh);
+        Ok(())
+    }
+
+    /// The title of the item open larger.
+    pub fn larger_title(&self) -> Option<String> {
+        let (key, id) = self.larger?;
+        Some(self.blocks.get(&key)?.item_title(id))
+    }
+
+    /// Draw block `key` in the transcript.
+    pub fn show_key(&mut self, ui: &mut egui::Ui, key: u64) {
+        let larger = self.larger;
+        let Some(block) = self.blocks.get_mut(&key) else {
+            return;
+        };
+        let mut actions = Vec::new();
+        let active = block.live;
+        show_block(ui, block, key, &[], larger, active, &mut actions);
+        for action in actions {
+            match action {
+                Did::Run(action) => self.outbox.push(action),
+                Did::Larger(id) => self.larger = Some((key, id)),
+                Did::Back => self.larger = None,
+            }
+        }
+    }
+
+    /// Draw the item open larger, with its way back to the chat. Answers
+    /// whether one is open.
+    pub fn show_larger(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some((key, id)) = self.larger else {
+            return false;
+        };
+        let Some(block) = self.blocks.get_mut(&key) else {
+            self.larger = None;
+            return false;
+        };
+        let mut actions = Vec::new();
+        let title = block.item_title(id);
+        let back = ui
+            .horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let response = sparksmith_ui::ui_kit::button(
+                        ui,
+                        "\u{2921} Back to the chat",
+                        sparksmith_ui::ui_kit::Button::Small,
+                    );
+                    let name = format!("Put {title} back in the chat");
+                    response
+                        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    response.clicked()
+                })
+                .inner
+            })
+            .inner;
+        egui::ScrollArea::vertical()
+            .id_salt(("run-item-larger", key, id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                draw_item(ui, block, key, id, true, true, &mut actions);
+            });
+        if back {
+            self.larger = None;
+        }
+        for action in actions {
+            match action {
+                Did::Run(action) => self.outbox.push(action),
+                Did::Larger(_) => {}
+                Did::Back => self.larger = None,
+            }
+        }
+        true
+    }
+}
+
+/// What drawing a block did.
+enum Did {
+    Run(RunAction),
+    Larger(u32),
+    Back,
+}
+
+/// Draw `block` (the child at `path` of block `key`), its steps when open.
+fn show_block(
+    ui: &mut egui::Ui,
+    block: &mut RunBlock,
+    key: u64,
+    path: &[usize],
+    larger: Option<(u64, u32)>,
+    active: bool,
+    actions: &mut Vec<Did>,
+) {
+    let t = sparksmith_ui::theme::Tokens::get();
+    let title = block.title.clone();
+    let line = block.line();
+    let open = block.open();
+    chat_cards::card(ui, &title, "", |ui| {
+        ui.push_id(("run-block", key, path), |ui| {
+            ui.horizontal(|ui| {
+                let row_width = ui.available_width();
+                let buttons = if block.live && path.is_empty() || block.undo {
+                    110.0
+                } else {
+                    0.0
+                };
+                ui.allocate_ui(
+                    egui::vec2((row_width - buttons).max(0.0), t.control_height),
+                    |ui| {
+                        if disclosure(ui, open, &line, if open { "fold" } else { "open" }, None)
+                            .clicked()
+                        {
+                            block.folded = Some(open);
+                        }
+                    },
+                );
+                if block.live && path.is_empty() {
+                    if sparksmith_ui::ui_kit::button(
+                        ui,
+                        "Stop",
+                        sparksmith_ui::ui_kit::Button::Small,
+                    )
+                    .clicked()
+                    {
+                        actions.push(Did::Run(RunAction::Stop { key }));
+                    }
+                } else if block.undo
+                    && path.is_empty()
+                    && sparksmith_ui::ui_kit::button(
+                        ui,
+                        "Undo run",
+                        sparksmith_ui::ui_kit::Button::Small,
+                    )
+                    .clicked()
+                {
+                    actions.push(Did::Run(RunAction::UndoRun { key }));
+                }
+            });
+            if !block.open() {
+                return;
+            }
+            // The newest item that waits holds the keyboard.
+            let focus = block
+                .item_ids()
+                .into_iter()
+                .rev()
+                .find(|id| block.waiting.contains(id));
+            for index in 0..block.steps.len() {
+                ui.push_id(("step", index), |ui| match &block.steps[index] {
+                    Step::Item(id) => {
+                        let id = *id;
+                        if larger == Some((key, id)) && path.is_empty() {
+                            let title = block.item_title(id);
+                            ui.horizontal(|ui| {
+                                chat_cards::note(ui, &format!("{title} is open larger"));
+                                if sparksmith_ui::ui_kit::button(
+                                    ui,
+                                    "\u{2921} Back to the chat",
+                                    sparksmith_ui::ui_kit::Button::Small,
+                                )
+                                .clicked()
+                                {
+                                    actions.push(Did::Back);
+                                }
+                            });
+                        } else {
+                            draw_item(
+                                ui,
+                                block,
+                                key,
+                                id,
+                                false,
+                                active && focus == Some(id),
+                                actions,
+                            );
+                        }
+                    }
+                    Step::Model {
+                        prompt,
+                        given,
+                        answered,
+                    } => {
+                        let state = if answered.is_some() {
+                            "answered"
+                        } else {
+                            "asked"
+                        };
+                        let shown = block.opened.contains(&index);
+                        if disclosure(ui, shown, &format!("Model: {prompt}"), state, None).clicked()
+                        {
+                            toggle(&mut block.opened, index);
+                        }
+                        if block.opened.contains(&index) {
+                            crate::kit::note(ui, "Given");
+                            detail(ui, &cut(given));
+                            if let Some(answered) = answered {
+                                crate::kit::note(ui, "Answered");
+                                detail(ui, &cut(answered));
+                            }
+                        }
+                    }
+                    Step::Call {
+                        entry,
+                        params,
+                        reply,
+                    } => {
+                        let (state, level) = match reply {
+                            None => ("running", None),
+                            Some((_, true)) => ("done", Some(crate::kit::severity::Level::Ok)),
+                            Some((_, false)) => {
+                                ("refused", Some(crate::kit::severity::Level::Warning))
+                            }
+                        };
+                        let shown = block.opened.contains(&index);
+                        if disclosure(ui, shown, entry, state, level).clicked() {
+                            toggle(&mut block.opened, index);
+                        }
+                        if block.opened.contains(&index) {
+                            if !params.is_empty() {
+                                crate::kit::note(ui, "Input");
+                                detail(ui, &cut(params));
+                            }
+                            if let Some((reply, _)) = reply {
+                                crate::kit::note(ui, "Reply");
+                                detail(ui, &cut(reply));
+                            }
+                        }
+                    }
+                    Step::Child(child) => {
+                        let child = *child;
+                        let mut inner = path.to_vec();
+                        inner.push(child);
+                        if let Some(block) = block.children.get_mut(child) {
+                            show_block(ui, block, key, &inner, None, false, actions);
+                        }
+                    }
+                    Step::Note(text) => {
+                        chat_cards::note(ui, text);
+                    }
+                });
+            }
+        });
+    });
+}
+
+fn toggle(set: &mut BTreeSet<usize>, index: usize) {
+    if !set.remove(&index) {
+        set.insert(index);
+    }
+}
+
+/// Draw item `id` of `block`; `large`: in the pane, with the layout's
+/// `large` arrangement.
+fn draw_item(
+    ui: &mut egui::Ui,
+    block: &mut RunBlock,
+    key: u64,
+    id: u32,
+    large: bool,
+    active: bool,
+    actions: &mut Vec<Did>,
+) {
+    let closed = match block.items.get(&id) {
+        Some(item) => block.closed(item),
+        None => return,
+    };
+    let layout = match block.items.get(&id).map(|item| block.layout(item)) {
+        Some(Ok(layout)) => layout,
+        Some(Err(why)) => {
+            chat_cards::note(ui, &why);
+            return;
+        }
+        None => return,
+    };
+    let ledger = block.ledger.clone();
+    let Some(item) = block.items.get_mut(&id) else {
+        return;
+    };
+    let waits = match item.waits {
+        Waits::No => items::Waits::No,
+        Waits::Once => items::Waits::Once,
+        Waits::Open => items::Waits::Open,
+    };
+    let shown = items::Item {
+        id: egui::Id::unique(("run-item", key, id)),
+        layout: &layout,
+        data: &item.data,
+        waits,
+        closed: closed.as_deref(),
+        large,
+        active,
+    };
+    let event = items::show(ui, &shown, &BlockHost { ledger: &ledger }, &mut item.state);
+    if !large && closed.is_none() {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let response = sparksmith_ui::ui_kit::button(
+                    ui,
+                    "\u{2922} Larger",
+                    sparksmith_ui::ui_kit::Button::Small,
+                );
+                let title = layout.title.clone();
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("Open {title} larger"),
+                    )
+                });
+                if response.clicked() {
+                    actions.push(Did::Larger(id));
+                }
+            });
+        });
+    }
+    let Some(event) = event else {
+        return;
+    };
+    let waited = match event {
+        ItemEvent::Answer { action: _, values } if item.decision => {
+            let value = values
+                .chosen
+                .get("choice")
+                .and_then(|c| c.first())
+                .cloned()
+                .unwrap_or_default();
+            Waited::Did {
+                id,
+                action: "choose".into(),
+                values: json!({"value": value}),
+            }
+        }
+        ItemEvent::Answer { action, values } | ItemEvent::Input { action, values } => Waited::Did {
+            id,
+            action,
+            values: serde_json::to_value(values).unwrap_or(Value::Null),
+        },
+        ItemEvent::Stop => {
+            actions.push(Did::Run(RunAction::Stop { key }));
+            return;
+        }
+        ItemEvent::Reopen(decision) => Waited::Did {
+            id,
+            action: "reopen".into(),
+            values: json!({"decision": decision}),
+        },
+    };
+    // Answered once: read-only from now, before the run says so.
+    if item.waits == Waits::Once
+        && let Waited::Did { action, .. } = &waited
+    {
+        item.answered = Some(action.clone());
+    }
+    if large && item.waits == Waits::Once {
+        actions.push(Did::Back);
+    }
+    actions.push(Did::Run(RunAction::Waited { key, waited }));
+}
+
+#[cfg(test)]
+#[path = "run_blocks_tests.rs"]
+mod tests;

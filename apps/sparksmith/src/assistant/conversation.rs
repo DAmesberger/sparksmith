@@ -173,6 +173,9 @@ pub enum Item {
     /// A workflow's card or a run's (C2), by its key in the window's
     /// workflow cards (`crate::workflow_cards`).
     Workflow(u64),
+    /// A plugin run's block, by its key in the chat's run blocks
+    /// (`crate::run_blocks`).
+    Run(u64),
     /// The divider where the chat condensed what the model is sent
     /// (`docs/assistant-panel.md` §6.5): its line, and the kept record it
     /// unfolds to. The transcript above is unchanged.

@@ -33,6 +33,8 @@ sparksmith-io.workspace = true
 sparksmith-solidcraft.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-assist.workspace = true
+sparksmith-generator-abi = { workspace = true, features = ["step"] }
+sparksmith-items.workspace = true
 sparksmith-ui.workspace = true
 solidcraft-viewport-gpu.workspace = true
 solidcraft-viewport-egui.workspace = true

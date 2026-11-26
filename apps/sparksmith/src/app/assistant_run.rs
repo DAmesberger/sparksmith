@@ -13,15 +13,19 @@
 //! ended and its result with the person's next message; Just chat tells the
 //! model the card was declined.
 use super::App;
+use crate::assistant::plugin_worker::{self, FromPlugin, PluginStart};
 use crate::assistant::worker::{self, FromRun, RunStart};
 use crate::assistant::{RunDone, State};
 use crate::kit::severity::Level;
+use crate::run_blocks::{RunAction, RunBlock};
 use crate::workflow_cards::CardAction;
+use sparksmith_assist::engine::{End, PluginOutcome};
 use sparksmith_assist::model::{Budget, ModelProfile};
 use sparksmith_assist::workflow::control::{ControlAnswer, ControlCard};
 use sparksmith_assist::workflow::event::{OfferedBy, RunEnd, WorkflowEvent};
 use sparksmith_assist::workflow::runner::WorkflowOutcome;
 use sparksmith_assist::{AssistLibrary, RunConfig};
+use sparksmith_generator_abi::step::Outcome;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
@@ -30,6 +34,12 @@ const PER_FRAME: usize = 64;
 /// Characters of a run's result the model is told; it reads more with the
 /// verbs.
 const RESULT_CHARS: usize = 4_000;
+/// How a plugin run's id starts: its block's key follows.
+const PLUGIN_RUN: &str = "plugin:";
+
+fn plugin_run_id(key: u64) -> String {
+    format!("{PLUGIN_RUN}{key}")
+}
 
 /// The run's model configuration: the run profile Settings › AI's model
 /// selects (shipped or the person's own), the person's limits as `budget`
@@ -181,6 +191,10 @@ impl App {
             })
             .and_then(|(grant, config)| {
                 let wake = ctx.clone();
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.request_repaint());
+                if loaded.workflow.module.is_some() {
+                    return self.start_plugin(loaded, inputs, grant, config, model.connect, wake);
+                }
                 worker::start_run(
                     RunStart {
                         loaded,
@@ -189,7 +203,7 @@ impl App {
                         config,
                     },
                     model.connect,
-                    Arc::new(move || wake.request_repaint()),
+                    wake,
                 )
             });
         match started {
@@ -198,6 +212,192 @@ impl App {
                 self.assistant.conversation.state = State::Running;
             }
             Err(why) => self.assistant.conversation.state = State::Error(why),
+        }
+    }
+
+    /// Start the plugin of `loaded` (a workflow with a module of its own) on
+    /// the engine's host loop: one block in the chat, kept in a folder of
+    /// the conversation's.
+    fn start_plugin(
+        &mut self,
+        loaded: sparksmith_assist::workflow::Loaded,
+        inputs: serde_json::Map<String, serde_json::Value>,
+        grant: sparksmith_automation::Grant,
+        config: RunConfig,
+        connect: worker::Connect,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<worker::RunJob, String> {
+        let title = loaded.workflow.title.clone();
+        let key = self.assistant.blocks.add(RunBlock::new(&title));
+        let folder = self
+            .workflow_cards
+            .folder()
+            .map(|folder| folder.join("runs").join(format!("run-{key}")));
+        let mut job = plugin_worker::start_plugin_run(
+            PluginStart {
+                loaded,
+                inputs,
+                grant,
+                config,
+                folder,
+            },
+            connect,
+            wake,
+        )?;
+        job.run = Some(plugin_run_id(key));
+        self.assistant
+            .conversation
+            .items
+            .push(crate::assistant::Item::Run(key));
+        Ok(job)
+    }
+
+    /// What a plugin run sent.
+    fn plugin_news(&mut self, news: FromPlugin) {
+        let Some(key) = self.plugin_key() else {
+            return;
+        };
+        match news {
+            FromPlugin::Started {
+                title,
+                layouts,
+                folder,
+            } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.title = title;
+                    block.set_layouts(&layouts);
+                    block.folder = folder;
+                }
+                let title = self
+                    .assistant
+                    .blocks
+                    .get(key)
+                    .map(|b| b.title.clone())
+                    .unwrap_or_default();
+                self.assistant.notes.push(format!(
+                    "The plugin run \"{title}\" started; the person follows it in its block."
+                ));
+            }
+            FromPlugin::Rows(rows) => {
+                self.assistant.blocks.apply(key, &rows);
+                self.assistant.conversation.state = State::Running;
+            }
+            FromPlugin::Waiting(ids) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.set_waiting(&ids);
+                }
+                self.assistant.conversation.state = State::Waiting;
+            }
+            FromPlugin::Note(text) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.note(&text);
+                }
+            }
+            FromPlugin::Done(result) => self.finish_plugin(key, *result),
+        }
+    }
+
+    /// The block key of the plugin run going on.
+    fn plugin_key(&self) -> Option<u64> {
+        self.assistant
+            .run
+            .as_ref()
+            .and_then(|job| job.run.as_deref())
+            .and_then(|run| run.strip_prefix(PLUGIN_RUN))
+            .and_then(|key| key.parse().ok())
+    }
+
+    /// The plugin run of block `key` ended: the block folds to its summary
+    /// with Undo run, and the model is told the summary and the result.
+    fn finish_plugin(&mut self, key: u64, result: Result<PluginOutcome, String>) {
+        self.assistant.run = None;
+        self.assistant.held = None;
+        if self.assistant.blocks.larger.is_some_and(|(k, _)| k == key) {
+            self.assistant.blocks.larger = None;
+        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.finish(Some(why.clone()), false);
+                }
+                self.assistant
+                    .notes
+                    .push(format!("The plugin run could not start: {why}"));
+                self.assistant.conversation.state = State::Error(why);
+                return;
+            }
+        };
+        let (failed, stopped, result) = match &outcome.end {
+            End::Ended(ended) => (
+                None,
+                ended.outcome == Outcome::Cancelled,
+                cut(ended.result.clone()),
+            ),
+            End::Waiting => (
+                Some("nobody was left to answer it".to_owned()),
+                false,
+                String::new(),
+            ),
+            End::Failed(why) => (Some(why.clone()), false, String::new()),
+        };
+        // Undo run while the design stands where the run left it.
+        let changed =
+            self.engine.undo_step().map(|s| s.line()).as_deref() == Some(outcome.label.as_str());
+        if changed {
+            self.assistant.runs.push(RunDone {
+                run: plugin_run_id(key),
+                label: outcome.label.clone(),
+                after: self.engine.revision(),
+            });
+        }
+        let summary = match self.assistant.blocks.get_mut(key) {
+            Some(block) => {
+                block.finish(failed.clone(), changed);
+                block.summary().unwrap_or_default().to_owned()
+            }
+            None => String::new(),
+        };
+        // From now on the block is what its record says.
+        if let Err(why) = self.assistant.blocks.reread(key)
+            && let Some(block) = self.assistant.blocks.get_mut(key)
+        {
+            block.note(&format!("The run's record could not be read back: {why}"));
+        }
+        self.assistant.conversation.state = if stopped { State::Stopped } else { State::Idle };
+        let mut note = format!("The plugin run \"{}\" ended", outcome.label);
+        match failed {
+            Some(why) => note.push_str(&format!(": {why}.")),
+            None => note.push_str(&format!(": {summary}.")),
+        }
+        if !result.is_empty() {
+            note.push_str(&format!(" Its result: {result}"));
+        }
+        self.assistant.notes.push(note);
+    }
+
+    /// What the person did in the run blocks: answers and Stop reach the
+    /// run, Undo run takes it back.
+    pub(super) fn serve_blocks(&mut self) {
+        for action in std::mem::take(&mut self.assistant.blocks.outbox) {
+            match action {
+                RunAction::Waited { key, waited } => {
+                    if self.plugin_key() == Some(key)
+                        && let Some(sender) =
+                            self.assistant.run.as_ref().and_then(|j| j.waited.as_ref())
+                    {
+                        let _ = sender.send(waited);
+                        self.assistant.conversation.state = State::Running;
+                    }
+                }
+                RunAction::Stop { key } => {
+                    if self.plugin_key() == Some(key) {
+                        self.generators.stop_chat();
+                        self.assistant.stop();
+                    }
+                }
+                RunAction::UndoRun { key } => self.undo_run(&plugin_run_id(key)),
+            }
         }
     }
 
@@ -229,6 +429,7 @@ impl App {
                     let _ = done.send(());
                 }
                 FromRun::Done(result) => self.finish_run(*result),
+                FromRun::Plugin(news) => self.plugin_news(news),
             }
         }
         // More are waiting: take them next frame.

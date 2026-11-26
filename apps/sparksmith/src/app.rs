@@ -2081,6 +2081,7 @@ impl eframe::App for App {
         // on them reaches the run.
         self.workflow_frame(&ctx);
         self.serve_cards(&ctx);
+        self.serve_blocks();
         self.library_sources(&ctx);
         self.component_subject(&ctx);
         // A2: the Component workspace catalog's action and feed.
