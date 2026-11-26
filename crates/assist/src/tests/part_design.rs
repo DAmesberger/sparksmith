@@ -140,7 +140,9 @@ fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
         crate::fixtures::text_pdf(&[
             &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
             &words(
-                &format!("PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH"),
+                &format!(
+                    "PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM"
+                ),
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(
@@ -456,6 +458,67 @@ fn a_code_read_off_a_drawing_without_text_stays_unverified() -> Fallible {
             .any(|v| !v.ok && v.note.contains("drawings with no text"))
     }));
     assert_eq!(result["generator"], "tabbed", "{result}");
+    // The stated values could not be held to a page without text either:
+    // unverified, which is not wrong. The lands were still compared.
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Unverified);
+    assert!(
+        made.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "stated-on-page" && !v.ok && v.note.contains("no text"))),
+        "{:?}",
+        made.answer
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stated_value_the_page_does_not_print_goes_back_to_the_model() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The model reads a pitch of 0.65 mm; page 2 prints no such value.
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.65),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.sent.len(), 4, "{}", ran.record);
+    assert!(
+        ran.sent[3].contains("is not printed on page 2"),
+        "{}",
+        ran.sent[3]
+    );
+    // Nothing was made from the wrong reading, and nobody was asked.
+    assert!(ran.person.items.is_empty(), "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Settled);
+    assert!(
+        made.answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "stated-on-page" && v.ok)),
+        "{:?}",
+        made.answer
+    );
     Ok(())
 }
 
@@ -635,6 +698,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     assert_eq!(
         told,
         [
+            // The model read the body's width as the pitch: the page prints
+            // the value, the made lands differ, the person kept them.
+            "exr6-body-width-read-as-pitch: partial generator requests=3 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
             "exr6-drawing-without-text: partial generator requests=3 right=false missing=[] \
@@ -643,21 +710,21 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // A pitch the page does not print went back to the model: one
+            // more model request, and nothing for the person.
+            "exr6-pitch-not-printed: partial generator requests=4 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
             "exr6-several-presets-fit: partial generator requests=3 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            // The model read a wrong pitch off the land pattern: the person
-            // saw the difference and kept the generated lands.
-            "exr6-wrong-pitch-first: partial generator requests=3 right=false missing=[] \
-             | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
              | part.known 1/0/0/0",
         ],
         "{records}"
     );
-    assert_eq!(backend.wire.posts.len(), 14);
+    assert_eq!(backend.wire.posts.len(), 18);
     Ok(())
 }
 
@@ -754,10 +821,17 @@ fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() 
     );
     assert_eq!(data["rows"][1]["what"], "Lands", "{data}");
     assert_eq!(data["rows"][1]["state"], "ok", "{data}");
-    assert_eq!(
-        data["source"],
-        json!({"source": "document", "reference": "exr6.pdf", "page": 2,
-               "location": "Pitch", "quote": "0.5 mm"}),
+    // The excerpt is the land pattern's page, with the page's own words
+    // around the value.
+    let source = &data["source"];
+    assert_eq!(source["source"], "document", "{data}");
+    assert_eq!(source["reference"], "exr6.pdf", "{data}");
+    assert_eq!(source["page"], 2, "{data}");
+    assert_eq!(source["location"], "Pitch", "{data}");
+    assert!(
+        source["quote"]
+            .as_str()
+            .is_some_and(|quote| quote.contains("LEAD WIDTH 0.5 MM")),
         "{data}"
     );
     assert_eq!(data["stated"], "0.5 mm");

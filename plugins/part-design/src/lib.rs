@@ -64,6 +64,27 @@ pub const KIND_LANDS: &str = "package.lands";
 /// The item layout that shows how the made lands differ from the drawing
 /// (`data/items/lands.json`), and its two actions.
 const LANDS_LAYOUT: &str = "lands";
+/// The lengths a land pattern may state: the compared value each belongs
+/// to (as `library.compare_lands` names it), where it is in the model's
+/// answer, and its name in words.
+const STATED: [(&str, &str, &str); 6] = [
+    ("pitch", "/stated/pitch/value", "the pitch"),
+    ("row_span", "/stated/row_span/value", "the row span"),
+    ("pad", "/stated/pad/width", "a land's width"),
+    ("pad", "/stated/pad/length", "a land's length"),
+    (
+        "exposed_pad",
+        "/stated/exposed_pad/width",
+        "the exposed pad's width",
+    ),
+    (
+        "exposed_pad",
+        "/stated/exposed_pad/length",
+        "the exposed pad's length",
+    ),
+];
+/// The longest words kept around a value a page prints.
+const MAX_QUOTE: usize = 160;
 const APPLY: &str = "apply";
 const KEEP: &str = "keep";
 
@@ -125,6 +146,7 @@ pub enum Phase {
     Describing,
     Values,
     Making,
+    Checking,
     Comparing,
     Asking,
     Done,
@@ -220,6 +242,17 @@ pub struct State {
     /// the land pattern states is compared again, not made again.
     pub asked_params: String,
     pub made_params: String,
+    /// The stated lengths against their page: `found` (the page prints
+    /// each), `missing` (it does not print one), `no-text` (the page has
+    /// no text to check against), `none` (no length is stated); empty
+    /// before the check.
+    pub on_page: String,
+    /// The engine's words for each stated length the page does not print,
+    /// and for each that could not be checked.
+    pub not_printed: Vec<String>,
+    pub unchecked: Vec<String>,
+    /// By compared value: the page's words around a stated length.
+    pub printed: BTreeMap<String, String>,
     /// Whether the person is asked when the made lands differ from what
     /// the land pattern states (the values' policy: `unverified` is `ask`).
     pub ask_lands: bool,
@@ -537,6 +570,51 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        "stated" => Request::Data {
+            id: entry.id,
+            file: state.values.clone(),
+            want: vec!["/stated".into()],
+        },
+        "printed" => {
+            // One stated length against the page it is read off.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct OnPage<'a> {
+                document: &'a str,
+                page: u32,
+                unit: &'a str,
+                value: Held<'a>,
+            }
+            let at = STATED
+                .get(entry.sheet as usize)
+                .map_or("", |stated| stated.1);
+            call(
+                "library.value_on_page",
+                json(&OnPage {
+                    document: &state.pages.document,
+                    page: stated_page(&state.pages),
+                    unit: "mm",
+                    value: Held {
+                        handle: &state.values,
+                        at,
+                    },
+                }),
+                &[
+                    "/found",
+                    "/page_text",
+                    "/words",
+                    "/matches/*/words",
+                    "/elsewhere",
+                ],
+            )
+        }
         "differ" => Request::Item {
             id: entry.id,
             layout: LANDS_LAYOUT.into(),
@@ -671,6 +749,8 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         pages: &'a Pages,
         path: &'a str,
         preset: &'a str,
+        /// The stated lengths against their page ([`State::on_page`]).
+        stated: &'a str,
         terminals: u32,
     }
     json(&Shown {
@@ -680,6 +760,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         pages: &state.pages,
         path,
         preset,
+        stated: &state.on_page,
         terminals: state.terminals,
     })
 }
@@ -728,6 +809,30 @@ fn decided(
         }
     }
     requests
+}
+
+/// The page the land pattern's values are read off: the land pattern's,
+/// or the drawing's where the datasheet has no land pattern page.
+fn stated_page(pages: &Pages) -> u32 {
+    if pages.land_pattern > 0 {
+        pages.land_pattern
+    } else {
+        pages.drawing
+    }
+}
+
+/// The values are read and the page has been asked about each stated
+/// length: make the part, or compare the made lands again when the
+/// generator's parameters are those the part was made with.
+fn make_or_compare(state: &mut State) -> Vec<Request> {
+    let same = state.footprint_id != 0
+        && !state.asked_params.is_empty()
+        && state.asked_params == state.made_params;
+    if same {
+        ask(state, "lands", Phase::Comparing)
+    } else {
+        ask(state, "make", Phase::Making)
+    }
 }
 
 /// The text at `at` of a column of a view, empty when the column is short.
@@ -781,11 +886,11 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
     let differing = rows.iter().filter(|row| !row.ok).count();
     let first = rows.iter().find(|row| !row.ok);
     let stated = first.map_or("", |row| row.stated);
-    let page = if state.pages.land_pattern > 0 {
-        state.pages.land_pattern
-    } else {
-        state.pages.drawing
-    };
+    let page = stated_page(&state.pages);
+    // The page's own words around the value, where the page prints it.
+    let quote = first
+        .and_then(|row| state.printed.get(row.what))
+        .map_or(stated, String::as_str);
     json(&Differ {
         decision: "package/lands",
         rows: rows
@@ -802,7 +907,7 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
             reference: state.pages.document.clone(),
             page,
             location: first.map_or("", |row| land_title(row.what)).into(),
-            quote: stated.into(),
+            quote: quote.into(),
         },
         stated,
         summary: format!(
@@ -853,6 +958,16 @@ fn lands_decision(state: &State, choice: &str) -> Decision {
 /// steps).
 fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     state.lands = lands.to_string();
+    // What the page says of the stated lengths: a page without text
+    // leaves them unverified, which is not the same as wrong.
+    let (printed, on_page) = match state.on_page.as_str() {
+        "found" => (true, String::new()),
+        "none" | "" => (true, "the answer states no length".into()),
+        "missing" => (false, state.not_printed.join("; ")),
+        _ => (false, state.unchecked.join("; ")),
+    };
+    let lands_ok = ok;
+    let ok = lands_ok && printed;
     let settled = decision(
         "package/values",
         KIND_VALUES,
@@ -870,7 +985,8 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
             ),
             vec![
                 verified("generator-accepts", true, ""),
-                verified("lands-match-drawing", ok, note),
+                verified("stated-on-page", printed, &on_page),
+                verified("lands-match-drawing", lands_ok, note),
             ],
             if ok {
                 Confidence::High
@@ -887,6 +1003,11 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     let summary = if ok {
         format!(
             "{}: the package {} was made by the generator {}, and its lands are what the drawing states. The pins come next.",
+            state.part, state.code, state.generator
+        )
+    } else if lands_ok {
+        format!(
+            "{}: the package {} was made by the generator {}, and its lands are what was read off the drawing; the page does not bear those values out ({on_page}). The pins come next.",
             state.part, state.code, state.generator
         )
     } else if lands == "kept" {
@@ -981,6 +1102,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 footprint_revision: 0,
                 asked_params: String::new(),
                 made_params: String::new(),
+                on_page: String::new(),
+                not_printed: Vec::new(),
+                unchecked: Vec::new(),
+                printed: BTreeMap::new(),
                 ask_lands: policies
                     .decisions
                     .get(KIND_VALUES)
@@ -1149,13 +1274,161 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         None if !cut => codec::hex(&codec::sha256(view.as_bytes())),
                         _ => String::new(),
                     };
-                    let same = state.footprint_id != 0
-                        && !state.asked_params.is_empty()
-                        && state.asked_params == state.made_params;
-                    if same {
-                        ask(&mut state, "lands", Phase::Comparing)
+                    ask(&mut state, "stated", Phase::Checking)
+                }
+                ("stated", refusal) => {
+                    // Which lengths the answer states: each is held to
+                    // the page it was read off, a group of calls at once.
+                    use sparksmith_generator_sdk::step::serde::de::IgnoredAny;
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct One {
+                        #[serde(default)]
+                        value: Option<IgnoredAny>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Size {
+                        #[serde(default)]
+                        width: Option<IgnoredAny>,
+                        #[serde(default)]
+                        length: Option<IgnoredAny>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Stated {
+                        #[serde(default)]
+                        pitch: Option<One>,
+                        #[serde(default)]
+                        row_span: Option<One>,
+                        #[serde(default)]
+                        pad: Option<Size>,
+                        #[serde(default)]
+                        exposed_pad: Option<Size>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct View {
+                        #[serde(rename = "/stated", default)]
+                        stated: Option<Stated>,
+                    }
+                    let stated = match refusal {
+                        None => codec::read::<View>(view.as_bytes(), limit)
+                            .unwrap_or_default()
+                            .stated
+                            .unwrap_or_default(),
+                        Some(_) => Stated::default(),
+                    };
+                    let size = |size: &Option<Size>| {
+                        size.as_ref().map_or((false, false), |size| {
+                            (size.width.is_some(), size.length.is_some())
+                        })
+                    };
+                    let one =
+                        |one: &Option<One>| one.as_ref().is_some_and(|one| one.value.is_some());
+                    let (pad, exposed) = (size(&stated.pad), size(&stated.exposed_pad));
+                    // In the order of [`STATED`].
+                    let given = [
+                        one(&stated.pitch),
+                        one(&stated.row_span),
+                        pad.0,
+                        pad.1,
+                        exposed.0,
+                        exposed.1,
+                    ];
+                    state.on_page.clear();
+                    state.not_printed.clear();
+                    state.unchecked.clear();
+                    state.printed.clear();
+                    state.phase = Phase::Checking;
+                    let mut requests = Vec::new();
+                    for (at, given) in given.iter().enumerate() {
+                        if *given {
+                            let entry = open(&mut state, "printed", u32::try_from(at).unwrap_or(0));
+                            requests.push(request_for(&state, &entry));
+                        }
+                    }
+                    if requests.is_empty() {
+                        state.on_page = "none".into();
+                        make_or_compare(&mut state)
                     } else {
-                        ask(&mut state, "make", Phase::Making)
+                        requests
+                    }
+                }
+                ("printed", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct OnPage {
+                        #[serde(rename = "/found", default)]
+                        found: bool,
+                        #[serde(rename = "/page_text", default)]
+                        page_text: String,
+                        #[serde(rename = "/words", default)]
+                        words: String,
+                        #[serde(rename = "/matches/*/words", default)]
+                        around: Vec<String>,
+                        #[serde(rename = "/elsewhere", default)]
+                        elsewhere: Vec<u32>,
+                    }
+                    let (what, _, name) = STATED
+                        .get(entry.sheet as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    match refusal {
+                        // The engine could not take the value as a number.
+                        Some(refusal) => {
+                            state.unchecked.push(format!("{name}: {}", refusal.message))
+                        }
+                        None => {
+                            let on: OnPage =
+                                codec::read(view.as_bytes(), limit).unwrap_or_default();
+                            // The drawing's page counts too where the land
+                            // pattern has a page of its own.
+                            let other = on.elsewhere.contains(&state.pages.drawing);
+                            if on.found || other {
+                                if let Some(words) = on.around.first() {
+                                    let mut words = words.clone();
+                                    if words.len() > MAX_QUOTE {
+                                        let mut end = MAX_QUOTE;
+                                        while !words.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        words.truncate(end);
+                                    }
+                                    state.printed.entry(what.to_string()).or_insert(words);
+                                }
+                            } else if on.page_text == "text" {
+                                state.not_printed.push(format!("{name}: {}", on.words));
+                            } else {
+                                state.unchecked.push(format!("{name}: {}", on.words));
+                            }
+                        }
+                    }
+                    if state.open.iter().any(|o| o.what == "printed") {
+                        Vec::new()
+                    } else if !state.not_printed.is_empty() {
+                        state.on_page = "missing".into();
+                        let told = state.not_printed.join("; ");
+                        if state.attempt < state.attempts_values {
+                            // The model read a value the page does not
+                            // print: it reads again, with the page's say.
+                            state.attempt += 1;
+                            state.note = format!(
+                                "What you gave as stated by the land pattern is not printed on page {} ({told}). Read the values off the land pattern again, as printed.",
+                                stated_page(&state.pages)
+                            );
+                            ask(&mut state, "values", Phase::Values)
+                        } else {
+                            make_or_compare(&mut state)
+                        }
+                    } else {
+                        state.on_page = if state.unchecked.is_empty() {
+                            "found"
+                        } else {
+                            "no-text"
+                        }
+                        .into();
+                        make_or_compare(&mut state)
                     }
                 }
                 (what, Some(refusal)) => {

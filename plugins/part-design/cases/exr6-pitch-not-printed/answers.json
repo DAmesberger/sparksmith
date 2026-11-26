@@ -27,5 +27,17 @@
         }
       }
     }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 0.95
+        }
+      }
+    }
   }
 ]
