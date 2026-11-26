@@ -2168,6 +2168,20 @@
     }
   },
   {
+    "id": "entry/library.compare_pins",
+    "title": "Compare pin rows with package terminals",
+    "summary": "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7552d41b89c373cf",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.discard_draft",
     "title": "Discard a draft",
     "summary": "Drop a draft.",
@@ -2313,6 +2327,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "359bcf35a67db619",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.explain_rules",
+    "title": "Explain pin rules on a made selection",
+    "summary": "Each pin rule's own verdict on a made selection, through the rules panel's explain pipeline.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "d3d17707b5396f3d",
       "examples": []
     }
   },
@@ -2873,6 +2901,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "3fd7c89b2b88c852",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.rule_sweep",
+    "title": "Sweep pin rules for blocked pairs",
+    "summary": "What each pin rule blocks over every function and pair, and whether it cites a source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "b8df401c2fee2460",
       "examples": []
     }
   },

@@ -10,6 +10,7 @@
 //!
 //! Rules arrive as Rhai pin-rule scripts (F2, slice C1), shown in the
 //! review like any other row.
+pub mod numbers;
 mod stage;
 pub use stage::{StagedDraft, StagedImport, check_document, stage};
 

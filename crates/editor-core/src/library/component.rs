@@ -170,6 +170,50 @@ impl ComponentDefinition {
             })
             .collect()
     }
+    /// `scratch` without the selections that no longer name a declared
+    /// function of their terminal.
+    pub fn valid_scratch(
+        &self,
+        scratch: &functions::FunctionSelections,
+    ) -> functions::FunctionSelections {
+        scratch
+            .iter()
+            .filter(|(t, f)| {
+                self.terminal(**t)
+                    .and_then(|t| t.functions())
+                    .is_some_and(|d| d.function(**f).is_some())
+            })
+            .map(|(t, f)| (*t, *f))
+            .collect()
+    }
+    /// Resolve with the scratch selection `scratch` (its stale selections
+    /// left out) and give each rule's own verdict: the one explain pipeline,
+    /// [`functions::explain_rules`], shared by the rules panel and
+    /// `library.explain_rules`.
+    pub fn explain_rules(
+        &self,
+        scratch: &functions::FunctionSelections,
+    ) -> crate::diagnostics::Result<(functions::Resolution, functions::rules::RuleExplanations)>
+    {
+        functions::explain_rules(
+            &self.declarations(),
+            &self.resources,
+            &self.constraints,
+            &self.valid_scratch(scratch),
+            &self.pin_rules,
+            &functions::PinConfigs::default(),
+        )
+    }
+    /// The over-blocking sweep of this component's rules
+    /// ([`functions::rules::sweep`]).
+    pub fn sweep_rules(&self) -> crate::diagnostics::Result<functions::rules::RuleSweep> {
+        functions::rules::sweep(
+            &self.declarations(),
+            &self.resources,
+            &self.constraints,
+            &self.pin_rules,
+        )
+    }
     /// The listed revision of a symbol lineage.
     pub fn representation(&self, lineage: DefinitionId) -> Option<SymbolRef> {
         self.representations
