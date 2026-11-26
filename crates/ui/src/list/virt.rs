@@ -76,13 +76,8 @@ pub fn sticky(headers: &[usize], row: f32, top: f32) -> Option<Sticky> {
     // The last header that starts at or above the viewport's top.
     let at = headers.partition_point(|&h| h as f32 * row <= top);
     let current = *headers.get(at.checked_sub(1)?)?;
-    let offset = headers
-        .get(at)
-        .map_or(0.0, |&next| (next as f32 * row - top - row).min(0.0));
-    Some(Sticky {
-        header: current,
-        offset,
-    })
+    let offset = headers.get(at).map_or(0.0, |&next| (next as f32 * row - top - row).min(0.0));
+    Some(Sticky { header: current, offset })
 }
 
 #[cfg(test)]
@@ -115,36 +110,12 @@ mod tests {
     fn the_next_header_pushes_the_sticky_one_up() {
         let headers = [0, 5, 9];
         assert_eq!(sticky(&headers, 20.0, 0.0), None, "in place at the top");
-        assert_eq!(
-            sticky(&headers, 20.0, 30.0),
-            Some(Sticky {
-                header: 0,
-                offset: 0.0
-            })
-        );
+        assert_eq!(sticky(&headers, 20.0, 30.0), Some(Sticky { header: 0, offset: 0.0 }));
         // Header 5 is at y = 100; at top 90 it is 10 below the top, so the
         // pinned header (20 high) is pushed up by 10.
-        assert_eq!(
-            sticky(&headers, 20.0, 90.0),
-            Some(Sticky {
-                header: 0,
-                offset: -10.0
-            })
-        );
-        assert_eq!(
-            sticky(&headers, 20.0, 100.0),
-            Some(Sticky {
-                header: 5,
-                offset: 0.0
-            })
-        );
-        assert_eq!(
-            sticky(&headers, 20.0, 500.0),
-            Some(Sticky {
-                header: 9,
-                offset: 0.0
-            })
-        );
+        assert_eq!(sticky(&headers, 20.0, 90.0), Some(Sticky { header: 0, offset: -10.0 }));
+        assert_eq!(sticky(&headers, 20.0, 100.0), Some(Sticky { header: 5, offset: 0.0 }));
+        assert_eq!(sticky(&headers, 20.0, 500.0), Some(Sticky { header: 9, offset: 0.0 }));
         assert_eq!(sticky(&[3], 20.0, 30.0), None, "no header above the top");
     }
 }

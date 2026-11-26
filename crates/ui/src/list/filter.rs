@@ -50,10 +50,7 @@ pub fn take_changes(ctx: &egui::Context) -> Vec<SavedChange> {
 }
 
 fn saved_of(ctx: &egui::Context, list: &str) -> Vec<String> {
-    let mut all = ctx
-        .data(|d| d.get_temp::<Published>(saved_slot()))
-        .unwrap_or_default()
-        .0;
+    let mut all = ctx.data(|d| d.get_temp::<Published>(saved_slot())).unwrap_or_default().0;
     // What this frame's bar already changed shows at once.
     let pending = ctx.data(|d| d.get_temp::<Outbox>(outbox_slot()).unwrap_or_default().0);
     for change in pending {
@@ -63,18 +60,11 @@ fn saved_of(ctx: &egui::Context, list: &str) -> Vec<String> {
             SavedChange::Add(_) => {}
         }
     }
-    all.into_iter()
-        .filter(|s| s.list == list)
-        .map(|s| s.query)
-        .collect()
+    all.into_iter().filter(|s| s.list == list).map(|s| s.query).collect()
 }
 
 fn send(ctx: &egui::Context, change: SavedChange) {
-    ctx.data_mut(|d| {
-        d.get_temp_mut_or_default::<Outbox>(outbox_slot())
-            .0
-            .push(change)
-    });
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Outbox>(outbox_slot()).0.push(change));
 }
 
 /// One list's filter bar.
@@ -117,64 +107,32 @@ impl FilterBar<'_> {
         let field = rect.shrink2(vec2(l.pad_x - 2.0, 2.0));
         let focused = ui.memory(|m| m.has_focus(self.field_id()));
         ui.painter().rect_filled(field, 6.0, l.surface);
-        ui.painter().rect_stroke(
-            field,
-            6.0,
-            Stroke::new(1.0, if focused { l.focus } else { l.line }),
-            egui::StrokeKind::Inside,
-        );
-        let icon = Rect::from_center_size(
-            pos2(field.left() + 12.0, field.center().y),
-            vec2(13.0, 13.0),
-        );
-        super::super::icon(ui.painter(), icon.center(), 13.0, "zoom", 0.6);
+        ui.painter().rect_stroke(field, 6.0, Stroke::new(1.0, if focused { l.focus } else { l.line }), egui::StrokeKind::Inside);
+        let icon = Rect::from_center_size(pos2(field.left() + 12.0, field.center().y), vec2(13.0, 13.0));
+        crate::icons::icon(ui.painter(), icon.center(), 13.0, "zoom", 0.6);
         let star_w = if self.saving { field.height() } else { 0.0 };
-        let edit_rect = Rect::from_min_max(
-            pos2(icon.right() + 6.0, field.top() + 1.0),
-            pos2(field.right() - star_w - 4.0, field.bottom() - 1.0),
+        let edit_rect = Rect::from_min_max(pos2(icon.right() + 6.0, field.top() + 1.0), pos2(field.right() - star_w - 4.0, field.bottom() - 1.0));
+        let edit = ui.new_child(egui::UiBuilder::new().max_rect(edit_rect)).put(
+            edit_rect,
+            egui::TextEdit::singleline(text)
+                .id(self.field_id())
+                .frame(egui::Frame::NONE)
+                .hint_text(self.hint)
+                .font(FontId::monospace(l.fs_s))
+                .char_limit(sparksmith_core::catalog::MAX_QUERY)
+                .desired_width(edit_rect.width()),
         );
-        let edit = ui
-            .new_child(egui::UiBuilder::new().max_rect(edit_rect))
-            .put(
-                edit_rect,
-                egui::TextEdit::singleline(text)
-                    .id(self.field_id())
-                    .frame(egui::Frame::NONE)
-                    .hint_text(self.hint)
-                    .font(FontId::monospace(l.fs_s))
-                    .char_limit(sparksmith_core::catalog::MAX_QUERY)
-                    .desired_width(edit_rect.width()),
-            );
         let label = format!("Filter {}", self.list);
-        edit.widget_info(|| {
-            egui::WidgetInfo::text_edit(true, before.clone(), text.as_str(), label.as_str())
-        });
+        edit.widget_info(|| egui::WidgetInfo::text_edit(true, before.clone(), text.as_str(), label.as_str()));
         let mut filter = Filter::parse(text, fields);
         if self.saving {
-            let star = Rect::from_min_size(
-                pos2(field.right() - star_w, field.top()),
-                vec2(star_w, field.height()),
-            );
+            let star = Rect::from_min_size(pos2(field.right() - star_w, field.top()), vec2(star_w, field.height()));
             let r = ui.interact(star, self.id.with("save-filter"), Sense::click());
             let can = !text.trim().is_empty();
-            super::super::icon(
-                ui.painter(),
-                star.center(),
-                13.0,
-                "star",
-                if r.hovered() && can { 1.0 } else { 0.5 },
-            );
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, can, "Save this filter")
-            });
+            crate::icons::icon(ui.painter(), star.center(), 13.0, "star", if r.hovered() && can { 1.0 } else { 0.5 });
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, "Save this filter"));
             if r.on_hover_text("Save this filter").clicked() && can {
-                send(
-                    ui.ctx(),
-                    SavedChange::Add(Saved {
-                        list: self.list.to_owned(),
-                        query: text.trim().to_owned(),
-                    }),
-                );
+                send(ui.ctx(), SavedChange::Add(Saved { list: self.list.to_owned(), query: text.trim().to_owned() }));
             }
         }
         // The chips: one per term; an error chip says why.
@@ -182,13 +140,7 @@ impl FilterBar<'_> {
         if !filter.chips.is_empty() {
             chip_rows(ui, &l, |ui| {
                 for (i, chip) in filter.chips.iter().enumerate() {
-                    if chip_ui(
-                        ui,
-                        &l,
-                        self.id.with(("chip", i)),
-                        &chip.label,
-                        chip.error.as_deref(),
-                    ) {
+                    if chip_ui(ui, &l, self.id.with(("chip", i)), &chip.label, chip.error.as_deref()) {
                         remove = Some(chip.span.clone());
                     }
                 }
@@ -218,23 +170,12 @@ impl FilterBar<'_> {
                     filter = Filter::parse(text, fields);
                 }
                 if let Some(query) = drop {
-                    send(
-                        ui.ctx(),
-                        SavedChange::Remove(Saved {
-                            list: self.list.to_owned(),
-                            query,
-                        }),
-                    );
+                    send(ui.ctx(), SavedChange::Remove(Saved { list: self.list.to_owned(), query }));
                 }
             }
         }
         let to_rows = edit.lost_focus() && !text.is_empty();
-        FilterResponse {
-            changed: *text != before,
-            filter,
-            to_rows,
-            has_focus: edit.has_focus(),
-        }
+        FilterResponse { changed: *text != before, filter, to_rows, has_focus: edit.has_focus() }
     }
 }
 
@@ -252,36 +193,23 @@ fn chip_ui(ui: &mut Ui, l: &ListTokens, id: egui::Id, label: &str, error: Option
     let font = FontId::proportional(l.fs_s);
     let (ink, fill, border) = match error {
         Some(_) => {
-            let (ink, soft) = l.severity(super::super::severity::Level::Error);
+            let (ink, soft) = l.severity(crate::severity::Level::Error);
             (ink, soft, ink.gamma_multiply(0.35))
         }
-        None => (
-            l.fg,
-            l.focus.gamma_multiply(0.12),
-            l.focus.gamma_multiply(0.3),
-        ),
+        None => (l.fg, l.focus.gamma_multiply(0.12), l.focus.gamma_multiply(0.3)),
     };
     let g = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
     let size = vec2(g.size().x + 8.0 + 18.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_filled(rect, 5.0, fill);
-    ui.painter().rect_stroke(
-        rect,
-        5.0,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0),
-        g,
-        ink,
-    );
+    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    ui.painter().galley(pos2(rect.left() + 8.0, rect.center().y - g.size().y / 2.0), g, ink);
     let x = Rect::from_center_size(pos2(rect.right() - 10.0, rect.center().y), vec2(16.0, 16.0));
     let close = ui.interact(x, id.with("remove"), Sense::click());
     if close.hovered() {
         ui.painter().rect_filled(x, 4.0, l.hover);
     }
-    super::super::icon(ui.painter(), x.center(), 10.0, "close", 0.7);
+    crate::icons::icon(ui.painter(), x.center(), 10.0, "close", 0.7);
     let name = format!("Remove filter {label}");
     close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     let described = match error {
@@ -304,21 +232,12 @@ fn saved_chip(ui: &mut Ui, l: &ListTokens, id: egui::Id, query: &str, on: bool) 
     let size = vec2(g.size().x + 8.0 + 16.0, 20.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     ui.painter().rect_filled(rect, 5.0, l.surface);
-    ui.painter().rect_stroke(
-        rect,
-        5.0,
-        Stroke::new(1.0, if on { l.focus } else { l.line }),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(
-        pos2(rect.left() + 7.0, rect.center().y - g.size().y / 2.0),
-        g,
-        ink,
-    );
+    ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, if on { l.focus } else { l.line }), egui::StrokeKind::Inside);
+    ui.painter().galley(pos2(rect.left() + 7.0, rect.center().y - g.size().y / 2.0), g, ink);
     let x = Rect::from_center_size(pos2(rect.right() - 9.0, rect.center().y), vec2(14.0, 14.0));
     let close = ui.interact(x, id.with("forget"), Sense::click());
     if response.hovered() || close.hovered() || close.has_focus() {
-        super::super::icon(ui.painter(), x.center(), 9.0, "close", 0.7);
+        crate::icons::icon(ui.painter(), x.center(), 9.0, "close", 0.7);
     }
     let name = format!("Saved filter {query}");
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &name));

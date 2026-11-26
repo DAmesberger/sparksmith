@@ -1271,7 +1271,7 @@ impl PcbEditor {
         let view = ListView {
             multiple: false,
             delete: true,
-            ..ListView::new(
+            ..list::new_view(
                 id,
                 "Interface datums",
                 Layout::Bounded {

@@ -6,9 +6,9 @@
 //! `crates/ui-egui/src/ui_kit/status.rs` (`check_status_line`, `CheckStatus`
 //! and its `text_marker`) and `ui_kit/checks.rs` (`paint_check_glyph`), MIT
 //! option; see ATTRIBUTION.md.
+use crate::theme::Tokens;
 use egui::{Color32, Painter, Pos2, Stroke, vec2};
 use sparksmith_core::issues::Severity;
-use sparksmith_ui::theme::Tokens;
 
 /// What a glyph, toast or message means, most severe first. `Ok` is the
 /// passed state of a check ("No issues"); the rest follow core's
@@ -79,11 +79,7 @@ pub fn grouped(n: usize) -> String {
 /// `n` short enough for a count chip: grouped below ten thousand
 /// (`4,096`), then in thousands (`10k`, `16k`).
 pub fn compact(n: usize) -> String {
-    if n < 10_000 {
-        grouped(n)
-    } else {
-        format!("{}k", grouped(n / 1000))
-    }
+    if n < 10_000 { grouped(n) } else { format!("{}k", grouped(n / 1000)) }
 }
 
 /// The glyph's ink. Only [`Level::Error`] is red. Info's accent is for the
@@ -121,28 +117,16 @@ pub fn severity_glyph(painter: &Painter, center: Pos2, size: f32, level: Level) 
             painter.line_segment([center + vec2(-h, h), center + vec2(h, -h)], stroke);
         }
         Level::Warning => {
-            painter.line_segment(
-                [center + vec2(0.0, -h * 1.2), center + vec2(0.0, h * 0.4)],
-                stroke,
-            );
+            painter.line_segment([center + vec2(0.0, -h * 1.2), center + vec2(0.0, h * 0.4)], stroke);
             painter.circle_filled(center + vec2(0.0, h * 1.15), stroke.width * 0.7, ink);
         }
         Level::Info => {
             painter.circle_filled(center + vec2(0.0, -h * 1.15), stroke.width * 0.7, ink);
-            painter.line_segment(
-                [center + vec2(0.0, -h * 0.3), center + vec2(0.0, h * 1.2)],
-                stroke,
-            );
+            painter.line_segment([center + vec2(0.0, -h * 0.3), center + vec2(0.0, h * 1.2)], stroke);
         }
         Level::Ok | Level::ToDo => {
-            painter.line_segment(
-                [center + vec2(-h, 0.0), center + vec2(-h * 0.2, h * 0.8)],
-                stroke,
-            );
-            painter.line_segment(
-                [center + vec2(-h * 0.2, h * 0.8), center + vec2(h, -h * 0.8)],
-                stroke,
-            );
+            painter.line_segment([center + vec2(-h, 0.0), center + vec2(-h * 0.2, h * 0.8)], stroke);
+            painter.line_segment([center + vec2(-h * 0.2, h * 0.8), center + vec2(h, -h * 0.8)], stroke);
         }
     }
 }
@@ -153,17 +137,8 @@ mod tests {
 
     #[test]
     fn levels_follow_core_severity_most_severe_first() {
-        let mapped = [
-            Severity::Error,
-            Severity::Warning,
-            Severity::ToDo,
-            Severity::Info,
-        ]
-        .map(Level::from);
-        assert_eq!(
-            mapped,
-            [Level::Error, Level::Warning, Level::ToDo, Level::Info]
-        );
+        let mapped = [Severity::Error, Severity::Warning, Severity::ToDo, Severity::Info].map(Level::from);
+        assert_eq!(mapped, [Level::Error, Level::Warning, Level::ToDo, Level::Info]);
         assert!(Level::ALL.windows(2).all(|w| w[0] < w[1]));
     }
 
@@ -209,19 +184,9 @@ mod tests {
                 severity_glyph(ui.painter(), egui::pos2(60.0, 20.0), f32::NAN, level);
             });
             output.textures_delta.clear();
-            let shapes: Vec<_> = output
-                .shapes
-                .iter()
-                .filter(|s| !matches!(s.shape, egui::Shape::Noop))
-                .collect();
+            let shapes: Vec<_> = output.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).collect();
             assert!(!shapes.is_empty(), "{level:?} drew nothing");
-            assert!(
-                shapes
-                    .iter()
-                    .all(|s| !matches!(s.shape, egui::Shape::Text(_))
-                        && s.shape.visual_bounding_rect().max.x < 40.0),
-                "{level:?}"
-            );
+            assert!(shapes.iter().all(|s| !matches!(s.shape, egui::Shape::Text(_)) && s.shape.visual_bounding_rect().max.x < 40.0), "{level:?}");
         }
     }
 }

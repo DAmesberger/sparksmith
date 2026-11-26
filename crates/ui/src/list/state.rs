@@ -22,14 +22,8 @@ impl Sort {
     /// one flips.
     pub fn clicked(current: Option<Self>, column: usize) -> Self {
         match current {
-            Some(s) if s.column == column => Self {
-                column,
-                ascending: !s.ascending,
-            },
-            _ => Self {
-                column,
-                ascending: true,
-            },
+            Some(s) if s.column == column => Self { column, ascending: !s.ascending },
+            _ => Self { column, ascending: true },
         }
     }
 }
@@ -71,18 +65,14 @@ impl ListState {
     pub fn forget_rows(ctx: &egui::Context) {
         ctx.data_mut(|d| {
             for state in d.iter_mut_temp_by_type::<Self>() {
-                *state = Self {
-                    sort: state.sort,
-                    ..Self::default()
-                };
+                *state = Self { sort: state.sort, ..Self::default() };
             }
         });
     }
 
     /// The type-ahead buffer while it is fresh at `now`.
     pub fn typing(&self, now: f64) -> Option<&str> {
-        (!self.typed.is_empty() && now - self.typed_at <= TYPEAHEAD_SECONDS)
-            .then_some(self.typed.as_str())
+        (!self.typed.is_empty() && now - self.typed_at <= TYPEAHEAD_SECONDS).then_some(self.typed.as_str())
     }
 
     /// Select only `key`, as a click does, and make it cursor and anchor.

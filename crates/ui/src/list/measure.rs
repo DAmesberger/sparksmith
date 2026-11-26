@@ -25,11 +25,7 @@ pub fn split(text: &str) -> Option<Number<'_>> {
     } else {
         0
     };
-    let digits = |from: usize| {
-        bytes
-            .get(from..)
-            .map_or(0, |b| b.iter().take_while(|c| c.is_ascii_digit()).count())
-    };
+    let digits = |from: usize| bytes.get(from..).map_or(0, |b| b.iter().take_while(|c| c.is_ascii_digit()).count());
     let int = digits(i);
     if int == 0 {
         return None;
@@ -44,11 +40,7 @@ pub fn split(text: &str) -> Option<Number<'_>> {
     if unit.len() > 8 || unit.contains(|c: char| c.is_whitespace() || "+-*/()".contains(c)) {
         return None;
     }
-    Some(Number {
-        int: text.get(..int_end)?,
-        frac: text.get(int_end..end)?,
-        unit,
-    })
+    Some(Number { int: text.get(..int_end)?, frac: text.get(int_end..end)?, unit })
 }
 
 /// The slot widths shared by every number of one column.
@@ -61,13 +53,7 @@ pub struct Slots {
 
 impl Slots {
     pub fn width(&self, gap: f32) -> f32 {
-        self.int
-            + self.frac
-            + if self.unit > 0.0 {
-                gap + self.unit
-            } else {
-                0.0
-            }
+        self.int + self.frac + if self.unit > 0.0 { gap + self.unit } else { 0.0 }
     }
 }
 
@@ -75,10 +61,7 @@ fn width(ui: &Ui, text: &str, font: &FontId) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
-    ui.painter()
-        .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
-        .size()
-        .x
+    ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE).size().x
 }
 
 /// The number font of a list.
@@ -120,10 +103,7 @@ pub fn slots<'a>(ui: &Ui, l: &ListTokens, values: impl IntoIterator<Item = &'a s
             None => keep(0, value.trim()),
         }
     }
-    let mut s = Slots {
-        frac: width(ui, ".000", &font),
-        ..Default::default()
-    };
+    let mut s = Slots { frac: width(ui, ".000", &font), ..Default::default() };
     for ((slot, _), text) in longest {
         let w = width(ui, text, &font);
         if slot == 0 {
@@ -138,10 +118,7 @@ pub fn slots<'a>(ui: &Ui, l: &ListTokens, values: impl IntoIterator<Item = &'a s
 
 /// The widest of `texts` in `font`.
 pub fn widest<'a>(ui: &Ui, font: &FontId, texts: impl IntoIterator<Item = &'a str>) -> f32 {
-    texts
-        .into_iter()
-        .map(|t| width(ui, t, font))
-        .fold(0.0, f32::max)
+    texts.into_iter().map(|t| width(ui, t, font)).fold(0.0, f32::max)
 }
 
 #[cfg(test)]

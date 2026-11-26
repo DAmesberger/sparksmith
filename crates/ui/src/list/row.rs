@@ -15,10 +15,10 @@
 //! The row geometry follows Solidcraft 4f3ac07a `ui_kit/table.rs`
 //! (`Table::row_content`) and `tree.rs` (`tree_row`) as `kit::item_row`
 //! did, MIT option; see ATTRIBUTION.md.
-use super::super::severity::{Level, severity_glyph};
 use super::measure::{self, Slots};
 use super::model::{Fold, RowKey};
 use super::tokens::ListTokens;
+use crate::severity::{Level, severity_glyph};
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, Galley, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
@@ -64,30 +64,15 @@ pub struct Action<'a> {
 
 impl<'a> Action<'a> {
     pub fn icon(icon: &'a str, label: &'a str) -> Self {
-        Self {
-            icon,
-            text: "",
-            label,
-            tip: "",
-            danger: false,
-        }
+        Self { icon, text: "", label, tip: "", danger: false }
     }
 
     pub fn delete(label: &'a str) -> Self {
-        Self {
-            danger: true,
-            ..Self::icon("delete", label)
-        }
+        Self { danger: true, ..Self::icon("delete", label) }
     }
 
     pub fn text(text: &'a str, label: &'a str) -> Self {
-        Self {
-            icon: "",
-            text,
-            label,
-            tip: "",
-            danger: false,
-        }
+        Self { icon: "", text, label, tip: "", danger: false }
     }
 }
 
@@ -162,11 +147,7 @@ impl Columns {
     /// The column that fits every one of `values` as shown at rest
     /// ([`Value`]), expressions included; the row caps it at its value
     /// share, and then an expression gives way before its value.
-    pub fn measure<'v>(
-        ui: &Ui,
-        l: &ListTokens,
-        values: impl IntoIterator<Item = Value<'v>>,
-    ) -> Self {
+    pub fn measure<'v>(ui: &Ui, l: &ListTokens, values: impl IntoIterator<Item = Value<'v>>) -> Self {
         let mut numbers = Vec::new();
         let mut texts = Vec::new();
         let mut exprs = Vec::new();
@@ -182,11 +163,7 @@ impl Columns {
             }
         }
         let slots = measure::slots(ui, l, numbers.iter().copied());
-        let mut value = if numbers.is_empty() {
-            0.0
-        } else {
-            slots.width(l.gap * 0.5)
-        };
+        let mut value = if numbers.is_empty() { 0.0 } else { slots.width(l.gap * 0.5) };
         if !exprs.is_empty() {
             let small = FontId::monospace(l.fs_s);
             let widest = measure::widest(ui, &small, exprs.iter().copied());
@@ -194,10 +171,7 @@ impl Columns {
             value += fx_width(ui, l) + l.gap * 0.5 + widest + eq;
         }
         let text = measure::widest(ui, &FontId::proportional(l.fs_s), texts);
-        Self {
-            value: value.max(text).ceil(),
-            slots,
-        }
+        Self { value: value.max(text).ceil(), slots }
     }
 }
 
@@ -236,14 +210,7 @@ pub fn name_text(parts: &[&str]) -> String {
 /// The name laid out in `width`; its size (one line, or two smaller ones
 /// when one line would cut) is chosen at `fit`, the row's room without
 /// its hover actions, so the font does not change while they show.
-fn name_galley(
-    ui: &Ui,
-    l: &ListTokens,
-    parts: &[&str],
-    fit: f32,
-    width: f32,
-    ink: Color32,
-) -> Arc<Galley> {
+fn name_galley(ui: &Ui, l: &ListTokens, parts: &[&str], fit: f32, width: f32, ink: Color32) -> Arc<Galley> {
     let layout = |size: f32, rows: usize, width: f32| {
         let font = FontId::proportional(size);
         let mut job = LayoutJob::default();
@@ -255,14 +222,10 @@ fn name_galley(
         }
         job.wrap.max_width = width.max(1.0);
         job.wrap.max_rows = rows;
-        job.wrap.overflow_character = Some(super::super::text::ELLIPSIS);
+        job.wrap.overflow_character = Some(crate::text::ELLIPSIS);
         ui.painter().layout_job(job)
     };
-    if layout(l.fs, 1, fit).elided {
-        layout(l.fs_s, 2, width)
-    } else {
-        layout(l.fs, 1, width)
-    }
+    if layout(l.fs, 1, fit).elided { layout(l.fs_s, 2, width) } else { layout(l.fs, 1, width) }
 }
 
 fn line_galley(ui: &Ui, text: &str, font: FontId, ink: Color32, width: f32) -> Arc<Galley> {
@@ -270,7 +233,7 @@ fn line_galley(ui: &Ui, text: &str, font: FontId, ink: Color32, width: f32) -> A
     job.wrap.max_width = width.max(1.0);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
-    job.wrap.overflow_character = Some(super::super::text::ELLIPSIS);
+    job.wrap.overflow_character = Some(crate::text::ELLIPSIS);
     ui.painter().layout_job(job)
 }
 
@@ -286,21 +249,13 @@ fn fill(l: &ListTokens, selected: bool, highlighted: bool, hovered: bool) -> Opt
 
 fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
-        mix(a.r(), b.r()),
-        mix(a.g(), b.g()),
-        mix(a.b(), b.b()),
-        mix(a.a(), b.a()),
-    )
+    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
 }
 
 /// The edge bars: selection at the left, cross-highlight at the right.
 fn bars(ui: &Ui, l: &ListTokens, band: Rect, selected: bool, highlighted: bool) {
     let bar = |x: f32, ink: Color32| {
-        let r = Rect::from_min_max(
-            pos2(x, band.top() + l.bar_inset),
-            pos2(x + l.bar_w, band.bottom() - l.bar_inset),
-        );
+        let r = Rect::from_min_max(pos2(x, band.top() + l.bar_inset), pos2(x + l.bar_w, band.bottom() - l.bar_inset));
         ui.painter().rect_filled(r, l.bar_w / 2.0, ink);
     };
     if selected {
@@ -315,21 +270,10 @@ fn bars(ui: &Ui, l: &ListTokens, band: Rect, selected: bool, highlighted: bool) 
 /// value flash, the edge bars and the keyboard focus ring. Shared by list
 /// rows and table rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn band(
-    ui: &Ui,
-    l: &ListTokens,
-    rect: Rect,
-    id: egui::Id,
-    selected: bool,
-    highlighted: bool,
-    cursor: bool,
-    flash: f32,
-) {
+pub(super) fn band(ui: &Ui, l: &ListTokens, rect: Rect, id: egui::Id, selected: bool, highlighted: bool, cursor: bool, flash: f32) {
     let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
     let painter = ui.painter_at(rect);
-    let fade = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hover"), hovered, l.motion_fast);
+    let fade = ui.ctx().animate_bool_with_time(id.with("hover"), hovered, l.motion_fast);
     if let Some(color) = fill(l, selected, highlighted, false) {
         painter.rect_filled(rect, 0.0, color);
     } else if fade > 0.0 {
@@ -340,12 +284,7 @@ pub(super) fn band(
     }
     bars(ui, l, rect, selected, highlighted);
     if cursor {
-        painter.rect_stroke(
-            rect.shrink(1.0),
-            2.0,
-            Stroke::new(1.0, l.focus),
-            egui::StrokeKind::Inside,
-        );
+        painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
     }
 }
 
@@ -357,48 +296,29 @@ pub fn paint(ui: &mut Ui, id: egui::Id, rect: Rect, row: &Row<'_>, cols: &Column
     let response = ui.interact(rect, id, Sense::click());
     let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
     let painter = ui.painter_at(rect);
-    band(
-        ui,
-        &l,
-        rect,
-        id,
-        row.selected,
-        row.highlighted,
-        row.cursor,
-        row.flash,
-    );
+    band(ui, &l, rect, id, row.selected, row.highlighted, row.cursor, row.flash);
     let cy = rect.center().y;
     let mut x = rect.left() + l.pad_x;
     // Indent guides.
     for level in 0..row.depth {
         let gx = x + f32::from(level) * l.indent + 6.0;
-        painter.line_segment(
-            [pos2(gx, rect.top()), pos2(gx, rect.bottom())],
-            Stroke::new(1.0, if hovered { l.line_strong } else { l.line }),
-        );
+        painter.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], Stroke::new(1.0, if hovered { l.line_strong } else { l.line }));
     }
     x += f32::from(row.depth) * l.indent;
     let mut fold = false;
     if row.fold_slot || row.fold.folds() {
         let at = Rect::from_center_size(pos2(x + l.fold_w / 2.0, cy), vec2(l.fold_w, l.fold_w));
         if row.fold.folds() {
-            let open =
-                ui.ctx()
-                    .animate_bool_with_time(id.with("fold"), row.fold == Fold::Open, l.motion);
+            let open = ui.ctx().animate_bool_with_time(id.with("fold"), row.fold == Fold::Open, l.motion);
             chevron(&painter, at, open, l.fg_faint);
-            fold = ui
-                .interact(at, id.with("chevron"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked();
+            fold = ui.interact(at, id.with("chevron"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
         }
         x += l.fold_w + l.gap;
     }
     let mut grip = None;
     if row.grip {
         let at = Rect::from_min_size(pos2(x, rect.top()), vec2(l.grip_w, rect.height()));
-        let r = ui
-            .interact(at, id.with("grip"), Sense::click_and_drag())
-            .on_hover_cursor(egui::CursorIcon::Grab);
+        let r = ui.interact(at, id.with("grip"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::Grab);
         if hovered || row.selected || r.dragged() {
             grip_dots(&painter, at.center(), l.fg_faint);
         }
@@ -406,18 +326,14 @@ pub fn paint(ui: &mut Ui, id: egui::Id, rect: Rect, row: &Row<'_>, cols: &Column
         x += l.grip_w + l.gap;
     }
     if let Some(icon) = row.icon {
-        super::super::icon(&painter, pos2(x + l.icon / 2.0, cy), l.icon, icon, 0.75);
+        crate::icons::icon(&painter, pos2(x + l.icon / 2.0, cy), l.icon, icon, 0.75);
         x += l.icon + l.gap;
     }
     if let Some(swatch) = row.swatch {
         let c = pos2(x + l.swatch / 2.0, cy);
         match swatch {
             Swatch::Layer(color) => {
-                painter.rect_filled(
-                    Rect::from_center_size(c, vec2(l.swatch - 2.0, l.swatch - 2.0)),
-                    2.0,
-                    color,
-                );
+                painter.rect_filled(Rect::from_center_size(c, vec2(l.swatch - 2.0, l.swatch - 2.0)), 2.0, color);
             }
             Swatch::Net(color) => {
                 painter.circle_filled(c, l.swatch / 2.0, color);
@@ -440,10 +356,7 @@ pub fn paint(ui: &mut Ui, id: egui::Id, rect: Rect, row: &Row<'_>, cols: &Column
         right -= glyph + l.gap;
     }
     let value_w = cols.value.min((rect.width() * l.value_share).max(0.0));
-    let value_rect = Rect::from_min_max(
-        pos2(right - value_w, rect.top()),
-        pos2(right, rect.bottom()),
-    );
+    let value_rect = Rect::from_min_max(pos2(right - value_w, rect.top()), pos2(right, rect.bottom()));
     if value_w > 0.0 {
         paint_value(ui, &l, &painter, value_rect, row.value, &cols.slots, id);
         right -= value_w + l.gap;
@@ -513,12 +426,8 @@ pub fn paint(ui: &mut Ui, id: egui::Id, rect: Rect, row: &Row<'_>, cols: &Column
         info
     });
     if cut || row.full.is_some() {
-        let slot = Rect::from_min_max(
-            pos2(x, rect.top()),
-            pos2(slot_right.max(name_rect.right()), rect.bottom()),
-        );
-        ui.interact(slot, id.with("name"), Sense::hover())
-            .on_hover_text(row.full.unwrap_or(&full));
+        let slot = Rect::from_min_max(pos2(x, rect.top()), pos2(slot_right.max(name_rect.right()), rect.bottom()));
+        ui.interact(slot, id.with("name"), Sense::hover()).on_hover_text(row.full.unwrap_or(&full));
     }
     let action = actions(ui, &l, rect, id, row, &rects, shown);
     let actions_hovered = action.1;
@@ -539,15 +448,7 @@ pub fn paint(ui: &mut Ui, id: egui::Id, rect: Rect, row: &Row<'_>, cols: &Column
 
 /// The value, right-aligned in its column: numbers on the decimal point
 /// with a dim unit; an expression gives way before its value.
-fn paint_value(
-    ui: &Ui,
-    l: &ListTokens,
-    painter: &egui::Painter,
-    rect: Rect,
-    value: Value<'_>,
-    slots: &Slots,
-    id: egui::Id,
-) {
+fn paint_value(ui: &Ui, l: &ListTokens, painter: &egui::Painter, rect: Rect, value: Value<'_>, slots: &Slots, id: egui::Id) {
     let cy = rect.center().y;
     let mono = measure::mono(l);
     let unit_font = FontId::monospace(l.fs_s);
@@ -579,26 +480,18 @@ fn paint_value(
             number(text, rect.right());
         }
         Value::Text(text) => {
-            let g = line_galley(
-                ui,
-                text,
-                FontId::proportional(l.fs_s),
-                l.fg_dim,
-                rect.width(),
-            );
+            let g = line_galley(ui, text, FontId::proportional(l.fs_s), l.fg_dim, rect.width());
             let at = pos2(rect.right() - g.size().x, cy - g.size().y / 2.0);
             let cut = g.elided;
             painter.galley(at, g, l.fg_dim);
             if cut {
-                ui.interact(rect, id.with("value"), Sense::hover())
-                    .on_hover_text(text);
+                ui.interact(rect, id.with("value"), Sense::hover()).on_hover_text(text);
             }
         }
         Value::Expr { expr, value } => {
             let left = number(value, rect.right());
             let fx = painter.layout_no_wrap("fx".to_owned(), fx_font(l), l.focus);
-            let eq =
-                painter.layout_no_wrap(" = ".to_owned(), FontId::monospace(l.fs_s), l.fg_faint);
+            let eq = painter.layout_no_wrap(" = ".to_owned(), FontId::monospace(l.fs_s), l.fg_faint);
             let room = left - rect.left() - fx.size().x - eq.size().x - l.gap;
             let mut at = left;
             if room > l.fs * 2.0 {
@@ -610,8 +503,7 @@ fn paint_value(
             }
             at -= fx.size().x + l.gap * 0.5;
             painter.galley(pos2(at, cy - fx.size().y / 2.0), fx, l.focus);
-            ui.interact(rect, id.with("value"), Sense::hover())
-                .on_hover_text(format!("{expr} = {value}"));
+            ui.interact(rect, id.with("value"), Sense::hover()).on_hover_text(format!("{expr} = {value}"));
         }
     }
 }
@@ -623,17 +515,7 @@ const FADE: f32 = 16.0;
 fn action_rects(ui: &Ui, l: &ListTokens, rect: Rect, row: &Row<'_>) -> Vec<Rect> {
     let size = rect.height() - 8.0;
     let font = FontId::proportional(l.fs_s);
-    let widths: Vec<f32> = row
-        .actions
-        .iter()
-        .map(|a| {
-            if a.icon.is_empty() {
-                measure::widest(ui, &font, [a.text]) + 14.0
-            } else {
-                size
-            }
-        })
-        .collect();
+    let widths: Vec<f32> = row.actions.iter().map(|a| if a.icon.is_empty() { measure::widest(ui, &font, [a.text]) + 14.0 } else { size }).collect();
     let total: f32 = widths.iter().sum::<f32>() + 2.0 * (widths.len() as f32 - 1.0).max(0.0);
     let mut x = rect.right() - 6.0 - total;
     widths
@@ -649,87 +531,43 @@ fn action_rects(ui: &Ui, l: &ListTokens, rect: Rect, row: &Row<'_>) -> Vec<Rect>
 /// The hover actions at `rects`: an overlay at the row's end with a fading
 /// backdrop, while `shown`. Returns the clicked action and whether the
 /// pointer is on one.
-fn actions(
-    ui: &mut Ui,
-    l: &ListTokens,
-    rect: Rect,
-    id: egui::Id,
-    row: &Row<'_>,
-    rects: &[Rect],
-    shown: bool,
-) -> (Option<usize>, bool) {
+fn actions(ui: &mut Ui, l: &ListTokens, rect: Rect, id: egui::Id, row: &Row<'_>, rects: &[Rect], shown: bool) -> (Option<usize>, bool) {
     if row.actions.is_empty() {
         return (None, false);
     }
     let size = rect.height() - 8.0;
     let font = FontId::proportional(l.fs_s);
-    let responses: Vec<Response> = rects
-        .iter()
-        .enumerate()
-        .map(|(i, r)| ui.interact(*r, id.with(("action", i)), Sense::click()))
-        .collect();
+    let responses: Vec<Response> = rects.iter().enumerate().map(|(i, r)| ui.interact(*r, id.with(("action", i)), Sense::click())).collect();
     let on = responses.iter().any(Response::hovered);
-    let alpha = ui
-        .ctx()
-        .animate_bool_with_time(id.with("actions"), shown, l.motion_fast);
+    let alpha = ui.ctx().animate_bool_with_time(id.with("actions"), shown, l.motion_fast);
     let mut clicked = None;
     if alpha > 0.0 {
         let back = fill(l, row.selected, row.highlighted, true).unwrap_or(l.hover);
         let left = rects.first().map_or(rect.right(), |r| r.left()) - FADE;
-        backdrop(
-            ui,
-            Rect::from_min_max(pos2(left, rect.top()), rect.max),
-            back,
-            alpha,
-        );
+        backdrop(ui, Rect::from_min_max(pos2(left, rect.top()), rect.max), back, alpha);
     }
     for (i, (a, response)) in row.actions.iter().zip(&responses).enumerate() {
         let r = response.rect;
         let lit = response.hovered() || response.has_focus();
         if alpha > 0.0 {
             if lit {
-                let hot = if a.danger {
-                    super::super::severity::ink(Level::Error).gamma_multiply(0.15)
-                } else {
-                    l.line
-                };
+                let hot = if a.danger { crate::severity::ink(Level::Error).gamma_multiply(0.15) } else { l.line };
                 ui.painter().rect_filled(r, 4.0, hot.gamma_multiply(alpha));
             }
             if a.icon.is_empty() {
-                ui.painter().rect_stroke(
-                    r,
-                    4.0,
-                    Stroke::new(1.0, l.line_strong.gamma_multiply(alpha)),
-                    egui::StrokeKind::Inside,
-                );
-                let g = ui
-                    .painter()
-                    .layout_no_wrap(a.text.to_owned(), font.clone(), l.fg);
-                ui.painter()
-                    .galley(r.center() - g.size() / 2.0, g, l.fg.gamma_multiply(alpha));
+                ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, l.line_strong.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+                let g = ui.painter().layout_no_wrap(a.text.to_owned(), font.clone(), l.fg);
+                ui.painter().galley(r.center() - g.size() / 2.0, g, l.fg.gamma_multiply(alpha));
             } else {
-                super::super::icon(
-                    ui.painter(),
-                    r.center(),
-                    size - 8.0,
-                    a.icon,
-                    alpha * if lit { 1.0 } else { 0.7 },
-                );
+                crate::icons::icon(ui.painter(), r.center(), size - 8.0, a.icon, alpha * if lit { 1.0 } else { 0.7 });
             }
         }
         if response.has_focus() {
-            ui.painter()
-                .rect_stroke(r, 4.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
         }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, a.label));
-        let response = response
-            .clone()
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let response = if a.tip.is_empty() {
-            response.on_hover_text(a.label)
-        } else {
-            response.on_hover_text(format!("{}\n{}", a.label, a.tip))
-        };
+        let response = response.clone().on_hover_cursor(egui::CursorIcon::PointingHand);
+        let response = if a.tip.is_empty() { response.on_hover_text(a.label) } else { response.on_hover_text(format!("{}\n{}", a.label, a.tip)) };
         if response.clicked() {
             clicked = Some(i);
         }
@@ -746,31 +584,13 @@ fn backdrop(ui: &Ui, rect: Rect, back: Color32, alpha: f32) {
     let mut mesh = Mesh::default();
     let mut quad = |a: Rect, left: Color32, right: Color32| {
         let base = mesh.vertices.len() as u32;
-        for (pos, color) in [
-            (a.left_top(), left),
-            (a.right_top(), right),
-            (a.right_bottom(), right),
-            (a.left_bottom(), left),
-        ] {
-            mesh.vertices.push(Vertex {
-                pos,
-                uv: WHITE_UV,
-                color,
-            });
+        for (pos, color) in [(a.left_top(), left), (a.right_top(), right), (a.right_bottom(), right), (a.left_bottom(), left)] {
+            mesh.vertices.push(Vertex { pos, uv: WHITE_UV, color });
         }
-        mesh.indices
-            .extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        mesh.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     };
-    quad(
-        Rect::from_min_max(rect.min, pos2(mid, rect.bottom())),
-        clear,
-        solid,
-    );
-    quad(
-        Rect::from_min_max(pos2(mid, rect.top()), rect.max),
-        solid,
-        solid,
-    );
+    quad(Rect::from_min_max(rect.min, pos2(mid, rect.bottom())), clear, solid);
+    quad(Rect::from_min_max(pos2(mid, rect.top()), rect.max), solid, solid);
     ui.painter().add(egui::Shape::mesh(mesh));
 }
 
@@ -801,16 +621,7 @@ fn grip_dots(painter: &egui::Painter, c: egui::Pos2, ink: Color32) {
 /// A group header line: chevron, uppercase caption with tracking and the
 /// count. Returns the header's response (a click folds).
 #[allow(clippy::too_many_arguments)]
-pub fn header(
-    ui: &mut Ui,
-    id: egui::Id,
-    rect: Rect,
-    key: RowKey,
-    caption: &str,
-    count: usize,
-    folded: bool,
-    cursor: bool,
-) -> Response {
+pub fn header(ui: &mut Ui, id: egui::Id, rect: Rect, key: RowKey, caption: &str, count: usize, folded: bool, cursor: bool) -> Response {
     let l = ListTokens::get(ui.ctx());
     let id = id.with(key);
     let response = ui.interact(rect, id, Sense::click());
@@ -819,41 +630,18 @@ pub fn header(
     if response.hovered() {
         painter.rect_filled(rect, 0.0, l.hover);
     }
-    painter.line_segment(
-        [
-            pos2(rect.left(), rect.bottom() - 0.5),
-            pos2(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, l.line),
-    );
+    painter.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, l.line));
     if cursor {
-        painter.rect_stroke(
-            rect.shrink(1.0),
-            2.0,
-            Stroke::new(1.0, l.focus),
-            egui::StrokeKind::Inside,
-        );
+        painter.rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
     }
     let cy = rect.center().y;
     let mut x = rect.left() + l.pad_x;
-    let open = ui
-        .ctx()
-        .animate_bool_with_time(id.with("fold"), !folded, l.motion);
-    chevron(
-        &painter,
-        Rect::from_center_size(pos2(x + l.fold_w / 2.0, cy), vec2(l.fold_w, l.fold_w)),
-        open,
-        l.fg_faint,
-    );
+    let open = ui.ctx().animate_bool_with_time(id.with("fold"), !folded, l.motion);
+    chevron(&painter, Rect::from_center_size(pos2(x + l.fold_w / 2.0, cy), vec2(l.fold_w, l.fold_w)), open, l.fg_faint);
     x += l.fold_w + l.gap;
     let font = FontId::proportional(l.fs_xs);
     let mut job = LayoutJob::default();
-    let format = TextFormat {
-        font_id: font.clone(),
-        color: l.fg_dim,
-        extra_letter_spacing: l.fs_xs * l.caption_tracking,
-        ..Default::default()
-    };
+    let format = TextFormat { font_id: font.clone(), color: l.fg_dim, extra_letter_spacing: l.fs_xs * l.caption_tracking, ..Default::default() };
     job.append(&caption.to_uppercase(), 0.0, format);
     let g = painter.layout_job(job);
     let w = g.size().x;
@@ -874,27 +662,15 @@ pub fn more(ui: &mut Ui, shown: usize, total: usize) -> bool {
     let l = ListTokens::get(ui.ctx());
     let rest = total.saturating_sub(shown);
     let text = format!("{shown} of {total} \u{b7} Show {rest} more");
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), l.row_h), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), l.row_h), Sense::click());
     let hovered = response.hovered();
     if hovered {
         ui.painter().rect_filled(rect, 0.0, l.hover);
     }
-    let g = ui
-        .painter()
-        .layout_no_wrap(text.clone(), FontId::proportional(l.fs_s), l.fg_dim);
-    ui.painter().galley(
-        pos2(rect.left() + l.pad_x, rect.center().y - g.size().y / 2.0),
-        g,
-        if hovered { l.fg } else { l.fg_dim },
-    );
+    let g = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(l.fs_s), l.fg_dim);
+    ui.painter().galley(pos2(rect.left() + l.pad_x, rect.center().y - g.size().y / 2.0), g, if hovered { l.fg } else { l.fg_dim });
     if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(1.0),
-            2.0,
-            Stroke::new(1.0, l.focus),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
     response.clicked()
@@ -903,42 +679,20 @@ pub fn more(ui: &mut Ui, shown: usize, total: usize) -> bool {
 /// A dashed full-width button whose text says what it adds.
 pub fn add_row(ui: &mut Ui, text: &str) -> bool {
     let l = ListTokens::get(ui.ctx());
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), l.row_h - 2.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), l.row_h - 2.0), Sense::click());
     let r = rect.shrink2(vec2(l.pad_x - 2.0, 2.0));
-    let ink = if response.hovered() || response.has_focus() {
-        l.fg
-    } else {
-        l.fg_dim
-    };
-    let stroke = Stroke::new(
-        1.0,
-        if response.hovered() {
-            l.fg_faint
-        } else {
-            l.line_strong
-        },
-    );
-    let corners = [
-        r.left_top(),
-        r.right_top(),
-        r.right_bottom(),
-        r.left_bottom(),
-        r.left_top(),
-    ];
+    let ink = if response.hovered() || response.has_focus() { l.fg } else { l.fg_dim };
+    let stroke = Stroke::new(1.0, if response.hovered() { l.fg_faint } else { l.line_strong });
+    let corners = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
     for w in corners.windows(2) {
         if let [a, b] = w {
-            ui.painter()
-                .extend(egui::Shape::dashed_line(&[*a, *b], stroke, 4.0, 3.0));
+            ui.painter().extend(egui::Shape::dashed_line(&[*a, *b], stroke, 4.0, 3.0));
         }
     }
-    let g = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(l.fs_s), ink);
+    let g = ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(l.fs_s), ink);
     ui.painter().galley(r.center() - g.size() / 2.0, g, ink);
     if response.has_focus() {
-        ui.painter()
-            .rect_stroke(r, 4.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(r, 4.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
     }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, text));
     response.clicked()
@@ -951,7 +705,7 @@ pub(super) const ERROR_GAP: f32 = 5.0;
 /// to fix it. The document is unchanged.
 pub(super) fn error_galley(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
     let l = ListTokens::get(ui.ctx());
-    let ink = super::super::severity::ink(Level::Error);
+    let ink = crate::severity::ink(Level::Error);
     let width = (width - 2.0 * l.pad_x).max(1.0);
     let mut job = LayoutJob::simple(text.to_owned(), FontId::proportional(l.fs_s), ink, width);
     job.wrap.max_rows = 3;
@@ -961,21 +715,10 @@ pub(super) fn error_galley(ui: &Ui, text: &str, width: f32) -> Arc<Galley> {
 /// Paint [`error_galley`] into `rect`. One just shown is scrolled to with
 /// its row above it, `reveal` high: an open Issues card, a long list or a
 /// small window must not hide why the value went back.
-pub(super) fn paint_error(
-    ui: &Ui,
-    list: egui::Id,
-    rect: Rect,
-    reveal: Option<f32>,
-    galley: Arc<Galley>,
-    text: &str,
-) {
+pub(super) fn paint_error(ui: &Ui, list: egui::Id, rect: Rect, reveal: Option<f32>, galley: Arc<Galley>, text: &str) {
     let l = ListTokens::get(ui.ctx());
     let id = list.with("field-error");
-    ui.painter().galley(
-        pos2(rect.left() + l.pad_x, rect.top()),
-        galley,
-        Color32::PLACEHOLDER,
-    );
+    ui.painter().galley(pos2(rect.left() + l.pad_x, rect.top()), galley, Color32::PLACEHOLDER);
     let now = ui.ctx().cumulative_frame_nr();
     let last = ui.data(|d| d.get_temp::<(u64, String)>(id));
     if let Some(row_h) = reveal

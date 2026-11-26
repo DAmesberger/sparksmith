@@ -24,10 +24,7 @@ pub fn flash(ctx: &egui::Context, id: egui::Id, key: RowKey) -> f32 {
     let l = ListTokens::get(ctx);
     let now = ctx.input(|i| i.time);
     let slot = id.with("flashes");
-    let Some(start) = ctx.data(|d| {
-        d.get_temp::<Flashes>(slot)
-            .and_then(|f| f.0.get(&key).copied())
-    }) else {
+    let Some(start) = ctx.data(|d| d.get_temp::<Flashes>(slot).and_then(|f| f.0.get(&key).copied())) else {
         return 0.0;
     };
     let t = (now - start) as f32;
@@ -38,9 +35,5 @@ pub fn flash(ctx: &egui::Context, id: egui::Id, key: RowKey) -> f32 {
     ctx.request_repaint();
     // Held for the first third, then fading out.
     let hold = l.flash_time * 0.3;
-    if t <= hold {
-        1.0
-    } else {
-        1.0 - (t - hold) / (l.flash_time - hold)
-    }
+    if t <= hold { 1.0 } else { 1.0 - (t - hold) / (l.flash_time - hold) }
 }

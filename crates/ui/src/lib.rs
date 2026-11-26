@@ -32,13 +32,33 @@ mod font_setup;
 mod icon_paint;
 mod icon_set;
 mod kit;
+pub mod list;
 mod proj;
+pub mod severity;
 mod tokens;
 mod triad;
 
 /// The token contract every control draws with (SolidCraft's `crates/theme`).
 pub mod theme {
     pub use crate::tokens::{Tokens, apply, is_dark, set_dark};
+
+    /// The WCAG contrast ratio of two opaque colours, for tests against the
+    /// theme's tokens.
+    pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
+        let channel = |c: u8| {
+            let c = f32::from(c) / 255.0;
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        let luminance = |c: egui::Color32| 0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b());
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+}
+
+/// Text rules shared by the toolkit and the app.
+pub mod text {
+    /// What a cut text ends with.
+    pub const ELLIPSIS: char = '\u{2026}';
 }
 
 /// The UI kit's controls (SolidCraft's `crates/ui-kit`).
@@ -73,6 +93,11 @@ pub mod fonts {
 /// Icon painters and the code-drawn glyphs (SolidCraft's `ui-egui/src/icons.rs`).
 pub mod icons {
     pub use crate::icon_paint::{paint_icon, paint_on};
+
+    /// The icon `name` in a square of `size` centred on `center`.
+    pub fn icon(painter: &egui::Painter, center: egui::Pos2, size: f32, name: &str, opacity: f32) {
+        paint_icon(painter, egui::Rect::from_center_size(center, egui::vec2(size, size)), name, opacity);
+    }
 }
 
 /// SolidCraft's icon set (SolidCraft's `ui-egui/src/icon_svg.rs` and `build.rs`).
