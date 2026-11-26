@@ -411,6 +411,37 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
     Ok(())
 }
 
+/// With one datasheet given, it is the document the pages are on, whatever
+/// title the model wrote for it (a local model gave the datasheet's heading
+/// three times over on TLV757P): no try is spent on the title.
+#[test]
+fn with_one_datasheet_the_pages_are_on_it_whatever_title_the_model_gives() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let heading = says(
+        "a1",
+        "find-pages",
+        json!({"document": "EXR-6 Low Dropout Regulator", "pin_table": 1, "drawing": 2, "ordering": 3}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![heading, package("a2", "SOT-23-6"), values("a3", 0.95)],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(result["pages"]["document"], "exr6.pdf", "{result}");
+    assert_eq!(result["path"], "generator", "{result}");
+    assert_eq!(
+        ran.sent.len(),
+        3,
+        "no try spent on the title: {}",
+        ran.record
+    );
+    Ok(())
+}
+
 /// A code no preset names, on a shape a generator makes (six leads on a
 /// 0.95 mm pitch): the generator is found by the shape, not the name.
 #[test]

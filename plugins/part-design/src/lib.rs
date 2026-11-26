@@ -1741,8 +1741,16 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     match found {
                         None => refused(&mut state, "pages", Phase::Pages, limit, said),
                         Some(found) => {
+                            // One document given: it is the one, whatever title
+                            // the model wrote (a local model gave the datasheet's
+                            // heading three times over). The pages are still held
+                            // to its page count.
+                            let document = match state.sheets.as_slice() {
+                                [only] => only.title.clone(),
+                                _ => found.document,
+                            };
                             let pages = Pages {
-                                document: found.document,
+                                document,
                                 pin_table: found.pin_table,
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
@@ -1758,8 +1766,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             let within = |page: u32| count.is_some_and(|count| page <= count);
                             let problem = match count {
                                 None => Some(format!(
-                                    "\"{}\" is not one of the documents given.",
-                                    pages.document
+                                    "\"{}\" is not one of the documents given; answer with one of their titles exactly: {}.",
+                                    pages.document,
+                                    state
+                                        .sheets
+                                        .iter()
+                                        .map(|sheet| sheet.title.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 )),
                                 Some(count) => [
                                     ("pin_table", pages.pin_table, true),
