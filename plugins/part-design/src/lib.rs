@@ -36,6 +36,8 @@
 
 extern crate alloc;
 
+mod pins;
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -149,6 +151,10 @@ pub enum Phase {
     Checking,
     Comparing,
     Asking,
+    PinText,
+    Pins,
+    PinEdit,
+    PinCount,
     Done,
     Cancelled,
     Failed,
@@ -263,6 +269,32 @@ pub struct State {
     /// or `unchecked`.
     pub lands: String,
     pub tokens: u64,
+    /// How often the model is asked for the pin table.
+    #[serde(default)]
+    pub attempts_pins: u32,
+    /// The handle of the pin table's page text.
+    #[serde(default)]
+    pub pin_text: String,
+    /// The working pinout document's handle (`assist.pinout_edit`).
+    #[serde(default)]
+    pub pin_doc: String,
+    /// The parameters of the next `assist.pinout_edit`, while it is out.
+    #[serde(default)]
+    pub pin_edit: String,
+    /// The chunk of the pin table being read, from 0.
+    #[serde(default)]
+    pub chunk: u32,
+    /// The made package's revision, which the pins are held to; 0 until made.
+    #[serde(default)]
+    pub package_id: u64,
+    #[serde(default)]
+    pub package_revision: u64,
+    /// The pins: empty, `read` or `unread`.
+    #[serde(default)]
+    pub pins: String,
+    /// What the run says of the package, kept for its end.
+    #[serde(default)]
+    pub made_summary: String,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -615,6 +647,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what.starts_with("pin") => {
+            pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         "differ" => Request::Item {
             id: entry.id,
             layout: LANDS_LAYOUT.into(),
@@ -748,6 +783,8 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &'a str,
         pages: &'a Pages,
         path: &'a str,
+        /// The pins ([`State::pins`]): `read`, `unread`, or empty before.
+        pins: &'a str,
         preset: &'a str,
         /// The stated lengths against their page ([`State::on_page`]).
         stated: &'a str,
@@ -759,6 +796,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &state.lands,
         pages: &state.pages,
         path,
+        pins: &state.pins,
         preset,
         stated: &state.on_page,
         terminals: state.terminals,
@@ -1002,31 +1040,31 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     );
     let summary = if ok {
         format!(
-            "{}: the package {} was made by the generator {}, and its lands are what the drawing states. The pins come next.",
+            "{}: the package {} was made by the generator {}, and its lands are what the drawing states.",
             state.part, state.code, state.generator
         )
     } else if lands_ok {
         format!(
-            "{}: the package {} was made by the generator {}, and its lands are what was read off the drawing; the page does not bear those values out ({on_page}). The pins come next.",
+            "{}: the package {} was made by the generator {}, and its lands are what was read off the drawing; the page does not bear those values out ({on_page}).",
             state.part, state.code, state.generator
         )
     } else if lands == "kept" {
         format!(
-            "{}: the package {} was made by the generator {}; its lands differ from what was read off the drawing ({note}) and were kept as generated. The pins come next.",
+            "{}: the package {} was made by the generator {}; its lands differ from what was read off the drawing ({note}) and were kept as generated.",
             state.part, state.code, state.generator
         )
     } else {
         format!(
-            "{}: the package {} was made by the generator {}; its lands are not borne out by the drawing ({note}). The pins come next.",
+            "{}: the package {} was made by the generator {}; its lands are not borne out by the drawing ({note}).",
             state.part, state.code, state.generator
         )
     };
-    let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
+    // The package stands: on to its pins.
+    state.made_summary = summary;
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
     }];
-    requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+    requests.extend(pins::start(state));
     requests
 }
 
@@ -1113,6 +1151,15 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 differ: String::new(),
                 lands: String::new(),
                 tokens: 0,
+                attempts_pins: attempts(pins::KIND_PINS),
+                pin_text: String::new(),
+                pin_doc: String::new(),
+                pin_edit: String::new(),
+                chunk: 0,
+                package_id: 0,
+                package_revision: 0,
+                pins: String::new(),
+                made_summary: String::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1237,6 +1284,58 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             }
                             requests
                         }
+                    }
+                }
+                ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
+                ("pin-read", None) => {
+                    state.pin_text = handle;
+                    ask(&mut state, "pins", Phase::Pins)
+                }
+                ("pin-edit", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows do not make a pinout: {}", refusal.message),
+                ),
+                ("pin-edit", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Edited {
+                        #[serde(rename = "/handle", default)]
+                        handle: String,
+                    }
+                    let edited: Edited = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    if !edited.handle.is_empty() {
+                        state.pin_doc = edited.handle;
+                    }
+                    state.pin_edit.clear();
+                    pins::written(&mut state)
+                }
+                ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
+                ("pin-count", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Counted {
+                        #[serde(rename = "/ok", default)]
+                        ok: bool,
+                        #[serde(rename = "/terminals", default)]
+                        terminals: u32,
+                        #[serde(rename = "/words", default)]
+                        words: Vec<String>,
+                    }
+                    let counted: Counted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    if counted.ok {
+                        // The package's own count, where the model gave none.
+                        if state.terminals == 0 {
+                            state.terminals = counted.terminals;
+                        }
+                        pins::counted(&mut state)
+                    } else {
+                        pins::refused(
+                            &mut state,
+                            format!(
+                                "The rows do not number the package's terminals: {}",
+                                counted.words.join(" ")
+                            ),
+                        )
                     }
                 }
                 ("make", Some(refusal)) => {
@@ -1618,6 +1717,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     let report: Report = codec::read(view.as_bytes(), limit).unwrap_or_default();
                     state.root_id = report.root.id;
                     state.root_revision = report.root.revision;
+                    if let Some(package) =
+                        report.revisions.iter().find(|made| made.kind == "package")
+                    {
+                        state.package_id = package.id;
+                        state.package_revision = package.revision;
+                    }
                     match report
                         .revisions
                         .iter()
@@ -1850,6 +1955,22 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
                 }
+                "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                    Some(text) => match pins::edit_params(&state, text) {
+                        Ok(params) => {
+                            state.pin_edit = params;
+                            ask(&mut state, "pin-edit", Phase::PinEdit)
+                        }
+                        Err(why) => pins::refused(&mut state, why),
+                    },
+                    // An answer too long to read here: fewer rows a chunk
+                    // is the harness's to set; the model is told.
+                    None if !handles.is_empty() => pins::refused(
+                        &mut state,
+                        "The answer is too long to read; give the rows in fewer words.".into(),
+                    ),
+                    None => pins::refused(&mut state, said),
+                },
                 "values" => {
                     let limit = state.attempts_values;
                     match handles.first() {

@@ -20,6 +20,11 @@
       "unverified": "ask",
       "attempts": 3
     },
-    "package.lands": {"methods": ["person"]}
+    "package.lands": {"methods": ["person"]},
+    "pin.table": {
+      "methods": [{"model": {"prompt": "pin-table", "schema": "pin-table"}}],
+      "pass": ["pin-count"],
+      "attempts": 3
+    }
   }
 }

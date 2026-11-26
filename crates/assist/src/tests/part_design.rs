@@ -138,7 +138,10 @@ fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
     std::fs::write(
         &path,
         crate::fixtures::text_pdf(&[
-            &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
+            &words(
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
             &words(
                 &format!(
                     "PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM"
@@ -157,6 +160,8 @@ fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
 struct Ran {
     outcome: PluginOutcome,
     sent: Vec<String>,
+    /// The pin table's model requests.
+    pins_sent: Vec<String>,
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
@@ -183,6 +188,12 @@ fn run_as(
     session: &mut Session,
 ) -> Fallible<Ran> {
     let config = local_config(131_072)?;
+    // Every run that makes the package goes on to the pins: the model
+    // reads them right, last, unless a test scripts them itself.
+    let mut replies = replies;
+    if !replies.iter().any(|r| r.to_string().contains("pin-table")) {
+        replies.push(pin_rows("ap"));
+    }
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
@@ -205,20 +216,44 @@ fn run_as(
         &mut person,
         &AtomicBool::new(false),
     )?;
-    let sent = backend
+    // The package's requests, and apart from them the pin table's.
+    let (pins_sent, sent): (Vec<String>, Vec<String>) = backend
         .wire
         .posts
         .iter()
         .map(|(_, _, body, _)| body["messages"].to_string())
-        .collect();
+        .partition(|text| text.contains("Give rows "));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
+        pins_sent,
         person,
         record,
     })
+}
+
+/// The pin table of the EXR-6 as the model reads it right: six rows, the
+/// types as printed.
+fn pin_rows(id: &str) -> Value {
+    let row = |number: &str, name: &str, kind: &str, direction: Option<&str>| {
+        let functions =
+            direction.map_or_else(Vec::new, |d| vec![json!({"label": name, "direction": d})]);
+        json!({"number": number, "name": name, "type": kind, "functions": functions})
+    };
+    says(
+        id,
+        "pin-table",
+        json!({"pins": [
+            row("1", "IN", "P", Some("power_input")),
+            row("2", "GND", "P", Some("power_input")),
+            row("3", "EN", "I", Some("input")),
+            row("4", "NC", "-", None),
+            row("5", "OUT", "O", Some("power_output")),
+            row("6", "FB", "I", Some("input")),
+        ], "peripherals": []}),
+    )
 }
 
 fn pages(id: &str, drawing: u32) -> Value {
@@ -365,6 +400,23 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
                 .any(|v| v.by == "lands-match-drawing" && v.ok)
     }));
     assert_eq!(result["lands"], "match", "{result}");
+    // Then the pins: one request for the six rows, written into a working
+    // pinout and held to the made package's terminals.
+    assert_eq!(ran.pins_sent.len(), 1, "{}", ran.record);
+    assert!(ran.pins_sent[0].contains("Give rows 1 to 6 of the pin table"));
+    assert!(
+        ran.pins_sent[0].contains("EXR-6 PIN TABLE"),
+        "the pin page's text"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    let table = ledger.get("pins/table").ok_or("no pin table decision")?;
+    assert_eq!(table.status, Status::Settled, "{}", ran.record);
+    assert!(
+        table
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "pin-count" && v.ok))
+    );
     // The part is in the project's library, made in one undo step that
     // carries the run's name.
     let engine = session.engine();
@@ -763,23 +815,23 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         [
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
-            "exr6-body-width-read-as-pitch: partial generator requests=3 right=false missing=[] \
+            "exr6-body-width-read-as-pitch: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
-            "exr6-drawing-without-text: partial generator requests=3 right=false missing=[] \
+            "exr6-drawing-without-text: partial generator requests=4 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=3 right=false missing=[] \
+            "exr6-generator: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
-            "exr6-pitch-not-printed: partial generator requests=4 right=false missing=[] \
+            "exr6-pitch-not-printed: partial generator requests=5 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=3 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
@@ -787,7 +839,8 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         ],
         "{records}"
     );
-    assert_eq!(backend.wire.posts.len(), 18);
+    // One more request a case on the generator path: its pin table.
+    assert_eq!(backend.wire.posts.len(), 23);
     Ok(())
 }
 
@@ -992,5 +1045,92 @@ fn the_person_keeps_the_generated_lands_and_the_values_stay_unverified() -> Fall
         "{:?}",
         made.answer
     );
+    Ok(())
+}
+
+/// Rows that do not number the package's terminals go back to the model
+/// in the engine's words; the next answer numbers them all.
+#[test]
+fn pin_rows_that_miss_a_terminal_go_back_with_the_engine_s_words() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The first answer skips pin 4 and numbers a pin 7 the package lacks.
+    let short = says(
+        "p1",
+        "pin-table",
+        json!({"pins": [
+            {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+            {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+            {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+            {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+            {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]},
+            {"number": "7", "name": "NC", "type": "-", "functions": []}]}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            short,
+            pin_rows("p2"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(told.contains("do not number the package"), "{told}");
+    assert!(told.contains('4') && told.contains('7'), "{told}");
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// When the tries are spent, the run still ends with the package made:
+/// the pins are unread, with why, and nothing of the package is lost.
+#[test]
+fn pins_that_never_hold_leave_the_package_made_and_the_pins_unread() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let wrong = |id: &str| {
+        says(
+            id,
+            "pin-table",
+            json!({"pins": [{"number": "1", "name": "IN", "type": "P",
+                "functions": [{"label": "IN", "direction": "sideways"}]}]}),
+        )
+    };
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            wrong("p1"),
+            wrong("p2"),
+            wrong("p3"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 3, "the policy's three tries");
+    assert!(
+        ran.pins_sent[1].contains("the direction is one of"),
+        "{}",
+        ran.pins_sent[1]
+    );
+    assert_eq!(result["pins"], "unread", "{result}");
+    assert_eq!(result["lands"], "match", "{result}");
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pin table decision")?;
+    assert_eq!(table.status, Status::Unverified);
+    assert_eq!(session.engine().project().library.components.len(), 1);
     Ok(())
 }

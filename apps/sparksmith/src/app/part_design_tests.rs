@@ -67,6 +67,18 @@ fn started() -> Fallible<Ax> {
             // prints), then the right one.
             values(0.5),
             values(0.95),
+            // The pin table, read right.
+            answer(
+                "pin-table",
+                json!({"pins": [
+                    {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+                    {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                    {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+                    {"number": "4", "name": "NC", "type": "-", "functions": []},
+                    {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+                    {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
+                    "peripherals": []}),
+            ),
             text("The package is made."),
         ],
     )?;
@@ -173,6 +185,7 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         .unwrap_or_default()
         .to_owned();
     assert!(!summary.is_empty(), "{}", ax.dump());
+    assert!(summary.contains("6 pins are read"), "{summary}");
     assert!(
         !ax.all_prefix(Role::DisclosureTriangle, &format!("{summary}: "))
             .is_empty(),

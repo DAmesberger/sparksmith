@@ -33,7 +33,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "d2b5695bf8a6f0aec013bacda7b5a1405976bf76b8aa010fa5b8f51a83361331"
+    "sha256": "99fc529d9cca00f5feed5996556ff689c76573321e43be25c6219a6b88e1524a"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -41,7 +41,8 @@
     {"kind": "package.code", "title": "The package's code", "verifiers": ["written-on-page"]},
     {"kind": "package.generator", "title": "The generator that makes the package"},
     {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing"]},
-    {"kind": "package.lands", "title": "The drawing's values or the generated lands"}
+    {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
+    {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count"]}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

@@ -39,5 +39,74 @@
         }
       }
     }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "pins": [
+        {
+          "number": "1",
+          "name": "IN",
+          "type": "P",
+          "functions": [
+            {
+              "label": "IN",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "EN",
+          "type": "I",
+          "functions": [
+            {
+              "label": "EN",
+              "direction": "input"
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "NC",
+          "type": "-",
+          "functions": []
+        },
+        {
+          "number": "5",
+          "name": "OUT",
+          "type": "O",
+          "functions": [
+            {
+              "label": "OUT",
+              "direction": "power_output"
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "FB",
+          "type": "I",
+          "functions": [
+            {
+              "label": "FB",
+              "direction": "input"
+            }
+          ]
+        }
+      ],
+      "peripherals": []
+    }
   }
 ]
