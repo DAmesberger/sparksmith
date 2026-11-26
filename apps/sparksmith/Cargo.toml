@@ -60,6 +60,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 block2 = "0.6"
 
 [dev-dependencies]
+sha2.workspace = true
 sparksmith-core = { workspace = true, features = ["test-fixtures"] }
 sparksmith-io = { workspace = true, features = ["seeded-faults"] }
 sparksmith-automation = { workspace = true, features = ["test-fixtures"] }

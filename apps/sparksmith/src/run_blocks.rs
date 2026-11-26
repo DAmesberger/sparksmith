@@ -122,6 +122,8 @@ pub struct RunBlock {
     ledger: Vec<LedgerRow>,
     /// The folder the run is kept in.
     pub folder: Option<PathBuf>,
+    /// The labels of the undo steps its checkpoints opened.
+    pub labels: Vec<String>,
 }
 
 impl RunBlock {
@@ -143,6 +145,7 @@ impl RunBlock {
             undo: false,
             ledger: Vec::new(),
             folder: None,
+            labels: Vec::new(),
         }
     }
 
@@ -414,7 +417,10 @@ impl RunBlock {
                     }
                 }
             }
-            Request::Checkpoint { label } => self.steps.push(Step::Note(label.clone())),
+            Request::Checkpoint { label } => {
+                self.labels.push(label.clone());
+                self.steps.push(Step::Note(label.clone()));
+            }
             Request::Done {
                 outcome, summary, ..
             } => {
@@ -521,7 +527,7 @@ impl RunBlock {
     }
 
     /// The block's one line: how far it is, or how it ended.
-    fn line(&self) -> String {
+    pub fn line(&self) -> String {
         match (&self.ended, &self.failed) {
             (Some(ending), _) => ending.summary.clone(),
             (None, Some(why)) => format!("failed: {why}"),
@@ -669,7 +675,7 @@ impl RunBlocks {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let response = sparksmith_ui::ui_kit::button(
                         ui,
-                        "\u{2921} Back to the chat",
+                        "Back to the chat",
                         sparksmith_ui::ui_kit::Button::Small,
                     );
                     let name = format!("Put {title} back in the chat");
@@ -733,7 +739,7 @@ fn show_block(
                 ui.allocate_ui(
                     egui::vec2((row_width - buttons).max(0.0), t.control_height),
                     |ui| {
-                        if disclosure(ui, open, &line, if open { "fold" } else { "open" }, None)
+                        if disclosure(ui, open, &line, &steps_word(block.steps.len()), None)
                             .clicked()
                         {
                             block.folded = Some(open);
@@ -741,13 +747,14 @@ fn show_block(
                     },
                 );
                 if block.live && path.is_empty() {
-                    if sparksmith_ui::ui_kit::button(
+                    let stop = sparksmith_ui::ui_kit::button(
                         ui,
                         "Stop",
                         sparksmith_ui::ui_kit::Button::Small,
-                    )
-                    .clicked()
-                    {
+                    );
+                    let name = format!("Stop {title}");
+                    stop.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                    if stop.clicked() {
                         actions.push(Did::Run(RunAction::Stop { key }));
                     }
                 } else if block.undo
@@ -781,7 +788,7 @@ fn show_block(
                                 chat_cards::note(ui, &format!("{title} is open larger"));
                                 if sparksmith_ui::ui_kit::button(
                                     ui,
-                                    "\u{2921} Back to the chat",
+                                    "Back to the chat",
                                     sparksmith_ui::ui_kit::Button::Small,
                                 )
                                 .clicked()
@@ -869,6 +876,15 @@ fn show_block(
     });
 }
 
+/// "1 step", "6 steps".
+fn steps_word(n: usize) -> String {
+    if n == 1 {
+        "1 step".into()
+    } else {
+        format!("{n} steps")
+    }
+}
+
 fn toggle(set: &mut BTreeSet<usize>, index: usize) {
     if !set.remove(&index) {
         set.insert(index);
@@ -898,6 +914,7 @@ fn draw_item(
         }
         None => return,
     };
+    let title = block.item_title(id);
     let ledger = block.ledger.clone();
     let Some(item) = block.items.get_mut(&id) else {
         return;
@@ -922,10 +939,9 @@ fn draw_item(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let response = sparksmith_ui::ui_kit::button(
                     ui,
-                    "\u{2922} Larger",
+                    "Larger",
                     sparksmith_ui::ui_kit::Button::Small,
                 );
-                let title = layout.title.clone();
                 response.widget_info(|| {
                     egui::WidgetInfo::labeled(
                         egui::Role::Button,

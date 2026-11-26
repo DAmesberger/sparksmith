@@ -7345,6 +7345,7 @@ dependencies = [
  "pollster 0.4.0",
  "rfd",
  "serde_json",
+ "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "spade",

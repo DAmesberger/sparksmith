@@ -341,15 +341,22 @@ impl App {
             ),
             End::Failed(why) => (Some(why.clone()), false, String::new()),
         };
-        // Undo run while the design stands where the run left it.
-        let changed =
-            self.engine.undo_step().map(|s| s.line()).as_deref() == Some(outcome.label.as_str());
+        // The run's undo steps: its first turn's and one per checkpoint.
+        let mut labels = vec![outcome.label.clone()];
+        if let Some(block) = self.assistant.blocks.get(key) {
+            labels.extend(block.labels.iter().cloned());
+        }
+        let top = self.engine.undo_step().map(|s| s.line());
+        let changed = top.is_some_and(|top| labels.contains(&top));
         if changed {
-            self.assistant.runs.push(RunDone {
-                run: plugin_run_id(key),
-                label: outcome.label.clone(),
-                after: self.engine.revision(),
-            });
+            let after = self.engine.revision();
+            for label in labels {
+                self.assistant.runs.push(RunDone {
+                    run: plugin_run_id(key),
+                    label,
+                    after,
+                });
+            }
         }
         let summary = match self.assistant.blocks.get_mut(key) {
             Some(block) => {
@@ -396,7 +403,7 @@ impl App {
                         self.assistant.stop();
                     }
                 }
-                RunAction::UndoRun { key } => self.undo_run(&plugin_run_id(key)),
+                RunAction::UndoRun { key } => self.undo_plugin_run(key),
             }
         }
     }
@@ -498,6 +505,33 @@ impl App {
         self.assistant.notes.push(note);
     }
 
+    /// Undo run on a plugin run's block: each of the run's undo steps,
+    /// newest first, while the design still stands where the run left it.
+    fn undo_plugin_run(&mut self, key: u64) {
+        let id = plugin_run_id(key);
+        let done: Vec<&RunDone> = self.assistant.runs.iter().filter(|d| d.run == id).collect();
+        let labels: Vec<String> = done.iter().map(|d| d.label.clone()).collect();
+        let standing = done.first().is_some_and(|d| self.engine.still_at(d.after));
+        if !standing {
+            self.say(
+                Level::Warning,
+                "The run can't be undone from its block: the design changed since it ran",
+            );
+            return;
+        }
+        for _ in 0..labels.len() {
+            match self.engine.undo_step().map(|s| s.line()) {
+                Some(top) if labels.contains(&top) => self.history(false),
+                _ => break,
+            }
+        }
+        self.assistant.runs.retain(|d| d.run != id);
+        if let Some(block) = self.assistant.blocks.get_mut(key) {
+            block.undo = false;
+            block.note("Undone");
+        }
+    }
+
     /// Undo run on a result card: the run's one undo step, while the
     /// document still stands where the run left it.
     fn undo_run(&mut self, run: &str) {
@@ -520,3 +554,7 @@ impl App {
 #[cfg(test)]
 #[path = "assistant_run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plugin_run_tests.rs"]
+mod plugin_tests;

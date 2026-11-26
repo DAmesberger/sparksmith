@@ -215,3 +215,109 @@ fn a_child_run_is_a_block_inside_its_parents() {
     assert_eq!(block.children[0].line(), "2 pins open");
     assert!(!block.children[0].live);
 }
+
+/// The pins item with its own arrangement in the window: the table beside
+/// the cited page.
+const REVIEW_LARGE: &str = r#"{"format": 1, "name": "review", "title": "Pins",
+    "parts": [{"part": "table", "id": "pins", "at": "/rows", "key": "number",
+        "columns": [{"id": "number", "title": "Number", "kind": "text"},
+                    {"id": "name", "title": "Name", "kind": "text", "editable": true},
+                    {"id": "state", "title": "State", "kind": "state"}]},
+        {"part": "excerpt", "at": "/source"}],
+    "large": [{"part": "row", "parts": [
+        {"part": "table", "id": "pins", "at": "/rows", "key": "number",
+         "columns": [{"id": "number", "title": "Number", "kind": "text"},
+                     {"id": "name", "title": "Name", "kind": "text", "editable": true},
+                     {"id": "state", "title": "State", "kind": "state"}]},
+        {"part": "excerpt", "at": "/source"}]}],
+    "actions": [{"id": "continue", "title": "Continue", "primary": true}]}"#;
+
+/// A block over `rows` with the large pins layout, waiting on item 2.
+fn pictured(rows: &[StepRow]) -> RunBlocks {
+    let mut blocks = RunBlocks::default();
+    let mut block = RunBlock::new("Part design");
+    block.set_layouts(&BTreeMap::from([(
+        "review".to_owned(),
+        REVIEW_LARGE.to_owned(),
+    )]));
+    let key = blocks.add(block);
+    blocks.apply(key, rows);
+    if let Some(block) = blocks.get_mut(key) {
+        block.set_waiting(&[2]);
+    }
+    blocks
+}
+
+/// The block open while it runs, the item larger, and the block folded
+/// once done, in both themes. With `SPARKSMITH_TEXT_PICTURES=<dir>` the
+/// pictures are written there.
+#[test]
+fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
+    use crate::kit::text::tests::{Screen, painted};
+    let mut rows = rows(false);
+    if let Some(Request::Item { data, place, .. }) = rows[1].requests.first_mut() {
+        *data = json!({"rows": [
+            {"number": "1", "name": "VIN", "state": "ok"},
+            {"number": "2", "name": "SW", "state": "check"},
+            {"number": "3", "name": "EN", "state": "open"}],
+            "source": {"page": 3, "reference": "Table 1", "quote": "1 VIN, 2 SW, 3 EN"}})
+        .to_string();
+        *place = "window".into();
+    }
+    let screen = Screen::new(egui::vec2(900.0, 700.0));
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let theme = if dark { "dark" } else { "light" };
+        let mut blocks = pictured(&rows);
+        // Placed in the window, the item opens there.
+        assert_eq!(blocks.larger, Some((1, 2)));
+        let out = screen.run(vec![], |ui| {
+            blocks.show_larger(ui);
+        });
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Back to the chat")),
+            "{texts:?}"
+        );
+        screen.picture(&format!("run-block-larger-{theme}"), &out, 2.0)?;
+        // In the chat it says where it is; back, it is drawn there.
+        blocks.larger = None;
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1));
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        for shown in [
+            "Part design",
+            "waits for you",
+            "Model: pin-table",
+            "Pins",
+            "Continue",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(shown)),
+                "{shown}: {texts:?}"
+            );
+        }
+        screen.picture(&format!("run-block-open-{theme}"), &out, 2.0)?;
+
+        let mut done = rows.clone();
+        done.extend(super::tests::rows(true).into_iter().skip(2));
+        let mut blocks = pictured(&done);
+        blocks.larger = None;
+        if let Some(block) = blocks.get_mut(1) {
+            block.finish(None, true);
+        }
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1));
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("made · 16 pins")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("Undo run")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("Continue")),
+            "folded: {texts:?}"
+        );
+        screen.picture(&format!("run-block-folded-{theme}"), &out, 2.0)?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
