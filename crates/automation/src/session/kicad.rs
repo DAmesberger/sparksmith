@@ -281,6 +281,22 @@ pub(super) struct BuildReply {
     report: Vec<CaseRow>,
     /// The report for people: counts only, no names from the file.
     summary: String,
+    /// How each of the read's parts was made, by its index: what
+    /// `kicad.compare_copper` then holds against the source.
+    parts: Vec<BuiltPart>,
+}
+
+/// One part as the build made it.
+#[derive(Serialize, JsonSchema)]
+struct BuiltPart {
+    part: usize,
+    /// The footprint its first use placed, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    footprint: Option<sparksmith_core::FootprintRef>,
+    /// The generator that made it (`generator/preset`, or the generator
+    /// alone); absent for a part of the source's own lands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generator: Option<String>,
 }
 
 fn cases(report: &sparksmith_kicad::Report) -> Vec<CaseRow> {
@@ -584,6 +600,44 @@ impl Session {
             &choices,
         )
         .map_err(|why| refused("kicad.build", why))?;
+        let inventory = source
+            .inventory()
+            .map_err(|why| refused("kicad.build", why))?;
+        let project = built.engine.project();
+        let made: Vec<BuiltPart> = inventory
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(part, row)| {
+                let instance = row
+                    .uses
+                    .first()
+                    .and_then(|r| project.instance_by_designator(r));
+                let footprint = instance
+                    .and_then(|i| sparksmith_core::instances::resolve(&project.library, i).ok())
+                    .and_then(|r| r.physical)
+                    .map(|p| sparksmith_core::FootprintRef {
+                        id: p.footprint.id,
+                        revision: p.footprint.revision,
+                    });
+                let generator = instance.and_then(|i| {
+                    project
+                        .library
+                        .generated
+                        .iter()
+                        .find(|g| g.root.id == i.component.id)
+                        .map(|g| match &g.from.preset {
+                            Some(preset) => format!("{}/{preset}", g.from.generator),
+                            None => g.from.generator.clone(),
+                        })
+                });
+                BuiltPart {
+                    part,
+                    footprint,
+                    generator,
+                }
+            })
+            .collect();
         self.engine.replace_document(built.engine.to_file())?;
         self.path = None;
         self.disk = None;
@@ -596,6 +650,7 @@ impl Session {
             revision: self.engine.revision(),
             report: cases(&built.report),
             summary: built.report.summary(),
+            parts: made,
         })?)
     }
 }

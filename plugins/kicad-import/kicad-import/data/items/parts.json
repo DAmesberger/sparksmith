@@ -1,0 +1,11 @@
+{"format": 1, "name": "parts", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "parts", "at": "/rows", "key": "part", "columns": [
+    {"id": "part", "title": "Part", "kind": "text"},
+    {"id": "number", "title": "Part number", "kind": "text"},
+    {"id": "footprints", "title": "Footprints", "kind": "number"},
+    {"id": "generator", "title": "Generator", "kind": "text"},
+    {"id": "state", "title": "State", "kind": "state"},
+    {"id": "note", "title": "Note", "kind": "text"}]}],
+ "actions": [{"id": "continue", "title": "Continue", "primary": true}]}

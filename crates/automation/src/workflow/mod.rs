@@ -158,6 +158,10 @@ pub enum Signal {
     Attachment(String),
     /// The person is in this workspace.
     Workspace(String),
+    /// A file whose name ends in `.<extension>` (any case) was dropped or
+    /// attached, or a folder that holds such a file (`kicad_pro`). The
+    /// mapping from names to workflows is this data, not code.
+    Extension(String),
     /// The person acts on an Issues row with this rule code.
     Issue(String),
 }
@@ -242,6 +246,11 @@ pub enum InputType {
     Url,
     /// Pages such as `"1-5, 31, 32"`.
     PageRanges,
+    /// A project of another tool the person dropped or picked: a file whose
+    /// extension is one of `accept` (`kicad_pro`), or a folder holding one.
+    /// The host attaches it to the run's session and gives the plugin its
+    /// title, never its path.
+    Project,
 }
 
 impl InputType {
@@ -257,6 +266,7 @@ impl InputType {
             Self::Files => "files",
             Self::Url => "url",
             Self::PageRanges => "page_ranges",
+            Self::Project => "project",
         }
     }
 
@@ -676,6 +686,10 @@ impl Workflow {
                 Signal::Attachment(media) if !valid_media_type(media) => out.push(problem(
                     at,
                     format!("{media:?} is not a media type such as application/pdf"),
+                )),
+                Signal::Extension(extension) if !valid_extension(extension) => out.push(problem(
+                    at,
+                    format!("{extension:?}: an extension of 1–16 characters a–z, 0–9 or '_', without its dot"),
                 )),
                 Signal::Workspace(name) | Signal::Issue(name) if !valid_id(name, true) => {
                     out.push(problem(
@@ -1344,7 +1358,12 @@ impl Input {
         };
         use InputType as T;
         only("multiline", self.multiline, &[T::Text], out);
-        only("accept", !self.accept.is_empty(), &[T::Files], out);
+        only(
+            "accept",
+            !self.accept.is_empty(),
+            &[T::Files, T::Project],
+            out,
+        );
         only("options", !self.options.is_empty(), &[T::Enum], out);
         only("multiple", self.multiple, &[T::Enum, T::EnumFrom], out);
         only("from", self.from.is_some(), &[T::EnumFrom], out);
@@ -1423,6 +1442,22 @@ impl Input {
                         out.push(problem(
                             format!("{at}/accept/{k}"),
                             format!("{media:?} is not a media type such as application/pdf"),
+                        ));
+                    }
+                }
+            }
+            T::Project => {
+                if self.accept.is_empty() {
+                    out.push(problem(
+                        format!("{at}/accept"),
+                        "name the file extensions taken, such as kicad_pro",
+                    ));
+                }
+                for (k, extension) in self.accept.iter().enumerate() {
+                    if !valid_extension(extension) {
+                        out.push(problem(
+                            format!("{at}/accept/{k}"),
+                            format!("{extension:?}: an extension of 1–16 characters a–z, 0–9 or '_', without its dot"),
                         ));
                     }
                 }
@@ -1548,6 +1583,10 @@ impl Input {
                 }
                 Ok(())
             }
+            T::Project => match value.as_str() {
+                Some(path) if !path.is_empty() => Ok(()),
+                _ => Err("give the project's path as text".into()),
+            },
             T::Url => {
                 let url = value.as_str().ok_or("give a URL as text")?;
                 if !url.starts_with("https://") || url.len() > 2048 {
@@ -1640,6 +1679,15 @@ fn bounds(n: f64, min: &Option<Number>, max: &Option<Number>) -> Result<(), Stri
 
 fn number(bound: &Option<Number>) -> Option<f64> {
     bound.as_ref().and_then(Number::as_f64)
+}
+
+/// A file extension as a signal or a project input names it: 1 to 16
+/// characters a–z, 0–9 or `_`, without its dot.
+fn valid_extension(extension: &str) -> bool {
+    (1..=16).contains(&extension.len())
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn fits_integer(ty: InputType) -> bool {

@@ -1,0 +1,31 @@
+[package]
+name = "sparksmith-gen-kicad-import"
+description = "The KiCad-import plugin: a dropped KiCad project as real parts and a board, each part made by a generator and held to the source's copper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# cdylib: the plugin's module (built by `cargo xtask generators check`,
+# committed in the plugin's bundle); rlib: its unit tests.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# As a generator crate: unsafe_code denied, not forbidden, for the
+# exported symbol names (`#[unsafe(no_mangle)]`).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+
+[dependencies]
+# The SDK's harness-plugin exports, with the step wire, the canonical codec
+# and serde through it; the module's allocator and panic handler.
+sparksmith-generator-sdk = { workspace = true, features = ["step"] }
