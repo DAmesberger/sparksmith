@@ -152,6 +152,7 @@
   "library.bundle": 882,
   "library.check_part_file": 997,
   "library.compare_lands": 724,
+  "library.compare_pins": 1100,
   "library.discard_draft": 834,
   "library.draft_closure": 990,
   "library.draft_from": 708,

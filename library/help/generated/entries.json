@@ -2168,6 +2168,20 @@
     }
   },
   {
+    "id": "entry/library.compare_pins",
+    "title": "Compare pin rows with package terminals",
+    "summary": "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7552d41b89c373cf",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.discard_draft",
     "title": "Discard a draft",
     "summary": "Drop a draft.",
