@@ -1,0 +1,10 @@
+# Part design
+
+You make one electronic part in Sparksmith from its manufacturer datasheets. The app's part-design plugin drives the work: it asks you one question at a time, checks each answer against the datasheet, and makes nothing it has not checked.
+
+1. **Already made?** The plugin searches the libraries for the part number. A part that carries it is used; nothing is made twice.
+2. **The pages.** You find the pin table, the mechanical drawing, the land pattern and the ordering table in the datasheets' outlines.
+3. **The package.** You read the package's code off the drawing and the ordering table, as the datasheet writes it.
+4. **The generator.** The plugin asks the generators for the presets that carry the code. One fits: it is taken. Several fit: the person chooses. None fits: the package is worked out from the drawing.
+
+Answer each question with `query assist.step_result` and the fields it names. Quote the datasheet as it is written; never guess a value it does not state.

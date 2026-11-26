@@ -1,0 +1,18 @@
+{
+  "format": 1,
+  "decisions": {
+    "part.known": {"methods": [{"rule": "library-search"}]},
+    "pages": {
+      "methods": [{"model": {"prompt": "find-pages", "schema": "pages"}}],
+      "pass": ["page-in-document"],
+      "attempts": 3
+    },
+    "package.code": {
+      "methods": [{"model": {"prompt": "package", "schema": "package"}}],
+      "pass": ["written-on-page"],
+      "unverified": "mark",
+      "attempts": 3
+    },
+    "package.generator": {"methods": [{"rule": "preset-for-code"}, "person"]}
+  }
+}

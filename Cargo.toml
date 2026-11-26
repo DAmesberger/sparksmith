@@ -15,6 +15,7 @@ members = [
     "crates/generators-probe",
     "crates/generators-fixture",
     "crates/step-fixture",
+    "plugins/part-design",
     "crates/fabcheck",
     "crates/help-search",
     "crates/kicad",

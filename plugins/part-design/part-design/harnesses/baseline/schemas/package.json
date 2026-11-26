@@ -1,0 +1,7 @@
+{
+  "help": "The package of the part number.",
+  "fields": {
+    "code": {"type": "text", "help": "The package's code as the datasheet writes it"},
+    "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included"}
+  }
+}

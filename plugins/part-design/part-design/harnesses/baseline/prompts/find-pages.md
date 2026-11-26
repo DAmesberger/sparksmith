@@ -1,0 +1,14 @@
+The part is {{part}}. Below are the outlines of its datasheets: each page by its first lines.
+
+Find the pages that hold:
+- the pin table (the pin numbers with their names and functions),
+- the mechanical drawing of the package,
+- the recommended land pattern, when the datasheet has one,
+- the ordering table (the orderable part numbers with their packages), when it has one.
+
+Give page numbers as the outline numbers them, and the document's title exactly as its outline is headed. Leave out a page the datasheet does not have.
+
+{{note}}
+
+Answer with query assist.step_result {"step": "{{step}}", "result": {…}} and these fields:
+{{fields}}

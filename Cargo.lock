@@ -7585,6 +7585,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-part-design"
+version = "0.1.0"
+dependencies = [
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-power-inductor"
 version = "0.1.0"
 dependencies = [
