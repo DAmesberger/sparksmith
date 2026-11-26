@@ -108,6 +108,9 @@ impl App {
                     }
                 }
                 CardAction::JustChat { card } => {
+                    // The card is gone: the keyboard goes back to the composer,
+                    // never on to the canvas.
+                    ctx.memory_mut(|m| m.request_focus(crate::assistant::Assistant::composer_id()));
                     if let Some(WorkflowEvent::Offered { title, .. }) =
                         self.workflow_cards.offered_event(&card, OfferedBy::Person)
                     {

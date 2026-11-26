@@ -84,12 +84,19 @@ impl<'a> BackingPopup<'a> {
         self.0.get_expected_size()
     }
     pub fn show<R>(self, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<R>> {
-        let slot =
-            self.0.is_open().then(|| BackingSlot::reserve(self.0.ctx(), egui::LayerId::new(egui::Order::Foreground, self.0.get_id()))).flatten();
-        self.0.show(|ui| match slot {
+        let open = self.0.is_open();
+        let ctx = self.0.ctx().clone();
+        let slot = open.then(|| BackingSlot::reserve(&ctx, egui::LayerId::new(egui::Order::Foreground, self.0.get_id()))).flatten();
+        let shown = self.0.show(|ui| match slot {
             Some(slot) => slot.body(ui, body),
             None => body(ui),
-        })
+        });
+        // Esc closes the open popup and goes no further: the card or panel
+        // around it must not take the same key (the innermost thing first).
+        if open {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
+        shown
     }
 }
 
