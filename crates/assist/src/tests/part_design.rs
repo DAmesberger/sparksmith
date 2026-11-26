@@ -242,6 +242,15 @@ fn package_at(id: &str, code: &str, pitch: &str) -> Value {
     )
 }
 
+/// The package as the model read it: its code, terminals and lead pitch.
+fn package_shape(id: &str, code: &str, terminals: u32, pitch: &str) -> Value {
+    says(
+        id,
+        "package",
+        json!({"code": code, "terminals": terminals, "pitch": pitch}),
+    )
+}
+
 /// The values the model read off the drawing: none beyond the preset's,
 /// and what the land pattern states, here six lands at this pitch (mm).
 fn values(id: &str, pitch: f64) -> Value {
@@ -402,6 +411,29 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
     Ok(())
 }
 
+/// A code no preset names, on a shape a generator makes (six leads on a
+/// 0.95 mm pitch): the generator is found by the shape, not the name.
+#[test]
+fn an_unnamed_code_on_a_known_shape_finds_its_generator_by_the_shape() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "XQ-77")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), package("a2", "XQ-77"), values("a3", 0.95)],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(result["path"], "generator", "{result}");
+    assert_eq!(result["generator"], "tabbed", "{result}");
+    assert_eq!(result["lands"], "match", "{result}");
+    Ok(())
+}
+
+/// A code no preset names decides nothing by itself (library.match_generators):
+/// the shape does. Seven leads on a 1.1 mm pitch is a shape no generator
+/// makes, so the package is worked out from scratch.
 #[test]
 fn a_package_no_generator_knows_is_worked_out_from_scratch() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -409,7 +441,7 @@ fn a_package_no_generator_knows_is_worked_out_from_scratch() -> Fallible {
     let ran = run(
         datasheet(&dir, "XQ-77")?,
         "Exemplar EXR-6DBVR",
-        vec![pages("a1", 2), package("a2", "XQ-77")],
+        vec![pages("a1", 2), package_shape("a2", "XQ-77", 7, "1.1mm")],
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;

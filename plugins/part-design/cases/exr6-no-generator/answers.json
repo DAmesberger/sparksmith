@@ -12,8 +12,8 @@
     "step": "package",
     "result": {
       "code": "XQ-77",
-      "terminals": 6,
-      "pitch": "0.95mm"
+      "terminals": 7,
+      "pitch": "1.1mm"
     }
   }
 ]
