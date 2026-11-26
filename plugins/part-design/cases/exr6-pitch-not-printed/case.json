@@ -1,5 +1,5 @@
 {
-  "id": "exr6-wrong-pitch-first",
+  "id": "exr6-pitch-not-printed",
   "split": "dev",
   "inputs": {
     "datasheets": [
@@ -8,11 +8,6 @@
     "part": "Exemplar EXR-6DBVR"
   },
   "truth": [
-    {
-      "decision": "package/lands",
-      "value": "keep",
-      "source": "the drawing states the 0.95 mm pitch the generated lands have, page 2 (the case is made up: its datasheet is the text in pages.json)"
-    },
     {
       "decision": "package/code",
       "value": "SOT-23-6",

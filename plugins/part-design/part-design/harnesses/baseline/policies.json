@@ -16,7 +16,7 @@
     "package.generator": {"methods": [{"check": "library.match_generators"}, "person"]},
     "package.values": {
       "methods": [{"model": {"prompt": "package-values", "schema": "package-values"}}],
-      "pass": ["generator-accepts", "lands-match-drawing"],
+      "pass": ["generator-accepts", "stated-on-page", "lands-match-drawing"],
       "unverified": "ask",
       "attempts": 3
     },
