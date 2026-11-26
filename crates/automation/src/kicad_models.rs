@@ -25,6 +25,8 @@ pub(crate) struct Models<'a> {
     /// Each project reference's resolved source ("path (sha256 …)"), or why
     /// it did not resolve.
     sources: BTreeMap<String, Result<String, String>>,
+    /// How a build's caller chose to make parts, by part index.
+    choices: crate::kicad_import::Choices,
 }
 impl<'a> Models<'a> {
     /// The parts of the project at `root`, made by the generator workers
@@ -32,15 +34,23 @@ impl<'a> Models<'a> {
     /// for it cancels it.
     pub(crate) fn new(
         root: &Path,
-        runtime: crate::kicad_import::Runtime,
+        runtime: std::sync::Arc<
+            dyn sparksmith_core::library::generated::GeneratorRuntime + Send + Sync,
+        >,
         presets: &'a mut presets::Presets,
     ) -> Result<Self, String> {
-        presets.start_import(runtime());
+        presets.start_import(runtime);
         Ok(Self {
             files: ProjectModels::new(root).map_err(|e| e.to_string())?,
             presets,
             sources: BTreeMap::new(),
+            choices: Default::default(),
         })
+    }
+    /// These models making each part as `choices` say.
+    pub(crate) fn with_choices(mut self, choices: crate::kicad_import::Choices) -> Self {
+        self.choices = choices;
+        self
     }
     /// The project file a reference names, for the report only; its bytes
     /// are hashed and dropped, never inspected or packed.
@@ -105,6 +115,20 @@ impl Provider for Models<'_> {
         }
         let note = notes.join("; ");
         check_cancelled()?;
+        let only = match self.choices.get(&request.part) {
+            Some(crate::kicad_import::Choice::SourceLands) => {
+                return Ok(Outcome {
+                    made: Made::Source {
+                        case: Case::SourcePart,
+                        reason: format!("{note}; the source's own lands, as chosen"),
+                        placeholder: Some(Placeholder::ChosenSourceLands),
+                    },
+                    contradiction: None,
+                });
+            }
+            Some(crate::kicad_import::Choice::Preset(name)) => Some(name.as_str()),
+            Some(crate::kicad_import::Choice::Auto) | None => None,
+        };
         let identified = self
             .presets
             .identify(
@@ -113,6 +137,7 @@ impl Provider for Models<'_> {
                 request.prefix,
                 request.facts,
                 request.mpn,
+                only,
             )
             .map_err(|error| format!("{note}; presets unavailable: {error}"))?;
         let contradiction = request
@@ -169,6 +194,119 @@ impl Provider for Models<'_> {
     }
 }
 
+/// How a footprint's copper compares with a source footprint's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Comparison {
+    /// Every pad paired, at the same place (within a nanometre), with the
+    /// same shape, kind, hole and turn.
+    pub(crate) identical: bool,
+    /// What differs, a sentence each.
+    pub(crate) differences: Vec<String>,
+}
+
+/// A centre or an outline within this of the source's is the same place, nm.
+const SAME_PLACE_NM: f64 = 1.0;
+/// The chord tolerance the compared outlines are flattened at, mm (their
+/// vertices lie on the true outline, which is what is compared).
+const OUTLINE_TOLERANCE_MM: f64 = 0.001;
+
+/// `footprint`'s pads against `source`'s: paired land by land (the pairing
+/// package matching uses) in the frame that fits them best, then compared
+/// pad by pad.
+pub(crate) fn compare_copper(footprint: &[Pad], source: &[Pad]) -> Comparison {
+    let theirs = lands::Lands::new(source, |_| None);
+    let ours = lands::Lands::new(footprint, |_| None);
+    let Some(fit) = lands::fit(&theirs, &ours, f64::MAX) else {
+        return Comparison {
+            identical: false,
+            differences: vec!["the footprint's lands do not pair with the source's".to_owned()],
+        };
+    };
+    let frame = fit.placement.transform();
+    // The frame is rigid: its inverse is its turn's transpose about its origin.
+    let origin = frame.apply([0.0; 3]);
+    let (ex, ey) = (
+        frame.apply_vector([1.0, 0.0, 0.0]),
+        frame.apply_vector([0.0, 1.0, 0.0]),
+    );
+    let into_ours = |p: [f64; 2]| {
+        let d = [p[0] - origin[0], p[1] - origin[1]];
+        [d[0] * ex[0] + d[1] * ex[1], d[0] * ey[0] + d[1] * ey[1]]
+    };
+    let into_source = |p: [f64; 2]| {
+        let q = frame.apply([p[0], p[1], 0.0]);
+        [q[0], q[1]]
+    };
+    let outline = |pad: &Pad| {
+        pad.shape
+            .outline(sparksmith_core::library::PAD_ARC_TOLERANCE_MM)
+            .transformed(&pad.frame())
+    };
+    // Every vertex of each outline on the other's boundary, within a
+    // nanometre: the same copper, however each is turned or drawn.
+    let on = |shape: &sparksmith_core::geometry::Shape, points: &[[f64; 2]]| {
+        points
+            .iter()
+            .all(|p| shape.distance(*p, false).abs() <= SAME_PLACE_NM / 1e6)
+    };
+    let mut differences = Vec::new();
+    let mut paired_source = std::collections::BTreeSet::new();
+    let mut paired_ours = std::collections::BTreeSet::new();
+    for &(s, o) in &fit.pads {
+        let (Some(sp), Some(op)) = (source.get(s), footprint.get(o)) else {
+            continue;
+        };
+        paired_source.insert(s);
+        paired_ours.insert(o);
+        let [x, y] = op.position.to_mm_f64();
+        let at = frame.apply([x, y, 0.0]);
+        let [sx, sy] = sp.position.to_mm_f64();
+        let off_nm = (at[0] - sx).hypot(at[1] - sy) * 1e6;
+        let name = if sp.number.is_empty() {
+            "an unnumbered pad".to_owned()
+        } else {
+            format!("pad {}", sp.number)
+        };
+        if off_nm > SAME_PLACE_NM {
+            differences.push(format!(
+                "{name} is {:.6} mm from the source's",
+                off_nm / 1e6
+            ));
+        }
+        let (ours, theirs) = (outline(op), outline(sp));
+        let flat = |s: &sparksmith_core::geometry::Shape| s.flatten(OUTLINE_TOLERANCE_MM);
+        let ours_there: Vec<[f64; 2]> = flat(&ours).into_iter().map(into_source).collect();
+        let theirs_here: Vec<[f64; 2]> = flat(&theirs).into_iter().map(into_ours).collect();
+        if !on(&theirs, &ours_there) || !on(&ours, &theirs_here) {
+            differences.push(format!("{name} has another outline (shape, size or turn)"));
+        }
+        if op.kind != sp.kind || op.hole != sp.hole {
+            differences.push(format!("{name} has another kind or hole"));
+        }
+    }
+    for (k, pad) in source.iter().enumerate() {
+        if !paired_source.contains(&k)
+            && !matches!(pad.kind, sparksmith_core::library::PadKind::NonPlatedHole)
+        {
+            differences.push(format!(
+                "source pad {} has no pad of the footprint",
+                pad.number
+            ));
+        }
+    }
+    for (k, pad) in footprint.iter().enumerate() {
+        if !paired_ours.contains(&k)
+            && !matches!(pad.kind, sparksmith_core::library::PadKind::NonPlatedHole)
+        {
+            differences.push(format!("footprint pad {} is not in the source", pad.number));
+        }
+    }
+    Comparison {
+        identical: differences.is_empty(),
+        differences,
+    }
+}
+
 /// Refused once whoever waits for the import cancelled it.
 fn check_cancelled() -> Result<(), String> {
     if sparksmith_generators::cancel::requested() {
@@ -179,4 +317,4 @@ fn check_cancelled() -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -22,7 +22,7 @@ fn reference(path: &str) -> Reference {
 }
 
 /// A board of `footprints` (KiCad text) on two layers with nets A–D.
-fn board(name: &str, footprints: &str) -> String {
+pub(crate) fn board(name: &str, footprints: &str) -> String {
     format!(
         r#"(kicad_pcb (version 20240108) (generator "{name}")
         (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
@@ -41,7 +41,13 @@ fn import(dir: &Path, name: &str, text: &str) -> Result<crate::kicad_import::Kic
 /// A six-lead SOT land pattern written as KiCad stores it (y down): pins
 /// 1–3 along +y, 4–6 along −y. A back-side footprint's pads are stored as
 /// seen from the top; every pad's angle includes the footprint's.
-fn sot_footprint(name: &str, at: [f64; 2], angle: f64, back: bool, extra: &str) -> String {
+pub(crate) fn sot_footprint(
+    name: &str,
+    at: [f64; 2],
+    angle: f64,
+    back: bool,
+    extra: &str,
+) -> String {
     let flip = if back { -1.0 } else { 1.0 };
     let (cu, paste, mask) = if back {
         ("B.Cu", "B.Paste", "B.Mask")
@@ -72,7 +78,7 @@ fn sot_footprint(name: &str, at: [f64; 2], angle: f64, back: bool, extra: &str) 
 }
 
 /// Two chip lands 1.5 mm apart (a 0603 chip's), with `value`.
-fn chip_footprint(name: &str, x: f64, value: &str) -> String {
+pub(crate) fn chip_footprint(name: &str, x: f64, value: &str) -> String {
     format!(
         r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
         (property "Reference" "{name}") (property "Value" "{value}")
@@ -646,7 +652,7 @@ fn library_references_stay_unresolved_and_a_cancelled_import_refuses() -> Fallib
     let mut presets = presets::Presets::default();
     let mut models = Models::new(
         dir.path(),
-        crate::session::generators::fixture_runtime,
+        crate::session::generators::fixture_runtime(),
         &mut presets,
     )?;
     let mut engine = Engine::demo()?;
@@ -655,6 +661,7 @@ fn library_references_stay_unresolved_and_a_cancelled_import_refuses() -> Fallib
     let outcome = models.part(
         &mut engine,
         &PartRequest {
+            part: 0,
             pads: &[],
             prefix: "U",
             models: &refs,
@@ -672,6 +679,7 @@ fn library_references_stay_unresolved_and_a_cancelled_import_refuses() -> Fallib
     let request = PartRequest {
         models: &own,
         ..PartRequest {
+            part: 0,
             pads: &[],
             prefix: "U",
             models: &refs,
@@ -946,7 +954,11 @@ const POWER_LIB: &str = r#"(symbol "Original:Power" (power) (in_bom yes) (on_boa
 
 /// A KiCad schematic of `items` with the six-pin symbol at each place
 /// and a power symbol of each value at each point.
-fn six_schematic(places: &[(&str, [f64; 2])], power: &[(&str, [f64; 2])], items: &str) -> String {
+pub(crate) fn six_schematic(
+    places: &[(&str, [f64; 2])],
+    power: &[(&str, [f64; 2])],
+    items: &str,
+) -> String {
     let symbol = |lib: &str, reference: &str, value: &str, at: [f64; 2]| {
         format!(
             r#"(symbol (lib_id "{lib}") (at {} {} 0) (unit 1)
@@ -973,14 +985,14 @@ fn six_schematic(places: &[(&str, [f64; 2])], power: &[(&str, [f64; 2])], items:
     )
 }
 
-fn global_label(name: &str, at: [f64; 2]) -> String {
+pub(crate) fn global_label(name: &str, at: [f64; 2]) -> String {
     format!(
         r#"(global_label "{name}" (shape input) (at {} {} 180))"#,
         at[0], at[1]
     )
 }
 
-fn wires(points: &[[f64; 2]]) -> String {
+pub(crate) fn wires(points: &[[f64; 2]]) -> String {
     points
         .windows(2)
         .map(|w| {

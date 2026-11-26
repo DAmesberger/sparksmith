@@ -58,7 +58,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "generators",
-        (4, 0),
+        (4, 1),
         "Generators",
         "Generator modules and the parts they make.",
     ),
@@ -97,6 +97,12 @@ pub const MODULES: &[ModuleDecl] = &[
         (2, 0),
         "View",
         "What the window shows: workspace, sheet, 2D or 3D, and the selection.",
+    ),
+    module_at(
+        "kicad",
+        (1, 0),
+        "KiCad",
+        "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
     ),
 ];
 

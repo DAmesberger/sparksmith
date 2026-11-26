@@ -180,6 +180,9 @@ pub fn no_body(footprint: &crate::board::Footprint, board_nets: bool) -> Option<
 
 /// One source footprint, as the host is asked to make its part.
 pub struct PartRequest<'a> {
+    /// Which distinct part it is: its index among the parts an inventory
+    /// lists ([`crate::inventory::Inventory::parts`]).
+    pub part: usize,
     /// Its pads in the footprint's frame, numbered, each landing its
     /// source terminal.
     pub pads: &'a [Pad],

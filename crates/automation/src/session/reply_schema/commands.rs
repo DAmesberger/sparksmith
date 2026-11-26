@@ -315,6 +315,10 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             );
             r
         }
+        KicadRead => cx.typed::<super::super::kicad::ReadReply>(),
+        MatchGenerators => cx.typed::<super::super::kicad::MatchReply>(),
+        KicadCompare => cx.typed::<super::super::kicad::CompareReply>(),
+        KicadBuild => cx.typed::<super::super::kicad::BuildReply>(),
         DocumentText => assistant::document_text(cx),
         DocumentPage => assistant::document_page(cx),
         PinoutEdit => assistant::pinout_edit(cx),
