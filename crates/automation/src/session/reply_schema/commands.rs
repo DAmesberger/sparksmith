@@ -319,6 +319,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         MatchGenerators => cx.typed::<super::super::kicad::MatchReply>(),
         KicadCompare => cx.typed::<super::super::kicad::CompareReply>(),
         CompareLands => cx.typed::<sparksmith_core::library::lands::LandsCompared>(),
+        ComparePins => cx.typed::<sparksmith_core::library::pinout::numbers::NumbersCompared>(),
         ValueOnPage => cx.typed::<super::super::verify::ValueOnPageReply>(),
         KicadBuild => cx.typed::<super::super::kicad::BuildReply>(),
         DocumentText => assistant::document_text(cx),

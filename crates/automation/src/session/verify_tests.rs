@@ -368,3 +368,173 @@ fn a_page_with_no_text_is_unverified_not_wrong() -> Fallible {
     assert_eq!(found["result"]["words"], "page 1 prints it", "{found}");
     Ok(())
 }
+
+/// The package terminals of a generated QFN-16, in the package's order,
+/// read straight from the library: what the pin rows must number.
+fn qfn_terminals(session: &mut Session) -> Fallible<(PackageRef, Vec<String>)> {
+    qfn(session)?;
+    let lib = &session.engine().project().library;
+    let package = lib.generated.last().ok_or("a recipe")?.refs()?.package;
+    let designations = lib
+        .package(package)
+        .ok_or("the package")?
+        .definition
+        .terminals
+        .iter()
+        .map(|t| t.designation.clone())
+        .collect();
+    Ok((package, designations))
+}
+
+/// An original pinout document numbering `numbers` (row key, number) in
+/// one variant, every row a plain digital input.
+fn pinout(numbers: &[(&str, &str)]) -> Value {
+    let pins: Vec<Value> = numbers
+        .iter()
+        .map(|(row, number)| {
+            json!({"row": row, "number": {"QFN-16": number}, "name": format!("P{row}"),
+                "class": "electrical",
+                "functions": [{"label": "in", "direction": "input", "signal": "digital"}]})
+        })
+        .collect();
+    json!({
+        "format": 1,
+        "device": {"name": "Original sensor", "reference": {"title": "Original sensor sheet"}},
+        "variants": [{"name": "QFN-16", "terminal_count": numbers.len()}],
+        "pins": pins,
+    })
+}
+
+#[test]
+fn pin_rows_are_held_to_the_package_terminals_by_number() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let (package, terminals) = qfn_terminals(&mut session)?;
+    assert!(terminals.len() >= 16, "{terminals:?}");
+    let keys: Vec<String> = (1..=terminals.len()).map(|k| format!("r{k}")).collect();
+    let all: Vec<(&str, &str)> = keys
+        .iter()
+        .zip(&terminals)
+        .map(|(k, n)| (k.as_str(), n.as_str()))
+        .collect();
+    let held = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"document": pinout(&all), "package": {"revision": package}}),
+    );
+    assert_eq!(held["result"]["ok"], true, "{held}");
+    assert_eq!(held["result"]["terminals"], terminals.len());
+    // Made faults: the last terminal's row left out, the first terminal
+    // given twice, and a number the package has not.
+    let mut wrong = all[..all.len() - 1].to_vec();
+    wrong[1].1 = terminals[0].as_str();
+    wrong.push(("r99", "99"));
+    let told = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"document": pinout(&wrong), "package": {"revision": package}}),
+    );
+    let result = &told["result"];
+    assert_eq!(result["ok"], false, "{told}");
+    let last = terminals.last().ok_or("a terminal")?;
+    assert_eq!(result["missing"], json!([terminals[1], last]), "{told}");
+    assert_eq!(
+        result["extra"],
+        json!([{"number": "99", "rows": ["r99"]}]),
+        "{told}"
+    );
+    assert_eq!(
+        result["duplicated"],
+        json!([{"number": terminals[0], "rows": ["r1", "r2"]}]),
+        "{told}"
+    );
+    let words: Vec<&str> = result["words"]
+        .as_array()
+        .ok_or("words")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        words.contains(&"Number 99 (row ‘r99’) is not a terminal of the package."),
+        "{words:?}"
+    );
+    // The working document is read when none is given.
+    let edit = call(
+        &mut session,
+        "assist.pinout_edit",
+        pinout(&wrong)
+            .as_object()
+            .map(|m| {
+                let mut m = m.clone();
+                m.insert("new".into(), json!(true));
+                Value::Object(m)
+            })
+            .ok_or("an object")?,
+    );
+    assert_eq!(edit["ok"], true, "{edit}");
+    let working = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"package": {"revision": package}}),
+    );
+    assert_eq!(working["result"]["missing"], result["missing"], "{working}");
+    // An unknown variant is refused, naming the ones there are.
+    let unknown = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"package": {"revision": package}, "variant": "SOIC-8"}),
+    );
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    Ok(())
+}
+
+/// Two pins whose defaults both take SPI1's SCK role, whose capacity the
+/// document states.
+fn two_on_one_role(capacity: u16) -> Value {
+    let row = |row: &str, number: &str| {
+        json!({"row": row, "number": {"QFN-4": number}, "name": format!("P{row}"),
+        "class": "electrical", "default": "sck",
+        "functions": [
+            {"label": "gpio", "direction": "input", "signal": "digital"},
+            {"label": "sck", "direction": "output", "signal": "digital",
+             "drive": "push_pull", "peripheral": "SPI1", "role": "SCK"}
+        ]})
+    };
+    json!({
+        "format": 1,
+        "device": {"name": "Original bridge", "reference": {"title": "Original bridge sheet"}},
+        "variants": [{"name": "QFN-4", "terminal_count": 2}],
+        "peripherals": [{"label": "SPI1", "kind": "spi",
+            "roles": [{"label": "SCK", "signal": "SCK", "capacity": capacity}]}],
+        "pins": [row("a", "1"), row("b", "2")],
+    })
+}
+
+/// Role capacity needs no entry of its own: the preview's default
+/// resolution refuses a second pin on a single-signal role.
+#[test]
+fn a_second_pin_on_a_single_signal_role_is_refused_by_the_preview() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let preview = |session: &mut Session, capacity: u16| {
+        call(
+            session,
+            "assist.pinout_preview",
+            json!({"target": {"target": "new", "name": "Bridge"},
+                "document": two_on_one_role(capacity)}),
+        )
+    };
+    let single = preview(&mut session, 1);
+    let text = single.to_string();
+    assert!(text.contains("function.default_conflict"), "{single}");
+    assert!(
+        text.contains("has capacity 1 but 2 active functions take it"),
+        "{single}"
+    );
+    // A capacity set to the number of pads lets both through: the fault a
+    // plugin's made case finds.
+    let wide = preview(&mut session, 3);
+    assert!(
+        !wide.to_string().contains("function.default_conflict"),
+        "{wide}"
+    );
+    Ok(())
+}

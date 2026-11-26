@@ -518,6 +518,17 @@ impl Session {
         Ok(format!("{HANDLE_PREFIX}{}", self.assist.working.len() + 1))
     }
 
+    /// The working pinout document `handle` names, or the only one open.
+    pub(super) fn working_document(&self, handle: Option<&str>) -> Result<Map<String, Value>> {
+        let handle = self.working_handle(handle, false, false)?;
+        Ok(self
+            .assist
+            .working
+            .get(&handle)
+            .map(|w| w.pinout.clone())
+            .unwrap_or_default())
+    }
+
     fn open_handles(&self) -> String {
         let open: Vec<&str> = self.assist.working.keys().map(String::as_str).collect();
         if open.is_empty() {

@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::library::Definition;
 use sparksmith_core::library::lands::{self, StatedLands};
-use sparksmith_core::{DefinitionId, FootprintRef};
+use sparksmith_core::library::pinout::{
+    MAX_PINOUT_PINS, MAX_PINOUT_VARIANTS, MAX_ROW_NUMBERS, PinNumbers, PinoutDocument, numbers,
+};
+use sparksmith_core::{DefinitionId, FootprintRef, PackageRef};
+use std::collections::BTreeMap;
 
 /// The longest document title or value text, bytes.
 const MAX_NAME: usize = 256;
@@ -335,7 +339,136 @@ fn holds(hits: &[Hit], unit: Option<&str>, unit_on_page: bool) -> bool {
     }
 }
 
+/// A package to check: a draft, or a published revision.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum PackageTarget {
+    Draft(DefinitionId),
+    Revision(PackageRef),
+}
+
+/// `library.compare_pins`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ComparePinsParams {
+    /// The pinout to check; left out, the working pinout document
+    /// (`assist.pinout_edit`) that `handle` names, or the only one open.
+    #[serde(default)]
+    pub document: Option<PinoutDocument>,
+    #[serde(default)]
+    pub handle: Option<String>,
+    pub package: PackageTarget,
+    /// The document's package variant to compare; may be left out when it
+    /// has one.
+    #[serde(default)]
+    pub variant: Option<String>,
+}
+
+/// What `library.compare_pins` reads of a pinout, so a working document
+/// still being filled is read as far as it goes.
+#[derive(Deserialize)]
+struct Numbered {
+    #[serde(default)]
+    variants: Vec<NumberedVariant>,
+    #[serde(default)]
+    pins: Vec<NumberedPin>,
+}
+
+#[derive(Deserialize)]
+struct NumberedVariant {
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct NumberedPin {
+    row: String,
+    #[serde(default)]
+    number: BTreeMap<String, PinNumbers>,
+}
+
 impl Session {
+    /// `library.compare_pins`.
+    pub(super) fn compare_pins(&mut self, params: ComparePinsParams) -> Result<Value> {
+        let code = "library.compare_pins";
+        let given = match (params.document, params.handle.as_deref()) {
+            (Some(_), Some(_)) => {
+                return Err(refused(code, "give document or handle, not both".into()));
+            }
+            (Some(document), None) => serde_json::to_value(document)?,
+            (None, handle) => Value::Object(self.working_document(handle)?),
+        };
+        let document: Numbered = serde_json::from_value(given).map_err(|why| {
+            refused(
+                code,
+                format!("the pinout's variants and pin rows do not read: {why}"),
+            )
+        })?;
+        if document.pins.len() > MAX_PINOUT_PINS
+            || document.variants.len() > MAX_PINOUT_VARIANTS
+            || document
+                .pins
+                .iter()
+                .any(|p| p.number.values().any(|n| n.len() > MAX_ROW_NUMBERS))
+        {
+            return Err(refused(
+                code,
+                format!(
+                    "a pinout lists at most {MAX_PINOUT_PINS} pins and {MAX_PINOUT_VARIANTS} \
+                     variants, each row at most {MAX_ROW_NUMBERS} numbers a variant"
+                ),
+            ));
+        }
+        let names: Vec<&str> = document.variants.iter().map(|v| v.name.as_str()).collect();
+        let variant = match (params.variant.as_deref(), names.as_slice()) {
+            (Some(asked), _) if names.contains(&asked) => asked.to_owned(),
+            (Some(asked), _) => {
+                return Err(refused(
+                    code,
+                    format!(
+                        "the pinout has no variant {asked}; it has: {}",
+                        names.join(", ")
+                    ),
+                ));
+            }
+            (None, [only]) => (*only).to_owned(),
+            (None, []) => return Err(refused(code, "the pinout names no variant yet".into())),
+            (None, _) => {
+                return Err(refused(
+                    code,
+                    format!("give variant, one of: {}", names.join(", ")),
+                ));
+            }
+        };
+        let package = match params.package {
+            PackageTarget::Draft(id) => match self.engine.drafts().get(id).map(|d| &d.definition) {
+                Some(Definition::Package(p)) => p.clone(),
+                Some(_) => {
+                    return Err(refused(code, format!("draft {} is not a package", id.0)));
+                }
+                None => return Err(refused(code, format!("no draft {}", id.0))),
+            },
+            PackageTarget::Revision(r) => self
+                .engine
+                .project()
+                .library
+                .package(r)
+                .map(|p| p.definition.clone())
+                .ok_or_else(|| {
+                    refused(
+                        code,
+                        "no such package revision in this project's library".into(),
+                    )
+                })?,
+        };
+        let rows = document
+            .pins
+            .iter()
+            .map(|p| (p.row.as_str(), p.number.get(&variant)));
+        Ok(serde_json::to_value(numbers::compare(
+            &variant, rows, &package,
+        ))?)
+    }
+
     /// `library.compare_lands`.
     pub(super) fn compare_lands(&mut self, params: CompareLandsParams) -> Result<Value> {
         let footprint = match params.footprint {

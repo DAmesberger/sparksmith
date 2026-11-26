@@ -527,6 +527,9 @@ pub enum Request {
     /// is cited to.
     #[serde(rename = "library.value_on_page")]
     ValueOnPage(verify::ValueOnPageParams),
+    /// A pinout's rows against a package's terminals, by number.
+    #[serde(rename = "library.compare_pins")]
+    ComparePins(verify::ComparePinsParams),
     /// A footprint's copper against a read KiCad part's.
     #[serde(rename = "kicad.compare_copper")]
     KicadCompare(kicad::CompareParams),
@@ -663,6 +666,7 @@ declare_requests! {
     MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link, since(4, 1)],
     CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library, since(6, 1)],
     ValueOnPage "library.value_on_page" Read "Find a value on a document's page" [in library, effect(World), since(6, 1)],
+    ComparePins "library.compare_pins" Read "Compare pin rows with package terminals" [in library, effect(World), since(6, 2)],
     KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
     KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World), since(1, 0)],
@@ -1131,6 +1135,11 @@ impl Request {
                 ValueOnPage,
                 "Whether a value is printed on the page of an attached document it is cited to.",
                 "Finds every number on the cited page of a document attached to this session equal to the value (a decimal comma reads as a point; a number inside another word does not count), with the words around it and whether the unit given follows. A value that is the min, nom or max of a table row (three ascending numbers apart by spaces, as \"1.63 1.68 1.73\") or the low or high end of a printed range (\"1.63–1.73\"), or lies between, matches too; each match says its kind (exact, min, nom, max, in_range), and a row or range counts with its unit when the page prints the unit, as in a column heading. Not found on that page, it names the other pages that print it, and says when the page has no text or under 300 characters (`page_text` none or sparse, as a drawing with no text layer), so the value is unverified there rather than wrong. No model.",
+            ),
+            entry!(
+                ComparePins,
+                "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+                "The pin rows of a pinout document (one given, or the working document of assist.pinout_edit) in one package variant against the terminals of a package draft or revision, by number as printed (01 is not 1): the rows and numbers counted against the terminals, each terminal no row numbers, each number the package lacks and each number given twice, with the rows that give them, and rows with no number in the variant. Answers in words such as \"Number 17 (row ‘r17’) is not a terminal of the package.\". No model.",
             ),
             entry!(
                 KicadCompare,
@@ -1987,6 +1996,7 @@ impl Session {
             Request::KicadCompare(params) => return self.compare_copper(params),
             Request::CompareLands(params) => return self.compare_lands(params),
             Request::ValueOnPage(params) => return self.value_on_page(params),
+            Request::ComparePins(params) => return self.compare_pins(params),
             Request::KicadBuild(params) => return self.kicad_build(params),
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
