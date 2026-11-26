@@ -1,0 +1,17 @@
+{
+  "id": "r0603-in-the-library",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exr6.pdf"
+    ],
+    "part": "ExampleCo EX-R0603-10K0-F"
+  },
+  "truth": [
+    {
+      "decision": "part/known",
+      "value": "EX-R0603-10K0-F",
+      "source": "a part of the project the case runs on (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}

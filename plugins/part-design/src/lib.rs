@@ -65,6 +65,8 @@ pub const KIND_VALUES: &str = "package.values";
 pub const FROM_SCRATCH: &str = "none";
 /// Most generators offered to the person at once.
 const MAX_CHOICES: usize = 12;
+/// The longest text of a length the model may give (`0.95mm`).
+const MAX_LENGTH_TEXT: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -183,6 +185,9 @@ pub struct State {
     pub text: String,
     pub code: String,
     pub terminals: u32,
+    /// The lead pitch as the drawing states it, a length in text with its
+    /// unit; empty when the drawing states none.
+    pub pitch: String,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
     /// The generator that makes the package and its preset, once decided.
@@ -198,6 +203,11 @@ pub struct State {
     pub root_revision: u64,
     pub footprint_id: u64,
     pub footprint_revision: u64,
+    /// The hash of the generator parameters of the answer in hand, and of
+    /// those the part was last made with: an answer that changes only what
+    /// the land pattern states is compared again, not made again.
+    pub asked_params: String,
+    pub made_params: String,
     /// How the lands compare with the drawing: empty until compared, then
     /// `match`, `mismatch` or `unchecked`.
     pub lands: String,
@@ -287,7 +297,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
         "lookup" => call(
             "library.search",
             text_map(&[("query", part_number(&state.part).to_string())]),
-            &["/results/*/entry/mpn"],
+            &["/result/results/*/entry/mpn"],
         ),
         "outline" => {
             let title = state
@@ -343,20 +353,29 @@ fn request_for(state: &State, entry: &Open) -> Request {
             file: state.text.clone(),
             want: vec!["/text".into()],
         },
+        "params" => Request::Data {
+            id: entry.id,
+            file: state.values.clone(),
+            want: vec!["/params".into()],
+        },
         "match" => {
-            // What is known of the package: its code and its terminals.
+            // What is known of the package: its code, its terminals and
+            // its pitch.
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Known<'a> {
                 package: &'a str,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 terminals: Option<u32>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pitch: Option<&'a str>,
             }
             call(
                 "library.match_generators",
                 json(&Known {
                     package: &state.code,
                     terminals: (state.terminals > 0).then_some(state.terminals),
+                    pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
                 }),
                 &[
                     "/presets/*/fits",
@@ -795,6 +814,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 text: String::new(),
                 code: String::new(),
                 terminals: 0,
+                pitch: String::new(),
                 choices: Vec::new(),
                 generator: String::new(),
                 preset: String::new(),
@@ -804,6 +824,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 root_revision: 0,
                 footprint_id: 0,
                 footprint_revision: 0,
+                asked_params: String::new(),
+                made_params: String::new(),
                 lands: String::new(),
                 tokens: 0,
             };
@@ -862,7 +884,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Hits {
-                        #[serde(rename = "/results/*/entry/mpn", default)]
+                        #[serde(rename = "/result/results/*/entry/mpn", default)]
                         mpns: Vec<Option<String>>,
                     }
                     let hits: Hits = match refusal {
@@ -943,10 +965,39 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         format!("The generator refused these values: {}", refusal.message),
                     )
                 }
+                ("match", Some(refusal)) => {
+                    // The engine could not read what the model gave of the
+                    // package: its words go back to the model.
+                    let limit = state.attempts_code;
+                    refused(
+                        &mut state,
+                        "package",
+                        Phase::Package,
+                        limit,
+                        format!("The package as given does not read: {}", refusal.message),
+                    )
+                }
                 // The lands could not be compared (nothing stated, a
                 // footprint the engine does not find): the package stands,
                 // unverified, with the engine's words.
                 ("lands", Some(refusal)) => made(&mut state, "unchecked", false, &refusal.message),
+                ("params", refusal) => {
+                    // The generator makes a part once per set of parameters:
+                    // when only what the land pattern states has changed,
+                    // the made lands are compared again.
+                    state.asked_params = match refusal {
+                        None if !cut => codec::hex(&codec::sha256(view.as_bytes())),
+                        _ => String::new(),
+                    };
+                    let same = state.footprint_id != 0
+                        && !state.asked_params.is_empty()
+                        && state.asked_params == state.made_params;
+                    if same {
+                        ask(&mut state, "lands", Phase::Comparing)
+                    } else {
+                        ask(&mut state, "make", Phase::Making)
+                    }
+                }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
                     end(
@@ -1086,7 +1137,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             &mut state,
                             FROM_SCRATCH,
                             "check:library.match_generators",
-                            "No preset carries this package's code with its terminal count.".into(),
+                            "No preset carries this package's code with its terminal count and pitch.".into(),
                             Confidence::Medium,
                         ),
                         (true, 1) => {
@@ -1095,7 +1146,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 &mut state,
                                 &choice,
                                 "check:library.match_generators",
-                                "One preset carries this package's code with its terminal count."
+                                "One preset carries this package's code with its terminal count and pitch."
                                     .into(),
                                 Confidence::High,
                             )
@@ -1112,6 +1163,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("make", None) => {
                     // The generator took the values: what it made, and its
                     // footprint, for the comparison with the land pattern.
+                    state.made_params = core::mem::take(&mut state.asked_params);
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Made {
@@ -1305,15 +1357,25 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     struct Package {
                         code: String,
                         terminals: u32,
+                        #[serde(default)]
+                        pitch: String,
                     }
                     let package = answers
                         .first()
                         .and_then(|text| codec::read::<Package>(text.as_bytes(), limit).ok());
                     let limit = state.attempts_code;
                     match package {
+                        Some(package) if package.pitch.trim().len() > MAX_LENGTH_TEXT => refused(
+                            &mut state,
+                            "package",
+                            Phase::Package,
+                            limit,
+                            "Give the pitch as a number with its unit, for example 0.95mm.".into(),
+                        ),
                         Some(package) if !package.code.trim().is_empty() => {
                             state.code = package.code.trim().to_string();
                             state.terminals = package.terminals;
+                            state.pitch = package.pitch.trim().to_string();
                             ask(&mut state, "verify", Phase::Verifying)
                         }
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
@@ -1326,7 +1388,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         // rules are its first check.
                         Some(handle) => {
                             state.values = handle.clone();
-                            ask(&mut state, "make", Phase::Making)
+                            ask(&mut state, "params", Phase::Making)
                         }
                         None => refused(&mut state, "values", Phase::Values, limit, said),
                     }

@@ -10,13 +10,17 @@ use crate::workflow::{Source, load};
 use sparksmith_generator_abi::step::{Outcome, Status};
 use std::path::PathBuf;
 
-fn bundle() -> Fallible<Bundle> {
-    let folder = std::env::var_os("CARGO_MANIFEST_DIR")
+/// The plugin's folder: its source, its bundle and its corpus cases.
+fn plugin_folder() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
-        .join("../../plugins/part-design/part-design");
+        .join("../../plugins/part-design")
+}
+
+fn bundle() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(&folder, Source::Shipped)?,
+        load::load_folder(&plugin_folder().join("part-design"), Source::Shipped)?,
         None,
     )?)
 }
@@ -50,6 +54,24 @@ impl Person for Chooser {
             values: json!({"value": value}),
         }
     }
+}
+
+/// A session on the test profile whose project library holds the made-up
+/// maker ExampleCo's parts, each with its part number.
+fn stocked_session() -> Fallible<Session> {
+    use sparksmith_core::format::{EditorFile, FILE_VERSION};
+    let mut project = sparksmith_core::catalog::synthetic::project_with_parts(
+        4,
+        &sparksmith_core::NewBoard::fixture(),
+    )?;
+    project.rules = sparksmith_core::rules::fixtures::rules()?;
+    Ok(Session::fixture(sparksmith_core::Engine::from_file(
+        EditorFile {
+            version: FILE_VERSION,
+            project,
+            drafts: sparksmith_core::library::Drafts::default(),
+        },
+    )?))
 }
 
 /// The model's answer to one of the plugin's questions.
@@ -144,7 +166,16 @@ fn pages(id: &str, drawing: u32) -> Value {
 }
 
 fn package(id: &str, code: &str) -> Value {
-    says(id, "package", json!({"code": code, "terminals": 6}))
+    package_at(id, code, "0.95mm")
+}
+
+/// The package with the lead pitch the model read off the drawing.
+fn package_at(id: &str, code: &str, pitch: &str) -> Value {
+    says(
+        id,
+        "package",
+        json!({"code": code, "terminals": 6, "pitch": pitch}),
+    )
 }
 
 /// The values the model read off the drawing: none beyond the preset's,
@@ -400,6 +431,216 @@ fn lands_that_are_not_what_the_drawing_states_go_back_and_the_part_is_made_again
         .ok_or("no values decision")?;
     assert_eq!(made.status, Status::Settled);
     // Made again in place: one component lineage, not two parts.
+    let library = &session.engine().project().library;
+    let mut lineages: Vec<_> = library.components.iter().map(|c| c.id).collect();
+    lineages.dedup();
+    assert_eq!(lineages.len(), 1, "{}", ran.record);
+    Ok(())
+}
+
+#[test]
+fn a_pitch_no_preset_of_that_code_has_leaves_no_generator() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The code and the count are a preset's; the pitch read off the
+    // drawing is not that preset's.
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), package_at("a2", "SOT-23-6", "0.5mm")],
+        &mut session,
+    )?;
+    let (outcome, first) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{first}\n{}", ran.record);
+    assert_eq!(first["path"], "from-scratch", "{first}\n{}", ran.record);
+    // A pitch that is no length goes back to the model with the engine's
+    // words.
+    let mut session = profiled_session();
+    let again = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("b1", 2),
+            package_at("b2", "SOT-23-6", "fine"),
+            package("b3", "SOT-23-6"),
+            values("b4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (outcome, told) = result(&again.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{told}\n{}", again.record);
+    assert_eq!(told["generator"], "tabbed", "{told}\n{}", again.record);
+    assert!(
+        again.sent[2].contains("The package as given does not read"),
+        "{}",
+        again.sent[2]
+    );
+    Ok(())
+}
+
+/// The corpus under `plugins/part-design/cases`, as the bench runs it: each
+/// case's truth is on disk, its datasheet is written from its `pages.json`,
+/// the model is scripted from its `answers.json`, and the person is the
+/// bench's oracle.
+#[test]
+fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() -> Fallible {
+    use crate::engine::bench::{Corpus, run_corpus};
+    use std::collections::BTreeMap;
+    let cases = plugin_folder().join("cases");
+    let work = tempfile::tempdir()?;
+    let mut names: Vec<_> = std::fs::read_dir(&cases)?
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|entry| entry.file_name())
+        .collect();
+    names.sort();
+    let mut folders = Vec::new();
+    let mut replies = Vec::new();
+    for name in &names {
+        let (from, to) = (cases.join(name), work.path().join(name));
+        std::fs::create_dir_all(&to)?;
+        std::fs::copy(from.join("case.json"), to.join("case.json"))?;
+        let sheets: BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&std::fs::read(from.join("pages.json"))?)?;
+        for (file, pages) in &sheets {
+            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+            std::fs::write(to.join(file), crate::fixtures::text_pdf(&pages))?;
+        }
+        let answers: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(from.join("answers.json"))?)?;
+        for answer in answers {
+            let step = answer["step"].as_str().ok_or("an answer names its step")?;
+            let id = format!("c{}", replies.len());
+            replies.push(says(&id, step, answer["result"].clone()));
+        }
+        folders.push(to);
+    }
+    let bundle = bundle()?;
+    let config = local_config(131_072)?;
+    let mut backend = openai(replies, &config);
+    let out = work.path().join("runs");
+    let scores = run_corpus(
+        &Corpus {
+            bundle: &bundle,
+            config: &config,
+            named: None,
+            grant: config.reach.grant(),
+            cases: &folders,
+            out: Some(&out),
+        },
+        &mut backend,
+        &mut || stocked_session().map_err(|e| crate::Error::Config(e.to_string())),
+        None,
+        &AtomicBool::new(false),
+    )?;
+    // Per case: how it ended, its path, its model requests, whether it is
+    // right as a whole, and per decision kind right/wrong/person/unverified.
+    let told: Vec<String> = scores
+        .iter()
+        .map(|score| {
+            let kinds: Vec<String> = score
+                .kinds
+                .iter()
+                .map(|(kind, k)| {
+                    format!(
+                        "{kind} {}/{}/{}/{}",
+                        k.right, k.wrong, k.person, k.unverified
+                    )
+                })
+                .collect();
+            format!(
+                "{}: {} {} requests={} right={} missing={:?} | {}",
+                score.case,
+                score.ended,
+                score.path,
+                score.requests,
+                score.right,
+                score.missing,
+                kinds.join(", ")
+            )
+        })
+        .collect();
+    let records: String = scores
+        .iter()
+        .map(|score| {
+            std::fs::read_to_string(out.join(&score.case).join(crate::engine::RECORD_FILE))
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            // The code stands unverified: the drawing has no text to bear
+            // it out. The rule still finds the generator.
+            "exr6-drawing-without-text: partial generator requests=3 right=false missing=[] \
+             | package.code 0/0/0/1, package.generator 1/0/0/0",
+            "exr6-generator: partial generator requests=3 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
+            "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // Several presets carry the code: the person chose, here the
+            // oracle with the case's truth.
+            "exr6-several-presets-fit: partial generator requests=3 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 0/0/1/0",
+            // The wrong pitch cost one more model request, and no decision.
+            "exr6-wrong-pitch-first: partial generator requests=4 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // Found at step 0: made, with no model request.
+            "r0603-in-the-library: made reused requests=0 right=true missing=[] \
+             | part.known 1/0/0/0",
+        ],
+        "{records}"
+    );
+    assert_eq!(backend.wire.posts.len(), 15);
+    Ok(())
+}
+
+#[test]
+fn a_pad_size_the_made_lands_do_not_have_is_named_and_the_values_stay_unverified() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The model keeps reading lands of 3 mm by 3 mm off the drawing; the
+    // generator's are a fraction of that.
+    let wrong = |id: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {}, "stated": {"count": 6, "pad": {"width": 3.0, "length": 3.0}}}),
+        )
+    };
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            wrong("a3"),
+            wrong("a4"),
+            wrong("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    // As many tries as the harness's policy gives, then the run goes on
+    // with the difference named.
+    assert_eq!(ran.sent.len(), 5, "{}", ran.record);
+    assert_eq!(result["lands"], "mismatch", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Unverified);
+    assert!(
+        made.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "lands-match-drawing" && !v.ok && v.note.contains("3 × 3 mm"))),
+        "{:?}",
+        made.answer
+    );
+    // Made again in place each time: one component lineage.
     let library = &session.engine().project().library;
     let mut lineages: Vec<_> = library.components.iter().map(|c| c.id).collect();
     lineages.dedup();

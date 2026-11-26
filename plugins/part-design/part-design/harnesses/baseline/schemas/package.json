@@ -2,6 +2,7 @@
   "help": "The package of the part number.",
   "fields": {
     "code": {"type": "text", "help": "The package's code as the datasheet writes it"},
-    "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included"}
+    "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included"},
+    "pitch": {"type": "text", "help": "The lead pitch as the drawing states it, with its unit (for example 0.95mm); leave it out when the drawing states none", "optional": true}
   }
 }

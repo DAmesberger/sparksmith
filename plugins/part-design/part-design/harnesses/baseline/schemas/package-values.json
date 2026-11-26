@@ -7,7 +7,7 @@
     },
     "stated": {
       "type": "object",
-      "help": "What the land pattern states, in millimetres: count, pitch, row_span, pad, exposed_pad, each when stated"
+      "help": "What the land pattern states: count (a whole number), and pitch, row_span, pad and exposed_pad when stated, each length in millimetres or as text with its unit (0.95mm)"
     }
   }
 }
