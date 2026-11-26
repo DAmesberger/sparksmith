@@ -85,17 +85,22 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
             Geometry::Path { points, closed, filled } => {
                 let list: Vec<Pos2> = points.iter().map(point).collect();
                 covers = Rect::from_points(&list);
-                let path = if *closed {
-                    // egui fills a convex outline exactly; a concave one
-                    // is drawn with its outline, its fill approximate.
-                    let mut path = egui::epaint::PathShape::closed_line(list, stroke);
-                    if *filled {
-                        path.fill = ink.gamma_multiply(0.35);
+                if *closed && *filled {
+                    // Exactly, concave or self-crossing (even-odd), with
+                    // the triangulation Layout fills copper with.
+                    let ring: Vec<[f64; 2]> = list.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
+                    let (vertices, triangles) = crate::fill::triangulate(&[ring]);
+                    let fill = ink.gamma_multiply(0.35);
+                    let mut mesh = egui::Mesh::default();
+                    for v in &vertices {
+                        mesh.colored_vertex(pos2(v[0] as f32, v[1] as f32), fill);
                     }
-                    path
-                } else {
-                    egui::epaint::PathShape::line(list, stroke)
-                };
+                    for [a, b, c] in triangles {
+                        mesh.add_triangle(a, b, c);
+                    }
+                    painter.add(mesh);
+                }
+                let path = if *closed { egui::epaint::PathShape::closed_line(list, stroke) } else { egui::epaint::PathShape::line(list, stroke) };
                 painter.add(path);
             }
             Geometry::Circle { centre, radius, filled } => {

@@ -565,7 +565,8 @@ fn a_3d_preview_shows_a_drafts_body() -> Fallible {
     Ok(())
 }
 
-/// `drawing`: typed shapes in the theme's roles, fitted to the room; a
+/// `drawing`: typed shapes in the theme's roles, fitted to the room (a
+/// concave L filled exactly); a
 /// click on a shape with an id, then an arrow, chooses shapes, and the
 /// answer names the last; a drawing out of bounds says why. Both themes
 /// (pictures item-drawing-*).
@@ -580,7 +581,8 @@ fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
             {"draw": {"circle": {"centre": [700, 250], "radius": 120, "filled": true}}, "role": "second", "id": "switch"},
             {"draw": {"line": {"from": [400, 250], "to": [580, 250]}}, "role": "muted"},
             {"draw": {"arc": {"centre": [700, 250], "radius": 180, "start": 0, "sweep": 180000}}, "role": "warn"},
-            {"draw": {"path": {"points": [[50, 50], [200, 30], [350, 60], [500, 20], [650, 70], [950, 40]], "closed": false, "filled": false}}, "role": "accent"}]},
+            {"draw": {"path": {"points": [[50, 50], [200, 30], [350, 60], [500, 20], [650, 70], [950, 40]], "closed": false, "filled": false}}, "role": "accent"},
+            {"draw": {"path": {"points": [[850, 120], [980, 120], [980, 160], [890, 160], [890, 460], [850, 460]], "closed": true, "filled": true}}, "role": "ok"}]},
         "bad": {"width": 10, "height": 10, "shapes": [{"draw": {"circle": {"centre": [0, 0], "radius": 0, "filled": false}}, "role": "ink"}]}});
     let engine = Engine::demo()?;
     let host = AppItemsHost {
@@ -602,7 +604,7 @@ fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
         let mut state = ItemState::default();
         views.frame(vec![], &item, &host, &mut state);
         views.frame(vec![], &item, &host, &mut state);
-        views.find(Role::Group, "Drawing, 6 shapes")?;
+        views.find(Role::Group, "Drawing, 7 shapes")?;
         assert!(
             views.texts.iter().any(|t| t == "Input capacitor"),
             "{:?}",
@@ -628,7 +630,7 @@ fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
             Some(&vec!["switch".to_owned()])
         );
         views.frame(vec![], &item, &host, &mut state);
-        views.find(Role::Group, "Drawing, 6 shapes, switch chosen")?;
+        views.find(Role::Group, "Drawing, 7 shapes, switch chosen")?;
         let mut shown = state.clone();
         let out = views.screen.run(vec![], |ui: &mut Ui| {
             items::show(ui, &item, &host, &mut shown);
