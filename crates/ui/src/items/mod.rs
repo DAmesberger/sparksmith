@@ -23,9 +23,11 @@
 mod containers;
 mod diff;
 mod fields;
+mod image;
 mod options;
 mod pinmap;
 mod preview2d;
+mod preview3d;
 mod run;
 mod table;
 
@@ -94,6 +96,21 @@ pub trait Host {
     /// name of each one drawn, in order. `None` when the host cannot draw
     /// them (an unknown handle, a footprint with a symbol).
     fn preview2d(&self, _painter: &egui::Painter, _rect: egui::Rect, _handles: &[(&str, Option<egui::Color32>)]) -> Option<Vec<String>> {
+        None
+    }
+    /// Draw the 3D model of the draft `handle` names in `size`, turning,
+    /// with the app's own part preview; its response and the part's name.
+    /// `None` when the host has no such draft.
+    fn preview3d(&self, _ui: &mut Ui, _size: egui::Vec2, _handle: &str) -> Option<(egui::Response, String)> {
+        None
+    }
+    /// The picture a handle names (an attached file, a rendering), as a
+    /// texture with its size in points and the words that name it; `None`
+    /// when the host holds no such picture. `handle` is exactly the text
+    /// at the part's `at`: one the host itself issued to the plugin (a
+    /// run's blob, `blob:41`). A document page never comes this way: the
+    /// plugin gives an evidence object, drawn through [`Host::page`].
+    fn image(&self, _ui: &Ui, _handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
         None
     }
 }
@@ -172,7 +189,7 @@ pub struct ItemState {
 }
 
 /// The components this app draws. The rest of the contract's
-/// (`image`, `preview3d`, `canvas`, `chart`,
+/// (`canvas`, `chart`,
 /// `drawing`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
@@ -193,6 +210,8 @@ pub const DRAWN: &[&str] = &[
     "pinmap",
     "preview2d",
     "diff",
+    "preview3d",
+    "image",
 ];
 
 pub use sparksmith_items::name_of;

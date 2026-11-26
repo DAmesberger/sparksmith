@@ -286,6 +286,7 @@ impl App {
                     block.set_layouts(&layouts);
                     block.pages.set_documents(documents);
                     block.warning = warning;
+                    block.pages.set_folder(folder.clone());
                     block.folder = folder;
                 }
                 let title = self

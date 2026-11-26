@@ -194,6 +194,7 @@ impl RunBlock {
         let documents: BTreeMap<String, PathBuf> =
             serde_json::from_value(kept["documents"].clone()).unwrap_or_default();
         block.pages.set_documents(documents);
+        block.pages.set_folder(Some(folder.to_path_buf()));
         block.warning = kept["warning"].as_str().map(str::to_owned);
         for line in read(RECORD_FILE)?.lines().take(MAX_ROWS) {
             let row: Value =
@@ -606,6 +607,55 @@ pub struct Pages {
     documents: BTreeMap<String, PathBuf>,
     shown: RefCell<BTreeMap<(String, u32), Page>>,
     done: Arc<Mutex<Vec<Rendered>>>,
+    /// The run's folder, whose kept run (`run.json`) holds its blobs: the
+    /// pictures an `image` part names by handle (`blob:7`).
+    folder: Option<PathBuf>,
+    pictures: RefCell<BTreeMap<String, Picture>>,
+    decoded: Arc<Mutex<Vec<Decoded>>>,
+}
+
+/// One picture a run's blob holds, as the window has it.
+enum Picture {
+    Reading,
+    Ready(egui::TextureHandle, String),
+    Missing,
+}
+
+/// A blob read and decoded off the UI thread: its handle, and the picture
+/// with the words that name it.
+type Decoded = (String, Result<(egui::ColorImage, String), String>);
+
+/// Largest blob picture decoded, in bytes of PNG.
+const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// The picture in the blob `handle` of the run kept at `run_file`: an
+/// object with `media_type` `image/png` and base64 `data` (as
+/// `assist.document_page` replies), named by its `text` or `title`.
+fn read_picture(run_file: &Path, handle: &str) -> Result<(egui::ColorImage, String), String> {
+    use base64::Engine as _;
+    let text = std::fs::read_to_string(run_file).map_err(|e| e.to_string())?;
+    let kept: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let blob = &kept["run"]["blobs"]["held"][handle];
+    if blob["media_type"] != "image/png" {
+        return Err(format!("{handle} holds no PNG picture"));
+    }
+    let data = blob["data"].as_str().ok_or("no data")?;
+    if data.len() > MAX_PICTURE_BYTES * 4 / 3 + 4 {
+        return Err(format!("{handle} is larger than a picture may be"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|e| e.to_string())?;
+    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let size = [image.width() as usize, image.height() as usize];
+    let picture = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
+    let name = blob["title"]
+        .as_str()
+        .or_else(|| blob["text"].as_str())
+        .map_or_else(|| format!("The picture {handle}"), str::to_owned);
+    Ok((picture, name))
 }
 
 impl Pages {
@@ -627,6 +677,77 @@ impl Pages {
 
     pub fn set_documents(&mut self, documents: BTreeMap<String, PathBuf>) {
         self.documents = documents;
+    }
+
+    /// The folder the run is kept in, whose blobs hold its pictures.
+    pub fn set_folder(&mut self, folder: Option<PathBuf>) {
+        self.folder = folder;
+    }
+
+    /// The picture the run's blob `handle` holds (`blob:7`), once read; asked
+    /// for the first time it is read off the UI thread from the kept run.
+    /// Any other handle, or a blob that is no PNG picture, is `None`.
+    pub(crate) fn image(
+        &self,
+        ui: &egui::Ui,
+        handle: &str,
+    ) -> Option<(egui::TextureId, egui::Vec2, String)> {
+        if !handle.starts_with("blob:") {
+            return None;
+        }
+        let run_file = self.folder.as_ref()?.join(RUN_FILE);
+        let mut pictures = self.pictures.try_borrow_mut().ok()?;
+        let finished =
+            std::mem::take(&mut *self.decoded.lock().unwrap_or_else(PoisonError::into_inner));
+        for (key, decoded) in finished {
+            let picture = match decoded {
+                Ok((image, name)) => {
+                    let texture = ui.ctx().load_texture(
+                        format!("run-picture-{key}"),
+                        image,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    Picture::Ready(texture, name)
+                }
+                Err(_) => Picture::Missing,
+            };
+            pictures.insert(key, picture);
+        }
+        match pictures.get(handle) {
+            Some(Picture::Ready(texture, name)) => {
+                Some((texture.id(), texture.size_vec2(), name.clone()))
+            }
+            Some(Picture::Reading | Picture::Missing) => None,
+            None => {
+                pictures.insert(handle.to_owned(), Picture::Reading);
+                let key = handle.to_owned();
+                let done = Arc::clone(&self.decoded);
+                let ctx = ui.ctx().clone();
+                let spawned = std::thread::Builder::new()
+                    .name("run-picture".into())
+                    .spawn(move || {
+                        let decoded = read_picture(&run_file, &key);
+                        done.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((key, decoded));
+                        ctx.request_repaint();
+                    });
+                if spawned.is_err() {
+                    pictures.insert(handle.to_owned(), Picture::Missing);
+                }
+                None
+            }
+        }
+    }
+
+    /// The pictures read and shown as textures.
+    #[cfg(test)]
+    pub fn pictures_ready(&self) -> usize {
+        self.pictures.try_borrow().map_or(0, |p| {
+            p.values()
+                .filter(|p| matches!(p, Picture::Ready(..)))
+                .count()
+        })
     }
 
     /// The pages rendered and shown as textures.

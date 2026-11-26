@@ -129,11 +129,13 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
         Part::Diff { id, left_at, right_at } => {
             super::diff::show(ui, draw, &super::diff::Spec { id, left_at, right_at }, data, suffix);
         }
+        Part::Image { at } => super::image::show(ui, draw.host, at, data),
+        Part::Preview3d { at } => super::preview3d::show(ui, draw.host, at, data),
         Part::Preview2d { at } => super::preview2d::show(ui, draw.host, at, data),
         Part::Pinmap { id, at, rows_at, key } => {
             super::pinmap::show(ui, draw, &super::pinmap::Spec { id, at, rows_at, key }, data, suffix);
         }
         // Refused before drawing (`supported`).
-        Part::Image { .. } | Part::Preview3d { .. } | Part::Canvas { .. } | Part::Chart { .. } | Part::Drawing { .. } => {}
+        Part::Canvas { .. } | Part::Chart { .. } | Part::Drawing { .. } => {}
     }
 }
