@@ -185,3 +185,113 @@ fn a_pinmap_paints_the_package_and_a_pin_answers_its_row() -> Fallible {
     );
     Ok(())
 }
+
+/// The demo's parts with a different component opened as drafts: each
+/// component draft's handle, its footprint's and its symbol's.
+fn two_drafted() -> Fallible<(Engine, Vec<[String; 3]>)> {
+    let mut engine = Engine::demo()?;
+    let mut components: Vec<_> = engine
+        .project()
+        .instances
+        .iter()
+        .map(|i| i.component)
+        .collect();
+    components.dedup_by_key(|c| c.id);
+    let mut handles = Vec::new();
+    for component in components.into_iter().take(2) {
+        crate::part_editor::open_drafts(&mut engine, component)?;
+        let set =
+            crate::part_editor::WorkingSet::of(engine.drafts(), component.id).ok_or("no set")?;
+        handles.push([
+            format!("draft:{}", component.id.0),
+            format!("draft:{}", set.ids.footprint.0),
+            format!("draft:{}", set.ids.symbol.0),
+        ]);
+    }
+    Ok((engine, handles))
+}
+
+/// `preview2d`: a draft's footprint, a symbol, and two candidates over each
+/// other with a legend, painted by the palette's thumbnail renderer, in
+/// both themes; a footprint with a symbol, or without a host, is not drawn
+/// and says so.
+#[test]
+fn a_preview_draws_a_draft_and_two_candidates_over_each_other() -> Fallible {
+    let (engine, handles) = two_drafted()?;
+    let [first, second] = [&handles[0], handles.get(1).unwrap_or(&handles[0])];
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
+    let layout = layout(json!([
+        {"part": "preview2d", "at": "/one"},
+        {"part": "preview2d", "at": "/symbol"},
+        {"part": "preview2d", "at": "/both"},
+        {"part": "preview2d", "at": "/mixed"}]))?;
+    let data = json!({"one": first[0], "symbol": first[2], "both": [first[1], second[1]],
+        "mixed": [first[1], first[2]]});
+    let item = Item {
+        id: egui::Id::unique("preview2d"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::No,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let names = |handle: &str| -> Fallible<String> {
+        let id: u64 = handle.trim_start_matches("draft:").parse()?;
+        Ok(engine
+            .drafts()
+            .get(sparksmith_core::ids::DefinitionId(id))
+            .ok_or("no draft")?
+            .meta
+            .name
+            .clone())
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(Role::Image, &format!("Preview of {}", names(&first[1])?))?;
+        views.find(Role::Image, &format!("Preview of {}", names(&first[2])?))?;
+        views.find(
+            Role::Image,
+            &format!(
+                "Preview of {} (first colour) over {} (second colour)",
+                names(&first[1])?,
+                names(&second[1])?
+            ),
+        )?;
+        let legend = names(&second[1])?;
+        assert!(views.texts.contains(&legend), "legend: {:?}", views.texts);
+        views.find(Role::Image, "Preview: not shown here")?;
+        let mut shown = ItemState::default();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-preview2d-dark"
+            } else {
+                "item-preview2d-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    let mut state = ItemState::default();
+    views.frame(vec![], &item, &NoHost, &mut state);
+    assert!(
+        views
+            .texts
+            .iter()
+            .any(|t| t == "The preview is not shown here"),
+        "{:?}",
+        views.texts
+    );
+    Ok(())
+}

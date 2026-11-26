@@ -24,6 +24,7 @@ mod containers;
 mod fields;
 mod options;
 mod pinmap;
+mod preview2d;
 mod run;
 mod table;
 
@@ -85,6 +86,13 @@ pub trait Host {
         _handle: &str,
         _look: &dyn Fn(&str) -> PinLook,
     ) -> Option<Vec<(String, egui::Rect)>> {
+        None
+    }
+    /// Paint, with the app's own renderer, what `handles` name over each
+    /// other in `rect`, each in its tint (`None`: its own colours); the
+    /// name of each one drawn, in order. `None` when the host cannot draw
+    /// them (an unknown handle, a footprint with a symbol).
+    fn preview2d(&self, _painter: &egui::Painter, _rect: egui::Rect, _handles: &[(&str, Option<egui::Color32>)]) -> Option<Vec<String>> {
         None
     }
 }
@@ -163,7 +171,7 @@ pub struct ItemState {
 }
 
 /// The components this app draws. The rest of the contract's
-/// (`image`, `preview2d`, `preview3d`, `canvas`, `diff`, `chart`,
+/// (`image`, `preview3d`, `canvas`, `diff`, `chart`,
 /// `drawing`: slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
@@ -182,6 +190,7 @@ pub const DRAWN: &[&str] = &[
     "button",
     "separator",
     "pinmap",
+    "preview2d",
 ];
 
 pub use sparksmith_items::name_of;
