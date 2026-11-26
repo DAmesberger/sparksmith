@@ -27,6 +27,7 @@ pub use sparksmith_items as items;
 pub mod load;
 pub mod offer;
 pub mod plugin;
+pub mod text_form;
 
 pub use control::{Control, ControlCard};
 pub use load::{Catalog, HostCatalog, Listed, Loaded, Source};
