@@ -402,7 +402,7 @@ impl Ax {
 }
 
 /// The nodes of `update` in tree order, each with its accessible name.
-fn nodes(update: &TreeUpdate) -> Vec<Node> {
+pub(crate) fn nodes(update: &TreeUpdate) -> Vec<Node> {
     let index: HashMap<NodeId, usize> = update
         .nodes
         .iter()

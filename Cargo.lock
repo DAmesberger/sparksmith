@@ -7420,6 +7420,7 @@ dependencies = [
  "sparksmith-generators",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-kicad",
  "sparksmith-parts-contract",
  "sparksmith-solidcraft",
@@ -7728,6 +7729,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-items"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sparksmith-kicad"
 version = "0.1.0"
 dependencies = [
@@ -7790,6 +7800,7 @@ dependencies = [
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "sparksmith-core",
+ "sparksmith-items",
  "tempfile",
  "tiny-skia",
  "toml 1.1.8+spec-1.1.0",

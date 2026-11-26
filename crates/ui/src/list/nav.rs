@@ -114,40 +114,25 @@ pub fn reduce(state: &mut ListState, lines: &[Line<'_>], input: Input, cx: Conte
         state.cursor = None;
     }
     match input {
-        Input::Up {
-            extend,
-            cursor_only,
-        } => {
+        Input::Up { extend, cursor_only } => {
             let to = match cursor {
                 Some(i) => i.saturating_sub(1),
                 None => lines.len().saturating_sub(1),
             };
             go(state, lines, to, extend && cx.multiple, cursor_only)
         }
-        Input::Down {
-            extend,
-            cursor_only,
-        } => {
+        Input::Down { extend, cursor_only } => {
             let to = cursor.map_or(0, |i| (i + 1).min(lines.len().saturating_sub(1)));
             go(state, lines, to, extend && cx.multiple, cursor_only)
         }
         Input::Home { extend } => go(state, lines, 0, extend && cx.multiple, false),
-        Input::End { extend } => go(
-            state,
-            lines,
-            lines.len().saturating_sub(1),
-            extend && cx.multiple,
-            false,
-        ),
+        Input::End { extend } => go(state, lines, lines.len().saturating_sub(1), extend && cx.multiple, false),
         Input::PageUp { extend } => {
             let to = cursor.unwrap_or(0).saturating_sub(cx.page.max(1));
             go(state, lines, to, extend && cx.multiple, false)
         }
         Input::PageDown { extend } => {
-            let to = cursor
-                .unwrap_or(0)
-                .saturating_add(cx.page.max(1))
-                .min(lines.len().saturating_sub(1));
+            let to = cursor.unwrap_or(0).saturating_add(cx.page.max(1)).min(lines.len().saturating_sub(1));
             go(state, lines, to, extend && cx.multiple, false)
         }
         Input::Left => {
@@ -172,9 +157,7 @@ pub fn reduce(state: &mut ListState, lines: &[Line<'_>], input: Input, cx: Conte
                     state.folded.remove(&line.key);
                     Effect::Fold(line.key, false)
                 }
-                Fold::Open if lines.get(i + 1).is_some_and(|n| n.parent == Some(line.key)) => {
-                    go(state, lines, i + 1, false, false)
-                }
+                Fold::Open if lines.get(i + 1).is_some_and(|n| n.parent == Some(line.key)) => go(state, lines, i + 1, false, false),
                 _ => Effect::None,
             }
         }
@@ -223,13 +206,7 @@ pub fn reduce(state: &mut ListState, lines: &[Line<'_>], input: Input, cx: Conte
             if !cx.delete || state.selection.is_empty() {
                 return Effect::None;
             }
-            Effect::Delete(
-                lines
-                    .iter()
-                    .filter(|l| state.selection.contains(&l.key))
-                    .map(|l| l.key)
-                    .collect(),
-            )
+            Effect::Delete(lines.iter().filter(|l| state.selection.contains(&l.key)).map(|l| l.key).collect())
         }
         Input::MoveUp | Input::MoveDown => {
             let Some(line) = cursor.and_then(|i| lines.get(i)) else {
@@ -242,11 +219,7 @@ pub fn reduce(state: &mut ListState, lines: &[Line<'_>], input: Input, cx: Conte
         }
         Input::FocusFilter => Effect::FocusFilter,
         Input::Type { text, now } => type_ahead(state, lines, &text, now),
-        Input::Click {
-            key,
-            extend,
-            toggle,
-        } => {
+        Input::Click { key, extend, toggle } => {
             let Some(i) = at(Some(key)) else {
                 return Effect::None;
             };
@@ -300,13 +273,7 @@ fn go_pointer(state: &mut ListState, lines: &[Line<'_>], to: usize) -> Effect {
 
 /// Move the cursor to line `to`: select it, extend the range from the
 /// anchor to it, or only move.
-fn go(
-    state: &mut ListState,
-    lines: &[Line<'_>],
-    to: usize,
-    extend: bool,
-    cursor_only: bool,
-) -> Effect {
+fn go(state: &mut ListState, lines: &[Line<'_>], to: usize, extend: bool, cursor_only: bool) -> Effect {
     let Some(line) = lines.get(to) else {
         return Effect::None;
     };
@@ -316,18 +283,9 @@ fn go(
         return Effect::Moved;
     }
     if extend {
-        let anchor = state
-            .anchor
-            .and_then(|a| lines.iter().position(|l| l.key == a))
-            .unwrap_or(to);
+        let anchor = state.anchor.and_then(|a| lines.iter().position(|l| l.key == a)).unwrap_or(to);
         let (a, b) = (anchor.min(to), anchor.max(to));
-        state.selection = lines
-            .get(a..=b)
-            .unwrap_or_default()
-            .iter()
-            .filter(|l| !l.header)
-            .map(|l| l.key)
-            .collect();
+        state.selection = lines.get(a..=b).unwrap_or_default().iter().filter(|l| !l.header).map(|l| l.key).collect();
         state.anchor = lines.get(anchor).map(|l| l.key);
     } else {
         state.selection.clear();
@@ -354,21 +312,12 @@ fn type_ahead(state: &mut ListState, lines: &[Line<'_>], text: &str, now: f64) -
     let typed = state.typed.to_lowercase();
     let first = typed.chars().next();
     let repeated = typed.chars().count() > 1 && typed.chars().all(|c| Some(c) == first);
-    let (needle, skip_current) = if repeated {
-        (first.map(String::from).unwrap_or_default(), true)
-    } else {
-        (typed.clone(), typed.chars().count() == 1)
-    };
-    let start = state
-        .cursor
-        .and_then(|c| lines.iter().position(|l| l.key == c))
-        .map_or(0, |i| if skip_current { i + 1 } else { i });
+    let (needle, skip_current) =
+        if repeated { (first.map(String::from).unwrap_or_default(), true) } else { (typed.clone(), typed.chars().count() == 1) };
+    let start = state.cursor.and_then(|c| lines.iter().position(|l| l.key == c)).map_or(0, |i| if skip_current { i + 1 } else { i });
     let n = lines.len();
-    let found = (0..n).map(|k| (start + k) % n.max(1)).find(|&i| {
-        lines
-            .get(i)
-            .is_some_and(|l| !l.header && l.name.to_lowercase().starts_with(&needle))
-    });
+    let found =
+        (0..n).map(|k| (start + k) % n.max(1)).find(|&i| lines.get(i).is_some_and(|l| !l.header && l.name.to_lowercase().starts_with(&needle)));
     match found {
         Some(i) => go(state, lines, i, false, false),
         None => Effect::None,
@@ -382,21 +331,11 @@ mod tests {
     const NAMES: [&str; 6] = ["C1", "C2", "R1", "R2", "R10", "U1"];
 
     fn lines() -> Vec<Line<'static>> {
-        NAMES
-            .iter()
-            .enumerate()
-            .map(|(i, n)| Line::item(RowKey(i as u64), n))
-            .collect()
+        NAMES.iter().enumerate().map(|(i, n)| Line::item(RowKey(i as u64), n)).collect()
     }
 
     fn cx() -> Context {
-        Context {
-            page: 3,
-            multiple: true,
-            delete: true,
-            reorder: true,
-            ..Default::default()
-        }
+        Context { page: 3, multiple: true, delete: true, reorder: true, ..Default::default() }
     }
 
     fn keys(state: &ListState) -> Vec<u64> {
@@ -404,10 +343,7 @@ mod tests {
     }
 
     fn down() -> Input {
-        Input::Down {
-            extend: false,
-            cursor_only: false,
-        }
+        Input::Down { extend: false, cursor_only: false }
     }
 
     #[test]
@@ -417,10 +353,7 @@ mod tests {
         assert_eq!((s.cursor, keys(&s)), (Some(RowKey(0)), vec![0]));
         reduce(&mut s, &l, down(), cx());
         assert_eq!(keys(&s), vec![1]);
-        let up = Input::Up {
-            extend: false,
-            cursor_only: false,
-        };
+        let up = Input::Up { extend: false, cursor_only: false };
         reduce(&mut s, &l, up.clone(), cx());
         reduce(&mut s, &l, up, cx());
         assert_eq!(keys(&s), vec![0], "the top row stays the top row");
@@ -430,45 +363,17 @@ mod tests {
     #[test]
     fn shift_extends_from_the_anchor_and_cmd_moves_only_the_cursor() {
         let (mut s, l) = (ListState::default(), lines());
-        reduce(
-            &mut s,
-            &l,
-            Input::Click {
-                key: RowKey(2),
-                extend: false,
-                toggle: false,
-            },
-            cx(),
-        );
-        let ext = Input::Down {
-            extend: true,
-            cursor_only: false,
-        };
+        reduce(&mut s, &l, Input::Click { key: RowKey(2), extend: false, toggle: false }, cx());
+        let ext = Input::Down { extend: true, cursor_only: false };
         reduce(&mut s, &l, ext.clone(), cx());
         reduce(&mut s, &l, ext, cx());
         assert_eq!(keys(&s), vec![2, 3, 4]);
         // Back up past the anchor: the range flips side.
         for _ in 0..3 {
-            reduce(
-                &mut s,
-                &l,
-                Input::Up {
-                    extend: true,
-                    cursor_only: false,
-                },
-                cx(),
-            );
+            reduce(&mut s, &l, Input::Up { extend: true, cursor_only: false }, cx());
         }
         assert_eq!(keys(&s), vec![1, 2]);
-        let effect = reduce(
-            &mut s,
-            &l,
-            Input::Down {
-                extend: false,
-                cursor_only: true,
-            },
-            cx(),
-        );
+        let effect = reduce(&mut s, &l, Input::Down { extend: false, cursor_only: true }, cx());
         assert_eq!(effect, Effect::Moved);
         assert_eq!((s.cursor, keys(&s)), (Some(RowKey(2)), vec![1, 2]));
         // Space toggles the cursor row out, then back in.
@@ -481,11 +386,7 @@ mod tests {
     #[test]
     fn clicks_select_range_and_toggle() {
         let (mut s, l) = (ListState::default(), lines());
-        let click = |key, extend, toggle| Input::Click {
-            key: RowKey(key),
-            extend,
-            toggle,
-        };
+        let click = |key, extend, toggle| Input::Click { key: RowKey(key), extend, toggle };
         reduce(&mut s, &l, click(1, false, false), cx());
         reduce(&mut s, &l, click(4, true, false), cx());
         assert_eq!(keys(&s), vec![1, 2, 3, 4]);
@@ -495,10 +396,7 @@ mod tests {
         assert_eq!(keys(&s), vec![5]);
         assert!(!s.keyboard, "a click hides the focus ring");
         // A single-selection list ignores ⇧ and ⌘.
-        let single = Context {
-            multiple: false,
-            ..cx()
-        };
+        let single = Context { multiple: false, ..cx() };
         reduce(&mut s, &l, click(0, true, false), single);
         assert_eq!(keys(&s), vec![0]);
     }
@@ -524,23 +422,10 @@ mod tests {
         let mut s = ListState::default();
         assert_eq!(reduce(&mut s, &l, Input::SelectAll, cx()), Effect::Selected);
         assert_eq!(keys(&s), vec![0, 1, 2, 3, 4, 5]);
-        let editing = Context {
-            editing: true,
-            filtered: true,
-            ..cx()
-        };
-        assert_eq!(
-            reduce(&mut s, &l, Input::Escape, editing),
-            Effect::CancelEdit
-        );
-        let filtered = Context {
-            filtered: true,
-            ..cx()
-        };
-        assert_eq!(
-            reduce(&mut s, &l, Input::Escape, filtered),
-            Effect::ClearFilter
-        );
+        let editing = Context { editing: true, filtered: true, ..cx() };
+        assert_eq!(reduce(&mut s, &l, Input::Escape, editing), Effect::CancelEdit);
+        let filtered = Context { filtered: true, ..cx() };
+        assert_eq!(reduce(&mut s, &l, Input::Escape, filtered), Effect::ClearFilter);
         assert_eq!(reduce(&mut s, &l, Input::Escape, cx()), Effect::Selected);
         assert!(s.selection.is_empty());
         assert_eq!(reduce(&mut s, &l, Input::Escape, cx()), Effect::None);
@@ -552,15 +437,7 @@ mod tests {
         let mut l = vec![Line::header(g, "Resistors", false)];
         l.extend(lines().into_iter().map(|x| x.under(g)));
         let mut s = ListState::default();
-        reduce(
-            &mut s,
-            &l,
-            Input::Down {
-                extend: false,
-                cursor_only: false,
-            },
-            cx(),
-        );
+        reduce(&mut s, &l, Input::Down { extend: false, cursor_only: false }, cx());
         assert_eq!(s.cursor, Some(g), "a header takes the cursor");
         assert!(s.selection.is_empty(), "but not the selection");
         assert_eq!(reduce(&mut s, &l, Input::Right, cx()), Effect::Selected);
@@ -570,79 +447,31 @@ mod tests {
         assert_eq!(reduce(&mut s, &l, Input::Left, cx()), Effect::Fold(g, true));
         assert!(s.folded.contains(&g));
         let folded = [Line::header(g, "Resistors", true)];
-        assert_eq!(
-            reduce(&mut s, &folded, Input::Right, cx()),
-            Effect::Fold(g, false)
-        );
-        assert_eq!(
-            reduce(&mut s, &folded, Input::Space, cx()),
-            Effect::Fold(g, false),
-            "Space on a folded header unfolds it"
-        );
+        assert_eq!(reduce(&mut s, &folded, Input::Right, cx()), Effect::Fold(g, false));
+        assert_eq!(reduce(&mut s, &folded, Input::Space, cx()), Effect::Fold(g, false), "Space on a folded header unfolds it");
     }
 
     #[test]
     fn delete_reorder_and_activate_follow_the_list_rules() {
         let (mut s, l) = (ListState::default(), lines());
         assert_eq!(reduce(&mut s, &l, Input::Delete, cx()), Effect::None);
-        reduce(
-            &mut s,
-            &l,
-            Input::Click {
-                key: RowKey(3),
-                extend: false,
-                toggle: false,
-            },
-            cx(),
-        );
-        reduce(
-            &mut s,
-            &l,
-            Input::Click {
-                key: RowKey(1),
-                extend: false,
-                toggle: true,
-            },
-            cx(),
-        );
-        assert_eq!(
-            reduce(&mut s, &l, Input::Delete, cx()),
-            Effect::Delete(vec![RowKey(1), RowKey(3)]),
-            "display order"
-        );
-        let fixed = Context {
-            delete: false,
-            reorder: false,
-            ..cx()
-        };
+        reduce(&mut s, &l, Input::Click { key: RowKey(3), extend: false, toggle: false }, cx());
+        reduce(&mut s, &l, Input::Click { key: RowKey(1), extend: false, toggle: true }, cx());
+        assert_eq!(reduce(&mut s, &l, Input::Delete, cx()), Effect::Delete(vec![RowKey(1), RowKey(3)]), "display order");
+        let fixed = Context { delete: false, reorder: false, ..cx() };
         assert_eq!(reduce(&mut s, &l, Input::Delete, fixed), Effect::None);
         assert_eq!(reduce(&mut s, &l, Input::MoveUp, fixed), Effect::None);
-        assert_eq!(
-            reduce(&mut s, &l, Input::MoveUp, cx()),
-            Effect::Reorder(RowKey(1), -1)
-        );
-        assert_eq!(
-            reduce(&mut s, &l, Input::MoveDown, cx()),
-            Effect::Reorder(RowKey(1), 1)
-        );
-        assert_eq!(
-            reduce(&mut s, &l, Input::Activate, cx()),
-            Effect::Activate(RowKey(1))
-        );
-        assert_eq!(
-            reduce(&mut s, &l, Input::DoubleClick { key: RowKey(4) }, cx()),
-            Effect::Activate(RowKey(4))
-        );
+        assert_eq!(reduce(&mut s, &l, Input::MoveUp, cx()), Effect::Reorder(RowKey(1), -1));
+        assert_eq!(reduce(&mut s, &l, Input::MoveDown, cx()), Effect::Reorder(RowKey(1), 1));
+        assert_eq!(reduce(&mut s, &l, Input::Activate, cx()), Effect::Activate(RowKey(1)));
+        assert_eq!(reduce(&mut s, &l, Input::DoubleClick { key: RowKey(4) }, cx()), Effect::Activate(RowKey(4)));
         assert_eq!(keys(&s), vec![4]);
     }
 
     #[test]
     fn type_ahead_jumps_within_the_buffer_time() {
         let (mut s, l) = (ListState::default(), lines());
-        let typed = |text: &str, now: f64| Input::Type {
-            text: text.into(),
-            now,
-        };
+        let typed = |text: &str, now: f64| Input::Type { text: text.into(), now };
         reduce(&mut s, &l, typed("r", 1.0), cx());
         assert_eq!(s.cursor, Some(RowKey(2)), "r → R1");
         reduce(&mut s, &l, typed("1", 1.2), cx());

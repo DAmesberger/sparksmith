@@ -27,10 +27,47 @@
 //!   selects it in the editor;
 //! - a row's **state** is `ok`, `check` or `open`;
 //! - a **drawing** is a [`Drawing`]: typed shapes in the theme's roles.
-use super::{MAX_TITLE, Problem, problem, text_rule};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+/// Bytes of a title: an item's, an action's, a tab's, and a plugin
+/// file's.
+pub const MAX_TITLE: usize = 60;
+
+/// A refusal of a plugin file (an item layout, a workflow): where, and
+/// why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// The field, as a JSON pointer into the file (`/steps/3/call`).
+    pub at: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.at.is_empty() {
+            write!(f, "{}", self.message)
+        } else {
+            write!(f, "{}: {}", self.at, self.message)
+        }
+    }
+}
+
+/// A [`Problem`] at `at`.
+pub fn problem(at: impl Into<String>, message: impl Into<String>) -> Problem {
+    Problem {
+        at: at.into(),
+        message: message.into(),
+    }
+}
+
+/// Text of 1 to `max` bytes, not blank.
+pub fn text_rule(out: &mut Vec<Problem>, at: &str, text: &str, max: usize) {
+    if text.trim().is_empty() || text.len() > max {
+        out.push(problem(at, format!("give 1 to {max} bytes of text")));
+    }
+}
 
 /// The one format of item layouts until the first release.
 pub const ITEM_FORMAT: u32 = 1;
@@ -57,7 +94,8 @@ const MAX_POINTER: usize = 256;
 const MAX_LABEL: usize = 200;
 
 /// What a cell or a field holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ValueKind {
     Text,
@@ -77,7 +115,8 @@ pub enum ValueKind {
 }
 
 /// A column of a table, or a field of a form.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Column {
     /// The key of the value in a row object (or, for a form, in the data).
@@ -93,9 +132,8 @@ pub struct Column {
 }
 
 /// How many rows, options or objects the person may pick.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Select {
     #[default]
@@ -105,9 +143,8 @@ pub enum Select {
 }
 
 /// How a line of text reads.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TextStyle {
     #[default]
@@ -119,7 +156,8 @@ pub enum TextStyle {
     Code,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ChartKind {
     Bar,
@@ -128,7 +166,8 @@ pub enum ChartKind {
 }
 
 /// One tab of a `tabs` container.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Tab {
     pub id: String,
@@ -140,7 +179,8 @@ pub struct Tab {
 /// pointers into the item's data; inside an `each` they read the element.
 /// A component the person answers through has an `id`, which the answer
 /// names.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "part", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Part {
     /// Its parts under each other.
@@ -255,7 +295,8 @@ pub enum Part {
 }
 
 /// A button of an item.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Action {
     /// What the answer names: `apply`, `skip`, `continue`.
@@ -267,7 +308,8 @@ pub struct Action {
 }
 
 /// `data/items/<name>.json`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ItemLayout {
     pub format: u32,
@@ -291,7 +333,8 @@ pub struct ItemLayout {
 }
 
 /// One changed cell of a table.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CellChange {
     /// The table's id.
@@ -303,7 +346,8 @@ pub struct CellChange {
 }
 
 /// What the pointer does on a canvas that asks for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
     Press,
@@ -312,7 +356,8 @@ pub enum Phase {
 }
 
 /// The pointer on a canvas: where, on what, with which keys held.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Pointer {
     /// The canvas's id.
@@ -333,7 +378,8 @@ pub struct Pointer {
 /// an `answer` event (the whole answer, with the action taken) or of an
 /// `input` event (the one change, while the item stays open), canonical
 /// (a decimal as text).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ItemAnswer {
     /// Changed fields of the item's forms, by field id.
@@ -353,7 +399,8 @@ pub struct ItemAnswer {
 }
 
 /// A colour of the theme, by what it means. A plugin names no colour.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
     Ink,
@@ -370,7 +417,8 @@ pub enum Role {
 
 /// What a shape is. Coordinates are integers in the drawing's own units,
 /// x to the right and y up; angles are millidegrees.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Geometry {
     Line {
@@ -401,7 +449,8 @@ pub enum Geometry {
 }
 
 /// One shape of a drawing.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Shape {
     pub draw: Geometry,
@@ -414,7 +463,8 @@ pub struct Shape {
 /// Typed shapes the app draws with its own renderer, in the theme's
 /// colours: what a plugin gives where no component shows what it means (a
 /// diagram, a waveform, marks over a canvas). Part of an item's data.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Drawing {
     /// The box the shapes lie in, from the origin; the app fits it to the
@@ -817,6 +867,78 @@ impl ItemLayout {
             }
         }
         if out.is_empty() { Ok(()) } else { Err(out) }
+    }
+}
+
+/// A value as an item shows it, in the window and in its text form: text
+/// as it is, a number in its decimal form, a toggle as `on` or `off`, an
+/// evidence object as its page and reference ("p.26 Table 2-3").
+pub fn shown(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(true) => "on".into(),
+        Value::Bool(false) => "off".into(),
+        Value::Number(n) => n.to_string(),
+        Value::Object(o) if o.contains_key("quote") || o.contains_key("page") => {
+            evidence_line(value)
+        }
+        other => other.to_string(),
+    }
+}
+
+/// "p.26 Table 2-3" for an evidence object.
+pub fn evidence_line(evidence: &Value) -> String {
+    let page = match &evidence["page"] {
+        Value::Number(n) => format!("p.{n}"),
+        Value::String(s) if !s.is_empty() => format!("p.{s}"),
+        _ => String::new(),
+    };
+    let reference = evidence["reference"].as_str().unwrap_or_default();
+    [page.as_str(), reference]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A row's state as it reads: `✓ ok`, `? check`, `○ open`.
+pub fn state_word(value: &Value) -> String {
+    match value.as_str() {
+        Some("ok") => "\u{2713} ok".into(),
+        Some("check") => "? check".into(),
+        Some("open") => "\u{25cb} open".into(),
+        _ => shown(value),
+    }
+}
+
+/// A component's name as a layout writes it (`"table"`).
+pub fn name_of(part: &Part) -> &'static str {
+    match part {
+        Part::Stack { .. } => "stack",
+        Part::Row { .. } => "row",
+        Part::Grid { .. } => "grid",
+        Part::Tabs { .. } => "tabs",
+        Part::Section { .. } => "section",
+        Part::Each { .. } => "each",
+        Part::Text { .. } => "text",
+        Part::Fields { .. } => "fields",
+        Part::Table { .. } => "table",
+        Part::Options { .. } => "options",
+        Part::Excerpt { .. } => "excerpt",
+        Part::Image { .. } => "image",
+        Part::Preview2d { .. } => "preview2d",
+        Part::Preview3d { .. } => "preview3d",
+        Part::Canvas { .. } => "canvas",
+        Part::Pinmap { .. } => "pinmap",
+        Part::Diff { .. } => "diff",
+        Part::Chart { .. } => "chart",
+        Part::Drawing { .. } => "drawing",
+        Part::Progress { .. } => "progress",
+        Part::Ledger => "ledger",
+        Part::Button { .. } => "button",
+        Part::Separator => "separator",
     }
 }
 

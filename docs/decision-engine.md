@@ -29,7 +29,7 @@ The contract of the [design](design/decision-engine.md) (slice E0), with the hos
 | A contribution | `plugin::{Contribution, ContributionKind}` | `crates/automation/src/workflow/plugin.rs` | `Workflow::check` |
 | `harness.json`, `policies.json`, `results.json` | `plugin::{HarnessFile, Policies, Results}` | same | each type's `parse` |
 | Which harness a model gets; whether it is tuned | `plugin::{select, Selected, standing, Standing, harness_digest}` | same | tests there |
-| An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/automation/src/workflow/items.rs` | `ItemLayout::check`, `Drawing::check` |
+| An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/items/src/lib.rs` (`sparksmith-items`, re-exported as `workflow::items`) | `ItemLayout::check`, `Drawing::check` |
 | What a plugin is written with | `sparksmith_generator_sdk::step::{Plugin, export_plugin!}` (the SDK's feature `step`) | `crates/generator-sdk/src/step.rs` | the fixture |
 | One step of a module; a harness plugin's description | `Loaded::step`, `Loaded::describe_harness`, `validate::harness_description` (the host's feature `step`) | `crates/generators/src/lib.rs`, `validate.rs` | tests of the engine |
 | A run and the loop that drives it | `engine::{Run, Stepper, Host, start, resume, replay}` | `crates/assist/src/engine/run.rs`, `drive.rs`, `store.rs`, `view.rs` | `engine/tests.rs` |
@@ -273,7 +273,10 @@ Column and field kinds: `text`, `number`, `choice` (with `options`), `toggle`, `
 
 **A drawing** (`items::Drawing`) is what a plugin gives where no component shows what it means: a diagram, a waveform, marks over a canvas. It is typed shapes (`line`, `path`, `circle`, `arc`, `label`) with integer coordinates, each in a role of the theme (`ink`, `muted`, `accent`, `ok`, `warn`, `error`, `first`, `second`), at most 4096 shapes. The app draws it with its own renderer, font and colours. A shape with an `id` can be chosen.
 
-**A component the app does not have** fails the layout's load check by name, and the plugin is listed as unavailable with the reason. Every component has a text form for a client without the window; slice E3 writes them beside the widgets.
+**A component the app does not have** fails the layout's load check by name, and the plugin is listed as unavailable with the reason.
+
+**As built (E3).** `sparksmith_ui::items` draws an item (`items::show`) from its layout and data with the toolkit's containers, fields and the app's one list table (`sparksmith_ui::list`, the keys the app's keymap gives it): the containers, `text`, `fields`, `table` (typed columns, row state, selection, tree, a row's `detail`; Enter or F2 edits a cell, Tab commits and moves on, Esc cancels, a click edits an editable cell), `options`, `excerpt` (the page the host renders, else the citation and the quoted words), `progress` (Stop), `ledger` (Reopen), `button` and `separator`. Values are checked against their kind when committed; refused text stays marked in its field and is not answered. An item that waits `once` gathers its changes and answers with an action (Enter takes the primary one when no field or table holds the keyboard); one that stays `open` returns each change as an input, keeps its tabs, folds and cursor when its data is replaced, and is read-only once closed, saying why. `items::load` refuses a component this app does not draw yet (`image`, the previews, `canvas`, `pinmap`, `diff`, `chart`, `drawing`: E5) by name. The text form of every component is `workflow::text_form`, with the same words for values (`items::shown`, `items::state_word`).
+
 
 **Where an item is drawn** (`place`): `chat`, in the run's block of the conversation; `window`, as its own larger window; or the id of a panel or Browser section the plugin contributes. The app offers every item in the conversation as a larger window and back; the window shows the layout's `large` arrangement when it has one, else `parts` with the window's room. The item is one item wherever it is shown: one data, one answer.
 

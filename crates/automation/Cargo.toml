@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 sparksmith-core.workspace = true
+# Item layouts a plugin shows (`workflow::items`).
+sparksmith-items.workspace = true
 sparksmith-parts-contract.workspace = true
 sparksmith-io.workspace = true
 sparksmith-help-search.workspace = true

@@ -26,15 +26,7 @@ pub enum Edit {
 /// edge"). While `start` is set the field asks for the keyboard (with
 /// its text selected) and clears `start` once it has it, so a click in the
 /// frame the edit opens (a double-click) cannot leave it without focus.
-pub fn field(
-    ui: &mut Ui,
-    id: egui::Id,
-    rect: Rect,
-    text: &mut String,
-    invalid: bool,
-    start: &mut bool,
-    label: &str,
-) -> Edit {
+pub fn field(ui: &mut Ui, id: egui::Id, rect: Rect, text: &mut String, invalid: bool, start: &mut bool, label: &str) -> Edit {
     let l = ListTokens::get(ui.ctx());
     let id = id.with("inline-edit");
     let r = rect.shrink2(egui::vec2(0.0, 3.0));
@@ -55,19 +47,9 @@ pub fn field(
         info.current_text_value = Some(text.clone());
         info
     });
-    let ink = if invalid {
-        super::super::severity::ink(super::super::severity::Level::Error)
-    } else {
-        l.focus
-    };
-    ui.painter()
-        .rect_stroke(r, 5.0, Stroke::new(1.0, ink), egui::StrokeKind::Outside);
-    ui.painter().rect_stroke(
-        r.expand(1.0),
-        6.0,
-        Stroke::new(2.0, ink.gamma_multiply(0.22)),
-        egui::StrokeKind::Outside,
-    );
+    let ink = if invalid { crate::severity::ink(crate::severity::Level::Error) } else { l.focus };
+    ui.painter().rect_stroke(r, 5.0, Stroke::new(1.0, ink), egui::StrokeKind::Outside);
+    ui.painter().rect_stroke(r.expand(1.0), 6.0, Stroke::new(2.0, ink.gamma_multiply(0.22)), egui::StrokeKind::Outside);
     // Typed in and ended in the first frame it had the keyboard: what was
     // typed is committed, not selected to be typed over.
     if *start && response.changed() && response.lost_focus() {
@@ -80,10 +62,7 @@ pub fn field(
         }
         response.request_focus();
         if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-            let all = egui::text::CCursorRange::two(
-                egui::text::CCursor::new(0),
-                egui::text::CCursor::new(text.chars().count()),
-            );
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
             state.cursor.set_char_range(Some(all));
             state.store(ui.ctx(), id);
         }
@@ -92,12 +71,7 @@ pub fn field(
     if !response.lost_focus() {
         return Edit::Open;
     }
-    let (escape, tab) = ui.input(|i| {
-        (
-            i.key_pressed(egui::Key::Escape),
-            i.key_pressed(egui::Key::Tab),
-        )
-    });
+    let (escape, tab) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::Tab)));
     if escape {
         Edit::Cancel
     } else if tab {

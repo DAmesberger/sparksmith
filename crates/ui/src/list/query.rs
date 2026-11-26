@@ -5,9 +5,7 @@
 //! becomes a chip ("X ≥ 10 mm"), and a term the grammar cannot read
 //! becomes an error chip that says why, while the other terms still apply.
 //! Plain words match the row's searchable text. Pure: no egui.
-use sparksmith_core::catalog::{
-    self, CatalogQuery, Term, Test, Vocabulary, VocabularyField, VocabularyKind,
-};
+use sparksmith_core::catalog::{self, CatalogQuery, Term, Test, Vocabulary, VocabularyField, VocabularyKind};
 use sparksmith_core::fields::{Choice, FieldValue, QuantityKind, ValueType};
 use sparksmith_core::ids::{ChoiceId, DefinitionId, QuantityKindRef, Revision};
 use sparksmith_core::quantity::{Decimal, UnitOfMeasure, UnitSet};
@@ -40,18 +38,11 @@ pub struct Field {
 
 impl Field {
     pub fn new(name: &str, kind: Kind) -> Self {
-        Self {
-            name: name.to_owned(),
-            kind,
-            package: false,
-        }
+        Self { name: name.to_owned(), kind, package: false }
     }
 
     pub fn package(name: &str) -> Self {
-        Self {
-            package: true,
-            ..Self::new(name, Kind::Text)
-        }
+        Self { package: true, ..Self::new(name, Kind::Text) }
     }
 }
 
@@ -86,22 +77,11 @@ fn index_of(id: DefinitionId) -> Option<usize> {
 }
 
 fn unit(symbol: &str, aliases: &[&str], scale: f64, si_prefixes: bool) -> UnitOfMeasure {
-    UnitOfMeasure {
-        symbol: symbol.to_owned(),
-        aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
-        scale,
-        si_prefixes,
-    }
+    UnitOfMeasure { symbol: symbol.to_owned(), aliases: aliases.iter().map(|a| (*a).to_owned()).collect(), scale, si_prefixes }
 }
 
 fn kind(name: &str, units: UnitSet, default_unit: &str) -> VocabularyKind {
-    VocabularyKind {
-        name: name.to_owned(),
-        quantity: QuantityKind {
-            units,
-            default_unit: default_unit.to_owned(),
-        },
-    }
+    VocabularyKind { name: name.to_owned(), quantity: QuantityKind { units, default_unit: default_unit.to_owned() } }
 }
 
 /// Lengths: metres with SI prefixes (mm, µm), mil and inch; bare numbers
@@ -124,23 +104,13 @@ fn length() -> VocabularyKind {
 }
 
 fn angle() -> VocabularyKind {
-    kind(
-        "angle",
-        UnitSet {
-            dimension: sparksmith_core::quantity::DIMENSIONLESS,
-            units: vec![unit("°", &["deg"], 1.0, false)],
-        },
-        "°",
-    )
+    kind("angle", UnitSet { dimension: sparksmith_core::quantity::DIMENSIONLESS, units: vec![unit("°", &["deg"], 1.0, false)] }, "°")
 }
 
 impl Fields {
     pub fn new(fields: Vec<Field>) -> Self {
         let quantity = |_: &VocabularyKind| ValueType::Quantity {
-            kind: QuantityKindRef {
-                id: DefinitionId(0),
-                revision: Revision::FIRST,
-            },
+            kind: QuantityKindRef { id: DefinitionId(0), revision: Revision::FIRST },
             min: None,
             max: None,
         };
@@ -158,34 +128,20 @@ impl Fields {
                             let k = angle();
                             (quantity(&k), Some(k))
                         }
-                        Kind::Number => (
-                            ValueType::Integer {
-                                min: i64::MIN,
-                                max: i64::MAX,
-                            },
-                            None,
-                        ),
+                        Kind::Number => (ValueType::Integer { min: i64::MIN, max: i64::MAX }, None),
                         Kind::Choice(labels) => (
                             ValueType::Enum {
                                 choices: labels
                                     .iter()
                                     .enumerate()
-                                    .map(|(c, label)| Choice {
-                                        id: ChoiceId(c as u32 + 1),
-                                        label: label.clone(),
-                                    })
+                                    .map(|(c, label)| Choice { id: ChoiceId(c as u32 + 1), label: label.clone() })
                                     .collect(),
                             },
                             None,
                         ),
                         Kind::Text => (ValueType::Text { max_bytes: 256 }, None),
                     };
-                    VocabularyField {
-                        field: id_of(i),
-                        name: f.name.clone(),
-                        value_type,
-                        kind,
-                    }
+                    VocabularyField { field: id_of(i), name: f.name.clone(), value_type, kind }
                 })
                 .collect(),
         };
@@ -201,14 +157,8 @@ impl Fields {
         let si = |v: f64| Decimal::from_f64(v).ok();
         match cell {
             Cell::None => None,
-            Cell::Length(mm) => si(mm * 1e-3).map(|si| FieldValue::Quantity {
-                si,
-                display_unit: None,
-            }),
-            Cell::Angle(deg) => si(*deg).map(|si| FieldValue::Quantity {
-                si,
-                display_unit: None,
-            }),
+            Cell::Length(mm) => si(mm * 1e-3).map(|si| FieldValue::Quantity { si, display_unit: None }),
+            Cell::Angle(deg) => si(*deg).map(|si| FieldValue::Quantity { si, display_unit: None }),
             Cell::Number(v) => Some(FieldValue::Integer(v.round() as i64)),
             Cell::Choice(c) => match self.fields.get(index).map(|f| &f.kind) {
                 Some(Kind::Choice(_)) => Some(FieldValue::Enum(ChoiceId(*c as u32 + 1))),
@@ -262,16 +212,8 @@ impl Filter {
         let spans = match catalog::term_spans(text) {
             Ok(spans) => spans,
             Err(why) => {
-                chips.push(Chip {
-                    label: text.trim().to_owned(),
-                    span: 0..text.len(),
-                    error: Some(why),
-                });
-                return Self {
-                    text: text.to_owned(),
-                    chips,
-                    query: CatalogQuery::default(),
-                };
+                chips.push(Chip { label: text.trim().to_owned(), span: 0..text.len(), error: Some(why) });
+                return Self { text: text.to_owned(), chips, query: CatalogQuery::default() };
             }
         };
         let mut kept: Vec<Range<usize>> = spans.into_iter().take(catalog::MAX_TERMS).collect();
@@ -282,9 +224,7 @@ impl Filter {
                 Ok(query) => break query,
                 Err(error) => {
                     // The failed term, by its text; quoted terms never fail.
-                    let at = kept
-                        .iter()
-                        .position(|r| text.get(r.clone()) == Some(error.term.as_str()));
+                    let at = kept.iter().position(|r| text.get(r.clone()) == Some(error.term.as_str()));
                     match at {
                         Some(at) => {
                             let span = kept.remove(at);
@@ -301,37 +241,19 @@ impl Filter {
         let mut terms = Vec::new();
         for (term, span) in query.terms.into_iter().zip(kept) {
             if let Some(key) = unsupported(&term) {
-                errors.push((
-                    span,
-                    format!("{key} is a library filter, not one of this list"),
-                ));
+                errors.push((span, format!("{key} is a library filter, not one of this list")));
                 continue;
             }
-            chips.push(Chip {
-                label: term.chip(),
-                span,
-                error: None,
-            });
+            chips.push(Chip { label: term.chip(), span, error: None });
             terms.push(term);
         }
         let names: Vec<&str> = fields.fields.iter().map(|f| f.name.as_str()).collect();
         for (span, message) in errors {
-            let example = names
-                .first()
-                .map(|n| format!(" (try {n}:…)"))
-                .unwrap_or_default();
-            chips.push(Chip {
-                label: text.get(span.clone()).unwrap_or_default().to_owned(),
-                span,
-                error: Some(format!("{message}{example}")),
-            });
+            let example = names.first().map(|n| format!(" (try {n}:…)")).unwrap_or_default();
+            chips.push(Chip { label: text.get(span.clone()).unwrap_or_default().to_owned(), span, error: Some(format!("{message}{example}")) });
         }
         chips.sort_by_key(|c| c.span.start);
-        Self {
-            text: text.to_owned(),
-            chips,
-            query: CatalogQuery { terms },
-        }
+        Self { text: text.to_owned(), chips, query: CatalogQuery { terms } }
     }
 
     /// No term applies: every row shows.
@@ -348,36 +270,25 @@ impl Filter {
             fields.value(i, &cell(i))
         };
         let package = || {
-            fields
-                .fields
-                .iter()
-                .position(|f| f.package)
-                .and_then(|i| match cell(i) {
-                    Cell::Text(t) => Some(catalog::fold(&t)),
-                    _ => None,
-                })
+            fields.fields.iter().position(|f| f.package).and_then(|i| match cell(i) {
+                Cell::Text(t) => Some(catalog::fold(&t)),
+                _ => None,
+            })
         };
         self.query.terms.iter().all(|term| match term {
             Term::Text { text } => folded.contains(text.as_str()),
             Term::Value { text, readings } => {
-                folded.contains(text.as_str())
-                    || readings
-                        .iter()
-                        .any(|r| field_value(r.field).is_some_and(|v| r.test.accepts(&v)))
+                folded.contains(text.as_str()) || readings.iter().any(|r| field_value(r.field).is_some_and(|v| r.test.accepts(&v)))
             }
             Term::Field { tests, .. } => tests.iter().any(|t| {
                 field_value(t.field).is_some_and(|v| match (&t.test, &v) {
                     // A text column holds the label of a choice-like value.
-                    (Test::Contains { text }, FieldValue::Text(s)) => {
-                        catalog::fold(s).contains(text.as_str())
-                    }
+                    (Test::Contains { text }, FieldValue::Text(s)) => catalog::fold(s).contains(text.as_str()),
                     _ => t.test.accepts(&v),
                 })
             }),
             Term::Package { text } => package().unwrap_or_else(|| folded.clone()).contains(text),
-            Term::SizeCode { code, .. } => package()
-                .unwrap_or_else(|| folded.clone())
-                .contains(code.as_str()),
+            Term::SizeCode { code, .. } => package().unwrap_or_else(|| folded.clone()).contains(code.as_str()),
             _ => true,
         })
     }
@@ -386,9 +297,7 @@ impl Filter {
     pub fn without(&self, span: &Range<usize>) -> String {
         let before = self.text.get(..span.start).unwrap_or_default();
         let after = self.text.get(span.end..).unwrap_or_default();
-        format!("{} {}", before.trim_end(), after.trim_start())
-            .trim()
-            .to_owned()
+        format!("{} {}", before.trim_end(), after.trim_start()).trim().to_owned()
     }
 }
 
@@ -405,34 +314,10 @@ mod tests {
     }
 
     const PARTS: [Part; 4] = [
-        Part {
-            name: "R1 10k",
-            x: 12.0,
-            side: 0,
-            package: "0603",
-            rot: 0.0,
-        },
-        Part {
-            name: "R2 4k7",
-            x: 3.0,
-            side: 1,
-            package: "0402",
-            rot: 90.0,
-        },
-        Part {
-            name: "C1 100n",
-            x: 25.4,
-            side: 0,
-            package: "0603",
-            rot: 180.0,
-        },
-        Part {
-            name: "U1 MCU",
-            x: 40.0,
-            side: 1,
-            package: "QFN-48",
-            rot: 0.0,
-        },
+        Part { name: "R1 10k", x: 12.0, side: 0, package: "0603", rot: 0.0 },
+        Part { name: "R2 4k7", x: 3.0, side: 1, package: "0402", rot: 90.0 },
+        Part { name: "C1 100n", x: 25.4, side: 0, package: "0603", rot: 180.0 },
+        Part { name: "U1 MCU", x: 40.0, side: 1, package: "QFN-48", rot: 0.0 },
     ];
 
     fn fields() -> Fields {
@@ -484,34 +369,15 @@ mod tests {
     fn each_term_is_a_chip_and_a_bad_one_is_an_error_chip() {
         let f = fields();
         let filter = Filter::parse("x>=12 side:left pkg:0603", &f);
-        let labels: Vec<(&str, bool)> = filter
-            .chips
-            .iter()
-            .map(|c| (c.label.as_str(), c.error.is_some()))
-            .collect();
-        assert_eq!(
-            labels,
-            vec![
-                ("x ≥ 12 mm", false),
-                ("side:left", true),
-                ("pkg: 0603", false)
-            ]
-        );
-        let error = filter
-            .chips
-            .get(1)
-            .and_then(|c| c.error.clone())
-            .unwrap_or_default();
+        let labels: Vec<(&str, bool)> = filter.chips.iter().map(|c| (c.label.as_str(), c.error.is_some())).collect();
+        assert_eq!(labels, vec![("x ≥ 12 mm", false), ("side:left", true), ("pkg: 0603", false)]);
+        let error = filter.chips.get(1).and_then(|c| c.error.clone()).unwrap_or_default();
         assert!(error.contains("left"), "{error}");
         assert!(error.contains("try"), "an example: {error}");
         // The other terms still apply.
         assert_eq!(shown("x>=12 side:left pkg:0603"), vec!["R1 10k", "C1 100n"]);
         // Removing a chip removes its term.
-        let bad = filter
-            .chips
-            .get(1)
-            .map(|c| c.span.clone())
-            .unwrap_or_default();
+        let bad = filter.chips.get(1).map(|c| c.span.clone()).unwrap_or_default();
         assert_eq!(filter.without(&bad), "x>=12 pkg:0603");
     }
 
@@ -520,11 +386,7 @@ mod tests {
         let f = fields();
         for text in ["mpn:abc", "pins:8", "colour:red"] {
             let filter = Filter::parse(text, &f);
-            assert!(
-                filter.chips.iter().all(|c| c.error.is_some()),
-                "{text}: {:?}",
-                filter.chips
-            );
+            assert!(filter.chips.iter().all(|c| c.error.is_some()), "{text}: {:?}", filter.chips);
             assert!(filter.is_empty(), "{text} filters nothing out");
         }
         let open = Filter::parse("\"top", &f);
