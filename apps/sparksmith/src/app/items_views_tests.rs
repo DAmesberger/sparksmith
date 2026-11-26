@@ -399,3 +399,99 @@ fn two_different_footprints_are_compared_over_each_other() -> Fallible {
     sparksmith_ui::theme::set_dark(false);
     Ok(())
 }
+
+/// `diff`: two typed values compared key by key, the differing ones
+/// marked, and two candidates as pictures side by side in their sides'
+/// colours; picking a side answers it. Both themes (pictures item-diff-*).
+#[test]
+fn a_diff_marks_what_differs_and_a_side_is_picked() -> Fallible {
+    let (engine, [first, second]) = two_qfn()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
+    let layout = layout(json!([
+        {"part": "diff", "id": "values", "left_at": "/built", "right_at": "/drawing"},
+        {"part": "diff", "id": "parts", "left_at": "/first", "right_at": "/second"}]))?;
+    let data = json!({
+        "built": {"Exposed pad": "1.70 mm", "Pitch": "0.50 mm", "Terminals": 16},
+        "drawing": {"Exposed pad": "1.68 mm", "Pitch": "0.50 mm", "Terminals": 16},
+        "first": first, "second": second});
+    let item = Item {
+        id: egui::Id::unique("diff"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        for shown in [
+            "1 value differs",
+            "\u{2260} Exposed pad",
+            "1.70 mm",
+            "1.68 mm",
+            "Pitch",
+        ] {
+            assert!(
+                views.texts.iter().any(|t| t == shown),
+                "{shown}: {:?}",
+                views.texts
+            );
+        }
+        views.find(Role::Image, "First: QFN-16 EP 1.70 footprint")?;
+        views.find(Role::Image, "Second: QFN-16 EP 1.20 footprint")?;
+        // The values' "Use second", then the parts' "Use first".
+        let seconds: Vec<_> = views
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::RadioButton && n.name == "Use second")
+            .cloned()
+            .collect();
+        let firsts: Vec<_> = views
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::RadioButton && n.name == "Use first")
+            .cloned()
+            .collect();
+        assert_eq!((seconds.len(), firsts.len()), (2, 2));
+        views.frame(click(seconds[0].center()), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let firsts: Vec<_> = views
+            .nodes
+            .iter()
+            .filter(|n| n.role == Role::RadioButton && n.name == "Use first")
+            .cloned()
+            .collect();
+        views.frame(click(firsts[1].center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("values"),
+            Some(&vec!["second".to_owned()])
+        );
+        assert_eq!(
+            state.answer.chosen.get("parts"),
+            Some(&vec!["first".to_owned()])
+        );
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-diff-dark"
+            } else {
+                "item-diff-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
