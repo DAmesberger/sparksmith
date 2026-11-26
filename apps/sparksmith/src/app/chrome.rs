@@ -392,6 +392,20 @@ impl App {
                     self.navigation_bar(ui, layout.canvas);
                     self.toasts_above_navigation(ui, layout.canvas);
                 });
+                // A plugin item open larger covers the canvas (`crate::run_blocks`).
+                if let Some(title) = self.assistant.blocks.larger_title() {
+                    let blocks = &mut self.assistant.blocks;
+                    shell::card(
+                        &ctx,
+                        "run-item-larger",
+                        layout.canvas,
+                        None,
+                        |ui| kit::card_title(ui, &title, ""),
+                        |ui| {
+                            blocks.show_larger(ui);
+                        },
+                    );
+                }
                 if let Some(rect) = layout.browser {
                     let summary = browser::summary(&self.engine);
                     let lit = self.lit();

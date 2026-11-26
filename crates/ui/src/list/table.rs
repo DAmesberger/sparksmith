@@ -23,18 +23,11 @@ pub struct ColumnSpec<'a> {
 
 impl<'a> ColumnSpec<'a> {
     pub fn text(caption: &'a str, min: f32, priority: u8) -> Self {
-        Self {
-            caption,
-            column: Column::new(min, min, priority),
-            numeric: false,
-        }
+        Self { caption, column: Column::new(min, min, priority), numeric: false }
     }
 
     pub fn number(caption: &'a str, min: f32, priority: u8) -> Self {
-        Self {
-            numeric: true,
-            ..Self::text(caption, min, priority)
-        }
+        Self { numeric: true, ..Self::text(caption, min, priority) }
     }
 
     pub fn flex(mut self) -> Self {
@@ -63,12 +56,7 @@ impl Cell<'_> {
     fn text(&self) -> &str {
         match self {
             Cell::Empty => "",
-            Cell::Text(t)
-            | Cell::Strong(t)
-            | Cell::Dim(t)
-            | Cell::Number(t)
-            | Cell::Layer(_, t)
-            | Cell::Net(_, t) => t,
+            Cell::Text(t) | Cell::Strong(t) | Cell::Dim(t) | Cell::Number(t) | Cell::Layer(_, t) | Cell::Net(_, t) => t,
         }
     }
 }
@@ -84,19 +72,11 @@ pub struct TableLayout {
 
 /// Fit the columns into `width`, with each column's ideal width measured
 /// over `rows` (every row, not only the shown ones) so values are never cut.
-pub fn layout<'r>(
-    ui: &Ui,
-    specs: &[ColumnSpec<'_>],
-    width: f32,
-    rows: impl Iterator<Item = &'r [Cell<'r>]>,
-) -> TableLayout {
+pub fn layout<'r>(ui: &Ui, specs: &[ColumnSpec<'_>], width: f32, rows: impl Iterator<Item = &'r [Cell<'r>]>) -> TableLayout {
     let l = ListTokens::get(ui.ctx());
     let font = FontId::proportional(l.fs);
     let caption = FontId::proportional(l.fs_xs);
-    let mut ideal: Vec<f32> = specs
-        .iter()
-        .map(|s| measure::widest(ui, &caption, [s.caption]) + 12.0)
-        .collect();
+    let mut ideal: Vec<f32> = specs.iter().map(|s| measure::widest(ui, &caption, [s.caption]) + 12.0).collect();
     let mut numbers: Vec<Vec<&str>> = vec![Vec::new(); specs.len()];
     // Each distinct text of a column is laid out once: 10 000 vias share
     // a few dozen net names.
@@ -124,23 +104,13 @@ pub fn layout<'r>(
             *w = w.max(text_w + if swatch { l.swatch + l.gap } else { 0.0 });
         }
     }
-    let slots: Vec<Slots> = numbers
-        .iter()
-        .map(|n| measure::slots(ui, &l, n.iter().copied()))
-        .collect();
+    let slots: Vec<Slots> = numbers.iter().map(|n| measure::slots(ui, &l, n.iter().copied())).collect();
     for ((w, s), spec) in ideal.iter_mut().zip(&slots).zip(specs) {
         if spec.numeric {
             *w = w.max(s.width(l.gap * 0.5));
         }
     }
-    let cols: Vec<Column> = specs
-        .iter()
-        .zip(&ideal)
-        .map(|(s, w)| Column {
-            ideal: w.ceil().max(s.column.min),
-            ..s.column
-        })
-        .collect();
+    let cols: Vec<Column> = specs.iter().zip(&ideal).map(|(s, w)| Column { ideal: w.ceil().max(s.column.min), ..s.column }).collect();
     let fit = columns::fit(&cols, (width - 2.0 * l.pad_x).max(0.0), l.column_gap);
     let lefts = fit.lefts(l.column_gap);
     TableLayout { fit, lefts, slots }
@@ -151,33 +121,18 @@ impl TableLayout {
     pub fn cell(&self, rect: Rect, i: usize, pad_x: f32) -> Option<Rect> {
         let left = (*self.lefts.get(i)?)?;
         let width = (*self.fit.widths.get(i)?)?;
-        Some(Rect::from_min_size(
-            pos2(rect.left() + pad_x + left, rect.top()),
-            vec2(width, rect.height()),
-        ))
+        Some(Rect::from_min_size(pos2(rect.left() + pad_x + left, rect.top()), vec2(width, rect.height())))
     }
 }
 
 /// The caption row: captions (a click sorts: ascending, then descending),
 /// the sort arrow and "+n" for columns that left the row. Returns the
 /// column clicked.
-pub fn header(
-    ui: &mut Ui,
-    id: egui::Id,
-    specs: &[ColumnSpec<'_>],
-    layout: &TableLayout,
-    sort: Option<Sort>,
-) -> Option<usize> {
+pub fn header(ui: &mut Ui, id: egui::Id, specs: &[ColumnSpec<'_>], layout: &TableLayout, sort: Option<Sort>) -> Option<usize> {
     let l = ListTokens::get(ui.ctx());
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), l.header_h), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.line_segment(
-        [
-            pos2(rect.left(), rect.bottom() - 0.5),
-            pos2(rect.right(), rect.bottom() - 0.5),
-        ],
-        Stroke::new(1.0, l.line),
-    );
+    painter.line_segment([pos2(rect.left(), rect.bottom() - 0.5), pos2(rect.right(), rect.bottom() - 0.5)], Stroke::new(1.0, l.line));
     let mut clicked = None;
     let font = FontId::proportional(l.fs_xs);
     for (i, spec) in specs.iter().enumerate() {
@@ -186,42 +141,21 @@ pub fn header(
         };
         let response = ui.interact(cell, id.with(("caption", i)), Sense::click());
         let sorted = sort.filter(|s| s.column == i);
-        let ink = if response.hovered() || sorted.is_some() {
-            l.fg
-        } else {
-            l.fg_dim
-        };
+        let ink = if response.hovered() || sorted.is_some() { l.fg } else { l.fg_dim };
         let mut job = LayoutJob::default();
         job.append(spec.caption, 0.0, TextFormat::simple(font.clone(), ink));
         if let Some(s) = sorted {
-            let arrow = if s.ascending {
-                " \u{25b2}"
-            } else {
-                " \u{25bc}"
-            };
-            job.append(
-                arrow,
-                0.0,
-                TextFormat::simple(FontId::proportional(8.0), l.focus),
-            );
+            let arrow = if s.ascending { " \u{25b2}" } else { " \u{25bc}" };
+            job.append(arrow, 0.0, TextFormat::simple(FontId::proportional(8.0), l.focus));
         }
         job.wrap.max_width = cell.width();
         job.wrap.max_rows = 1;
-        job.wrap.overflow_character = Some(super::super::text::ELLIPSIS);
+        job.wrap.overflow_character = Some(crate::text::ELLIPSIS);
         let g = painter.layout_job(job);
-        let x = if spec.numeric {
-            cell.right() - g.size().x
-        } else {
-            cell.left()
-        };
+        let x = if spec.numeric { cell.right() - g.size().x } else { cell.left() };
         painter.galley(pos2(x, cell.center().y - g.size().y / 2.0), g, ink);
         if response.has_focus() {
-            painter.rect_stroke(
-                cell,
-                2.0,
-                Stroke::new(1.0, l.focus),
-                egui::StrokeKind::Inside,
-            );
+            painter.rect_stroke(cell, 2.0, Stroke::new(1.0, l.focus), egui::StrokeKind::Inside);
         }
         let label = match sorted {
             Some(s) if s.ascending => format!("{}, sorted ascending", spec.caption),
@@ -229,29 +163,15 @@ pub fn header(
             None => spec.caption.to_owned(),
         };
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, &label));
-        if response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             clicked = Some(i);
         }
     }
     if !layout.fit.hidden.is_empty() {
-        let names: Vec<&str> = layout
-            .fit
-            .hidden
-            .iter()
-            .filter_map(|i| specs.get(*i).map(|s| s.caption))
-            .collect();
+        let names: Vec<&str> = layout.fit.hidden.iter().filter_map(|i| specs.get(*i).map(|s| s.caption)).collect();
         let text = format!("+{}", names.len());
         let g = painter.layout_no_wrap(text.clone(), FontId::monospace(l.fs_xs), l.fg_faint);
-        let at = Rect::from_min_size(
-            pos2(
-                rect.right() - l.pad_x - g.size().x,
-                rect.center().y - g.size().y / 2.0,
-            ),
-            g.size(),
-        );
+        let at = Rect::from_min_size(pos2(rect.right() - l.pad_x - g.size().x, rect.center().y - g.size().y / 2.0), g.size());
         painter.galley(at.min, g, l.fg_faint);
         let more = format!("{} more columns: {}", names.len(), names.join(", "));
         ui.interact(at, id.with("more-columns"), Sense::hover())
@@ -296,7 +216,7 @@ pub fn row(
             job.wrap.max_width = width.max(1.0);
             job.wrap.max_rows = 1;
             job.wrap.break_anywhere = true;
-            job.wrap.overflow_character = Some(super::super::text::ELLIPSIS);
+            job.wrap.overflow_character = Some(crate::text::ELLIPSIS);
             painter.layout_job(job)
         };
         match cell {
@@ -310,11 +230,7 @@ pub fn row(
                 if g.elided {
                     cut.push(format!("{}: {t}", spec.caption));
                 }
-                let x = if spec.numeric {
-                    at.right() - g.size().x
-                } else {
-                    at.left()
-                };
+                let x = if spec.numeric { at.right() - g.size().x } else { at.left() };
                 painter.galley(pos2(x, cy - g.size().y / 2.0), g, ink);
             }
             Cell::Number(t) => {
@@ -324,11 +240,7 @@ pub fn row(
             Cell::Layer(color, t) | Cell::Net(color, t) => {
                 let c = pos2(at.left() + l.swatch / 2.0, cy);
                 if matches!(cell, Cell::Layer(..)) {
-                    painter.rect_filled(
-                        Rect::from_center_size(c, vec2(l.swatch - 2.0, l.swatch - 2.0)),
-                        2.0,
-                        *color,
-                    );
+                    painter.rect_filled(Rect::from_center_size(c, vec2(l.swatch - 2.0, l.swatch - 2.0)), 2.0, *color);
                 } else {
                     painter.circle_filled(c, l.swatch / 2.0, *color);
                 }
@@ -341,12 +253,8 @@ pub fn row(
             }
         }
     }
-    let label: Vec<String> = specs
-        .iter()
-        .zip(cells)
-        .filter(|(_, c)| !c.text().is_empty())
-        .map(|(s, c)| format!("{}: {}", s.caption, c.text()))
-        .collect();
+    let label: Vec<String> =
+        specs.iter().zip(cells).filter(|(_, c)| !c.text().is_empty()).map(|(s, c)| format!("{}: {}", s.caption, c.text())).collect();
     let label = label.join(", ");
     response.widget_info(|| {
         let mut info = egui::WidgetInfo::selected(egui::Role::Row, true, selected, &label);
@@ -363,11 +271,7 @@ pub fn row(
         })
         .collect();
     hidden.splice(0..0, cut);
-    let response = if hidden.is_empty() {
-        response
-    } else {
-        response.on_hover_text(hidden.join(" \u{b7} "))
-    };
+    let response = if hidden.is_empty() { response } else { response.on_hover_text(hidden.join(" \u{b7} ")) };
     RowResponse {
         clicked: response.clicked(),
         double_clicked: response.double_clicked(),
@@ -386,11 +290,7 @@ fn number(painter: &egui::Painter, l: &ListTokens, at: Rect, text: &str, slots: 
     let mono = measure::mono(l);
     let Some(n) = measure::split(text) else {
         let g = painter.layout_no_wrap(text.to_owned(), mono, l.fg_faint);
-        painter.galley(
-            pos2(at.right() - g.size().x, cy - g.size().y / 2.0),
-            g,
-            l.fg_faint,
-        );
+        painter.galley(pos2(at.right() - g.size().x, cy - g.size().y / 2.0), g, l.fg_faint);
         return;
     };
     let unit_left = at.right() - slots.unit;

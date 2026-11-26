@@ -23,8 +23,8 @@ use sparksmith_assist::usage::Usage;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-const SMALL: egui::Vec2 = egui::vec2(1024.0, 640.0);
-const LARGE: egui::Vec2 = egui::vec2(1920.0, 1080.0);
+pub(super) const SMALL: egui::Vec2 = egui::vec2(1024.0, 640.0);
+pub(super) const LARGE: egui::Vec2 = egui::vec2(1920.0, 1080.0);
 
 /// A model answering from a script shared with the test.
 struct Script(Arc<Mutex<VecDeque<ModelReply>>>);
@@ -63,7 +63,7 @@ fn reply(content: Vec<Part>, stop: StopReason) -> ModelReply {
 }
 
 /// The model's answer to a judgement step.
-fn answer(step: &str, result: Value) -> ModelReply {
+pub(super) fn answer(step: &str, result: Value) -> ModelReply {
     reply(
         vec![Part::ToolCall {
             id: format!("answer-{step}"),
@@ -76,7 +76,7 @@ fn answer(step: &str, result: Value) -> ModelReply {
     )
 }
 
-fn text(text: &str) -> ModelReply {
+pub(super) fn text(text: &str) -> ModelReply {
     reply(vec![Part::text(text)], StopReason::EndTurn)
 }
 
@@ -91,7 +91,7 @@ fn script(after: Vec<ModelReply>) -> Vec<ModelReply> {
 
 /// The demo project on the Component workspace at `window`, its chat on
 /// `replies`.
-fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
+pub(super) fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
     let mut ax = Ax::new(Workspace::Part)?;
     ax.window = window;
     let script = Arc::new(Mutex::new(VecDeque::from(replies)));
@@ -120,7 +120,7 @@ impl egui::DroppedFile for Dropped {
 
 /// Frames until `done`, for up to [`PATIENCE`] of real time (a run's steps
 /// take real work: the PDF read, the generator); the error shows the chat.
-fn wait(ax: &mut Ax, what: &str, mut done: impl FnMut(&Ax) -> bool) -> Fallible {
+pub(super) fn wait(ax: &mut Ax, what: &str, mut done: impl FnMut(&Ax) -> bool) -> Fallible {
     let deadline = std::time::Instant::now() + PATIENCE;
     while std::time::Instant::now() < deadline {
         ax.frame(vec![]);

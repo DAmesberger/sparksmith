@@ -1714,7 +1714,7 @@ impl PcbEditor {
                         let key = list::RowKey::of(("board-param", &n.0));
                         why.as_ref().is_some_and(|(k, _)| *k != key)
                     }),
-                    ..list::ListView::new(
+                    ..list::new_view(
                         list_id,
                         "Board parameters",
                         list::Layout::Bounded {

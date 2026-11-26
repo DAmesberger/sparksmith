@@ -1,0 +1,217 @@
+//! A plugin run in the chat, off the UI thread (`docs/decision-engine.md`,
+//! slice E4): the engine's host loop (`engine::run_plugin`) on the run's
+//! thread, its calls and session work sent to the window like a steps
+//! run's ([`super::worker::WindowDesk`]), and the chat as its
+//! [`Person`]. The window learns a run from the record's rows alone
+//! ([`FromPlugin::Rows`]): the items, their answers, every model request
+//! and call. So a run that is going on and a run read back from its folder
+//! draw from the same rows (`crate::run_blocks`).
+//!
+//! The run is kept in its folder after every step (`run.json`,
+//! `record.jsonl`), and the bundle's item layouts beside them
+//! (`crate::run_blocks::ITEMS_FILE`), so its items draw again after the plugin changed or
+//! was removed.
+use super::worker::{Connect, FromRun, RunJob, WindowDesk};
+use serde_json::{Map, Value};
+use sparksmith_assist::RunConfig;
+use sparksmith_assist::engine::{
+    Bundle, Open, Person, PluginOutcome, PluginRun, Run, Shown, StepRow, Waited, run_plugin,
+};
+use sparksmith_assist::workflow::Loaded;
+use sparksmith_automation::Grant;
+use sparksmith_automation::cancel::Cancel;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::time::Duration;
+
+/// How long a run waiting for the person sleeps between looks at Stop.
+const POLL: Duration = Duration::from_millis(50);
+/// Where a bundle keeps its item layouts.
+const ITEMS: &str = "data/items/";
+
+/// What a plugin run's thread tells the window.
+pub enum FromPlugin {
+    /// The run is about to start: its plugin's title, its item layouts by
+    /// name (the text of each `data/items/<name>.json`) and its folder.
+    Started {
+        title: String,
+        layouts: BTreeMap<String, String>,
+        /// The documents the run was given, by title, for the pages its
+        /// excerpts cite.
+        documents: BTreeMap<String, PathBuf>,
+        folder: Option<PathBuf>,
+    },
+    /// The record's rows since the last.
+    Rows(Vec<StepRow>),
+    /// The items and decisions the run waits on now.
+    Waiting(Vec<u32>),
+    /// Something the person should know about the run (a warning).
+    Note(String),
+    /// The run ended, or was refused before anything ran.
+    Done(Box<Result<PluginOutcome, String>>),
+}
+
+/// The item layouts of `bundle`, by name.
+pub fn layouts(bundle: &Bundle) -> BTreeMap<String, String> {
+    bundle
+        .data
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let name = path.strip_prefix(ITEMS)?.strip_suffix(".json")?;
+            Some((name.to_owned(), String::from_utf8_lossy(bytes).into_owned()))
+        })
+        .collect()
+}
+
+/// The chat as the run's person: what the run shows reaches the window as
+/// the record's rows; a wait waits for the person's answer or Stop.
+struct ChatPerson<'a> {
+    tx: &'a Sender<FromRun>,
+    waited: &'a Receiver<Waited>,
+    cancel: &'a AtomicBool,
+    wake: &'a (dyn Fn() + Send + Sync),
+    /// Rows of the run already sent.
+    sent: usize,
+}
+
+impl ChatPerson<'_> {
+    fn send(&self, news: FromPlugin) {
+        let _ = self.tx.send(FromRun::Plugin(news));
+        (self.wake)();
+    }
+}
+
+impl Person for ChatPerson<'_> {
+    // The rows carry what is shown and closed.
+    fn show(&mut self, _shown: &Shown<'_>) {}
+
+    fn close(&mut self, _id: u32) {}
+
+    fn wait(&mut self, open: &[(u32, Open)]) -> Waited {
+        self.send(FromPlugin::Waiting(
+            open.iter().map(|(id, _)| *id).collect(),
+        ));
+        loop {
+            match self.waited.recv_timeout(POLL) {
+                // An answer to an item the run is past.
+                Ok(Waited::Did { id, .. }) if !open.iter().any(|(o, _)| *o == id) => {}
+                Ok(waited) => return waited,
+                Err(RecvTimeoutError::Timeout) if self.cancel.load(Ordering::Relaxed) => {
+                    return Waited::Stop;
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Waited::Gone,
+            }
+        }
+    }
+
+    fn stepped(&mut self, run: &Run) {
+        let rows = run.rows();
+        if rows.len() > self.sent {
+            let new = rows[self.sent..].to_vec();
+            self.sent = rows.len();
+            self.send(FromPlugin::Rows(new));
+        }
+    }
+
+    fn model_event(&mut self, event: &sparksmith_assist::Event) {
+        if let sparksmith_assist::Event::Warning(text) = event {
+            self.send(FromPlugin::Note(text.clone()));
+        }
+    }
+}
+
+/// What a plugin run starts from: the workflow with its module, the inputs
+/// its card gave, the chat's grant, the run's configuration and the folder
+/// it is kept in.
+pub struct PluginStart {
+    pub loaded: Loaded,
+    pub inputs: Map<String, Value>,
+    pub grant: Grant,
+    pub config: RunConfig,
+    pub folder: Option<PathBuf>,
+}
+
+/// Run the plugin of `start` on the model `connect` reaches, on a thread
+/// of its own. `wake` asks the window for a frame.
+pub fn start_plugin_run(
+    start: PluginStart,
+    connect: Connect,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Result<RunJob, String> {
+    let (tx, rx) = channel();
+    let (waits, waited) = channel();
+    let (answers, _) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    std::thread::Builder::new()
+        .name("assistant-plugin-run".into())
+        .spawn(sparksmith_core::library::standards::carried(move || {
+            let stop = Cancel::from(Arc::clone(&flag));
+            let mut person = ChatPerson {
+                tx: &tx,
+                waited: &waited,
+                cancel: &flag,
+                wake: wake.as_ref(),
+                sent: 0,
+            };
+            let outcome = stop.scope(|| {
+                let bundle = Bundle::load(start.loaded, None)?;
+                let layouts = layouts(&bundle);
+                let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
+                if let Some(folder) = &start.folder {
+                    std::fs::create_dir_all(folder)
+                        .and_then(|()| {
+                            let kept = serde_json::json!({"title": bundle.loaded.workflow.title,
+                                "layouts": layouts, "documents": documents});
+                            std::fs::write(
+                                folder.join(crate::run_blocks::ITEMS_FILE),
+                                kept.to_string(),
+                            )
+                        })
+                        .map_err(|e| format!("{}: {e}", folder.display()))?;
+                }
+                person.send(FromPlugin::Started {
+                    title: bundle.loaded.workflow.title.clone(),
+                    layouts,
+                    documents,
+                    folder: start.folder.clone(),
+                });
+                let mut backend = connect()?;
+                run_plugin(
+                    PluginRun {
+                        bundle: &bundle,
+                        inputs: start.inputs,
+                        grant: start.grant,
+                        config: &start.config,
+                        named: None,
+                        via: String::new(),
+                        window: true,
+                        keep: start.folder.as_deref(),
+                        cache: None,
+                    },
+                    backend.as_mut(),
+                    &mut WindowDesk {
+                        tx: &tx,
+                        wake: wake.as_ref(),
+                    },
+                    &mut person,
+                    &flag,
+                )
+                .map_err(|e| e.to_string())
+            });
+            person.send(FromPlugin::Done(Box::new(outcome)));
+        }))
+        .map_err(|e| format!("could not start the run: {e}"))?;
+    Ok(RunJob {
+        rx,
+        answers,
+        cancel,
+        run: None,
+        result_step: String::new(),
+        waited: Some(waits),
+    })
+}

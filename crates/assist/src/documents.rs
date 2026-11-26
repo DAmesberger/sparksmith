@@ -162,7 +162,9 @@ fn read_pdf(path: &std::path::Path, total: &mut u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn file_title(path: &std::path::Path) -> String {
+/// The title a document read from `path` goes by: its file name, as the
+/// model and a plugin's evidence (`reference`) name it.
+pub fn file_title(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
@@ -600,36 +602,74 @@ struct RenderedPng {
     size: String,
 }
 
+/// Page `page` (from 1) of `bytes` rendered on a white ground, at
+/// [`PAGE_SCALE`] with its long side at most `long_side` pixels.
+fn page_pixmap(
+    bytes: &[u8],
+    page: u32,
+    long_side: f32,
+) -> std::result::Result<hayro::vello_cpu::Pixmap, String> {
+    let pdf = hayro::hayro_syntax::Pdf::new(bytes.to_vec())
+        .map_err(|e| format!("the PDF could not be opened: {e:?}"))?;
+    let pages = pdf.pages();
+    let index = usize::try_from(page.saturating_sub(1)).map_err(|e| e.to_string())?;
+    let Some(page) = pages.get(index) else {
+        return Err("no such page".to_owned());
+    };
+    let (width, height) = page.render_dimensions();
+    let long = width.max(height).max(1.0);
+    // Half a pixel over, so the long side doesn't round down below it.
+    let scale = PAGE_SCALE.min((long_side + 0.5) / long);
+    Ok(hayro::render(
+        page,
+        &hayro::RenderCache::new(),
+        &hayro::hayro_interpret::InterpreterSettings::default(),
+        &hayro::RenderSettings::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    ))
+}
+
 /// A page to PNG on its own thread.
 fn render_page(bytes: Arc<Vec<u8>>, page: u32) -> std::result::Result<RenderedPng, String> {
     isolated(move || -> std::result::Result<RenderedPng, String> {
-        let pdf = hayro::hayro_syntax::Pdf::new(bytes.as_ref().clone())
-            .map_err(|e| format!("the PDF could not be opened: {e:?}"))?;
-        let pages = pdf.pages();
-        let index = usize::try_from(page.saturating_sub(1)).map_err(|e| e.to_string())?;
-        let Some(page) = pages.get(index) else {
-            return Err("no such page".to_owned());
-        };
-        let (width, height) = page.render_dimensions();
-        let long = width.max(height).max(1.0);
-        // Half a pixel over, so the long side doesn't round down below it.
-        let scale = PAGE_SCALE.min((PAGE_LONG_SIDE + 0.5) / long);
-        let pixmap = hayro::render(
-            page,
-            &hayro::RenderCache::new(),
-            &hayro::hayro_interpret::InterpreterSettings::default(),
-            &hayro::RenderSettings::default(),
-            &hayro::PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
-            },
-        );
+        let pixmap = page_pixmap(&bytes, page, PAGE_LONG_SIDE)?;
         let size = format!("{} × {} pixels", pixmap.width(), pixmap.height());
         let bytes = pixmap
             .into_png()
             .map_err(|e| format!("the page could not be encoded: {e}"))?;
         Ok(RenderedPng { bytes, size })
+    })
+    .map_err(|why| format!("the page could not be rendered: {why}"))?
+}
+
+/// A page as a window shows it: its size in pixels and its RGBA pixels,
+/// premultiplied (and opaque: the page is white).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PagePixels {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Page `page` (from 1) of the PDF `bytes`, its long side at most
+/// `long_side` pixels, on its own thread like every PDF read here: the
+/// page an excerpt cites, for the window.
+pub fn render_page_pixels(
+    bytes: Arc<Vec<u8>>,
+    page: u32,
+    long_side: f32,
+) -> std::result::Result<PagePixels, String> {
+    isolated(move || -> std::result::Result<PagePixels, String> {
+        let pixmap = page_pixmap(&bytes, page, long_side)?;
+        Ok(PagePixels {
+            width: u32::from(pixmap.width()),
+            height: u32::from(pixmap.height()),
+            rgba: pixmap.data_as_u8_slice().to_vec(),
+        })
     })
     .map_err(|why| format!("the page could not be rendered: {why}"))?
 }

@@ -213,6 +213,7 @@ impl App {
         // Solidcraft's icons and glyphs, which its UI kit draws only once
         // a host installs them (once per process).
         sparksmith_ui::icon_svg::install();
+        crate::kit::list::install();
         fonts::setup_bundled_fonts(&cc.egui_ctx);
         fonts::load_system_fonts_in_background(&cc.egui_ctx);
         let render_state = cc.wgpu_render_state.as_ref().ok_or("wgpu is required")?;
@@ -2080,6 +2081,8 @@ impl eframe::App for App {
         // on them reaches the run.
         self.workflow_frame(&ctx);
         self.serve_cards(&ctx);
+        self.serve_blocks();
+        self.larger_keys(&ctx);
         self.library_sources(&ctx);
         self.component_subject(&ctx);
         // A2: the Component workspace catalog's action and feed.
@@ -2277,6 +2280,9 @@ mod flow_tests;
 #[cfg(test)]
 #[path = "app/generator_wait_tests.rs"]
 mod generator_wait_tests;
+#[cfg(test)]
+#[path = "app/items_tests.rs"]
+mod items_tests;
 #[cfg(test)]
 #[path = "app/keepout_tests.rs"]
 mod keepout_tests;

@@ -19,12 +19,7 @@ pub struct Column {
 
 impl Column {
     pub fn new(min: f32, ideal: f32, priority: u8) -> Self {
-        Self {
-            min,
-            ideal: ideal.max(min),
-            priority,
-            flex: false,
-        }
+        Self { min, ideal: ideal.max(min), priority, flex: false }
     }
 
     pub fn flex(mut self) -> Self {
@@ -64,13 +59,7 @@ pub fn fit(columns: &[Column], width: f32, gap: f32) -> Fit {
     let mut shown: Vec<bool> = vec![true; columns.len()];
     let need = |shown: &[bool], f: &dyn Fn(&Column) -> f32| {
         let n = shown.iter().filter(|s| **s).count();
-        columns
-            .iter()
-            .zip(shown)
-            .filter(|(_, s)| **s)
-            .map(|(c, _)| f(c))
-            .sum::<f32>()
-            + gap * n.saturating_sub(1) as f32
+        columns.iter().zip(shown).filter(|(_, s)| **s).map(|(c, _)| f(c)).sum::<f32>() + gap * n.saturating_sub(1) as f32
     };
     let mut hidden = Vec::new();
     while need(&shown, &|c| c.min) > width {
@@ -88,11 +77,7 @@ pub fn fit(columns: &[Column], width: f32, gap: f32) -> Fit {
         hidden.push(drop);
     }
     hidden.sort_unstable();
-    let mut widths: Vec<Option<f32>> = columns
-        .iter()
-        .zip(&shown)
-        .map(|(c, s)| s.then_some(c.min))
-        .collect();
+    let mut widths: Vec<Option<f32>> = columns.iter().zip(&shown).map(|(c, s)| s.then_some(c.min)).collect();
     let mut room = (width - need(&shown, &|c| c.min)).max(0.0);
     // Room goes to the fixed columns up to their ideal, most important first.
     let mut order: Vec<usize> = (0..columns.len()).collect();
@@ -109,11 +94,8 @@ pub fn fit(columns: &[Column], width: f32, gap: f32) -> Fit {
         room -= more;
     }
     // The rest to the flex column, else the last shown one.
-    let target = columns
-        .iter()
-        .enumerate()
-        .position(|(i, c)| c.flex && shown.get(i).copied().unwrap_or(false))
-        .or_else(|| shown.iter().rposition(|s| *s));
+    let target =
+        columns.iter().enumerate().position(|(i, c)| c.flex && shown.get(i).copied().unwrap_or(false)).or_else(|| shown.iter().rposition(|s| *s));
     if let Some(Some(w)) = target.and_then(|i| widths.get_mut(i)) {
         *w += room;
     }
@@ -176,11 +158,7 @@ mod tests {
 
     #[test]
     fn equal_priorities_drop_the_rightmost() {
-        let cols = [
-            Column::new(50.0, 50.0, 0),
-            Column::new(50.0, 50.0, 1),
-            Column::new(50.0, 50.0, 1),
-        ];
+        let cols = [Column::new(50.0, 50.0, 0), Column::new(50.0, 50.0, 1), Column::new(50.0, 50.0, 1)];
         assert_eq!(fit(&cols, 110.0, 0.0).hidden, vec![2]);
     }
 }

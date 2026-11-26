@@ -667,7 +667,11 @@ impl PcbEditor {
                     _ => None,
                 }
             }),
-            ..ListView::new(list_id(tab), tab.label(), Layout::Scrolled { height: 0.0 })
+            ..crate::kit::list::new_view(
+                list_id(tab),
+                tab.label(),
+                Layout::Scrolled { height: 0.0 },
+            )
         };
         let mut state = ListState::load(&ctx, view.id);
         let width = ui.available_width();

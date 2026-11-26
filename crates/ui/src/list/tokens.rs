@@ -8,9 +8,9 @@
 //! The user's row density and reduced-motion setting are published into
 //! the egui context once per change ([`publish`]), as the keymap is, so
 //! every list reads the same values.
-use super::super::severity::{self, Level};
+use crate::severity::{self, Level};
+use crate::theme::{self as theme, Tokens};
 use egui::Color32;
-use sparksmith_ui::theme::{self as theme, Tokens};
 
 /// Row density (Settings › Lists). Comfortable adds 6 pt to every row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,8 +39,7 @@ pub fn publish(ctx: &egui::Context, prefs: Prefs) {
 
 /// The published list settings (the defaults when none were published).
 pub fn prefs(ctx: &egui::Context) -> Prefs {
-    ctx.data(|d| d.get_temp::<Prefs>(slot()))
-        .unwrap_or_default()
+    ctx.data(|d| d.get_temp::<Prefs>(slot())).unwrap_or_default()
 }
 
 /// Every list size, colour and duration.
@@ -102,6 +101,31 @@ pub struct ListTokens {
     pub flash_time: f32,
 }
 
+/// The board sides' colours, top then bottom: the host's own palette, which
+/// it installs once ([`install_layer_colours`]); the theme's accents until
+/// then.
+pub type LayerColours = fn() -> [Color32; 2];
+
+static LAYER_COLOURS: std::sync::RwLock<Option<LayerColours>> = std::sync::RwLock::new(None);
+
+/// Install the host's board side colours.
+pub fn install_layer_colours(colours: LayerColours) {
+    if let Ok(mut held) = LAYER_COLOURS.write() {
+        *held = Some(colours);
+    }
+}
+
+fn layer_colours() -> [Color32; 2] {
+    let installed = LAYER_COLOURS.read().ok().and_then(|held| *held);
+    match installed {
+        Some(colours) => colours(),
+        None => {
+            let t = Tokens::get();
+            [t.form_primary, t.accent]
+        }
+    }
+}
+
 impl ListTokens {
     /// The tokens for `ctx`'s published settings and the current theme.
     pub fn get(ctx: &egui::Context) -> Self {
@@ -111,23 +135,13 @@ impl ListTokens {
     pub fn with(prefs: Prefs) -> Self {
         let t = Tokens::get();
         let dark = theme::is_dark();
-        let board = crate::palette::board();
-        let comfortable = if prefs.density == Density::Comfortable {
-            6.0
-        } else {
-            0.0
-        };
+        let [layer_top, layer_bottom] = layer_colours();
+        let comfortable = if prefs.density == Density::Comfortable { 6.0 } else { 0.0 };
         let time = |s: f32| if prefs.reduced_motion { 0.0 } else { s };
         let (xh, xh_line) = if dark {
-            (
-                Color32::from_rgb(58, 49, 19),
-                Color32::from_rgb(240, 192, 64),
-            )
+            (Color32::from_rgb(58, 49, 19), Color32::from_rgb(240, 192, 64))
         } else {
-            (
-                Color32::from_rgb(255, 241, 191),
-                Color32::from_rgb(212, 154, 0),
-            )
+            (Color32::from_rgb(255, 241, 191), Color32::from_rgb(212, 154, 0))
         };
         Self {
             row_h: 26.0 + comfortable,
@@ -165,14 +179,10 @@ impl ListTokens {
             line: t.border,
             line_strong: t.border.gamma_multiply(1.6),
             focus: t.form_primary,
-            flash: if dark {
-                Color32::from_rgb(90, 71, 16)
-            } else {
-                Color32::from_rgb(255, 232, 163)
-            },
+            flash: if dark { Color32::from_rgb(90, 71, 16) } else { Color32::from_rgb(255, 232, 163) },
             shimmer: t.hover,
-            layer_top: board.copper_top,
-            layer_bottom: board.copper_bottom,
+            layer_top,
+            layer_bottom,
 
             motion_fast: time(0.09),
             motion: time(0.17),
@@ -204,24 +214,12 @@ mod tests {
     #[test]
     fn comfortable_adds_six_points_and_reduced_motion_zeroes_durations() {
         let compact = ListTokens::with(Prefs::default());
-        let comfy = ListTokens::with(Prefs {
-            density: Density::Comfortable,
-            reduced_motion: false,
-        });
+        let comfy = ListTokens::with(Prefs { density: Density::Comfortable, reduced_motion: false });
         assert_eq!(compact.row_h, 26.0);
         assert_eq!(comfy.row_h, 32.0);
-        let reduced = ListTokens::with(Prefs {
-            density: Density::Compact,
-            reduced_motion: true,
-        });
+        let reduced = ListTokens::with(Prefs { density: Density::Compact, reduced_motion: true });
         assert!(compact.motion > 0.0 && compact.flash_time > 0.0);
-        for d in [
-            reduced.motion_fast,
-            reduced.motion,
-            reduced.motion_slow,
-            reduced.motion_flip,
-            reduced.flash_time,
-        ] {
+        for d in [reduced.motion_fast, reduced.motion, reduced.motion_slow, reduced.motion_flip, reduced.flash_time] {
             assert_eq!(d, 0.0);
         }
     }
@@ -230,13 +228,7 @@ mod tests {
     fn prefs_published_to_a_context_reach_its_lists() {
         let ctx = egui::Context::default();
         assert_eq!(ListTokens::get(&ctx).row_h, 26.0);
-        publish(
-            &ctx,
-            Prefs {
-                density: Density::Comfortable,
-                reduced_motion: true,
-            },
-        );
+        publish(&ctx, Prefs { density: Density::Comfortable, reduced_motion: true });
         assert_eq!(ListTokens::get(&ctx).row_h, 32.0);
         assert_eq!(ListTokens::get(&ctx).motion, 0.0);
     }
@@ -249,14 +241,8 @@ mod tests {
             theme::set_dark(dark);
             let l = ListTokens::with(Prefs::default());
             for back in [l.surface, l.hover, l.sel] {
-                assert!(
-                    crate::kit::contrast(l.fg, back) >= 4.5,
-                    "fg on {back:?} (dark {dark})"
-                );
-                assert!(
-                    crate::kit::contrast(l.fg_faint, back) >= 3.0,
-                    "faint on {back:?} (dark {dark})"
-                );
+                assert!(crate::theme::contrast(l.fg, back) >= 4.5, "fg on {back:?} (dark {dark})");
+                assert!(crate::theme::contrast(l.fg_faint, back) >= 3.0, "faint on {back:?} (dark {dark})");
             }
             assert_ne!(l.sel_line, l.xh_line, "cross-highlight is not selection");
         }

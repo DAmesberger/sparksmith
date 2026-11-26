@@ -49,24 +49,12 @@ pub struct Line<'a> {
 impl<'a> Line<'a> {
     /// An item that does not fold.
     pub fn item(key: RowKey, name: &'a str) -> Self {
-        Self {
-            key,
-            parent: None,
-            fold: Fold::Leaf,
-            header: false,
-            name,
-        }
+        Self { key, parent: None, fold: Fold::Leaf, header: false, name }
     }
 
     /// A group header, open or folded.
     pub fn header(key: RowKey, name: &'a str, folded: bool) -> Self {
-        Self {
-            key,
-            parent: None,
-            fold: if folded { Fold::Folded } else { Fold::Open },
-            header: true,
-            name,
-        }
+        Self { key, parent: None, fold: if folded { Fold::Folded } else { Fold::Open }, header: true, name }
     }
 
     pub fn under(mut self, parent: RowKey) -> Self {
@@ -101,21 +89,13 @@ fn natural(a: &str, b: &str, fold: bool) -> std::cmp::Ordering {
                 };
                 let (da, db) = (take(&mut a), take(&mut b));
                 let (ta, tb) = (da.trim_start_matches('0'), db.trim_start_matches('0'));
-                let order = ta
-                    .len()
-                    .cmp(&tb.len())
-                    .then_with(|| ta.cmp(tb))
-                    .then_with(|| da.len().cmp(&db.len()));
+                let order = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb)).then_with(|| da.len().cmp(&db.len()));
                 if order != Ordering::Equal {
                     return order;
                 }
             }
             (Some(x), Some(y)) => {
-                let order = if fold {
-                    x.to_lowercase().cmp(y.to_lowercase())
-                } else {
-                    x.cmp(&y)
-                };
+                let order = if fold { x.to_lowercase().cmp(y.to_lowercase()) } else { x.cmp(&y) };
                 if order != Ordering::Equal {
                     return order;
                 }
@@ -134,10 +114,7 @@ mod tests {
     fn designators_sort_naturally() {
         let mut refs = vec!["R10", "C2", "R2", "r1", "R100", "U1", "C10", "R02"];
         refs.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(
-            refs,
-            vec!["C2", "C10", "r1", "R2", "R02", "R10", "R100", "U1"]
-        );
+        assert_eq!(refs, vec!["C2", "C10", "r1", "R2", "R02", "R10", "R100", "U1"]);
     }
 
     #[test]

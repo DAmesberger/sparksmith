@@ -5,6 +5,8 @@
 //! `consume_shortcut`, `key_down`, `key_released`, `num_presses`) outside
 //! the dispatch layer, except the counted, reasoned exceptions below.
 //! Test code (`#[cfg(test)]` items and `*tests.rs` files) is not checked.
+//! The toolkit's list system (`crates/ui/src/list`), whose keys are the
+//! app's, is checked too: its files are named from the workspace root.
 use crate::{Result, root};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -57,7 +59,7 @@ const EXCEPTIONS: &[(&str, usize, &str)] = &[
         "text field: Enter commits and Esc drops or reverts the dimension being typed",
     ),
     (
-        "kit/list/edit.rs",
+        "crates/ui/src/list/edit.rs",
         2,
         "text field: Esc cancels and Tab moves to the next row in the inline list edit (one helper for every list)",
     ),
@@ -223,18 +225,30 @@ fn scan(source: &str) -> std::result::Result<Vec<usize>, String> {
     Ok(finder.lines)
 }
 
+/// The folders checked, each with what its files' names start with.
+const CHECKED: &[(&str, &str)] = &[
+    ("apps/sparksmith/src", ""),
+    ("crates/ui/src/list", "crates/ui/src/list/"),
+];
+
 pub fn check() -> Result<()> {
-    let base = root()?.join("apps/sparksmith/src");
     let mut files = Vec::new();
-    rust_files(&base, &mut files)?;
+    for (folder, prefix) in CHECKED {
+        let base = root()?.join(folder);
+        let mut found = Vec::new();
+        rust_files(&base, &mut found)?;
+        for file in found {
+            let name = file
+                .strip_prefix(&base)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((format!("{prefix}{name}"), file));
+        }
+    }
     let allowed: BTreeMap<&str, usize> = EXCEPTIONS.iter().map(|(f, n, _)| (*f, *n)).collect();
     let mut violations = Vec::new();
-    for file in files {
-        let relative = file
-            .strip_prefix(&base)
-            .map_err(|e| e.to_string())?
-            .to_string_lossy()
-            .replace('\\', "/");
+    for (relative, file) in files {
         if relative.ends_with("tests.rs") || LAYER.contains(&relative.as_str()) {
             continue;
         }

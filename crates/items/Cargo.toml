@@ -1,0 +1,19 @@
+[package]
+name = "sparksmith-items"
+description = "What a plugin shows: item layouts of the app's components, their answers and drawings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# JSON schemas of the layout types, for hosts that describe them.
+schema = ["dep:schemars"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+schemars = { workspace = true, optional = true }

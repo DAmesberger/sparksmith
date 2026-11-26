@@ -28,7 +28,7 @@ pub mod pick;
 pub mod review;
 mod rows;
 mod search;
-pub mod severity;
+pub use sparksmith_ui::severity;
 pub mod text;
 pub mod toast;
 mod tree;
@@ -44,7 +44,6 @@ pub use tree::*;
 pub use {dialog::DialogPanel, issues::issue_line, severity::severity_glyph};
 
 use egui::{Color32, Painter, Pos2, Rect, vec2};
-use sparksmith_ui::icons;
 use sparksmith_ui::theme::Tokens;
 
 /// A count and its noun: "1 rule", "0 rules", "3 entries". `one` is the
@@ -84,33 +83,12 @@ pub fn chevron(painter: &Painter, rect: Rect, down: bool, ink: Color32) {
 }
 
 /// A full-colour icon in a square of `size` centred at `center`.
-pub fn icon(painter: &Painter, center: Pos2, size: f32, name: &str, opacity: f32) {
-    icons::paint_icon(
-        painter,
-        Rect::from_center_size(center, vec2(size, size)),
-        name,
-        opacity,
-    );
-}
+pub use sparksmith_ui::icons::icon;
 
 /// The WCAG contrast ratio of two opaque colours, for tests against the
 /// theme's tokens.
 #[cfg(test)]
-pub fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-    let channel = |c: u8| {
-        let c = f32::from(c) / 255.0;
-        if c <= 0.03928 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let luminance = |c: egui::Color32| {
-        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
-}
+pub use sparksmith_ui::theme::contrast;
 
 /// The height of the canvas's floating navigation bar (fit view and view
 /// options) and of the gap under it: the band at the canvas's bottom that

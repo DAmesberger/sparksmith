@@ -33,6 +33,8 @@ sparksmith-io.workspace = true
 sparksmith-solidcraft.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-assist.workspace = true
+sparksmith-generator-abi = { workspace = true, features = ["step"] }
+sparksmith-items.workspace = true
 sparksmith-ui.workspace = true
 solidcraft-viewport-gpu.workspace = true
 solidcraft-viewport-egui.workspace = true
@@ -58,6 +60,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 block2 = "0.6"
 
 [dev-dependencies]
+sha2.workspace = true
 sparksmith-core = { workspace = true, features = ["test-fixtures"] }
 sparksmith-io = { workspace = true, features = ["seeded-faults"] }
 sparksmith-automation = { workspace = true, features = ["test-fixtures"] }

@@ -7345,14 +7345,17 @@ dependencies = [
  "pollster 0.4.0",
  "rfd",
  "serde_json",
+ "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "spade",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",
+ "sparksmith-generator-abi",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-solidcraft",
  "sparksmith-ui",
  "tempfile",
@@ -7420,6 +7423,7 @@ dependencies = [
  "sparksmith-generators",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-kicad",
  "sparksmith-parts-contract",
  "sparksmith-solidcraft",
@@ -7735,6 +7739,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-items"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "sparksmith-kicad"
 version = "0.1.0"
 dependencies = [
@@ -7797,6 +7810,7 @@ dependencies = [
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "sparksmith-core",
+ "sparksmith-items",
  "tempfile",
  "tiny-skia",
  "toml 1.1.8+spec-1.1.0",

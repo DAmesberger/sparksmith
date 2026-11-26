@@ -129,6 +129,8 @@ impl Ax {
         app.workspace = workspace;
         // Settings › AI reads and writes here, never the person's config.
         app.settings_window.ai = settings_ai::AiPage::at(dir.path().join("config"));
+        // Plugin runs are kept here, never in the person's data folder.
+        app.assistant.data_dir = Some(dir.path().join("data"));
         // The shipped workflows only, never the person's own; documents are
         // copied into the test's folder.
         app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
@@ -402,7 +404,7 @@ impl Ax {
 }
 
 /// The nodes of `update` in tree order, each with its accessible name.
-fn nodes(update: &TreeUpdate) -> Vec<Node> {
+pub(crate) fn nodes(update: &TreeUpdate) -> Vec<Node> {
     let index: HashMap<NodeId, usize> = update
         .nodes
         .iter()

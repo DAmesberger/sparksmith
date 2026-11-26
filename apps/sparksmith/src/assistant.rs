@@ -21,6 +21,7 @@
 mod conversation;
 mod markdown;
 pub mod mentions;
+pub mod plugin_worker;
 pub mod questions;
 pub mod worker;
 
@@ -227,6 +228,11 @@ pub struct Assistant {
     pub job: Option<Job>,
     /// The workflow run going on in the conversation.
     pub run: Option<RunJob>,
+    /// The chat's plugin runs, each one block (`crate::run_blocks`).
+    pub blocks: crate::run_blocks::RunBlocks,
+    /// The app's data folder plugin runs are kept in: this one (tests),
+    /// else the user's (`UserDirs::data_from_env`).
+    pub data_dir: Option<std::path::PathBuf>,
     /// Runs that ended, for their result cards' Undo run.
     pub runs: Vec<RunDone>,
     /// What the model is told with the person's next message: a workflow
@@ -272,6 +278,8 @@ impl Default for Assistant {
             history: Vec::new(),
             job: None,
             run: None,
+            blocks: crate::run_blocks::RunBlocks::default(),
+            data_dir: None,
             runs: Vec::new(),
             notes: Vec::new(),
             turn: None,
@@ -542,6 +550,7 @@ impl Assistant {
                         actions.push(Action::Card(action));
                     }
                 }
+                Item::Run(key) => self.blocks.show_key(ui, *key),
                 Item::Condensed { line, record } | Item::Nudged { line, note: record } => {
                     kit::rule(ui);
                     if disclosure(ui, open, line, "", None).clicked() {
@@ -949,7 +958,7 @@ fn icon_button(ui: &mut Ui, icon: &str, label: &str) -> egui::Response {
 }
 
 /// A one-line row that expands: its text, and a state at its end.
-fn disclosure(
+pub(crate) fn disclosure(
     ui: &mut Ui,
     open: bool,
     text: &str,
@@ -1010,7 +1019,7 @@ fn disclosure(
 }
 
 /// An expanded row's text: monospace, small, selectable.
-fn detail(ui: &mut Ui, text: &str) {
+pub(crate) fn detail(ui: &mut Ui, text: &str) {
     let t = Tokens::get();
     egui::Frame::NONE
         .fill(t.input_fill())

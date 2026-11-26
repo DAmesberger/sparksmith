@@ -103,9 +103,14 @@ pub fn check() -> Result<()> {
         rust_files(&root.join(directory), &mut files)?;
     }
     let mut violations = Vec::new();
-    // The vendored kit is where `Container` and `Window` themselves are built.
+    // The vendored kit is where `Container` and `Window` themselves are built;
+    // the list system, moved into the toolkit from the app, stays checked.
     let kit = root.join("crates/ui");
-    for file in files.into_iter().filter(|f| !f.starts_with(&kit)) {
+    let list = root.join("crates/ui/src/list");
+    for file in files
+        .into_iter()
+        .filter(|f| !f.starts_with(&kit) || f.starts_with(&list))
+    {
         let source = std::fs::read_to_string(&file)?;
         let syntax = syn::parse_file(&source)
             .map_err(|e| format!("{}: cannot parse: {e}", file.display()))?;
