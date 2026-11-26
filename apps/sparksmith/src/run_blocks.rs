@@ -130,6 +130,9 @@ pub struct RunBlock {
     pub labels: Vec<String>,
     /// The pages its excerpts cite, from the documents it was given.
     pub pages: Pages,
+    /// "Not tuned for your model; …": shown under the block's line, open
+    /// or folded.
+    pub warning: Option<String>,
 }
 
 impl RunBlock {
@@ -153,6 +156,7 @@ impl RunBlock {
             folder: None,
             labels: Vec::new(),
             pages: Pages::default(),
+            warning: None,
         }
     }
 
@@ -184,6 +188,7 @@ impl RunBlock {
         let documents: BTreeMap<String, PathBuf> =
             serde_json::from_value(kept["documents"].clone()).unwrap_or_default();
         block.pages.set_documents(documents);
+        block.warning = kept["warning"].as_str().map(str::to_owned);
         for line in read(RECORD_FILE)?.lines().take(MAX_ROWS) {
             let row: Value =
                 serde_json::from_str(line).map_err(|e| format!("{RECORD_FILE}: {e}"))?;
@@ -913,6 +918,10 @@ fn show_block(
                     actions.push(Did::Run(RunAction::UndoRun { key }));
                 }
             });
+            // Open or folded, the run says it is not tuned for the model.
+            if let Some(warning) = &block.warning {
+                chat_cards::note(ui, warning);
+            }
             if !block.open() {
                 return;
             }

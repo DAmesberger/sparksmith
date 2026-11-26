@@ -42,6 +42,9 @@ pub enum FromPlugin {
         /// The documents the run was given, by title, for the pages its
         /// excerpts cite.
         documents: BTreeMap<String, PathBuf>,
+        /// "Not tuned for your model; …" when the plugin has no harness for
+        /// the run's model and it runs on its fallback.
+        warning: Option<String>,
         folder: Option<PathBuf>,
     },
     /// The record's rows since the last.
@@ -52,6 +55,19 @@ pub enum FromPlugin {
     Note(String),
     /// The run ended, or was refused before anything ran.
     Done(Box<Result<PluginOutcome, String>>),
+}
+
+/// What the run block and the chat say when `bundle` has no harness made
+/// for `model` and runs on its fallback (or the generic one); `None` when
+/// a harness lists the model or the person named one.
+pub fn not_tuned(bundle: &Bundle, model: &str) -> Option<String> {
+    let chosen = bundle.choose(model, None).ok()?;
+    chosen.warns().then(|| {
+        format!(
+            "Not tuned for your model; it runs on the harness made for {}",
+            chosen.harness.file.title
+        )
+    })
 }
 
 /// The item layouts of `bundle`, by name.
@@ -162,11 +178,12 @@ pub fn start_plugin_run(
                 let bundle = Bundle::load(start.loaded, None)?;
                 let layouts = layouts(&bundle);
                 let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
+                let warning = not_tuned(&bundle, &start.config.profile.model);
                 if let Some(folder) = &start.folder {
                     std::fs::create_dir_all(folder)
                         .and_then(|()| {
                             let kept = serde_json::json!({"title": bundle.loaded.workflow.title,
-                                "layouts": layouts, "documents": documents});
+                                "layouts": layouts, "documents": documents, "warning": warning});
                             std::fs::write(
                                 folder.join(crate::run_blocks::ITEMS_FILE),
                                 kept.to_string(),
@@ -178,6 +195,7 @@ pub fn start_plugin_run(
                     title: bundle.loaded.workflow.title.clone(),
                     layouts,
                     documents,
+                    warning: warning.clone(),
                     folder: start.folder.clone(),
                 });
                 let mut backend = connect()?;

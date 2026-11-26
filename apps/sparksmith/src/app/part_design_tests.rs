@@ -87,6 +87,9 @@ fn started() -> Fallible<Ax> {
     Ok(ax)
 }
 
+/// What the block says of a run on the plugin's fallback harness.
+const NOT_TUNED: &str = "Not tuned for your model; it runs on the harness made for Baseline";
+
 fn block(ax: &Ax) -> Option<&RunBlock> {
     ax.app
         .assistant
@@ -125,6 +128,9 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         "several presets: {}",
         ax.dump()
     );
+    // No harness of the plugin lists the scripted model: it runs on the
+    // baseline, and the block says so.
+    assert!(ax.has(Role::Label, NOT_TUNED), "{}", ax.dump());
     pictures(&mut ax, "m1-generator-choice")?;
     ax.button("Choose")?;
 
@@ -174,6 +180,13 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
     // One component made, its lands what the drawing states.
     let library = &ax.app.engine.project().library;
     assert!(!library.components.is_empty(), "the part was made");
+    // Folded, the block still says so, and so does the model's note.
+    assert!(ax.has(Role::Label, NOT_TUNED), "{}", ax.dump());
+    assert!(
+        ax.app.assistant.notes.iter().any(|n| n.contains(NOT_TUNED)),
+        "{:?}",
+        ax.app.assistant.notes
+    );
     pictures(&mut ax, "m1-done")?;
     Ok(())
 }

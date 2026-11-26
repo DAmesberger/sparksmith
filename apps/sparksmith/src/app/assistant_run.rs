@@ -271,12 +271,14 @@ impl App {
                 title,
                 layouts,
                 documents,
+                warning,
                 folder,
             } => {
                 if let Some(block) = self.assistant.blocks.get_mut(key) {
                     block.title = title;
                     block.set_layouts(&layouts);
                     block.pages.set_documents(documents);
+                    block.warning = warning;
                     block.folder = folder;
                 }
                 let title = self
@@ -387,6 +389,14 @@ impl App {
         match failed {
             Some(why) => note.push_str(&format!(": {why}.")),
             None => note.push_str(&format!(": {summary}.")),
+        }
+        if let Some(warning) = self
+            .assistant
+            .blocks
+            .get(key)
+            .and_then(|b| b.warning.clone())
+        {
+            note.push_str(&format!(" {warning}."));
         }
         if !result.is_empty() {
             note.push_str(&format!(" Its result: {result}"));

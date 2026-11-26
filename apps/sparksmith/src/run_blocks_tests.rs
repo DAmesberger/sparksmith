@@ -122,7 +122,9 @@ fn a_finished_run_draws_again_from_its_folder_alone() -> Fallible {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join(ITEMS_FILE),
-        json!({"title": "Part design", "layouts": {"review": REVIEW}}).to_string(),
+        json!({"title": "Part design", "layouts": {"review": REVIEW},
+            "warning": "Not tuned for your model; it runs on the harness made for Baseline"})
+        .to_string(),
     )?;
     let mut record = String::new();
     for row in rows(false) {
@@ -140,6 +142,12 @@ fn a_finished_run_draws_again_from_its_folder_alone() -> Fallible {
     )?;
     let block = RunBlock::from_folder(dir.path())?;
     assert_eq!(block.title, "Part design");
+    assert!(
+        block
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("Not tuned"))
+    );
     assert!(!block.live);
     assert_eq!(block.line(), "stopped at the pins");
     assert_eq!(block.item_ids(), vec![2]);

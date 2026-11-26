@@ -165,6 +165,8 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         assert!(ax.has(Role::DisclosureTriangle, "project.bom: done"));
         assert!(ax.has(Role::Button, "Stop Step fixture"));
         assert!(ax.has(Role::Button, "Choose"));
+        // A harness lists the model: no word of tuning.
+        assert!(ax.all_prefix(Role::Label, "Not tuned").is_empty());
 
         // Larger: the same item over the canvas; the chat says where it is.
         ax.button(&format!("Open {QUESTION} larger"))?;
