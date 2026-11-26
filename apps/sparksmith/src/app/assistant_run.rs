@@ -36,7 +36,7 @@ const PER_FRAME: usize = 64;
 const RESULT_CHARS: usize = 4_000;
 /// How a plugin run's id starts: its block's key follows.
 const PLUGIN_RUN: &str = "plugin:";
-/// Where plugin runs are kept, in the app's config folder.
+/// Where plugin runs are kept, in the app's data folder.
 const RUNS_FOLDER: &str = "runs";
 
 fn plugin_run_id(key: u64) -> String {
@@ -219,7 +219,7 @@ impl App {
 
     /// Start the plugin of `loaded` (a workflow with a module of its own) on
     /// the engine's host loop: one block in the chat, kept in a folder of
-    /// the app's own ([`RUNS_FOLDER`]).
+    /// the app's data folder ([`RUNS_FOLDER`]).
     fn start_plugin(
         &mut self,
         loaded: sparksmith_assist::workflow::Loaded,
@@ -236,11 +236,12 @@ impl App {
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let folder = self.settings_window.ai.config_dir().map(|config| {
-            config
-                .join(RUNS_FOLDER)
-                .join(format!("run-{started}-{key}"))
-        });
+        let folder = self
+            .assistant
+            .data_dir
+            .clone()
+            .or_else(|| sparksmith_io::settings::UserDirs::data_from_env().ok())
+            .map(|data| data.join(RUNS_FOLDER).join(format!("run-{started}-{key}")));
         let mut job = plugin_worker::start_plugin_run(
             PluginStart {
                 loaded,

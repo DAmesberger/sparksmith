@@ -262,7 +262,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         // Kept in the app's own folder, never the project's: the record
         // holds the model's replies.
         assert!(
-            kept.starts_with(ax.dir.path().join("config").join("runs")),
+            kept.starts_with(ax.dir.path().join("data").join("runs")),
             "{kept:?}"
         );
         let again = RunBlock::from_folder(&kept)?;

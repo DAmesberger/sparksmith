@@ -42,6 +42,8 @@ pub const CONFIG_VAR: &str = "SPARKSMITH_CONFIG_DIR";
 pub const CACHE_VAR: &str = "SPARKSMITH_CACHE_DIR";
 /// Overrides the recovery directory (tests, sandboxes).
 pub const RECOVERY_VAR: &str = "SPARKSMITH_RECOVERY_DIR";
+/// Overrides the data directory (tests, sandboxes).
+pub const DATA_VAR: &str = "SPARKSMITH_DATA_DIR";
 /// The per-user folder name (config, cache, Linux state): the product's
 /// short name.
 const APP_DIR: &str = sparksmith_core::product::SHORT_NAME;
@@ -582,6 +584,35 @@ impl UserDirs {
         self.config.join(crate::plugin_approvals::APPROVALS_FILE)
     }
 
+    /// Where the app keeps what it writes for the person and that is
+    /// neither a setting nor a cache (the assistant's plugin runs, whose
+    /// records hold model replies): `SPARKSMITH_DATA_DIR` when set, else
+    /// the platform's data folder (`$XDG_DATA_HOME/sparksmith` or
+    /// `~/.local/share/sparksmith`, `~/Library/Application Support/sparksmith`,
+    /// `%LOCALAPPDATA%\sparksmith\data`). Never inside a project.
+    pub fn data_from_env() -> Result<PathBuf> {
+        Self::data_from_vars(|name| std::env::var_os(name))
+    }
+
+    /// [`UserDirs::data_from_env`] over any variable lookup (tests).
+    pub fn data_from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+        let set = |name: &str| var(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let path = set(DATA_VAR)
+            .or_else(|| platform_dir(&var, "data", APP_DIR))
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "no data directory: set {DATA_VAR} or the platform's home directory"
+                ))
+            })?;
+        if !path.is_absolute() || path.as_os_str().len() > MAX_PATH {
+            return Err(Error::Invalid(format!(
+                "the data directory {} must be an absolute path of at most {MAX_PATH} bytes",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+
     /// Where crash-recovery snapshots live: `SPARKSMITH_RECOVERY_DIR` when
     /// set, else the platform's state directory (`~/Library/Application
     /// Support/Sparksmith/Recovery`, `%LOCALAPPDATA%\Sparksmith\Recovery`,
@@ -623,12 +654,13 @@ fn platform_dir(
     if cfg!(target_os = "macos") {
         let base = home.as_ref()?.join("Library");
         Some(match kind {
-            "config" => base.join("Application Support").join(app_dir),
+            "config" | "data" => base.join("Application Support").join(app_dir),
             _ => base.join("Caches").join(app_dir),
         })
     } else if cfg!(windows) {
         Some(match kind {
             "config" => set("APPDATA")?.join(app_dir),
+            "data" => set("LOCALAPPDATA")?.join(app_dir).join("data"),
             _ => set("LOCALAPPDATA")?.join(app_dir).join("cache"),
         })
     } else {
@@ -636,6 +668,10 @@ fn platform_dir(
             "config" => set("XDG_CONFIG_HOME")
                 .filter(|p| p.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(".config")))?
+                .join(app_dir),
+            "data" => set("XDG_DATA_HOME")
+                .filter(|p| p.is_absolute())
+                .or_else(|| home.as_ref().map(|h| h.join(".local/share")))?
                 .join(app_dir),
             _ => set("XDG_CACHE_HOME")
                 .filter(|p| p.is_absolute())
@@ -1589,6 +1625,41 @@ mod tests {
                 "a relative XDG_STATE_HOME is ignored"
             );
         }
+        Ok(())
+    }
+
+    /// The data folder is the override or the platform's data folder,
+    /// never relative; without a home it is an error.
+    #[test]
+    fn the_data_directory_is_the_override_or_the_platforms() -> Result<()> {
+        let (d, local) = (abs("/d"), abs("/local"));
+        assert_eq!(
+            UserDirs::data_from_vars(vars(&[(DATA_VAR, &d), ("HOME", "/h")]))?,
+            PathBuf::from(&d)
+        );
+        assert!(UserDirs::data_from_vars(vars(&[(DATA_VAR, "rel")])).is_err());
+        assert!(UserDirs::data_from_vars(vars(&[])).is_err());
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                UserDirs::data_from_vars(vars(&[("HOME", "/h")]))?,
+                PathBuf::from("/h/Library/Application Support/sparksmith")
+            );
+        } else if cfg!(windows) {
+            assert_eq!(
+                UserDirs::data_from_vars(vars(&[("LOCALAPPDATA", &local)]))?,
+                PathBuf::from(&local).join("sparksmith").join("data")
+            );
+        } else {
+            assert_eq!(
+                UserDirs::data_from_vars(vars(&[("HOME", "/h")]))?,
+                PathBuf::from("/h/.local/share/sparksmith")
+            );
+            assert_eq!(
+                UserDirs::data_from_vars(vars(&[("HOME", "/h"), ("XDG_DATA_HOME", &d)]))?,
+                PathBuf::from(&d).join("sparksmith")
+            );
+        }
+        let _ = local;
         Ok(())
     }
 

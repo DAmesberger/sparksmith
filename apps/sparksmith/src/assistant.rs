@@ -230,6 +230,9 @@ pub struct Assistant {
     pub run: Option<RunJob>,
     /// The chat's plugin runs, each one block (`crate::run_blocks`).
     pub blocks: crate::run_blocks::RunBlocks,
+    /// The app's data folder plugin runs are kept in: this one (tests),
+    /// else the user's (`UserDirs::data_from_env`).
+    pub data_dir: Option<std::path::PathBuf>,
     /// Runs that ended, for their result cards' Undo run.
     pub runs: Vec<RunDone>,
     /// What the model is told with the person's next message: a workflow
@@ -276,6 +279,7 @@ impl Default for Assistant {
             job: None,
             run: None,
             blocks: crate::run_blocks::RunBlocks::default(),
+            data_dir: None,
             runs: Vec::new(),
             notes: Vec::new(),
             turn: None,
