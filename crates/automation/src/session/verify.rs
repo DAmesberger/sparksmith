@@ -20,6 +20,10 @@ const MAX_MATCHES: usize = 32;
 const MAX_ELSEWHERE: usize = 64;
 /// The words kept on each side of a match, characters.
 const CONTEXT_CHARS: usize = 40;
+/// A page with less text than this, characters, is read as a drawing whose
+/// numbers are graphics rather than text (local models' first part-plugin
+/// run: drawing pages carried under about 300).
+const SPARSE_CHARS: usize = 300;
 /// What may stand between the two ends of a printed range, trimmed.
 const RANGE_MARKS: [&str; 7] = ["-", "–", "—", "~", "to", "...", "…"];
 
@@ -80,6 +84,17 @@ pub enum MatchKind {
     InRange,
 }
 
+/// How much text a page has to check against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PageText {
+    /// None: an image or vector drawing with no text layer.
+    None,
+    /// Under 300 characters: likely a drawing whose dimensions are graphics.
+    Sparse,
+    Text,
+}
+
 /// One place a value is printed.
 #[derive(Serialize, JsonSchema)]
 pub(super) struct PageMatch {
@@ -103,6 +118,13 @@ pub(super) struct ValueOnPageReply {
     matches: Vec<PageMatch>,
     /// The unit is printed on the page as a word; false when none is given.
     unit_on_page: bool,
+    /// How well the page could be checked: a value not found on a page
+    /// with no or little text is unverified, not wrong.
+    page_text: PageText,
+    /// The page's text, characters, spaces left out.
+    page_chars: usize,
+    /// The answer for a person: "page 41 has no text to check against".
+    words: String,
     /// Other pages that print it, when the cited one does not.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     elsewhere: Vec<u32>,
@@ -361,6 +383,22 @@ impl Session {
         let hits = printed(text, params.value, unit);
         let unit_on_page = on_page(text);
         let found = holds(&hits, unit, unit_on_page);
+        let page_chars = text.chars().filter(|c| !c.is_whitespace()).count();
+        let page_text = match page_chars {
+            0 => PageText::None,
+            n if n < SPARSE_CHARS => PageText::Sparse,
+            _ => PageText::Text,
+        };
+        let page = params.page;
+        let words = match (found, page_text) {
+            (true, _) => format!("page {page} prints it"),
+            (false, PageText::None) => format!("page {page} has no text to check against"),
+            (false, PageText::Sparse) => format!(
+                "page {page} has only {page_chars} characters of text, so a drawing may print \
+                 it as graphics: unverified, not wrong"
+            ),
+            (false, PageText::Text) => format!("page {page} does not print it"),
+        };
         let elsewhere = if found {
             Vec::new()
         } else {
@@ -386,6 +424,9 @@ impl Session {
                 })
                 .collect(),
             unit_on_page,
+            page_text,
+            page_chars,
+            words,
             elsewhere,
         })?)
     }

@@ -252,6 +252,8 @@ impl Documents for Table {
                  D2 1.63 1.68 1.73\nL 0.30–0.50\nb 0.18 - 0.30\ne 0.50 BSC",
             ),
             (2, "Revision history. 3 pages."),
+            // A drawing with no text layer.
+            (3, ""),
         ];
         Ok(all
             .iter()
@@ -324,5 +326,30 @@ fn a_value_in_a_min_nom_max_table_or_a_range_is_found_with_its_kind() -> Fallibl
         on_page(&mut session, 1, 1.68, Some("V"))["result"]["found"],
         false
     );
+    Ok(())
+}
+
+#[test]
+fn a_page_with_no_text_is_unverified_not_wrong() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    session.attach_documents(Some(Box::new(Table)));
+    let blank = on_page(&mut session, 3, 1.68, Some("mm"));
+    assert_eq!(blank["ok"], true, "{blank}");
+    let result = &blank["result"];
+    assert_eq!(result["found"], false);
+    assert_eq!(result["page_text"], "none");
+    assert_eq!(result["page_chars"], 0);
+    assert_eq!(result["words"], "page 3 has no text to check against");
+    // Not on page 3, so the page that prints it is named.
+    assert_eq!(result["elsewhere"], json!([1]));
+    // Little text: told apart from a page that has text and lacks it.
+    let sparse = on_page(&mut session, 2, 1.68, Some("mm"));
+    assert_eq!(sparse["result"]["found"], false, "{sparse}");
+    assert_eq!(sparse["result"]["page_text"], "sparse");
+    let words = sparse["result"]["words"].as_str().ok_or("words")?;
+    assert!(words.contains("unverified, not wrong"), "{words}");
+    // Found on a page is found, whatever its length.
+    let found = on_page(&mut session, 1, 1.68, Some("mm"));
+    assert_eq!(found["result"]["words"], "page 1 prints it", "{found}");
     Ok(())
 }
