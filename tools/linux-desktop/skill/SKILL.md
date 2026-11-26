@@ -151,6 +151,13 @@ the Linux host). Element paths change when the window's content changes: find
 again rather than reusing an old `@path`. On Linux the
 app's shortcuts use Ctrl where macOS uses ⌘.
 
+`type` with long text: wtype gives each distinct character of a string its
+own key code, in first-seen order, so the 14th distinct character lands on
+Backspace's code and the 15th on Tab's. egui names a key it cannot name by
+its position, so the app sees a Backspace or Tab press beside the typed
+character. A physical keyboard never does this. Type long text with
+`set-text`, or in short pieces of fewer than 14 distinct characters.
+
 File dialogs are GTK's portal file chooser (xdg-desktop-portal-gtk), a
 separate floating window; `apps` lists it and `--app portal` addresses it.
 To open a file: `key ctrl+l`, `type /results/work/x.sparksmith`, then
