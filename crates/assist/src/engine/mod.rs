@@ -12,6 +12,7 @@
 //! The plugin has no rights of its own: a call is one call through the
 //! front door as the run's caller, and what a run may reach is decided by
 //! the app's grants and gates, in the [`Host`].
+pub mod bench;
 mod bundle;
 mod drive;
 mod host;

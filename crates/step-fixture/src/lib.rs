@@ -511,8 +511,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     // Settled: it goes to the host's ledger, not the state.
                     let settled = pin_table_decision(
                         &state,
+                        // The decision's value is the count; the table
+                        // itself stays behind its handle.
                         Some(answer(
-                            &state.proposal,
+                            &state.terminals.to_string(),
                             "model",
                             format!("Accepted on attempt {}.", state.attempts_total),
                             vec![

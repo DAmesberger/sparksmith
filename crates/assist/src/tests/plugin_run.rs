@@ -218,6 +218,7 @@ fn run(
             via: String::new(),
             window: true,
             keep,
+            cache: None,
         },
         &mut backend,
         &mut session,
@@ -433,6 +434,7 @@ fn a_kept_run_goes_on_in_another_process_on_the_plugin_it_started_with() -> Fall
                 via: String::new(),
                 window: true,
                 keep: Some(&keep),
+                cache: None,
             },
             backend,
             session,
@@ -498,6 +500,7 @@ fn a_model_without_a_tuned_harness_runs_with_the_warning() -> Fallible {
             via: String::new(),
             window: true,
             keep: None,
+            cache: None,
         },
         &mut backend,
         &mut session,
@@ -581,5 +584,196 @@ fn a_rehearsed_call_answers_and_keeps_nothing() -> Fallible {
     );
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(session.engine().project().name, "Renamed");
+    Ok(())
+}
+
+#[test]
+fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Fallible {
+    use crate::engine::bench::{
+        Case, FolderCache, Measured, Oracle, Split, corpus_digest, results, score, table,
+        write_results,
+    };
+    use crate::workflow::plugin::{Results, standing};
+    let dir = tempfile::tempdir()?;
+    let bundle = plugin(&dir.path().join("plugin"), |_| {})?;
+    // Four cases of one corpus. The truth of case "b" says six pins, so
+    // the model's five is wrong there.
+    let mut folders = Vec::new();
+    for (id, split, pins) in [
+        ("a", "dev", "5"),
+        ("b", "dev", "6"),
+        ("c", "held", "5"),
+        ("t", "train", "5"),
+    ] {
+        let folder = dir.path().join("corpus").join(id);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(
+            folder.join("exr22.pdf"),
+            crate::fixtures::text_pdf(&["EXR-22 PIN TABLE PIN 1 GND PIN 2 VCC", ""]),
+        )?;
+        std::fs::write(
+            folder.join("case.json"),
+            json!({"id": id, "split": split,
+                "inputs": {"datasheets": ["exr22.pdf"], "part": format!("EXR-22-{id}"),
+                    "terminals": 5, "check": "project.bom", "apply": "project.rename"},
+                "truth": [
+                    {"decision": "pins/table", "value": pins, "source": "counted by hand"},
+                    {"decision": "package/*", "value": "gull-wing", "source": "the drawing"}]})
+            .to_string(),
+        )?;
+        folders.push(folder);
+    }
+    let config = local_config(131_072)?;
+    let mut cache = FolderCache::new(&dir.path().join("answers"))?;
+    let pass = |bundle: &Bundle,
+                replies: Vec<Value>,
+                cache: &mut FolderCache|
+     -> Fallible<(Vec<_>, usize)> {
+        let mut backend = openai(replies, &config);
+        let mut scores = Vec::new();
+        for folder in &folders {
+            let case = Case::load(folder, &["datasheets"])?;
+            let mut session = profiled_session();
+            let outcome = run_plugin(
+                PluginRun {
+                    bundle,
+                    inputs: case.inputs.clone(),
+                    grant: caller(&config),
+                    config: &config,
+                    named: None,
+                    via: String::new(),
+                    window: false,
+                    keep: None,
+                    cache: Some(&mut *cache),
+                },
+                &mut backend,
+                &mut session,
+                &mut Oracle::new(&case),
+                &AtomicBool::new(false),
+            )?;
+            scores.push(score(&case, &outcome));
+        }
+        Ok((scores, backend.wire.posts.len()))
+    };
+    let answers = || -> Vec<Value> { (1..=4).map(|n| count(&format!("a{n}"), json!(5))).collect() };
+    let (scores, asked) = pass(&bundle, answers(), &mut cache)?;
+    assert_eq!(asked, 4);
+    assert_eq!((cache.hits, cache.misses), (0, 4));
+
+    // Per decision kind: the pin table right or wrong against its truth;
+    // the generator went to the person, who is the truth here.
+    let a = &scores[0];
+    assert_eq!((a.case.as_str(), a.split, a.right), ("a", Split::Dev, true));
+    assert_eq!(a.kinds["pin.table"].right, 1);
+    assert_eq!(a.kinds["package.generator"].person, 1);
+    assert_eq!((a.ended.as_str(), a.requests), ("made", 1));
+    let b = &scores[1];
+    assert!(!b.right);
+    assert_eq!(b.kinds["pin.table"].wrong, 1);
+    // The oracle chose the truth's generator, not the recommended one.
+    assert!(scores.iter().all(|s| s.missing.is_empty()));
+
+    // The harness's results: dev and held, never train; written beside
+    // the harness, which then counts as tuned for this model.
+    let small = &bundle.harnesses[0];
+    let corpus = corpus_digest("toy-parts", &folders)?;
+    let measured = results(
+        &bundle,
+        small,
+        &Measured {
+            model: "local-27b",
+            context_tokens: 131_072,
+            vision: true,
+            corpus: &corpus,
+            day: "2026-11-26",
+        },
+        &scores,
+    );
+    assert_eq!((measured.dev.cases, measured.dev.right), (2, 1));
+    assert_eq!((measured.held.cases, measured.held.right), (1, 1));
+    assert_eq!(
+        (
+            measured.kinds["pin.table"].right,
+            measured.kinds["pin.table"].wrong
+        ),
+        (2, 1)
+    );
+    assert_eq!(measured.kinds["package.generator"].person, 3);
+    assert_eq!(measured.medians.requests, 1);
+    let folder = bundle.loaded.folder.join("harnesses/small");
+    write_results(&folder, &measured)?;
+    let written = Results::parse(
+        &std::fs::read_to_string(folder.join("results.json"))?,
+        "small",
+    )?;
+    assert_eq!(written, measured);
+    let again = Bundle::load(bundle.loaded.clone(), None)?;
+    let tuned = again.choose("local-27b", None)?;
+    assert_eq!(tuned.standing, Standing::Tuned);
+    assert_eq!(
+        standing(
+            Some(&written),
+            "vendor/other",
+            &tuned.harness.digest,
+            again.module_sha256()
+        ),
+        Standing::Unmeasured
+    );
+
+    // The table shows what went wrong on dev, and of held only the total.
+    let shown = table(&scores);
+    assert!(
+        shown.contains("dev   b") && shown.contains("pin.table: 1 wrong"),
+        "{shown}"
+    );
+    assert!(shown.contains("held  1 of 1 cases right"), "{shown}");
+    assert!(!shown.contains("held  c"), "{shown}");
+
+    // Run again with nothing changed: every answer comes from the cache
+    // and the model is not asked. The scores are the same.
+    let (cached, asked) = pass(&again, Vec::new(), &mut cache)?;
+    assert_eq!(asked, 0);
+    assert_eq!(cache.hits, 4);
+    let same = |a: &[crate::engine::bench::CaseScore], b: &[crate::engine::bench::CaseScore]| {
+        a.iter()
+            .zip(b)
+            .all(|(a, b)| (a.right, &a.kinds, &a.ended) == (b.right, &b.kinds, &b.ended))
+    };
+    assert!(same(&scores, &cached));
+
+    // A changed prompt is another request: the model is asked again, and
+    // the harness is no longer the one that was measured.
+    std::fs::write(
+        folder.join("prompts/pin-table.md"),
+        "How many pins has {{part}}? {{note}} Answer as {{step}}: {{fields}}",
+    )?;
+    let changed = Bundle::load(bundle.loaded.clone(), None)?;
+    assert_eq!(
+        changed.choose("local-27b", None)?.standing,
+        Standing::Changed
+    );
+    let out = dir.path().join("runs");
+    let mut backend = openai(answers(), &config);
+    let rescored = crate::engine::bench::run_corpus(
+        &crate::engine::bench::Corpus {
+            bundle: &changed,
+            config: &config,
+            named: None,
+            grant: caller(&config),
+            cases: &folders,
+            out: Some(&out),
+        },
+        &mut backend,
+        &mut || Ok(profiled_session()),
+        Some(&mut cache),
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(backend.wire.posts.len(), 4);
+    assert_eq!((cache.hits, cache.misses), (4, 8));
+    assert!(same(&scores, &rescored));
+    // Each case's run and score are kept under its id.
+    for file in [RUN_FILE, RECORD_FILE, "score.json"] {
+        assert!(out.join("b").join(file).is_file(), "{file}");
+    }
     Ok(())
 }

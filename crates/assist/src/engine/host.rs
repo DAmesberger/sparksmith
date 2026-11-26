@@ -15,6 +15,7 @@
 //!   and one more from each `checkpoint`, under its label.
 //! - What a host needs to go on after a restart is **kept** after every
 //!   step, with the record's rows, when the run is given a folder.
+use super::bench::{ModelCache, request_key};
 use super::bundle::{Bundle, Harness, How};
 use super::drive::{self, Called, End, Host, ModelAnswered, ModelAsk, Shown, Start, Waited};
 use super::run::{Open, Run};
@@ -86,6 +87,9 @@ pub struct PluginRun<'a> {
     /// The folder the run is kept in after every step ([`RUN_FILE`],
     /// [`RECORD_FILE`]); none: nothing is kept.
     pub keep: Option<&'a Path>,
+    /// Model answers kept by request: a request asked before is answered
+    /// from here and not sent (the bench's, [`ModelCache`]).
+    pub cache: Option<&'a mut (dyn ModelCache + 'static)>,
 }
 
 /// How a plugin run ended and what it leaves.
@@ -212,6 +216,7 @@ struct AppHost<'a> {
     facts: RunFacts,
     started: Instant,
     keep: Option<PathBuf>,
+    cache: Option<&'a mut (dyn ModelCache + 'static)>,
     /// What the run runs on and was given, kept with it.
     on: On,
     /// Rows of the record already written.
@@ -398,6 +403,25 @@ impl AppHost<'_> {
         Ok(())
     }
 
+    /// One model request, asked of the model.
+    fn asked(&mut self, ask: &ModelAsk<'_>) -> ModelAnswered {
+        let mut answered = ModelAnswered::default();
+        let (requests, input, output) = (
+            self.tally.requests,
+            self.tally.usage.input_tokens,
+            self.tally.usage.output_tokens,
+        );
+        if let Err(refusal) = self.ask(ask, &mut answered) {
+            answered.refusals.push(refusal);
+        }
+        answered.usage = Usage {
+            requests: self.tally.requests.saturating_sub(requests),
+            input_tokens: self.tally.usage.input_tokens.saturating_sub(input),
+            output_tokens: self.tally.usage.output_tokens.saturating_sub(output),
+        };
+        answered
+    }
+
     /// Keep what a host needs to go on with the run, and the new rows of
     /// its record.
     fn keep(&mut self, run: &Run) -> std::io::Result<()> {
@@ -470,20 +494,32 @@ impl Host for AppHost<'_> {
     }
 
     fn model(&mut self, ask: &ModelAsk<'_>) -> ModelAnswered {
-        let mut answered = ModelAnswered::default();
-        let (requests, input, output) = (
-            self.tally.requests,
-            self.tally.usage.input_tokens,
-            self.tally.usage.output_tokens,
-        );
-        if let Err(refusal) = self.ask(ask, &mut answered) {
-            answered.refusals.push(refusal);
+        // Everything the answer depends on: asked before, it is not asked
+        // again.
+        let key = self.cache.is_some().then(|| {
+            let harness = self.harness;
+            let file = |name: String| harness.text(&name).unwrap_or_default().to_owned();
+            let mut parts = vec![
+                self.system.clone(),
+                file(format!("prompts/{}.md", ask.prompt)),
+                file(format!("schemas/{}.json", ask.schema)),
+                ask.values.to_string(),
+                ask.tools.join(","),
+                ask.samples.to_string(),
+            ];
+            parts.extend(ask.context.iter().map(|value| shown(value)));
+            let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+            request_key(&self.config.profile.model, &parts)
+        });
+        if let (Some(key), Some(cache)) = (&key, self.cache.as_mut())
+            && let Some(kept) = cache.get(key)
+        {
+            return kept;
         }
-        answered.usage = Usage {
-            requests: self.tally.requests.saturating_sub(requests),
-            input_tokens: self.tally.usage.input_tokens.saturating_sub(input),
-            output_tokens: self.tally.usage.output_tokens.saturating_sub(output),
-        };
+        let answered = self.asked(ask);
+        if let (Some(key), Some(cache)) = (&key, self.cache.as_mut()) {
+            cache.put(key, &answered);
+        }
         answered
     }
 
@@ -698,6 +734,7 @@ fn go(
         facts,
         started: Instant::now(),
         keep: run.keep.map(Path::to_path_buf),
+        cache: run.cache,
         on,
         written: 0,
         config,

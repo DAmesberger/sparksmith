@@ -292,6 +292,29 @@ A run's record is JSON lines in the recording format the loop already writes (`c
 
 A run that is given a folder keeps two files there after every step: `record.jsonl`, these rows, and `run.json`, what a host needs to go on after a restart: the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, what started the run and its inputs, and the run itself (the state, what is open, the ledger, the content behind handles). A run goes on only on the plugin, module, harness and model it started with. The model's replies are recorded by the loop's own recording; joining the two files into one is slice T1's. An item's layout is kept by its digest with the record, so the item draws the same after the bundle changes. A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
 
+## The bench
+
+Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
+
+**A case** is a folder with `case.json` and the files its inputs name:
+
+```json
+{"id": "tlv757-dbv", "split": "dev",
+ "inputs": {"datasheets": ["tlv757p.pdf"], "part": "TLV75733PDBVR"},
+ "truth": [
+   {"decision": "package/generator", "value": "tabbed", "source": "the drawing, p.31"},
+   {"decision": "pin/*/function/*/direction", "value": "input", "source": "vendor pin data"},
+   {"decision": "package/pitch", "value": "950000", "tolerance": 1000, "source": "p.31"}]}
+```
+
+`split` is `train` (what a harness is tuned on), `dev` (what a change is judged on) or `held` (what nobody tunes on). A truth names a decision by its id, where `*` stands for one segment; the first that fits holds. `tolerance` is for whole numbers.
+
+**A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on.
+
+**The results** (`bench::results`, `write_results`) are the harness's `results.json`: the counts per decision kind over the `dev` and `held` cases, both splits' totals, the medians per case and per path (the `path` of a run's `done` result), the model as declared, the harness's digest, the module's hash, and the corpus's id with the digest of its case files. `bench::table` prints one line per `train` and `dev` case and only the total of `held`.
+
+**The cache** (`bench::ModelCache`, `FolderCache`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
+
 ## What each slice after this one owns
 
 | Slice | Owns | Does not touch |
@@ -300,7 +323,7 @@ A run that is given a folder keeps two files there after every step: `record.jso
 | E2 `steps` module | `generators/steps/` or a like folder for the module's source; the shipped bundle; `crates/assist/src/workflow/runner.rs` (deleted when the tests pass on the module) | `step.rs` |
 | E3, E4 items | `crates/ui/src/chat_cards.rs` and files beside it for the components; `apps/sparksmith/src/workflow_cards.rs`; the run block, the window, the redraw from the record; the text forms | The layout types, except to add a component with its check |
 | K0 translator as entries | `crates/kicad`, `crates/automation/src/kicad_import.rs`, `kicad_models/`, the catalog | Everything above |
-| T1, T3 | The bench (`tools/agent-bench`), `Results` writing, the card's tuned line | The wire |
+| T1, T3 | `crates/assist/src/engine/bench.rs`, the bench's command, the card's tuned line | The wire |
 | X1 to X6 | The places, the signals, the contributions' registration in the app | The wire, except to add a signal's name here |
 
 A slice that needs a wire or file-format change makes it here first, with its test, and says so in its report.

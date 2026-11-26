@@ -50,7 +50,7 @@ pub struct ModelAsk<'a> {
 
 /// What a model request answered: each sample either fits the schema or
 /// says where it broke.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelAnswered {
     pub answers: Vec<Value>,
     pub refusals: Vec<Refusal>,
