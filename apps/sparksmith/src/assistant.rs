@@ -392,6 +392,7 @@ impl Assistant {
         ui: &mut Ui,
         now: &Now,
         cards: &mut crate::workflow_cards::WorkflowCards,
+        engine: &sparksmith_core::Engine,
     ) -> Vec<Action> {
         let t = Tokens::get();
         let mut actions = Vec::new();
@@ -418,7 +419,7 @@ impl Assistant {
                         "Ask about the open design or ask for a change. Each message is one undo step.",
                     );
                 }
-                self.transcript(ui, now, cards, &mut actions);
+                self.transcript(ui, now, cards, engine, &mut actions);
             });
         kit::rule(ui);
         self.slash_menu(ui, cards, &mut actions);
@@ -483,6 +484,7 @@ impl Assistant {
         ui: &mut Ui,
         now: &Now,
         cards: &mut crate::workflow_cards::WorkflowCards,
+        engine: &sparksmith_core::Engine,
         actions: &mut Vec<Action>,
     ) {
         let t = Tokens::get();
@@ -550,7 +552,7 @@ impl Assistant {
                         actions.push(Action::Card(action));
                     }
                 }
-                Item::Run(key) => self.blocks.show_key(ui, *key),
+                Item::Run(key) => self.blocks.show_key(ui, *key, engine),
                 Item::Condensed { line, record } | Item::Nudged { line, note: record } => {
                     kit::rule(ui);
                     if disclosure(ui, open, line, "", None).clicked() {

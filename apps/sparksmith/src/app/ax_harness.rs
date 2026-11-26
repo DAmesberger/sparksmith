@@ -65,6 +65,13 @@ pub(crate) struct Ax {
     pub copied: Vec<String>,
     /// Files the next frame drops on the window.
     dropped: Vec<egui::DroppedFileHandle>,
+    /// The system's light or dark theme the window follows; `None`: as
+    /// egui starts (dark).
+    pub theme: Option<egui::Theme>,
+    /// Every texture the frames uploaded, and the last frame, for
+    /// [`Ax::picture`].
+    atlas: crate::kit::text::tests::Atlas,
+    last: Option<egui::FullOutput>,
 }
 
 impl Ax {
@@ -150,6 +157,9 @@ impl Ax {
             seen: Vec::new(),
             copied: Vec::new(),
             dropped: Vec::new(),
+            theme: None,
+            atlas: Default::default(),
+            last: None,
         };
         ax.settle();
         Ok(ax)
@@ -170,13 +180,14 @@ impl Ax {
             time: Some(self.time),
             events,
             dropped_files: std::mem::take(&mut self.dropped),
+            system_theme: self.theme,
             ..Default::default()
         };
         let Self {
             app, ctx, frame, ..
         } = self;
         let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
-        out.textures_delta.clear();
+        self.atlas.take(&mut out);
         let painted = crate::kit::text::tests::painted(&out);
         self.seen = painted
             .iter()
@@ -192,6 +203,7 @@ impl Ax {
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
         }
+        self.last = Some(out);
     }
 
     /// Input that came while one frame ran long: all of it at the window's
@@ -224,6 +236,19 @@ impl Ax {
     }
 
     /// The tree as text, one node per line, for failure messages.
+    /// With `SPARKSMITH_TEXT_PICTURES=<dir>`, the last frame as
+    /// `<name>.png` there (the window at one pixel per point; a canvas
+    /// drawn by the GPU is left empty).
+    pub(crate) fn picture(&self, name: &str) -> Fallible {
+        let (Some(dir), Some(out)) = (std::env::var_os("SPARKSMITH_TEXT_PICTURES"), &self.last)
+        else {
+            return Ok(());
+        };
+        let png = self.atlas.png(&self.ctx, out, self.window, 1.0)?;
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png)?;
+        Ok(())
+    }
+
     pub(crate) fn dump(&self) -> String {
         self.nodes
             .iter()

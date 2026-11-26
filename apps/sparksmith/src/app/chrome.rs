@@ -395,6 +395,7 @@ impl App {
                 // A plugin item open larger covers the canvas (`crate::run_blocks`).
                 if let Some(title) = self.assistant.blocks.larger_title() {
                     let blocks = &mut self.assistant.blocks;
+                    let engine = &self.engine;
                     shell::card(
                         &ctx,
                         "run-item-larger",
@@ -402,7 +403,7 @@ impl App {
                         None,
                         |ui| kit::card_title(ui, &title, ""),
                         |ui| {
-                            blocks.show_larger(ui);
+                            blocks.show_larger(ui, engine);
                         },
                     );
                 }

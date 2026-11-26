@@ -582,3 +582,7 @@ mod tests;
 #[cfg(test)]
 #[path = "plugin_run_tests.rs"]
 mod plugin_tests;
+
+#[cfg(test)]
+#[path = "part_design_tests.rs"]
+mod part_design_tests;

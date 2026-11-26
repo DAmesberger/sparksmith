@@ -122,6 +122,7 @@ fn a_pinmap_paints_the_package_and_a_pin_answers_its_row() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([{"part": "pinmap", "id": "map", "at": "/package",
         "rows_at": "/rows", "key": "number"}]))?;
@@ -222,6 +223,7 @@ fn a_preview_draws_a_draft_and_two_candidates_over_each_other() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([
         {"part": "preview2d", "at": "/one"},

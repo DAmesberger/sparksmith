@@ -21,6 +21,7 @@ use crate::assistant::{detail, disclosure};
 use serde_json::{Value, json};
 use sparksmith_assist::documents::PagePixels;
 use sparksmith_assist::engine::{RECORD_FILE, RUN_FILE, StepRow, Waited};
+use sparksmith_core::Engine;
 use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Waits};
 use sparksmith_ui::chat_cards;
 use sparksmith_ui::items::{self, ItemAnswer, ItemEvent, ItemLayout, ItemState, LedgerRow};
@@ -622,7 +623,11 @@ impl Pages {
 
     /// The page `evidence` cites, once rendered; asked for the first time,
     /// it starts rendering and the window is asked for a frame when done.
-    fn page(&self, ui: &egui::Ui, evidence: &Value) -> Option<(egui::TextureId, egui::Vec2)> {
+    pub(crate) fn page(
+        &self,
+        ui: &egui::Ui,
+        evidence: &Value,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
         let title = evidence["reference"].as_str()?;
         let page = evidence["page"]
             .as_u64()
@@ -679,23 +684,6 @@ impl Pages {
                 None
             }
         }
-    }
-}
-
-/// What a block's items get from the run: its decisions and the pages its
-/// excerpts cite.
-struct BlockHost<'a> {
-    ledger: &'a [LedgerRow],
-    pages: &'a Pages,
-}
-
-impl items::Host for BlockHost<'_> {
-    fn page(&self, ui: &egui::Ui, evidence: &Value) -> Option<(egui::TextureId, egui::Vec2)> {
-        self.pages.page(ui, evidence)
-    }
-
-    fn ledger(&self) -> Vec<LedgerRow> {
-        self.ledger.to_vec()
     }
 }
 
@@ -773,14 +761,22 @@ impl RunBlocks {
     }
 
     /// Draw block `key` in the transcript.
-    pub fn show_key(&mut self, ui: &mut egui::Ui, key: u64) {
+    pub fn show_key(&mut self, ui: &mut egui::Ui, key: u64, engine: &Engine) {
         let larger = self.larger;
         let Some(block) = self.blocks.get_mut(&key) else {
             return;
         };
         let mut actions = Vec::new();
         let active = block.live;
-        show_block(ui, block, key, &[], larger, active, &mut actions);
+        show_block(
+            ui,
+            Where { engine, key },
+            block,
+            &[],
+            larger,
+            active,
+            &mut actions,
+        );
         for action in actions {
             match action {
                 Did::Run(action) => self.outbox.push(action),
@@ -792,7 +788,7 @@ impl RunBlocks {
 
     /// Draw the item open larger, with its way back to the chat. Answers
     /// whether one is open.
-    pub fn show_larger(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn show_larger(&mut self, ui: &mut egui::Ui, engine: &Engine) -> bool {
         let Some((key, id)) = self.larger else {
             return false;
         };
@@ -822,7 +818,15 @@ impl RunBlocks {
             .id_salt(("run-item-larger", key, id))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                draw_item(ui, block, key, id, true, true, &mut actions);
+                draw_item(
+                    ui,
+                    Where { engine, key },
+                    block,
+                    id,
+                    true,
+                    true,
+                    &mut actions,
+                );
             });
         if back {
             self.larger = None;
@@ -838,6 +842,13 @@ impl RunBlocks {
     }
 }
 
+/// Which block is drawn, over which document.
+#[derive(Clone, Copy)]
+struct Where<'e> {
+    engine: &'e Engine,
+    key: u64,
+}
+
 /// What drawing a block did.
 enum Did {
     Run(RunAction),
@@ -848,13 +859,14 @@ enum Did {
 /// Draw `block` (the child at `path` of block `key`), its steps when open.
 fn show_block(
     ui: &mut egui::Ui,
+    at: Where<'_>,
     block: &mut RunBlock,
-    key: u64,
     path: &[usize],
     larger: Option<(u64, u32)>,
     active: bool,
     actions: &mut Vec<Did>,
 ) {
+    let Where { engine, key } = at;
     let t = sparksmith_ui::theme::Tokens::get();
     let title = block.title.clone();
     let line = block.line();
@@ -931,8 +943,8 @@ fn show_block(
                         } else {
                             draw_item(
                                 ui,
+                                Where { engine, key },
                                 block,
-                                key,
                                 id,
                                 false,
                                 active && focus == Some(id),
@@ -996,7 +1008,15 @@ fn show_block(
                         let mut inner = path.to_vec();
                         inner.push(child);
                         if let Some(block) = block.children.get_mut(child) {
-                            show_block(ui, block, key, &inner, None, false, actions);
+                            show_block(
+                                ui,
+                                Where { engine, key },
+                                block,
+                                &inner,
+                                None,
+                                false,
+                                actions,
+                            );
                         }
                     }
                     Step::Note(text) => {
@@ -1027,13 +1047,14 @@ fn toggle(set: &mut BTreeSet<usize>, index: usize) {
 /// `large` arrangement.
 fn draw_item(
     ui: &mut egui::Ui,
+    at: Where<'_>,
     block: &mut RunBlock,
-    key: u64,
     id: u32,
     large: bool,
     active: bool,
     actions: &mut Vec<Did>,
 ) {
+    let Where { engine, key } = at;
     let closed = match block.items.get(&id) {
         Some(item) => block.closed(item),
         None => return,
@@ -1065,9 +1086,10 @@ fn draw_item(
         large,
         active,
     };
-    let host = BlockHost {
+    let host = crate::items_host::AppItemsHost {
+        engine,
         ledger: &ledger,
-        pages: &block.pages,
+        pages: Some(&block.pages),
     };
     let event = items::show(ui, &shown, &host, &mut item.state);
     if !large && closed.is_none() {

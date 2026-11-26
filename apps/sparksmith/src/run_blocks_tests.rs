@@ -265,6 +265,7 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
         *place = "window".into();
     }
     let screen = Screen::new(egui::vec2(900.0, 700.0));
+    let engine = sparksmith_core::Engine::default();
     for dark in [false, true] {
         sparksmith_ui::theme::set_dark(dark);
         let theme = if dark { "dark" } else { "light" };
@@ -272,7 +273,7 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
         // Placed in the window, the item opens there.
         assert_eq!(blocks.larger, Some((1, 2)));
         let out = screen.run(vec![], |ui| {
-            blocks.show_larger(ui);
+            blocks.show_larger(ui, &engine);
         });
         let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
         assert!(
@@ -282,7 +283,7 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
         screen.picture(&format!("run-block-larger-{theme}"), &out, 2.0)?;
         // In the chat it says where it is; back, it is drawn there.
         blocks.larger = None;
-        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1));
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1, &engine));
         let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
         for shown in [
             "Part design",
@@ -305,7 +306,7 @@ fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
         if let Some(block) = blocks.get_mut(1) {
             block.finish(None, true);
         }
-        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1));
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1, &engine));
         let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
         assert!(
             texts.iter().any(|t| t.contains("made · 16 pins")),
@@ -361,9 +362,10 @@ fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
     let mut blocks = RunBlocks::default();
     let key = blocks.add(block);
     let screen = Screen::new(egui::vec2(900.0, 1100.0));
+    let engine = sparksmith_core::Engine::default();
     let ready = |blocks: &RunBlocks| blocks.get(key).map_or(0, |b| b.pages.ready());
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    let out = screen.run(vec![], |ui| blocks.show_key(ui, key));
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
     // Until it is rendered, the quoted words.
     let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
     assert!(
@@ -372,11 +374,11 @@ fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
     );
     while ready(&blocks) == 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
-        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key));
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
     }
     assert_eq!(ready(&blocks), 1, "the page, rendered");
     // Drawn: the quoted words give way to the page.
-    let out = screen.run(vec![], |ui| blocks.show_key(ui, key));
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
     let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
     assert!(
         texts.iter().any(|t| t.contains("0.60 mm")),

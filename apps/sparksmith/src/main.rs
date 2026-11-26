@@ -18,10 +18,6 @@ mod generators;
 mod input_steps;
 mod issue_reports;
 mod issues;
-#[allow(
-    dead_code,
-    reason = "the run block (decision engine E4) shows items through it"
-)]
 mod items_host;
 mod keymap;
 mod keys;
