@@ -1094,6 +1094,7 @@ mod board;
 mod body_run;
 mod flash_next;
 mod local_run;
+mod kicad_import;
 mod part_design;
 mod plugin_run;
 mod profiles;

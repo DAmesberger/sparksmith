@@ -1,0 +1,387 @@
+//! The KiCad-import plugin (`plugins/kicad-import`) on a real session with
+//! a scripted model: its committed module and its bundle as they are, on
+//! an original 60-footprint board built here (no KiCad file is read but
+//! the one this test writes).
+use super::*;
+use crate::engine::{
+    Bundle, End, Open, Person, PluginOutcome, PluginRun, Shown, Waited, run_plugin,
+};
+use crate::workflow::{Source, load};
+use sparksmith_generator_abi::step::{Outcome, Status};
+use std::path::{Path, PathBuf};
+
+fn plugin_folder() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
+        .join("../../plugins/kicad-import")
+}
+
+fn bundle() -> Fallible<Bundle> {
+    Ok(Bundle::load(
+        load::load_folder(&plugin_folder().join("kicad-import"), Source::Shipped)?,
+        None,
+    )?)
+}
+
+/// A person who answers each item that waits with its primary action.
+#[derive(Default)]
+struct Reader {
+    asked: Vec<(u32, String)>,
+    /// Each item shown: its layout and its data, in order.
+    items: Vec<(String, Value)>,
+}
+
+impl Person for Reader {
+    fn show(&mut self, shown: &Shown<'_>) {
+        match shown {
+            Shown::Decision { id, .. } => self.asked.push((*id, "choose".into())),
+            Shown::Item {
+                id, layout, data, ..
+            } => {
+                self.items.push(((*layout).to_owned(), (*data).clone()));
+                if *layout != "built" {
+                    self.asked.push((*id, "continue".into()));
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, _id: u32) {}
+
+    fn wait(&mut self, _open: &[(u32, Open)]) -> Waited {
+        if self.asked.is_empty() {
+            return Waited::Gone;
+        }
+        let (id, action) = self.asked.remove(0);
+        Waited::Did {
+            id,
+            action,
+            values: json!({}),
+        }
+    }
+}
+
+/// Two 0603 chip lands, 1.5 mm apart.
+fn chip(name: &str, at: [f64; 2], value: &str) -> String {
+    format!(
+        r#"(footprint "Original:Chip0603" (layer "F.Cu") (at {} {})
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (pad "1" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "2" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#,
+        at[0], at[1]
+    )
+}
+
+/// Six gull-wing lands on a 0.95 mm pitch, rows 2.6 mm apart (a SOT-23-6's).
+fn six(name: &str, at: [f64; 2], value: &str, mpn: &str) -> String {
+    let mut out = format!(
+        r#"(footprint "Original:Six" (layer "F.Cu") (at {} {})
+        (property "Reference" "{name}") (property "Value" "{value}"){}"#,
+        at[0],
+        at[1],
+        if mpn.is_empty() {
+            String::new()
+        } else {
+            format!(r#" (property "MPN" "{mpn}")"#)
+        }
+    );
+    for (number, x, y, net) in [
+        (1, -0.95, 1.3, 1),
+        (2, 0.0, 1.3, 2),
+        (3, 0.95, 1.3, 3),
+        (4, 0.95, -1.3, 4),
+        (5, 0.0, -1.3, 1),
+        (6, -0.95, -1.3, 2),
+    ] {
+        out.push_str(&format!(
+            r#"(pad "{number}" smd roundrect (at {x} {y}) (size 0.6 1.0) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net {net} "{}"))"#,
+            ["", "A", "B", "C", "D"][net]
+        ));
+    }
+    out.push(')');
+    out
+}
+
+/// Three lands no shipped preset makes: an odd triangle.
+fn odd(name: &str, at: [f64; 2], value: &str, mpn: &str) -> String {
+    format!(
+        r#"(footprint "Original:Odd" (layer "F.Cu") (at {} {})
+        (property "Reference" "{name}") (property "Value" "{value}"){}
+        (pad "1" smd rect (at -1.3 0) (size 0.7 0.4) (layers "F.Cu" "F.Paste" "F.Mask") (net 3 "C"))
+        (pad "2" smd rect (at 1.1 0.2) (size 0.5 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 4 "D"))
+        (pad "3" smd rect (at 0.2 2.7) (size 1.2 0.3) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A")))"#,
+        at[0],
+        at[1],
+        if mpn.is_empty() {
+            String::new()
+        } else {
+            format!(r#" (property "MPN" "{mpn}")"#)
+        }
+    )
+}
+
+/// An original board of 60 footprints and 10 distinct parts: 32 chip
+/// passives in five values, 20 SOT-23-6 parts in three, two odd parts with
+/// a part number no preset makes, and six odd ones with none.
+fn sixty() -> String {
+    let mut footprints = Vec::new();
+    let mut slot = 0usize;
+    let mut at = || {
+        let k = slot;
+        slot += 1;
+        [8.0 + (k % 12) as f64 * 9.0, 6.0 + (k / 12) as f64 * 7.0]
+    };
+    let n = |prefix: &str, count: &mut usize| {
+        *count += 1;
+        format!("{prefix}{count}")
+    };
+    let (mut r, mut c, mut u, mut j) = (0, 0, 0, 0);
+    for (value, count) in [("10k", 8), ("4k7", 6), ("1k", 4)] {
+        for _ in 0..count {
+            footprints.push(chip(&n("R", &mut r), at(), value));
+        }
+    }
+    for (value, count) in [("100n", 10), ("1u", 4)] {
+        for _ in 0..count {
+            footprints.push(chip(&n("C", &mut c), at(), value));
+        }
+    }
+    for (value, mpn, count) in [
+        ("Regulator", "EXR-6DBVR", 6),
+        ("Switch", "EXS-6DBVR", 4),
+        ("Buffer", "", 10),
+    ] {
+        for _ in 0..count {
+            footprints.push(six(&n("U", &mut u), at(), value, mpn));
+        }
+    }
+    for _ in 0..2 {
+        footprints.push(odd(&n("U", &mut u), at(), "Sensor", "EXQ-3"));
+    }
+    for _ in 0..6 {
+        footprints.push(odd(&n("J", &mut j), at(), "Pads", ""));
+    }
+    assert_eq!(footprints.len(), 60);
+    format!(
+        r#"(kicad_pcb (version 20240108) (generator "sparksmith kicad-import test")
+        (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net 0 "") (net 1 "A") (net 2 "B") (net 3 "C") (net 4 "D")
+        (gr_rect (start 0 0) (end 120 60) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+        {})"#,
+        footprints.concat()
+    )
+}
+
+/// The project folder the person drops: the board and its project file.
+fn project(dir: &Path) -> Fallible<PathBuf> {
+    std::fs::write(dir.join("sixty.kicad_pcb"), sixty())?;
+    let pro = dir.join("sixty.kicad_pro");
+    std::fs::write(&pro, "{}")?;
+    Ok(pro)
+}
+
+struct Ran {
+    outcome: PluginOutcome,
+    sent: Vec<String>,
+    person: Reader,
+    record: String,
+}
+
+fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
+    // A plugin run is held to the chat's grant (the app starts it from
+    // the chat), here as the shipped chat reach gives it.
+    let mut config = local_config(131_072)?;
+    config.reach = crate::chat::ChatLibrary::locate()?.reach;
+    let mut backend = openai(replies, &config);
+    let keep = tempfile::tempdir()?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("project".into(), json!(project.to_string_lossy()));
+    let mut person = Reader::default();
+    let outcome = run_plugin(
+        PluginRun {
+            bundle: &bundle()?,
+            inputs,
+            grant: config.reach.grant(),
+            config: &config,
+            named: None,
+            via: String::new(),
+            window: false,
+            keep: Some(keep.path()),
+            cache: None,
+        },
+        &mut backend,
+        &mut Allowing(session),
+        &mut person,
+        &AtomicBool::new(false),
+    )?;
+    let sent = backend
+        .wire
+        .posts
+        .iter()
+        .map(|(_, _, body, _)| body["messages"].to_string())
+        .collect();
+    let record =
+        std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
+    Ok(Ran {
+        outcome,
+        sent,
+        person,
+        record,
+    })
+}
+
+/// The person at a window, who allows what is asked: the build replaces
+/// the project, so it asks.
+struct AllowAll;
+
+impl sparksmith_automation::front::Asker for AllowAll {
+    fn ask(&mut self, _: &sparksmith_automation::Question) -> sparksmith_automation::front::Answer {
+        sparksmith_automation::front::Answer::Allow
+    }
+}
+
+/// A session as a desk whose asks a person allows.
+struct Allowing<'a>(&'a mut Session);
+
+impl crate::desk::Desk for Allowing<'_> {
+    fn verb(
+        &mut self,
+        grant: &sparksmith_automation::Grant,
+        turn: Option<&str>,
+        verb: &str,
+        input: Value,
+    ) -> crate::desk::Called {
+        crate::desk::verb_on(self.0, grant, turn, None, &mut AllowAll, verb, input)
+    }
+
+    fn call(
+        &mut self,
+        grant: &sparksmith_automation::Grant,
+        turn: Option<&str>,
+        entry: &str,
+        params: Value,
+    ) -> Value {
+        crate::desk::call_on(self.0, grant, turn, None, &mut AllowAll, entry, params)
+    }
+
+    fn session(&mut self, work: crate::desk::Work) {
+        work(self.0);
+    }
+}
+
+fn says(id: &str, step: &str, result: Value) -> Value {
+    chat_call(
+        id,
+        "query",
+        &json!({"name": "assist.step_result", "params": {"step": step, "result": result}})
+            .to_string(),
+    )
+}
+
+#[test]
+fn a_sixty_footprint_board_is_built_with_at_most_three_items_before_it() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let project = project(dir.path())?;
+    let mut session = profiled_session();
+    // The one part no preset identifies by its lands, with a part number:
+    // the model names a package whose presets do not fit those lands.
+    let ran = run(
+        &project,
+        vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
+        &mut session,
+    )?;
+    let (outcome, result) = match &ran.outcome.end {
+        End::Ended(ended) => (ended.outcome, serde_json::from_str::<Value>(&ended.result)?),
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    // Built, with the open parts listed: partial.
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(result["parts"], 10, "{result}");
+    // The board is built: 60 footprints placed.
+    let project_now = session.engine().project();
+    for designator in ["R1", "R18", "C14", "U1", "U20", "U22", "J6"] {
+        assert!(
+            project_now.instance_by_designator(designator).is_some(),
+            "{designator} placed"
+        );
+    }
+    // At most three items before the build, each answered; what the build
+    // found after it.
+    let before: Vec<&str> = ran
+        .person
+        .items
+        .iter()
+        .map(|(layout, _)| layout.as_str())
+        .take_while(|layout| *layout != "built")
+        .collect();
+    assert!(before.len() <= 3, "{before:?}");
+    assert_eq!(before.first(), Some(&"parts"), "{before:?}");
+    assert!(before.contains(&"datasheets"), "{before:?} {}", ran.person.items[0].1);
+    // The parts item: the passives as group rows, the open parts named.
+    let parts = &ran.person.items[0].1;
+    let rows = parts["rows"].as_array().ok_or("rows")?;
+    let row = |name: &str| rows.iter().find(|r| r["part"] == name);
+    let resistors = row("R chip passives").ok_or(format!("{parts}"))?;
+    assert_eq!(resistors["footprints"], 18, "{parts}");
+    assert_eq!(resistors["note"], "3 parts for 18 footprints");
+    let sensor = rows
+        .iter()
+        .find(|r| r["number"] == "EXQ-3")
+        .ok_or(format!("{parts}"))?;
+    assert_eq!(sensor["state"], "open", "{parts}");
+    assert!(
+        sensor["note"]
+            .as_str()
+            .is_some_and(|n| n.contains("package SOT-23-3") && n.contains("no preset of it fits")),
+        "{sensor}\n{}",
+        ran.record
+    );
+    // The open decisions are listed in the result.
+    let open: Vec<&str> = result["open"]
+        .as_array()
+        .ok_or("open")?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(open.iter().any(|o| o.ends_with("Sensor")), "{open:?}");
+    assert!(open.iter().any(|o| o.ends_with("Pads")), "{open:?}");
+    // The model was asked once, with the part number and nothing of the
+    // design: no reference, value, net or file name.
+    assert_eq!(ran.sent.len(), 1, "{:?}", ran.sent);
+    let sent = &ran.sent[0];
+    assert!(sent.contains("EXQ-3"), "{sent}");
+    for absent in ["R1", "U21", "J1", "Sensor", "100n", "sixty", "kicad_pcb"] {
+        assert!(!sent.contains(absent), "{absent} was sent: {sent}");
+    }
+    // The model's code is recorded unverified-for-the-person, never settled;
+    // each generated part is held to the file's copper.
+    let ledger = &ran.outcome.ledger;
+    let sensor_make = ledger
+        .decisions()
+        .iter()
+        .find(|d| {
+            d.kind == "part.make"
+                && d.answer
+                    .as_ref()
+                    .is_some_and(|a| a.why.contains("SOT-23-3"))
+        })
+        .ok_or("the sensor's make decision")?;
+    assert_ne!(sensor_make.status, Status::Settled);
+    let identical = ledger
+        .decisions()
+        .iter()
+        .filter(|d| {
+            d.kind == "part.make"
+                && d.status == Status::Settled
+                && d.answer.as_ref().is_some_and(|a| {
+                    a.verified
+                        .iter()
+                        .any(|v| v.by == "copper-identical" && v.ok)
+                })
+        })
+        .count();
+    assert_eq!(result["identical"], identical, "{result}");
+    assert!(identical >= 5, "the passives and the SOT parts: {result}");
+    Ok(())
+}

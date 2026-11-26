@@ -217,8 +217,13 @@ fn json<T: Serialize>(value: &T) -> String {
 }
 
 fn clip(text: &str) -> String {
+    clip_to(text, MAX_TEXT)
+}
+
+/// `text` trimmed to at most `max` bytes, on a character boundary.
+fn clip_to(text: &str, max: usize) -> String {
     let text = text.trim();
-    let mut end = text.len().min(MAX_TEXT);
+    let mut end = text.len().min(max);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -676,7 +681,7 @@ fn make_decision(p: &Part) -> Decision {
             p.preset.clone(),
             "check:library.match_generators",
             "The one preset its lands identify.".to_string(),
-            Status::Settled,
+            Status::Unverified,
             Confidence::High,
         ),
         Standing::Several => (
@@ -706,14 +711,14 @@ fn make_decision(p: &Part) -> Decision {
                 "The model named package {}, but no preset of it fits the lands: the file's lands, for the person.",
                 p.code
             ),
-            Status::Person,
+            Status::Unverified,
             Confidence::Low,
         ),
         Standing::Open | Standing::Pending => (
             "source".to_string(),
             "rule:no-generator",
             "No generator makes it: the file's lands, until a datasheet is read.".to_string(),
-            Status::Open,
+            Status::Unverified,
             Confidence::Low,
         ),
     };
@@ -809,6 +814,7 @@ fn items(state: &mut State) -> Vec<Request> {
 fn end(state: &mut State, phase: Phase, outcome: Outcome, summary: String) -> Vec<Request> {
     state.phase = phase;
     state.open.clear();
+    let summary = clip_to(&summary, limits::NAME_BYTES);
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Shown<'a> {

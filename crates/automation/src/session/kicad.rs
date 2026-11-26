@@ -132,9 +132,10 @@ struct FootprintRow {
 struct PartRow {
     index: usize,
     lib_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null when it has none: every part has the key, so a list of the
+    /// parts' values (`/parts/*/value`) stays aligned with the parts.
     value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null when it has none, as `value`.
     part_number: Option<String>,
     prefix: String,
     /// Its lands in the footprint's frame, as `library.match_generators`

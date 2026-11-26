@@ -11,11 +11,13 @@
   ],
   "offer_when": [{"extension": "kicad_pro"}],
   "needs": [
+    {"module": "project", "major": 11, "minor": 0},
     {"module": "kicad", "major": 1, "minor": 1},
     {"module": "library", "major": 6, "minor": 1},
-    {"module": "generators", "major": 4, "minor": 1}
+    {"module": "generators", "major": 4, "minor": 1},
+    {"module": "assist", "major": 1, "minor": 4}
   ],
-  "reach": {"kicad": "ask", "library": "read", "generators": "read"},
+  "reach": {"project": "read", "kicad": "ask", "library": "read", "generators": "read", "assist": "read"},
   "inputs": {
     "project": {
       "type": "project",
@@ -26,12 +28,12 @@
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+    "sha256": "76b3b4a9832a9284fcaefeca1e126db1c0acac253d964247962db776b577ce91"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
     {"kind": "part.make", "title": "How each distinct part is made", "verifiers": ["copper-identical"]},
-    {"kind": "package.code", "title": "The package a part number names"},
+    {"kind": "package.code", "title": "The package a part number names", "verifiers": ["copper-identical"]},
     {"kind": "part.copper", "title": "The built copper against the file's", "verifiers": ["copper-identical"]},
     {"kind": "findings", "title": "What the read and the build did not understand"}
   ],
