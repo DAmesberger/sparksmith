@@ -1,0 +1,18 @@
+[
+  {
+    "step": "find-pages",
+    "result": {
+      "document": "exr6.pdf",
+      "pin_table": 1,
+      "drawing": 2,
+      "ordering": 3
+    }
+  },
+  {
+    "step": "package",
+    "result": {
+      "code": "XQ-77",
+      "terminals": 6
+    }
+  }
+]

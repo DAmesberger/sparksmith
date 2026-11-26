@@ -1,0 +1,42 @@
+[
+  {
+    "step": "find-pages",
+    "result": {
+      "document": "exr6.pdf",
+      "pin_table": 1,
+      "drawing": 2,
+      "ordering": 3
+    }
+  },
+  {
+    "step": "package",
+    "result": {
+      "code": "SOT-23-6",
+      "terminals": 6
+    }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 0.5
+        }
+      }
+    }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 0.95
+        }
+      }
+    }
+  }
+]

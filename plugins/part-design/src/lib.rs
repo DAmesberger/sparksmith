@@ -444,7 +444,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 }),
                 want: vec![
                     "/outcome/report/root".into(),
-                    "/outcome/report/revisions/*/record/local".into(),
+                    "/outcome/report/revisions".into(),
                 ],
                 dry_run: false,
             }
@@ -1127,14 +1127,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     struct Report {
                         #[serde(rename = "/outcome/report/root", default)]
                         root: Made,
-                        #[serde(rename = "/outcome/report/revisions/*/record/local", default)]
-                        expansion: Vec<Made>,
+                        #[serde(rename = "/outcome/report/revisions", default)]
+                        revisions: Vec<Made>,
                     }
                     let report: Report = codec::read(view.as_bytes(), limit).unwrap_or_default();
                     state.root_id = report.root.id;
                     state.root_revision = report.root.revision;
                     match report
-                        .expansion
+                        .revisions
                         .iter()
                         .find(|made| made.kind == "footprint")
                     {

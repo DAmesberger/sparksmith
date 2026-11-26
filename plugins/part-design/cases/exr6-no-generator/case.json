@@ -1,0 +1,22 @@
+{
+  "id": "exr6-no-generator",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exr6.pdf"
+    ],
+    "part": "Exemplar EXR-6DBVR"
+  },
+  "truth": [
+    {
+      "decision": "package/code",
+      "value": "XQ-77",
+      "source": "page 2, the drawing's heading (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/generator",
+      "value": "none",
+      "source": "no shipped generator makes an XQ-77 (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}
