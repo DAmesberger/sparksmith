@@ -2154,6 +2154,20 @@
     }
   },
   {
+    "id": "entry/library.compare_lands",
+    "title": "Compare lands with land-pattern values",
+    "summary": "A footprint's lands against the numbers its land pattern states, each value ok or not.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "a25fd1536f4ff6da",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.discard_draft",
     "title": "Discard a draft",
     "summary": "Drop a draft.",
@@ -3055,6 +3069,20 @@
       "class": "edit",
       "entry_kind": "action",
       "schema_digest": "0c9c07c7bf83b70d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.value_on_page",
+    "title": "Find a value on a document's page",
+    "summary": "Whether a value is printed on the page of an attached document it is cited to.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "74c773c9a4801678",
       "examples": []
     }
   },

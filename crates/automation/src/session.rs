@@ -661,7 +661,7 @@ declare_requests! {
     AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none)],
     KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World), since(1, 0)],
     MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link, since(4, 1)],
-    CompareLands "library.compare_lands" Read "Compare lands with a land pattern's values" [in library, since(6, 1)],
+    CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library, since(6, 1)],
     ValueOnPage "library.value_on_page" Read "Find a value on a document's page" [in library, effect(World), since(6, 1)],
     KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
     KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],

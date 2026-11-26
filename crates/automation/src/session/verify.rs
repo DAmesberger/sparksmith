@@ -254,7 +254,7 @@ fn length(what: &str, v: f64) -> Result<()> {
 }
 
 /// `stated` against what `footprint` has.
-pub(crate) fn compare_lands(
+pub(super) fn compare_lands(
     footprint: &FootprintDefinition,
     stated: &StatedLands,
 ) -> Result<Vec<LandRow>> {
@@ -364,7 +364,7 @@ pub(crate) fn compare_lands(
 
 /// Each number printed in `text` equal to `value`, with the words around it
 /// and whether `unit` follows it. A decimal comma reads as a point.
-pub(crate) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<(String, bool)> {
+pub(super) fn printed(text: &str, value: f64, unit: Option<&str>) -> Vec<(String, bool)> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut k = 0;
