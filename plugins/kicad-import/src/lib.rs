@@ -71,6 +71,18 @@ const MAX_FITS: usize = 4;
 const MAX_FINDINGS: usize = 16;
 /// The longest text kept of a value, part number or code.
 const MAX_TEXT: usize = 64;
+/// Search rows looked at for a part number, and the pointers that read each
+/// row's part number and pinned component by its index (a list of an
+/// optional field would leave the rows without one out and misalign).
+const HITS: usize = 3;
+const HIT_POINTERS: [&str; 6] = [
+    "/result/results/0/entry/mpn",
+    "/result/results/1/entry/mpn",
+    "/result/results/2/entry/mpn",
+    "/result/results/0/entry/implements",
+    "/result/results/1/entry/implements",
+    "/result/results/2/entry/implements",
+];
 /// Designator prefixes of chip passives: one group row.
 const PASSIVES: &[&str] = &["R", "C", "L", "FB"];
 
@@ -134,6 +146,9 @@ pub enum Standing {
     Disagrees,
     /// No generator: made from the file's lands, needs a datasheet.
     Open,
+    /// A part of the open project's library carries its part number: placed
+    /// as that part, its copper compared after the build.
+    Library,
 }
 
 /// One distinct part of the read.
@@ -149,8 +164,11 @@ pub struct Part {
     pub uses: u32,
     pub first: String,
     pub standing: Standing,
-    /// The library part that carries the part number, when one does.
+    /// The library part that carries the part number, when one does, and
+    /// the component revision it pins (0 when none).
     pub known: String,
+    pub library_id: u64,
+    pub library_revision: u64,
     /// The preset it is made with (`generator/preset`).
     pub preset: String,
     pub fits: Vec<String>,
@@ -296,15 +314,22 @@ fn request_for(state: &State, entry: &Open) -> Request {
         "lookup" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Search<'a> {
-                query: &'a str,
+            struct Search {
+                query: String,
+                limit: u32,
             }
+            // The open project's own Parts only: a part placed from the
+            // library must be one the build can copy.
             call(
                 "library.search",
                 json(&Search {
-                    query: this.map(|p| p.mpn.as_str()).unwrap_or_default(),
+                    query: format!(
+                        "src:project kind:part {}",
+                        this.map(|p| p.mpn.as_str()).unwrap_or_default()
+                    ),
+                    limit: HITS as u32,
                 }),
-                &["/result/results/*/entry/mpn"],
+                &HIT_POINTERS,
             )
         }
         "match" | "recheck" => {
@@ -384,6 +409,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
             enum Make<'a> {
                 SourceLands,
                 Preset(&'a str),
+                Library { id: u64, revision: u64 },
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -406,6 +432,10 @@ fn request_for(state: &State, entry: &Open) -> Request {
                             Make::Preset(p.preset.as_str())
                         }
                         Standing::Disagrees | Standing::Open => Make::SourceLands,
+                        Standing::Library => Make::Library {
+                            id: p.library_id,
+                            revision: p.library_revision,
+                        },
                         Standing::Pending => return None,
                     };
                     Some(Choice {
@@ -422,8 +452,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 }),
                 &[
                     "/parts/*/part",
-                    "/parts/*/footprint/id",
-                    "/parts/*/footprint/revision",
+                    "/parts/*/footprint",
                     "/report/*/code",
                     "/report/*/title",
                     "/report/*/count",
@@ -544,12 +573,19 @@ fn parts_data(state: &State) -> String {
                 ),
             ),
             Standing::Open | Standing::Pending => ("open", "needs a datasheet and a body".into()),
+            Standing::Library => (
+                "ok",
+                format!(
+                    "placed from your library as {}; its copper is compared after the build",
+                    p.known
+                ),
+            ),
         };
-        let note = if p.known.is_empty() {
+        let note = if p.known.is_empty() || p.standing == Standing::Library {
             note
         } else {
             format!(
-                "in your library as {}; made from the file until the build places library parts",
+                "{} is in a library folder, not this project's library; {note}",
                 p.known
             )
         };
@@ -567,8 +603,9 @@ fn parts_data(state: &State) -> String {
         });
     }
     let summary = format!(
-        "{} distinct parts for {footprints} footprints: {} by a generator, {} with a choice, {} named from a part number, {} open{}",
+        "{} distinct parts for {footprints} footprints: {} from your library, {} by a generator, {} with a choice, {} named from a part number, {} open{}",
         state.parts.len(),
+        count(Standing::Library),
         count(Standing::Generator),
         count(Standing::Several),
         count(Standing::Named),
@@ -714,6 +751,16 @@ fn make_decision(p: &Part) -> Decision {
             Status::Unverified,
             Confidence::Low,
         ),
+        Standing::Library => (
+            format!("library {} {}", p.library_id, p.library_revision),
+            "rule:library-search",
+            format!(
+                "The project's library has {}: it is placed as that part, not made again.",
+                p.known
+            ),
+            Status::Unverified,
+            Confidence::High,
+        ),
         Standing::Open | Standing::Pending => (
             "source".to_string(),
             "rule:no-generator",
@@ -819,6 +866,7 @@ fn end(state: &mut State, phase: Phase, outcome: Outcome, summary: String) -> Ve
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Shown<'a> {
         parts: usize,
+        library: usize,
         generated: usize,
         identical: usize,
         open: Vec<String>,
@@ -836,6 +884,11 @@ fn end(state: &mut State, phase: Phase, outcome: Outcome, summary: String) -> Ve
         .collect();
     let result = json(&Shown {
         parts: state.parts.len(),
+        library: state
+            .parts
+            .iter()
+            .filter(|p| p.standing == Standing::Library)
+            .count(),
         generated: state
             .parts
             .iter()
@@ -871,12 +924,10 @@ fn finished(state: &State) -> bool {
 /// none left: the build's findings and the end.
 fn next_compare(state: &mut State, from: usize) -> Vec<Request> {
     let next = state.parts.iter().skip(from).find(|p| {
-        !p.preset.is_empty()
-            && matches!(
-                p.standing,
-                Standing::Generator | Standing::Several | Standing::Named
-            )
-            && state.built.iter().any(|(i, _, _)| *i == p.index)
+        matches!(
+            p.standing,
+            Standing::Generator | Standing::Several | Standing::Named | Standing::Library
+        ) && state.built.iter().any(|(i, _, _)| *i == p.index)
     });
     if let Some(p) = next {
         let index = p.index;
@@ -1075,6 +1126,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 first: clip(uses.first().map_or("", String::as_str)),
                                 standing: Standing::Pending,
                                 known: String::new(),
+                                library_id: 0,
+                                library_revision: 0,
                                 preset: String::new(),
                                 fits: Vec::new(),
                                 code: String::new(),
@@ -1100,8 +1153,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Hits {
-                        #[serde(rename = "/result/results/*/entry/mpn", default)]
-                        mpns: Vec<Option<String>>,
+                        #[serde(rename = "/result/results/0/entry/mpn", default)]
+                        m0: Option<String>,
+                        #[serde(rename = "/result/results/1/entry/mpn", default)]
+                        m1: Option<String>,
+                        #[serde(rename = "/result/results/2/entry/mpn", default)]
+                        m2: Option<String>,
+                        #[serde(rename = "/result/results/0/entry/implements", default)]
+                        i0: Option<Pinned>,
+                        #[serde(rename = "/result/results/1/entry/implements", default)]
+                        i1: Option<Pinned>,
+                        #[serde(rename = "/result/results/2/entry/implements", default)]
+                        i2: Option<Pinned>,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Pinned {
+                        id: u64,
+                        revision: u64,
                     }
                     let hits: Hits = match refusal {
                         None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
@@ -1110,13 +1179,19 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     let k = position(&state, entry.part);
                     let mut requests = Vec::new();
                     if let Some(p) = state.parts.get_mut(k) {
-                        let found = hits
-                            .mpns
-                            .into_iter()
-                            .flatten()
-                            .find(|m| m.eq_ignore_ascii_case(&p.mpn));
-                        if let Some(found) = found {
-                            p.known = clip(&found);
+                        // Each row by its index: a row's part number and
+                        // the component revision its Part pins.
+                        let rows = [(hits.m0, hits.i0), (hits.m1, hits.i1), (hits.m2, hits.i2)];
+                        let found = rows.into_iter().find(|(m, _)| {
+                            m.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&p.mpn))
+                        });
+                        if let Some((mpn, pinned)) = found {
+                            p.known = clip(mpn.as_deref().unwrap_or_default());
+                            if let Some(pinned) = pinned {
+                                p.standing = Standing::Library;
+                                p.library_id = pinned.id;
+                                p.library_revision = pinned.revision;
+                            }
                             requests.push(Request::Record {
                                 decisions: vec![decision(
                                     format!("part/{}/known", p.index),
@@ -1134,7 +1209,15 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             });
                         }
                     }
-                    requests.extend(ask(&mut state, "match", entry.part, Phase::Deciding));
+                    if state
+                        .parts
+                        .get(k)
+                        .is_some_and(|p| p.standing == Standing::Library)
+                    {
+                        requests.extend(next_part(&mut state, k + 1));
+                    } else {
+                        requests.extend(ask(&mut state, "match", entry.part, Phase::Deciding));
+                    }
                     requests
                 }
                 (what @ ("match" | "recheck"), refusal) => {
@@ -1201,15 +1284,19 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     end(&mut state, Phase::Failed, Outcome::Failed, summary)
                 }
                 ("build", None) => {
+                    #[derive(Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Footprint {
+                        id: u64,
+                        revision: u64,
+                    }
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Built {
                         #[serde(rename = "/parts/*/part", default)]
                         part: Vec<u32>,
-                        #[serde(rename = "/parts/*/footprint/id", default)]
-                        ids: Vec<Option<u64>>,
-                        #[serde(rename = "/parts/*/footprint/revision", default)]
-                        revisions: Vec<Option<u64>>,
+                        #[serde(rename = "/parts/*/footprint", default)]
+                        footprints: Vec<Option<Footprint>>,
                         #[serde(rename = "/report/*/code", default)]
                         codes: Vec<String>,
                         #[serde(rename = "/report/*/title", default)]
@@ -1223,8 +1310,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     state.built = built
                         .part
                         .iter()
-                        .zip(built.ids.iter().zip(&built.revisions))
-                        .filter_map(|(p, (id, rev))| Some((*p, (*id)?, (*rev)?)))
+                        .zip(&built.footprints)
+                        .filter_map(|(p, f)| f.as_ref().map(|f| (*p, f.id, f.revision)))
                         .filter(|(p, _, _)| state.parts.iter().any(|x| x.index == *p))
                         .collect();
                     state.after = built
@@ -1398,6 +1485,8 @@ mod tests {
             first: "R1".into(),
             standing: Standing::Generator,
             known: String::new(),
+            library_id: 0,
+            library_revision: 0,
             preset: "chip/chip-0603".into(),
             fits: Vec::new(),
             code: String::new(),

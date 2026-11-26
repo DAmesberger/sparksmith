@@ -1,0 +1,129 @@
+//! A part found in a library, placed as that part: its revision and closure
+//! copied into the new project (`library.import`), and its footprint posed
+//! on the source footprint by pairing their lands. Nothing is made again;
+//! where its copper differs from the file's, `kicad.compare_copper` says
+//! so after the build, and the plugin lists it.
+use super::lands::{self, Lands, Polarity};
+use sparksmith_core::library::Library;
+use sparksmith_core::library::import::project_bundle;
+use sparksmith_core::units::{Nm, PointNm};
+use sparksmith_core::{
+    ComponentRef, DefinitionKind, DefinitionRef, Engine, LibraryCommand, Operation, Outcome,
+};
+use sparksmith_kicad::models::{Generated, PartRequest};
+
+/// How far a library footprint's land centres may lie from the file's and
+/// still be posed on them, nanometres: lands farther off are another
+/// package, not the same part drawn by another hand.
+const POSE_NM: f64 = 250_000.0;
+
+/// `component` of `source` placed for `request`'s footprint: `Ok(Err(why))`
+/// when it cannot be (nothing changed).
+pub(super) fn place(
+    engine: &mut Engine,
+    source: &Library,
+    component: ComponentRef,
+    request: &PartRequest<'_>,
+) -> Result<Result<Generated, String>, String> {
+    let refuse = |why: String| Ok(Err(why));
+    let Some(published) = source.component(component) else {
+        return refuse(format!(
+            "the library holds no component {} revision {}",
+            component.id.0, component.revision.0
+        ));
+    };
+    let Some(binding) = published
+        .definition
+        .implementations
+        .first()
+        .and_then(|b| source.binding(*b))
+    else {
+        return refuse("the library part has no footprint to place".into());
+    };
+    let Some(footprint) = binding
+        .definition
+        .footprints
+        .first()
+        .and_then(|f| source.footprint(*f))
+    else {
+        return refuse("the library part's binding names no footprint".into());
+    };
+    let theirs = Lands::new(request.pads, Polarity::of);
+    let ours = Lands::new(&footprint.definition.pads, Polarity::of);
+    let Some(fit) = lands::fit(&theirs, &ours, POSE_NM) else {
+        return refuse("the library part's lands do not pair with the file's".into());
+    };
+    if fit.error_nm > fit.tolerance_nm {
+        return refuse(format!(
+            "the library part's land centres lie up to {:.3} mm from the file's",
+            fit.error_nm / 1e6
+        ));
+    }
+    let turn = fit.placement.rotation_deg()[2];
+    let quarter = (turn / 90.0).round();
+    if (turn - 90.0 * quarter).abs() > 1e-9 {
+        return refuse(
+            "the library part's lands fit the file's at other than a quarter turn".into(),
+        );
+    }
+    let [x, y, _] = fit.placement.translation_nm;
+    let bundle = project_bundle(
+        source,
+        DefinitionRef {
+            kind: DefinitionKind::Component,
+            id: component.id,
+            revision: component.revision,
+        },
+        &published.meta.name,
+    )
+    .map_err(|e| e.to_string())?;
+    let mut staged = engine.fork();
+    let outcome = staged
+        .apply(
+            staged.revision(),
+            Operation::Library(LibraryCommand::Import {
+                bundle: Box::new(bundle),
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    let Outcome::Imported { report } = outcome else {
+        return Err("library.import imported nothing".into());
+    };
+    let library = &staged.project().library;
+    let root = ComponentRef::new(report.root.id, report.root.revision);
+    let copied = library
+        .component(root)
+        .ok_or("the imported component is missing")?;
+    let (Some(symbol), Some(binding)) = (
+        copied.definition.representations.first().copied(),
+        copied.definition.implementations.first().copied(),
+    ) else {
+        return refuse("the library part has no symbol or no binding".into());
+    };
+    let footprint = library
+        .binding(binding)
+        .and_then(|b| b.definition.footprints.first().copied())
+        .ok_or("the imported binding names no footprint")?;
+    let units = library
+        .symbol(symbol)
+        .map_or(1, |s| u32::try_from(s.definition.units.len()).unwrap_or(1));
+    *engine = staged;
+    Ok(Ok(Generated {
+        component: root,
+        symbol,
+        binding,
+        footprint,
+        turn_deg: 90.0 * quarter.rem_euclid(4.0),
+        offset: PointNm::new(
+            Nm::new(x.get()).map_err(|e| e.to_string())?,
+            Nm::new(y.get()).map_err(|e| e.to_string())?,
+        ),
+        units,
+        reason: format!(
+            "The library part {} placed as it is, its lands posed on the file's within {:.3} mm.",
+            published.meta.name,
+            fit.error_nm / 1e6
+        ),
+        generator: "library".into(),
+    }))
+}

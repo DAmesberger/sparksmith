@@ -430,3 +430,86 @@ fn the_chat_is_refused_kicad_read_and_a_plugin_run_reaches_it() -> Fallible {
     );
     Ok(())
 }
+
+/// A part the project's library has already, by its part number, is placed
+/// as that part: copied with its closure, never made again from the file,
+/// and its copper compared with the file's after the build.
+#[test]
+fn a_part_already_in_the_library_is_placed_as_that_part() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let project = project(dir.path())?;
+    let mut session = profiled_session();
+    let made = session.dispatch(json!({"command": "library.generate_part", "params": {
+        "generator": "tabbed", "scope": "component", "preset": "tabbed-sot-23-6",
+        "params": {"part_numbers": ["ExampleCo=EXR-6DBVR"]},
+        "expected_revision": session.engine().revision()}}));
+    assert_eq!(made["ok"], true, "{made}");
+    let ran = run(
+        &project,
+        vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
+        &mut session,
+    )?;
+    let result = match &ran.outcome.end {
+        End::Ended(ended) => serde_json::from_str::<Value>(&ended.result)?,
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    assert_eq!(result["library"], 1, "{result}\n{}", ran.record);
+    let parts = &ran.person.items[0].1;
+    let regulator = parts["rows"]
+        .as_array()
+        .ok_or("rows")?
+        .iter()
+        .find(|r| r["number"] == "EXR-6DBVR")
+        .ok_or(format!("{parts}"))?;
+    assert!(
+        regulator["note"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("placed from your library")),
+        "{regulator}"
+    );
+    // Placed as the library's part: the new project holds a copy of it
+    // (an origin names it), and the regulator's instances pin that copy.
+    let project_now = session.engine().project();
+    let u1 = project_now
+        .instance_by_designator("U1")
+        .ok_or("U1 placed")?;
+    assert!(
+        project_now
+            .library
+            .origins
+            .iter()
+            .any(|o| o.local.id == u1.component.id),
+        "U1 pins the copied library part"
+    );
+    // Its copper was compared with the file's: identical, or a finding.
+    let make = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .find(|d| {
+            d.answer
+                .as_ref()
+                .is_some_and(|a| a.value.starts_with("library "))
+        })
+        .ok_or("the regulator's make decision")?;
+    let copper = make
+        .answer
+        .as_ref()
+        .and_then(|a| a.verified.iter().find(|v| v.by == "copper-identical"))
+        .ok_or(format!("{make:?}"))?;
+    if !copper.ok {
+        let built = ran
+            .person
+            .items
+            .iter()
+            .find(|(layout, _)| layout == "built")
+            .ok_or("the build's findings")?;
+        assert!(
+            built.1.to_string().contains("copper differs"),
+            "{}",
+            built.1
+        );
+    }
+    Ok(())
+}

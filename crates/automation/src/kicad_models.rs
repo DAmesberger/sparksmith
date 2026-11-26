@@ -8,6 +8,7 @@
 //! never the body: it is recorded in the import report as a reference source
 //! for that recreation.
 mod lands;
+mod library_part;
 mod parts;
 pub(crate) mod presets;
 use sparksmith_core::Engine;
@@ -27,6 +28,11 @@ pub(crate) struct Models<'a> {
     sources: BTreeMap<String, Result<String, String>>,
     /// How a build's caller chose to make parts, by part index.
     choices: crate::kicad_import::Choices,
+    /// The open project's library, which a [`Choice::Library`] part is
+    /// copied from.
+    ///
+    /// [`Choice::Library`]: crate::kicad_import::Choice::Library
+    library: Option<std::sync::Arc<sparksmith_core::library::Library>>,
 }
 impl<'a> Models<'a> {
     /// The parts of the project at `root`, made by the generator workers
@@ -45,7 +51,16 @@ impl<'a> Models<'a> {
             presets,
             sources: BTreeMap::new(),
             choices: Default::default(),
+            library: None,
         })
+    }
+    /// These models copying library parts from `library`.
+    pub(crate) fn with_library(
+        mut self,
+        library: Option<std::sync::Arc<sparksmith_core::library::Library>>,
+    ) -> Self {
+        self.library = library;
+        self
     }
     /// These models making each part as `choices` say.
     pub(crate) fn with_choices(mut self, choices: crate::kicad_import::Choices) -> Self {
@@ -127,6 +142,27 @@ impl Provider for Models<'_> {
                 });
             }
             Some(crate::kicad_import::Choice::Preset(name)) => Some(name.as_str()),
+            Some(crate::kicad_import::Choice::Library(component)) => {
+                let component = *component;
+                let Some(library) = self.library.clone() else {
+                    return Err("a library part was chosen, but no library was given".into());
+                };
+                check_cancelled()?;
+                let made = match library_part::place(engine, &library, component, request)? {
+                    Ok(placed) => Made::Generated(Box::new(placed)),
+                    Err(why) => Made::Source {
+                        case: Case::SourcePart,
+                        reason: format!(
+                            "{note}; the chosen library part could not be placed: {why}"
+                        ),
+                        placeholder: None,
+                    },
+                };
+                return Ok(Outcome {
+                    made,
+                    contradiction: None,
+                });
+            }
             Some(crate::kicad_import::Choice::Auto) | None => None,
         };
         let identified = self

@@ -245,6 +245,11 @@ pub enum Make {
     SourceLands,
     /// This shipped preset (`generator/preset`), when its lands fit.
     Preset(String),
+    /// This revision of the open project's library (the component's lineage
+    /// and revision), placed as that part, not made again: copied with its
+    /// closure and posed on the source's lands. Its copper may differ from
+    /// the file's; `kicad.compare_copper` says how.
+    Library(sparksmith_core::ComponentRef),
 }
 
 /// One part's choice.
@@ -291,8 +296,8 @@ pub(super) struct BuildReply {
 #[derive(Serialize, JsonSchema)]
 struct BuiltPart {
     part: usize,
-    /// The footprint its first use placed, when it has one.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The footprint its first use placed; null when it has none, so
+    /// `/parts/*/footprint` stays aligned with the parts.
     footprint: Option<sparksmith_core::FootprintRef>,
     /// The generator that made it (`generator/preset`, or the generator
     /// alone); absent for a part of the source's own lands.
@@ -573,6 +578,18 @@ impl Session {
                     named("a preset", &name)?;
                     Choice::Preset(name)
                 }
+                Make::Library(component) => {
+                    if self.engine.project().library.component(component).is_none() {
+                        return Err(refused(
+                            "kicad.build",
+                            format!(
+                                "the library holds no component {} revision {}",
+                                component.id.0, component.revision.0
+                            ),
+                        ));
+                    }
+                    Choice::Library(component)
+                }
             };
             if choices.insert(choice.part, make).is_some() {
                 return Err(refused(
@@ -599,6 +616,7 @@ impl Session {
             Some(runtime),
             &mut self.kicad.presets,
             &choices,
+            Some(std::sync::Arc::new(self.engine.project().library.clone())),
         )
         .map_err(|why| refused("kicad.build", why))?;
         let inventory = source
