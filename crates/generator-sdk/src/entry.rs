@@ -137,8 +137,18 @@ fn errors_reply(errors: Vec<Problem>) -> u64 {
     reply(bytes)
 }
 
+/// The request the host wrote at `ptr` with `len` bytes, taken back;
+/// `None` when the host named another buffer.
+#[cfg(feature = "step")]
+pub(crate) fn take_request(ptr: u32, len: u32) -> Option<Vec<u8>> {
+    let request = core::mem::take(&mut *INPUT.lock());
+    let named = usize::try_from(ptr).ok() == Some(request.as_ptr() as usize)
+        && usize::try_from(len).ok() == Some(request.len());
+    named.then_some(request)
+}
+
 /// Keep `bytes` until the next call and return `(ptr << 32) | len`.
-fn reply(bytes: Vec<u8>) -> u64 {
+pub(crate) fn reply(bytes: Vec<u8>) -> u64 {
     let address = u64::try_from(bytes.as_ptr() as usize).unwrap_or(0);
     let len = u64::try_from(bytes.len()).unwrap_or(0);
     *OUTPUT.lock() = bytes;

@@ -175,6 +175,21 @@ impl HarnessLibrary {
 }
 
 impl HarnessProfile {
+    /// The loop settings a plugin's harness carries (its `harness.json`'s
+    /// `loop`, `docs/decision-engine.md`): a harness profile without its
+    /// format and name, held to the same checks.
+    pub(crate) fn from_loop(name: &str, settings: &serde_json::Value) -> Result<Self> {
+        let Some(settings) = settings.as_object() else {
+            return Err(Error::Config(format!(
+                "harness {name}: its loop settings are an object"
+            )));
+        };
+        let mut profile = settings.clone();
+        profile.insert("format".into(), PROFILE_FORMAT.into());
+        profile.insert("name".into(), name.into());
+        Self::parse(&serde_json::Value::Object(profile).to_string(), name)
+    }
+
     fn parse(text: &str, origin: &str) -> Result<Self> {
         let problem = |why: &str| Error::Config(format!("harness profile {origin}: {why}"));
         let mut de = serde_json::Deserializer::from_str(text);

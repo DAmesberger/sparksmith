@@ -660,19 +660,18 @@ pub fn generation(g: &Generation, scope: Scope) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Check a description: ABI 1, an id, a version from 1, unique
-/// capabilities, a [`GENERATE_PART`] capability (a generator) of effect
-/// `none` with at least one scope, unique parameter keys, every default of
-/// its parameter's type, presets naming known parameters, a deterministic
-/// plugin whenever a capability is of effect `none`, and `needs` only for
-/// a plugin with `read` or `edit` capabilities.
-pub fn description(d: &Description) -> Result<(), Failure> {
-    let bad = |message: String| {
-        Failure::one(
-            "generator.invalid_description",
-            format!("{message} The generator was not used."),
-        )
-    };
+fn bad(message: String) -> Failure {
+    Failure::one(
+        "generator.invalid_description",
+        format!("{message} The generator was not used."),
+    )
+}
+
+/// What every plugin's description holds, whatever it offers: ABI 1, an
+/// id, a version from 1, unique capabilities, a deterministic plugin
+/// whenever a capability is of effect `none`, and `needs` only for a
+/// plugin with `read` or `edit` capabilities.
+fn plugin(d: &Description) -> Result<(), Failure> {
     if d.abi != sparksmith_generator_abi::v1::ABI {
         return Err(bad(format!(
             "The generator describes itself as ABI {}.",
@@ -711,6 +710,42 @@ pub fn description(d: &Description) -> Result<(), Failure> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Check the description of a harness plugin (`docs/decision-engine.md`):
+/// what every plugin's holds ([`plugin`]), and a `step` capability of
+/// effect `none` that takes no parameters of its own (its state and its
+/// event are the two text parameters of every step).
+#[cfg(feature = "step")]
+pub fn harness_description(d: &Description) -> Result<(), Failure> {
+    use sparksmith_generator_abi::step::STEP;
+    plugin(d)?;
+    let Some(step) = d.capabilities.iter().find(|c| c.name == STEP) else {
+        return Err(bad(format!(
+            "The plugin offers no \"{STEP}\" capability, so it runs no workflow."
+        )));
+    };
+    if step.effect != Effect::None {
+        return Err(bad(format!(
+            "Its \"{STEP}\" capability declares effect {:?}; a step asks the host for everything and is of effect none.",
+            step.effect
+        )));
+    }
+    if !step.params.is_empty() || !step.presets.is_empty() || step.part.is_some() {
+        return Err(bad(format!(
+            "Its \"{STEP}\" capability declares parameters, presets or a part offer; a step takes its state and its event."
+        )));
+    }
+    Ok(())
+}
+
+/// Check a generator's description: what every plugin's holds
+/// ([`plugin`]), a [`GENERATE_PART`] capability of effect `none` with at
+/// least one scope, unique parameter keys, every default of its
+/// parameter's type, and presets naming known parameters.
+pub fn description(d: &Description) -> Result<(), Failure> {
+    plugin(d)?;
     let Some(part) = d.part() else {
         return Err(bad(format!(
             "The plugin offers no \"{GENERATE_PART}\" capability, so it makes no parts."

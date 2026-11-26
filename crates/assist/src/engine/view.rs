@@ -1,0 +1,197 @@
+//! What a plugin sees of a reply (`docs/decision-engine.md`, "The wire",
+//! rule 2): canonical JSON text, integers and text only, the parts the
+//! request asked for, cut to what an event carries.
+use serde_json::{Map, Value};
+use sparksmith_generator_abi::codec;
+
+/// `value` with every number that is not an integer as text in its
+/// shortest decimal form (`1.68`), so no float reaches a module. A float
+/// that is a whole number in range becomes that integer.
+pub fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Number(n) if n.is_i64() || n.is_u64() => value.clone(),
+        Value::Number(n) => match n.as_f64() {
+            // Whole and exactly representable: the integer it is.
+            Some(f) if f.fract() == 0.0 && f.abs() < 9_007_199_254_740_992.0 => {
+                // Display writes a whole float without a fraction or an
+                // exponent, so the text is the integer's.
+                format!("{f}")
+                    .parse::<i64>()
+                    .map_or_else(|_| Value::String(format!("{f}")), Value::from)
+            }
+            // Display is the shortest text that reads back as the same
+            // float, never with an exponent.
+            Some(f) => Value::String(format!("{f}")),
+            None => Value::String(n.to_string()),
+        },
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), canonical(value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// The canonical JSON text of `value` (sorted keys, no spaces), after
+/// [`canonical`].
+pub fn text(value: &Value) -> Result<String, String> {
+    let bytes = codec::encode(&canonical(value)).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+/// Read canonical or plain JSON text a plugin sent (a command's
+/// parameters, an item's data, a result): integers and text only.
+pub fn parse(text: &str, limit: usize) -> Result<Value, String> {
+    if text.is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    codec::read(text.as_bytes(), limit).map_err(|e| e.to_string())
+}
+
+fn size(value: &Value) -> usize {
+    text(value).map_or(usize::MAX, |t| t.len())
+}
+
+/// Halve the largest list of `value`, or else its longest text; whether
+/// anything was left to cut.
+fn cut_once(value: &mut Value) -> bool {
+    fn largest_list<'a>(value: &'a mut Value, best: &mut Option<(usize, &'a mut Vec<Value>)>) {
+        match value {
+            Value::Array(items) => {
+                let weight: usize = items.iter().map(size).fold(0, usize::saturating_add);
+                if items.len() > 1 && best.as_ref().is_none_or(|(w, _)| weight > *w) {
+                    *best = Some((weight, items));
+                } else {
+                    for item in items {
+                        largest_list(item, best);
+                    }
+                }
+            }
+            Value::Object(map) => {
+                for (_, item) in map.iter_mut() {
+                    largest_list(item, best);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn longest_text<'a>(value: &'a mut Value, best: &mut Option<&'a mut String>) {
+        match value {
+            Value::String(s) => {
+                if s.len() > 64 && best.as_ref().is_none_or(|b| s.len() > b.len()) {
+                    *best = Some(s);
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|i| longest_text(i, best)),
+            Value::Object(map) => map.iter_mut().for_each(|(_, i)| longest_text(i, best)),
+            _ => {}
+        }
+    }
+    let mut list = None;
+    largest_list(value, &mut list);
+    if let Some((_, items)) = list {
+        let keep = items.len().div_ceil(2).min(items.len() - 1);
+        items.truncate(keep);
+        return true;
+    }
+    let mut longest = None;
+    longest_text(value, &mut longest);
+    if let Some(s) = longest {
+        let mut keep = s.len() / 2;
+        while !s.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        s.truncate(keep);
+        return true;
+    }
+    false
+}
+
+/// The view of `value` a request's `want` names: an object from each JSON
+/// pointer to what it reads there (a pointer that reads nothing is left
+/// out), as canonical text of at most `limit` bytes. A view that would
+/// pass the limit is cut, lists keeping their first items, and the second
+/// answer says so. No pointers: the empty text.
+pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, bool), String> {
+    if want.is_empty() {
+        return Ok((String::new(), false));
+    }
+    let mut out = Map::new();
+    for pointer in want {
+        if let Some(found) = value.pointer(pointer) {
+            out.insert(pointer.clone(), canonical(found));
+        }
+    }
+    let mut out = Value::Object(out);
+    let mut cut = false;
+    loop {
+        let written = text(&out)?;
+        if written.len() <= limit {
+            return Ok((written, cut));
+        }
+        if !cut_once(&mut out) {
+            // Nothing left to shorten: the pointers alone pass the limit.
+            return Ok(("{}".into(), true));
+        }
+        cut = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_number_that_is_not_an_integer_is_text_in_its_shortest_decimal_form() -> Result<(), String>
+    {
+        let reply: Value = serde_json::from_str(
+            r#"{"pad": 1.68, "pitch": 0.5, "count": 16, "small": 0.0000001, "whole": 2.0,
+                "list": [1.70, -0.25], "none": null, "ok": true}"#,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(
+            text(&reply)?,
+            r#"{"count":16,"list":["1.7","-0.25"],"none":null,"ok":true,"pad":"1.68","pitch":"0.5","small":"0.0000001","whole":2}"#
+        );
+        // What a plugin sent reads back, and a float in it is refused.
+        assert_eq!(parse(r#"{"pages":"3"}"#, 100)?, json!({"pages": "3"}));
+        assert!(parse(r#"{"x":1.5}"#, 100).is_err());
+        assert_eq!(parse("", 100)?, json!({}));
+        Ok(())
+    }
+
+    #[test]
+    fn a_view_is_what_each_pointer_reads_and_is_cut_to_fit() -> Result<(), String> {
+        let reply = json!({"findings": [{"code": "a"}, {"code": "b"}], "accepted": false,
+            "plan": {"rows": 99}});
+        let (seen, cut) = view(
+            &reply,
+            &["/accepted".into(), "/plan/rows".into(), "/absent".into()],
+            1000,
+        )?;
+        assert_eq!(seen, r#"{"/accepted":false,"/plan/rows":99}"#);
+        assert!(!cut);
+        assert_eq!(view(&reply, &[], 1000)?, (String::new(), false));
+        // The whole reply, by the empty pointer.
+        let (whole, _) = view(&reply, &[String::new()], 1000)?;
+        assert!(whole.starts_with(r#"{"":{"accepted":false"#), "{whole}");
+
+        // Too large for an event: the list keeps its first items.
+        let rows: Vec<Value> = (0..400)
+            .map(|n| json!({"number": n, "name": format!("IO{n}")}))
+            .collect();
+        let (seen, cut) = view(&json!({"rows": rows}), &["/rows".into()], 2000)?;
+        assert!(cut && seen.len() <= 2000, "{}", seen.len());
+        let back: Value = serde_json::from_str(&seen).map_err(|e| e.to_string())?;
+        let kept = back["/rows"].as_array().map_or(0, Vec::len);
+        assert!(kept > 10 && kept < 400, "{kept}");
+        assert_eq!(back["/rows"][0]["name"], "IO0");
+        // One long text is shortened where there is no list.
+        let (seen, cut) = view(&json!({"text": "é".repeat(4000)}), &["/text".into()], 500)?;
+        assert!(cut && seen.len() <= 500);
+        Ok(())
+    }
+}

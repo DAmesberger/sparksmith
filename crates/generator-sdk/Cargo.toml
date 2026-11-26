@@ -20,6 +20,12 @@ unimplemented = "deny"
 todo = "deny"
 unreachable = "deny"
 
+[features]
+# The exports of a harness plugin, a module whose capability is `step`
+# (`docs/decision-engine.md`). Off for generators, whose modules stay the
+# bytes they are.
+step = ["sparksmith-generator-abi/step"]
+
 # no_std + alloc: compiled into every generator module. Nothing here may
 # embed host paths, time or other build-machine state (reproducible modules).
 [dependencies]

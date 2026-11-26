@@ -47,6 +47,16 @@ pub trait Desk {
     /// One call of `entry` by the runner itself, at the session's current
     /// revision when the entry takes one.
     fn call(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value;
+    /// Like [`Desk::call`], kept nowhere: the entry runs on a fork and
+    /// answers what it would do (`dry_run`). A desk that cannot rehearse
+    /// says so.
+    fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        let _ = (grant, turn, params);
+        crate::verbs::failure(
+            "host.unsupported",
+            format!("This host cannot rehearse {entry} without keeping it."),
+        )
+    }
     /// Run `work` on the session; it has run (or never will) when this
     /// returns.
     fn session(&mut self, work: Work);
@@ -91,6 +101,46 @@ pub fn verb_on(
     }
 }
 
+/// The call of `entry` at `session`'s current revision when the entry
+/// takes one.
+fn call_of(session: &Session, entry: &str, params: Value, dry_run: bool) -> Call {
+    let expected_revision = metadata::find(entry)
+        .filter(|meta| meta.revision)
+        .map(|_| session.engine().revision());
+    Call {
+        entry: entry.to_owned(),
+        params,
+        project: None,
+        expected_revision,
+        dry_run,
+        confirm: None,
+        turn: None,
+        job: false,
+    }
+}
+
+/// A rehearsal of `entry` on `session`: what the call would do, on a
+/// fork, with nothing kept.
+pub fn rehearse_on(
+    session: &mut Session,
+    grant: &Grant,
+    turn: Option<&str>,
+    window: Option<&mut dyn WindowHost>,
+    asker: &mut dyn Asker,
+    entry: &str,
+    params: Value,
+) -> Value {
+    let call = call_of(session, entry, params, true);
+    Agent {
+        session,
+        grant,
+        turn,
+        window: window.map(|w| -> &mut dyn WindowHost { w }),
+        asker,
+    }
+    .run(call)
+}
+
 /// A call of `entry` on `session`, at its current revision when the entry
 /// takes one.
 pub fn call_on(
@@ -102,19 +152,7 @@ pub fn call_on(
     entry: &str,
     params: Value,
 ) -> Value {
-    let expected_revision = metadata::find(entry)
-        .filter(|meta| meta.revision)
-        .map(|_| session.engine().revision());
-    let call = Call {
-        entry: entry.to_owned(),
-        params,
-        project: None,
-        expected_revision,
-        dry_run: false,
-        confirm: None,
-        turn: None,
-        job: false,
-    };
+    let call = call_of(session, entry, params, false);
     Agent {
         session,
         grant,
@@ -133,6 +171,10 @@ impl Desk for Session {
 
     fn call(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
         call_on(self, grant, turn, None, &mut NoOne, entry, params)
+    }
+
+    fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        rehearse_on(self, grant, turn, None, &mut NoOne, entry, params)
     }
 
     fn session(&mut self, work: Work) {

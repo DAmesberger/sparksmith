@@ -1,0 +1,31 @@
+[package]
+name = "sparksmith-gen-step-fixture"
+description = "Test module: a harness plugin with one pure step (a toy part design with a loop, a rule, an engine check, a person's decision and a ledger); never shipped"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+# cdylib: the module (built by `cargo xtask generators check`); rlib: the
+# native step, which the host loop's tests run without a wasm build.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# As a generator crate: unsafe_code denied, not forbidden, for the
+# exported symbol names (`#[unsafe(no_mangle)]`).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"
+
+[dependencies]
+# The SDK's harness-plugin exports, with the step wire, the canonical codec
+# and serde through it; the module's allocator and panic handler.
+sparksmith-generator-sdk = { workspace = true, features = ["step"] }

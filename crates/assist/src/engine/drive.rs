@@ -1,0 +1,524 @@
+//! The host loop (`docs/decision-engine.md`): it delivers events to a run
+//! and carries out the plugin's requests through a [`Host`], until the
+//! plugin ends the run, the person stops it, or a rule is broken.
+//!
+//! The plugin has no rights and no effects of its own. Everything it asks
+//! for goes through the [`Host`], which is where the app's grants and gates
+//! decide: a call is one call through the front door as the run's caller.
+//!
+//! Requests of one step are carried out in the order given, and their
+//! answers are delivered in that order.
+use super::run::{Ended, Open, Run, Stepper};
+use super::store::LEDGER;
+use super::view;
+use serde_json::{Value, json};
+use sparksmith_generator_abi::step::{
+    Decision, Event, Host as HostFacts, Outcome, Refusal, Request, Usage, Waits, limits,
+};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Bytes of an event beside its view or its answers: the names, the
+/// handles and the envelope.
+const EVENT_OVERHEAD: usize = 1024;
+
+/// What a call through the front door answered.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Called {
+    /// The entry's result, or its one error.
+    pub result: Result<Value, Refusal>,
+    /// The document's revision after the call, when the host has one.
+    pub revision: Option<u64>,
+}
+
+/// One request to the run's model, with everything the host needs
+/// resolved to content.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelAsk<'a> {
+    /// The harness's prompt and schema, by name.
+    pub prompt: &'a str,
+    pub schema: &'a str,
+    /// What the prompt's placeholders take.
+    pub values: &'a Value,
+    /// What the model is given to read, each as untrusted data.
+    pub context: Vec<&'a Value>,
+    /// Read entries the model may call while it answers; none: one typed
+    /// answer.
+    pub tools: &'a [String],
+    pub samples: u32,
+}
+
+/// What a model request answered: each sample either fits the schema or
+/// says where it broke.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ModelAnswered {
+    pub answers: Vec<Value>,
+    pub refusals: Vec<Refusal>,
+    pub usage: Usage,
+}
+
+/// Something a plugin shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Shown<'a> {
+    /// A layout of the bundle with its data. An item with the id of one
+    /// already shown replaces that item's data and place.
+    Item {
+        id: u32,
+        layout: &'a str,
+        data: &'a Value,
+        waits: Waits,
+        place: &'a str,
+    },
+    /// A decision for the person, as the standard options item.
+    Decision {
+        id: u32,
+        decision: &'a Decision,
+        recommended: &'a str,
+    },
+}
+
+/// What the host tells the loop while nothing is left to carry out.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Waited {
+    /// The person did something in the item or decision `id`. For a
+    /// decision, `action` is `choose` and `values` is `{"value": …}`; for
+    /// an item, `values` is its answer (`items::ItemAnswer`).
+    Did {
+        id: u32,
+        action: String,
+        values: Value,
+    },
+    /// A signal a listen named.
+    Signal {
+        id: u32,
+        name: String,
+        values: Value,
+    },
+    /// The person pressed Stop.
+    Stop,
+    /// Nobody will answer: a host without a person, or one that has gone.
+    Gone,
+}
+
+/// What a run reaches: the app, through its own doors.
+pub trait Host {
+    /// One call of `entry` through the front door, as the run's caller
+    /// under the run's grant, in the run's turn.
+    fn call(&mut self, entry: &str, params: Value, dry_run: bool) -> Called;
+    /// A file of the bundle (`data/…`) or of the selected harness
+    /// (`harness:…`), as JSON; a file that is not JSON as its text.
+    fn data(&mut self, file: &str) -> Result<Value, Refusal>;
+    /// One request to the run's model.
+    fn model(&mut self, ask: &ModelAsk<'_>) -> ModelAnswered;
+    /// Draw an item or a decision.
+    fn show(&mut self, shown: &Shown<'_>);
+    /// An open item or a listen was closed.
+    fn close(&mut self, id: u32);
+    /// Wait until the person does something, a signal arrives, or nobody
+    /// will answer. `open` is what waits.
+    fn wait(&mut self, open: &[(u32, Open)]) -> Waited;
+    /// Run another plugin as a child and wait for its end: its outcome,
+    /// its result and the handle of its ledger.
+    fn sub(&mut self, plugin: &str, inputs: Value) -> (Outcome, Value, String) {
+        let _ = inputs;
+        (
+            Outcome::Failed,
+            json!({"error": format!("This version does not run {plugin} as a child yet.")}),
+            String::new(),
+        )
+    }
+    /// Close the run's undo step and open the next under `label`.
+    fn checkpoint(&mut self, label: &str) -> Result<(), String>;
+    /// The document's revision now, when the host has one.
+    fn revision(&mut self) -> Option<u64>;
+    /// A step was taken: `n`, the requests it made and what it cost. For
+    /// progress and for the record; the default keeps nothing.
+    fn stepped(&mut self, run: &Run) {
+        let _ = run;
+    }
+}
+
+/// How a drive ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum End {
+    /// The plugin ended the run.
+    Ended(Ended),
+    /// The run waits for a person and nobody will answer: its state is
+    /// kept, and it goes on when it is resumed.
+    Waiting,
+    /// A rule or a bound was broken, or the plugin refused a step. The
+    /// reason is in plain words; what was made stays in the run's undo
+    /// steps.
+    Failed(String),
+}
+
+fn refused(code: &str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+/// The loop over one run.
+struct Drive<'a> {
+    run: &'a mut Run,
+    stepper: &'a dyn Stepper,
+    host: &'a mut dyn Host,
+    /// Requests the plugin made that are not carried out yet.
+    queue: VecDeque<Request>,
+    /// The document's revision as the run last left or saw it.
+    revision: Option<u64>,
+}
+
+impl Drive<'_> {
+    fn deliver(&mut self, event: Event) -> Result<(), String> {
+        // The document moved under the run by another hand: the plugin
+        // hears of it before the next event.
+        if !matches!(event, Event::Start { .. } | Event::Cancel)
+            && let (Some(known), Some(now)) = (self.revision, self.host.revision())
+            && known != now
+        {
+            self.revision = Some(now);
+            self.step(Event::Changed {
+                revision: now,
+                touched: Vec::new(),
+                more: true,
+            })?;
+        }
+        self.step(event)
+    }
+
+    fn step(&mut self, event: Event) -> Result<(), String> {
+        let steps = self.run.steps();
+        let requests = self.run.deliver(self.stepper, event)?;
+        if self.run.steps() > steps {
+            self.host.stepped(self.run);
+        }
+        self.queue.extend(requests);
+        Ok(())
+    }
+
+    /// A reply event: the whole reply behind a handle, and the view the
+    /// request asked for.
+    fn reply(&mut self, id: u32, want: &[String], called: Called) -> Result<Event, String> {
+        if called.revision.is_some() {
+            self.revision = called.revision;
+        }
+        Ok(match called.result {
+            Ok(value) => {
+                let (seen, cut) = view::view(&value, want, limits::EVENT_BYTES - EVENT_OVERHEAD)?;
+                Event::Reply {
+                    id,
+                    handle: self.run.blobs.put(value),
+                    view: seen,
+                    cut,
+                    revision: called.revision,
+                    refusal: None,
+                }
+            }
+            Err(refusal) => Event::Reply {
+                id,
+                handle: String::new(),
+                view: String::new(),
+                cut: false,
+                revision: called.revision,
+                refusal: Some(refusal),
+            },
+        })
+    }
+
+    /// Carry out one request; the event that answers it, when one does
+    /// now.
+    fn carry_out(&mut self, request: Request) -> Result<Option<Event>, String> {
+        Ok(match request {
+            Request::Call {
+                id,
+                entry,
+                params,
+                want,
+                dry_run,
+            } => {
+                let called = match view::parse(&params, limits::TEXT_BYTES)
+                    .and_then(|params| self.run.blobs.resolve(&params))
+                {
+                    Ok(params) => self.host.call(&entry, params, dry_run),
+                    Err(why) => Called {
+                        result: Err(refused("malformed_request", why)),
+                        revision: None,
+                    },
+                };
+                Some(self.reply(id, &want, called)?)
+            }
+            Request::Data { id, file, want } => {
+                let result = if file == LEDGER {
+                    Ok(self.run.ledger.value())
+                } else if let Some(held) = self.run.blobs.get(&file) {
+                    Ok(held.clone())
+                } else {
+                    self.host.data(&file)
+                };
+                // A file read is not kept a second time: its view is all.
+                let event = match result {
+                    Ok(value) => {
+                        let (seen, cut) =
+                            view::view(&value, &want, limits::EVENT_BYTES - EVENT_OVERHEAD)?;
+                        Event::Reply {
+                            id,
+                            handle: file,
+                            view: seen,
+                            cut,
+                            revision: None,
+                            refusal: None,
+                        }
+                    }
+                    Err(refusal) => Event::Reply {
+                        id,
+                        handle: String::new(),
+                        view: String::new(),
+                        cut: false,
+                        revision: None,
+                        refusal: Some(refusal),
+                    },
+                };
+                Some(event)
+            }
+            Request::Model {
+                id,
+                prompt,
+                values,
+                context,
+                schema,
+                tools,
+                samples,
+            } => {
+                let values = view::parse(&values, limits::TEXT_BYTES);
+                let held: Result<Vec<&Value>, String> = context
+                    .iter()
+                    .map(|handle| {
+                        self.run.blobs.get(handle).ok_or_else(|| {
+                            format!("The handle {handle} is not one this run holds.")
+                        })
+                    })
+                    .collect();
+                let answered = match (values, held) {
+                    (Ok(values), Ok(context)) => self.host.model(&ModelAsk {
+                        prompt: &prompt,
+                        schema: &schema,
+                        values: &values,
+                        context,
+                        tools: &tools,
+                        samples,
+                    }),
+                    (Err(why), _) | (_, Err(why)) => ModelAnswered {
+                        refusals: vec![refused("malformed_request", why)],
+                        ..ModelAnswered::default()
+                    },
+                };
+                // Each answer stays with the host; the event carries the
+                // ones that fit beside each other, and the empty text for
+                // one that does not (the plugin reads it by its handle).
+                let room = (limits::EVENT_BYTES - EVENT_OVERHEAD) / answered.answers.len().max(1);
+                let mut answers = Vec::new();
+                let mut handles = Vec::new();
+                for answer in answered.answers {
+                    let written = view::text(&answer)?;
+                    answers.push(if written.len() <= room {
+                        written
+                    } else {
+                        String::new()
+                    });
+                    handles.push(self.run.blobs.put(answer));
+                }
+                Some(Event::Model {
+                    id,
+                    answers,
+                    handles,
+                    refusals: answered.refusals,
+                    usage: answered.usage,
+                })
+            }
+            Request::Item {
+                id,
+                layout,
+                data,
+                waits,
+                place,
+            } => {
+                let data = view::parse(&data, limits::TEXT_BYTES)?;
+                self.host.show(&Shown::Item {
+                    id,
+                    layout: &layout,
+                    data: &data,
+                    waits,
+                    place: &place,
+                });
+                None
+            }
+            Request::Decide {
+                id,
+                decision,
+                recommended,
+            } => {
+                self.host.show(&Shown::Decision {
+                    id,
+                    decision: &decision,
+                    recommended: &recommended,
+                });
+                None
+            }
+            Request::Sub { id, plugin, inputs } => {
+                let inputs = view::parse(&inputs, limits::TEXT_BYTES)?;
+                let (outcome, result, ledger) = self.host.sub(&plugin, inputs);
+                self.revision = self.host.revision().or(self.revision);
+                Some(Event::Child {
+                    id,
+                    outcome,
+                    result: view::text(&result)?,
+                    ledger,
+                })
+            }
+            Request::Close { id } => {
+                self.host.close(id);
+                None
+            }
+            Request::Checkpoint { label } => {
+                self.host.checkpoint(&label)?;
+                None
+            }
+            // The run has applied these itself; a listen waits.
+            Request::Listen { .. } | Request::Record { .. } | Request::Done { .. } => None,
+        })
+    }
+
+    fn drive(&mut self, cancel: &AtomicBool) -> Result<End, String> {
+        loop {
+            if let Some(ended) = self.run.ended().cloned() {
+                // What the last step asked for beside the end and takes no
+                // answer is still done: an item closed, a last item shown,
+                // an undo step named. What would take an answer is given up.
+                while let Some(request) = self.queue.pop_front() {
+                    if request.id().is_none() {
+                        self.carry_out(request)?;
+                    }
+                }
+                return Ok(End::Ended(ended));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                // What the plugin asked for and was not carried out yet is
+                // given up with everything else.
+                self.queue.clear();
+                self.step(Event::Cancel)?;
+                continue;
+            }
+            if let Some(request) = self.queue.pop_front() {
+                let event = self.carry_out(request)?;
+                // Stop came while the request was out: its reply is late
+                // and is not delivered.
+                if !cancel.load(Ordering::Relaxed)
+                    && let Some(event) = event
+                {
+                    self.deliver(event)?;
+                }
+                continue;
+            }
+            let open: Vec<(u32, Open)> = self
+                .run
+                .open()
+                .iter()
+                .filter(|(_, kind)| matches!(kind, Open::Decide | Open::Item(_) | Open::Listen))
+                .map(|(id, kind)| (*id, *kind))
+                .collect();
+            if open.is_empty() {
+                return Err(
+                    "The run has requests open that nothing answers. The run was stopped.".into(),
+                );
+            }
+            match self.host.wait(&open) {
+                Waited::Did { id, action, values } => {
+                    let values = view::text(&values)?;
+                    let event = match self.run.open().get(&id) {
+                        Some(Open::Item(Waits::Open)) => Event::Input { id, action, values },
+                        _ => Event::Answer { id, action, values },
+                    };
+                    self.deliver(event)?;
+                }
+                Waited::Signal { id, name, values } => {
+                    let values = view::text(&values)?;
+                    self.deliver(Event::Signal { id, name, values })?;
+                }
+                Waited::Stop => cancel.store(true, Ordering::Relaxed),
+                Waited::Gone => return Ok(End::Waiting),
+            }
+        }
+    }
+}
+
+/// What starts a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Start {
+    /// The run's inputs by name.
+    pub inputs: Value,
+    /// The selected harness's `policies.json`, canonical.
+    pub policies: String,
+    pub host: HostFacts,
+    /// The contribution that started it; empty for the chat.
+    pub via: String,
+}
+
+/// Start `run` and drive it to its end.
+pub fn start(
+    run: &mut Run,
+    stepper: &dyn Stepper,
+    host: &mut dyn Host,
+    start: Start,
+    cancel: &AtomicBool,
+) -> End {
+    let event = view::text(&start.inputs).map(|inputs| Event::Start {
+        inputs,
+        policies: start.policies,
+        host: start.host,
+        via: start.via,
+    });
+    go(run, stepper, host, cancel, event)
+}
+
+/// Go on with a run after a restart: the plugin says again what is open
+/// and the host carries it out anew.
+pub fn resume(
+    run: &mut Run,
+    stepper: &dyn Stepper,
+    host: &mut dyn Host,
+    cancel: &AtomicBool,
+) -> End {
+    go(run, stepper, host, cancel, Ok(Event::Resume))
+}
+
+fn go(
+    run: &mut Run,
+    stepper: &dyn Stepper,
+    host: &mut dyn Host,
+    cancel: &AtomicBool,
+    first: Result<Event, String>,
+) -> End {
+    let revision = host.revision();
+    let mut drive = Drive {
+        run,
+        stepper,
+        host,
+        queue: VecDeque::new(),
+        revision,
+    };
+    let result = first
+        .and_then(|event| match event {
+            Event::Resume => drive.run.resume(drive.stepper).map(|requests| {
+                drive.host.stepped(drive.run);
+                drive.queue.extend(requests);
+            }),
+            event => drive.step(event),
+        })
+        .and_then(|()| drive.drive(cancel));
+    match result {
+        Ok(end) => end,
+        Err(why) => End::Failed(why),
+    }
+}

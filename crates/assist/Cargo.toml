@@ -16,6 +16,10 @@ test-fixtures = ["sparksmith-automation/test-fixtures"]
 sparksmith-core.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-io.workspace = true
+# The decision engine's host loop: the step wire, and the sandbox a
+# plugin's module runs in.
+sparksmith-generator-abi = { workspace = true, features = ["step"] }
+sparksmith-generators = { workspace = true, features = ["step"] }
 # The online parts library's routes, documents and sign-in.
 sparksmith-parts-contract.workspace = true
 serde.workspace = true

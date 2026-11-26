@@ -42,6 +42,13 @@ const PROBE: &str = "sparksmith-generators-probe";
 /// A test plugin (`crates/generators-fixture`): not shipped;
 /// its golden case runs natively, under wasmi and under the probe.
 const FIXTURE: &str = "sparksmith-gen-fixture";
+/// A second test plugin (`crates/step-fixture`): a harness plugin with
+/// one pure `step` (`docs/decision-engine.md`). Not shipped; its built
+/// module is committed beside its source ([`STEP_FIXTURE_MODULE`]), where
+/// the host loop's tests load it as data.
+const STEP_FIXTURE: &str = "sparksmith-gen-step-fixture";
+/// The committed module of [`STEP_FIXTURE`]: what its source builds.
+const STEP_FIXTURE_MODULE: &str = "crates/step-fixture/module/step-fixture.wasm";
 /// Where `check` points the host's module tests.
 const MODULES_ENV: &str = "SPARKSMITH_GENERATOR_MODULES";
 /// Set on the generator builds, so this program runs as their rustc
@@ -262,11 +269,13 @@ fn build_package(package: &str, target_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A built module's name, size and hash.
+/// A built module's name, size and hash, and its committed copy.
 struct Built {
     name: String,
     bytes: usize,
     sha256: String,
+    /// The committed copy, from the repository's root.
+    file: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -281,11 +290,21 @@ fn build_all(target_dir: &Path, with_probe: bool) -> Result<Vec<Built>> {
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         built.push(Built {
+            file: format!("{SHIPPED}/{0}/{0}.wasm", generator.name),
             name: generator.name,
             bytes: bytes.len(),
             sha256: hex(&Sha256::digest(&bytes)),
         });
     }
+    build_package(STEP_FIXTURE, target_dir)?;
+    let path = artifact(target_dir, STEP_FIXTURE);
+    let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    built.push(Built {
+        file: STEP_FIXTURE_MODULE.into(),
+        name: "step-fixture".into(),
+        bytes: bytes.len(),
+        sha256: hex(&Sha256::digest(&bytes)),
+    });
     if with_probe {
         build_package(PROBE, target_dir)?;
         build_package(FIXTURE, target_dir)?;
@@ -311,8 +330,8 @@ fn shipped_module(name: &str) -> Result<PathBuf> {
 fn differing(built: &[Built]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for b in built {
-        let file = format!("{SHIPPED}/{}/{}.wasm", b.name, b.name);
-        match std::fs::read(shipped_module(&b.name)?) {
+        let file = &b.file;
+        match std::fs::read(root()?.join(file)) {
             Ok(bytes) => {
                 let hash = hex(&Sha256::digest(&bytes));
                 if hash != b.sha256 {
@@ -425,6 +444,13 @@ fn ship(target_dir: &Path) -> Result<()> {
         }
         eprintln!("shipped {}", dir.display());
     }
+    // The step fixture's module, beside its source: test data, not shipped.
+    let to = root()?.join(STEP_FIXTURE_MODULE);
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::copy(artifact(target_dir, STEP_FIXTURE), &to)?;
+    eprintln!("wrote {}", to.display());
     Ok(())
 }
 
@@ -539,7 +565,7 @@ fn check() -> Result<()> {
         }
         if !differ.is_empty() {
             return Err(format!(
-                "a clean build of the generator modules differs from the committed ones:\n  {}\nIf the source change is intended, run `cargo xtask generators build --ship` and commit {SHIPPED}.",
+                "a clean build of the generator modules differs from the committed ones:\n  {}\nIf the source change is intended, run `cargo xtask generators build --ship` and commit {SHIPPED} (and {STEP_FIXTURE_MODULE} when it is the step fixture).",
                 differ.join("\n  ")
             )
             .into());
