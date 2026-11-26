@@ -136,9 +136,15 @@ pub struct Workflow {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harnesses: Vec<String>,
     /// The harness a model without one of its own runs on, with a
-    /// warning; none: the workflow is not run on such a model.
+    /// warning; none: such a model runs on the app's generic default, with
+    /// the same warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    /// What it adds to the app beside its offer in the chat: commands,
+    /// tools, panels, Browser sections, checks, importers, exporters,
+    /// resident runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributes: Vec<plugin::Contribution>,
 }
 
 /// A signal that offers a workflow's card without a model (§3.3). Never

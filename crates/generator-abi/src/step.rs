@@ -16,8 +16,11 @@
 //! - **The event** is a canonical [`Event`]: what the host tells the plugin.
 //! - **The requests** are what the plugin asks of the host ([`Request`]).
 //!   Requests of one step may be carried out at once; each that takes an
-//!   answer has an `id`, unique among the run's open requests, and is
-//!   answered by exactly one event naming it.
+//!   answer has an `id`, unique among the run's open requests. A call, a
+//!   model request, a decision, a child and an item that waits once are
+//!   answered by exactly one event naming the id. An item that stays open
+//!   and a [`Request::Listen`] are answered by any number of events until
+//!   the plugin closes them ([`Request::Close`]).
 //!
 //! Everything is canonical JSON ([`crate::codec`]): integers and text only.
 //! A value that is JSON of another shape (a command's parameters, the part
@@ -65,7 +68,8 @@ pub mod limits {
     /// Most pieces of evidence of a candidate.
     pub const EVIDENCE: usize = 8;
     /// Most handles in a model request's context, pointers in a `want`,
-    /// read entries in `tools`, objects in a `changed` event.
+    /// read entries in `tools`, objects in a `changed` event, signals of
+    /// a `listen`.
     pub const LIST: usize = 64;
     /// Most samples of one model request.
     pub const SAMPLES: u32 = 9;
@@ -76,8 +80,9 @@ pub mod limits {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
-    /// A window with a chat that draws items. Without one (an MCP client)
-    /// an item reaches the person as its text form.
+    /// A window that draws items, in the chat and in the app's other
+    /// places. Without one (an MCP client) an item reaches the person as
+    /// its text form.
     pub window: bool,
     /// The run's model is declared to take images.
     pub vision: bool,
@@ -125,6 +130,10 @@ pub enum Event {
         /// The selected harness's `policies.json`, as canonical JSON text.
         policies: String,
         host: Host,
+        /// What started the run: empty for the chat (an offer, `/`, the
+        /// palette, a parent's `sub`), else the id of the manifest's
+        /// contribution (a command, a tool, an importer, a resident run).
+        via: String,
     },
     /// The answer to [`Request::Call`] or [`Request::Data`] `id`.
     Reply {
@@ -167,6 +176,26 @@ pub enum Event {
         /// The typed values as canonical JSON text: a decision's
         /// `{"value":…}`, an item's values, changed cells and chosen rows
         /// (`docs/decision-engine.md`, "Items").
+        values: String,
+    },
+    /// Something the person did in the item `id`, which stays open
+    /// ([`Waits::Open`]): a changed field, a picked row, a button, a
+    /// pointer on a canvas. Any number of these follow one item.
+    Input {
+        id: u32,
+        /// The action's id, or the part's id for a change in that part.
+        action: String,
+        /// What changed, as canonical JSON text, in the shape of an item's
+        /// answer (`docs/decision-engine.md`, "Items").
+        values: String,
+    },
+    /// A signal the run listens for ([`Request::Listen`] `id`): the
+    /// selection moved, a file was opened or saved, the workspace changed.
+    Signal {
+        id: u32,
+        /// The signal's name, one of the listen's.
+        name: String,
+        /// What it carries, as canonical JSON text.
         values: String,
     },
     /// The document moved under the run by another hand.
@@ -304,6 +333,23 @@ pub struct Decision {
     pub status: Status,
 }
 
+/// Whether an item takes an answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Waits {
+    /// Shown and left as it is; no answer.
+    No,
+    /// One [`Event::Answer`] closes it.
+    Once,
+    /// It stays open: each thing the person does in it is an
+    /// [`Event::Input`], an `item` request with its id replaces its data,
+    /// and [`Request::Close`] ends it.
+    Open,
+}
+
+/// The place an item is drawn when the request names none.
+pub const PLACE_CHAT: &str = "chat";
+
 /// What the plugin asks of the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -349,15 +395,22 @@ pub enum Request {
         /// How many independent answers to get, from 1.
         samples: u32,
     },
-    /// Draw a chat item from a layout of the bundle (`data/items/<layout>.json`)
-    /// and this data. With `waits`, answered by [`Event::Answer`].
+    /// Draw an item from a layout of the bundle (`data/items/<layout>.json`)
+    /// and this data. Answered as its `waits` says. An item whose id is
+    /// that of one still open replaces that item's data and place.
     Item {
         id: u32,
         layout: String,
         /// The item's data as canonical JSON text; its layout's pointers
         /// read it. Handles and evidence in it are resolved by the host.
         data: String,
-        waits: bool,
+        waits: Waits,
+        /// Where the app draws it: [`PLACE_CHAT`] (in the run's block of
+        /// the conversation), `window` (opened as its own larger window,
+        /// and kept in the conversation too), or the id of a place the
+        /// manifest contributes (a panel, a Browser section, a tool's
+        /// options). The host refuses a place it does not have.
+        place: String,
     },
     /// A decision for the person, drawn as the standard options item.
     /// Answered by [`Event::Answer`] with `{"value":…}`.
@@ -376,6 +429,13 @@ pub enum Request {
         /// handle.
         inputs: String,
     },
+    /// Wake the run on signals of the app, each by its name
+    /// (`docs/decision-engine.md`, "Signals"). Answered by any number of
+    /// [`Event::Signal`] until it is closed. A run with a listen open and
+    /// nothing else waits without cost.
+    Listen { id: u32, signals: Vec<String> },
+    /// End an item that stays open, or a listen. No answer.
+    Close { id: u32 },
     /// Append decisions to the run's ledger, replacing those of the same
     /// id. No answer.
     Record { decisions: Vec<Decision> },
@@ -401,9 +461,13 @@ impl Request {
             | Self::Data { id, .. }
             | Self::Model { id, .. }
             | Self::Decide { id, .. }
-            | Self::Sub { id, .. } => Some(*id),
-            Self::Item { id, waits, .. } => waits.then_some(*id),
-            Self::Record { .. } | Self::Checkpoint { .. } | Self::Done { .. } => None,
+            | Self::Sub { id, .. }
+            | Self::Listen { id, .. } => Some(*id),
+            Self::Item { id, waits, .. } => (*waits != Waits::No).then_some(*id),
+            Self::Close { .. }
+            | Self::Record { .. }
+            | Self::Checkpoint { .. }
+            | Self::Done { .. } => None,
         }
     }
 }
@@ -556,11 +620,34 @@ impl Output {
                         alloc::vec![context.len(), tools.len()],
                     )
                 }
-                Request::Item { layout, data, .. } => (
-                    alloc::vec![layout.as_str()],
-                    alloc::vec![data.as_str()],
-                    Vec::new(),
-                ),
+                Request::Item {
+                    layout,
+                    data,
+                    place,
+                    ..
+                } => {
+                    if place.is_empty() {
+                        return bad(
+                            "An item names its place; in the conversation it is \"chat\".".into(),
+                        );
+                    }
+                    (
+                        alloc::vec![layout.as_str(), place.as_str()],
+                        alloc::vec![data.as_str()],
+                        Vec::new(),
+                    )
+                }
+                Request::Listen { signals, .. } => {
+                    if signals.is_empty() {
+                        return bad("A listen names the signals it waits for.".into());
+                    }
+                    (
+                        signals.iter().map(String::as_str).collect(),
+                        Vec::new(),
+                        alloc::vec![signals.len()],
+                    )
+                }
+                Request::Close { .. } => (Vec::new(), Vec::new(), Vec::new()),
                 Request::Decide {
                     decision,
                     recommended,
@@ -728,6 +815,7 @@ mod tests {
                     window: true,
                     vision: false,
                 },
+                via: "outline-tool".into(),
             },
             Event::Reply {
                 id: 1,
@@ -763,6 +851,16 @@ mod tests {
                 id: 4,
                 action: "choose".into(),
                 values: r#"{"value":"tabbed"}"#.into(),
+            },
+            Event::Input {
+                id: 4,
+                action: "pins".into(),
+                values: r#"{"chosen":{"pins":["15"]}}"#.into(),
+            },
+            Event::Signal {
+                id: 7,
+                name: "selection".into(),
+                values: r#"{"objects":["via:12"]}"#.into(),
             },
             Event::Changed {
                 revision: 9,
@@ -807,7 +905,8 @@ mod tests {
                 id: 4,
                 layout: "pins".into(),
                 data: r#"{"rows":[]}"#.into(),
-                waits: true,
+                waits: Waits::Once,
+                place: PLACE_CHAT.into(),
             },
             Request::Decide {
                 id: 5,
@@ -819,6 +918,18 @@ mod tests {
                 plugin: "part-design".into(),
                 inputs: r#"{"part":"EX-1"}"#.into(),
             },
+            Request::Listen {
+                id: 7,
+                signals: vec!["selection".into()],
+            },
+            Request::Item {
+                id: 0,
+                layout: "progress".into(),
+                data: "{}".into(),
+                waits: Waits::No,
+                place: "window".into(),
+            },
+            Request::Close { id: 7 },
             Request::Record {
                 decisions: vec![decision(Status::Settled, true)],
             },
@@ -875,6 +986,9 @@ mod tests {
                 Some(4),
                 Some(5),
                 Some(6),
+                Some(7),
+                None,
+                None,
                 None,
                 None,
                 None
@@ -901,7 +1015,7 @@ mod tests {
         assert!(twice.is_some_and(|(_, m)| m.contains("the id 1")));
         let early = refused(Output {
             state: String::new(),
-            requests: vec![requests().remove(8), requests().remove(7)],
+            requests: vec![requests().remove(11), requests().remove(10)],
         });
         assert!(early.is_some_and(|(_, m)| m.contains("last request")));
         let content = refused(Output {
@@ -910,10 +1024,30 @@ mod tests {
                 id: 1,
                 layout: "pins".into(),
                 data: "x".repeat(limits::TEXT_BYTES + 1),
-                waits: false,
+                waits: Waits::No,
+                place: PLACE_CHAT.into(),
             }],
         });
         assert!(content.is_some_and(|(_, m)| m.contains("handle")));
+        let nowhere = refused(Output {
+            state: String::new(),
+            requests: vec![Request::Item {
+                id: 1,
+                layout: "pins".into(),
+                data: "{}".into(),
+                waits: Waits::Open,
+                place: String::new(),
+            }],
+        });
+        assert!(nowhere.is_some_and(|(_, m)| m.contains("place")));
+        let deaf = refused(Output {
+            state: String::new(),
+            requests: vec![Request::Listen {
+                id: 1,
+                signals: Vec::new(),
+            }],
+        });
+        assert!(deaf.is_some_and(|(_, m)| m.contains("signals")));
         // A settled decision has its answer; an open one has none.
         assert!(decision(Status::Settled, false).check().is_err());
         assert!(decision(Status::Open, true).check().is_err());

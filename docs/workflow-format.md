@@ -43,10 +43,11 @@ Unknown fields are refused, naming them. A field that does not apply to an input
 | `inputs` | object | Name → input (below), at most 24 |
 | `outputs` | object | Name → the answer shape of a model step (below), at most 16; each used by a step |
 | `steps` | list | 1–32 steps (below); the last is the one result step. None when the workflow has a `module` |
-| `module` | `{file, sha256}`, optional | The workflow's own module ([decision engine](decision-engine.md)): a `.wasm` file directly in the folder and its SHA-256. With it the workflow has no `steps` and no `outputs`, and its start inputs are all its inputs |
+| `module` | `{file, sha256}`, optional | The workflow's own module ([decision engine](decision-engine.md)): a `.wasm` file directly in the folder and its SHA-256. With it the workflow has no `steps` and no `outputs`, lists at least one harness, and its start inputs are all its inputs |
 | `decisions` | list, optional | The kinds of decision it makes: `{kind, title, verifiers?}`, at most 128, each kind once |
 | `harnesses` | list of names, optional | Its tuned harnesses, folders under `harnesses/`, at most 32. With harnesses, `harness_profile` is refused |
-| `fallback` | name, optional | One of `harnesses`: what a model without a harness of its own runs on |
+| `fallback` | name, optional | One of `harnesses`: what a model without a harness of its own runs on, with a warning. Absent: such a model runs on the app's generic default, with the same warning |
+| `contributes` | list, optional | What it adds to the app beside its offer in the chat: `{kind, id, title, workspace?, key?, extensions?, signals?}`, at most 64, where `kind` is `command`, `tool`, `panel`, `browser`, `check`, `importer`, `exporter` or `resident` ([decision engine](decision-engine.md#contributions)) |
 
 The JSON Schema of the format is `workflow::schema()`.
 

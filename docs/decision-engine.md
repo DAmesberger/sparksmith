@@ -1,12 +1,12 @@
 # Decision engine: the contract
 
-25 November 2026, slice E0 of the [design](design/decision-engine.md). This is what the slices after it build against: the wire of a plugin's `step`, the files of a plugin and its harnesses, the chat items, and the run record. The types exist and are tested; nothing runs them yet. Where this file and the design differ, this file holds.
+Slice E0 of the [design](design/decision-engine.md). This is what the slices after it build against: the wire of a plugin's `step`, the files of a plugin and its harnesses, what a plugin contributes to the app, the items it shows, and the run record. The types exist and are tested; nothing runs them yet. Where this file and the design differ, this file holds.
 
 ## Words
 
 | Word | Meaning |
 |---|---|
-| Plugin | A workflow folder: a full harness for one skill-like task. Every workflow is one |
+| Plugin | A workflow folder: a full harness for one task. Every workflow is one |
 | Module | The plugin's WebAssembly file: its logic. One capability, `step`, effect `none`, no imports. A workflow without one runs on the shipped `steps` module (slice E2) |
 | Harness | A folder of data under `harnesses/`, tuned for the models its `harness.json` lists: prompts, policies, schemas, examples, tool selection, loop settings, and the measured results |
 | Step | One call of the module: `step(state, event) → (state, requests)` |
@@ -15,20 +15,24 @@
 | View | The parts of a reply a request asked to see, as canonical JSON text |
 | Decision | A question, candidates with evidence, and its answer once it has one |
 | Ledger | The run's decisions, kept by the host; the plugin appends with `record` |
-| Item | A card in the chat, drawn by the app from a layout of primitives and the plugin's data |
+| Item | Something a plugin shows: a layout of the app's components and the plugin's data, drawn by the app |
+| Place | Where an item is drawn: the conversation, its own window, or a place a plugin contributes (a panel, a Browser section) |
+| Contribution | What a plugin adds to the app beside its offer in the chat: a command, a tool, a panel, a Browser section, a check, an importer, an exporter, a resident run |
+| Signal | Something that happened in the app that a run asked to be told of |
 
 ## Where each thing is defined
 
 | Thing | Type | File | Checked by |
 |---|---|---|---|
-| The wire of `step` | `step::{Event, Request, Output, Decision, …}`, `step::limits` | `crates/generator-abi/src/step.rs` | `Output::check`, `Decision::check`, `step::read`; tests there |
-| The manifest's plugin fields | `Workflow::{module, decisions, harnesses, fallback}` | `crates/automation/src/workflow/mod.rs`, `plugin.rs` | `Workflow::check` |
-| `harness.json`, `policies.json`, `results.json` | `plugin::{HarnessFile, Policies, Results}` | `crates/automation/src/workflow/plugin.rs` | each type's `parse` |
+| The wire of `step` | `step::{Event, Request, Output, Decision, Waits, …}`, `step::limits` | `crates/generator-abi/src/step.rs` | `Output::check`, `Decision::check`, `step::read`; tests there |
+| The manifest's plugin fields | `Workflow::{module, decisions, harnesses, fallback, contributes}` | `crates/automation/src/workflow/mod.rs`, `plugin.rs` | `Workflow::check` |
+| A contribution | `plugin::{Contribution, ContributionKind}` | `crates/automation/src/workflow/plugin.rs` | `Workflow::check` |
+| `harness.json`, `policies.json`, `results.json` | `plugin::{HarnessFile, Policies, Results}` | same | each type's `parse` |
 | Which harness a model gets; whether it is tuned | `plugin::{select, Selected, standing, Standing, harness_digest}` | same | tests there |
-| An item's layout and its answer | `items::{ItemLayout, Part, ItemAnswer}` | `crates/automation/src/workflow/items.rs` | `ItemLayout::check` |
+| An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/automation/src/workflow/items.rs` | `ItemLayout::check`, `Drawing::check` |
 | A worked module and a driver | the spike, on these types | `spikes/decision-engine/` | its ten scenarios |
 
-`step.rs` is behind the ABI crate's feature `step`, which a harness plugin and its host turn on and a generator module leaves off. That is what keeps the shipped generator modules the bytes they were: without the feature gate the same 20 modules built about 3.3 KB smaller each, and `cargo xtask generators check` refused them.
+`step.rs` is behind the ABI crate's feature `step`, which a harness plugin and its host turn on and a generator module leaves off. That keeps the shipped generator modules the bytes they are: without the feature gate the same 20 modules build about 3.3 KB smaller each, and `cargo xtask generators check` refuses them.
 
 ## The wire
 
@@ -38,21 +42,25 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 
 1. One event per step. The host delivers events one at a time, in the order they arrive.
 2. Everything is canonical JSON: sorted keys, no spaces, integers and text only. JSON of another shape (a command's parameters, a view, an item's data, the inputs) travels as **text holding canonical JSON**. A number that is not an integer reaches a plugin as text in its shortest decimal form (`"1.68"`); the host converts replies so before it builds a view. No float is ever in a module.
-3. A request that takes an answer has an `id`, unique among the run's open requests. Exactly one event answers it. Requests of one step may be carried out at once.
-4. `record`, `checkpoint`, `done` and an `item` without `waits` take no answer. `done` is the step's last request and nothing may be open after it.
-5. On `cancel` the plugin answers with `done`; the host gives up what was open and delivers none of its replies. A reply nothing waits for changes nothing.
-6. On `resume` the plugin says again every open request, from the state alone, and changes nothing. The host needs to keep only the state and the record.
-7. The plugin's logic never depends on a model's name. What differs per model is the harness's data, which reaches the plugin as `start`'s `policies` and through `data` requests.
+3. A request that takes an answer has an `id`, unique among the run's open requests. `call`, `data`, `model`, `decide`, `sub` and an item that waits `once` are answered by exactly one event. An item that stays `open` and a `listen` are answered by any number of events, until the plugin ends them with `close`. Requests of one step may be carried out at once.
+4. `record`, `checkpoint`, `close`, `done` and an item that does not wait take no answer. `done` is the step's last request and nothing may be open after it.
+5. An `item` request with the id of an item that is still open replaces that item's data and place.
+6. On `cancel` the plugin answers with `done`; the host gives up what was open and delivers none of its replies. A reply nothing waits for changes nothing.
+7. On `resume` the plugin says again every open request, from the state alone, and changes nothing. The host needs to keep only the state and the record.
+8. A run with nothing open and no `done` has stopped by mistake; the host ends it as failed and says so. A run that only waits has a `listen` open.
+9. The plugin's logic never depends on a model's name. What differs per model is the harness's data, which reaches the plugin as `start`'s `policies` and through `data` requests.
 
 **Events** (`step::Event`):
 
 | Event | Carries |
 |---|---|
-| `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}` |
+| `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
 | `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads), `cut`, `revision?`, `refusal? {code, message}` |
 | `model` | To `model`: `answers` (one text per sample that fits the schema), `handles`, `refusals` (samples that did not fit, with where they broke), `usage` |
-| `answer` | To `item` or `decide`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
-| `changed` | The document moved by another hand: `revision`, `touched` ids, `more` |
+| `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
+| `input` | To an item that stays `open`: one thing the person did in it. `action` (an action's id, or the id of the part that changed), `values` (text: an `ItemAnswer` holding that one change) |
+| `signal` | To `listen`: `name`, `values` (text) |
+| `changed` | The document moved by another hand: `revision`, `touched` ids, `more`. Sent to every run, without a `listen` |
 | `child` | To `sub`: `outcome`, `result` (text), `ledger` (handle) |
 | `cancel`, `resume` | Stop; the host restarted |
 
@@ -60,12 +68,14 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 
 | Request | The host does |
 |---|---|
-| `call {id, entry, params, want, dry_run}` | One `Surface::call` as the run's caller, under the run's grant, in the run's turn. The plugin has no rights of its own |
+| `call {id, entry, params, want, dry_run}` | One `Surface::call` as the run's caller, under the run's grant, in the run's turn: any entry of the surface. The plugin has no rights of its own |
 | `data {id, file, want}` | Reads a file of the bundle (`data/…`) or of the selected harness (`harness:…`) |
 | `model {id, prompt, values, context, schema, tools, samples}` | One request to the run's model: the harness's `prompts/<prompt>.md` with `{{name}}` placeholders filled from `values`, the `context` handles attached as untrusted data, and the answer held to `schemas/<schema>.json` (a workflow `Output` shape, checked with `Output::check_value`). `tools` empty: one typed answer, no tools. Otherwise the model may call those read entries, each of which the harness's `tools` must list, until its answer fits |
-| `item {id, layout, data, waits}` | Draws the layout `data/items/<layout>.json` with this data |
-| `decide {id, decision, recommended}` | Draws the decision as the standard options card |
+| `item {id, layout, data, waits, place}` | Draws the layout `data/items/<layout>.json` with this data at `place`. `waits` is `no`, `once` or `open` |
+| `decide {id, decision, recommended}` | Draws the decision as the standard options item |
 | `sub {id, plugin, inputs}` | Runs another plugin as a child, under the smaller of the two reaches |
+| `listen {id, signals}` | Tells the run of these signals as they happen ([signals](#signals)) |
+| `close {id}` | Ends an open item or a listen |
 | `record {decisions}` | Appends to the ledger, replacing decisions of the same id |
 | `checkpoint {label}` | Closes the run's undo step and opens the next under this label |
 | `done {outcome, summary, result}` | Ends the run |
@@ -85,6 +95,19 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 
 The host checks every output with `Output::check` before it acts on any request of it. An output that fails ends the run as failed, naming the bound.
 
+### Signals
+
+A signal has a name and values. The host has the list; a `listen` or a contribution naming a signal the host does not have is refused by name. The first set, which the slices that serve them (X2 in the design) may extend:
+
+| Signal | When | Values |
+|---|---|---|
+| `selection` | The person's selection changed | `objects` (ids), `workspace` |
+| `workspace` | The person moved to another workspace | `workspace` |
+| `project.opened`, `project.saved`, `project.closing` | As named | `revision` |
+| `issues` | The Issues list was recomputed | counts by severity |
+
+A signal is told once per window frame at most, with the latest values. `changed` is not a signal: every run gets it.
+
 ## The files of a plugin
 
 ```
@@ -101,18 +124,19 @@ The host checks every output with `Output::check` before it acts on any request 
     examples/…             worked examples a prompt names
     results.json           what the evaluation runner measured; written by the runner only
   data/
-    items/<name>.json      chat item layouts
+    items/<name>.json      item layouts
     …                      what every harness shares: maps, rule templates
 ```
 
-**The manifest** keeps format 1 and gains four optional fields; `steps` becomes optional:
+**The manifest** keeps format 1 and has five optional fields beside a workflow's; `steps` is optional:
 
 | Field | Type | Rule |
 |---|---|---|
-| `module` | `{file, sha256}` | A `.wasm` file directly in the folder. With it, `steps` and `outputs` are empty and the start inputs are all inputs |
+| `module` | `{file, sha256}` | A `.wasm` file directly in the folder. With it, `steps` and `outputs` are empty, the start inputs are all inputs, and `harnesses` names at least one: the prompts and policies are a harness's files |
 | `decisions` | list of `{kind, title, verifiers?}` | At most 128 kinds, each once. A kind without verifiers has unverified answers |
 | `harnesses` | list of names | At most 32 folder names, each once. With harnesses, `harness_profile` is refused: each harness carries its own loop settings |
-| `fallback` | name | One of `harnesses`: what a model without a harness of its own runs on, with a warning. Absent: the workflow is not run on such a model |
+| `fallback` | name | One of `harnesses`: what a model without a harness of its own runs on, with a warning. Absent: such a model runs on the app's generic default, with the same warning |
+| `contributes` | list of contributions | [Contributions](#contributions) |
 
 **`harness.json`** (`plugin::HarnessFile`):
 
@@ -127,7 +151,7 @@ The host checks every output with `Output::check` before it acts on any request 
           "nudge": {"after_tokens": 250000}, "recover": {"repeat_limit": 3}}}
 ```
 
-`models` are exact ids. `loop` is the object a harness profile holds today (`library/assist/harness/*.json`), without its `format` and `name`; the loop reads and checks it when a run starts.
+`models` are exact ids. `loop` is the object a harness profile holds (`library/assist/harness/*.json`), without its `format` and `name`; the loop reads and checks it when a run starts.
 
 **`policies.json`** (`plugin::Policies`), integers and text only, because the module gets it as canonical JSON (`Policies::canonical`):
 
@@ -145,47 +169,109 @@ The host checks every output with `Output::check` before it acts on any request 
 
 Methods: `{"rule": id}`, `{"check": entry}`, `{"generate": {generator, verify}}`, `{"model": {prompt, schema, samples?, agree?, tools?}}`, `"person"`. `pass` names verifiers the manifest declares for that kind. `unverified` is `mark`, `ask` or `block`: the plugin's own policy, which the module carries out with the means the host has (the ledger's status; the engine's marks through ordinary entries). The host reads a policy only to check it against the manifest and to hand it to the module.
 
-**`results.json`** (`plugin::Results`): `harness`, `model`, `context_tokens`, `vision`, `harness_digest`, `module_sha256`, `corpus`, `measured` (`YYYY-MM-DD`), `kinds` (kind → `{right, wrong, person, unverified}`), `dev` and `held` (`{cases, right}`), `medians` (`{requests, input_tokens, output_tokens, seconds}`).
+**`results.json`** (`plugin::Results`): `harness`, `model`, `context_tokens`, `vision`, `harness_digest`, `module_sha256`, `corpus`, `measured` (`YYYY-MM-DD`), `kinds` (kind → `{right, wrong, person, unverified}`), `dev` and `held` (`{cases, right}`), `medians` (`{requests, input_tokens, output_tokens, seconds}`), and `branches`: the same medians by the path a case took, with the cases on each (part design: `generator`, `from-scratch`, `reused`).
 
-**Which harness a run takes** (`plugin::select`, in this order): the one the person named for the connection; the first that lists the model's exact id, a person's own before the shipped; the fallback; none, and the workflow is not run. The fallback rule is the design's open decision A: if the founder decides otherwise, `Selected::Fallback` is the one place that changes.
+**Which harness a run takes** (`plugin::select`, in this order). No model is refused.
+
+| | Harness | The card says |
+|---|---|---|
+| 1 | The one the person named for the connection | Its standing (below) |
+| 2 | The first that lists the model's exact id, a person's own before the shipped | Its standing |
+| 3 | The `fallback` | "Not tuned for your model; runs on the harness made for …" |
+| 4 | The app's generic default: the loop settings the app ships for any model, with the prompts, schemas and policies of the first harness the manifest lists. A workflow without harnesses runs on the app's default alone | "Not tuned for your model" |
+
+`Selected::warns` is true for 3 and 4; the result repeats the warning.
 
 **Whether a harness is tuned** (`plugin::standing`): `tuned` when its results name this model, the digest of the harness's files as they are now (`plugin::harness_digest`: every file but `results.json`, by path) and the module that would run; `changed` when results exist for the model but a file or the module differs; `unmeasured` otherwise. The card, the `/` row and Settings show this, never a claim in a file.
 
+## Contributions
+
+`contributes` lists what a plugin adds to the app beside its offer in the chat (`plugin::Contribution`):
+
+```json
+{"contributes": [
+  {"kind": "command", "id": "renumber", "title": "Renumber designators", "workspace": "schematic", "key": "Ctrl+Alt+R"},
+  {"kind": "tool", "id": "teardrops", "title": "Teardrops", "workspace": "pcb"},
+  {"kind": "panel", "id": "budget", "title": "Power budget"},
+  {"kind": "check", "id": "decoupling", "title": "Decoupling", "signals": ["changed"]},
+  {"kind": "importer", "id": "netlist", "title": "Netlist", "extensions": ["net"]}]}
+```
+
+| Kind | In the app | For the plugin |
+|---|---|---|
+| `command` | The palette and the menus, with a key the person can change | Choosing it starts a run; `start.via` is its id |
+| `tool` | A ribbon tool of its workspace, with its options beside the canvas | Choosing it starts a run. Its id is a place for the tool's options. In an item there, a `canvas` whose handle is `editor` stands for the editor's own canvas: its drawing is drawn over the design, and with `pointer` each press, drag and release on the design reaches the run while the tool is active |
+| `panel`, `browser` | A panel beside the canvas; a section of the Browser | A place: an item names it in `place` by the contribution's id |
+| `check` | Its findings in Issues | A run started by its signals, which reports findings through an entry |
+| `importer`, `exporter` | File › Import and a dropped file; File › Export | A run with the file as its input |
+| `resident` | Nothing by itself | A run started by its signals, which stays with a `listen` open |
+
+Rules of the file: ids are unique in the plugin, and the app knows a contribution as `<plugin id>.<id>`; `workspace` is `part`, `schematic` or `pcb`; only a command or a tool has a `key`; an importer or exporter, and nothing else, has `extensions`; a check or a resident run, and nothing else, has `signals`.
+
+Every contribution is a run of the same `step`, through the same requests. This version reads and checks `contributes`; the design's slices X1 to X6 serve the kinds, and until then the app lists a plugin's contributions as not yet available and runs its chat part.
+
 ## Items
 
-A layout (`items::ItemLayout`, `data/items/<name>.json`) stacks at most 8 parts, which do not nest; each part reads the item's data by JSON pointers.
+A layout (`items::ItemLayout`, `data/items/<name>.json`) is a tree of the app's components. Containers hold other parts, in any arrangement, at most 6 deep and 256 parts in all. Each part reads the item's data by JSON pointers. A part the person answers through has an `id`.
 
 ```json
 {"format": 1, "name": "pins", "title_at": "/title",
  "parts": [
-   {"part": "table", "at": "/rows", "key": "number", "select": "many", "columns": [
+   {"part": "table", "id": "pins", "at": "/rows", "key": "number", "select": "many", "columns": [
      {"id": "number", "title": "№", "kind": "text"},
      {"id": "direction", "title": "Dir", "kind": "choice", "editable": true,
       "options": ["input", "output", "bidirectional"]},
      {"id": "source", "title": "Source", "kind": "evidence"},
      {"id": "state", "title": "State", "kind": "state"}]},
-   {"part": "pinmap", "at": "/package", "rows_at": "/rows", "key": "number"},
-   {"part": "excerpt", "at": "/open/source", "value_at": "/open/direction"}],
+   {"part": "row", "parts": [
+     {"part": "pinmap", "id": "map", "at": "/package", "rows_at": "/rows", "key": "number"},
+     {"part": "excerpt", "at": "/open/source", "value_at": "/open/direction"}]}],
+ "large": [
+   {"part": "row", "parts": [
+     {"part": "table", "id": "pins", "at": "/rows", "key": "number", "columns": ["…"]},
+     {"part": "tabs", "id": "side", "tabs": [
+       {"id": "page", "title": "Datasheet", "parts": [{"part": "excerpt", "at": "/open/source"}]},
+       {"id": "package", "title": "Package", "parts": [
+         {"part": "canvas", "id": "footprint", "at": "/footprint", "overlay_at": "/marks", "select": "one"},
+         {"part": "preview3d", "at": "/body"}]}]}]}],
  "actions": [{"id": "confirm", "title": "Confirm the open rows"},
              {"id": "continue", "title": "Continue", "primary": true}]}
 ```
 
-| Primitive | Reads | The person's answer |
+| Component | Reads | The person's answer |
 |---|---|---|
-| `text` | A line of text | — |
+| `stack`, `row`, `grid`, `section` | Containers: under each other, beside each other, in columns, under a title that folds | — |
+| `tabs` | A container showing one tab at a time | `chosen`: the tab |
+| `each` | A container that repeats its parts for every element of a list; pointers inside read the element | — |
+| `text` | A line of text; `style` is `body`, `heading`, `note` or `code` | — |
 | `fields` | An object; each field by its id | `fields` |
-| `table` | A list of row objects; a row's `detail` is an evidence object shown under it | `cells`, `chosen` |
+| `table` | A list of row objects; a row's `detail` is an evidence object shown under it; with `tree`, a row's `children` are rows under it | `cells`, `chosen` |
 | `options` | A list of `{value, title, evidence, preview?}` | `chosen` |
 | `excerpt` | An evidence object, and optionally the value it speaks for | — |
+| `image` | A handle to a picture the host holds | — |
 | `preview2d`, `preview3d` | A handle, or handles drawn over each other | — |
+| `canvas` | A handle to a draft or a region of the design (or `editor`, in a tool's item: the editor's own canvas), live and navigable as in the editor; a drawing over it | `chosen`: objects; with `pointer`, each press, drag and release |
 | `pinmap` | A package handle and the rows that colour its pins | `chosen` |
 | `diff` | Two values or handles | `chosen` (`left` or `right`) |
+| `chart` | Rows as bars, lines or points: the `x` column and the `y` columns | `chosen`: the row |
+| `drawing` | A drawing (below) | `chosen`: a shape's id |
 | `progress` | A list of `{title, done, total, state}` | — |
 | `ledger` | Nothing: the host's ledger | — |
+| `button`, `separator` | One of the item's actions, placed in the layout; a line | The action |
 
-Column and field kinds: `text`, `number`, `choice` (with `options`), `state` (`ok`, `check`, `open`) and `evidence`; only the first three may be `editable`. An evidence object is the wire's (`source`, `reference`, `page`, `location`, `quote`). The app checks each changed value against its kind before the plugin sees it. The answer (`items::ItemAnswer`: `fields`, `cells`, `chosen`) reaches the module as the `values` of an `answer` event, with the action's id as `action`.
+Column and field kinds: `text`, `number`, `choice` (with `options`), `toggle`, `state` (`ok`, `check`, `open`), `evidence` and `object` (the id of something in the design; choosing it selects it in the editor); only the first four may be `editable`. An evidence object is the wire's (`source`, `reference`, `page`, `location`, `quote`).
 
-A primitive the app does not have fails the layout's load check by name, and the plugin is listed as unavailable with the reason. Every primitive has a text form for a client without the window; slice E3 writes them beside the widgets.
+**The answer** (`items::ItemAnswer`): `fields` (by field id, which is unique in the item), `cells` (`{part, row, column, value}`), `chosen` (part id → what is picked; inside an `each` the part id is followed by `/` and the element's index) and `pointer` (`{part, phase, at, hit, keys}`: the point in the design's nanometres, snapped as the editor snaps, and the objects under it). The app checks each changed value against its kind before the plugin sees it. For an item that waits `once`, the whole answer comes as the `values` of an `answer` event with the action's id. For one that stays `open`, each change comes by itself as an `input` event.
+
+**A drawing** (`items::Drawing`) is what a plugin gives where no component shows what it means: a diagram, a waveform, marks over a canvas. It is typed shapes (`line`, `path`, `circle`, `arc`, `label`) with integer coordinates, each in a role of the theme (`ink`, `muted`, `accent`, `ok`, `warn`, `error`, `first`, `second`), at most 4096 shapes. The app draws it with its own renderer, font and colours. A shape with an `id` can be chosen.
+
+**A component the app does not have** fails the layout's load check by name, and the plugin is listed as unavailable with the reason. Every component has a text form for a client without the window; slice E3 writes them beside the widgets.
+
+**Where an item is drawn** (`place`): `chat`, in the run's block of the conversation; `window`, as its own larger window; or the id of a panel or Browser section the plugin contributes. The app offers every item in the conversation as a larger window and back; the window shows the layout's `large` arrangement when it has one, else `parts` with the window's room. The item is one item wherever it is shown: one data, one answer.
+
+**Items stay.** Every item is a row of the run record with its layout's digest and its data, and the conversation draws it again from that row. An item that was answered shows its answer and is read-only. An item whose run ended before it was answered, or whose draft or document is gone, is read-only and says why.
+
+**A run is one block of the conversation.** While it runs the block shows the open items and the progress; when it ends the block folds to the `done` summary and the result, and opens to every step: each item, model request and call in order. A child run is a block inside its parent's.
 
 ## The run record
 
@@ -196,7 +282,7 @@ A run's record is JSON lines in the recording format the loop already writes (`c
  "requests": [{"call": {"…": "…"}}], "fuel": 2178555, "ms": 1.4}
 ```
 
-The first row names the plugin's id, version and digest, the module's hash, the harness and its digest, and the model id. Model replies and calls keep their rows. A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
+The first row names the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, and what started the run. Model replies and calls keep their rows. An item's layout is kept by its digest with the record, so the item draws the same after the bundle changes. A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
 
 ## What each slice after this one owns
 
@@ -204,8 +290,9 @@ The first row names the plugin's id, version and digest, the module's hash, the 
 |---|---|---|
 | E1 host loop | `crates/assist/src/engine/` (new): driving `step`, carrying out requests, the ledger and blob store, harness selection at run start, the step rows of the record, the conversion of replies to canonical views. `crates/generators`: the description check accepts a plugin without `generate-part`; `generate_raw` gets a name of its own | The wire types; the item layouts |
 | E2 `steps` module | `generators/steps/` or a like folder for the module's source; the shipped bundle; `crates/assist/src/workflow/runner.rs` (deleted when the tests pass on the module) | `step.rs` |
-| E3 items | `crates/ui/src/chat_cards.rs` and a file beside it for the new primitives; `apps/sparksmith/src/workflow_cards.rs`; the text forms | The layout types, except to add a primitive with its check |
+| E3, E4 items | `crates/ui/src/chat_cards.rs` and files beside it for the components; `apps/sparksmith/src/workflow_cards.rs`; the run block, the window, the redraw from the record; the text forms | The layout types, except to add a component with its check |
 | K0 translator as entries | `crates/kicad`, `crates/automation/src/kicad_import.rs`, `kicad_models/`, the catalog | Everything above |
 | T1, T3 | The bench (`tools/agent-bench`), `Results` writing, the card's tuned line | The wire |
+| X1 to X6 | The places, the signals, the contributions' registration in the app | The wire, except to add a signal's name here |
 
 A slice that needs a wire or file-format change makes it here first, with its test, and says so in its report.

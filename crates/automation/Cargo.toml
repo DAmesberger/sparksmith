@@ -46,6 +46,14 @@ test-fixtures = ["sparksmith-core/test-fixtures", "sparksmith-generators/test-fi
 name = "build_profile"
 required-features = ["profile"]
 
+# Replays the examples on the fixture engine (`Session::fixture`), which
+# exists with `test-fixtures`. A crate that dev-depends on this one turns
+# the feature on, so `cargo test --workspace` runs it; a build of this
+# crate alone leaves it out instead of failing to compile.
+[[test]]
+name = "example_replay"
+required-features = ["test-fixtures"]
+
 [dev-dependencies]
 # Validate actual serialized results against the catalog in front-door tests.
 jsonschema = { version = "0.28.3", default-features = false }

@@ -594,7 +594,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             (state, requests)
         }
         // This toy has no child and reads no object the person can touch.
-        (Some(state), Event::Changed { .. } | Event::Child { .. }) => (state, Vec::new()),
+        (
+            Some(state),
+            Event::Changed { .. }
+            | Event::Child { .. }
+            | Event::Input { .. }
+            | Event::Signal { .. },
+        ) => (state, Vec::new()),
     };
     state.open.sort_by_key(|o| o.id);
     Ok((state, requests))

@@ -191,7 +191,7 @@ impl World {
                 self.done = Some((*outcome, summary.clone()));
                 None
             }
-            Request::Item { .. } => None,
+            Request::Item { .. } | Request::Listen { .. } | Request::Close { .. } => None,
             // The toy asks for neither.
             Request::Data { id, .. } | Request::Sub { id, .. } => Some(reply(
                 *id,
@@ -239,6 +239,7 @@ fn start(max_attempts: u32, pad: usize) -> Fallible<Event> {
             window: true,
             vision: true,
         },
+        via: String::new(),
     })
 }
 

@@ -1,18 +1,26 @@
 # Decision engine: plugins in the AI flow
 
-**Status:** design, revised after the founder's decisions of 25 November 2026 (§9). Built so far: the contract (slice E0, [decision engine](../decision-engine.md): the wire types, the manifest's plugin fields, the harness files, the item layouts) and the spike in `spikes/decision-engine/` (not product). Nothing runs a plugin yet. Estimates are agent hours. Line numbers are this branch (`decision-engine`, from `integ-11` 798a2831). Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [datasheet assistant](../datasheet-assistant.md), [generator plugins](../generator-plugins.md).
+**Status:** design. Built: the contract (slice E0, [decision engine](../decision-engine.md): the wire types, the manifest's plugin fields, the harness files, the item layouts, the contributions) and the spike in `spikes/decision-engine/` (not product). Nothing runs a plugin yet. Estimates are agent hours. Line numbers are this branch (`decision-engine`, with `integ-11` c939b0f7 merged). Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [extension surface](../extension-surface.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [datasheet assistant](../datasheet-assistant.md), [generator plugins](../generator-plugins.md).
 
-Founder (25 November, verbatim): "we need the decision engine now. it should be invoked like skills are, but with neurosymbolic options. so basically we have plugins that can plug into the AI flow, and get triggered like skills are. but they can have custom logic, loops, etc, etc. (basically custom harnesses). one of them should be part design, one of them should be kicad import, etc, etc." Earlier: "a decision engine that drives some neurosymbolic path (modular, in WASM) for that part. so that we can tune and test that path! (the wasm plugin should aso be able to have custom items in the chat when decisions are required, etc)". 24 November: "precisely tune any model until it performs best, then run it on a vast array of parts that we can easily confirm … none of that prompt-tuning, harness-tuning and symbolic AI stuff can be hardcoded."
+The founder's brief (25 November 2026): "we need the decision engine now. it should be invoked like skills are, but with neurosymbolic options. so basically we have plugins that can plug into the AI flow, and get triggered like skills are. but they can have custom logic, loops, etc, etc. (basically custom harnesses). one of them should be part design, one of them should be kicad import, etc, etc."
 
 ## One page
 
-**What it is.** A plugin is a full harness for one skill-like task (designing a part from a datasheet, importing a KiCad project), tuned per model, with symbolic checks that make it robust. It is a folder with three things. A manifest says when to offer it, as a workflow's does today, and which models it is tuned for. A WebAssembly module holds its logic: the loops, the retries, the rules, the order of work. And for each tuned model there is a harness of data: prompts, decision policies, schemas, examples, tool selection, condensing.
+**What it is.** A plugin is a full harness for one task (designing a part from a datasheet, importing a KiCad project), tuned per model, with symbolic checks that make it robust. It is a folder with three things. A manifest says when to offer it, which models it is tuned for and what it adds to the app. A WebAssembly module holds its logic: the loops, the retries, the rules, the order of work. And for each tuned model there is a harness of data: prompts, decision policies, schemas, examples, tool selection, condensing.
 
-**How it runs.** The module is one pure function, `step(state, event) → (state, requests)`. It never calls anything. It asks the host for things: a command, a model request, a card in the chat, a decision for the person, another plugin. The host carries them out through the app's own tools and API, under the app's grants and gates, records them, and calls `step` again with the result. A plugin decides nothing about access.
+**How it runs.** The module is one pure function, `step(state, event) → (state, requests)`. It never calls anything. It asks the host for things: a command, a model request, something to show, a decision for the person, another plugin. The host carries them out through the app's own API, under the app's grants and gates, records them, and calls `step` again with the result. A plugin decides nothing about access.
 
-**Every run needs a model.** A plugin names the models it has a measured harness for. The card says whether the person's model is one of them. On another model the proposal (§1.6, the one open decision) is: offered with a plain warning, on the harness the plugin names as its fallback; a plugin that names none does not run on that model.
+**Every run needs a model, and no model is refused.** A plugin names the models it has a measured harness for, and the card says whether the person's model is one of them. On another model the plugin is offered with a plain warning: it runs on the harness the plugin names as its fallback, or on the app's generic default when it names none (§1.6).
 
 **The core type is a decision.** A decision has a question, candidates with evidence, the methods allowed to answer it in order (a rule, an engine check or solver, a generator plus a verifier, the model with a schema, several model samples that must agree, the person), and a recorded answer: who answered, why, what verified it, what it cost. The order and what lets an answer pass are a policy file in the model's harness, not code. An exact value is never the model's alone: it passes a verifier, or it is marked unverified, and what an unverified answer may do is each plugin's own policy.
+
+**What a plugin shows.** A plugin can put any of the app's UI components into the chat: tables, forms, editable fields, 2D and 3D previews, a live canvas of a draft, pin maps, diffs, page excerpts, charts, drawings, laid out and nested as it likes. Any item opens as a larger window and goes back. Items stay in the conversation and are drawn again from the run's record. A plugin run is one block in the chat, like a subagent: open while it runs, folded to its summary when it is done, and it opens to every step (§4). The plugin composes the app's components, with typed drawings where no component fits; it draws no pixels and runs no code in the window.
+
+**Plugins extend the app.** The API a plugin reaches is the app's surface: 13 modules, 314 entries, through the one gate. Beside the chat, a plugin can contribute commands, ribbon tools on the canvas, panels, Browser sections, checks with findings in Issues, importers and exporters, generators, and runs that stay resident and react to the document. All of them are runs of the same `step` function showing the same components (§5). The contract already carries what these need; the app's side of them is six later slices, about 60–89 hours.
+
+**The part plugin** (§7.1) is how the library fills; there is no hand-made starter library. (1) Package: a symbolic rule asks whether a generator fits. If one does, the plugin uses the generator like a tool to get the footprint and the 3D model for few tokens, checked against the drawing; if none does, it works the package out from scratch. (2) Then step by step, each with its own decisions, methods and verifiers: the pins and their functions, the pin modes, the pin-mode rule script, the marking. (3) Checks, review, and the part is published to the library once. (4) It is found there by its part number and never made again.
+
+**KiCad import** (§7.2) is a plugin and always works with a model. The translator becomes engine entries; the plugin decides per distinct part which generator makes it, with the copper compared against the source, runs the part plugin for the parts no generator fits, asks once for groups (all passives on one card), and ends with a real project.
 
 **What the spike proved** (the plugin module ran on the existing wasmi host, unchanged, at its default limits; fake model, fake surface, scripted person):
 
@@ -24,20 +32,16 @@ Founder (25 November, verbatim): "we need the decision engine now. it should be 
 | Resume in a new runtime from the saved state alone | The run ends in the same final state, byte for byte, and makes the part once |
 | A parallel group answered in the other order | The same final state, byte for byte |
 | Policy as data (two attempts allowed instead of three) | The same module hands the case to the person. No code changed |
-| Cost of one step | 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB (the bound is 500 M). 14–15 ms and 59–77 M fuel with a 22.6 KB state, near the contract's 24 KiB cap. Module 288 KB; memory 1.2–1.4 MiB of 32 |
+| Cost of one step | 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB (the bound is 500 M). 14–15 ms and 59–77 M fuel with a 22.6 KB state, near the contract's 24 KiB cap. Module 295 KB; memory 1.2–1.4 MiB of 32 |
 | Where it breaks | A state past 24 KiB is refused by the host's check of the output and an event past 24 KiB by the module, each in plain words. And the host's description check refuses a plugin without `generate-part`: one check to relax |
 
-**What the step function costs** (§2.4): the module is a hand-written state machine (the toy flow is 466 lines of logic); the state is decoded and encoded on every step, so it must stay small: it holds what is open, and content and settled decisions stay with the host under handles; the plugin sees no streamed text and no clock; heavy computing does not belong in a step. None of these stops the two plugins below.
+**What the step function costs** (§2.4): the module is a hand-written state machine (the toy flow is 466 lines of logic); the state is decoded and encoded on every step, so it must stay small: it holds what is open, and content and settled decisions stay with the host under handles; the plugin sees no streamed text and no clock; heavy computing does not belong in a step.
 
-**Decided** (§9): all workflows are plugins, and one without a module of its own runs on a shipped module that interprets its step list; the step function is the execution model; a run writes to the live document in named undo steps; KiCad import is a plugin and always works with a model.
+**First visible slice, 15–19 agent hours from here** (§9, slice V1): in the datasheet workflow, the land pattern the generator made is compared with the values the drawing states, and a mismatch shows an item with the page excerpt beside the value. It is the check that would have caught the wrong QFN lands of the 24 November runs.
 
-**The two plugins.** Part design (§6.1): about twenty kinds of decision, from finding the pages to the exclusion rules, each with a method and a verifier, and the review report built from the decisions instead of written by the model. KiCad import (§6.2): the translator becomes engine entries, the plugin decides per distinct part which generator makes it with the copper compared against the source, asks once for groups (all passives on one card), and ends with a real project.
+**Open for you** (§10): nothing that version 1 waits for. One question is for later: whether the app should limit what a hosted model may read.
 
-**First visible slice, 20–26 agent hours, about 13–17 hours on the clock with two agents after the contract** (§8, slice V1): in the datasheet workflow, the land pattern the generator made is compared with the values the drawing states, and a mismatch shows a card with the page excerpt beside the value. It is the check that would have caught the wrong QFN lands of my 24 November runs.
-
-**Open for you** (§9): A. what happens on a model a plugin is not tuned for; B. whether the `sparksmith import-kicad` command goes with the menu item. C, for later and not needed for version 1: whether the app should limit what a hosted model may read.
-
-**Whole plan:** contract 6–8 h, then engine and items 26–37 h, part design 28–41 h, KiCad import 30–42 h, tuning tools 26–37 h, MCP 8–10 h: about 125–175 agent hours in 16 slices, of which two or three run in parallel (§8).
+**Whole plan:** version 1 is the contract (built), the engine and what it shows 54–77 h, part design 40–59 h, KiCad import 28–39 h, tuning tools 26–37 h, MCP 8–10 h: about 155–220 agent hours in 18 slices, two or three in parallel. The order is the contract, then the part plugin. The app's side of the extensions is 60–89 h after that (§9).
 
 ---
 
@@ -49,22 +53,25 @@ Founder (25 November, verbatim): "we need the decision engine now. it should be 
 | A fresh instance per invoke, fuel 500 M, memory 32 MiB, no floats, no clock | Built | `lib.rs:68-76`, `:146-161`, `:460` |
 | Request at most 64 KiB, response 1 MiB | Built, set for generators | `crates/generator-abi/src/v1.rs:104-108`; the SDK's `alloc` refuses more, `crates/generator-sdk/src/entry.rs:33` |
 | The description check requires a `generate-part` capability | Built; a plugin with only `step` is refused by `describe()` | `crates/generators/src/validate.rs:714` |
+| The surface: 13 versioned modules (project, files, schematic, layout, rules, library, generators, checks, fab, model3d, assist, help, view), 314 entries: 204 edit, 81 read, 24 ask, 4 show, 1 never. One front door and one gate, used by MCP, the CLI, the chat and workflows | Built | `crates/automation/surface.lock`; `Surface::call`, [extension surface](../extension-surface.md) |
+| Events, jobs and progress out of the surface (S4b) | **Not built.** The surface is call and reply; `confirm` and `job` in the envelope are refused | `docs/extension-surface.md:147`, `:192` |
 | A plugin as a caller (`Principal::Plugin`), calls answered on a fork (S9a, S9b) | **Not built.** Four principals exist: person, operator, local agent, remote agent | `crates/automation/src/gate.rs:178-188` |
 | Approval by bundle hash, with what changed | Built as a store with a CLI (`sparksmith plugin approve`); nothing reads it before a bundle runs yet | `crates/io/src/plugin_approvals.rs:81`, `:130`, `:206`; `apps/sparksmith-cli/src/plugin.rs` |
 | Cancel of a call, workers off the window's thread | Built | `crates/generators/src/cancel.rs`, `worker.rs`, `deferred.rs` |
-| Workflows as data: id, summary, intents, `offer_when`, needs, reach, inputs, steps | Built. Two ship: datasheet → component, datasheet → 3D body | `crates/automation/src/workflow/mod.rs:87`; `library/assist/workflows/` |
-| Offer by the model (`assist.offer`), by a signal, `/`, palette; the card | Built. Signals: attachment type, workspace, Issues row | `workflow/offer.rs:13`, `mod.rs:127`; `apps/sparksmith/src/workflow_cards.rs:99` |
+| Workflows as data: id, summary, intents, `offer_when`, needs, reach, inputs, steps | Built. Two ship: datasheet → component, datasheet → 3D body | `crates/automation/src/workflow/mod.rs:89`; `library/assist/workflows/` |
+| Offer by the model (`assist.offer`), by a signal, `/`, palette; the card | Built. Signals: attachment type, workspace, Issues row | `workflow/offer.rs:13`, `mod.rs:154`; `apps/sparksmith/src/workflow_cards.rs:99` |
 | The step runner: five step kinds in order, `check` sends a step back, no loops | Built, in Rust | `crates/assist/src/workflow/runner.rs:383` (the loop), `:460` (send back), `:923` (model step) |
 | The model loop of one step: a free conversation with the six verbs until `assist.step_result` | Built | `crates/assist/src/run.rs:599` |
-| Ten chat controls, a closed set; the ask card; the run block | Built | `workflow/control.rs:17`, `:201`; `workflow/ask.rs:30`; `crates/ui/src/chat_cards.rs` |
-| One run is one turn and one undo step | Built | `runner.rs:502`, `crates/editor-core/src/lib.rs:3025` |
-| Engine fork that shares unchanged sections | Built; used inside entries (dry runs, rebasing, staging a generated part), not offered to a caller | `crates/editor-core/src/lib.rs:1914`; `crates/automation/src/session/rebase.rs:179` |
+| Ten chat controls, a fixed set; the ask card; the run block | Built | `workflow/control.rs:17`, `:201`; `workflow/ask.rs:30`; `crates/ui/src/chat_cards.rs` |
+| One conversation per open project, in memory | Built | `docs/assistant-panel.md:394` |
+| One run is one turn and one undo step | Built | `runner.rs:502`, `crates/editor-core/src/lib.rs:3104` |
+| Engine fork that shares unchanged sections | Built; used inside entries (dry runs, rebasing, staging a generated part), not offered to a caller | `crates/editor-core/src/lib.rs:1931`; `crates/automation/src/session/rebase.rs:179` |
 | Recording and replay of model replies, naming the workflow's digest | Built | `crates/assist/src/model/record.rs` |
 | Run and harness profiles as data: a run profile lists the exact model ids it is for; a connection may name its harness | Built | `crates/assist/src/profile.rs:360`, `harness.rs`, `settings.rs:227`; `library/assist/profiles/`, `harness/` |
-| Model-visible texts and limits still in code: the step brief, the nudges, 24 page views a run, 120 000 characters a reply | In code | `runner.rs:851`, `crates/assist/src/run.rs:31-40`, `crates/assist/src/documents.rs:50`; the full list is in `review/local-models-report.md`, "For the tuning system (a)" |
-| KiCad translator: board, schematic, rules into a **new project in one call** | Built | `crates/automation/src/kicad_import.rs:86`; `crates/kicad/src/import.rs:149` |
-| Which generator makes a footprint: matching in Rust, with a placeholder part when none fits | Built | `crates/automation/src/kicad_models/presets.rs` (1 746 lines); the seam is `Provider::part`, `crates/kicad/src/models.rs:244`; placeholders `crates/kicad/src/report.rs:777` |
-| File › Import KiCad project…, drop of a `.kicad_pro`, CLI `import-kicad` | Built; the menu item was never approved | `apps/sparksmith/src/commands.rs:1373`; `apps/sparksmith/src/open_documents.rs:12`; `apps/sparksmith-cli/src/main.rs:441` |
+| Model-visible texts and limits in code: the step brief, the nudges, 24 page views a run, 120 000 characters a reply | In code | `runner.rs:851`, `crates/assist/src/run.rs:31-40`, `crates/assist/src/documents.rs:50`; the full list is in `review/local-models-report.md`, "For the tuning system (a)" |
+| The app's commands, ribbon and keys | Built as the app's own tables, filled when it starts; a ribbon tool is named by a fixed text | `apps/sparksmith/src/commands.rs:812` (`Registry`), `apps/sparksmith/src/shell.rs:158` (`RibbonEvent`) |
+| KiCad translator: board, schematic, rules into a new project in one call | Built as crates, not in the product: no menu item, palette command, document type or command-line subcommand imports a KiCad project. `cargo xtask kicad-compare` runs it | `crates/automation/src/kicad_import.rs:86`; `crates/kicad/src/import.rs:149`; `docs/development.md:221` |
+| Which generator makes a footprint: matching in Rust, with a placeholder part when none fits | Built | `crates/automation/src/kicad_models/presets.rs`; the seam is `Provider::part`, `crates/kicad/src/models.rs:244`; placeholders `crates/kicad/src/report.rs:777` |
 | Agent bench: scripted and recorded board tasks with an independent verifier | Built; no datasheet task, live arm Anthropic only | `tools/agent-bench/` |
 
 What the measurements of 23–24 November add (`review/local-models-report.md`): the workflow's own check accepted parts with wrong pin directions and wrong lands; a tuning that took Flash Next from 0 of 15 to 14 of 15 on small parts made the ESP32 module worse; a refused step was rewritten whole; and every tuning lived in one profile text. Those four are what this design answers.
@@ -75,9 +82,10 @@ What the measurements of 23–24 November add (`review/local-models-report.md`):
 
 ```
 library/assist/workflows/part-design/
-  workflow.json      the manifest: what it is, when to offer it, what it may reach, its harnesses
+  workflow.json      the manifest: what it is, when to offer it, what it may reach,
+                     its harnesses, what it contributes to the app
   part-design.wasm   the module: the logic, shared by every harness; one capability, `step`, effect none
-  method.md          the text an external agent gets (the MCP prompt), as today
+  method.md          the text an external agent gets (the MCP prompt)
   harnesses/
     qwen-flash/      one folder per tuned harness
       harness.json   the models it is for; tool selection, reply size, condensing, nudges
@@ -85,21 +93,22 @@ library/assist/workflows/part-design/
       prompts/*.md   one per decision kind
       schemas/*.json the answers' shapes
       examples/*.json
-      results.json   what the evaluation runner measured for this harness (§5)
+      results.json   what the evaluation runner measured for this harness (§6)
     opus/ …
   data/              what every harness shares: maps (a vendor's type codes → directions),
-                     rule templates, the chat items' layouts
+                     rule templates, the items' layouts
 ```
 
-The manifest is today's `workflow.json` with three additions; the file, its folder and its format number stay as they are (the contract is [decision engine](../decision-engine.md)). Everything else (`id`, `version`, `title`, `summary`, `intents`, `offer_when`, `needs`, `reach`, `inputs`) keeps its meaning and its load check.
+The manifest is the `workflow.json` of the [workflow format](../workflow-format.md), in the same folder and with the same format number. `id`, `version`, `title`, `summary`, `intents`, `offer_when`, `needs`, `reach` and `inputs` keep their meaning and their load check. A plugin adds (the contract is [decision engine](../decision-engine.md)):
 
 | Field | Meaning |
 |---|---|
 | `module` | `{file, sha256}`: the module that runs it. Absent: the shipped `steps` module runs the manifest's `steps` list (§1.5) |
-| `decisions` | The kinds of decision it makes: id, title, value type, whether a verifier exists. The evaluation runner and the policies are checked against this list |
-| `harnesses` | The tuned harnesses by folder name, and `fallback`: the one a model without a harness of its own runs on, or none (§1.6) |
+| `decisions` | The kinds of decision it makes: id, title, its verifiers. The evaluation runner and the policies are checked against this list |
+| `harnesses`, `fallback` | The tuned harnesses by folder name, and the one a model without a harness of its own runs on (§1.6) |
+| `contributes` | What it adds to the app beside its offer in the chat (§5) |
 
-A `harness.json` is today's run profile and harness profile in one, per plugin: `models` (the exact model ids it is for), `title`, the read entries a model request may use, and the reply, condensing, nudge and repeat settings that `library/assist/harness/*.json` holds today. The module is the same for every harness; a harness changes what the model is told, in which pieces, and in which order the methods are tried.
+A `harness.json` holds, per plugin, what a run profile and a harness profile hold for the chat: `models` (the exact model ids it is for), `title`, the read entries a model request may use, and the reply, condensing, nudge and repeat settings. The module is the same for every harness; a harness changes what the model is told, in which pieces, and in which order the methods are tried.
 
 This is the plugin of the extension ABI ("a plugin is a bundle", §2.6 there): the same four exports, the same description, the same approval by hash. A generator is a plugin that offers `generate-part`. A harness plugin offers `step`. Both are effect `none`.
 
@@ -107,7 +116,7 @@ This is the plugin of the extension ABI ("a plugin is a bundle", §2.6 there): t
 
 A skill is found by a one-line description and loaded only when it fits. A plugin works the same way, in three levels:
 
-1. **The index line** is always in the chat's context: id, summary, intents, about 60 tokens a plugin, held under 1 KB by today's test. Past that size the model calls `query assist.workflows {text}`.
+1. **The index line** is always in the chat's context: id, summary, intents, about 60 tokens a plugin, held under 1 KB by a test. Past that size the model calls `query assist.workflows {text}`.
 2. **The card** appears when it fits: the start inputs, filled from the conversation, with Accept and continue or Just chat.
 3. **The body** (method, prompts, policies, examples) is read only inside the run, by the module, one decision at a time. The chat's own context never holds it.
 
@@ -115,86 +124,85 @@ A skill is found by a one-line description and loaded only when it fits. A plugi
 |---|---|---|
 | The model | `show assist.offer {workflow, inputs, why}` | Built |
 | The person | `/` in the composer, the palette, a start-page button | Built, generated from manifests |
-| A structured signal | `offer_when`: a dropped file's type, the workspace, an Issues row. Never text matching. A KiCad project needs one addition: a signal names a media type today and the app maps file names to media types in code (`workflow_cards.rs:1930`); a signal by file extension, and by a folder holding such a file, makes that data | Built for three kinds; the extension signal is new |
-| An MCP client | `prompts/list` gives the method as today. New: `assist.run_start` and `assist.run_answer` run the plugin on the server and hand the client only what a model or a person must answer (§4.4) | Prompt built; run entries new |
+| A structured signal | `offer_when`: a dropped file's type, the workspace, an Issues row. Never text matching. A KiCad project needs one addition: a signal names a media type and the app maps file names to media types in code (`workflow_cards.rs:1930`); a signal by file extension, and by a folder holding such a file, makes that data | Built for three kinds; the extension signal is new |
+| An MCP client | `prompts/list` gives the method. `assist.run_start` and `assist.run_answer` run the plugin on the server and hand the client only what a model or a person must answer (§4.9) | Prompt built; run entries new |
 | Another plugin | A `sub` request (§2.2). The child's reach is the smaller of its own and the parent's | New |
+| A contribution | A command, a tool, an importer, an exporter, a check or a resident run of the plugin (§5) | New |
 
 - **Small models** need no choosing at all for signals, `/` and the palette. Inside a run the model only ever sees one decision's context, which is what keeps a 32 k window workable.
 - **Several match:** one card with the matches as a choice, in the order the signals rank them (`offer_when` entries may carry a `rank`; a more specific signal wins). A person's bundle with a shipped id takes its place, as run profiles do. No ranking logic in code.
-- **Permissions:** unchanged. The run's grant is the smaller of the caller's grant and the plugin's `reach`. The module has no rights: each call it asks for is one `Surface::call` as the caller's principal, in the run's turn, through the same gate and the same Ask cards.
+- **Permissions:** the run's grant is the smaller of the caller's grant and the plugin's `reach`. The module has no rights: each call it asks for is one `Surface::call` as the caller's principal, in the run's turn, through the same gate and the same Ask cards.
 
 ### 1.3 Where bundles live, and approval
 
 | Place | Path | Runs when |
 |---|---|---|
 | Shipped | `library/assist/workflows/<id>/` | Always: it came with the program |
-| The person's | `<config>/assist/workflows/<id>/` | A bundle with its own module asks once, by bundle hash, showing id, reach and needs. A changed bundle asks again and says what changed (`plugin_approvals::changes`). A bundle without a module is checked on load, as a workflow is today |
-| A project's | Not in version 1 (§10): a plugin that arrives with someone else's project is the case that needs the most care |
+| The person's | `<config>/assist/workflows/<id>/` | A bundle with its own module asks once, by bundle hash, showing id, reach, needs and contributions. A changed bundle asks again and says what changed (`plugin_approvals::changes`). A bundle without a module is checked on load |
+| A project's | Not in version 1 (§11): a plugin that arrives with someone else's project is the case that needs the most care |
 
 **A person's own harness** for a shipped plugin is data only and needs no approval: `<config>/assist/workflows/<id>/harnesses/<name>/` adds a harness or takes the place of the shipped one of that name (§1.6).
 
 ### 1.4 Skills
 
-`skills/*/SKILL.md` stay what they are: instructions for a coding agent in this repository. The one product skill (`sparksmith-datasheet-part`) already points at the workflow's `method.md`. So there is no second product concept beside plugins: a plugin's `method.md` is its skill text, served as its MCP prompt.
+`skills/*/SKILL.md` are instructions for a coding agent in this repository. The one product skill (`sparksmith-datasheet-part`) points at the workflow's `method.md`. So there is no second product concept beside plugins: a plugin's `method.md` is its skill text, served as its MCP prompt.
 
-### 1.5 One concept: workflows become plugins
+### 1.5 One concept: every workflow is a plugin
 
-Today's step list is a small fixed language interpreted in Rust. Three options:
-
-| Option | Consequence |
-|---|---|
-| Keep the Rust runner beside the engine | Two runners, two recording formats, two places a card comes from |
-| Delete step lists; every workflow is a module | A person can no longer write a workflow as data |
-| **The step list is run by one shipped module, `steps`** | One host loop. A manifest without `module` gets `steps`. The two shipped workflows run on it first, unchanged for the person, then part design gets its own module |
-
-I recommend the third. `steps` is slice E2 (6–9 h, estimated), and its test is today's `workflow_run` tests running unchanged.
+A workflow folder is a plugin. One without a module of its own runs on a shipped module, `steps`, that interprets the manifest's step list, so there is one host loop, one recording format and one place an item comes from. A person can still write a workflow as data. The two shipped workflows run on `steps` first, unchanged for the person; then part design gets its own module. `steps` is slice E2, and its test is the `workflow_run` tests running unchanged.
 
 ### 1.6 Tuned per model
 
 A plugin's harness is tuned for particular models, and the plugin says for which.
 
-- **Selection.** The run's model is the connection the person chose in Settings › AI, one model per run. The host takes the harness whose `models` lists that model's exact id, a person's own harness first, as run profiles are chosen today (`profile.rs:360`). A person can also name a harness for a connection (the field exists: `settings.rs:227`), which is how a quantised copy under another id gets the harness of its base model. Nothing is guessed from a model's name.
+- **Selection.** The run's model is the connection the person chose in Settings › AI, one model per run. The host takes the harness whose `models` lists that model's exact id, a person's own harness first (`profile.rs:360` chooses run profiles the same way). A person can also name a harness for a connection (`settings.rs:227`), which is how a quantised copy under another id gets the harness of its base model. Nothing is guessed from a model's name.
 - **Every run needs a model.** Without a connection the card says so and links to Settings › AI.
+- **A model without a tuned harness is offered with a warning.** The plugin names one harness as its `fallback`, normally the one tuned for its weakest model: the smallest steps, the most checks, the most handed to the person. On a model without its own harness the card says "Not tuned for your model; it will run on the harness made for …, and results may be worse", and the run's result repeats it. A plugin that names no fallback runs on the app's generic default with the same warning: the loop settings the app ships for any model, with the prompts, schemas and policies of the first harness the plugin lists. A workflow without harnesses runs on the app's default alone. No model is refused.
+- **Why a warning and not silence.** Flash Next on a harness not made for it finished 0 of 15 small parts, on its own 14 of 15. The harness tuned for Flash Next took the 27B model from 0 of 3 to 9 of 15, and the symbolic checks hold on any model: a fallback is useful, and the warning is honest.
 - **What the person sees.** The card: "Tuned for your model (Qwen3.8 Flash Next): 14 of 15 parts right, measured 24 November", or "Not tuned for your model". The `/` menu row and Settings › AI › Workflows list each plugin's tuned models with the measured result and its date. `assist.workflows` answers the same for the model and for MCP clients.
-- **"Tuned" is a measurement, not a claim.** A harness counts as tuned for a model only when its `results.json` was produced by the evaluation runner for that model id and for these exact harness files (their hash is in the results). Change a prompt and the harness shows "changed since it was measured" until it is run again (§5).
-- **A model without a harness** (proposal, decision A in §9). Three ways: refuse; run on a fallback harness the plugin ships, with a warning; run on whatever harness without saying anything. My measurements say the third is wrong: Flash Next on a harness not made for it finished 0 of 15 small parts, on its own 14 of 15. They also say refusing is harsher than needed: the harness tuned for Flash Next took the 27B model from 0 of 3 to 9 of 15, and the symbolic checks hold on any model. So: **the plugin names one harness as its fallback, normally the one tuned for its weakest model (the smallest steps, the most checks, the most handed to the person). On a model without its own harness the card says "Not tuned for your model; it will run on the harness made for …, and results may be worse", and the run's result card repeats it. A plugin that names no fallback is not run on such a model and the card says for which models it is tuned.**
+- **"Tuned" is a measurement, not a claim.** A harness counts as tuned for a model only when its `results.json` was produced by the evaluation runner for that model id and for these exact harness files (their hash is in the results). Change a prompt and the harness shows "changed since it was measured" until it is run again (§6).
 
 ## 2. The execution model
 
-### 2.1 The hypothesis
+### 2.1 The step function
 
 ```
-        ┌──────────── host (Rust, sparksmith-assist) ────────────┐
-event → │ load state → step(state, event) in wasmi → save state  │
-        │ record (event, state, requests)                        │
-        │ for each request: call │ model │ item │ decide │ sub    │ → events
-        └─────────────────────────────────────────────────────────┘
+        ┌──────────── host (Rust, sparksmith-assist) ────────────────────┐
+event → │ load state → step(state, event) in wasmi → save state          │
+        │ record (event, state, requests)                                │
+        │ for each request: call │ model │ item │ decide │ sub │ listen  │ → events
+        └────────────────────────────────────────────────────────────────┘
 ```
 
-A plugin is `step(state, event) → (state, requests)`. It imports nothing. Each call is a fresh instance with a fuel bound; the same state and event give the same bytes on every machine. That is exactly an invoke of effect `none`, which is the only effect the host serves today, so the engine does not wait for the unbuilt fork-backed `call` (S9a, S9b).
+A plugin is `step(state, event) → (state, requests)`. It imports nothing. Each call is a fresh instance with a fuel bound; the same state and event give the same bytes on every machine. That is exactly an invoke of effect `none`, the one effect the host serves, so the engine does not wait for the unbuilt fork-backed `call` (S9a, S9b).
+
+Why this shape: resume after a restart is loading the state; replay and tests without a model are feeding the recorded events; cancel is an event; a run that waits hours for a person costs the state's bytes and no live interpreter stack; and the plugin's symbolic code is typed and tested like any Rust.
 
 ### 2.2 Events and requests
 
 | Event | Carries |
 |---|---|
-| `start` | The inputs, the selected harness (its policies and the names of its prompts and schemas), what the host has (a window, the model's declared capabilities) |
+| `start` | The inputs, the selected harness's policies, what the host has (a window, the model's declared capabilities), and what started the run (the chat, or a contribution) |
 | `reply` | The answer to a `call`: ok or the one error, a handle to the full reply, and the view the request asked for |
 | `model` | The answer to a `model` request: the typed answer (already checked against its schema), or the refusal with where it broke; usage |
-| `answer` | The person's answer to an item or a decision: typed values, the action taken |
+| `answer` | The person's answer to a decision, or to an item that waits for one answer: typed values, the action taken |
+| `input` | One thing the person did in an item that stays open: a changed field, a picked row, a button, a pointer on a canvas |
+| `signal` | Something in the app the run listens for: the selection moved, a project was opened or saved |
 | `changed` | The document moved under the run: revision, what the person touched |
 | `child` | A sub-plugin ended: its result and its ledger |
 | `cancel`, `resume` | Stop; the host restarted and asks what is open |
 
 | Request | The host does |
 |---|---|
-| `call {entry, params, want}` | One `Surface::call` as the caller's principal in the run's turn. `want` names the parts of the reply the plugin needs (JSON pointers, row ranges); the rest stays behind a handle |
-| `model {prompt, context, schema, tools?, samples?}` | One request to the run's model. `prompt` names a file of the harness, `context` is handles. Without `tools` it is one typed answer. With `tools` (a list of read entries) the host runs today's loop (`run.rs:599`) until the answer fits the schema. `samples: n` runs it n times and returns all answers |
-| `item {kind, data, binds}` | Draws a chat item (§4). No answer unless it has actions |
-| `decide {decision, question, candidates, recommended}` | A decision for the person, drawn as an item; the answer is an `answer` event |
+| `call {entry, params, want}` | One `Surface::call` as the caller's principal in the run's turn: any entry of the surface. `want` names the parts of the reply the plugin needs (JSON pointers); the rest stays behind a handle |
+| `model {prompt, context, schema, tools?, samples?}` | One request to the run's model. `prompt` names a file of the harness, `context` is handles. Without `tools` it is one typed answer. With `tools` (a list of read entries) the host runs the chat's loop (`run.rs:599`) until the answer fits the schema. `samples: n` runs it n times and returns all answers |
+| `item {layout, data, waits, place}` | Draws an item (§4) in the chat, as a window, or in a place the plugin contributes. It waits for no answer, for one, or stays open; the same id again replaces its data |
+| `decide {decision, recommended}` | A decision for the person, drawn as an item; the answer is an `answer` event |
 | `sub {plugin, inputs}` | Runs another plugin as a child with its own state; one `child` event at its end |
+| `listen {signals}`, `close {id}` | Tells the run of signals as they happen; ends a listen or an open item |
 | `record {decisions}` | Appends settled decisions to the run's ledger, which the host keeps (§2.3, §3.1) |
 | `checkpoint {label}` | Closes the current undo step and opens the next, under this label |
-| `done {outcome, result}` | Ends the run: `made`, `partial`, `cancelled` or `failed`, with the result card's content |
+| `done {outcome, result}` | Ends the run: `made`, `partial`, `cancelled` or `failed`, with the result's content |
 
 Several requests from one step are a **parallel group**: the host runs them at once where they are independent (reads, model requests, children) and delivers the replies one at a time in the order they arrive. The recording fixes that order.
 
@@ -202,44 +210,29 @@ Several requests from one step are a **parallel group**: the host runs them at o
 
 - **The state holds what is open, not content and not history.** It holds the phase, the open requests, the few values later logic needs, and handles. Datasheet text, page images, pinout documents, file tables and model replies stay in the host's run store under handles. A model request names handles; the host assembles the prompt. When the module must compute on content (compare a pin table's type codes with a map), it asks for the rows it needs through `want`.
 - **Settled decisions go to the host's ledger** with a `record` request and come back as a view when a later step needs them. The ESP32 module has 271 pin functions; at about 350 bytes a decision that ledger is near 95 KB, more than a state can carry.
-- **Why:** the spike measured that a step costs 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB, and that each further kilobyte of state adds about 0.6 ms and 2.6 M fuel, because the state is decoded, checked and encoded on every step. So the contract caps the state and the event at 24 KiB each, which keeps both inside the host's 64 KiB request as built (the spike's first version measured 31–40 ms and 140 M fuel a step at 57 KB). At the cap a step takes about 15 ms and 15 % of the fuel bound. No limit of the host changes in version 1.
+- **Why:** the spike measured that a step costs 1.3–1.4 ms and 2.1–2.8 M fuel with a state under 1 KB, and that each further kilobyte of state adds about 0.6 ms and 2.6 M fuel, because the state is decoded, checked and encoded on every step. So the contract caps the state and the event at 24 KiB each, which keeps both inside the host's 64 KiB request as built. At the cap a step takes about 15 ms and 15 % of the fuel bound. No limit of the host changes.
 - **The run record** is the list of (event, state hash, requests) plus the blobs. The state is saved after every step. Resume is: load the state, send `resume`, and the module says again what is open; the spike did this in a new runtime and ended in the same state byte for byte.
 - **A run is pinned to its bundle hash.** A state names its format version; a module refuses a format it does not read (the spike's module does). An updated bundle starts new runs; a run in flight finishes on the bundle it started with, which the run store keeps.
 
-### 2.4 Where the hypothesis loses
+### 2.4 What the step function costs
 
-| # | Loss | How much | Answer |
+| # | Cost | How much | Answer |
 |---|---|---|---|
-| 1 | Authoring. Logic that reads as a loop in a blocking style is a hand-written state machine here | The spike's six-phase flow is 466 lines of logic, 271 of them the step function, beside about 100 lines of its own types | An SDK: phases as an enum, `ask`/`refused`/`end` helpers as in the spike, `Resume` generated from the open list |
-| 2 | The whole state is decoded and encoded each step | About 2.6 M fuel and 0.6 ms per kilobyte of state per step (measured): 1.3–1.4 ms at 0.6 KB, 14–15 ms at 22.6 KB | The rule above, and the contract's 24 KiB cap |
+| 1 | Authoring. Logic that would read as a loop is a hand-written state machine | The spike's six-phase flow is 466 lines of logic, 271 of them the step function, beside about 100 lines of its own types | An SDK: phases as an enum, `ask`/`refused`/`end` helpers as in the spike, `resume` generated from the open list |
+| 2 | The whole state is decoded and encoded each step | About 2.6 M fuel and 0.6 ms per kilobyte of state per step (measured): 1.3–1.4 ms at 0.6 KB, 14–15 ms at 22.6 KB | The rule of §2.3, and the contract's 24 KiB cap |
 | 3 | No streamed text reaches the plugin | It sees a model's finished answer only | The host streams to the chat itself; a plugin does not need the pieces |
 | 4 | No clock, no randomness | By design | Waiting limits are the host's settings; sampling is `samples: n` |
-| 5 | Heavy computing in a step | 500 M fuel was 0.11–0.14 s of this machine's time in the spike | Solvers and enumerations over the design are engine entries (§3.4). A long pure computation splits over steps |
+| 5 | Heavy computing in a step | 500 M fuel was 0.11–0.14 s of the build machine's time in the spike | Solvers and enumerations over the design are engine entries (§3.4). A long pure computation splits over steps |
 | 6 | Many tiny round trips | Each call from a window run crosses to the window's thread between frames | Requests go out in groups; a loop over 99 pins is one group, not 99 steps in a row |
 | 7 | A run in flight cannot move to a new module version | Its state format may differ | Pinned to its bundle hash; the result of a finished run does not depend on the module |
 
-### 2.5 Alternatives
+### 2.5 Undo, staleness, forks
 
-| | Step function | Blocking host calls in the module | Data steps with expressions (Rhai) | MCP servers as plugins |
-|---|---|---|---|---|
-| How logic reads | State machine | Straight code | A step list with conditions | Any language |
-| Needs from the host | Nothing new: effect `none` | The `call` import answered (S9a, not built), and calls that wait hours for a person or a model. wasmi 2.0.2 can pause a call (`call_resumable`), but the paused run is a live interpreter stack in memory | A script interpreter in the AI loop (Rhai is in the engine for pin rules only) | Process management, a socket |
-| Resume after a restart | Load the state | wasmi offers no way to save the stack. Resume means running from the start against the recorded replies, which needs the same determinism and costs the whole history each time | From the step index | The server's own business |
-| Replay, tests without a model | Feed the recorded events | Same, with a mock host | Same | No |
-| Cancel | An event | A trap injected into the paused call | An event | Kill |
-| Memory while a person thinks | The state's bytes | Up to the module's whole memory per paused run | Small | A process |
-| Custom verifiers and symbolic code | Yes, typed and tested | Yes | Scripts without types or a test harness | Yes, outside our gate |
-| Our chat items, our permissions, approval by hash | Yes | Yes | Yes | No |
-
-Blocking calls win on how the code reads and lose everything else. Data steps are right for the simple linear case, which is why `steps` stays. MCP servers stay what they are: clients of Sparksmith, not parts of its AI path.
-
-### 2.6 Undo, staleness, forks
-
-- **Undo:** a run is one turn today. With `checkpoint` a long run is a few named steps ("KiCad import: parts", "KiCad import: board"). The result card's Undo run undoes them all while they are the last steps. A person's own edit in between splits a step, as built.
-- **Staleness:** a run does not lock the design. Each call goes through today's rebasing: on top of the person's edits unless both changed the same objects, then refused naming them. Before the next event the host sends `changed` with what the person touched, and the plugin marks the decisions whose evidence names those objects as stale and takes them up again.
-- **Forks or the live document:** the extension ABI runs an `edit` plugin on a private fork and applies once. That fits a command that takes seconds. A decision run waits for people, so a fork would be stale by the time it applies. The two plugins here do not need one: part design writes drafts, which are not published, and KiCad import builds a new project that is not the person's until they accept it. So runs write to the live document in their own undo steps. Rehearsing several candidates on throwaway forks (`call {on: fork}`) is the later addition for board work.
+- **Undo:** a run writes to the live document in named undo steps. With `checkpoint` a long run is a few of them ("KiCad import: parts", "KiCad import: board"). The result's Undo run undoes them all while they are the last steps. A person's own edit in between splits a step.
+- **Staleness:** a run does not lock the design. Each call goes through the session's rebasing: on top of the person's edits unless both changed the same objects, then refused naming them. Before the next event the host sends `changed` with what the person touched, and the plugin marks the decisions whose evidence names those objects as stale and takes them up again.
+- **No private fork:** a decision run waits for people, so a fork would be stale by the time it applied. Part design writes drafts, which are not published, and KiCad import builds a new project that is not the person's until they accept it. Rehearsing several candidates on throwaway forks (`call {on: fork}`) comes with the first board plugin (§11).
 - **Partial results:** `done {outcome: partial}` keeps what was made and the ledger. Starting the plugin again on the same part or project offers to continue from the ledger.
-- **Long runs:** there is no wall limit and no default request limit. A step has its fuel bound. One guard is exact and costs nothing: the same state hash meeting the same event twice is a loop that cannot end, and the host stops it saying so. The person's Stop and their optional limits hold as today.
+- **Long runs:** there is no wall limit and no default request limit. A step has its fuel bound. One guard is exact and costs nothing: the same state hash meeting the same event twice is a loop that cannot end, and the host stops it saying so. The person's Stop and their optional limits hold.
 
 ## 3. Decisions as the core type
 
@@ -250,12 +243,16 @@ Blocking calls win on how the code reads and lose everything else. Data steps ar
  "kind": "pin.direction",
  "question": "Which way does SPI2_D on pin 14 go?",
  "candidates": [
-   {"value": "bidirectional", "evidence": [{"document": "esp32-s31.pdf", "page": 26, "table": "Table 2-3", "cell": "I1/O/T"}]},
-   {"value": "input", "evidence": [{"model": "small", "sample": 2}]}],
- "constraints": {"one_of": ["input", "output", "bidirectional", "passive", "power_input", "power_output"]},
- "answer": {"value": "bidirectional", "by": "rule:type-code-map", "why": "I1/O/T is input, output and high impedance",
-            "verified": [{"by": "check:direction-against-table", "ok": true}],
-            "confidence": "high", "cost": {"requests": 0, "tokens": 0}, "revision": 41, "policy": "default"},
+   {"value": "bidirectional", "title": "Bidirectional",
+    "evidence": [{"source": "document", "reference": "esp32-s31.pdf", "page": 26,
+                  "location": "Table 2-3", "quote": "I1/O/T"}]},
+   {"value": "input", "title": "Input",
+    "evidence": [{"source": "model", "reference": "blob:41", "page": 0, "location": "", "quote": ""}]}],
+ "answer": {"value": "bidirectional", "by": "rule:type-code-map",
+            "why": "I1/O/T is input, output and high impedance",
+            "verified": [{"by": "direction-against-table", "ok": true, "note": ""}],
+            "confidence": "high", "usage": {"requests": 0, "input_tokens": 0, "output_tokens": 0},
+            "revision": 41},
  "status": "settled"}
 ```
 
@@ -265,23 +262,24 @@ Blocking calls win on how the code reads and lose everything else. Data steps ar
 
 | Method | What answers | Example |
 |---|---|---|
-| `rule` | A pure function in the module over small data, or a map in the bundle's data | A vendor's type code → direction; a package name → a preset alias |
+| `rule` | A pure function in the module over small data, or a map in the bundle's data | A vendor's type code → direction; a package name → a preset alias; "a generator fits, else from scratch" |
 | `check` / `solve` | An engine entry that answers exactly | Which presets' lands fit these pads; which role assignments are legal |
 | `generate+verify` | A generator makes a candidate, a verifier compares it with the source | A footprint from drawing values, its lands against the land pattern's numbers |
 | `model` | One typed answer against a schema | Read a table chunk into rows |
 | `vote` | n samples, or two readings (text and page image), that must agree | A dimension read from a drawing |
-| `person` | A card | Which variant did you mean |
+| `person` | An item | Which variant did you mean |
 
 The policy is data in the model's harness, per decision kind:
 
 ```json
 {"pin.direction": {
    "methods": [{"rule": "type-code-map"},
-               {"model": {"prompt": "pin-direction", "samples": 3, "agree": 3}},
-               {"person": {}}],
-   "pass": {"verifiers": ["direction-against-table"]},
+               {"model": {"prompt": "pin-direction", "schema": "direction", "samples": 3, "agree": 3}},
+               "person"],
+   "pass": ["direction-against-table"],
    "unverified": "mark",
-   "ask_person": {"batch": "per_table"}}}
+   "batch": "kind",
+   "attempts": 2}}
 ```
 
 The module reads the policy from the `start` event and walks it. The spike shows the mechanism in small: with three attempts allowed the plugin's loop settles the case itself; with two, the same module hands it to the person. No code changed.
@@ -294,52 +292,124 @@ Every decision kind names its verifiers in the manifest, or says it has none; th
 |---|---|---|
 | SPI pins read as inputs (27 wrong directions in one run, most of them SPI2) | The direction against the table's type code, by the vendor's map | Rule over a table view |
 | A role's capacity set to the number of pads, so one signal on two pins was not refused | Each single-signal role refuses a second pin | Engine (`functions` rule evaluation) |
-| A warning that always fires; 168 legal pairs blocked | Each rule run on a made positive and negative case, and a sweep for blocking without a source | Engine (`rules::check_samples`, `samples.rs:328`) |
+| A warning that always fires; 168 legal pairs blocked | Each rule run on a made positive and negative case, and a sweep for blocking without a source | Engine (`functions::explain_rules`, `crates/editor-core/src/functions.rs:1060`; `check_samples`, `functions/rules/samples.rs:328`) |
 | Wrong QFN lands; wrong lands and 3D on 27B | The generated lands against the numbers the land pattern states | Engine entry, new |
 | A value cited to a page that does not hold it | The value's text found on the cited page | Engine entry, new |
 | An answer as text with a bracket slip (53 refusals in one arm) | The host checks every model answer against its schema and returns where it broke | Host |
 
 **What an unverified answer may do is the plugin's own policy**, not a rule of the host. The host only offers the means:
 
-- the status in the ledger, which the `ledger` item shows and sorts by;
-- the engine's own marks, set through ordinary entries: an imported pin row flagged `uncertain` blocks `library.publish` (finding `pinout.uncertain`, `crates/editor-core/src/diagnostics/finding_code.rs:324`), every imported row stays `unreviewed` until the person confirms it (`:325`), and the review report carries a confidence and open questions that `library.review_check` holds it to.
+- the status in the ledger, which the `ledger` component shows and sorts by;
+- the engine's own marks, set through ordinary entries: an imported pin row flagged `uncertain` blocks `library.publish` (finding `pinout.uncertain`, `crates/editor-core/src/diagnostics/finding_code.rs:325`), every imported row stays `unreviewed` until the person confirms it (`:326`), and the review report carries a confidence and open questions that `library.review_check` holds it to.
 
-Part design's shipped policy uses them so: the run goes on, an unverified pin is flagged `uncertain`, any other unverified value is a low-confidence value with an open question, and the ledger lists them first. A value other than a pin has no mark that blocks publishing today; a plugin that wants one needs an engine check for it, which is a catalog entry like any other.
+Part design's shipped policy uses them so: the run goes on, an unverified pin is flagged `uncertain`, any other unverified value is a low-confidence value with an open question, and the ledger lists them first. A value other than a pin has no mark that blocks publishing; a plugin that wants one needs an engine check for it, which is a catalog entry like any other.
 
 ### 3.4 Where symbolic work runs
 
 - **In the module:** the plugin's own logic over small data: the state machine, policies, maps, comparisons of values it was given, vote counting, candidate ordering.
-- **In the engine, as catalog entries:** everything that reads or judges the design, and everything two plugins would otherwise both implement: generators, pin-rule evaluation, land comparison, preset matching by lands, copper comparison, ERC, DRC, the copper graph, the router. A plugin never re-implements one of these (the single-source rule). A new symbolic part is a new entry, declared like any other, so MCP clients get it too (agent harness, decision 6).
+- **In the engine, as catalog entries:** everything that reads or judges the design, and everything two plugins would otherwise both implement: generators, pin-rule evaluation, land comparison, generator matching, copper comparison, ERC, DRC, the copper graph, the router. A plugin never re-implements one of these (the single-source rule). A new symbolic part is a new entry, declared like any other, so MCP clients get it too (agent harness, decision 6).
 
 ### 3.5 Revisiting
 
-A decision is reopened by the person (from the map of decisions, §4), by a `changed` event that touches its evidence, or by another decision it depends on changing (`depends` in the manifest: a new package choice makes every package value stale). The old answer stays in the record with what replaced it.
+A decision is reopened by the person (from the ledger, §4), by a `changed` event that touches its evidence, or by another decision it depends on changing (a new package choice makes every package value stale). The old answer stays in the record with what replaced it.
 
-## 4. Chat items
+## 4. What a plugin shows
 
-### 4.1 Primitives the app draws; layouts the plugin declares
+### 4.1 Any of the app's components, laid out freely
 
-Today a workflow chooses among ten controls. A plugin needs more (a pin table with evidence, a choice with pictures), but the app must not learn what a pin table is. So the app owns a closed set of **primitives**, generic over any plugin, and a plugin declares an **item** as a layout of primitives bound to its data. No HTML, no drawing code, no fonts or colours from a plugin.
+A plugin shows an **item**: a layout of the app's UI components, bound to the plugin's data. The layout is a tree. Containers hold other parts under each other, beside each other, in a grid, in tabs, in sections that fold, or repeated for each element of a list, nested as the plugin likes.
 
-| Primitive | Shows | Answers with |
+| Component | Shows | Answers with |
 |---|---|---|
-| `fields` | Today's text, number, choice, files, URL, pages | Typed values |
-| `table` | Typed columns; editable cells; a state per row (ok, check, open); sort, filter, select; a row may open a detail | Changed cells, the chosen rows, an action |
+| `stack`, `row`, `grid`, `tabs`, `section`, `each` | The arrangement | The tab chosen |
+| `text` | Body text, a heading, a note, code | — |
+| `fields` | A form: text, number, choice, toggle, with the chat's file, URL and page fields | Typed values |
+| `table` | Typed columns; editable cells; a state per row (ok, check, open); sort, filter, select; a row may open a detail; rows may nest as a tree | Changed cells, the chosen rows |
 | `options` | Choices as cards, each with a title, lines of evidence, optionally a picture | The choice |
-| `excerpt` | A part of a document page (document, page, rectangle) rendered by the host, beside a value | — |
-| `preview2d` | A draft's footprint or symbol, or a board region, drawn by the app's own renderer; candidates as overlays in two colours | A candidate picked |
-| `preview3d` | A draft's model | — |
+| `excerpt` | A part of a document page (document, page, the quoted words) rendered by the host, beside a value | — |
+| `image` | A picture the host holds: a rendered page, an attached file | — |
+| `preview2d`, `preview3d` | A draft's footprint or symbol, or a board region, drawn by the app's own renderer; candidates over each other in two colours; a draft's 3D model that turns | — |
+| `canvas` | A live view of a draft or a region of the design, navigated as in the editor, with the plugin's marks drawn over it | Objects picked; presses, drags and releases |
 | `pinmap` | A package from above with its pins coloured by row state; a click selects the row | The selection |
 | `diff` | Two typed values or two candidates, what differs | A side picked |
+| `chart` | Rows as bars, lines or points | The row chosen |
+| `drawing` | Typed shapes (lines, paths, circles, arcs, labels) in the theme's colours: a diagram, a waveform | The shape chosen |
 | `progress` | The run's tree: groups with counts, the current step, Stop | Stop |
 | `ledger` | The decisions by group and status; opens any one | Reopen a decision |
-| `impact`, `result` | As today | As today |
+| `button`, `separator` | An action placed in the layout; a line | The action |
 
-- **Bound to typed state:** an item's `data` is bounded JSON from the plugin plus references (draft ids, blob handles, page references). Edits come back as one `answer` event of typed changes, checked by the host against the column types before the plugin sees them.
-- **Keyboard, AccessKit, themes:** each primitive is built once in `crates/ui` from the shared containers and tokens, with its keys and accessible names, as the ten controls are. A plugin cannot get them wrong because it draws nothing.
-- **Beyond the set:** a new primitive is an app release and a minor of the `assist` module. A plugin names what it needs; on an app without it the plugin is listed as unavailable with the reason, as a workflow naming an unknown control is today.
+- **Bound to typed state.** An item's `data` is bounded JSON from the plugin plus references (draft ids, blob handles, page references). What the person does comes back typed, checked by the host against the column and field kinds before the plugin sees it.
+- **Live or answered once.** An item that waits once is answered by one event and is then read-only. An item that stays open tells the plugin of each change as it happens, and the plugin replaces its data: a table that fills while children run, a canvas whose marks follow a choice.
+- **Keyboard, AccessKit, themes.** Each component is built once in `crates/ui` from the shared containers and tokens, with its keys and accessible names. A plugin cannot get them wrong because it draws nothing.
 
-### 4.2 Items of the part-design plugin
+### 4.2 What "any" means, and where it could be too narrow
+
+The rule: **a plugin composes the app's components; the app draws them.** No HTML, no pixels, no fonts or colours from a plugin, and no plugin code runs in the window. That is what keeps every item in the theme, usable by keyboard and screen reader, replayable from a record, and safe to show from a bundle someone else wrote.
+
+So "any UI element" means: any component the app has, in any arrangement, with any data, as a chat item, a window or a panel. The component list is the app's, and it grows with the app: a new one is an app release and a minor of the `assist` module. A layout naming a component the running app lacks is refused by name and its plugin is listed as unavailable with the reason.
+
+Where this could still be too narrow:
+
+| Case | What a plugin can do | What it cannot |
+|---|---|---|
+| Something no component shows (a timing diagram, an impedance profile) | `drawing`: typed shapes in the theme's roles, shapes that can be chosen | Its own colours, fonts, images drawn by its code, animation |
+| A new way to edit by hand (a node graph, a waveform editor) | `canvas` with pointer events and a drawing over it; forms and tables beside it | A widget with its own behaviour in the window: every press goes through a step |
+| Fast interaction | A step per press, drag (at most one a frame) and release: 1.3–1.4 ms each with a small state, measured, plus one frame until the answer shows | Per-pixel painting, or feedback inside the same frame |
+| A look of its own | None, by the rule | Branding, own styling |
+
+A plugin-drawn surface (the plugin's module returning a display list each frame for a rectangle it owns) would lift these limits. It is not part of this design: such a surface must bring its own keyboard handling and accessible names, runs every frame, and may not draw again from an old record. A new kind of widget is a new component in the app, which every plugin then gets.
+
+### 4.3 A larger view
+
+Every item in the chat has a control that opens it as its own window, and one that puts it back. The plugin can also ask for the window itself (`place: window`), for a review that needs room. The window is the same item: the same data, the same answer, the same keys. A layout may give the window its own arrangement (`large`): the pin table beside the datasheet page and the footprint, where the chat shows them under each other.
+
+```
+┌ Pins ─ ESP32-S31-WROOM-3 ──────────────────────────────────────────── ⤡ back to the chat ┐
+│  №   Name    Function   Dir             Source      State   │ [Datasheet] Package  Counts │
+│  14  IO14    SPI2_D     bidirectional   p.26 T2-3   ✓ rule  │ ┌ esp32-s31.pdf · p.26 ───┐ │
+│  15  IO15    SPI2_Q     [input       ▾] p.26 T2-3   ? 2 of 3│ │ Table 2-3  IO MUX       │ │
+│  16  IO16    SPI2_CLK   bidirectional   p.26 T2-3   ✓ rule  │ │ IO15  SPI2_Q   I1/O/T   │ │
+│  …                                                          │ │ ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔   │ │
+│  99 rows · 91 settled · 6 to check · 2 open        filter ▾ │ └─────────────────────────┘ │
+│  [Confirm the 6]                                            │                 [Continue]  │
+└─────────────────────────────────────────────────────────────┴─────────────────────────────┘
+```
+
+### 4.4 Items stay in the conversation
+
+Every item is a row of the run's record: its layout (kept by digest, so it draws the same after the bundle changes), its data, and the answer it got. The conversation draws it from that row.
+
+- An item that waits is live.
+- An item that was answered shows its answer and is read-only.
+- An item whose run ended before it was answered, or whose draft or document is gone, is read-only and says why: "This run was stopped", "This draft was published as …", "The plugin that made this is no longer installed" (then it shows in its text form).
+
+The conversation itself lives as long as its project is open (`docs/assistant-panel.md:394`). The run records are files, so the blocks of a run can be drawn again from them whenever the conversation is.
+
+### 4.5 A run is one block
+
+A plugin run is one block in the conversation, handled like a subagent.
+
+```
+┌ ▾ Part design ─ TPS62130RGTR ─ Qwen3.8 Flash Next · tuned ──────── 4 of 7 ─ [Stop] ┐
+│ ✓ Already in a library?      no                                                    │
+│ ✓ Package                    no-lead, preset QFN-16 3×3 · lands match the drawing  │
+│ ✓ Pins and functions         16 rows · 16 settled                                  │
+│ ▸ Pin modes                  2 to check                                            │
+│ ┌ Pin modes ─ 2 to check ───────────────────────────────────────────── ⤢ larger ─┐ │
+│ │  …the open item…                                                               │ │
+│ └────────────────────────────────────────────────────────────────────────────────┘ │
+└────────────────────────────────────────────────────────────────────────────────────┘
+
+┌ ▸ Part design ─ TPS62130RGTR ─ made · 2 pins for you to check ───── [Undo run] ────┐
+└────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **While it runs** the block is open: its steps, the items that wait, Stop.
+- **When it is done** it folds to one line, the `done` summary, with the result and Undo run. It opens to every step in order: each item, each model request with what it was given and what it answered, each call.
+- **A child run** (`sub`) is a block inside its parent's.
+- **The chat's own model** gets what a subagent's caller gets: that the run started, and its summary and result. The steps do not enter the chat's context.
+
+### 4.6 Items of the part-design plugin
 
 ```
 ┌ Package ─ TPS62130RGTR ──────────────────────────────────────────────┐
@@ -347,8 +417,7 @@ Today a workflow chooses among ten controls. A plugin needs more (a pin table wi
 │ ◉ No-lead (QFN, DFN) · preset QFN-16 3×3 0.5 EP 1.7   recommended    │
 │   p.40 RGT0016C: 16 terminals, four sides, pitch 0.5      [preview]  │
 │ ○ No-lead · from the drawing's values, no preset                     │
-│ ○ Grid (BGA, LGA)                                                    │
-│   p.40: no ball array                                                │
+│ ○ None: work the package out from the drawing                        │
 │                                         [Choose another…] [Continue] │
 └──────────────────────────────────────────────────────────────────────┘
 
@@ -373,7 +442,7 @@ Today a workflow chooses among ten controls. A plugin needs more (a pin table wi
 │ └─────────┘                              [Confirm the 6]  [Continue] │
 └──────────────────────────────────────────────────────────────────────┘
 
-┌ Rules ─ 8 rules · 7 pass their cases · 1 to decide ──────────────────┐
+┌ Pin-mode rules ─ 8 rules · 7 pass their cases · 1 to decide ─────────┐
 │ ✓ IO36 strapping (warn)        2 of 2 cases   p.28 T2-9              │
 │ ✓ USB pins reused (warn)       2 of 2 cases   p.31                   │
 │ ? LP UART excludes LP I2C (forbid)   blocks 4 pairs · source says    │
@@ -383,14 +452,14 @@ Today a workflow chooses among ten controls. A plugin needs more (a pin table wi
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### 4.3 Items of the KiCad-import plugin
+### 4.7 Items of the KiCad-import plugin
 
 ```
 ┌ Parts ─ 26 distinct parts for 61 footprints ─────────────────────────┐
-│ ✓ 14 made by a generator, copper identical to your file              │
+│ ✓ 5 already in your libraries                                        │
+│ ✓ 12 made by a generator, copper identical to your file              │
 │ ✓ 31 footprints · 3 parts: chip passives by lands and value   [show] │
 │ ? 6 need a datasheet                                                 │
-│ ! 1 footprint does not fit its part number                    [show] │
 │  Part         Footprints  Generator            Copper   3D    Pins   │
 │  U1 module    1           module · preset …    ✓ 0 nm   ✓     ? 41   │
 │  J2 header    2           wire-to-board SH-4   ✓ 0 nm   ✓     ✓      │
@@ -422,170 +491,316 @@ Today a workflow chooses among ten controls. A plugin needs more (a pin table wi
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### 4.4 A client without our window
+### 4.8 Outside the chat
 
-Every primitive has a text form and an answer schema, generated from the same declaration:
+The same items are what a plugin shows in the places it contributes: a panel beside the canvas, a section of the Browser, a tool's options (§5). One layout format, one set of components, one answer type.
 
-| Primitive | To an MCP client |
+### 4.9 A client without our window
+
+Every component has a text form and an answer schema, generated from the same declaration:
+
+| Component | To an MCP client |
 |---|---|
+| Containers | Their parts in order, under their titles |
 | `fields`, `options` | Form elicitation where the client has it; else the question and the options as text, answered through `assist.run_answer` |
 | `table` | The rows as a compact table (the open rows first, the settled ones as a count), the editable columns as the answer's schema |
 | `excerpt` | "p.41, LAND PATTERN EXAMPLE: (□1.68)" and a resource link to the rendered page |
-| `preview2d`, `preview3d`, `pinmap` | A resource link to a rendered image, or a note that it needs the window |
+| `image`, `preview2d`, `preview3d`, `canvas`, `pinmap`, `drawing` | A resource link to a rendered image, or a note that it needs the window |
+| `chart` | Its rows as a table |
 | `ledger`, `progress` | Counts as text; progress as `notifications/progress` |
 
-With `assist.run_start {plugin, inputs, model}` the server runs the plugin and performs its calls; the client says which model it is, and the harness is chosen as for any model (§1.6). What comes back is only what somebody must answer: a model request (the client is a model, so it answers with the typed result) or an item for the person (the agent relays it). So Claude Code or Codex gets the same decisions, verifiers and policies as the built-in chat, which is the founder's "regardless if via MCP or the internal chat".
+With `assist.run_start {plugin, inputs, model}` the server runs the plugin and performs its calls; the client says which model it is, and the harness is chosen as for any model (§1.6). What comes back is only what somebody must answer: a model request (the client is a model, so it answers with the typed result) or an item for the person (the agent relays it). So Claude Code or Codex gets the same decisions, verifiers and policies as the built-in chat.
 
-## 5. Tuning and testing
+## 5. Plugins as extensions of the app
 
-- **Everything tunable is data in a harness:** prompts, policies, thresholds, schemas, examples, tool selection, condensing, candidate orders, the order of decisions. What every harness shares (maps, rule templates, item wording) is the bundle's `data/`. The host's texts and limits that are still in code (the step brief, the nudges, page-view and reply limits) move into the harness in the same slice. No model name in code.
+### 5.1 The API is the surface
+
+The API work exists: it is the extension surface. Every operation, query and request of the app is an entry of one versioned catalog, reached through one front door (`Surface::call`) and one gate, by MCP, the CLI, the chat and workflows alike. A plugin reaches it with a `call` request naming any entry.
+
+| Module | Entries | Classes |
+|---|---|---|
+| project | 28 | 17 edit, 10 read, 1 ask |
+| files | 3 | 3 ask |
+| schematic | 69 | 59 edit, 10 read |
+| layout | 75 | 66 edit, 9 read |
+| rules | 20 | 12 edit, 8 read |
+| library | 65 | 30 edit, 22 read, 12 ask, 1 never |
+| generators | 7 | 5 edit, 2 read |
+| checks | 5 | 3 read, 1 edit, 1 ask |
+| fab | 5 | 2 read, 3 ask |
+| model3d | 24 | 14 edit, 6 read, 4 ask |
+| assist | 8 | 6 read, 2 show |
+| help | 2 | 2 read |
+| view | 3 | 1 read, 2 show |
+| **13 modules** | **314** | **204 edit, 81 read, 24 ask, 4 show, 1 never** |
+
+A plugin's run reaches every class under the app's grant: `read` and `edit` directly, `ask` through the person's Allow, `show` where there is a window. The one `never` entry (`library.favourite`) is the person's own and is refused to every agent and plugin. The chat's reach profile (`library/assist/reach/chat.json`) already opens all 13 modules up to their class. What an entry may do is decided at the gate, never by the plugin (§8).
+
+### 5.2 What a plugin cannot reach yet
+
+| Not reachable | Why | What it needs |
+|---|---|---|
+| Things that happen: the selection moved, a file was saved, the document changed outside a run | The surface is call and reply; events are S4b, not built (`docs/extension-surface.md:192`) | An event stream from the session to runs: the `signal` event and the `listen` request of the contract |
+| The window beyond three entries (`view.context`, `view.open`, `view.select`): the camera, the layers shown, the active tool, a highlight that is not a selection | Never needed by an agent | Entries in `view`, each a minor of the module |
+| The app's own commands (the palette's list) | They live in the app's tables (`apps/sparksmith/src/commands.rs:812`), not in the catalog. Design commands all have entries; window commands (zoom to fit, open a panel) do not | The `view` entries above. A plugin never opens a dialog: programmatic calls never do |
+| A file of its own kind written to disk | `files` has three entries (new, open, save); fabrication and 3D exports have their own ask entries | One ask entry that writes a plugin's export through the person's Allow |
+| Settings and the network | Outside reach by design; the network is the host's, through the `url` Ask | Nothing: it stays so |
+| Data of its own that outlives a run | A run has its state and its record, nothing else | A small settings store per plugin, per person and per project, as two entries |
+| Acting when nobody started it | A run is its caller's; a resident run has no caller. `Principal::Plugin` is not built (`gate.rs:178-188`) | That principal, with its own grant in Settings |
+
+### 5.3 What a plugin can contribute
+
+A plugin's manifest lists what it adds (`contributes`). Each contribution is a run of the same `step` function, started by a different trigger, showing the same components in a different place.
+
+| Contribution | In the app | How it works | Missing in the app | Hours |
+|---|---|---|---|---|
+| A command | The palette and the menus, with a key the person can change | Choosing it starts a run; `start` names the command; the run shows items or just acts | The registry and the menus take commands at run time (they are fixed tables) | X1 |
+| A ribbon tool on the canvas | A tool of its workspace, with its options | A run that stays open while the tool is active. Its item holds the editor's own canvas: each press, drag and release reaches the plugin with the point and what is under it; the plugin's marks are a drawing over the design; a commit is a `call` | Input routing from the three editors to a run; drawing a plugin's marks over each canvas; a ribbon that takes tools at run time (a tool is named by a fixed text, `shell.rs:158`) | X4 |
+| A panel, a card, a Browser section | Beside the canvas; in the Browser | A place: an item names it. The item stays open and is replaced as the document changes | Places for plugin items in the sidebar and the Browser | X3 |
+| A check, findings in Issues | Rows in Issues that select their objects and can be waived | A run started by `changed`; it reads the design and reports findings through an entry | An entry for a plugin's findings, with codes under the plugin's id | X5 |
+| An importer, an exporter | File › Import, a dropped file, File › Export | A run with the file as its input (KiCad import is the first importer); an exporter writes through an ask entry | The signal by file extension (§1.2); the File menu's lists; the write entry | X6 |
+| A generator | The generator gallery | The ABI's `generate-part` capability, in the same bundle | Built; the bundle check must accept both capabilities in one plugin | X6 |
+| A chat plugin | The chat | This design's §1–§4 | Slices E1–E5 | — |
+| A resident plugin | Nothing by itself | A run started when a project opens, with a `listen` open; it wakes on signals and on `changed`, and costs nothing while it waits | The event stream; the plugin principal; starting and ending runs with the project | X2 |
+| Plugins calling plugins | — | `sub` runs another harness plugin as a child; a generator is called through `library.generate_part` like any entry | Slice K2 | — |
+
+**Interactive tools in wasmi.** A step with a small state takes 1.3–1.4 ms, measured, creating the instance included. Targets, not yet measured: a drag tells the plugin at most once a frame; the plugin's marks show one frame after the pointer (17 ms at 60 Hz); a tool keeps its state under about 4 KB, which is about 4 ms a step. Geometry that must follow the pointer inside the frame (push and shove) stays an app tool: a plugin tool asks the engine for previews with `call {dry_run}`, which costs a second frame. Slice X4 measures this first with a real tool before it builds the rest.
+
+**Settings of its own.** Two entries, `assist.plugin_settings_get` and `_set`, per person and per project, bounded and typed by a schema in the bundle; the Settings window lists them under the plugin's name (slice X6).
+
+### 5.4 One ABI
+
+- **One module shape.** The four exports of ABI 1, capabilities in one description, effect `none`, no imports. `step` for everything that runs; `generate-part` for generators.
+- **One way to act.** Every effect is a request the host carries out through `Surface::call`, under the app's grants and gates. A tool, a panel and a check have no path to the design that a chat plugin lacks.
+- **One UI.** Every place shows items of the app's components. A plugin never draws.
+- **One record.** A command, a tool session and a resident run are recorded and replayed like a chat run: events in, requests out, the same bytes. So a tool is tested without a window, and a check without a document.
+- **One approval.** By bundle hash, listing reach, needs and contributions.
+
+### 5.5 What the contract holds for this
+
+Version 1 builds the chat plugins. So that nothing of the contract is redone when the contributions are served, slice E0 already has, typed and tested:
+
+| In the contract | For |
+|---|---|
+| `contributes` in the manifest: kind, id, title, workspace, key, file extensions, signals | Every contribution; the app lists them as not yet available until their slice |
+| `start.via`: what started the run | Commands, tools, importers, exporters, checks, resident runs |
+| An item's `place`: `chat`, `window`, or a contributed place | Panels, Browser sections, tool options, the larger view |
+| Items that stay open: `waits: open`, the `input` event, replacing an item by its id, `close` | Panels and tools, and live tables in the chat |
+| `listen`, the `signal` event, and the rule that a run with only a listen open waits | Resident runs and checks |
+| `canvas` with `pointer` and a drawing over it; the handle `editor` for the editor's own canvas | Tools |
+| Layouts as a tree of components with ids on what answers | Every place |
+
+## 6. Tuning and testing
+
+- **Everything tunable is data in a harness:** prompts, policies, thresholds, schemas, examples, tool selection, condensing, candidate orders, the order of decisions. What every harness shares (maps, rule templates, item wording) is the bundle's `data/`. The host's texts and limits that are in code (the step brief, the nudges, page-view and reply limits) move into the harness in slice T3. No model name in code.
 - **An arm of a test** is (plugin bundle hash, harness hash, model id, the connection's declared capabilities), and every run record names it.
 - **The corpus:** `tests/plugin-corpus/<plugin>/<case>/` holds the inputs (public datasheets by URL and SHA-256, fetched to a folder outside the repository; or boards built in Rust), the **truth per decision** (`truth.json`: decision id pattern → value, tolerance, source) and the split (`train`, `dev`, `held`). Truth that can be confirmed easily comes from permissively licensed vendor data: STM32 open pin data (BSD-3-Clause) and Microchip device packs (Apache-2.0) give pins, functions and one family of exclusions per package; lands and directions need the drawing or a hand check.
 - **Scores per decision kind, not only per result:** right, wrong, asked the person, unverified, with requests, tokens and time. An accepted report is not a score.
+- **Token use per path.** The runner reports requests, tokens and time by the path a case took, where the plugin names paths. For part design: `reused` (target: no model request), `generator` and `from-scratch`. The generator path is the cheap one by design; the numbers are targets until the runner has measured them, and they are then in `results.json` beside the scores.
 - **Recordings and replay:** a run record replays with no model call and must reproduce every state hash (the spike's B). **Model answers are cached by request** (prompt, context hashes, schema, model): after a prompt or policy change, replaying a recorded run asks the model only for the requests that changed.
 - **Held-out sets:** the runner prints per-case detail for `train` and `dev` only; `held` gives totals. This is the lesson of 24 November: tuned on five small parts, worse on the module.
 - **Ablations** are harness variants: rule only, model only, both; the runner runs the matrix and prints one table per decision kind.
-- **The runner writes the result into the harness.** `plugin-bench run PLUGIN HARNESS --model ID` runs the corpus and writes `harnesses/<name>/results.json`: the model id and the connection's declared capabilities, the hash of the harness files and of the module, the corpus id with its case counts per split, per decision kind the counts above, the totals on `dev` and on `held`, median requests, tokens and time per case, and the date. That file is what the card and Settings show (§1.6). A check in CI holds that every shipped `results.json` names the hashes of the files beside it; a harness whose files changed is listed as "changed since it was measured", never as tuned. A person who writes their own harness runs the same command on their own model and gets their own results file; nothing is uploaded.
-- **Regression gate:** CI replays the recorded corpus without a model; a change that alters a recorded decision fails until it is recorded again with the reason. Live runs stay on demand: on a local model they cost nothing, on a hosted one they need a go and a budget.
+- **The runner writes the result into the harness.** `plugin-bench run PLUGIN HARNESS --model ID` runs the corpus and writes `harnesses/<name>/results.json`: the model id and the connection's declared capabilities, the hash of the harness files and of the module, the corpus id with its case counts per split, per decision kind the counts above, the totals on `dev` and on `held`, the medians per case and per path, and the date. That file is what the card and Settings show (§1.6). A check in CI holds that every shipped `results.json` names the hashes of the files beside it; a harness whose files changed is listed as "changed since it was measured", never as tuned. A person who writes their own harness runs the same command on their own model and gets their own results file; nothing is uploaded.
+- **Regression gate:** CI replays the recorded corpus without a model; a change that alters a recorded decision fails until it is recorded again with the reason. Live runs stay on demand: on a local model they need no budget, on a hosted one they need a go and a budget.
+- **Every run is a measurement.** Not only the bench: each run's record holds the tokens it spent (per model request, per decision and in all) and how each decision came out (the method that answered, the verifiers that passed or refused, what went to the person, what the person changed). That is the data for benchmarking and tuning a model on real work, kept with the person's records and never uploaded.
 
-## 6. Two plugins in full
+## 7. The plugins
 
-### 6.1 Part design (datasheet → a real part)
+### 7.1 Part design: how the library fills
 
-Today: three model steps (package plan, pinout document, review report), each a free conversation; a refused step is rewritten whole (`runner.rs:460`, at most three times); the model writes the review. What that loses is in §0.
+There is no hand-made starter library. A part is made by this plugin the first time someone needs it, published once, and found from then on.
 
 ```
-start → read → identity → package → package values → pin table
-      → functions → roles → rules → marking and orderables → review → done
-        (each arrow: decisions settle or go to the person; `changed` may reopen any)
+start
+  0  already made?  ── yes ──────────────────────────────────────────► use it; nothing is made
+        │ no
+  1  package: does a generator fit?                    (a symbolic rule)
+        ├─ yes ► the generator as a tool: values read off the drawing
+        │        ► footprint and 3D model, checked against the drawing
+        └─ no  ► from scratch: lands, outline and body from the drawing
+  2  step by step, each with its own decisions, methods and verifiers:
+        pins and their functions ► pin modes ► the pin-mode rule script ► the marking
+  3  checks ► review ► publish to the library, once
+  4  every later design and import finds it at step 0
 ```
 
-| Phase | Decisions | Methods, in order | Verifier |
+**0. Already made.** A rule, no model: the plugin searches the libraries for the part number (`library.search` over the project's library, the library folders and the online library; a catalog entry carries its manufacturer part number, `crates/editor-core/src/catalog.rs:497`). A hit is a published revision of a lineage, which is the part's identity. The run ends with "already in your library" and places or links it. For the package alone there is a second key: a generated package is identified by its generator and the hash of its parameters (`PartKey`, `crates/editor-core/src/library/generated.rs:401`), so a new part in a package that exists reuses the footprint and the body and starts at step 2.
+
+**1. Package.** The founder's words: "the plugin can use the generator like a tool to get the footprint and the 3d model without wasting a lot of tokens … if there is no generator it needs to figure out the part from scratch. that for example is a simple if/else symbolic rule".
+
+| | Decisions | Methods, in order | Verifier |
 |---|---|---|---|
-| Read | Which pages hold the pin table, drawing, land pattern, ordering table | Rule on the outline's headings; small model; person | The page holds what it should (numbers with units on a land page) |
+| Find the pages | Which pages hold the pin table, the drawing, the land pattern, the ordering table | Rule on the outline's headings; small model; person | The page holds what it should (numbers with units on a land page) |
 | Identity | Which variant and package the part number names | Rule: the number in the ordering table's text; model; person | The number is on the cited page |
-| Package | Generator and preset | Rule: preset alias or the vendor's package code; engine: presets by terminal count and pitch; model; person (options with previews) | The generator accepts; terminal count equals the pin table's |
-| Package values | One per parameter the drawing states: body, pitch, spans, lands | Vote: the page's text and the page image read separately; a range takes its middle (rule) | Generator rules; **generated lands against the land pattern's numbers**; body inside the drawing's limits |
-| Pin table | Each row: number, name, kind | Model per chunk of at most 40 rows; person | Count, complete numbering, each name on the cited page |
-| Functions | Per pin: functions, mux code and table, direction, signal, drive | Vendor data when a corpus source covers the chip; rule: type-code map; model per table chunk; vote on rows the rule cannot settle | Direction against the type code; code as printed; row counts |
-| Roles | Peripherals, roles, capacities | Rule: one pin per signal unless the table says otherwise | A second pin on one signal is refused (engine) |
-| Rules | Each restriction: strapping, debug, USB, reserved, exclusions | Model fills a rule template from the bundle's data, not free script; person for exclusions the text does not state | Compiles; passes a positive and a negative case; blocks no pair without a source |
-| Marking, orderables | Marking text; the orderable part numbers | Rule and model; marking is a judgement | On the cited page |
-| Review | — | The report is built from the ledger: each value already has its page, its method and its verifier | `library.review_check`, as today |
+| **Does a generator fit?** | Generator and preset, or none | Rule: the vendor's package code or a preset alias names one (`library.generators` lists families, presets and rules); engine: `library.match_generators` by terminal count, arrangement and pitch; person, as options with previews | The generator accepts the drawing's values under its own rules; its terminal count equals the pin table's |
+| *Generator fits* | One per parameter the drawing states: body, pitch, spans, lands | Preset values first; vote: the page's text and the page image read separately; a range takes its middle (rule) | `library.generate_part` makes component, symbol, package, footprint, binding and 3D model in one call. Then: **the generated lands against the numbers the land pattern states**; the body inside the drawing's limits |
+| *No generator* | Each land: position, size, shape; the outline; the body's envelope and its kind | Model per drawing view, as typed rows; vote on each number; arithmetic from stated spans and pitches (rule) | Land count equals the terminals; rows are evenly pitched and symmetric where the drawing says so; lands lie inside the courtyard the drawing gives; `library.footprint_from_pads` and the package's own checks accept; `library.body_fit` |
 
-- **What the person gets:** the ledger sorted by need: with you, unverified, low agreement. Confirming a row there is today's pin review.
+The generator path costs a handful of typed requests: the parameters. The other path authors every land and is the expensive one; it is also the list of packages a generator should be written for next, which the runner reports (§6).
+
+**2. Step by step.** A generator makes the package. It does not make the pin functions, the pin modes or the rule script; those are the work of this step, whichever path the package took.
+
+| | Decisions | Methods, in order | Verifier |
+|---|---|---|---|
+| Pins and their functions | Each row: number, name, kind. Per pin: its functions, each with mux code and table, direction, signal, drive; the peripherals and roles they take | Vendor data when a corpus source covers the chip; model per table chunk of at most 40 rows; rule: the type-code map gives directions; vote on rows the rule cannot settle; person | Count and complete numbering against the package's terminals; each name and code on the cited page as printed; direction against the type code; a second pin on a single-signal role is refused (engine) |
+| Pin modes | Per pin: which function is active in which mode of the device, and its default; a pin tied off in one mode | Rule: the table's default column and reset state; model for modes the text describes; person | Each default is one of the pin's functions; the defaults together break no rule (`library.pinout_preview` evaluates every rule with the defaults) |
+| The pin-mode rule script | Each restriction: strapping, debug, USB, reserved pins, functions that exclude each other | Model fills a rule template from the bundle's data, not free script; person for exclusions the text does not state | It compiles against the rule contract (`library.pinout_schema`'s `rule_api`); `functions::explain_rules` gives each rule's own verdict on a made positive and a made negative case; no rule fires with nothing selected; a sweep finds pairs a rule blocks without a source |
+| The marking | The marking's text, or an SVG the person gives; where it goes | Rule: the datasheet's marking table; model; person. Never a vendor's logo | The text is on the cited page; it fits the surface (`library.marking_surfaces`) |
+
+**3. Checks, review, publish.** `component.check_drafts` on the drafts; the review report is built from the ledger, where each value already has its page, its method and its verifier, and `library.review_check` holds it against the drafts. The person checks what the ledger lists first (with you, unverified, low agreement) and publishes. Publishing is the person's (`library.publish`, an ask), with the manufacturer part number on the part, so step 0 finds it.
+
+**4. Reuse.** The next design, the next import and the next person with that library get the part from step 0. It is not made again.
+
 - **Loops that are the plugin's own:** ask again with the verifier's refusal, split a table chunk that failed, re-read a page as an image, fall back to the person, per the policy.
-- **Per model:** the harness decides how much one request carries. For a small local model: typed answers per chunk of at most 40 rows, votes, more handed to the person. For a large one: a whole phase in one request with read tools. The module and the verifiers are the same.
+- **Per model:** the harness decides how much one request carries. For a small local model: typed answers per chunk of at most 40 rows, votes, more handed to the person. For a large one: a whole step in one request with read tools. The module and the verifiers are the same.
 
-### 6.2 KiCad import
+### 7.2 KiCad import
 
-The founder's rules, as the plugin's contract: it is never a direct import and has no menu item; it always works with a model; parts are real parts, generated like any other, never import-only; a footprint's copper is identical to the source; pins are typed with their functions, and a 3D body is required; the schematic wins and a mismatch is a finding; clean room, so only the format documentation and the person's own files; the translator is a building block.
+The plugin's rules: the import always works with a model and ships its tuned harnesses; it is offered when a KiCad project is dropped or attached, and nowhere as a direct import; parts are real parts, made by the part plugin's rules, never import-only; a footprint's copper is identical to the source; pins are typed with their functions, and a 3D body is required; the schematic wins and a mismatch is a finding; clean room, so only the format documentation and the person's own files.
 
-**First the translator becomes entries** (it is one call that builds a whole project today, `kicad_import.rs:86`, and decides the generator inside, `models.rs:244`):
+**The translator becomes entries** (it is one call that builds a whole project, `kicad_import.rs:86`, and decides the generator inside, `models.rs:244`):
 
 | Entry | Does |
 |---|---|
 | `kicad.read {source}` | Reads the files once. The source is what the person dropped or picked on the card, attached as datasheets are: the plugin gets a handle, never a path. Answers a handle and tables: sheets, symbols, footprints, the distinct parts with their uses, nets, rules, what it did not understand |
-| `library.match_generators {lands, prefix?, part_number?}` | The presets and generators whose package these lands are, each with why it fits or not (today's `presets.rs`) |
+| `library.match_generators {lands?, terminals?, pitch?, package?, part_number?}` | The presets and generators that make this package, each with why it fits or not. The part plugin's rule of step 1 calls the same entry |
 | `kicad.compare_copper {part, source}` | The generated footprint's copper against the source pads: identical, or what differs |
 | `kicad.build {source, parts, options}` | Builds the project from the tables with the chosen parts: board, copper, schematic, rules |
 
 ```
 start → read → inventory → parts (a group of decisions, children for the hard ones)
-      → datasheets (one card) → build → findings → result
+      → datasheets (one item) → build → findings → result
 ```
 
 | Step | Without asking | Asked once for many | Per part |
 |---|---|---|---|
-| Inventory | Group 61 footprints into distinct parts by footprint, value, part number and symbol | — | — |
-| Generator per part | Exactly one preset fits the lands and the copper compares identical; chip passives by lands, value and designator prefix | One row group: "31 footprints, 3 parts: chip passives" with Accept | Several presets fit: the options card. None fits: a child run of part design from the datasheet, still held to the copper comparison |
-| Pins | Symbol pin names and KiCad's pin types through a map in the bundle's data; pad to pin by number | — | Functions and modes from the datasheet in the child run; without one the pins are typed but `unverified` |
+| Inventory | Group the footprints into distinct parts by footprint, value, part number and symbol | — | — |
+| Already made | A part number found in the libraries: that part, with its copper compared | — | Its copper differs from the file: a finding, and the person chooses |
+| Generator per part | Exactly one preset fits the lands and the copper compares identical; chip passives by lands, value and designator prefix | One row group: "31 footprints, 3 parts: chip passives" with Accept | Several presets fit: the options item. None fits: a child run of part design from the datasheet, on its from-scratch path, still held to the copper comparison |
+| Pins | Symbol pin names and KiCad's pin types through a map in the bundle's data; pad to pin by number | — | Functions, modes and rules from the datasheet in the child run; without one the pins are typed but `unverified` |
 | 3D | The matched generator's part file | — | No generator: the part is listed as open ("needs a body"), and publishing it is blocked; it is still a real part made by the same commands |
-| Datasheets | Files already in the project folder | One card for all parts that lack one: drop PDFs, or allow fetching the links in the files' fields (one web Ask) | — |
+| Datasheets | Files already in the project folder | One item for all parts that lack one: drop PDFs, or allow fetching the links in the files' fields (one web Ask) | — |
 | Build | Board, copper, schematic, rules, fills recomputed | The fab profile | — |
-| Findings | Schematic and board differ; a part number that contradicts its footprint (`Outcome.contradiction`): listed, never corrected | One card to acknowledge | — |
+| Findings | Schematic and board differ; a part number that contradicts its footprint: listed, never corrected | One item to acknowledge | — |
 
-- **A board with 60 parts in minutes of a person's time:** typically about half the footprints are passives (one card), a fifth are connectors and mechanical parts matched by lands (no card), and about ten are ICs. The person answers the passives card, the datasheets card and the findings card. The ICs' pin reviews are open decisions on real parts and do not block the board; they block publishing those parts.
-- **Per model:** the child runs are part design on the same model, so its harness decides: a small local model reads datasheets in chunks with votes and hands more rows to the person; a large one takes a part's datasheet in one request with read tools.
-- **What its model requests hold:** as this plugin is written, part numbers, pin names and datasheet pages. It makes no request with the board or the schematic in it. That is the plugin's own design; what a run may read at all is the app's matter (§7).
+- **A board with 60 parts in minutes of a person's time:** typically about half the footprints are passives (one item), a fifth are connectors and mechanical parts matched by lands (no item), and about ten are ICs. The person answers the passives item, the datasheets item and the findings item. The ICs' pin reviews are open decisions on real parts and do not block the board; they block publishing those parts.
+- **Every import fills the library:** a part made in a child run is published like any other and is found at step 0 by the next import.
+- **Per model:** the child runs are part design on the same model, so its harness decides.
+- **What its model requests hold:** as this plugin is written, part numbers, pin names and datasheet pages. It makes no request with the board or the schematic in it. That is the plugin's own design; what a run may read at all is the app's matter (§8).
 
-### 6.3 Three later plugins, to check that the shape is general
+### 7.3 Three later plugins, to check that the shape is general
 
-- **Layout-block recipe** (place and route a known sub-circuit, such as a regulator with its capacitors). Decisions: which recipe fits the parts, the anchor and orientation, each constraint value. Methods: rule on the netlist pattern, solver for placement inside the block, router for the copper, verifier DRC on the block. Items: options with 2D previews of candidates, a diff. Needs rehearsal on forks, which is why forks come with board work.
-- **Floorplan and placement.** Decisions: areas per function, corridors, the side and edge of connectors, then positions. Methods: the model proposes intent as constraints, a placer entry solves them, the person adjusts areas in a preview. The plugin is the loop between proposal, solver refusal ("cannot meet near(C1, U1) by 0.4 mm") and revision. It fits the step model; the placer is the missing engine entry, not a plugin matter.
-- **Review of a design.** Decisions are findings: each a claim with evidence (a net, a pin, a datasheet page) and a verdict. Methods: ERC and DRC first, rules from part data (a pin's limits against the net's supply), then a model on what rules cannot say. Item: a table of findings with excerpts. Read-only, so `reach` is read and nothing is written but Issues notes.
+- **Layout-block recipe** (place and route a known sub-circuit, such as a regulator with its capacitors). Decisions: which recipe fits the parts, the anchor and orientation, each constraint value. Methods: rule on the netlist pattern, solver for placement inside the block, router for the copper, verifier DRC on the block. Items: options with 2D previews of candidates, a diff. Needs rehearsal on forks.
+- **Floorplan and placement.** Decisions: areas per function, corridors, the side and edge of connectors, then positions. Methods: the model proposes intent as constraints, a placer entry solves them, the person adjusts areas on a canvas. The plugin is the loop between proposal, solver refusal ("cannot meet near(C1, U1) by 0.4 mm") and revision. The placer is the missing engine entry, not a plugin matter.
+- **Review of a design.** Decisions are findings: each a claim with evidence (a net, a pin, a datasheet page) and a verdict. Methods: ERC and DRC first, rules from part data (a pin's limits against the net's supply), then a model on what rules cannot say. Item: a table of findings with excerpts. Read-only, so `reach` is read and nothing is written but Issues notes. With a `check` contribution the same plugin keeps its findings in Issues as the design changes.
 
-## 7. Security and privacy
+## 8. Security and privacy
 
 - **The module can do nothing by itself.** It has no imports; a plugin whose capabilities are all effect `none` is refused if it imports anything (`lib.rs:536`). No files, no paths, no network, no keys, no clock. It names entries and handles; the host decides.
-- **Access is decided by the app, never by a plugin.** A plugin declares nothing about what data it may see or send. Everything it reaches goes through the app's own tools and API: each call is one `Surface::call` as the caller's principal, where the app's grant, reach and gates decide, exactly as for the chat. The manifest's `reach`, a workflow field today, can only narrow the caller's grant. Ask stays Ask, publishing stays the person's, and a refusal comes back to the plugin as an event.
-- **What a model receives** is what the run's calls returned under that grant, plus the files the person attached. That is decided today by three things: the reach profile (`library/assist/reach/chat.json`, `datasheet-part.json`: the modules and classes a run may use), the person's permissions per kind of action in Settings › AI (edits, files, publishing, moving the view), and the workflow's `reach`. Nothing in the app today tells a hosted model from one on this computer when it comes to reading: the connection's address only decides whether a key may be sent and which starting values apply (`crates/assist/src/model/endpoint.rs:51`, `settings.rs:287`). If a hosted model should ever get less than a local one, the app would need that rule at its own API, for instance a read permission per connection in Settings › AI that the gate applies to runs on that connection. That is question C in §9, for later; it is no plugin's declaration.
-- **Prompt injection from datasheets and imported files.** Their content reaches a model only as data blocks marked untrusted, as today. Three things make an injected instruction harmless: a typed-answer request has no tools, so the model can only fill a schema; where a request has tools they are the read entries the harness lists; and what happens next is decided by the plugin's code and the verifiers, never by the model's wording. Text from a file never becomes an entry name or an unchecked parameter.
+- **Access is decided by the app, never by a plugin.** A plugin declares nothing about what data it may see or send. Everything it reaches goes through the app's own API: each call is one `Surface::call` as the caller's principal, where the app's grant, reach and gates decide, exactly as for the chat. The manifest's `reach` can only narrow the caller's grant. Ask stays Ask, publishing stays the person's, and a refusal comes back to the plugin as an event. This holds for every contribution: a tool or a panel has no other door.
+- **Nothing of a plugin runs in the window.** It shows layouts of the app's components and typed drawings, both data, both checked before they are drawn (§4.2).
+- **What a model receives** is what the run's calls returned under that grant, plus the files the person attached. Three things decide it: the reach profile (`library/assist/reach/chat.json`, `datasheet-part.json`: the modules and classes a run may use), the person's permissions per kind of action in Settings › AI (edits, files, publishing, moving the view), and the plugin's `reach`. The app makes no difference between a hosted model and one on this computer when it comes to reading: the connection's address only decides whether a key may be sent and which starting values apply (`crates/assist/src/model/endpoint.rs:51`, `settings.rs:287`). A rule for that would belong at the app's own API (§10, later).
+- **Prompt injection from datasheets and imported files.** Their content reaches a model only as data blocks marked untrusted. Three things make an injected instruction harmless: a typed-answer request has no tools, so the model can only fill a schema; where a request has tools they are the read entries the harness lists; and what happens next is decided by the plugin's code and the verifiers, never by the model's wording. Text from a file never becomes an entry name or an unchecked parameter.
 - **The network** is reached by the host alone, through the `url` Ask.
-- **Approval** is by bundle hash, as generators'; a changed bundle asks again with what changed.
+- **Approval** is by bundle hash, as generators'; a changed bundle asks again with what changed, and the approval lists the contributions.
 - **Records** hold model replies and events, so they are the person's private data: kept in their own folders, never in a repository.
 - **Bounds:** fuel, memory, sizes and the repeat-state guard are deterministic. There is no wall limit.
 
-## 8. Slices
+## 9. Slices
 
-Contract first, then two or three agents in parallel. Each slice ends with its test. Hours are estimates except where marked measured.
+Contract first, then two or three agents in parallel. Each slice ends with its test. Hours are estimates except where marked.
 
 | # | Slice | Delivers | Test | Hours | Needs |
 |---|---|---|---|---|---|
-| **E0** | Contract | `docs/decision-engine.md` (the contract), the wire types for `step` in the ABI crate (events, requests, the state envelope, limits for the capability), the manifest's plugin fields with its harnesses, `harness.json`, `policies.json` and `results.json`, the item primitives' schema, the decision and policy schemas, the run record | Types build for wasm32 without `std`; schemas pinned; the spike's module, moved onto the contract types, passes its ten scenarios | 6–8 (built, 25 November) | — |
-| **E1** | Host loop | Drives `step` on the existing host (the description check no longer demands `generate-part`); calls through the `Desk`; model requests on the existing backends, typed and with tools; the harness chosen by model id; state saved every step; cancel, resume, the repeat-state guard | The spike's scenarios as product tests on scripted backends; a killed process resumes; a recording replays to the same state hashes | 10–14 | E0 |
-| **E2** | `steps` module | The five step kinds as a shipped module; both workflows run on it, in the chat and through `design-part` as today; the Rust step interpreter deleted | Today's `workflow_run` and `body_run` tests unchanged; on a scripted run the requests sent to the model are byte-equal before and after | 6–9 | E0, E1 |
-| **E3** | Items | `table`, `options`, `excerpt`, `ledger`, `progress` in `crates/ui` with keys and accessible names; the adapter; text forms | Accessibility-harness flows: edit a cell by keyboard and answer; both themes | 10–14 | E0 |
-| **V1** | First visible: lands against the drawing | The datasheet workflow's plugin compares the generated lands with the stated values and shows the mismatch card with the excerpt; entry `library.compare_lands` | A scripted run with a wrong pad size shows the card, Apply fixes the draft, the review cites the value | 20–26 in all: E0 (6–8), a minimal E1 without resume or groups (6–8), the `excerpt` and value item (5–6), the entry and the plugin logic (4–5) | — |
-| **P1** | Part design: pin table | Chunked typed answers, count and citation verifiers, the pins table item | Scripted and recorded: a row on the wrong page is caught | 6–9 | E1, E3 |
-| **P2** | Part design: functions and roles | Type-code map as data, direction verifier, role-capacity verifier, votes | The 24 November wrong-direction and capacity cases, from their recordings, are caught | 8–12 | P1 |
-| **P3** | Part design: rules | Rule templates as data, cases, the over-blocking sweep, the rules item | The always-on warning and the 168 blocked pairs are caught | 6–9 | P2 |
-| **P4** | Part design: review from the ledger | The report generated from decisions; the model's report step removed | `library.review_check` accepts; no value without a decision | 4–6 | P1 |
-| **K0** | Translator as entries | `kicad.read`, `library.match_generators`, `kicad.compare_copper`, `kicad.build`; the menu item and the direct import on a dropped KiCad file removed | The crate's tests through the entries; boards built in Rust | 12–18 | — (parallel to E) |
-| **K1** | KiCad import plugin | Inventory, group decisions, the three cards, findings, result; drop of a KiCad file offers it | A 60-part board built in Rust, on a scripted model: at most three cards before the build; the open decisions listed | 12–16 | K0, E1, E3 |
+| **E0** | Contract | `docs/decision-engine.md`, the wire types for `step` in the ABI crate, the manifest's plugin fields with harnesses and contributions, `harness.json`, `policies.json` and `results.json`, the item layouts and drawings, the run record | Types build for wasm32 without `std`; the spike's module on the contract types passes its ten scenarios | Built | — |
+| **E1** | Host loop | Drives `step` on the existing host (the description check accepts a plugin that offers only `step`); calls through the `Desk`; model requests on the existing backends, typed and with tools; the harness chosen by model id, with the fallback, the generic default and the warning; state saved every step; cancel, resume, the repeat-state guard | The spike's scenarios as product tests on scripted backends; a killed process resumes; a recording replays to the same state hashes; a model no harness lists runs with the warning | 10–14 | E0 |
+| **E2** | `steps` module | The five step kinds as a shipped module; both workflows run on it, in the chat and through `design-part`; the Rust step interpreter deleted | The `workflow_run` and `body_run` tests unchanged; on a scripted run the requests sent to the model are byte-equal before and after | 6–9 | E0, E1 |
+| **E3** | Components | The containers, `text`, `fields`, `table`, `options`, `excerpt`, `ledger`, `progress`, `button` in `crates/ui` with keys and accessible names; items that wait once and items that stay open; the text forms | Accessibility-harness flows: edit a cell by keyboard and answer; a nested layout in both themes | 14–20 | E0 |
+| **E4** | Block, window, history | The run as one block that folds to its summary and opens to every step; every item as a larger window and back, with `large`; items drawn again from the record, read-only with the reason | A scripted run: the block folds and opens; an item answered in the window is answered in the chat; a finished run's items redraw from its record alone | 10–14 | E1, E3 |
+| **E5** | Views | `preview2d`, `preview3d`, `canvas` with picking and a drawing over it, `pinmap`, `diff`, `chart`, `drawing`, `image` | Each in an item on a scripted run; a pick on the canvas answers the object | 14–20 | E3 |
+| **V1** | First visible: lands against the drawing | The datasheet workflow's plugin compares the generated lands with the stated values and shows the mismatch item with the excerpt; entry `library.compare_lands` | A scripted run with a wrong pad size shows the item, Apply fixes the draft, the review cites the value | 15–19 from here: a minimal E1 without resume or groups (6–8), the `excerpt` and value item (5–6), the entry and the plugin logic (4–5) | E0 |
+| **P1** | Part design: already made, and the package | The library lookup; the generator rule with `library.match_generators`; the generator as a tool with its values from the drawing; lands and body against the drawing; the from-scratch path | Scripted and recorded: a part in the library ends at step 0 with no model request; a wrong pad size is caught; a package no generator fits is authored and passes its checks | 10–14 | E1, E3 |
+| **P2** | Part design: pins and functions | Chunked typed answers; count, citation, direction and role-capacity verifiers; the type-code map as data; votes; the pins item | The 24 November wrong-direction and capacity cases, from their recordings, are caught; a row on the wrong page is caught | 10–14 | P1 |
+| **P3** | Part design: pin modes | Modes and defaults as decisions, verified against the rules | A default that breaks a rule is caught | 5–8 | P2 |
+| **P4** | Part design: the rule script | Rule templates as data, made cases through `functions::explain_rules`, the over-blocking sweep, the rules item | The always-on warning and the 168 blocked pairs are caught | 6–9 | P3 |
+| **P5** | Part design: the marking | Text from the marking table or the person's SVG, on a surface | A marking not on its cited page is caught | 4–6 | P1 |
+| **P6** | Part design: checks, review, publish | The report generated from the ledger; the model's report step removed; publishing with the part number so the lookup finds it | `library.review_check` accepts; no value without a decision; a second run on the same part number ends at step 0 | 5–8 | P2 |
+| **K0** | Translator as entries | `kicad.read`, `library.match_generators`, `kicad.compare_copper`, `kicad.build` | The crate's tests through the entries; boards built in Rust | 10–15 | — (parallel to E) |
+| **K1** | KiCad import plugin | Inventory, the library lookup, group decisions, the three items, findings, result; a dropped KiCad project offers it | A 60-part board built in Rust, on a scripted model: at most three items before the build; the open decisions listed | 12–16 | K0, E1, E3 |
 | **K2** | Children in parallel | `sub` runs of part design from the import, the parts table filling as they end | Two children, one failing, the parent ends partial with both ledgers | 6–8 | K1, P1 |
-| **T1** | Bench and corpus | The runner over a corpus with truth per decision, the model-answer cache, held-out handling, the per-kind table, `results.json` written into the harness | A recorded corpus replays without a model; a changed prompt asks only the changed requests; the results name the harness files' hash | 10–14 | E1 |
+| **T1** | Bench and corpus | The runner over a corpus with truth per decision, the model-answer cache, held-out handling, the per-kind and per-path tables, `results.json` written into the harness | A recorded corpus replays without a model; a changed prompt asks only the changed requests; the results name the harness files' hash | 10–14 | E1 |
 | **T2** | Truth from vendor data | STM32 pin data into `truth.json` for a first family | 20 packages' pins and functions as truth; licence recorded | 8–12 | T1 |
-| **T3** | Harness per model | A person's own harness folder; the fallback and its warning; the tuned line on the card, the `/` row and Settings › AI; "changed since it was measured"; the step brief, nudges and limits as harness data | A harness changes a policy with no build; a model without a harness gets the fallback and the warning, or is refused where the plugin names none; an edited prompt loses "tuned"; `grep` finds no model-visible text in the listed files | 8–11 | E1 |
+| **T3** | Harness per model | A person's own harness folder; the tuned line on the card, the `/` row and Settings › AI; "changed since it was measured"; the step brief, nudges and limits as harness data | A harness changes a policy with no build; an edited prompt loses "tuned"; `grep` finds no model-visible text in the listed files | 8–11 | E1 |
 | **M1** | MCP | `assist.run_start`, `assist.run_answer`, text forms of items | A scripted client completes part design answering model requests itself | 8–10 | E1, E3 |
 
-Order: E0; then E1, E3 and K0 in parallel; V1 falls out of the first three as soon as a minimal E1 and one item exist; then E2, P1–P4 and K1 by two or three agents; T1–T3 beside them. Live model runs for tuning need your go and a budget; the local models cost nothing.
+Version 1 is about 155–220 hours, in four milestones. Each ends with a demonstration in the app.
 
-## 9. Founder decisions
+| Milestone | Slices | Shows |
+|---|---|---|
+| M1 Plugins run in the app | E1, E2, E3, V1 | The two shipped workflows running as plugins; the land-pattern mismatch item |
+| M2 The part plugin | E4, E5, P1–P6, T1 | A part made from a datasheet on both package paths, in one block of the chat, with its measured results. The alpha waits for this |
+| M3 KiCad import | K0 (in parallel from the start), K1, K2 | A KiCad project imported with real parts |
+| M4 Tuning and MCP | T2, T3, M1 | A person's own harness; the same run from an MCP client |
+
+Three agents work beside each other: one on the host (E1, E2, E4, T1), one on the components (E3, E5), one on engine entries (K0, then the verifier entries). Live model runs on a hosted model need your go and a budget; runs on the local models need none.
+
+**After version 1: the app's side of the extensions** (§5). The contract needs no change for them.
+
+| # | Slice | Delivers | Hours |
+|---|---|---|---|
+| **X1** | Commands | The registry, the palette, the menus and the keymap take a plugin's commands at run time; a command starts a run | 6–9 |
+| **X2** | Signals and resident runs | The event stream from the session to runs (`listen`, `signal`); the plugin principal with its grant in Settings; runs that start and end with a project | 12–18 |
+| **X3** | Places | Panels and cards beside the canvas and Browser sections that draw plugin items | 10–14 |
+| **X4** | Tools on the canvas | The ribbon takes tools at run time; pointer routing from the three editors; a plugin's drawing over each canvas; Esc and undo as for the app's tools. First a measurement with one real tool | 16–24 |
+| **X5** | Checks | The entry for a plugin's findings; Issues rows with the plugin's codes, selection and waiving | 8–12 |
+| **X6** | Importers, exporters, generators, settings | The File menu's lists; the export write entry; one bundle with `step` and `generate-part`; the plugin settings store and its place in Settings | 8–12 |
+
+About 60–89 hours. X1 and X3 are independent of the rest; X5 and resident runs need X2; X4 needs X3.
+
+## 10. Founder decisions
 
 ### Decided, 25 November 2026
 
-1. **All workflows are plugins** ("yes, all workflows are plugins"). A workflow folder is a plugin; one without a module of its own runs on the shipped `steps` module (§1.5).
+1. **All workflows are plugins.** "yes, all workflows are plugins". One without a module of its own runs on the shipped `steps` module (§1.5).
 2. **The step function is the execution model** (§2).
-3. **A run writes to the live document, in named undo steps,** with Undo run on the result card (§2.6).
-4. **A plugin is a full harness for a skill-like task, tuned per model.** "they should be full harness implementation for something like a skill. but it is not just a skill but a harness tuned per model (so plugins need to specify for which models they have optimized harnesses), and these harnesses introduce symbolic AI to make it robust". KiCad import "always needs an LLM model and we should provide the tuned harness with the plugin" (§1.1, §1.6, §6.2).
-5. **What an unverified answer may do is a plugin's own matter,** not the plugin system's (§3.3).
-6. **A plugin decides nothing about access.** "the plugin uses tools and api from the app itself. there the decisions are made what it can access!" (§7).
+3. **A run writes to the live document, in named undo steps,** with Undo run on the result (§2.5).
+4. **A plugin is a full harness for a task, tuned per model.** "they should be full harness implementation for something like a skill. but it is not just a skill but a harness tuned per model (so plugins need to specify for which models they have optimized harnesses), and these harnesses introduce symbolic AI to make it robust" (§1.1, §1.6).
+5. **A model without a tuned harness:** "offer it with a warning" (§1.6).
+6. **What an unverified answer may do is a plugin's own matter,** not the plugin system's (§3.3).
+7. **A plugin decides nothing about access.** "the plugin uses tools and api from the app itself. there the decisions are made what it can access!" (§8).
+8. **What a plugin shows.** "the plugins can introduce any UI element into the chat it wants. maybe even pop these up for a larger view. and they stay in the chat history. segments in the history that run in a plugin is handled like a subagent, and visually are a block until the plugin run is done" (§4).
+9. **Plugins extend the app.** "i want the wasm plugins to be able to be much less narrow. they could add new functionality to the application also (since UI can be used as well)" (§5).
+10. **The part plugin.** "the plugin can use the generator like a tool to get the footprint and the 3d model without wasting a lot of tokens, then supplies the pin-functions, modes and the SVG or text for the marking. this can then be added to the library. and does not need to be done again … if there is no generator it needs to figure out the part from scratch. that for example is a simple if/else symbolic rule". And: "the generator does not generate the pin assignments (pin functions) and pin modes. and the script for pin mode rules. that still has to come in the step-by-step part creation" (§7.1).
+11. **KiCad import is a plugin.** It "always needs an LLM model and we should provide the tuned harness with the plugin". There is no menu item and no command: "kicad on the command line: yes, remove it too" (§7.2).
+
+### Decided, 26 November 2026
+
+12. **A plugin composes the app's components and typed drawings, and nothing else.** No plugin-drawn pixels (§4.2).
+13. **Every run records its tokens and how its decisions came out,** for benchmarking and tuning. Runs on local models need no budget; runs on a hosted model need a go and a budget (§6).
+14. **The alpha waits for the part plugin** (milestone M2, §9). KiCad's translator entries (K0) are built in parallel from the start.
 
 ### Open
 
-**A. A model the plugin is not tuned for.** A plugin ships harnesses for the models it was measured on. A person may have another model: a local one we never ran, or a new hosted one. Today any model runs any workflow on the one default profile, which is how Flash Next finished 0 of 15 small parts where its own harness finishes 14 of 15. Options: (a) refuse: the plugin runs only on its tuned models; safe, but a new model is locked out until someone tunes for it; (b) the plugin names a fallback harness, the card warns plainly, the run goes on, and the result card repeats the warning; a plugin that names no fallback refuses; (c) run on any harness without saying anything, as today. *Recommendation: (b).* The symbolic checks hold on any model, and the harness tuned for Flash Next took the 27B model from 0 of 3 to 9 of 15, so a fallback is useful and the warning is honest (§1.6).
+**Later, not needed for version 1: what a hosted model may read.** A run may read whatever its grant allows, and the app makes no difference between a model on this computer and a hosted one (§8). Part design and KiCad import put only datasheet pages and part-level data into model requests, but that is how they are written, not something the app enforces. If the app should enforce it, the rule belongs at the app's own API: for instance a read permission per connection in Settings › AI, off for the board and the schematic on hosted connections until the person allows it. Say when you want it designed.
 
-**B. The `sparksmith import-kicad` command.** It runs the translator directly, with no model, and makes placeholder parts where no preset fits, which is the direct import you ruled out for the menu. The menu item and the direct import on a dropped file go with slice K0. Options for the command: (a) it goes with them; scripts and tests reach the translator through its entries; (b) it stays for scripts as it is. With (b) the direct import and its placeholder parts stay reachable. *Recommendation: (a).*
+## 11. Not in version 1
 
-**C. For later, not needed for version 1: what a hosted model may read.** Today a run may read whatever its grant allows, and the app makes no difference between a model on this computer and a hosted one (§7). Part design and KiCad import, as written, put only datasheet pages and part-level data into model requests, but that is how they are written, not something the app enforces. If the app should enforce it, the rule belongs in the app's own API: for instance a read permission per connection in Settings › AI. Options: (a) leave it as today; (b) add that permission, off for the board and the schematic on hosted connections until the person allows it. No recommendation is needed now; say when you want it designed.
-
-## 10. Not in version 1
-
+- The app's side of the extensions: slices X1–X6 (§9). The contract has their types.
 - Plugins that arrive with a project file.
 - Rehearsing candidates on forks (`call {on: fork}`); it comes with the first board plugin.
 - A run on more than one model (a small one first, a larger one for what it cannot settle).
 - Learning from a person's corrections: turning a changed answer into a test case or a tuning signal.
-- Plugins that stay resident, panels outside the chat, primitives defined by a plugin.
+- Components defined by a plugin, or a plugin-drawn surface (§4.2).
+- A conversation that outlives its project window; the run blocks are ready for it (§4.4).
 - A store or sharing of third-party plugins.
 - Model requests answered through MCP sampling.
 - Fine-tuning. The corpus and the per-decision scores are what it would need first.
 
 ## Appendix: the spike
 
-`spikes/decision-engine/` is its own small workspace, so no workspace member, gate or lock file of the product changed. `module/` is the plugin, written on the contract's wire types (`sparksmith_generator_abi::step`, [the contract](../decision-engine.md)): a toy part design that reads two pages as a parallel group, asks the model for a pin table, checks it with a rule of its own and an engine check, asks again with the refusal while the harness's policy allows, hands it to the person when not, lets the person choose the generator, records its settled decisions in the host's ledger, names an undo step and makes the part. `host/` drives it on `sparksmith_generators::WasmiRuntime` with `Limits::DEFAULT`, through `Loaded::generate_raw`, with the ABI's own `Invoke` envelope (`step::invoke`), and holds every output to `Output::check`.
+`spikes/decision-engine/` is its own small workspace, so no workspace member, gate or lock file of the product changes. `module/` is the plugin, written on the contract's wire types (`sparksmith_generator_abi::step`, [the contract](../decision-engine.md)): a toy part design that reads two pages as a parallel group, asks the model for a pin table, checks it with a rule of its own and an engine check, asks again with the refusal while the harness's policy allows, hands it to the person when not, lets the person choose the generator, records its settled decisions in the host's ledger, names an undo step and makes the part. `host/` drives it on `sparksmith_generators::WasmiRuntime` with `Limits::DEFAULT`, through `Loaded::generate_raw`, with the ABI's own `Invoke` envelope (`step::invoke`), and holds every output to `Output::check`.
 
-Built and run on 25 November 2026 on the shared build machine (under load, so the times are a range; fuel is exact). Module: 287 897 bytes, no imports, no float instruction (it loads under the host's strict configuration), loaded and compiled in 7–10 ms.
+Measured on 25 November 2026 on the shared build machine (under load, so the times are a range; fuel is exact). The module has no imports and no float instruction (it loads under the host's strict configuration), and loads and compiles in 7–10 ms.
 
 | Scenario | Checks | Result |
 |---|---|---|
@@ -608,6 +823,6 @@ Built and run on 25 November 2026 on the shared build machine (under load, so th
 | 16.6 KB | 43.6–56.9 M | 10.6–11.4 ms | 1.31 MiB |
 | 22.6 KB | 59.1–77.5 M (15 % of the bound) | 13.8–14.7 ms | 1.38 MiB |
 
-The bound is 500 M fuel and 32 MiB. The time includes creating the instance, which every step does. The spike's first version (commit `1d0b784c`, on its own wire types and without the contract's caps) carried a state up to 57 KB: 31–40 ms and 139–140 M fuel a step, and the host refused a request past its 64 KiB.
+The bound is 500 M fuel and 32 MiB. The time includes creating the instance, which every step does.
 
-**What the spike did not test:** a real model or surface; harness selection; `want` views of real replies; `data`, `sub`, items and the `changed` event (the toy answers the last two by doing nothing); a state near the cap made of many small records instead of one ballast string, which will cost more per kilobyte, so slice E1 should repeat the measurement with a real plugin; the same run under the wasm32 build of the host.
+**What the spike does not test:** a real model or surface; harness selection; `want` views of real replies; `data`, `sub`, items, open items, signals and the `changed` event (the toy answers these by doing nothing); a state near the cap made of many small records instead of one ballast string, which will cost more per kilobyte, so slice E1 repeats the measurement with a real plugin; the same run under the wasm32 build of the host.

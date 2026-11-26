@@ -1,7 +1,7 @@
 //! What makes a workflow folder a harness plugin (`docs/decision-engine.md`):
 //! the manifest's plugin fields ([`ModuleRef`], [`DecisionKind`], the
-//! harness list and its fallback, on [`super::Workflow`]) and the files of
-//! a harness: `harness.json` ([`HarnessFile`]), `policies.json`
+//! harness list and its fallback, and what it contributes to the app
+//! ([`Contribution`]), on [`super::Workflow`]) and the files of a harness: `harness.json` ([`HarnessFile`]), `policies.json`
 //! ([`Policies`]) and `results.json` ([`Results`]).
 //!
 //! ```text
@@ -41,6 +41,10 @@ pub const MAX_HARNESSES: usize = 32;
 pub const MAX_DECISION_KINDS: usize = 128;
 /// Most verifiers of one decision kind.
 pub const MAX_VERIFIERS: usize = 16;
+/// Most contributions of one plugin.
+pub const MAX_CONTRIBUTIONS: usize = 64;
+/// Most file extensions or signals of one contribution.
+pub const MAX_CONTRIBUTION_LIST: usize = 16;
 /// Most model ids one harness lists.
 pub const MAX_MODELS: usize = 32;
 /// Most read entries a harness lets a model request use.
@@ -73,6 +77,116 @@ pub struct DecisionKind {
     /// empty: it has none, and its answers are unverified.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verifiers: Vec<String>,
+}
+
+/// What a plugin adds to the app beside its offer in the chat.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ContributionKind {
+    /// A command in the palette and the menus, with a key.
+    Command,
+    /// A ribbon tool that works on the canvas.
+    Tool,
+    /// A panel or card beside the canvas: a place its items are drawn in.
+    Panel,
+    /// A section of the Browser: a place for a tree item.
+    Browser,
+    /// A check whose findings are listed in Issues.
+    Check,
+    /// A file kind File › Import and a dropped file offer it for.
+    Importer,
+    /// A file kind File › Export offers it for.
+    Exporter,
+    /// A run that starts with a project and waits for signals.
+    Resident,
+}
+
+/// One thing a plugin contributes. Choosing a command, a tool, an importer
+/// or an exporter starts a run, and so does a resident's or a check's
+/// signal; the run's `start` event names the contribution (`via`). A
+/// panel or a Browser section is a place: an item names it by this id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Contribution {
+    pub kind: ContributionKind,
+    /// Its id within the plugin (`a–z`, `0–9`, `-`, `_`, `.`); the
+    /// app knows it as `<plugin id>.<id>`.
+    pub id: String,
+    /// What the menu, the ribbon or the panel's header calls it.
+    pub title: String,
+    /// The workspace it belongs to (`part`, `schematic`, `pcb`); absent:
+    /// every one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// A command's or a tool's default key, as the keymap writes one; the
+    /// person may change it, and a key already taken is not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// An importer's or exporter's file extensions, without the dot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extensions: Vec<String>,
+    /// The signals that start a resident run or a check
+    /// (`docs/decision-engine.md`, "Signals").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
+}
+
+fn check_contributions(contributes: &[Contribution], out: &mut Vec<Problem>) {
+    if contributes.len() > MAX_CONTRIBUTIONS {
+        out.push(problem(
+            "/contributes",
+            format!("at most {MAX_CONTRIBUTIONS} contributions"),
+        ));
+    }
+    for (n, c) in contributes.iter().enumerate() {
+        let at = format!("/contributes/{n}");
+        if !name_ok(&c.id) || contributes[..n].iter().any(|o| o.id == c.id) {
+            out.push(problem(
+                format!("{at}/id"),
+                "give each contribution its own id of a–z, 0–9, '-', '_' and '.'",
+            ));
+        }
+        text_rule(out, &format!("{at}/title"), &c.title, MAX_TITLE);
+        if c.workspace
+            .as_deref()
+            .is_some_and(|w| !["part", "schematic", "pcb"].contains(&w))
+        {
+            out.push(problem(
+                format!("{at}/workspace"),
+                "name part, schematic or pcb",
+            ));
+        }
+        let files = matches!(
+            c.kind,
+            ContributionKind::Importer | ContributionKind::Exporter
+        );
+        let wakes = matches!(c.kind, ContributionKind::Resident | ContributionKind::Check);
+        let keyed = matches!(c.kind, ContributionKind::Command | ContributionKind::Tool);
+        let plain = |list: &[String]| {
+            list.len() <= MAX_CONTRIBUTION_LIST && list.iter().all(|x| name_ok(x))
+        };
+        if files == c.extensions.is_empty() || !plain(&c.extensions) {
+            out.push(problem(
+                format!("{at}/extensions"),
+                "an importer or exporter, and nothing else, names its file extensions without the dot",
+            ));
+        }
+        if wakes == c.signals.is_empty() || !plain(&c.signals) {
+            out.push(problem(
+                format!("{at}/signals"),
+                "a resident run or a check, and nothing else, names the signals that start it",
+            ));
+        }
+        if c.key
+            .as_deref()
+            .is_some_and(|k| !keyed || k.trim().is_empty() || k.len() > MAX_NAME)
+        {
+            out.push(problem(
+                format!("{at}/key"),
+                "only a command or a tool has a key",
+            ));
+        }
+    }
 }
 
 fn hex64(text: &str) -> bool {
@@ -117,7 +231,14 @@ pub(super) fn check_manifest(workflow: &super::Workflow, out: &mut Vec<Problem>)
                 "a workflow with a module has no steps and no outputs: its module is its logic",
             ));
         }
+        if workflow.harnesses.is_empty() {
+            out.push(problem(
+                "/harnesses",
+                "a workflow with a module lists at least one harness: its prompts and policies are a harness's files",
+            ));
+        }
     }
+    check_contributions(&workflow.contributes, out);
     if workflow.decisions.len() > MAX_DECISION_KINDS {
         out.push(problem(
             "/decisions",
@@ -507,6 +628,21 @@ pub struct Results {
     /// The held-out cases: totals only, by the runner's rule.
     pub held: SplitScore,
     pub medians: Medians,
+    /// The same medians by the path a case took, where the plugin names
+    /// paths (part design: `generator`, `from-scratch`, `reused`), with
+    /// the cases that took each.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub branches: BTreeMap<String, BranchScore>,
+}
+
+/// What the cases of one path cost.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct BranchScore {
+    pub cases: u32,
+    pub medians: Medians,
 }
 
 impl Results {
@@ -617,15 +753,27 @@ pub enum Selected<'a> {
     Listed(&'a str),
     /// No harness lists the model: the plugin's fallback, with a warning.
     Fallback(&'a str),
-    /// No harness lists the model and the plugin names no fallback: it is
-    /// not run on this model.
-    Refused,
+    /// No harness lists the model and the plugin names no fallback: the
+    /// app's generic default, with a warning. That is the loop settings
+    /// the app ships for any model, with the prompts, schemas and policies
+    /// of the first harness the manifest lists; a workflow without
+    /// harnesses runs on the app's default alone.
+    Generic,
+}
+
+impl Selected<'_> {
+    /// The run is offered with the warning that the plugin is not tuned
+    /// for this model.
+    pub fn warns(self) -> bool {
+        matches!(self, Self::Fallback(_) | Self::Generic)
+    }
 }
 
 /// Choose among `harnesses` (a person's own first, then the shipped, in
 /// that order) for `model`: the one the person `named` for the connection
 /// when it exists, else the first that lists the model's exact id, else
-/// the `fallback`. Nothing is read from a model's name but that equality.
+/// the `fallback`, else the app's generic default. A run is never refused
+/// for its model. Nothing is read from a model's name but that equality.
 pub fn select<'a>(
     harnesses: &'a [HarnessFile],
     model: &str,
@@ -644,7 +792,7 @@ pub fn select<'a>(
     }
     match fallback.and_then(find) {
         Some(harness) => Selected::Fallback(&harness.name),
-        None => Selected::Refused,
+        None => Selected::Generic,
     }
 }
 
@@ -741,15 +889,61 @@ mod tests {
             with_steps.err().is_some_and(|why| why.contains("no steps")),
             "a module beside steps"
         );
-        let plugin = manifest(|v| {
+        let bare = |v: &mut Value| {
             v["module"] = module.clone();
             if let Some(map) = v.as_object_mut() {
                 map.remove("steps");
                 map.remove("outputs");
             }
+        };
+        // Its prompts and policies are a harness's files, so it has one.
+        let without = manifest(bare)?;
+        assert!(without.err().is_some_and(|why| why.contains("/harnesses")));
+        let plugin = manifest(|v| {
+            bare(v);
+            v["harnesses"] = json!(["small-local"]);
         })??;
         assert!(plugin.steps.is_empty());
         assert_eq!(plugin.start_inputs(), ["datasheets", "notes", "part"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_workflow_says_what_it_contributes_to_the_app() -> Fallible {
+        let contributes = json!([
+            {"kind": "command", "id": "renumber", "title": "Renumber designators",
+             "workspace": "schematic", "key": "Ctrl+Alt+R"},
+            {"kind": "tool", "id": "teardrops", "title": "Teardrops", "workspace": "pcb"},
+            {"kind": "panel", "id": "budget", "title": "Power budget"},
+            {"kind": "browser", "id": "rails", "title": "Supply rails"},
+            {"kind": "check", "id": "decoupling", "title": "Decoupling", "signals": ["changed"]},
+            {"kind": "importer", "id": "netlist", "title": "Netlist", "extensions": ["net"]},
+            {"kind": "exporter", "id": "pick-place", "title": "Pick and place",
+             "extensions": ["csv"]},
+            {"kind": "resident", "id": "watch", "title": "Watch", "signals": ["selection"]}
+        ]);
+        let plugin = manifest(|v| v["contributes"] = contributes.clone())??;
+        assert_eq!(plugin.contributes.len(), 8);
+        assert_eq!(plugin.contributes[0].kind, ContributionKind::Command);
+        for (n, field, value, at) in [
+            (0, "id", json!("teardrops"), "/contributes/1/id"),
+            (0, "workspace", json!("layout"), "/contributes/0/workspace"),
+            (2, "key", json!("P"), "/contributes/2/key"),
+            (5, "extensions", json!([]), "/contributes/5/extensions"),
+            (0, "extensions", json!(["x"]), "/contributes/0/extensions"),
+            (7, "signals", json!([]), "/contributes/7/signals"),
+            (1, "signals", json!(["selection"]), "/contributes/1/signals"),
+            (3, "kind", json!("widget"), "widget"),
+        ] {
+            let refused = manifest(|v| {
+                v["contributes"] = contributes.clone();
+                v["contributes"][n][field] = value.clone();
+            })?;
+            assert!(
+                refused.as_ref().err().is_some_and(|why| why.contains(at)),
+                "{at}: {refused:?}"
+            );
+        }
         Ok(())
     }
 
@@ -860,7 +1054,9 @@ mod tests {
                 "corpus": "parts-1 sha256:00", "measured": "2026-11-24",
                 "kinds": {"pin.direction": {"right": 268, "wrong": 1, "person": 2, "unverified": 0}},
                 "dev": {"cases": 15, "right": 14}, "held": {"cases": 5, "right": 4},
-                "medians": {"requests": 20, "input_tokens": 365_000, "output_tokens": 47_000, "seconds": 418}})
+                "medians": {"requests": 20, "input_tokens": 365_000, "output_tokens": 47_000, "seconds": 418},
+                "branches": {"generator": {"cases": 12, "medians": {"requests": 14,
+                    "input_tokens": 210_000, "output_tokens": 30_000, "seconds": 290}}}})
             .to_string(),
             "small-local",
         )
@@ -916,8 +1112,8 @@ mod tests {
     }
 
     #[test]
-    fn a_run_takes_the_named_harness_then_the_one_listing_its_model_then_the_fallback() -> Fallible
-    {
+    fn a_run_takes_the_named_harness_the_one_listing_its_model_the_fallback_or_the_generic_default()
+    -> Fallible {
         let harnesses = vec![
             harness("mine", &["vendor/Model-A"])?,
             harness(
@@ -945,14 +1141,19 @@ mod tests {
             select(&harnesses, "vendor/model-a", None, Some("small-local")),
             Selected::Fallback("small-local")
         );
+        // No model is refused: without a fallback, the app's generic
+        // default, and both say so on the card.
         assert_eq!(
             select(&harnesses, "vendor/Model-X", None, None),
-            Selected::Refused
+            Selected::Generic
         );
         assert_eq!(
             select(&harnesses, "vendor/Model-X", Some("gone"), Some("gone")),
-            Selected::Refused
+            Selected::Generic
         );
+        assert_eq!(select(&[], "vendor/Model-X", None, None), Selected::Generic);
+        assert!(Selected::Generic.warns() && Selected::Fallback("small-local").warns());
+        assert!(!Selected::Listed("large").warns() && !Selected::Named("large").warns());
         Ok(())
     }
 }
