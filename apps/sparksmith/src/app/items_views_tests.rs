@@ -356,6 +356,7 @@ fn two_different_footprints_are_compared_over_each_other() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([{"part": "preview2d", "at": "/both"}]))?;
     let data = json!({"both": [first, second]});
@@ -411,6 +412,7 @@ fn a_diff_marks_what_differs_and_a_side_is_picked() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([
         {"part": "diff", "id": "values", "left_at": "/built", "right_at": "/drawing"},
