@@ -42,6 +42,10 @@ pub const CONDENSE_FILE: &str = "condense-prompt.md";
 pub const NUDGE_FILE: &str = "nudge-prompt.md";
 /// The chat's reach profile, `assist/reach/chat.json`.
 pub const REACH: &str = "chat";
+/// A plugin run's reach profile, `assist/reach/plugin-run.json`: the app's,
+/// not a plugin's. A run gets the smaller of it and the plugin's manifest
+/// reach.
+pub const PLUGIN_REACH: &str = "plugin-run";
 /// Largest shipped file read.
 const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// `{product}` in the prompt stands for the program's name.
@@ -54,6 +58,8 @@ pub struct ChatLibrary {
     /// The prompt, then the playbook.
     pub system: String,
     pub reach: ReachProfile,
+    /// What a plugin run started from the chat may reach ([`PLUGIN_REACH`]).
+    pub plugin_reach: ReachProfile,
     /// The summariser's instructions ([`context::summarise`]).
     pub condense: String,
     /// The harness's note after a long read-only stretch.
@@ -97,15 +103,20 @@ impl ChatLibrary {
         );
         let condense = nonempty(CONDENSE_FILE)?;
         let nudge = nonempty(NUDGE_FILE)?;
-        let file = format!("{}/{REACH}.json", crate::profile::REACH_FOLDER);
-        let origin = folder.join(&file).display().to_string();
-        let reach = ReachProfile::parse(&read(&file)?, &origin)?;
-        if reach.name != REACH {
-            return Err(Error::Config(format!(
-                "reach profile {origin}: its name is {:?}; the file must be {}.json",
-                reach.name, reach.name
-            )));
-        }
+        let profile = |name: &str| -> Result<ReachProfile> {
+            let file = format!("{}/{name}.json", crate::profile::REACH_FOLDER);
+            let origin = folder.join(&file).display().to_string();
+            let reach = ReachProfile::parse(&read(&file)?, &origin)?;
+            if reach.name != name {
+                return Err(Error::Config(format!(
+                    "reach profile {origin}: its name is {:?}; the file must be {}.json",
+                    reach.name, reach.name
+                )));
+            }
+            Ok(reach)
+        };
+        let reach = profile(REACH)?;
+        let plugin_reach = profile(PLUGIN_REACH)?;
         let product = |text: &str| {
             text.trim_end()
                 .replace(PRODUCT_PLACEHOLDER, sparksmith_core::product_name!())
@@ -114,6 +125,7 @@ impl ChatLibrary {
             run_profiles: crate::AssistLibrary::load(shipped)?,
             system: product(&system),
             reach,
+            plugin_reach,
             condense: product(&condense),
             nudge: product(&nudge),
         })

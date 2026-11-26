@@ -188,6 +188,17 @@ impl App {
         Ok((grant, reach))
     }
 
+    /// What a plugin run started from the chat may reach: the app's own
+    /// plugin-run profile (`assist/reach/plugin-run.json`), which the run
+    /// then holds to its plugin's manifest reach. The chat's model never
+    /// gets it.
+    pub(super) fn plugin_grant(&mut self) -> Result<(Grant, ReachProfile), String> {
+        let reach = self.assistant.library()?.plugin_reach.clone();
+        let mut grant = reach.grant();
+        grant.folders = self.project_folder().into_iter().collect();
+        Ok((grant, reach))
+    }
+
     /// The model the chat uses, the person's limits if they set any (none
     /// by default: the chat runs until it is done or stopped) and their
     /// permissions: Settings › AI's endpoint for the assistant and its

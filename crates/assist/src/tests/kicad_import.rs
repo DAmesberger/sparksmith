@@ -189,10 +189,10 @@ struct Ran {
 }
 
 fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
-    // A plugin run is held to the chat's grant (the app starts it from
-    // the chat), here as the shipped chat reach gives it.
+    // A plugin run reaches what the app's plugin-run profile allows, held
+    // to the plugin's own reach.
     let mut config = local_config(131_072)?;
-    config.reach = crate::chat::ChatLibrary::locate()?.reach;
+    config.reach = crate::chat::ChatLibrary::locate()?.plugin_reach;
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
@@ -317,7 +317,11 @@ fn a_sixty_footprint_board_is_built_with_at_most_three_items_before_it() -> Fall
         .collect();
     assert!(before.len() <= 3, "{before:?}");
     assert_eq!(before.first(), Some(&"parts"), "{before:?}");
-    assert!(before.contains(&"datasheets"), "{before:?} {}", ran.person.items[0].1);
+    assert!(
+        before.contains(&"datasheets"),
+        "{before:?} {}",
+        ran.person.items[0].1
+    );
     // The parts item: the passives as group rows, the open parts named.
     let parts = &ran.person.items[0].1;
     let rows = parts["rows"].as_array().ok_or("rows")?;
@@ -383,5 +387,46 @@ fn a_sixty_footprint_board_is_built_with_at_most_three_items_before_it() -> Fall
         .count();
     assert_eq!(result["identical"], identical, "{result}");
     assert!(identical >= 5, "the passives and the SOT parts: {result}");
+    Ok(())
+}
+
+/// The chat's own model has no kicad module: a KiCad project is imported
+/// only through the plugin's rules. A plugin run's app-owned profile has
+/// it, and the run gets the smaller of that and the plugin's reach.
+#[test]
+fn the_chat_is_refused_kicad_read_and_a_plugin_run_reaches_it() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let pro = project(dir.path())?;
+    let library = crate::chat::ChatLibrary::locate()?;
+    struct One(PathBuf);
+    impl sparksmith_automation::session::kicad::KicadSources for One {
+        fn titles(&self) -> Vec<String> {
+            vec!["sixty".into()]
+        }
+        fn locate(&self, _: &str) -> std::result::Result<PathBuf, String> {
+            Ok(self.0.clone())
+        }
+    }
+    let mut session = profiled_session();
+    session.attach_kicad(Some(Box::new(One(pro))));
+    let read = json!({"name": "kicad.read", "params": {"source": "sixty"}});
+    let chat = verb_as(&mut session, &library.reach, "query", read.clone());
+    assert_eq!(chat["ok"], false, "{chat}");
+    assert_eq!(chat["error"]["code"], "gate.module", "{chat}");
+    let run = verb_as(&mut session, &library.plugin_reach, "query", read);
+    assert_eq!(run["ok"], true, "{run}");
+    assert!(
+        run["result"]["handle"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("kicad-")),
+        "{run}"
+    );
+    // The plugin's own manifest reach holds kicad too, so the run's grant,
+    // the smaller of the two, keeps it.
+    let bundle = bundle()?;
+    assert_eq!(
+        bundle.loaded.workflow.reach.get("kicad"),
+        Some(&sparksmith_core::Class::Ask)
+    );
     Ok(())
 }

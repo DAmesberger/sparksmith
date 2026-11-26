@@ -788,6 +788,11 @@ fn go(
     facts.elapsed_seconds = started.elapsed().as_secs_f64();
     facts.documents = document_facts;
     report::tally_facts(&mut facts, &tally);
+    // A project attached for the run is the run's alone: once it ends, no
+    // later call (the chat's among them) can read or build it.
+    let _ = desk::with(desk, |session| {
+        session.attach_kicad(None);
+    });
     facts.stop = match &end {
         End::Ended(ended) => ended.summary.clone(),
         End::Waiting => "waiting for the person".into(),
