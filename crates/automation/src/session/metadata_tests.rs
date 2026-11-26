@@ -46,7 +46,7 @@ fn the_catalog_has_its_293_entries() {
     // layout.text_delete; then the KiCad translator's kicad.read,
     // kicad.compare_copper, kicad.build and library.match_generators; then the
     // verifiers library.compare_lands and library.value_on_page.
-    assert_eq!(metadata::entries().len(), 321);
+    assert_eq!(metadata::entries().len(), 323);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

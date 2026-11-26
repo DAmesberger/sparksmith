@@ -40,9 +40,48 @@ pub struct NumbersCompared {
     pub duplicated: Vec<NumberedRows>,
     /// Rows that give no number in the variant.
     pub unnumbered: Vec<String>,
+    /// A missing terminal and an extra number that differ only in leading
+    /// zeros or letter case (`01` and `1`, `a1` and `A1`): likely the same
+    /// pin, for a person to confirm. Both stay in `missing` and `extra`;
+    /// nothing is merged.
+    pub likely: Vec<LikelyPair>,
     /// The answer for a person, one line per finding, at most
     /// [`MAX_WORDS`].
     pub words: Vec<String>,
+}
+
+/// A missing terminal and the extra number that may be it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct LikelyPair {
+    /// The package's designation.
+    pub terminal: String,
+    /// The number as the rows print it.
+    pub number: String,
+    pub rows: Vec<String>,
+}
+
+/// `number` with letters folded to lower case and each run of digits
+/// without its leading zeros (`A01` → `a1`, `00` → `0`).
+fn loose(number: &str) -> String {
+    let mut out = String::new();
+    let mut digits = String::new();
+    let flush = |digits: &mut String, out: &mut String| {
+        if !digits.is_empty() {
+            let trimmed = digits.trim_start_matches('0');
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+            digits.clear();
+        }
+    };
+    for c in number.chars() {
+        if c.is_ascii_digit() {
+            digits.push(c);
+        } else {
+            flush(&mut digits, &mut out);
+            out.extend(c.to_lowercase());
+        }
+    }
+    flush(&mut digits, &mut out);
+    out
 }
 
 fn rows_words(rows: &[String]) -> String {
@@ -107,7 +146,29 @@ pub fn compare<'a>(
         .filter(|n| given.get(*n).is_some_and(|r| r.len() > 1))
         .map(with_rows)
         .collect();
+    let likely: Vec<LikelyPair> = missing
+        .iter()
+        .flat_map(|terminal| {
+            let key = loose(terminal);
+            extra
+                .iter()
+                .filter(move |e| loose(&e.number) == key)
+                .map(|e| LikelyPair {
+                    terminal: terminal.clone(),
+                    number: e.number.clone(),
+                    rows: e.rows.clone(),
+                })
+        })
+        .collect();
     let mut words = Vec::new();
+    for pair in &likely {
+        words.push(format!(
+            "Number {} ({}) may be terminal {}: they differ only in leading zeros or case.",
+            pair.number,
+            rows_words(&pair.rows),
+            pair.terminal
+        ));
+    }
     for number in &missing {
         words.push(format!(
             "Terminal {number} of the package has no row in {variant}."
@@ -160,6 +221,7 @@ pub fn compare<'a>(
         extra,
         duplicated,
         unnumbered,
+        likely,
         words,
     }
 }

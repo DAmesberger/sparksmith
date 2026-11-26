@@ -61,32 +61,17 @@ pub fn valid_scratch(
     component: &ComponentDefinition,
     scratch: &FunctionSelections,
 ) -> FunctionSelections {
-    scratch
-        .iter()
-        .filter(|(t, f)| {
-            component
-                .terminal(**t)
-                .and_then(|t| t.functions())
-                .is_some_and(|d| d.function(**f).is_some())
-        })
-        .map(|(t, f)| (*t, *f))
-        .collect()
+    component.valid_scratch(scratch)
 }
 
 /// Resolve `component` with the scratch selection and evaluate its rules
 /// over the result: the core's one explain pipeline
-/// (`functions::explain_rules`), which folds the verdicts into the
-/// resolution as the design's resolution does.
+/// (`functions::explain_rules`, through
+/// `ComponentDefinition::explain_rules`, which `library.explain_rules`
+/// also calls), which folds the verdicts into the resolution as the
+/// design's resolution does.
 pub fn explain(component: &ComponentDefinition, scratch: &FunctionSelections) -> Explained {
-    let scratch = valid_scratch(component, scratch);
-    match functions::explain_rules(
-        &component.declarations(),
-        &component.resources,
-        &component.constraints,
-        &scratch,
-        &component.pin_rules,
-        &PinConfigs::default(),
-    ) {
+    match component.explain_rules(scratch) {
         Ok((resolution, explanations)) => Explained {
             resolution: Ok(resolution),
             evaluation: Some(explanations),
@@ -436,5 +421,87 @@ fn outcome(ui: &mut Ui, component: &ComponentDefinition, explained: &Explained) 
                 .unwrap_or_else(|| "Not evaluated".into());
             kit::value_row(ui, &rule.label, &text);
         }
+    }
+}
+
+#[cfg(test)]
+mod explain_parity_tests {
+    //! The rules panel and `library.explain_rules` give the same verdicts:
+    //! both go through `ComponentDefinition::explain_rules`.
+    use super::explain;
+    use serde_json::{Value, json};
+    use sparksmith_automation::Session;
+    use sparksmith_core::Engine;
+    use sparksmith_core::functions::FunctionSelections;
+    use sparksmith_core::library::pinout::PinoutDocument;
+
+    type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    /// An original two-pin pinout with a rule that forbids UART1 with
+    /// SPI1 and one that always warns.
+    fn document() -> Value {
+        let pin = |row: &str, number: &str, label: &str, peripheral: &str| {
+            json!({"row": row, "number": {"QFN-2": number}, "name": row.to_uppercase(),
+            "class": "electrical", "default": "gpio",
+            "functions": [
+                {"label": "gpio", "direction": "input", "signal": "digital"},
+                {"label": label, "direction": "output", "signal": "digital",
+                 "drive": "push_pull", "peripheral": peripheral, "role": "OUT"}
+            ]})
+        };
+        json!({
+            "format": 1,
+            "device": {"name": "Original pair", "reference": {"title": "Original pair sheet"}},
+            "variants": [{"name": "QFN-2", "terminal_count": 2}],
+            "peripherals": [
+                {"label": "UART1", "roles": [{"label": "OUT"}]},
+                {"label": "SPI1", "roles": [{"label": "OUT"}]}
+            ],
+            "pins": [pin("a", "1", "uart_tx", "UART1"), pin("b", "2", "spi_sck", "SPI1")],
+            "rules": [
+                {"label": "pair", "script": r#"if used("UART1") && used("SPI1") { forbid("not both") } else { ok() }"#},
+                {"label": "always", "script": r#"warn("strapping")"#}
+            ]
+        })
+    }
+
+    #[test]
+    fn the_panel_and_the_entry_give_the_same_verdicts() -> Fallible {
+        let mut session = Session::fixture(Engine::default());
+        let pinout: PinoutDocument = serde_json::from_value(document())?;
+        let (component, rows) = session.engine().pinout_component(&pinout)?;
+        for picks in [
+            vec![],
+            vec![("a", "uart_tx")],
+            vec![("a", "uart_tx"), ("b", "spi_sck")],
+        ] {
+            let mut scratch = FunctionSelections::new();
+            for (row, label) in &picks {
+                let terminal = *rows.get(*row).ok_or("a row")?;
+                let function = component
+                    .terminal(terminal)
+                    .and_then(|t| t.functions())
+                    .and_then(|d| d.functions.iter().find(|f| f.label == *label))
+                    .ok_or("a function")?
+                    .id;
+                scratch.insert(terminal, function);
+            }
+            let panel = explain(&component, &scratch)
+                .evaluation
+                .ok_or("the panel explained")?;
+            let select: Vec<Value> = picks
+                .iter()
+                .map(|(pin, function)| json!({"pin": pin, "function": function}))
+                .collect();
+            let entry = session.dispatch(json!({"command": "library.explain_rules",
+                "params": {"document": document(), "select": select}}));
+            assert_eq!(entry["ok"], true, "{entry}");
+            assert_eq!(
+                entry["result"]["rules"],
+                serde_json::to_value(&panel.rules)?,
+                "{picks:?}"
+            );
+        }
+        Ok(())
     }
 }

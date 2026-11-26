@@ -75,6 +75,8 @@ mod samples;
 mod sandbox;
 mod scan;
 pub use samples::{MAX_RULE_SAMPLES, RuleCheck, check_samples};
+mod sweep;
+pub use sweep::{MAX_LISTED, MAX_SWEEP_OPERATIONS, MAX_SWEEP_PAIRS, RuleBlocks, RuleSweep, sweep};
 #[cfg(test)]
 mod tests;
 

@@ -538,3 +538,40 @@ fn a_second_pin_on_a_single_signal_role_is_refused_by_the_preview() -> Fallible 
     );
     Ok(())
 }
+
+#[test]
+fn a_number_that_differs_only_in_a_leading_zero_is_named_a_likely_pair() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let (package, terminals) = qfn_terminals(&mut session)?;
+    let first = terminals.first().ok_or("a terminal")?.clone();
+    assert!(first.chars().all(|c| c.is_ascii_digit()), "{first}");
+    let keys: Vec<String> = (1..=terminals.len()).map(|k| format!("r{k}")).collect();
+    let padded = format!("0{first}");
+    let mut rows: Vec<(&str, &str)> = keys
+        .iter()
+        .zip(&terminals)
+        .map(|(k, n)| (k.as_str(), n.as_str()))
+        .collect();
+    rows[0].1 = padded.as_str();
+    let told = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"document": pinout(&rows), "package": {"revision": package}}),
+    );
+    let result = &told["result"];
+    // Still told as missing and extra: nothing merged.
+    assert_eq!(result["ok"], false, "{told}");
+    assert_eq!(result["missing"], json!([first]), "{told}");
+    assert_eq!(result["extra"][0]["number"], padded, "{told}");
+    assert_eq!(
+        result["likely"],
+        json!([{"terminal": first, "number": padded, "rows": ["r1"]}]),
+        "{told}"
+    );
+    let words = result["words"].to_string();
+    assert!(
+        words.contains(&format!("may be terminal {first}")),
+        "{words}"
+    );
+    Ok(())
+}
