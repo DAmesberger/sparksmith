@@ -334,8 +334,9 @@ fn an_unfit_export_is_reported_as_export_unfit() {
 fn catalog_matches_the_request_type() -> TestResult {
     let catalog = Request::catalog();
     // help.search and help.topic joined the session's own requests; then
-    // kicad.read, kicad.compare_copper, kicad.build, library.match_generators.
-    assert_eq!(catalog.len(), 75);
+    // kicad.read, kicad.compare_copper, kicad.build, library.match_generators;
+    // then library.compare_lands and library.value_on_page.
+    assert_eq!(catalog.len(), 77);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(

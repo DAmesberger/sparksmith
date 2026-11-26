@@ -381,8 +381,9 @@ fn a_call_that_builds_on_a_refused_preview_is_refused() -> Fallible<()> {
 }
 
 /// The reads kept are exactly the ones declared to answer from the
-/// session: today the `assist` entries and the KiCad reads, which answer
-/// from what the session holds of an attached project.
+/// session: today the `assist` entries, the KiCad reads, which answer from
+/// what the session holds of an attached project, and the value-on-page
+/// verifier, which reads the attached documents.
 #[test]
 fn the_reads_kept_are_the_ones_that_answer_from_the_session() {
     let kept: Vec<&str> = metadata::entries()
@@ -394,6 +395,7 @@ fn the_reads_kept_are_the_ones_that_answer_from_the_session() {
         kept,
         [
             "kicad.read",
+            "library.value_on_page",
             "kicad.compare_copper",
             "assist.document_text",
             "assist.document_page",

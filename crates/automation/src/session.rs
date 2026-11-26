@@ -520,6 +520,13 @@ pub enum Request {
     /// The shipped presets that make a package, each with why it fits or not.
     #[serde(rename = "library.match_generators")]
     MatchGenerators(kicad::MatchParams),
+    /// A footprint's lands against the numbers its land pattern states.
+    #[serde(rename = "library.compare_lands")]
+    CompareLands(verify::CompareLandsParams),
+    /// Whether a value is printed on the page of an attached document it
+    /// is cited to.
+    #[serde(rename = "library.value_on_page")]
+    ValueOnPage(verify::ValueOnPageParams),
     /// A footprint's copper against a read KiCad part's.
     #[serde(rename = "kicad.compare_copper")]
     KicadCompare(kicad::CompareParams),
@@ -654,6 +661,8 @@ declare_requests! {
     AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none)],
     KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World), since(1, 0)],
     MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link, since(4, 1)],
+    CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library, since(6, 1)],
+    ValueOnPage "library.value_on_page" Read "Find a value on a document's page" [in library, effect(World), since(6, 1)],
     KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
     KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World), since(1, 0)],
@@ -1112,6 +1121,16 @@ impl Request {
                 MatchGenerators,
                 "Which shipped generator presets make a package, each with why it fits or not.",
                 "Every shipped preset against what is given of a package: its lands (footprint-local pads, as kicad.read's parts give them), terminal count, pitch, package name, part number and designator prefix, each left out at will. Each preset says whether it fits and why; with lands, the preset an import would choose.",
+            ),
+            entry!(
+                CompareLands,
+                "A footprint's lands against the numbers its land pattern states, each value ok or not.",
+                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\".",
+            ),
+            entry!(
+                ValueOnPage,
+                "Whether a value is printed on the page of an attached document it is cited to.",
+                "Finds every number on the cited page of a document attached to this session equal to the value (a decimal comma reads as a point; a number inside another word does not count), with the words around it and whether the unit given follows. Not found on that page, it names the other pages that print it. No model.",
             ),
             entry!(
                 KicadCompare,
@@ -1966,6 +1985,8 @@ impl Session {
             Request::KicadRead(params) => return self.kicad_read(params),
             Request::MatchGenerators(params) => return self.match_generators(params),
             Request::KicadCompare(params) => return self.compare_copper(params),
+            Request::CompareLands(params) => return self.compare_lands(params),
+            Request::ValueOnPage(params) => return self.value_on_page(params),
             Request::KicadBuild(params) => return self.kicad_build(params),
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
@@ -2492,6 +2513,7 @@ mod reply;
 mod reply_schema;
 pub(crate) mod schema_walk;
 mod signature;
+pub mod verify;
 pub use reply::difference;
 pub mod shipped_parts;
 pub mod surface;
