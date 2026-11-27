@@ -123,7 +123,92 @@ impl AppItemsHost<'_> {
 /// kept with the window's egui memory, as the Place palette keeps its own.
 type Previews3d = std::sync::Arc<std::sync::Mutex<crate::part_preview::PartPreviews>>;
 
+impl AppItemsHost<'_> {
+    /// The footprint a handle names and its name: a footprint draft, or a
+    /// component draft's own footprint.
+    fn footprint(
+        &self,
+        handle: &str,
+    ) -> Option<(sparksmith_core::library::FootprintDefinition, String)> {
+        let id = draft(handle)?;
+        let drafts = self.engine.drafts();
+        let found = drafts.get(id)?;
+        match &found.definition {
+            Definition::Footprint(footprint) => Some((footprint.clone(), found.meta.name.clone())),
+            Definition::Component(_) => {
+                let set = WorkingSet::of(drafts, id)?;
+                Some((set.footprint, set.metas.footprint.name))
+            }
+            _ => None,
+        }
+    }
+}
+
 impl Host for AppItemsHost<'_> {
+    fn canvas(
+        &self,
+        painter: &Painter,
+        rect: Rect,
+        handle: &str,
+        view: Option<sparksmith_ui::items::CanvasView>,
+    ) -> Option<sparksmith_ui::items::CanvasScene> {
+        use sparksmith_ui::items::{CanvasObject, CanvasScene, CanvasView};
+        const NM: f64 = 1e6;
+        let (footprint, name) = self.footprint(handle)?;
+        let drawing = crate::part_preview::drawing(&footprint);
+        // The editor's view in millimetres: the screen point of the origin
+        // and points per millimetre.
+        let mm = match view {
+            Some(v) => {
+                let scale = v.scale * NM as f32;
+                crate::symbol_view::View {
+                    origin: rect.center()
+                        + egui::vec2(
+                            -(v.centre[0] / NM) as f32 * scale,
+                            (v.centre[1] / NM) as f32 * scale,
+                        ),
+                    scale,
+                }
+            }
+            None => crate::part_preview::fitted(drawing.bounds?, rect),
+        };
+        crate::part_preview::paint_footprints_at(painter, rect, mm, &[(&drawing, None)]);
+        let screen = |x: f64, y: f64| {
+            egui::pos2(
+                mm.origin.x + x as f32 * mm.scale,
+                mm.origin.y - y as f32 * mm.scale,
+            )
+        };
+        let objects = footprint
+            .pads
+            .iter()
+            .map(|pad| {
+                let b = pad.bounds();
+                CanvasObject {
+                    id: format!("pad:{}", pad.id.0),
+                    name: format!("Pad {}", pad.number),
+                    rect: Rect::from_two_pos(
+                        screen(b.min[0], b.min[1]),
+                        screen(b.max[0], b.max[1]),
+                    ),
+                }
+            })
+            .collect();
+        let centre = rect.center();
+        let used = CanvasView {
+            centre: [
+                f64::from((centre.x - mm.origin.x) / mm.scale) * NM,
+                f64::from((mm.origin.y - centre.y) / mm.scale) * NM,
+            ],
+            scale: mm.scale / NM as f32,
+        };
+        Some(CanvasScene {
+            view: used,
+            name,
+            objects,
+        })
+    }
+
     fn preview3d(
         &self,
         ui: &mut egui::Ui,

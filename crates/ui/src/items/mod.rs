@@ -20,6 +20,7 @@
 //! The components this app draws are [`DRAWN`]; a layout naming another
 //! (one the contract knows but this app does not draw yet) is refused by
 //! name before anything is shown ([`supported`]).
+mod canvas;
 mod chart;
 mod containers;
 mod diff;
@@ -35,7 +36,7 @@ mod table;
 
 use egui::{RichText, Ui};
 use serde_json::Value;
-pub use sparksmith_items::{Action, ItemAnswer, ItemLayout, Part};
+pub use sparksmith_items::{Action, ItemAnswer, ItemLayout, Part, Phase, Pointer};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How an item takes its answer.
@@ -115,6 +116,38 @@ pub trait Host {
     fn image(&self, _ui: &Ui, _handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
         None
     }
+    /// Paint the design object `handle` names (a draft's footprint) in
+    /// `rect` as its editor draws it, at `view` (`None`: fitted); the view
+    /// used, what it is called and the objects drawn with their screen
+    /// boxes. `None` when the host has no such object.
+    fn canvas(&self, _painter: &egui::Painter, _rect: egui::Rect, _handle: &str, _view: Option<CanvasView>) -> Option<CanvasScene> {
+        None
+    }
+}
+
+/// Where a `canvas` looks: the design point at its centre, in nanometres,
+/// and its zoom in screen points per nanometre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasView {
+    pub centre: [f64; 2],
+    pub scale: f32,
+}
+
+/// One object a canvas drew: its id in the design (what a pick answers),
+/// the words that name it, and its box on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasObject {
+    pub id: String,
+    pub name: String,
+    pub rect: egui::Rect,
+}
+
+/// What a host drew on a canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasScene {
+    pub view: CanvasView,
+    pub name: String,
+    pub objects: Vec<CanvasObject>,
 }
 
 /// How one pin of a `pinmap` is drawn.
@@ -186,12 +219,13 @@ pub struct ItemState {
     typed: BTreeMap<String, String>,
     refused: BTreeMap<String, String>,
     tables: BTreeMap<String, table::TableState>,
+    /// Each canvas's view, by its id, once the person moved it.
+    views: BTreeMap<String, CanvasView>,
     /// Whether the first field or table took the keyboard already.
     focused: bool,
 }
 
-/// The components this app draws. The rest of the contract's (`canvas`:
-/// slice E5) are refused by name.
+/// The components this app draws: every one of the contract's.
 pub const DRAWN: &[&str] = &[
     "stack",
     "row",
@@ -215,6 +249,7 @@ pub const DRAWN: &[&str] = &[
     "image",
     "drawing",
     "chart",
+    "canvas",
 ];
 
 pub use sparksmith_items::name_of;

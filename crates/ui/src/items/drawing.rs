@@ -90,7 +90,6 @@ pub(super) fn paint(ui: &mut Ui, part: &str, drawing: &sparksmith_items::Drawing
     let scale = (f64::from(area.width()) / span[0]).min(f64::from(area.height()) / span[1]);
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let at = |x: f64, y: f64| -> Pos2 { pos2(area.center().x + ((x - mid[0]) * scale) as f32, area.center().y - ((y - mid[1]) * scale) as f32) };
-    let point = |q: &[i64; 2]| at(q[0] as f64, q[1] as f64);
     let painter = ui.painter_at(rect);
     let chosen = look.chosen.map(str::to_owned);
     let live = look.live;
@@ -98,65 +97,8 @@ pub(super) fn paint(ui: &mut Ui, part: &str, drawing: &sparksmith_items::Drawing
     let mut targets: BTreeMap<&str, Rect> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
     for shape in &drawing.shapes {
-        let ink = role_ink(shape.role);
         let picked = !shape.id.is_empty() && chosen.as_deref() == Some(shape.id.as_str());
-        let stroke = Stroke::new(if picked { 3.0 } else { 1.5 }, ink);
-        let covers;
-        match &shape.draw {
-            Geometry::Line { from, to } => {
-                let (a, b) = (point(from), point(to));
-                painter.line_segment([a, b], stroke);
-                covers = Rect::from_two_pos(a, b);
-            }
-            Geometry::Path { points, closed, filled } => {
-                let list: Vec<Pos2> = points.iter().map(point).collect();
-                covers = Rect::from_points(&list);
-                if *closed && *filled {
-                    // Exactly, concave or self-crossing (even-odd), with
-                    // the triangulation Layout fills copper with.
-                    let ring: Vec<[f64; 2]> = list.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
-                    let (vertices, triangles) = crate::fill::triangulate(&[ring]);
-                    let fill = ink.gamma_multiply(0.35);
-                    let mut mesh = egui::Mesh::default();
-                    for v in &vertices {
-                        mesh.colored_vertex(pos2(v[0] as f32, v[1] as f32), fill);
-                    }
-                    for [a, b, c] in triangles {
-                        mesh.add_triangle(a, b, c);
-                    }
-                    painter.add(mesh);
-                }
-                let path = if *closed { egui::epaint::PathShape::closed_line(list, stroke) } else { egui::epaint::PathShape::line(list, stroke) };
-                painter.add(path);
-            }
-            Geometry::Circle { centre, radius, filled } => {
-                let (c, r) = (point(centre), (*radius as f64 * scale) as f32);
-                if *filled {
-                    painter.circle(c, r, ink.gamma_multiply(0.35), stroke);
-                } else {
-                    painter.circle_stroke(c, r, stroke);
-                }
-                covers = Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r));
-            }
-            Geometry::Arc { centre, radius, start, sweep } => {
-                let steps = ((sweep.unsigned_abs() as f32 / 360_000.0) * ARC_STEPS).ceil().max(2.0) as usize;
-                let list: Vec<Pos2> = (0..=steps)
-                    .map(|i| {
-                        let a = ((*start as f64) + (*sweep as f64) * i as f64 / steps as f64) / 1000.0;
-                        let (s, c) = a.to_radians().sin_cos();
-                        at(centre[0] as f64 + *radius as f64 * c, centre[1] as f64 + *radius as f64 * s)
-                    })
-                    .collect();
-                covers = Rect::from_points(&list);
-                painter.add(egui::epaint::PathShape::line(list, stroke));
-            }
-            Geometry::Label { at: p, text } => {
-                let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(t.font_small), ink);
-                let origin = point(p);
-                covers = Rect::from_min_size(origin, galley.size());
-                painter.galley(origin, galley, ink);
-            }
-        }
+        let covers = paint_shape(&painter, shape, &at, scale, picked);
         if !shape.id.is_empty() {
             let target = targets.entry(shape.id.as_str()).or_insert(Rect::NOTHING);
             *target = target.union(covers);
@@ -207,4 +149,71 @@ pub(super) fn paint(ui: &mut Ui, part: &str, drawing: &sparksmith_items::Drawing
         }
     }
     picked.filter(|n| chosen.as_ref() != Some(n))
+}
+
+/// Paint one shape with `at` from the drawing's units to the screen and
+/// `scale` screen points per unit; the screen box it covers. The one place
+/// a typed shape becomes paint: a drawing, a chart and a canvas's overlay.
+pub(super) fn paint_shape(painter: &egui::Painter, shape: &sparksmith_items::Shape, at: &dyn Fn(f64, f64) -> Pos2, scale: f64, picked: bool) -> Rect {
+    let t = Tokens::get();
+    let point = |q: &[i64; 2]| at(q[0] as f64, q[1] as f64);
+    let ink = role_ink(shape.role);
+    let stroke = Stroke::new(if picked { 3.0 } else { 1.5 }, ink);
+    let covers;
+    match &shape.draw {
+        Geometry::Line { from, to } => {
+            let (a, b) = (point(from), point(to));
+            painter.line_segment([a, b], stroke);
+            covers = Rect::from_two_pos(a, b);
+        }
+        Geometry::Path { points, closed, filled } => {
+            let list: Vec<Pos2> = points.iter().map(point).collect();
+            covers = Rect::from_points(&list);
+            if *closed && *filled {
+                // Exactly, concave or self-crossing (even-odd), with
+                // the triangulation Layout fills copper with.
+                let ring: Vec<[f64; 2]> = list.iter().map(|p| [f64::from(p.x), f64::from(p.y)]).collect();
+                let (vertices, triangles) = crate::fill::triangulate(&[ring]);
+                let fill = ink.gamma_multiply(0.35);
+                let mut mesh = egui::Mesh::default();
+                for v in &vertices {
+                    mesh.colored_vertex(pos2(v[0] as f32, v[1] as f32), fill);
+                }
+                for [a, b, c] in triangles {
+                    mesh.add_triangle(a, b, c);
+                }
+                painter.add(mesh);
+            }
+            let path = if *closed { egui::epaint::PathShape::closed_line(list, stroke) } else { egui::epaint::PathShape::line(list, stroke) };
+            painter.add(path);
+        }
+        Geometry::Circle { centre, radius, filled } => {
+            let (c, r) = (point(centre), (*radius as f64 * scale) as f32);
+            if *filled {
+                painter.circle(c, r, ink.gamma_multiply(0.35), stroke);
+            } else {
+                painter.circle_stroke(c, r, stroke);
+            }
+            covers = Rect::from_center_size(c, vec2(2.0 * r, 2.0 * r));
+        }
+        Geometry::Arc { centre, radius, start, sweep } => {
+            let steps = ((sweep.unsigned_abs() as f32 / 360_000.0) * ARC_STEPS).ceil().max(2.0) as usize;
+            let list: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let a = ((*start as f64) + (*sweep as f64) * i as f64 / steps as f64) / 1000.0;
+                    let (s, c) = a.to_radians().sin_cos();
+                    at(centre[0] as f64 + *radius as f64 * c, centre[1] as f64 + *radius as f64 * s)
+                })
+                .collect();
+            covers = Rect::from_points(&list);
+            painter.add(egui::epaint::PathShape::line(list, stroke));
+        }
+        Geometry::Label { at: p, text } => {
+            let galley = painter.layout_no_wrap(text.clone(), egui::FontId::proportional(t.font_small), ink);
+            let origin = point(p);
+            covers = Rect::from_min_size(origin, galley.size());
+            painter.galley(origin, galley, ink);
+        }
+    }
+    covers
 }

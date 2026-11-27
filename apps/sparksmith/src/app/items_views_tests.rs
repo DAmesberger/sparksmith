@@ -733,3 +733,155 @@ fn a_chart_draws_its_rows_and_a_mark_answers_its_row() -> Fallible {
     sparksmith_ui::theme::set_dark(false);
     Ok(())
 }
+
+/// `canvas`: a generated QFN's footprint drawn by the footprint renderer
+/// at a view the keys move, a plugin's overlay over it in nanometres; a
+/// click picks a pad (Shift adds one), and with `pointer` a primary drag
+/// reaches the plugin as press, drag and release with the point in
+/// nanometres and the pad under it. Both themes (pictures item-canvas-*).
+#[test]
+fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
+    let (engine, _, [component, _]) = two_qfn()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
+    let layout = layout(json!([
+        {"part": "canvas", "id": "land", "at": "/part", "overlay_at": "/marks", "select": "many"}]))?;
+    let data = json!({"part": component, "marks": {"width": 0, "height": 0, "shapes": [
+        {"draw": {"circle": {"centre": [0, 0], "radius": 850000, "filled": false}}, "role": "warn"},
+        {"draw": {"label": {"at": [-1500000, 2000000], "text": "keep out"}}, "role": "warn"}]}});
+    let item = Item {
+        id: egui::Id::unique("canvas"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let canvas = views
+            .nodes
+            .iter()
+            .find(|n| n.role == Role::Group && n.name.starts_with("Canvas of QFN-16 EP 1.70"))
+            .cloned()
+            .ok_or("no canvas")?;
+        assert!(canvas.name.ends_with("17 objects"), "{}", canvas.name);
+        assert!(
+            views.texts.iter().any(|t| t == "keep out"),
+            "{:?}",
+            views.texts
+        );
+        let pad1 = views.find(Role::CheckBox, "Pad 1")?;
+        let pad2 = views.find(Role::CheckBox, "Pad 2")?;
+        views.frame(click(pad1.center()), &item, &host, &mut state);
+        let first = state.answer.chosen.get("land").cloned().unwrap_or_default();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let shift_click = |at: egui::Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::SHIFT,
+            };
+            // As the window tells it: Shift goes down first.
+            vec![
+                Event::ModifiersChanged(Modifiers::SHIFT),
+                Event::PointerMoved(at),
+                button(true),
+                button(false),
+            ]
+        };
+        views.frame(shift_click(pad2.center()), &item, &host, &mut state);
+        views.frame(
+            vec![Event::ModifiersChanged(Modifiers::NONE)],
+            &item,
+            &host,
+            &mut state,
+        );
+        assert_eq!(state.answer.chosen.get("land").map(Vec::len), Some(2));
+        // The keys zoom in, then 0 fits again.
+        let before = views.find(Role::CheckBox, "Pad 1")?.rect;
+        views.frame(key(Key::Plus), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let zoomed = views.find(Role::CheckBox, "Pad 1")?.rect;
+        assert!(
+            zoomed.width() > before.width() * 1.2,
+            "{before:?} {zoomed:?}"
+        );
+        views.frame(key(Key::Num0), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let fitted = views.find(Role::CheckBox, "Pad 1")?.rect;
+        assert!(
+            (fitted.width() - before.width()).abs() < 0.5,
+            "{before:?} {fitted:?}"
+        );
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-canvas-dark"
+            } else {
+                "item-canvas-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+
+    // The pointer: press, drag and release on pad 1, told as they happen.
+    let layout =
+        self::layout(json!([{"part": "canvas", "id": "draw", "at": "/part", "pointer": true}]))?;
+    let item = Item {
+        layout: &layout,
+        waits: Waits::Open,
+        id: egui::Id::unique("canvas-pointer"),
+        ..item
+    };
+    let mut state = ItemState::default();
+    views.frame(vec![], &item, &host, &mut state);
+    views.frame(vec![], &item, &host, &mut state);
+    let pad = views.find(Role::CheckBox, "Pad 1")?.center();
+    let button = |pressed, at| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut told = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(pad), button(true, pad)],
+        vec![Event::PointerMoved(pad + egui::vec2(12.0, 0.0))],
+        vec![Event::PointerMoved(pad + egui::vec2(24.0, 0.0))],
+        vec![button(false, pad + egui::vec2(24.0, 0.0))],
+    ] {
+        if let Some(ItemEvent::Input { values, .. }) = views.frame(events, &item, &host, &mut state)
+            && let Some(pointer) = values.pointer
+        {
+            told.push(pointer);
+        }
+    }
+    let phases: Vec<_> = told.iter().map(|p| p.phase).collect();
+    assert_eq!(phases.first(), Some(&items::Phase::Press), "{told:?}");
+    assert!(phases.contains(&items::Phase::Drag), "{told:?}");
+    assert_eq!(phases.last(), Some(&items::Phase::Release), "{told:?}");
+    assert!(told.iter().all(|p| p.part == "draw"));
+    assert!(
+        told[0].hit.first().is_some_and(|h| h.starts_with("pad:")),
+        "{told:?}"
+    );
+    assert!(
+        told.last().map(|p| p.at[0]) > told.first().map(|p| p.at[0]),
+        "the release is right of the press"
+    );
+    Ok(())
+}
