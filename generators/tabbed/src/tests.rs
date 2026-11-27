@@ -367,3 +367,28 @@ fn the_ws2812b_names_and_types_its_pins() -> Result<(), Vec<Problem>> {
     );
     Ok(())
 }
+
+/// The bend's room may equal the lead thickness: a SOT-23 drawing of body
+/// 1.6, span 2.8, foot 0.45 and lead 0.15 leaves (2.8 − 1.6) / 2 − 0.45 =
+/// 0.15 mm, a bend of zero inner radius, and is made. A nanometre less
+/// room is still refused, on the span.
+#[test]
+fn a_bend_room_equal_to_the_lead_thickness_is_made_and_less_is_refused() {
+    let sot = |foot_length: i64| {
+        let mut params = preset("tabbed-sot-23-6");
+        params.extend([
+            kv("body_width", 1_600_000),
+            kv("span", 2_800_000),
+            kv("foot_length", foot_length),
+            kv("lead_thickness", 150_000),
+        ]);
+        sdk::generate::<Tabbed>(&request(Scope::Component, &params))
+    };
+    assert!(sot(450_000).is_ok(), "{:?}", sot(450_000).err());
+    let refused = sot(450_001).err().unwrap_or_default();
+    assert!(
+        refused.iter().any(|p| p.field.as_deref() == Some("span")
+            && p.message.contains("at least a lead thickness")),
+        "{refused:?}"
+    );
+}

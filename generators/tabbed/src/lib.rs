@@ -323,8 +323,8 @@ fn description_with(presets: Vec<Preset>) -> Description {
             ],
         },
         Rule {
-            text: "The span leaves more than a lead thickness outside the body for the bend: \
-                   (span − body width) / 2 − foot length > lead thickness"
+            text: "The span leaves at least a lead thickness outside the body for the bend: \
+                   (span − body width) / 2 − foot length ≥ lead thickness"
                 .into(),
             fields: vec![
                 "span".into(),
@@ -660,10 +660,11 @@ fn problems(d: &Dims) -> Vec<Problem> {
              more than 1.5 × lead thickness above the seating plane.",
         );
         rule(
-            d.span - 2 * d.foot_length - d.body_width > 2 * t,
+            // Equality is a bend of zero inner radius: a real lead.
+            d.span - 2 * d.foot_length - d.body_width >= 2 * t,
             "span",
-            "The span must leave more than a lead thickness outside the body for the lead to bend \
-             down to its foot ((span − body width) / 2 − foot length > lead thickness).",
+            "The span must leave at least a lead thickness outside the body for the lead to bend \
+             down to its foot ((span − body width) / 2 − foot length ≥ lead thickness).",
         );
     }
     match d.tab {
