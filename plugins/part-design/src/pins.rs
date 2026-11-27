@@ -19,6 +19,8 @@ use sparksmith_generator_sdk::step::wire::{
 
 /// The decision kind of the pin table, as the manifest declares it.
 pub const KIND_PINS: &str = "pin.table";
+/// The decision kind of one function's direction.
+pub const KIND_DIRECTION: &str = "pin.direction";
 /// The bundle's map from a type as a pin table prints it to the directions
 /// its functions may take.
 pub const TYPE_MAP: &str = "data/maps/type-codes.json";
@@ -255,6 +257,9 @@ pub struct Seen {
     pub name: String,
     /// The type as printed; empty when the table gives none.
     pub code: String,
+    /// The labels of its functions, in order.
+    #[serde(default)]
+    pub labels: Vec<String>,
     /// The directions of its functions as written, in order.
     pub directions: Vec<String>,
     /// Its functions whole, kept only for a row whose type the map does not
@@ -369,22 +374,33 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     })
 }
 
-/// Each row of the chunk as a decision: its name as read, with the printed
-/// type as the evidence the direction rests on. Settled when the type is
-/// one the map knows (the directions were held to it); unverified when the
-/// table prints none or one the map does not know.
+/// Each row of the chunk as decisions: `pin/<n>`, its name and printed
+/// type as read off the page, and `pin/<n>/function/<label>/direction` for
+/// each function, its direction by the model. A direction is settled when
+/// the printed type is one the map knows (it was held to it); unverified
+/// when the table prints none or one the map does not know.
 pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
     state
         .chunk_rows
         .iter()
-        .map(|row| row_decision(state, row))
+        .flat_map(|row| {
+            let (ok, note) = type_check(state, row);
+            let mut made = vec![pin_decision(state, row)];
+            made.extend(direction_decisions(
+                state,
+                row,
+                "model",
+                ok,
+                vec![verified("type-direction", ok, &cut(note))],
+            ));
+            made
+        })
         .collect()
 }
 
-/// One row as [`row_decisions`] records it.
-fn row_decision(state: &State, row: &Seen) -> crate::Decision {
-    let known = state.type_map.contains_key(&row.code);
-    let note = if known {
+/// Whether the printed type settles the row's directions, and why not.
+pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
+    let note = if state.type_map.contains_key(&row.code) {
         String::new()
     } else if no_type(&row.code) && row.directions.is_empty() {
         // A pin with no function needs no type.
@@ -394,18 +410,22 @@ fn row_decision(state: &State, row: &Seen) -> crate::Decision {
     } else {
         format!("the type {} is not in the type-code map", row.code)
     };
-    let ok = note.is_empty();
-    let mut evidence = Evidence {
-        source: Source::Document,
-        reference: state.pages.document.clone(),
-        page: state.pages.pin_table,
-        location: "pin table".into(),
-        quote: row.name.clone(),
-    };
+    (note.is_empty(), note)
+}
+
+/// The printed type (or, without one, the name) on the pin table's page.
+fn printed_evidence(state: &State, row: &Seen) -> Evidence {
+    let mut evidence = page(state, &row.name);
     if !no_type(&row.code) {
         evidence.location = "pin table, type".into();
         evidence.quote = row.code.clone();
     }
+    evidence
+}
+
+/// `pin/<n>`: the pin's name, with its printed type as evidence. Both were
+/// found on the cited page as printed, so it is settled.
+fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
     let mut made = decision(
         &format!("pin/{}", row.number),
         KIND_PINS,
@@ -417,27 +437,88 @@ fn row_decision(state: &State, row: &Seen) -> crate::Decision {
                 "Read off page {} of {}; type {} as printed.",
                 state.pages.pin_table, state.pages.document, row.code
             )),
-            verified: vec![verified("type-direction", ok, &cut(note.clone()))],
-            confidence: if ok {
-                Confidence::Medium
-            } else {
-                Confidence::Low
-            },
+            verified: vec![verified("on-page", true, "")],
+            confidence: Confidence::Medium,
             usage: Usage::default(),
             revision: 0,
         },
-        if ok {
-            Status::Settled
-        } else {
-            Status::Unverified
-        },
+        Status::Settled,
     );
     made.candidates = vec![Candidate {
         value: row.name.clone(),
         title: cut(format!("{} (type {})", row.name, row.code)),
-        evidence: vec![evidence],
+        evidence: vec![printed_evidence(state, row)],
     }];
     made
+}
+
+/// A function's label as one segment of a decision id: `~` and `/`
+/// escaped as in a JSON pointer.
+fn segment(label: &str) -> String {
+    label.replace('~', "~0").replace('/', "~1")
+}
+
+/// `pin/<n>/function/<label>/direction` for each function of `row`: its
+/// direction as the row now has it, answered `by` (model, vote, person),
+/// settled when `ok`.
+pub fn direction_decisions(
+    state: &State,
+    row: &Seen,
+    by: &str,
+    ok: bool,
+    checks: Vec<crate::Verified>,
+) -> Vec<crate::Decision> {
+    row.labels
+        .iter()
+        .zip(&row.directions)
+        .map(|(label, direction)| {
+            let mut made = decision(
+                &format!("pin/{}/function/{}/direction", row.number, segment(label)),
+                KIND_DIRECTION,
+                cut(format!(
+                    "Which way does {label} on pin {} of {} go?",
+                    row.number, state.part
+                )),
+                Answer {
+                    value: direction.clone(),
+                    by: by.into(),
+                    why: cut(format!(
+                        "Pin {} ({}) is printed as type {} on page {} of {}.",
+                        row.number, row.name, row.code, state.pages.pin_table, state.pages.document
+                    )),
+                    verified: checks.clone(),
+                    confidence: match (by, ok) {
+                        ("person", _) => Confidence::High,
+                        (_, true) => Confidence::Medium,
+                        _ => Confidence::Low,
+                    },
+                    usage: Usage::default(),
+                    revision: 0,
+                },
+                if ok {
+                    Status::Settled
+                } else {
+                    Status::Unverified
+                },
+            );
+            made.candidates = vec![Candidate {
+                value: direction.clone(),
+                title: cut(format!("{label}: {direction}")),
+                evidence: vec![printed_evidence(state, row)],
+            }];
+            made
+        })
+        .collect()
+}
+
+/// `decisions` as Record requests, each within the wire's bound.
+pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
+    decisions
+        .chunks(limits::DECISIONS)
+        .map(|chunk| Request::Record {
+            decisions: chunk.to_vec(),
+        })
+        .collect()
 }
 
 /// The rows of a chunk as `assist.pinout_edit` takes them, or why the
@@ -507,6 +588,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             number: number.clone(),
             name: row.name.trim().to_string(),
             code: row.code.trim().to_string(),
+            labels: functions.iter().map(|f| f.label.to_string()).collect(),
             directions: functions.iter().map(|f| f.direction.to_string()).collect(),
             functions: if state.type_map.contains_key(row.code.trim()) {
                 Vec::new()
@@ -1004,20 +1086,21 @@ pub fn voted(
         } else {
             format!("written {}; the samples give {said}", written.join(", "))
         };
-        let mut made = row_decision(state, row);
-        if let Some(answer) = made.answer.as_mut() {
-            answer.verified.push(verified("vote", agree, &cut(note)));
-            if agree {
-                answer.by = "vote".into();
-            }
-        }
-        if agree {
-            made.status = Status::Settled;
-        } else {
+        let (_, typed) = type_check(state, row);
+        decisions.extend(direction_decisions(
+            state,
+            row,
+            if agree { "vote" } else { "model" },
+            agree,
+            vec![
+                verified("type-direction", false, &cut(typed)),
+                verified("vote", agree, &cut(note)),
+            ],
+        ));
+        if !agree {
             state.split.push(row.clone());
             state.said.push(said);
         }
-        decisions.push(made);
         rows.push(Vote {
             number: &row.number,
             written: &row.directions,
@@ -1060,7 +1143,7 @@ pub fn voted(
             Status::Unverified
         },
     ));
-    let mut requests = vec![Request::Record { decisions }];
+    let mut requests = records(decisions);
     requests.extend(counted(state));
     requests
 }
@@ -1203,22 +1286,25 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     let mut decisions = Vec::new();
     for row in &mut split {
         row.directions = row.functions.iter().map(|f| f.direction.clone()).collect();
-        let mut made = row_decision(state, row);
-        if let Some(answer) = made.answer.as_mut() {
-            answer.by = "person".into();
-            answer.why = cut(format!(
-                "Set by the person from page {}: {}.",
-                state.pages.pin_table,
-                row.directions.join(", ")
-            ));
-            answer.verified.push(verified("person", true, ""));
-            answer.confidence = Confidence::High;
+        row.labels = row.functions.iter().map(|f| f.label.clone()).collect();
+        for mut made in direction_decisions(
+            state,
+            row,
+            "person",
+            true,
+            vec![verified("person", true, "")],
+        ) {
+            if let Some(answer) = made.answer.as_mut() {
+                answer.why = cut(format!(
+                    "Set by the person from page {} of {}.",
+                    state.pages.pin_table, state.pages.document
+                ));
+            }
+            decisions.push(made);
         }
-        made.status = Status::Settled;
-        decisions.push(made);
     }
     state.pin_edit = fix_params(state, &split);
-    let mut requests = vec![Request::Record { decisions }];
+    let mut requests = records(decisions);
     requests.extend(crate::ask(state, "pin-fix", Phase::PinFix));
     requests
 }

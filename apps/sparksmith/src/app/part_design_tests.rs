@@ -364,6 +364,25 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
     assert!(summary.contains("applied to its draft"), "{summary}");
     // After: the made part's draft has FB as the person set it.
     assert_eq!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
+    // The ledger the run kept: FB's direction is the person's, its value
+    // the new one; the pin's name stays the model's.
+    let folder = block(&ax)
+        .and_then(|b| b.folder.clone())
+        .ok_or("the run is not kept")?;
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        folder.join(sparksmith_assist::engine::RUN_FILE),
+    )?)?;
+    let answer = |id: &str| {
+        kept["run"]["ledger"]["decisions"]
+            .as_array()
+            .and_then(|all| all.iter().find(|d| d["id"] == id))
+            .map(|d| (d["answer"]["by"].clone(), d["answer"]["value"].clone()))
+    };
+    assert_eq!(
+        answer("pin/6/function/FB/direction"),
+        Some((json!("person"), json!("output")))
+    );
+    assert_eq!(answer("pin/6"), Some((json!("model"), json!("FB"))));
     Ok(())
 }
 

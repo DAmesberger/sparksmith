@@ -27,7 +27,7 @@
         {"model": {"prompt": "pin-vote", "schema": "pin-table", "samples": 2}},
         "person"
       ],
-      "pass": ["pin-count", "type-direction"],
+      "pass": ["pin-count"],
       "attempts": 3
     }
   }

@@ -1502,13 +1502,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         None => {
                             let decisions = pins::row_decisions(&state);
                             // The rows the rules leave unsettled go to the vote.
-                            for (row, made) in state.chunk_rows.clone().into_iter().zip(&decisions)
-                            {
-                                if made.status != Status::Settled {
+                            for row in state.chunk_rows.clone() {
+                                if !pins::type_check(&state, &row).0 {
                                     state.doubt.push(row);
                                 }
                             }
-                            let mut requests = vec![Request::Record { decisions }];
+                            let mut requests = pins::records(decisions);
                             state.chunk_rows.clear();
                             requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
                             requests
