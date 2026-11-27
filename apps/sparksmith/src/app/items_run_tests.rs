@@ -233,3 +233,32 @@ fn every_view_answers_its_step_through_the_run_block() -> Fallible {
     );
     Ok(())
 }
+
+/// An item opened larger leaves the assistant column as it was: its title
+/// stays where it was and whole, and the chat's line about the item fits
+/// the column (live check: the column grew under a line that could not
+/// wrap, and its left edge was cut, "ssistant").
+#[test]
+fn opening_an_item_larger_keeps_the_assistant_column() -> Fallible {
+    let mut ax = app_with_fixture()?;
+    let part = drafted(&mut ax)?;
+    show(&mut ax, "preview2d", &json!({"part": part}))?;
+    wait(&mut ax, "the preview item", |ax| {
+        ax.has(Role::Button, "Continue")
+    })?;
+    ax.settle();
+    let title = |ax: &Ax| ax.find(Role::Label, "Assistant").map(|n| n.rect);
+    let before = title(&ax)?;
+    ax.button("Open View preview2d larger")?;
+    ax.settle();
+    ax.settle();
+    let after = title(&ax)?;
+    assert_eq!(before, after, "the column moved or grew");
+    let back = ax.find(Role::Button, "Back to the chat")?;
+    assert!(
+        back.rect.right() <= ax.window.x,
+        "{:?} beyond the window",
+        back.rect
+    );
+    Ok(())
+}
