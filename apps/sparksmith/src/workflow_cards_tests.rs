@@ -1059,3 +1059,68 @@ fn a_dropped_kicad_project_offers_the_import_plugin() -> Fallible {
     assert_eq!(cards.offers(), 0);
     Ok(())
 }
+
+/// A project value has its own picker, never the datasheet one: File…
+/// asks for a file filtered to the input's accepted extensions, Folder…
+/// for a folder, which must hold such a file; the path is its value.
+#[test]
+fn a_project_field_picks_a_file_or_folder_of_its_extensions() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Project {
+            field: field("project", "KiCad project", false),
+            accept: vec!["kicad_pro".into()],
+            path: None,
+        },
+    );
+    chat.settle();
+    chat.click(Role::Button, "File…")?;
+    let [CardAction::PickProject { card, picker }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        picker,
+        &ProjectPicker {
+            mode: PickMode::File,
+            extensions: vec!["kicad_pro".into()],
+        }
+    );
+    let card = card.clone();
+    chat.actions.clear();
+    chat.click(Role::Button, "Folder…")?;
+    let [CardAction::PickProject { picker, .. }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(picker.mode, PickMode::Folder);
+    chat.actions.clear();
+    // A folder without a project file, or a PDF, is refused; a folder
+    // holding one is taken.
+    let empty = chat.dir.path().join("empty");
+    std::fs::create_dir_all(&empty)?;
+    assert!(chat.cards.project_picked(&card, empty).is_some());
+    let pdf = chat.pdf("sheet.pdf")?;
+    assert!(chat.cards.project_picked(&card, pdf).is_some());
+    let board = chat.dir.path().join("board");
+    std::fs::create_dir_all(&board)?;
+    std::fs::write(board.join("board.kicad_pro"), "{}")?;
+    assert_eq!(chat.cards.project_picked(&card, board.clone()), None);
+    chat.read()?;
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        Value::Object(values.clone()),
+        json!({"project": [board.display().to_string()]})
+    );
+    Ok(())
+}

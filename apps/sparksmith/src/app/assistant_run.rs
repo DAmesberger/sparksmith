@@ -141,7 +141,9 @@ impl App {
                     }
                 }
                 // The window carries these out when they are chosen.
-                CardAction::Show { .. } | CardAction::PickFiles { .. } => {}
+                CardAction::Show { .. }
+                | CardAction::PickFiles { .. }
+                | CardAction::PickProject { .. } => {}
             }
         }
         self.workflow_cards.outbox.extend(waiting);

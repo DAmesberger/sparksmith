@@ -70,6 +70,22 @@ impl App {
             self.workflow_pick = None;
             self.workflow_cards.picked(&card, paths);
         }
+        if let Some((card, receiver)) = &self.project_pick
+            && let Ok(path) = receiver.try_recv()
+        {
+            let card = card.clone();
+            self.project_pick = None;
+            if let Some(path) = path
+                && let Some(why) = self.workflow_cards.project_picked(&card, path)
+            {
+                self.messages.push(Level::Info, &why, self.now);
+                self.toast(
+                    Level::Info,
+                    crate::refusal::clip(&why, crate::refusal::MAX_SHOWN),
+                    Vec::new(),
+                );
+            }
+        }
         for key in self.workflow_cards.take_new() {
             self.assistant
                 .conversation
@@ -113,6 +129,9 @@ impl App {
             }
             CardAction::PickFiles { card } => {
                 self.workflow_pick = Some((card, self.files.pick_pdfs()));
+            }
+            CardAction::PickProject { card, picker } => {
+                self.project_pick = Some((card, self.files.pick_project(&picker)));
             }
             other => self.workflow_cards.outbox.push(other),
         }

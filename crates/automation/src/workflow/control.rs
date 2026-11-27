@@ -23,6 +23,9 @@ pub enum Control {
     Choice,
     /// File picker and drop target for documents.
     Datasheet,
+    /// A picker for one project of another tool: a file of an accepted
+    /// extension, or a folder holding one.
+    Project,
     /// A URL, fetched only through an Ask.
     Url,
     /// Pages such as `"1-5, 31, 32"` against the file's page count.
@@ -38,11 +41,12 @@ pub enum Control {
 }
 
 impl Control {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Text,
         Self::Number,
         Self::Choice,
         Self::Datasheet,
+        Self::Project,
         Self::Url,
         Self::PageRanges,
         Self::Impact,
@@ -57,6 +61,7 @@ impl Control {
             Self::Number => "number",
             Self::Choice => "choice",
             Self::Datasheet => "datasheet",
+            Self::Project => "project",
             Self::Url => "url",
             Self::PageRanges => "page_ranges",
             Self::Impact => "impact",
@@ -74,7 +79,8 @@ impl Control {
                 Self::Number
             }
             InputType::Enum | InputType::EnumFrom => Self::Choice,
-            InputType::Files | InputType::Project => Self::Datasheet,
+            InputType::Files => Self::Datasheet,
+            InputType::Project => Self::Project,
             InputType::Url => Self::Url,
             InputType::PageRanges => Self::PageRanges,
         }
@@ -90,13 +96,14 @@ impl Control {
                     InputType::Length | InputType::Angle | InputType::Number | InputType::Integer
                 )
                 | (Self::Choice, InputType::Enum | InputType::EnumFrom)
-                | (Self::Datasheet, InputType::Files | InputType::Project)
+                | (Self::Datasheet, InputType::Files)
+                | (Self::Project, InputType::Project)
                 | (Self::Url, InputType::Url)
                 | (Self::PageRanges, InputType::PageRanges)
         )
     }
 
-    /// Whether the person gives a value through it (the first six).
+    /// Whether the person gives a value through it (the first seven).
     pub const fn takes_input(self) -> bool {
         matches!(
             self,
@@ -104,6 +111,7 @@ impl Control {
                 | Self::Number
                 | Self::Choice
                 | Self::Datasheet
+                | Self::Project
                 | Self::Url
                 | Self::PageRanges
         )
@@ -231,6 +239,14 @@ pub enum ControlCard {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         files: Vec<FileChip>,
     },
+    /// One project of another tool: a file of an extension in `accept`
+    /// (without its dot), or a folder holding one; never a document.
+    Project {
+        field: Field,
+        accept: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
     Url {
         field: Field,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -282,6 +298,7 @@ impl ControlCard {
             Self::Number { .. } => Control::Number,
             Self::Choice { .. } => Control::Choice,
             Self::Datasheet { .. } => Control::Datasheet,
+            Self::Project { .. } => Control::Project,
             Self::Url { .. } => Control::Url,
             Self::PageRanges { .. } => Control::PageRanges,
             Self::Impact { .. } => Control::Impact,
@@ -376,6 +393,14 @@ impl ControlCard {
                         bytes: 0,
                     })
                     .collect(),
+            },
+            Control::Project => Self::Project {
+                field,
+                accept: input.accept.clone(),
+                path: value
+                    .and_then(|v| v.as_array().and_then(|l| l.first()).or(Some(v)))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
             },
             Control::Url => Self::Url {
                 field,

@@ -167,6 +167,11 @@ pub struct App {
     asks: window_host::AskSlot,
     /// A datasheet field's Choose…: its card and the picker's answer.
     workflow_pick: Option<(String, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    /// A project field's File… or Folder…: its card and the picker's answer.
+    project_pick: Option<(
+        String,
+        std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    )>,
     /// ⌘ commands pressed over a focused field, run once it committed.
     after_commit: command_dispatch::AfterCommit,
     help: help_sheet::HelpSheet,
@@ -406,6 +411,7 @@ impl App {
             workflow_cards: Default::default(),
             asks: Default::default(),
             workflow_pick: None,
+            project_pick: None,
             after_commit: Default::default(),
             help: Default::default(),
             settings_window: Default::default(),
@@ -1438,6 +1444,7 @@ impl App {
         );
         self.workflow_cards.document_opened();
         self.workflow_pick = None;
+        self.project_pick = None;
         self.asks.shown = None;
         self.editors_replaced();
     }
@@ -1478,6 +1485,7 @@ impl App {
             assistant: _,
             workflow_cards: _,
             workflow_pick: _,
+            project_pick: _,
             asks: _,
             // The window's and the person's.
             workspace: _,
