@@ -137,9 +137,9 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
             super::chart::show(ui, draw, &super::chart::Spec { id, at, kind: *kind, x, y }, data, suffix);
         }
         Part::Drawing { id, at } => super::drawing::show(ui, draw, id, at, data, suffix),
-        Part::Image { at } => super::image::show(ui, draw.host, at, data),
-        Part::Preview3d { at } => super::preview3d::show(ui, draw.host, at, data),
-        Part::Preview2d { at } => super::preview2d::show(ui, draw.host, at, data),
+        Part::Image { at } => super::image::show(ui, draw.host, at, data, draw.item.large),
+        Part::Preview3d { at } => super::preview3d::show(ui, draw.host, at, data, draw.item.large),
+        Part::Preview2d { at } => super::preview2d::show(ui, draw.host, at, data, draw.item.large),
         Part::Pinmap { id, at, rows_at, key } => {
             super::pinmap::show(ui, draw, &super::pinmap::Spec { id, at, rows_at, key }, data, suffix);
         } // Refused before drawing (`supported`).

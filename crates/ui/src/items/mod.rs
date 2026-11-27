@@ -159,6 +159,26 @@ pub struct PinLook {
     pub chosen: bool,
 }
 
+/// The most room a picture of a view takes: `cap` in the chat, and in the
+/// item's own larger window the height left in it (less a footer row), so
+/// a preview or a canvas grows with the window instead of staying the
+/// chat's size.
+pub(crate) fn room(ui: &Ui, large: bool, cap: f32) -> f32 {
+    let t = crate::theme::Tokens::get();
+    let left = ui.available_height() - 2.0 * t.control_height;
+    if large && left.is_finite() { left.max(cap) } else { cap }
+}
+
+/// Keep the arrow keys for a view that moves its choice with them (a pin
+/// map, a drawing, a chart, a canvas) while it has the keyboard: otherwise
+/// egui's own arrow navigation also moves the keyboard to the next widget.
+pub(crate) fn hold_arrows(ui: &Ui, response: &egui::Response) {
+    if response.has_focus() {
+        let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, filter));
+    }
+}
+
 /// The theme's colour of `role`: the one place an item's roles become
 /// colours.
 pub fn role_ink(role: sparksmith_items::Role) -> egui::Color32 {

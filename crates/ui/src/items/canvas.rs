@@ -35,7 +35,9 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
     let part = format!("{}{suffix}", spec.id);
     let handle = shown(read(data, spec.at));
     let live = draw.live();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::click_and_drag());
+    let height = super::room(ui, draw.item.large, HEIGHT);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    super::hold_arrows(ui, &response);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_md, t.control_fill);
     let view = draw.state.views.get(&part).copied();

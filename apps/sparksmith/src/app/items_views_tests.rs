@@ -149,6 +149,15 @@ fn a_pinmap_paints_the_package_and_a_pin_answers_its_row() -> Fallible {
         views.find(Role::RadioButton, "Pin 2 B, ? check")?;
         views.frame(click(first.center()), &item, &host, &mut state);
         assert_eq!(state.answer.chosen.get("map"), Some(&vec!["1".to_owned()]));
+        // A frame passes before the next key, as in a window.
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(key(Key::ArrowRight), &item, &host, &mut state);
+        assert_eq!(state.answer.chosen.get("map"), Some(&vec!["2".to_owned()]));
+        // The map keeps the keyboard: a second arrow moves the choice
+        // again instead of the keyboard to the next widget (live check).
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(key(Key::ArrowDown), &item, &host, &mut state);
+        assert_eq!(state.answer.chosen.get("map"), Some(&vec!["1".to_owned()]));
         views.frame(key(Key::ArrowRight), &item, &host, &mut state);
         assert_eq!(state.answer.chosen.get("map"), Some(&vec!["2".to_owned()]));
         views.frame(vec![], &item, &host, &mut state);
@@ -667,7 +676,8 @@ fn a_chart_draws_its_rows_and_a_mark_answers_its_row() -> Fallible {
         {"part": "chart", "id": "spread", "at": "/ripple", "kind": "scatter", "x": "load", "y": ["mv"]}]))?;
     let data = json!({
         "loops": [
-            {"loop": "Input", "built": 12.4, "example": 4.0},
+            // A decimal as the host carries one in an item's data: text.
+            {"loop": "Input", "built": "12.4", "example": 4.0},
             {"loop": "Boot", "built": 3.1, "example": 2.9},
             {"loop": "Output", "built": 6.0, "example": 5.5}],
         "ripple": [
@@ -814,14 +824,19 @@ fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
             &mut state,
         );
         assert_eq!(state.answer.chosen.get("land").map(Vec::len), Some(2));
-        // The keys zoom in, then 0 fits again.
+        // The keys zoom in, then 0 fits again; an arrow between keeps the
+        // keyboard on the canvas (live check).
         let before = views.find(Role::CheckBox, "Pad 1")?.rect;
+        views.frame(key(Key::Plus), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(key(Key::ArrowLeft), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
         views.frame(key(Key::Plus), &item, &host, &mut state);
         views.frame(vec![], &item, &host, &mut state);
         let zoomed = views.find(Role::CheckBox, "Pad 1")?.rect;
         assert!(
-            zoomed.width() > before.width() * 1.2,
-            "{before:?} {zoomed:?}"
+            zoomed.width() > before.width() * 1.5,
+            "two zooms: {before:?} {zoomed:?}"
         );
         views.frame(key(Key::Num0), &item, &host, &mut state);
         views.frame(vec![], &item, &host, &mut state);
@@ -891,5 +906,44 @@ fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
         told.last().map(|p| p.at[0]) > told.first().map(|p| p.at[0]),
         "the release is right of the press"
     );
+    Ok(())
+}
+
+/// In the item's own larger window a preview takes the room there (live
+/// check: it stayed the chat's 220 points high in a window three times
+/// taller).
+#[test]
+fn a_preview_grows_in_the_larger_window() -> Fallible {
+    let (engine, handles) = two_drafted()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+        pages: None,
+    };
+    let layout = layout(json!([{"part": "preview2d", "at": "/one"}]))?;
+    let data = json!({"one": handles[0][1]});
+    let mut heights = Vec::new();
+    for large in [false, true] {
+        let item = Item {
+            id: egui::Id::unique("preview-room"),
+            layout: &layout,
+            data: &data,
+            waits: Waits::No,
+            closed: None,
+            large,
+            active: false,
+        };
+        let mut views = Views::new();
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let image = views
+            .nodes
+            .iter()
+            .find(|n| n.role == Role::Image)
+            .ok_or("no preview")?;
+        heights.push(image.rect.height());
+    }
+    assert!(heights[1] > heights[0] * 1.5, "{heights:?}");
     Ok(())
 }

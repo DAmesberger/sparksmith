@@ -14,7 +14,7 @@ const MAX_HEIGHT: f32 = 220.0;
 /// Candidates compared at once: the theme has two colours for them.
 const COMPARED: usize = 2;
 
-pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value) {
+pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value, large: bool) {
     let t = Tokens::get();
     let value = read(data, at);
     let handles: Vec<String> = match value {
@@ -26,7 +26,8 @@ pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value) 
     let drawn: Vec<(&str, Option<egui::Color32>)> =
         handles.iter().take(COMPARED).zip(roles).map(|(h, role)| (h.as_str(), (handles.len() > 1).then(|| role_ink(role)))).collect();
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 0.6).min(MAX_HEIGHT)), Sense::hover());
+    let height = (width * 0.6).min(super::room(ui, large, MAX_HEIGHT));
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.radius_md, t.control_fill);
     painter.rect_stroke(rect, t.radius_md, egui::Stroke::new(1.0, t.control_border), egui::StrokeKind::Inside);

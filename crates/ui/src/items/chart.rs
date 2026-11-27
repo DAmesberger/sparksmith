@@ -29,6 +29,14 @@ pub(super) struct Spec<'a> {
     pub y: &'a [String],
 }
 
+/// A cell's value as a number: a JSON number, or a decimal as text, which
+/// is how an item's data carries one (the host takes only integers as
+/// numbers, so `12.4` arrives as `"12.4"`).
+fn number_of(value: &Value) -> Option<f64> {
+    let v = value.as_f64().or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    v.is_finite().then_some(v)
+}
+
 /// A value as the chart labels it: at most four significant digits.
 fn number(v: f64) -> String {
     let text = format!("{v:.4}");
@@ -44,8 +52,7 @@ pub(super) fn show(ui: &mut egui::Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, 
         return;
     }
     let xs: Vec<String> = rows.iter().map(|r| shown(&r[spec.x])).collect();
-    let values: Vec<Vec<Option<f64>>> =
-        spec.y.iter().map(|column| rows.iter().map(|r| r[column].as_f64().filter(|v| v.is_finite())).collect()).collect();
+    let values: Vec<Vec<Option<f64>>> = spec.y.iter().map(|column| rows.iter().map(|r| number_of(&r[column])).collect()).collect();
     let all = values.iter().flatten().flatten().copied();
     let (lo, hi) = all.fold((0.0_f64, 0.0_f64), |(lo, hi), v| (lo.min(v), hi.max(v)));
     let hi = if hi > lo { hi } else { lo + 1.0 };
@@ -123,7 +130,7 @@ pub(super) fn show(ui: &mut egui::Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, 
         1 => "1 row".to_owned(),
         n => format!("{n} rows"),
     };
-    let look = Look { what: "Chart", count: &count, chosen: chosen_mark.as_deref(), live: draw.live(), words: &words };
+    let look = Look { what: "Chart", count: &count, chosen: chosen_mark.as_deref(), live: draw.live(), large: draw.item.large, words: &words };
     let picked = paint(ui, &part, &drawing, &look);
     let row = picked.and_then(|id| id.strip_prefix("row-").and_then(|i| i.parse::<usize>().ok())).and_then(|i| xs.get(i).cloned());
     if let Some(x) = row.filter(|x| chosen.as_ref() != Some(x)) {
