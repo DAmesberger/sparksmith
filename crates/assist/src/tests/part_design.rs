@@ -891,18 +891,53 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // more model request, and nothing for the person.
             "exr6-pitch-not-printed: partial generator requests=5 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // The 24 November mistakes, made up: each first pin table is
+            // refused for what is wrong with it (below), the second is right.
+            "exr6-row-off-page: partial generator requests=5 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.table 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
             "exr6-several-presets-fit: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
+            "exs6-role-capacity-pad-count: partial generator requests=5 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
+            "exs6-spi-read-as-inputs: partial generator requests=5 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
+            "exs6-two-pins-one-role: partial generator requests=5 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
              | part.known 1/0/0/0",
         ],
         "{records}"
     );
-    // One more request a case on the generator path: its pin table.
-    assert_eq!(backend.wire.posts.len(), 23);
+    // Each made-up 24 November case was caught by its own check: the words
+    // the second pin-table request carried back to the model.
+    for (case, caught) in [
+        (
+            "exr6-row-off-page",
+            "Not printed on page 1 as given: pin 5's name VOUT",
+        ),
+        (
+            "exs6-spi-read-as-inputs",
+            "Pin 5 (SDO) is printed as type O, which allows output or power_output",
+        ),
+        (
+            "exs6-role-capacity-pad-count",
+            "role SCK of SPI0 (a SPI SCK) has capacity 2",
+        ),
+        ("exs6-two-pins-one-role", "The preview of the rows finds"),
+    ] {
+        let record = std::fs::read_to_string(out.join(case).join(crate::engine::RECORD_FILE))?;
+        assert!(record.contains(caught), "{case}: {caught}\n{record}");
+    }
+    // One more request a case on the generator path: its pin table; two
+    // for each made-up case, whose first table is refused.
+    assert_eq!(backend.wire.posts.len(), 43);
     Ok(())
 }
 
