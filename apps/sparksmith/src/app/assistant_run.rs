@@ -639,3 +639,7 @@ mod plugin_tests;
 #[cfg(test)]
 #[path = "part_design_tests.rs"]
 mod part_design_tests;
+
+#[cfg(test)]
+#[path = "items_run_tests.rs"]
+mod items_run_tests;

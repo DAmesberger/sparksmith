@@ -42,6 +42,10 @@ fn extent(drawing: &sparksmith_items::Drawing) -> Option<([f64; 2], [f64; 2])> {
 
 pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, data: &Value, suffix: &str) {
     let part = format!("{id}{suffix}");
+    if read(data, at).is_null() {
+        crate::chat_cards::note(ui, "The drawing is empty");
+        return;
+    }
     let drawing =
         serde_json::from_value::<sparksmith_items::Drawing>(read(data, at).clone()).map_err(|e| e.to_string()).and_then(|d| d.check().map(|()| d));
     let drawing = match drawing {
@@ -54,7 +58,7 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
     let chosen: Option<String> = draw.state.answer.chosen.get(&part).and_then(|c| c.first().cloned());
     let words = |name: &str| name.to_owned();
     let count = format!("{} shapes", drawing.shapes.len());
-    let look = Look { what: "Drawing", count: &count, chosen: chosen.as_deref(), live: draw.live(), words: &words };
+    let look = Look { what: "Drawing", count: &count, chosen: chosen.as_deref(), live: draw.live(), large: draw.item.large, words: &words };
     if let Some(name) = paint(ui, &part, &drawing, &look) {
         let mut change = ItemAnswer::default();
         change.chosen.insert(part.clone(), vec![name]);
@@ -70,6 +74,8 @@ pub(super) struct Look<'a> {
     pub count: &'a str,
     pub chosen: Option<&'a str>,
     pub live: bool,
+    /// Drawn in the item's own larger window: it takes the room there.
+    pub large: bool,
     pub words: &'a dyn Fn(&str) -> String,
 }
 
@@ -84,12 +90,15 @@ pub(super) fn paint(ui: &mut Ui, part: &str, drawing: &sparksmith_items::Drawing
     };
     let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
     let width = ui.available_width();
-    let height = (width * (span[1] / span[0]) as f32).min(MAX_HEIGHT);
+    let height = (width * (span[1] / span[0]) as f32).min(super::room(ui, look.large, MAX_HEIGHT));
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let area = rect.shrink(t.space_8);
     let scale = (f64::from(area.width()) / span[0]).min(f64::from(area.height()) / span[1]);
     let mid = [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let at = |x: f64, y: f64| -> Pos2 { pos2(area.center().x + ((x - mid[0]) * scale) as f32, area.center().y - ((y - mid[1]) * scale) as f32) };
+    if look.live {
+        super::hold_arrows(ui, &response);
+    }
     let painter = ui.painter_at(rect);
     let chosen = look.chosen.map(str::to_owned);
     let live = look.live;
