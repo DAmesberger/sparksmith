@@ -1256,3 +1256,74 @@ fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
     assert_eq!(nc.status, Status::Settled);
     Ok(())
 }
+
+/// The EXR-6 with pins 3 and 6 both given UART0's TX as their first (the
+/// default) function, and the TX role given `capacity`.
+fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
+    let tx = |name: &str, number: &str, own: &str| {
+        json!({"number": number, "name": name, "type": "I/O", "functions": [
+            {"label": format!("UART0_TX_{number}"), "direction": "output", "peripheral": "UART0", "role": "TX"},
+            {"label": name, "direction": own},
+        ]})
+    };
+    says(
+        id,
+        "pin-table",
+        json!({
+            "pins": [
+                row("1", "IN", "P", Some("power_input")),
+                row("2", "GND", "P", Some("power_input")),
+                tx("EN", "3", "input"),
+                row("4", "NC", "-", None),
+                row("5", "OUT", "O", Some("power_output")),
+                tx("FB", "6", "input"),
+            ],
+            "peripherals": [{"label": "UART0", "roles": [{"label": "TX", "capacity": capacity}]}],
+        }),
+    )
+}
+
+const IO_TABLE: &str =
+    "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I/O 4 NC - 5 OUT O 6 FB I/O";
+
+/// The right rows of [`IO_TABLE`]: EN and FB as printed, I/O, used as inputs.
+fn io_rows(id: &str) -> Value {
+    pins_with(id, |rows| {
+        rows[2] = row("3", "EN", "I/O", Some("input"));
+        rows[5] = row("6", "FB", "I/O", Some("input"));
+    })
+}
+
+/// The 24 November mistake, first half: a single-signal role (a UART TX,
+/// by the bundle's role-kind map) given room for every pad that can carry
+/// it. The plugin refuses it with the reason; nothing reaches the preview.
+#[test]
+fn a_single_signal_role_wider_than_one_goes_back_with_the_reason() -> Fallible {
+    let ran = pins_run_on(IO_TABLE, vec![two_pins_on_tx("p1", 2), io_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(
+        told.contains("its capacity is 1: role TX of UART0 (a UART TX) has capacity 2"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// Second half: with the capacity right, the preview catches two pins on
+/// the one TX, and the rows go back with the preview's words.
+#[test]
+fn two_pins_on_one_tx_are_caught_by_the_preview() -> Fallible {
+    let ran = pins_run_on(IO_TABLE, vec![two_pins_on_tx("p1", 1), io_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(told.contains("The preview of the rows finds:"), "{told}");
+    assert!(
+        told.contains("Role ‘TX’ of ‘UART0’ has capacity 1 but 2"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}

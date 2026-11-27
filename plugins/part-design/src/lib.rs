@@ -156,6 +156,7 @@ pub enum Phase {
     PinCite,
     PinEdit,
     PinCount,
+    PinPreview,
     Done,
     Cancelled,
     Failed,
@@ -302,6 +303,9 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
+    /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
+    #[serde(default)]
+    pub role_kinds: BTreeMap<String, pins::RoleKind>,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1169,6 +1173,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 made_summary: String::new(),
                 type_map: BTreeMap::new(),
                 chunk_rows: Vec::new(),
+                role_kinds: BTreeMap::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1317,7 +1322,50 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         let read: Codes = codec::read(view.as_bytes(), limit).unwrap_or_default();
                         state.type_map = read.codes;
                     }
+                    ask(&mut state, "pin-roles", Phase::PinText)
+                }
+                // Without its map no role is known to carry one signal.
+                ("pin-roles", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Kinds {
+                        #[serde(rename = "/kinds", default)]
+                        kinds: BTreeMap<String, pins::RoleKind>,
+                    }
+                    if refusal.is_none() {
+                        let read: Kinds = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        state.role_kinds = read.kinds;
+                    }
                     ask(&mut state, "pins", Phase::Pins)
+                }
+                ("pin-preview", Some(refusal)) => {
+                    pins::refused(&mut state, refusal.message.clone())
+                }
+                ("pin-preview", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Finding {
+                        #[serde(default)]
+                        code: String,
+                        #[serde(default)]
+                        message: String,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Found {
+                        #[serde(rename = "/findings", default)]
+                        findings: Vec<Finding>,
+                    }
+                    let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let findings: Vec<(String, String)> = found
+                        .findings
+                        .into_iter()
+                        .map(|f| (f.code, f.message))
+                        .collect();
+                    match pins::previewed(&findings) {
+                        Some(why) => pins::refused(&mut state, why),
+                        None => pins::counted(&mut state),
+                    }
                 }
                 ("pin-cite", refusal) => {
                     #[derive(Default, Deserialize)]
@@ -1378,7 +1426,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
                         }
-                        pins::counted(&mut state)
+                        ask(&mut state, "pin-preview", Phase::PinPreview)
                     } else {
                         pins::refused(
                             &mut state,

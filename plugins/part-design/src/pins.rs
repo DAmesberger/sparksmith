@@ -22,6 +22,19 @@ pub const KIND_PINS: &str = "pin.table";
 /// The bundle's map from a type as a pin table prints it to the directions
 /// its functions may take.
 pub const TYPE_MAP: &str = "data/maps/type-codes.json";
+/// The bundle's map of peripheral kinds and their single-signal roles.
+pub const ROLE_MAP: &str = "data/maps/role-kinds.json";
+
+/// A peripheral kind of the role map: the labels it goes by and the roles
+/// that carry one signal (a UART's TX), so are held by one pin at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct RoleKind {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub single: Vec<String>,
+}
 /// Most rows one model request reads.
 pub const CHUNK: u32 = 40;
 /// Most functions one row lists (`library.pinout_preview`'s bound).
@@ -242,6 +255,56 @@ pub struct Seen {
     pub functions: usize,
 }
 
+/// The kind of the role map a peripheral is: its stated kind, or the kind
+/// whose names its label starts with, followed by a number or nothing
+/// (`UART0`, `USART2`, `SPI`).
+fn kind_of<'m>(state: &'m State, peripheral: &Peripheral) -> Option<(&'m str, &'m RoleKind)> {
+    let label = peripheral.label.trim();
+    state.role_kinds.iter().find_map(|(kind, of)| {
+        let stated = peripheral.kind.trim().eq_ignore_ascii_case(kind);
+        let named = of.names.iter().any(|name| {
+            label.len() >= name.len()
+                && label.is_char_boundary(name.len())
+                && label[..name.len()].eq_ignore_ascii_case(name)
+                && label[name.len()..]
+                    .trim_start_matches(['_', '-', ' '])
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+        });
+        (stated || named).then_some((kind.as_str(), of))
+    })
+}
+
+/// Why a peripheral's single-signal role is given room for more than one
+/// pin: a UART's TX is one signal, so one pin holds it at a time. A
+/// capacity set to the pads that can carry it would let the preview pass
+/// two pins on it without a conflict.
+fn wide_role(state: &State, peripherals: &[Peripheral]) -> Option<String> {
+    let mut wide = Vec::new();
+    for peripheral in peripherals {
+        let Some((kind, of)) = kind_of(state, peripheral) else {
+            continue;
+        };
+        for role in &peripheral.roles {
+            let label = role.label.trim();
+            if role.capacity > 1 && of.single.iter().any(|s| s.eq_ignore_ascii_case(label)) {
+                wide.push(format!(
+                    "role {label} of {} (a {} {label}) has capacity {}",
+                    peripheral.label.trim(),
+                    kind.to_ascii_uppercase(),
+                    role.capacity
+                ));
+            }
+        }
+    }
+    (!wide.is_empty()).then(|| {
+        format!(
+            "A role that carries one signal is held by one pin at a time, so its capacity is 1: {}. List every pin that can carry it as a function; give the role capacity 1.",
+            wide.join("; ")
+        )
+    })
+}
+
 /// Whether `word` is printed on the page as a word of its own (a cell of a
 /// table), whatever the case: `IN` is not found in `PIN`.
 pub fn printed(text: &str, word: &str) -> bool {
@@ -359,6 +422,9 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
     let (from, to) = rows_of(state.terminals, state.chunk);
     if chunk.pins.is_empty() {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
+    }
+    if let Some(why) = wide_role(state, &chunk.peripherals) {
+        return Err(why);
     }
     let mut pins = Vec::new();
     let mut seen = Vec::new();
@@ -501,6 +567,22 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: TYPE_MAP.into(),
             want: vec!["/codes".into()],
         },
+        "pin-roles" => Request::Data {
+            id,
+            file: ROLE_MAP.into(),
+            want: vec!["/kinds".into()],
+        },
+        "pin-preview" => call(
+            "assist.pinout_preview",
+            json(&Preview {
+                handle: &state.pin_doc,
+                target: Target {
+                    target: "new",
+                    name: &state.part,
+                },
+            }),
+            &["/findings"],
+        ),
         "pin-cite" => Request::Data {
             id,
             file: state.pin_text.clone(),
@@ -623,7 +705,15 @@ fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
                 "Read off page {} of {}.",
                 state.pages.pin_table, state.pages.document
             ),
-            verified: vec![verified("pin-count", ok, &cut(note.to_string()))],
+            verified: if ok {
+                vec![
+                    verified("pin-count", true, ""),
+                    verified("role-capacity", true, ""),
+                    verified("pin-preview", true, ""),
+                ]
+            } else {
+                vec![verified("pin-count", false, &cut(note.to_string()))]
+            },
             confidence: if ok {
                 Confidence::Medium
             } else {
@@ -664,4 +754,39 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Target<'a> {
+    target: &'static str,
+    name: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Preview<'a> {
+    handle: &'a str,
+    target: Target<'a>,
+}
+
+/// A finding of the preview that refuses the rows: the fixed functions
+/// and defaults take a role more often than it holds (two pins on one
+/// UART TX).
+pub const DOUBLE_USE: &str = "function.default_conflict";
+
+/// What the preview found against the rows, in its own words; None when
+/// nothing.
+pub fn previewed(findings: &[(String, String)]) -> Option<String> {
+    let found: Vec<&str> = findings
+        .iter()
+        .filter(|(code, _)| code == DOUBLE_USE)
+        .map(|(_, message)| message.as_str())
+        .collect();
+    (!found.is_empty()).then(|| {
+        format!(
+            "The preview of the rows finds: {} Give each pin only the functions the table lists for it.",
+            found.join(" ")
+        )
+    })
 }
