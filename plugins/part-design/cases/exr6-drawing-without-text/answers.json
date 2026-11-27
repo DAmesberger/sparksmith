@@ -96,5 +96,11 @@
       ],
       "peripherals": []
     }
+  },
+  {
+    "step": "marking-page",
+    "result": {
+      "page": 0
+    }
   }
 ]

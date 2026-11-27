@@ -1,0 +1,7 @@
+{
+  "help": "The page that shows the part's marking.",
+  "fields": {
+    "document": {"type": "text", "help": "The datasheet's title, as its outline is headed", "optional": true},
+    "page": {"type": "integer", "help": "The page that shows the marking; 0 when none does"}
+  }
+}

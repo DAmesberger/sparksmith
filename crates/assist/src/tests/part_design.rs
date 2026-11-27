@@ -176,6 +176,8 @@ struct Ran {
     sent: Vec<String>,
     /// The pin table's model requests.
     pins_sent: Vec<String>,
+    /// The marking's model requests.
+    marking_sent: Vec<String>,
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
@@ -208,6 +210,10 @@ fn run_as(
     if !replies.iter().any(|r| r.to_string().contains("pin-table")) {
         replies.push(pin_rows("ap"));
     }
+    // Then to the marking, which this datasheet does not show.
+    if !replies.iter().any(|r| r.to_string().contains("marking")) {
+        replies.push(says("am", "marking-page", json!({"page": 0})));
+    }
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
@@ -230,19 +236,25 @@ fn run_as(
         &mut person,
         &AtomicBool::new(false),
     )?;
-    // The package's requests, and apart from them the pin table's.
+    // The package's requests, and apart from them the pin table's and the
+    // marking's.
     let (pins_sent, sent): (Vec<String>, Vec<String>) = backend
         .wire
         .posts
         .iter()
         .map(|(_, _, body, _)| body["messages"].to_string())
         .partition(|text| text.contains("Give rows "));
+    let (marking_sent, sent): (Vec<String>, Vec<String>) = sent.into_iter().partition(|text| {
+        text.contains("Find the page that shows the part's marking")
+            || text.contains("Give the marking of")
+    });
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
         pins_sent,
+        marking_sent,
         person,
         record,
     })
@@ -852,23 +864,23 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         [
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
-            "exr6-body-width-read-as-pitch: partial generator requests=4 right=false missing=[] \
+            "exr6-body-width-read-as-pitch: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
-            "exr6-drawing-without-text: partial generator requests=4 right=false missing=[] \
+            "exr6-drawing-without-text: partial generator requests=5 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=4 right=false missing=[] \
-             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
+            "exr6-generator: partial generator requests=6 right=false missing=[] \
+             | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
-            "exr6-pitch-not-printed: partial generator requests=5 right=false missing=[] \
+            "exr6-pitch-not-printed: partial generator requests=7 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=4 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
@@ -876,8 +888,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         ],
         "{records}"
     );
-    // One more request a case on the generator path: its pin table.
-    assert_eq!(backend.wire.posts.len(), 23);
+    // On the generator path, one more request a case for its pin table,
+    // and two for its marking: the page, which no heading names, and the
+    // lines (one, the page, where the datasheet shows no marking).
+    assert_eq!(backend.wire.posts.len(), 32);
     Ok(())
 }
 
@@ -1575,3 +1589,6 @@ fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
     );
     Ok(())
 }
+
+#[path = "part_design_marking.rs"]
+mod marking;

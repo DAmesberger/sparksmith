@@ -1,0 +1,9 @@
+{
+  "help": "The marking's lines.",
+  "fields": {
+    "lines": {
+      "type": "list",
+      "help": "One object per line, in order: parts (a list, each with text exactly as printed, kind part_number, placeholder or text, and name for a placeholder)"
+    }
+  }
+}

@@ -82,6 +82,8 @@ fn started() -> Fallible<Ax> {
                     {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
                     "peripherals": []}),
             ),
+            // No page of this datasheet shows the marking.
+            answer("marking-page", json!({"page": 0})),
             text("The package is made."),
         ],
     )?;

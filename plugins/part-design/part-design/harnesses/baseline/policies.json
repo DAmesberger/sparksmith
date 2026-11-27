@@ -29,6 +29,17 @@
       ],
       "pass": ["pin-count", "type-direction"],
       "attempts": 3
+    },
+    "marking.text": {
+      "methods": [
+        {"rule": "marking-heading"},
+        {"model": {"prompt": "marking-page", "schema": "marking-page"}},
+        {"model": {"prompt": "marking", "schema": "marking"}},
+        "person"
+      ],
+      "pass": ["on-cited-page"],
+      "unverified": "ask",
+      "attempts": 3
     }
   }
 }

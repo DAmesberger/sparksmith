@@ -5,7 +5,7 @@
 //! to the package the generator made (`library.compare_pins`): every
 //! terminal numbered once, and no other number. A refusal goes back to
 //! the model in the engine's words while the policy allows.
-use crate::{Phase, Request, State, ask, decision, end, json, result, verified};
+use crate::{Phase, Request, State, ask, decision, json, verified};
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Answer, Candidate, Confidence, Evidence, Outcome, Source, Status, Usage, limits,
+    Answer, Candidate, Confidence, Evidence, Source, Status, Usage, limits,
 };
 
 /// The decision kind of the pin table, as the manifest declares it.
@@ -874,9 +874,7 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
     } else {
         format!("{} The pins were not read: {why}", state.made_summary)
     });
-    let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
-    end(state, Phase::Done, Outcome::Partial, summary, result)
+    crate::marking::start(state, summary)
 }
 
 #[derive(Serialize)]

@@ -1,0 +1,8 @@
+The part is {{part}}. Below are the outlines of its datasheets: each page by its first lines.
+
+Find the page that shows the part's marking: the text printed on the package (often a table titled marking, device marking or top-side marking). Give the page number as the outline numbers it and the document's title exactly as its outline is headed. Give page 0 when no page shows the marking.
+
+{{note}}
+
+Answer with query assist.step_result {"step": "{{step}}", "result": {…}} and these fields:
+{{fields}}
