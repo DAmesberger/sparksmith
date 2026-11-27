@@ -427,6 +427,29 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
     // carries the run's name.
     let engine = session.engine();
     assert_eq!(engine.project().library.components.len(), 1);
+    // The made part is drafted, and the pins were previewed onto its
+    // component draft, so they can be applied there.
+    let component = engine.project().library.components[0].id;
+    assert!(
+        engine.drafts().get(component).is_some(),
+        "the made component is drafted"
+    );
+    assert!(
+        table
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "pin-preview" && v.ok)),
+        "{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains(&format!(
+            r#"\"target\":{{\"id\":{},\"target\":\"draft\"}}"#,
+            component.0
+        )),
+        "the preview targets the component draft: {}",
+        ran.record
+    );
     assert_eq!(
         engine.undo_step().and_then(|step| step.label),
         Some("Part design: Exemplar EXR-6DBVR".into())

@@ -572,13 +572,37 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: ROLE_MAP.into(),
             want: vec!["/kinds".into()],
         },
+        "pin-draft" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Exact {
+                id: u64,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Closure {
+                component: Exact,
+            }
+            call(
+                "library.draft_closure",
+                json(&Closure {
+                    component: Exact {
+                        id: state.root_id,
+                        revision: state.root_revision,
+                    },
+                }),
+                &["/outcome/ids"],
+            )
+        }
         "pin-preview" => call(
             "assist.pinout_preview",
             json(&Preview {
                 handle: &state.pin_doc,
+                // The made component's draft: the pins go onto its package.
                 target: Target {
-                    target: "new",
-                    name: &state.part,
+                    target: "draft",
+                    id: state.component_draft,
                 },
             }),
             &["/findings"],
@@ -690,7 +714,7 @@ pub fn cut(text: String) -> String {
 
 /// The table's decision: the working document's handle, with how it was
 /// held to the package.
-fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
+pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
     decision(
         "pins/table",
         KIND_PINS,
@@ -758,16 +782,16 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
 
 #[derive(Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-struct Target<'a> {
+struct Target {
     target: &'static str,
-    name: &'a str,
+    id: u64,
 }
 
 #[derive(Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct Preview<'a> {
     handle: &'a str,
-    target: Target<'a>,
+    target: Target,
 }
 
 /// A finding of the preview that refuses the rows: the fixed functions

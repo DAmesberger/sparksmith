@@ -306,6 +306,9 @@ pub struct State {
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
+    /// The made component's draft, which the pins are imported onto.
+    #[serde(default)]
+    pub component_draft: u64,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1180,6 +1183,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 type_map: BTreeMap::new(),
                 chunk_rows: Vec::new(),
                 role_kinds: BTreeMap::new(),
+                component_draft: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1344,6 +1348,31 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     }
                     ask(&mut state, "pins", Phase::Pins)
                 }
+                // The made part drafted: the pins are previewed onto its
+                // component draft. Nothing new drafted means its lineages
+                // have drafts already, under the same ids.
+                ("pin-draft", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Drafted {
+                        #[serde(rename = "/outcome/ids", default)]
+                        ids: Vec<u64>,
+                    }
+                    let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
+                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                }
+                ("pin-draft", Some(refusal)) => {
+                    let why = pins::cut(format!(
+                        "the made part could not be drafted: {}",
+                        refusal.message
+                    ));
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![pins::pins_decision(&state, false, &why)],
+                    }];
+                    requests.extend(pins::finish(&mut state, "unread", &why));
+                    requests
+                }
                 ("pin-preview", Some(refusal)) => {
                     pins::refused(&mut state, refusal.message.clone())
                 }
@@ -1432,7 +1461,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
                         }
-                        ask(&mut state, "pin-preview", Phase::PinPreview)
+                        ask(&mut state, "pin-draft", Phase::PinPreview)
                     } else {
                         pins::refused(
                             &mut state,
