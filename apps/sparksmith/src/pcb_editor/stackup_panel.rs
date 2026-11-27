@@ -591,11 +591,10 @@ mod tests {
         let mut cut = Vec::new();
         // The second frame lays out with the fonts the first loaded.
         for _ in 0..2 {
-            let mut output = ctx.run_ui(input(), |ui| {
+            let output = crate::test_frame::run(&ctx, input(), |ui| {
                 // In the dialog's form, with its label font.
                 kit::form(ui, |ui| table(ui, &draft, None));
             });
-            output.textures_delta.clear();
             cut = output
                 .shapes
                 .iter()

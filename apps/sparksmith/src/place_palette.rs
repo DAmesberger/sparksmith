@@ -2632,7 +2632,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (Vec<(String, egui::Pos2)>, Option<ChooseAction>) {
         let mut action = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -2643,7 +2644,6 @@ mod tests {
             },
             |ui| action = palette.choose_dialog(ui, engine),
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
                 egui::Shape::Text(t) => {
@@ -2758,11 +2758,10 @@ mod tests {
         });
         // The canvas sheet is not drawn in assign mode.
         let mut sheet = None;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, Default::default(), |ui| {
             let area = ui.max_rect();
             sheet = palette.show(ui, area, &engine, &|_| true);
         });
-        output.textures_delta.clear();
         assert_eq!(sheet, None);
         assert!(texts(&output).is_empty(), "{:?}", texts(&output));
         let (shown, action) = run_dialog(&ctx, &mut palette, &engine, vec![]);
@@ -3003,7 +3002,8 @@ mod tests {
         set(&mut palette, &report);
         let run = |palette: &mut PlacePalette, events: Vec<egui::Event>| {
             let mut action = None;
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     events,
                     ..Default::default()
@@ -3013,7 +3013,6 @@ mod tests {
                     action = palette.show(ui, area, &engine, &|_| true);
                 },
             );
-            output.textures_delta.clear();
             action
         };
         assert_eq!(run(&mut palette, vec![key(egui::Key::Enter)]), None);
@@ -3222,7 +3221,8 @@ mod tests {
         palette.query = "FOLDER".into();
         let run = |palette: &mut PlacePalette, events: Vec<egui::Event>| {
             let mut action = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -3236,7 +3236,6 @@ mod tests {
                     action = palette.show(ui, area, &engine, &|_| true);
                 },
             );
-            output.textures_delta.clear();
             (action, texts(&output))
         };
         // A new sheet's first frame only measures its size.
@@ -3498,7 +3497,8 @@ mod tests {
         let mut palette = PlacePalette::default();
         let run = |palette: &mut PlacePalette, events: Vec<egui::Event>| {
             let mut action = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -3512,7 +3512,6 @@ mod tests {
                     action = palette.show(ui, area, &engine, &|_| true);
                 },
             );
-            output.textures_delta.clear();
             (action, texts(&output))
         };
         let enter = || vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)];
@@ -3657,7 +3656,8 @@ mod tests {
             palette.open();
             let run = |palette: &mut PlacePalette, events: Vec<egui::Event>| {
                 let mut action = None;
-                let mut output = ctx.run_ui(
+                let output = crate::test_frame::run(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
                         events,
@@ -3668,7 +3668,6 @@ mod tests {
                         action = palette.show(ui, area, &engine, &|_| true);
                     },
                 );
-                output.textures_delta.clear();
                 (action, texts(&output))
             };
             run(&mut palette, vec![]);
@@ -3761,7 +3760,8 @@ mod tests {
             palette.open();
             let run = |palette: &mut PlacePalette| {
                 let started = std::time::Instant::now();
-                let mut output = ctx.run_ui(
+                let output = crate::test_frame::run(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
                         ..Default::default()
@@ -3771,7 +3771,6 @@ mod tests {
                         palette.show(ui, area, &engine, &|_| true);
                     },
                 );
-                output.textures_delta.clear();
                 (started.elapsed(), texts(&output))
             };
             run(&mut palette);

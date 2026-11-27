@@ -34,7 +34,8 @@ impl Harness {
     ) -> (R, Vec<Painted>) {
         self.time += 0.05;
         let mut result = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 400.0))),
                 time: Some(self.time),
@@ -43,7 +44,6 @@ impl Harness {
             },
             |ui| result = Some(add(ui)),
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<Painted>) {
             match shape {
                 egui::Shape::Text(t) => out.push(Painted {

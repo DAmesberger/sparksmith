@@ -96,9 +96,7 @@ impl Harness {
         let Self {
             app, ctx, frame, ..
         } = self;
-        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
-            .textures_delta
-            .clear();
+        crate::test_frame::run(ctx, input, |ui| eframe::App::ui(app, ui, frame));
     }
 
     /// Select the label, give its name field the keyboard and type over it.

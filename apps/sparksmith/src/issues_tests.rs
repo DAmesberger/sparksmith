@@ -294,7 +294,8 @@ impl Harness {
     ) -> (R, Vec<(String, Rect)>) {
         self.time += 0.05;
         let mut result = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 900.0))),
                 time: Some(self.time),
@@ -303,7 +304,6 @@ impl Harness {
             },
             |ui| result = Some(add(ui)),
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
                 egui::Shape::Text(t) => out.push((
@@ -930,7 +930,8 @@ fn the_card_never_paints_over_itself_in_a_small_column() -> Fallible<()> {
         let column = Rect::from_min_size(pos2(100.0, 40.0), vec2(220.0, height as f32));
         let mut shown = Vec::new();
         for _ in 0..3 {
-            let mut output = h.ctx.run_ui(
+            let output = crate::test_frame::run(
+                &h.ctx,
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 900.0))),
                     ..Default::default()
@@ -941,7 +942,6 @@ fn the_card_never_paints_over_itself_in_a_small_column() -> Fallible<()> {
                     surface.card(&mut child, &engine, Workspace::Pcb, &[]);
                 },
             );
-            output.textures_delta.clear();
             shown = output
                 .shapes
                 .iter()

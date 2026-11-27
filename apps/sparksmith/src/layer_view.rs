@@ -592,10 +592,9 @@ mod tests {
         let ctx = egui::Context::default();
         let mut view = LayerView::default();
         let stack = crate::test_stack()?;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             popover(ui, &mut view, &stack, &mut false);
         });
-        output.textures_delta.clear();
         let left = |label: &str| {
             output
                 .shapes
@@ -634,9 +633,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| changed = popover(ui, view, &stack, interface));
-            // Tests have no renderer to apply texture deltas.
-            output.textures_delta.clear();
+            let output = crate::test_frame::run(ctx, input, |ui| {
+                changed = popover(ui, view, &stack, interface)
+            });
             (output, changed)
         };
         let (output, _) = frame(view, vec![]);
@@ -688,8 +687,8 @@ mod tests {
                 ..Default::default()
             };
             let mut toggled = false;
-            let mut output = ctx.run_ui(input, |ui| toggled = follow_row(ui, follow, label));
-            output.textures_delta.clear();
+            let output =
+                crate::test_frame::run(&ctx, input, |ui| toggled = follow_row(ui, follow, label));
             (output, toggled)
         };
         let (output, _) = frame(&mut follow, vec![]);
@@ -825,7 +824,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| {
+            crate::test_frame::run(&ctx, input, |ui| {
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar));
                 button(
                     &mut child,
@@ -836,9 +835,7 @@ mod tests {
                     "Follow",
                     canvas,
                 );
-            });
-            output.textures_delta.clear();
-            output
+            })
         };
         frame(vec![]);
         let at = bar.center();

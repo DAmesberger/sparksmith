@@ -17,7 +17,8 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> (Vec<(String, Pos2)>, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 1800.0))),
             events,
@@ -25,7 +26,6 @@ fn frame(
         },
         |ui| command = kit::form(ui, |ui| editor.inspector(ui, engine)),
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
         match shape {
             egui::Shape::Text(text) => out.push((
@@ -45,7 +45,8 @@ fn frame(
 
 /// The texts one frame of the docked dialog draws.
 fn dialog_texts(editor: &mut SchematicEditor, engine: &Engine, ctx: &egui::Context) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 1800.0))),
             ..Default::default()
@@ -54,7 +55,6 @@ fn dialog_texts(editor: &mut SchematicEditor, engine: &Engine, ctx: &egui::Conte
             let _ = editor.dialog(ui, engine);
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
@@ -200,7 +200,8 @@ fn window_frame(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Vec<(String, Pos2)> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(860.0, 1081.0))),
             events,
@@ -208,7 +209,6 @@ fn window_frame(
         },
         |ui| editor.resolve_window(ui.ctx(), engine),
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
         match shape {
             egui::Shape::Text(text) => out.push((

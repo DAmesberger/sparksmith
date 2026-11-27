@@ -16,7 +16,8 @@ fn frame(
     events: Vec<egui::Event>,
     width: f32,
 ) -> egui::FullOutput {
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 900.0))),
             events,
@@ -26,9 +27,7 @@ fn frame(
         |ui| {
             editor.subject_slot(ui, engine);
         },
-    );
-    output.textures_delta.clear();
-    output
+    )
 }
 
 fn texts(output: &egui::FullOutput) -> Vec<String> {

@@ -75,7 +75,8 @@ fn colors_of(shape: &Shape) -> Vec<Color32> {
 }
 
 fn frame(editor: &mut PcbEditor, engine: &Engine, ctx: &egui::Context) -> egui::FullOutput {
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -86,9 +87,7 @@ fn frame(editor: &mut PcbEditor, engine: &Engine, ctx: &egui::Context) -> egui::
         |ui| {
             editor.canvas(ui, engine);
         },
-    );
-    output.textures_delta.clear();
-    output
+    )
 }
 
 /// With each stackup layer active, seen from the top and from the bottom,

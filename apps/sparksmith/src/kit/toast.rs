@@ -529,12 +529,10 @@ mod tests {
         let canvas = Rect::from_min_size(egui::pos2(100.0, 50.0), vec2(600.0, 500.0));
         let mut drawn = None;
         for _ in 0..3 {
-            ctx.run_ui(Default::default(), |ui| {
+            crate::test_frame::run(&ctx, Default::default(), |ui| {
                 toasts.show(ui.ctx(), canvas, 1.0);
                 drawn = ui.ctx().memory(|m| m.area_rect(egui::Id::unique("toasts")));
-            })
-            .textures_delta
-            .clear();
+            });
         }
         let drawn = drawn.unwrap_or(Rect::NOTHING);
         assert!(drawn.is_positive(), "{drawn:?}");
@@ -560,7 +558,8 @@ mod tests {
         let canvas = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(800.0, 600.0));
         let run = |toasts: &mut Toasts, now: f64, events: Vec<egui::Event>| {
             let mut event = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(canvas),
                     events,
@@ -568,7 +567,6 @@ mod tests {
                 },
                 |ui| event = toasts.show(ui.ctx(), canvas, now),
             );
-            output.textures_delta.clear();
             (output, event)
         };
         let mut output = None;
@@ -627,7 +625,8 @@ mod tests {
         let canvas = Rect::from_min_size(egui::pos2(260.0, 40.0), vec2(840.0, 800.0));
         let run = |toasts: &mut Toasts, events: Vec<egui::Event>| {
             let mut event = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1380.0, 892.0))),
                     events,
@@ -635,7 +634,6 @@ mod tests {
                 },
                 |ui| event = toasts.show(ui.ctx(), canvas, 1.0),
             );
-            output.textures_delta.clear();
             (output, event)
         };
         for _ in 0..2 {

@@ -479,7 +479,7 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
     let probe = egui::Context::default();
     let mut named = None;
     let mut held_name = None;
-    let mut probed = probe.run_ui(egui::RawInput::default(), |ui| {
+    crate::test_frame::run(&probe, egui::RawInput::default(), |ui| {
         named = block
             .pages
             .image(ui, "blob:1")
@@ -490,8 +490,6 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
         );
         held_name = block.pages.image(ui, "blob:3").map(|(_, _, name)| name);
     });
-    // No renderer takes the uploads: hand them over (debug assertion).
-    probed.textures_delta.clear();
     let (size, name) = named.ok_or("the picture")?;
     assert_eq!(size, egui::vec2(4.0, 2.0));
     assert_eq!(name, "Page 31 of exr6.pdf, rendered");

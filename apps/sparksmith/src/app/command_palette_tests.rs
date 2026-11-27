@@ -32,7 +32,8 @@ fn frame(
 ) -> (Option<PaletteEvent>, Vec<String>) {
     let mut out = None;
     let mut queries = Vec::new();
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -51,7 +52,6 @@ fn frame(
             });
         },
     );
-    output.textures_delta.clear();
     (out, queries)
 }
 

@@ -70,7 +70,7 @@ impl Chat {
         let column =
             egui::Rect::from_min_max(egui::pos2(self.size.x - COLUMN, 0.0), self.size.to_pos2());
         let (cards, actions) = (&mut self.cards, &mut self.actions);
-        let mut out = self.ctx.run_ui(input, |ui| {
+        let mut out = crate::test_frame::run(&self.ctx, input, |ui| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(column.shrink(8.0)), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| actions.extend(cards.show(ui)));
             });
@@ -78,10 +78,6 @@ impl Chat {
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
         }
-        // No renderer takes the frame's texture uploads (the font atlas on
-        // the first frame): hand them over, or egui's debug assertion fails
-        // when the output is dropped.
-        out.textures_delta.clear();
     }
 
     fn settle(&mut self) {
@@ -881,12 +877,11 @@ fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
             }],
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        crate::test_frame::run(&ctx, input, |ui| {
             if let Some(id) = cards.slash_menu(ui, "component", true) {
                 chosen = Some(id);
             }
         });
-        output.textures_delta.clear();
     }
     assert_eq!(chosen.as_deref(), Some("datasheet-to-component"));
     assert_eq!(cards.items.len(), 1);

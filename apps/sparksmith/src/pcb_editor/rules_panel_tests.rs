@@ -18,7 +18,8 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -34,7 +35,6 @@ fn frame(
                 .data_mut(|d| d.insert_temp(egui::Id::unique("test-mark"), mark));
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -723,7 +723,8 @@ fn the_rule_rows_do_not_overlap_in_the_properties_column() -> TestResult {
     assert_eq!(editor.subject(), Subject::Dialog);
     let mut output = None;
     for _ in 0..3 {
-        let mut out = ctx.run_ui(
+        let out = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -735,7 +736,6 @@ fn the_rule_rows_do_not_overlap_in_the_properties_column() -> TestResult {
                 editor.subject_slot(ui, &engine);
             },
         );
-        out.textures_delta.clear();
         output = Some(out);
     }
     let output = output.ok_or("no frame")?;
@@ -977,7 +977,8 @@ fn the_value_fields_show_their_whole_value_in_the_properties_column() -> TestRes
     click(&mut editor, &engine, &ctx, "Rules…")?;
     let mut output = None;
     for _ in 0..3 {
-        let mut out = ctx.run_ui(
+        let out = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -989,7 +990,6 @@ fn the_value_fields_show_their_whole_value_in_the_properties_column() -> TestRes
                 editor.subject_slot(ui, &engine);
             },
         );
-        out.textures_delta.clear();
         output = Some(out);
     }
     let output = output.ok_or("no frame")?;

@@ -3556,7 +3556,8 @@ mod draft_tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<(String, Pos2)> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 2400.0))),
                 events,
@@ -3566,7 +3567,6 @@ mod draft_tests {
                 editor.inspector(ui, engine);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
@@ -3591,7 +3591,8 @@ mod draft_tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<String> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
                 events,
@@ -3601,7 +3602,6 @@ mod draft_tests {
                 editor.canvas(ui, engine);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {

@@ -29,7 +29,8 @@ fn canvas_frame(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -39,7 +40,6 @@ fn canvas_frame(
             editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     let mut out = Vec::new();
     fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
@@ -56,7 +56,8 @@ fn canvas_frame(
 
 /// One inspector frame; the drawn texts.
 fn inspector_frame(editor: &mut PartEditor, engine: &Engine, ctx: &egui::Context) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
             ..Default::default()
@@ -65,7 +66,6 @@ fn inspector_frame(editor: &mut PartEditor, engine: &Engine, ctx: &egui::Context
             editor.inspector(ui, engine);
         },
     );
-    output.textures_delta.clear();
     let mut out = Vec::new();
     fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
@@ -461,7 +461,8 @@ fn inspector_input(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> (Vec<(String, Rect)>, Vec<String>) {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
             events,
@@ -471,7 +472,6 @@ fn inspector_input(
             editor.inspector(ui, engine);
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
             egui::Shape::Text(text) => out.push((
@@ -636,7 +636,8 @@ fn the_mapping_canvas_draws_no_link_for_an_unmapped_row() -> Result<(), Box<dyn 
     let mut editor = footprint_editor(&ctx, &engine)?;
     editor.on_tab("mapping");
     let links = |editor: &mut PartEditor, engine: &Engine| {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(CANVAS),
                 ..Default::default()
@@ -645,7 +646,6 @@ fn the_mapping_canvas_draws_no_link_for_an_unmapped_row() -> Result<(), Box<dyn 
                 editor.canvas(ui, engine);
             },
         );
-        output.textures_delta.clear();
         fn count(shape: &egui::Shape) -> usize {
             match shape {
                 egui::Shape::LineSegment { .. } => 1,
@@ -708,7 +708,8 @@ fn inspector_op(
     events: Vec<egui::Event>,
 ) -> (Option<Operation>, Vec<(String, Rect)>) {
     let mut operation = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 1081.0))),
             events,
@@ -718,7 +719,6 @@ fn inspector_op(
             operation = editor.inspector(ui, engine);
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
             egui::Shape::Text(text) => out.push((

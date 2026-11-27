@@ -1063,7 +1063,8 @@ mod tests {
         key: K,
     ) -> (Option<(String, Chord)>, usize) {
         let mut out = (None, 0);
-        ctx.run_ui(
+        crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -1078,9 +1079,7 @@ mod tests {
                 out.0 = window.capture(ui.ctx());
                 out.1 = ui.input(|i| i.events.len());
             },
-        )
-        .textures_delta
-        .clear();
+        );
         out
     }
 
@@ -1108,7 +1107,8 @@ mod tests {
         let (mut reveal, mut reason) = (RevealSettings::default(), false);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1380.0, 900.0));
         let mut frame = |events: Vec<egui::Event>| {
-            let mut out = ctx.run_ui(
+            let out = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -1125,7 +1125,6 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
             let mut all = Vec::new();
             for shape in &out.shapes {
                 texts(&shape.shape, shape.clip_rect, &mut all);

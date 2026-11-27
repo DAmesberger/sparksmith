@@ -76,7 +76,7 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) {
-        self.frame_output(events).textures_delta.clear();
+        self.frame_output(events);
     }
 
     fn frame_output(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -91,7 +91,7 @@ impl Harness {
         let Self {
             app, ctx, frame, ..
         } = self;
-        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+        crate::test_frame::run(ctx, input, |ui| eframe::App::ui(app, ui, frame))
     }
 
     fn client(&self) -> Fallible<Client> {

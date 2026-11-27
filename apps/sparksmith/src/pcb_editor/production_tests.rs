@@ -29,7 +29,8 @@ fn frame_at(
     width: f32,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -42,7 +43,6 @@ fn frame_at(
             command = editor.subject_slot(ui, engine).output;
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 

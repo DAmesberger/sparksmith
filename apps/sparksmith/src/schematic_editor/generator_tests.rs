@@ -430,7 +430,8 @@ fn board_frame(
     events: Vec<egui::Event>,
 ) -> Vec<Operation> {
     let mut operations = Vec::new();
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
             events,
@@ -444,7 +445,6 @@ fn board_frame(
             }
         },
     );
-    output.textures_delta.clear();
     operations
 }
 
@@ -527,7 +527,7 @@ fn place_component_in_the_pcb_puts_a_fiducial_on_the_board() -> TestResult {
         .map(|c| ComponentRef::new(c.id, c.revision))
         .ok_or("no component with pins")?;
     let mut sent = None;
-    let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let _ = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
         sent = pcb.place_board_part(ui.ctx(), &pinned, component, false);
     });
     assert!(sent.is_none(), "a part with pins goes on the schematic");

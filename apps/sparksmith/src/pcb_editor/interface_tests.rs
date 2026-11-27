@@ -49,7 +49,8 @@ fn frame(
     let mut command = None;
     // A second a frame, so two presses never read as a double-click.
     let time = ctx.input(|i| i.time) + 1.0;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -63,7 +64,6 @@ fn frame(
             command = editor.subject_slot(ui, engine).output;
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -1011,11 +1011,10 @@ fn painted_at(
     view: &View,
     at_rest: bool,
 ) -> (Vec<String>, Vec<egui::Color32>, Vec<Pos2>) {
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let output = crate::test_frame::run(ctx, egui::RawInput::default(), |ui| {
         let painter = ui.painter().clone();
         editor.paint_datums(ui, &painter, view, engine, at_rest);
     });
-    output.textures_delta.clear();
     let mut words = Vec::new();
     let mut colours = Vec::new();
     let mut points = Vec::new();
