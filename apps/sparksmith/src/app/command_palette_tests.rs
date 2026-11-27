@@ -194,3 +194,30 @@ fn a_full_command_list_leaves_room_for_matching_help() {
     assert_eq!(rows[0].id, "tool-0");
     assert_eq!(rows[MAX_ROWS - 1].id, "help:panel/help");
 }
+
+/// Workflow rows go before the first command that matches worse, keep
+/// their order among equals and follow a command of the same score.
+#[test]
+fn workflow_rows_take_their_place_by_score() {
+    let ids = |rows: Vec<PaletteRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
+    let commands = || {
+        vec![
+            (850, row("a", true)),
+            (0, row("b", true)),
+            (900, row("c", true)),
+        ]
+    };
+    assert_eq!(
+        ids(interleave(
+            commands(),
+            vec![
+                (10, row("w1", true)),
+                (977, row("w0", true)),
+                (850, row("w2", true))
+            ],
+        )),
+        ["w0", "a", "w2", "w1", "b", "c"]
+    );
+    assert_eq!(ids(interleave(commands(), vec![])), ["a", "b", "c"]);
+    assert_eq!(ids(interleave(vec![], vec![(1, row("w", true))])), ["w"]);
+}

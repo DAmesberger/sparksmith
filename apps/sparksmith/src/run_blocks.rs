@@ -1069,7 +1069,10 @@ fn show_block(
                         let id = *id;
                         if larger == Some((key, id)) && path.is_empty() {
                             let title = block.item_title(id);
-                            ui.horizontal(|ui| {
+                            // Wrapped, as every line of the column: a row
+                            // that cannot wrap widens the column under it
+                            // (and the dock cuts its other edge).
+                            ui.horizontal_wrapped(|ui| {
                                 chat_cards::note(ui, &format!("{title} is open larger"));
                                 if sparksmith_ui::ui_kit::button(
                                     ui,

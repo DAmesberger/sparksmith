@@ -38,6 +38,29 @@ pub(crate) enum PaletteEvent {
     Run(String),
 }
 
+/// Commands in their ranked order with the workflow rows placed among
+/// them, each with its match score: a workflow row goes before the first
+/// command that matches the query less well, so a workflow the query
+/// names leads commands the search found by other words; on a tie the
+/// command comes first.
+pub(crate) fn interleave(
+    commands: Vec<(u32, PaletteRow)>,
+    mut workflows: Vec<(u32, PaletteRow)>,
+) -> Vec<PaletteRow> {
+    // Stable: workflows of one score keep their order.
+    workflows.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let mut workflows = workflows.into_iter().peekable();
+    let mut rows = Vec::with_capacity(commands.len() + workflows.len());
+    for (score, command) in commands {
+        while let Some((_, row)) = workflows.next_if(|(w, _)| *w > score) {
+            rows.push(row);
+        }
+        rows.push(command);
+    }
+    rows.extend(workflows.map(|(_, row)| row));
+    rows
+}
+
 /// The ranked rows as the palette lists them: one row per name and
 /// context (a command with two keys, such as the palette's own, shows
 /// once), and in each group (Recent, Commands) the commands that run here

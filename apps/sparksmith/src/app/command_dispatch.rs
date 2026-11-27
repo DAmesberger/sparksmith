@@ -528,12 +528,13 @@ impl App {
                 None => self.registry.search(query, &recent, &active),
                 Some(found) => self.registry.ranked(query, found, &recent, &active),
             };
-            let mut rows: Vec<PaletteRow> = commands
+            let q = query.trim().to_lowercase();
+            let commands: Vec<(u32, PaletteRow)> = commands
                 .into_iter()
                 .filter(|command| command.stackup_layer().is_none_or(|l| l.on(&stack)))
                 .map(|command| {
                     let state = self.availability(command, &ribbons);
-                    PaletteRow {
+                    let row = PaletteRow {
                         id: command.id.clone(),
                         title: command.title.clone(),
                         icon: command.icon,
@@ -544,10 +545,16 @@ impl App {
                         shortcut: self.registry.shortcut(command),
                         enabled: state.is_ok(),
                         recent: recent.contains(&command.id),
-                    }
+                    };
+                    (crate::commands::match_score(&q, command), row)
                 })
                 .collect();
-            rows.extend(super::workflow_host::workflow_rows(&workflows, query));
+            // Workflows take their place among the commands by how well
+            // the query names them.
+            let mut rows = super::command_palette::interleave(
+                commands,
+                super::workflow_host::workflow_rows(&workflows, query),
+            );
             rows.extend(recent_rows(&projects, query));
             rows.extend(self.help.palette_rows(&self.engine, query));
             rows
