@@ -15,10 +15,13 @@ use sparksmith_ui::items::{Host, LedgerRow, PinLook};
 use sparksmith_ui::theme::Tokens;
 
 /// The window's items host over the open document, with the run's
-/// recorded decisions for `ledger`.
+/// recorded decisions for `ledger` and the pages its excerpts cite.
 pub struct AppItemsHost<'a> {
     pub engine: &'a Engine,
     pub ledger: &'a [LedgerRow],
+    /// The run's documents' pages (`crate::run_blocks::Pages`); `None`
+    /// outside a run.
+    pub pages: Option<&'a crate::run_blocks::Pages>,
 }
 
 /// The draft a handle names: `draft:26`.
@@ -277,6 +280,21 @@ impl Host for AppItemsHost<'_> {
 
     fn ledger(&self) -> Vec<LedgerRow> {
         self.ledger.to_vec()
+    }
+
+    fn page(
+        &self,
+        ui: &egui::Ui,
+        evidence: &serde_json::Value,
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
+        self.pages?.page(ui, evidence)
+    }
+
+    /// A picture the run holds under a blob handle (a rendered page the
+    /// plugin read, an attached image): read from the kept run. A draft's
+    /// picture is drawn by the preview views, not here.
+    fn image(&self, ui: &egui::Ui, handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
+        self.pages?.image(ui, handle)
     }
 
     fn pinmap(

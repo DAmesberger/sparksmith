@@ -45,7 +45,7 @@ fn step(loaded: &Loaded<'_>, state: &str, event: &Event) -> Fallible<Stepped> {
     let request = codec::encode(&invoke).map_err(|e| e.to_string())?;
     let started = Instant::now();
     let raw = loaded
-        .generate_raw(&request)
+        .invoke_raw(&request)
         .map_err(|failure| failure.to_string())?;
     let micros = started.elapsed().as_micros();
     if raw.status != v1::STATUS_OK {

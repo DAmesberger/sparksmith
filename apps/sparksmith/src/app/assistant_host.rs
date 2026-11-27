@@ -218,7 +218,7 @@ impl App {
         let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
         let key = if endpoint.check_key_allowed().is_ok() && keyring.has(&endpoint) {
             KeySource::Keychain
-        } else if endpoint.is_loopback() {
+        } else if endpoint.is_loopback() || endpoint.is_unencrypted() {
             KeySource::None
         } else {
             match profile.provider {
@@ -313,7 +313,7 @@ impl App {
             let cards = &mut self.workflow_cards;
             host.show_edge(ui, panel, frame, |ui| {
                 super::help_sheet::region(ui, ui.max_rect(), "panel/assistant", 1);
-                self.assistant.column(ui, &now, cards)
+                self.assistant.column(ui, &now, cards, &self.engine)
             })
             .inner
         };

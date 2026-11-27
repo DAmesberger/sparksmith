@@ -7333,6 +7333,7 @@ name = "sparksmith"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "block2 0.6.2",
  "eframe",
  "egui",
@@ -7345,13 +7346,16 @@ dependencies = [
  "pollster 0.4.0",
  "rfd",
  "serde_json",
+ "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",
+ "sparksmith-generator-abi",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-solidcraft",
  "sparksmith-ui",
  "tempfile",
@@ -7389,6 +7393,8 @@ dependencies = [
  "sha2 0.10.9",
  "sparksmith-automation",
  "sparksmith-core",
+ "sparksmith-generator-abi",
+ "sparksmith-generators",
  "sparksmith-io",
  "sparksmith-parts-contract",
  "sparksmith-solidcraft",
@@ -7583,6 +7589,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-part-design"
+version = "0.1.0"
+dependencies = [
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-power-inductor"
 version = "0.1.0"
 dependencies = [
@@ -7603,6 +7616,13 @@ name = "sparksmith-gen-standoff"
 version = "0.1.0"
 dependencies = [
  "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
+name = "sparksmith-gen-step-fixture"
+version = "0.1.0"
+dependencies = [
  "sparksmith-generator-sdk",
 ]
 

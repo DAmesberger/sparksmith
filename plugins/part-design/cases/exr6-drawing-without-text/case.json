@@ -1,0 +1,22 @@
+{
+  "id": "exr6-drawing-without-text",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exr6.pdf"
+    ],
+    "part": "Exemplar EXR-6DBVR"
+  },
+  "truth": [
+    {
+      "decision": "package/code",
+      "value": "SOT-23-6",
+      "source": "page 2, a drawing with no text (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/generator",
+      "value": "tabbed/tabbed-sot-23-6",
+      "source": "six leads on a 0.95 mm pitch, page 2 (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}

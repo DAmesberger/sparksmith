@@ -10,6 +10,7 @@ mod interrupt;
 mod part;
 mod pinout;
 mod plugin;
+mod plugin_bench;
 mod replay;
 mod review_diff;
 mod stackup;
@@ -98,6 +99,7 @@ fn usage() -> String {
         review_diff::USAGE,
         part::USAGE,
         plugin::USAGE,
+        plugin_bench::USAGE,
         replay::USAGE,
     ]
     .into_iter()
@@ -437,6 +439,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "review-diff" => review_diff::run(rest),
         [command, rest @ ..] if command == "part" => part::run(rest),
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),
+        [command, rest @ ..] if command == "plugin-bench" => plugin_bench::run(rest),
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         _ => Err(usage().into()),
     }

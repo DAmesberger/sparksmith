@@ -20,10 +20,8 @@ pub(super) fn evidence(ui: &mut Ui, host: &dyn Host, evidence: &Value, value: Op
     let t = Tokens::get();
     let cite = evidence_line(evidence);
     let quote = evidence["quote"].as_str().unwrap_or_default();
-    let source = evidence["source"].as_str().unwrap_or_default();
     ui.horizontal_wrapped(|ui| {
-        let heading = [source, cite.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" \u{b7} ");
-        ui.add(egui::Label::new(RichText::new(heading).size(t.font_small).color(t.form_dim)));
+        ui.add(egui::Label::new(RichText::new(&cite).size(t.font_small).color(t.form_dim)));
         if let Some(value) = value {
             ui.add(egui::Label::new(RichText::new(value).strong().size(t.font_label).color(t.form_ink)));
         }

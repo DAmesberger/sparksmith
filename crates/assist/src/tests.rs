@@ -1094,6 +1094,8 @@ mod board;
 mod body_run;
 mod flash_next;
 mod local_run;
+mod part_design;
+mod plugin_run;
 mod profiles;
 mod run1;
 mod streaming;

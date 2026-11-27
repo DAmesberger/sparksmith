@@ -19,10 +19,6 @@ mod generators;
 mod input_steps;
 mod issue_reports;
 mod issues;
-#[allow(
-    dead_code,
-    reason = "the run block (decision engine E4) shows items through it"
-)]
 mod items_host;
 mod keymap;
 mod keys;
@@ -52,6 +48,7 @@ mod recent_projects;
 mod refusal;
 mod resolve_parts;
 mod reveal;
+mod run_blocks;
 mod scene;
 mod schematic_editor;
 mod shell;

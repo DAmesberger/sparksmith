@@ -1,0 +1,13 @@
+{
+  "help": "The values the datasheet states for the package.",
+  "fields": {
+    "params": {
+      "type": "object",
+      "help": "The generator's parameters by key, each with the value the drawing or the land pattern states"
+    },
+    "stated": {
+      "type": "object",
+      "help": "What the land pattern states: count (a whole number), and pitch, row_span, pad and exposed_pad when stated, each length as the number of millimetres the page prints"
+    }
+  }
+}

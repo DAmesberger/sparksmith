@@ -1243,6 +1243,48 @@
     }
   },
   {
+    "id": "entry/kicad.build",
+    "title": "Build a project from a KiCad read",
+    "summary": "Build this session's project from a KiCad read, each part made as chosen.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "bea6d93ed699ba05",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/kicad.compare_copper",
+    "title": "Compare footprint copper with KiCad's",
+    "summary": "Compare a footprint of the project with a read KiCad part's copper: identical, or what differs.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "3965c42c89e6f54d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/kicad.read",
+    "title": "Read an attached KiCad project",
+    "summary": "Read a KiCad project attached to this session, by its title, into tables and a handle.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "30c1ffa43d51c1c1",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/label.edit",
     "title": "Edit a label",
     "summary": "Rename, change the kind of, or turn a label.",
@@ -2112,6 +2154,34 @@
     }
   },
   {
+    "id": "entry/library.compare_lands",
+    "title": "Compare lands with land-pattern values",
+    "summary": "A footprint's lands against the numbers its land pattern states, each value ok or not.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "c901aa2b5fcae4eb",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.compare_pins",
+    "title": "Compare pin rows with package terminals",
+    "summary": "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7552d41b89c373cf",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.discard_draft",
     "title": "Discard a draft",
     "summary": "Drop a draft.",
@@ -2257,6 +2327,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "359bcf35a67db619",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.explain_rules",
+    "title": "Explain pin rules on a made selection",
+    "summary": "Each pin rule's own verdict on a made selection, through the rules panel's explain pipeline.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "d3d17707b5396f3d",
       "examples": []
     }
   },
@@ -2509,6 +2593,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "86267001d8dfd939",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.match_generators",
+    "title": "Match a package to generator presets",
+    "summary": "Which shipped generator presets make a package, each with why it fits or not.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "generators",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "11152c97b1c55cc3",
       "examples": []
     }
   },
@@ -2807,6 +2905,20 @@
     }
   },
   {
+    "id": "entry/library.rule_sweep",
+    "title": "Sweep pin rules for blocked pairs",
+    "summary": "What each pin rule blocks over every function and pair, and whether it cites a source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "b8df401c2fee2460",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.search",
     "title": "List or search library components",
     "summary": "List or search library components and Parts, ranked, at their latest revision.",
@@ -2999,6 +3111,20 @@
       "class": "edit",
       "entry_kind": "action",
       "schema_digest": "0c9c07c7bf83b70d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.value_on_page",
+    "title": "Find a value on a document's page",
+    "summary": "Whether a value is printed on the page of an attached document it is cited to.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "89ffe1277003338b",
       "examples": []
     }
   },

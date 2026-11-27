@@ -1,6 +1,6 @@
 # Decision engine: the contract
 
-Slice E0 of the [design](design/decision-engine.md). This is what the slices after it build against: the wire of a plugin's `step`, the files of a plugin and its harnesses, what a plugin contributes to the app, the items it shows, and the run record. The types exist and are tested; nothing runs them yet. Where this file and the design differ, this file holds.
+The contract of the [design](design/decision-engine.md) (slice E0), with the host loop that keeps it (slice E1). This is what the other slices build against: the wire of a plugin's `step`, the files of a plugin and its harnesses, what a plugin contributes to the app, the items it shows, and the run record. Where this file and the design differ, this file holds.
 
 ## Words
 
@@ -30,9 +30,16 @@ Slice E0 of the [design](design/decision-engine.md). This is what the slices aft
 | `harness.json`, `policies.json`, `results.json` | `plugin::{HarnessFile, Policies, Results}` | same | each type's `parse` |
 | Which harness a model gets; whether it is tuned | `plugin::{select, Selected, standing, Standing, harness_digest}` | same | tests there |
 | An item's layout, its answer, a drawing | `items::{ItemLayout, Part, ItemAnswer, Pointer, Drawing}` | `crates/items/src/lib.rs` (`sparksmith-items`, re-exported as `workflow::items`) | `ItemLayout::check`, `Drawing::check` |
-| A worked module and a driver | the spike, on these types | `spikes/decision-engine/` | its ten scenarios |
+| What a plugin is written with | `sparksmith_generator_sdk::step::{Plugin, export_plugin!}` (the SDK's feature `step`) | `crates/generator-sdk/src/step.rs` | the fixture |
+| One step of a module; a harness plugin's description | `Loaded::step`, `Loaded::describe_harness`, `validate::harness_description` (the host's feature `step`) | `crates/generators/src/lib.rs`, `validate.rs` | tests of the engine |
+| A run and the loop that drives it | `engine::{Run, Stepper, Host, start, resume, replay}` | `crates/assist/src/engine/run.rs`, `drive.rs`, `store.rs`, `view.rs` | `engine/tests.rs` |
+| A plugin's files; the app as the host | `engine::{Bundle, Harness, Chosen, Person, PluginRun, run_plugin, resume_plugin}` | `crates/assist/src/engine/bundle.rs`, `host.rs` | `crates/assist/src/tests/plugin_run.rs` |
+| The part-design plugin | `sparksmith-gen-part-design` and its bundle (manifest, method, harnesses), with the module committed in the bundle, and its corpus cases (`cases/<id>/`: `case.json` with the truth, the made-up datasheet's text in `pages.json`, a scripted model's answers in `answers.json`) | `plugins/part-design/` | `crates/assist/src/tests/part_design.rs`, which also runs the cases through the bench with its oracle as the person; `cargo xtask generators check` holds the module to its source and the manifest to the module's hash |
+| A test plugin | `sparksmith-gen-step-fixture`: a toy part design; its built module is committed and loaded by the tests as data | `crates/step-fixture/` | `cargo xtask generators check` holds the module to its source |
 
-`step.rs` is behind the ABI crate's feature `step`, which a harness plugin and its host turn on and a generator module leaves off. That keeps the shipped generator modules the bytes they are: without the feature gate the same 20 modules build about 3.3 KB smaller each, and `cargo xtask generators check` refuses them.
+`step.rs` is behind the ABI crate's feature `step`, and so are the SDK's and the host's parts for harness plugins. A harness plugin and its host turn the feature on and a generator module leaves it off. That keeps the shipped generator modules the bytes they are: without the feature gate the same 20 modules build about 3.3 KB smaller each, and `cargo xtask generators check` refuses them.
+
+A plugin crate is named `sparksmith-gen-…` and depends on the SDK and the ABI alone (`cargo xtask layers`); it derives serde's traits through the SDK's re-export (`#[serde(crate = "sparksmith_generator_sdk::step::serde")]`). No crate links a plugin: a module is loaded as data.
 
 ## The wire
 
@@ -41,13 +48,13 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 **Rules both sides keep:**
 
 1. One event per step. The host delivers events one at a time, in the order they arrive.
-2. Everything is canonical JSON: sorted keys, no spaces, integers and text only. JSON of another shape (a command's parameters, a view, an item's data, the inputs) travels as **text holding canonical JSON**. A number that is not an integer reaches a plugin as text in its shortest decimal form (`"1.68"`); the host converts replies so before it builds a view. No float is ever in a module.
+2. Everything is canonical JSON: sorted keys, no spaces, integers and text only. JSON of another shape (a command's parameters, a view, an item's data, the inputs) travels as **text holding canonical JSON**. A number that is not an integer reaches a plugin as text in its shortest decimal form (`"1.68"`); the host converts replies so before it builds a view. No float is ever in a module. A plugin gives an entry a length as text with its unit (`"0.95mm"`), which the surface's lengths read; a model's answer kept as a handle carries its decimals as text too, and a length field reads text without a unit as millimetres.
 3. A request that takes an answer has an `id`, unique among the run's open requests. `call`, `data`, `model`, `decide`, `sub` and an item that waits `once` are answered by exactly one event. An item that stays `open` and a `listen` are answered by any number of events, until the plugin ends them with `close`. Requests of one step may be carried out at once.
 4. `record`, `checkpoint`, `close`, `done` and an item that does not wait take no answer. `done` is the step's last request and nothing may be open after it.
 5. An `item` request with the id of an item that is still open replaces that item's data and place.
 6. On `cancel` the plugin answers with `done`; the host gives up what was open and delivers none of its replies. A reply nothing waits for changes nothing.
 7. On `resume` the plugin says again every open request, from the state alone, and changes nothing. The host needs to keep only the state and the record.
-8. A run with nothing open and no `done` has stopped by mistake; the host ends it as failed and says so. A run that only waits has a `listen` open.
+8. A run with nothing open and no `done` has stopped by mistake; the host ends it as failed and says so. A run that only waits has a `listen` open. A plugin that gets the same answer in the same state a second time would go round for ever; the host ends that run as failed too (the answer is compared without what the host numbers afresh: handles, the revision, a model request's usage).
 9. The plugin's logic never depends on a model's name. What differs per model is the harness's data, which reaches the plugin as `start`'s `policies` and through `data` requests.
 
 **Events** (`step::Event`):
@@ -55,12 +62,12 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 | Event | Carries |
 |---|---|
 | `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
-| `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads), `cut`, `revision?`, `refusal? {code, message}` |
-| `model` | To `model`: `answers` (one text per sample that fits the schema), `handles`, `refusals` (samples that did not fit, with where they broke), `usage` |
+| `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads; a `*` segment of a pointer reads every element of a list, so `/rows/*/name` is the list of the rows' names), `cut`, `revision?`, `refusal? {code, message}` |
+| `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage` |
 | `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
 | `input` | To an item that stays `open`: one thing the person did in it. `action` (an action's id, or the id of the part that changed), `values` (text: an `ItemAnswer` holding that one change) |
 | `signal` | To `listen`: `name`, `values` (text) |
-| `changed` | The document moved by another hand: `revision`, `touched` ids, `more`. Sent to every run, without a `listen` |
+| `changed` | The document moved by another hand: `revision`; `touched`, each object added, changed or removed as its collection's path and its id (`/drafts/26`), at most 64; `more` when that is not all of them or the host cannot say which. Sent to every run, without a `listen`, before the next event |
 | `child` | To `sub`: `outcome`, `result` (text), `ledger` (handle) |
 | `cancel`, `resume` | Stop; the host restarted |
 
@@ -68,9 +75,9 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 
 | Request | The host does |
 |---|---|
-| `call {id, entry, params, want, dry_run}` | One `Surface::call` as the run's caller, under the run's grant, in the run's turn: any entry of the surface. The plugin has no rights of its own |
-| `data {id, file, want}` | Reads a file of the bundle (`data/…`) or of the selected harness (`harness:…`) |
-| `model {id, prompt, values, context, schema, tools, samples}` | One request to the run's model: the harness's `prompts/<prompt>.md` with `{{name}}` placeholders filled from `values`, the `context` handles attached as untrusted data, and the answer held to `schemas/<schema>.json` (a workflow `Output` shape, checked with `Output::check_value`). `tools` empty: one typed answer, no tools. Otherwise the model may call those read entries, each of which the harness's `tools` must list, until its answer fits |
+| `call {id, entry, params, want, dry_run}` | One `Surface::call` as the run's caller, under the run's grant, in the run's turn: any entry of the surface. The plugin has no rights of its own. In `params`, an object `{"$ref": handle, "at"?: pointer}` is replaced by what the handle holds (at the pointer, read as a `want` pointer is) before the call: how content too large for a request, such as a model's answer, is passed on |
+| `data {id, file, want}` | Reads a file of the bundle (`data/…`) or of the selected harness (`harness:…`), JSON or text. `file` may also be a handle the run holds (a reply, a model's answer) or `ledger:`, the run's own ledger as `{"decisions": […]}`: another view of what the host keeps |
+| `model {id, prompt, values, context, schema, tools, samples}` | One request to the run's model: the harness's `prompts/<prompt>.md` with `{{name}}` placeholders filled from `values` (and `{{step}}`, the name the answer is given under, and `{{fields}}`, the answer's fields as the schema describes them), the `context` handles attached as untrusted data, the harness's `system.md` as the system text, and the answer held to `schemas/<schema>.json` (a workflow `Output` shape, checked with `Output::check_value`). The model answers through `assist.step_result`. `tools` empty: one request, which is the answer, and the model can call nothing else. Otherwise the model may read through those entries, each of which the harness's `tools` must list, until its answer fits. Either way it can edit nothing |
 | `item {id, layout, data, waits, place}` | Draws the layout `data/items/<layout>.json` with this data at `place`. `waits` is `no`, `once` or `open` |
 | `decide {id, decision, recommended}` | Draws the decision as the standard options item |
 | `sub {id, plugin, inputs}` | Runs another plugin as a child, under the smaller of the two reaches |
@@ -94,6 +101,8 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 | Fuel, memory | 500 M and 32 MiB a step | The host's, as for generators |
 
 The host checks every output with `Output::check` before it acts on any request of it. An output that fails ends the run as failed, naming the bound.
+
+Requests of one step are carried out in the order given and answered in that order. A reply that arrives after Stop is not delivered. What the last step asks for beside `done` and takes no answer (an item closed, a last item shown, an undo step named) is still carried out.
 
 ### Signals
 
@@ -265,16 +274,15 @@ Column and field kinds: `text`, `number`, `choice` (with `options`), `toggle`, `
 
 **A drawing** (`items::Drawing`) is what a plugin gives where no component shows what it means: a diagram, a waveform, marks over a canvas. It is typed shapes (`line`, `path`, `circle`, `arc`, `label`) with integer coordinates, each in a role of the theme (`ink`, `muted`, `accent`, `ok`, `warn`, `error`, `first`, `second`), at most 4096 shapes. The app draws it with its own renderer, font and colours. A shape with an `id` can be chosen.
 
-**A component the app does not have** fails the layout's load check by name, and the plugin is listed as unavailable with the reason.
+**The components the app draws** (`sparksmith_ui::items`, `items::show`): the containers, `text`, `fields`, `table`, `options`, `excerpt`, `progress`, `ledger`, `button` and `separator`, with the toolkit's containers and fields and the app's one list table (`sparksmith_ui::list`), so a table's keys are the app's keymap: Enter or F2 edits a cell, Tab commits it and moves to the next editable one, Esc cancels, and a click edits an editable cell. `excerpt` shows the cited page beside its value, else the citation and the quoted words; in a run's block the page is the document the run was given that the evidence names (`reference`, the document's title, and the 1-based `page`), rendered off the UI thread; an evidence object reads as "p.26 Table 2-3 · esp32-s31.pdf" (`page`, `location`, `reference`); `progress` has Stop, `ledger` Reopen. A value is checked against its kind when it is committed; refused text stays marked under its field or row and is never answered. An item that waits `once` gathers its changes and answers with an action; Enter takes the primary action when no field or table holds the keyboard. One that stays `open` returns each change as an input, keeps its tabs, folds and cursor when its data is replaced, and is read-only once closed, saying why. `image`, `preview2d`, `preview3d`, `canvas`, `pinmap`, `diff`, `chart` and `drawing` are not drawn yet (slice E5): `items::load` refuses a layout that names one, by name ("component `canvas` is not in this app"), and its plugin is listed as unavailable with the reason.
 
-**As built (E3).** `sparksmith_ui::items` draws an item (`items::show`) from its layout and data with the toolkit's containers, fields and the app's one list table (`sparksmith_ui::list`, the keys the app's keymap gives it): the containers, `text`, `fields`, `table` (typed columns, row state, selection, tree, a row's `detail`; Enter or F2 edits a cell, Tab commits and moves on, Esc cancels, a click edits an editable cell), `options`, `excerpt` (the page the host renders, else the citation and the quoted words), `progress` (Stop), `ledger` (Reopen), `button` and `separator`. Values are checked against their kind when committed; refused text stays marked in its field and is not answered. An item that waits `once` gathers its changes and answers with an action (Enter takes the primary one when no field or table holds the keyboard); one that stays `open` returns each change as an input, keeps its tabs, folds and cursor when its data is replaced, and is read-only once closed, saying why. `items::load` refuses a component this app does not draw yet (`image`, the previews, `canvas`, `pinmap`, `diff`, `chart`, `drawing`: E5) by name. The text form of every component is `workflow::text_form`, with the same words for values (`items::shown`, `items::state_word`).
+**The text form** of an item (`workflow::text_form`), for a client without the window, is drawn from the same layout and data with the same words for values (`items::shown`, `items::state_word`): containers' parts in order under their titles, an `each` once per element; `fields` and `options` as the question with what each answers by; a `table`'s open and to-check rows with the settled ones counted and its editable columns with what they take; an `excerpt` as its citation and quote beside its value; `progress` and the ledger as counts; a view as a note that it needs the window; the actions last, the primary marked.
 
+**Where an item is drawn** (`place`): `chat`, in the run's block of the conversation; `window`, larger, in a pane over the canvas; or the id of a panel or Browser section the plugin contributes. Every item in the conversation has Larger, which opens it in that pane; Back to the chat or Esc (once no field of the pane is being typed in) puts it back. The pane is part of the app's one window, never a window of its own, and shows the layout's `large` arrangement when it has one, else `parts` with the pane's room. The item is one item wherever it is shown, drawn in one place at a time: one data, one state, one answer.
 
-**Where an item is drawn** (`place`): `chat`, in the run's block of the conversation; `window`, as its own larger window; or the id of a panel or Browser section the plugin contributes. The app offers every item in the conversation as a larger window and back; the window shows the layout's `large` arrangement when it has one, else `parts` with the window's room. The item is one item wherever it is shown: one data, one answer.
+**Items stay.** Every item is a row of the run record with its data, and the conversation draws it again from the record. An item that was answered shows its answer and is read-only ("Answered: continue"). An item whose run ended before it was answered, or whose draft or document is gone, is read-only and says why ("This run was stopped", "This run has ended", "This run failed", "This run is not running").
 
-**Items stay.** Every item is a row of the run record with its layout's digest and its data, and the conversation draws it again from that row. An item that was answered shows its answer and is read-only. An item whose run ended before it was answered, or whose draft or document is gone, is read-only and says why.
-
-**A run is one block of the conversation.** While it runs the block shows the open items and the progress; when it ends the block folds to the `done` summary and the result, and opens to every step: each item, model request and call in order. A child run is a block inside its parent's.
+**A run is one block of the conversation** (`apps/sparksmith/src/run_blocks.rs`). A chat workflow whose manifest names a module runs on `engine::run_plugin` on the run's thread (`apps/sparksmith/src/assistant/plugin_worker.rs`); a workflow without one runs on the steps runner with its cards. The chat is the run's `Person`: the window learns the run from the record's step rows alone, the same rows a finished run is read back from, and a wait waits for an answer in an item or Stop. While the run goes the block is open: every step in order, the items that wait, and Stop. When it ends the block folds to the `done` summary with Undo run, which takes back each of the run's undo steps (its first turn's and one per `checkpoint`) while the design stands where the run left it. Opened, it shows every step: each item (a decision as the standard options item, answered with `choose` and `{"value": …}`), each model request with its prompt, values and context and what it answered, each call with its input and reply. A child run is a block inside its parent's. The chat's model is told only that the run started, then its summary and its result.
 
 ## The run record
 
@@ -285,17 +293,42 @@ A run's record is JSON lines in the recording format the loop already writes (`c
  "requests": [{"call": {"…": "…"}}], "fuel": 2178555, "ms": 1.4}
 ```
 
-The first row names the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, and what started the run. Model replies and calls keep their rows. An item's layout is kept by its digest with the record, so the item draws the same after the bundle changes. A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
+A run that is given a folder keeps two files there after every step: `record.jsonl`, these rows, and `run.json`, what a host needs to go on after a restart: the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, what started the run and its inputs, and the run itself (the state, what is open, the ledger, the content behind handles). A run goes on only on the plugin, module, harness and model it started with. The model's replies are recorded by the loop's own recording; joining the two files into one is slice T1's. The app keeps each chat run in its data folder (`runs/run-<started>-<n>/` under `UserDirs::data_from_env`: `$XDG_DATA_HOME/sparksmith`, `~/Library/Application Support/sparksmith`, `%LOCALAPPDATA%\sparksmith\data`), never in the project or a repository, since the record holds the model's replies; beside the two files it writes `items.json`, the plugin's title and every item layout of the bundle by name, so the run's items draw the same after the bundle changed or was removed (`RunBlock::from_folder`). A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
+
+## The bench
+
+Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
+
+**A case** is a folder with `case.json` and the files its inputs name:
+
+```json
+{"id": "tlv757-dbv", "split": "dev",
+ "inputs": {"datasheets": ["tlv757p.pdf"], "part": "TLV75733PDBVR"},
+ "truth": [
+   {"decision": "package/generator", "value": "tabbed", "source": "the drawing, p.31"},
+   {"decision": "pin/*/function/*/direction", "value": "input", "source": "vendor pin data"},
+   {"decision": "package/pitch", "value": "950000", "tolerance": 1000, "source": "p.31"}]}
+```
+
+`split` is `train` (what a harness is tuned on), `dev` (what a change is judged on) or `held` (what nobody tunes on). A truth names a decision by its id, where `*` stands for one segment; the first that fits holds. `tolerance` is for whole numbers.
+
+**A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on. An item that waits is answered when its data names the decision it stands for (`"decision": id`): with the action whose id is that decision's truth. An item the oracle cannot answer leaves the run waiting.
+
+**The results** (`bench::results`, `write_results`) are the harness's `results.json`: the counts per decision kind over the `dev` and `held` cases, both splits' totals, the medians per case and per path (the `path` of a run's `done` result), the model as declared, the harness's digest, the module's hash, and the corpus's id with the digest of its case files. `bench::table` prints one line per `train` and `dev` case and only the total of `held`.
+
+**The command** runs a corpus on a configured model: `sparksmith plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR] [--write-results yes]`, with the model options of `design-part`. Each case runs on a project of its own; its run (`run.json`, `record.jsonl`) and its score (`score.json`) are kept under `NEW_DIR/<case id>/`. It prints the table and the results, and with `--write-results yes` writes `results.json` into the harness that ran (a person's own harness in their folder, else the plugin's). Nothing is uploaded.
+
+**The cache** (`bench::ModelCache`, `FolderCache`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
 
 ## What each slice after this one owns
 
 | Slice | Owns | Does not touch |
 |---|---|---|
-| E1 host loop | `crates/assist/src/engine/` (new): driving `step`, carrying out requests, the ledger and blob store, harness selection at run start, the step rows of the record, the conversion of replies to canonical views. `crates/generators`: the description check accepts a plugin without `generate-part`; `generate_raw` gets a name of its own | The wire types; the item layouts |
+| E1 host loop (built) | `crates/assist/src/engine/`; `crates/generators` (`invoke_raw`, `Loaded::step`, `describe_harness`); `crates/generator-sdk/src/step.rs`; `crates/step-fixture/`; `crates/assist/src/desk.rs` (`Desk::rehearse` for `dry_run`) | The wire types; the item layouts |
 | E2 `steps` module | `generators/steps/` or a like folder for the module's source; the shipped bundle; `crates/assist/src/workflow/runner.rs` (deleted when the tests pass on the module) | `step.rs` |
 | E3, E4 items | `crates/ui/src/chat_cards.rs` and files beside it for the components; `apps/sparksmith/src/workflow_cards.rs`; the run block, the window, the redraw from the record; the text forms | The layout types, except to add a component with its check |
 | K0 translator as entries | `crates/kicad`, `crates/automation/src/kicad_import.rs`, `kicad_models/`, the catalog | Everything above |
-| T1, T3 | The bench (`tools/agent-bench`), `Results` writing, the card's tuned line | The wire |
+| T1, T3 | `crates/assist/src/engine/bench.rs`, the bench's command, the card's tuned line | The wire |
 | X1 to X6 | The places, the signals, the contributions' registration in the app | The wire, except to add a signal's name here |
 
 A slice that needs a wire or file-format change makes it here first, with its test, and says so in its report.

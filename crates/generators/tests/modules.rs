@@ -157,7 +157,7 @@ fn module_outputs_match_the_native_build() -> TestResult {
         for case in parity::cases(&description) {
             let request = codec::encode(&case.request.invoke()).map_err(|e| e.to_string())?;
             let raw = loaded
-                .generate_raw(&request)
+                .invoke_raw(&request)
                 .map_err(|f| format!("{}: {}: {f}", golden.name, case.name))?;
             outputs.reply(&case.name, raw.status, &raw.body);
         }
@@ -216,7 +216,7 @@ fn golden_hashes_match_under_wasmi_built_for_wasm32() -> TestResult {
         let loaded = native.load(&golden.module).map_err(|f| f.to_string())?;
         for (name, request, expected) in &golden.cases {
             let raw = probe
-                .generate_raw(&probe_input(&golden.module, request)?)
+                .invoke_raw(&probe_input(&golden.module, request)?)
                 .map_err(|f| format!("{name}: {f}"))?;
             if raw.status != v1::STATUS_OK {
                 let body: ErrorBody =
@@ -341,7 +341,7 @@ fn measure() -> TestResult {
                 cold_generate.push(t.elapsed());
                 let t = Instant::now();
                 let raw = loaded
-                    .generate_raw(&request_bytes)
+                    .invoke_raw(&request_bytes)
                     .map_err(|f| f.to_string())?;
                 warm.push(t.elapsed());
                 last = Some(raw);

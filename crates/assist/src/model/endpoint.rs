@@ -52,6 +52,13 @@ impl Endpoint {
         self.loopback
     }
 
+    /// Plain HTTP to another computer: a model server on the local network
+    /// (an LLM server on a workstation). It may be used with no key; what
+    /// travels is unencrypted, and a key never does ([`Self::check_key_allowed`]).
+    pub fn is_unencrypted(&self) -> bool {
+        !self.https && !self.loopback
+    }
+
     /// Whether requests stay on this computer, for showing where data goes.
     pub fn location(&self) -> &'static str {
         if self.loopback {

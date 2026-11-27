@@ -1697,6 +1697,19 @@ impl Engine {
     pub fn document(&self) -> &Document {
         &self.document
     }
+    /// The component `pinout` would make as a new part, staged on a
+    /// scratch copy (nothing is stored), with each row's terminal by row
+    /// key: what `library.explain_rules` and `library.rule_sweep`
+    /// evaluate.
+    pub fn pinout_component(
+        &self,
+        pinout: &library::pinout::PinoutDocument,
+    ) -> Result<(
+        library::ComponentDefinition,
+        std::collections::BTreeMap<String, TerminalId>,
+    )> {
+        commands::pinout::staged_component(&self.document, pinout)
+    }
     pub fn project(&self) -> &Project {
         &self.document.project
     }

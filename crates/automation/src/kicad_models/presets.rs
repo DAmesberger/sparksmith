@@ -96,12 +96,81 @@ pub(super) struct Found {
     pub(super) name: String,
 }
 
+/// Two pitches within this are one, mm.
+const PITCH_MM: f64 = 0.005;
+
+/// What a caller asks of a package (`library.match_generators`); any part
+/// may be left out.
+#[derive(Default)]
+pub(crate) struct Ask<'a> {
+    pub(crate) pads: Option<&'a [Pad]>,
+    pub(crate) prefix: Option<&'a str>,
+    pub(crate) terminals: Option<usize>,
+    pub(crate) pitch_mm: Option<f64>,
+    pub(crate) package: Option<&'a str>,
+    pub(crate) mpn: Option<&'a str>,
+}
+
+/// One preset against an [`Ask`].
+#[derive(Clone, Debug)]
+pub(crate) struct Assessed {
+    pub(crate) name: String,
+    pub(crate) generator: String,
+    pub(crate) preset: String,
+    pub(crate) fits: bool,
+    pub(crate) why: String,
+}
+
 /// Letters and digits only, upper case: how names compare.
 fn plain(text: &str) -> String {
     text.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_uppercase())
         .collect()
+}
+
+/// The names a package code the caller gave stands for, plain
+/// ([`plain`]): the code as a whole, the code without what is in brackets,
+/// and each bracketed vendor code (`SOT-23 (DBV)` is `SOT23DBV`, `SOT23`
+/// and `DBV`); with a terminal count, each also with the count run on as a
+/// family's pin-count suffix (`SOT23` with 5 terminals is also `SOT235`).
+/// Names shorter than three characters are left out.
+fn code_names(package: &str, terminals: Option<usize>) -> Vec<String> {
+    let mut outer = String::new();
+    let mut inner: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for c in package.chars() {
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                inner.push(String::new());
+            }
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth > 0 => {
+                if let Some(last) = inner.last_mut() {
+                    last.push(c);
+                }
+            }
+            c => outer.push(c),
+        }
+    }
+    let mut names: Vec<String> = std::iter::once(package.to_owned())
+        .chain(std::iter::once(outer))
+        .chain(inner)
+        .map(|n| plain(&n))
+        .filter(|n| n.len() >= 3)
+        .collect();
+    if let Some(n) = terminals {
+        let suffixed: Vec<String> = names
+            .iter()
+            .filter(|name| !name.ends_with(&n.to_string()))
+            .map(|name| format!("{name}{n}"))
+            .collect();
+        names.extend(suffixed);
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The polarity of each of a generation's pads, by label, when the part
@@ -322,6 +391,7 @@ impl Presets {
         prefix: &str,
         facts: &Facts,
         mpn: Option<&str>,
+        only: Option<&str>,
     ) -> Result<Result<Found, Miss>, String> {
         super::check_cancelled()?;
         if pads.iter().all(|p| p.number.trim().is_empty()) {
@@ -361,6 +431,7 @@ impl Presets {
                 facts.fab_extent_nm,
                 facts.courtyard_extent_nm,
                 mpn,
+                only,
             ))
             .map_err(|e| e.to_string())?,
         );
@@ -373,6 +444,9 @@ impl Presets {
             let mut off_lands: Option<(usize, String, f64)> = None;
             for (index, candidate) in candidates.iter().enumerate() {
                 super::check_cancelled()?;
+                if only.is_some_and(|name| name != candidate.name) {
+                    continue;
+                }
                 let Some(fit) = lands::fit(&imported, &candidate.lands, candidate.tolerance_nm)
                 else {
                     continue;
@@ -417,6 +491,147 @@ impl Presets {
             found
         };
         Ok(found)
+    }
+
+    /// Every shipped preset against what is asked of it, each with why it
+    /// fits or not, and the one the import would choose for `ask`'s lands.
+    pub(crate) fn assess(
+        &mut self,
+        engine: &Engine,
+        ask: &Ask<'_>,
+    ) -> Result<(Vec<Assessed>, Result<String, String>), String> {
+        let runtime = self.runtime(engine);
+        self.load(runtime.as_ref())?;
+        let chosen = match ask.pads {
+            Some(pads) => match self.identify(
+                engine,
+                pads,
+                ask.prefix.unwrap_or_default(),
+                &Facts::default(),
+                ask.mpn,
+                None,
+            )? {
+                Ok(found) => Ok(found.name),
+                Err(miss) => Err(miss.to_string()),
+            },
+            None => Err("no lands given, so none is chosen".to_owned()),
+        };
+        let Some(candidates) = &self.candidates else {
+            return Ok((Vec::new(), chosen));
+        };
+        let imported = ask.pads.map(|p| Lands::new(p, Polarity::of));
+        // A code names a preset when one of its names is in the preset's
+        // name or aliases. A code that names no preset at all decides
+        // nothing: the terminals, the pitch and the lands then do.
+        let asked = ask.package.map(|p| code_names(p, ask.terminals));
+        let named = |candidate: &Candidate| {
+            asked.as_ref().is_some_and(|asked| {
+                asked.iter().any(|a| {
+                    plain(&candidate.name).contains(a.as_str())
+                        || candidate.names.iter().any(|n| n.contains(a.as_str()))
+                })
+            })
+        };
+        let code_decides = candidates.iter().any(named);
+        let mut out = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            super::check_cancelled()?;
+            let mut fits = true;
+            let mut why = Vec::new();
+            if let Some(package) = ask.package {
+                if !code_decides {
+                    why.push(format!(
+                        "no preset is named {package}, so it decides nothing"
+                    ));
+                } else if named(candidate) {
+                    why.push(format!("named {package}"));
+                } else {
+                    fits = false;
+                    why.push(format!("not named {package}"));
+                }
+            }
+            if let Some(terminals) = ask.terminals {
+                let n = candidate.lands.len();
+                if n != terminals {
+                    fits = false;
+                    why.push(format!("{n} lands, not {terminals}"));
+                }
+            }
+            if let Some(pitch) = ask.pitch_mm {
+                match candidate.lands.pitch_mm() {
+                    Some(own) if (own - pitch).abs() <= PITCH_MM => {}
+                    Some(own) => {
+                        fits = false;
+                        why.push(format!("pitch {own:.3} mm, not {pitch} mm"));
+                    }
+                    None => {
+                        fits = false;
+                        why.push("one land, no pitch".to_owned());
+                    }
+                }
+            }
+            if let (Some(imported), Some(pads)) = (&imported, ask.pads) {
+                match lands::fit(imported, &candidate.lands, candidate.tolerance_nm) {
+                    None => {
+                        fits = false;
+                        why.push("its lands do not pair with these".to_owned());
+                    }
+                    Some(fit) if fit.error_nm > fit.tolerance_nm => {
+                        fits = false;
+                        why.push(format!(
+                            "land centres up to {:.3} mm off, {:.3} mm allowed",
+                            fit.error_nm / 1e6,
+                            fit.tolerance_nm / 1e6
+                        ));
+                    }
+                    Some(fit) => match lead_off_land(pads, candidate, &fit.placement) {
+                        Some((lead, miss)) => {
+                            fits = false;
+                            why.push(format!("lead {lead} misses its land by {miss:.3} mm"));
+                        }
+                        None => why.push(format!("lands fit within {:.3} mm", fit.error_nm / 1e6)),
+                    },
+                }
+            }
+            if let Some(mpn) = ask.mpn {
+                let asked = plain(mpn);
+                if candidate.names.iter().any(|n| asked.contains(n.as_str())) {
+                    why.push("the part number names it".to_owned());
+                }
+            }
+            if why.is_empty() {
+                why.push("nothing asked rules it out".to_owned());
+            }
+            out.push(Assessed {
+                name: candidate.name.clone(),
+                generator: candidate.generator.clone(),
+                preset: candidate.preset.clone(),
+                fits,
+                why: why.join("; "),
+            });
+        }
+        // Without lands, what is asked chooses only when exactly one preset
+        // fits it; several are never picked between silently.
+        let chosen = match (ask.pads, &chosen) {
+            (None, Err(_)) if ask.package.is_some() || ask.terminals.is_some() => {
+                let fitting: Vec<&Assessed> = out.iter().filter(|a| a.fits).collect();
+                match fitting.as_slice() {
+                    [one] => Ok(one.name.clone()),
+                    [] => Err("no preset fits what is asked".to_owned()),
+                    several => Err(format!(
+                        "{} presets fit what is asked ({}); choose one",
+                        several.len(),
+                        several
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+            _ => chosen,
+        };
+        Ok((out, chosen))
     }
 
     /// The preset `found` names.
@@ -1159,7 +1374,7 @@ mod tests {
             (chip(1.65, [0.8, 0.95])?, "FB", "chip/ferrite-0603"),
         ] {
             let choice = presets
-                .identify(&engine, &pads, prefix, &Facts::default(), None)?
+                .identify(&engine, &pads, prefix, &Facts::default(), None, None)?
                 .map_err(|miss| format!("{preset}: {miss}"))?;
             assert!(choice.name.contains(preset), "{}", choice.name);
         }
@@ -1167,7 +1382,7 @@ mod tests {
         // crystal's (Y) lands of a 1210 chip's size get no resistor body.
         let r0603 = lands_of(&presets, "chip/resistor-0603")?;
         assert!(matches!(
-            presets.identify(&engine, &r0603, "?", &Facts::default(), None)?,
+            presets.identify(&engine, &r0603, "?", &Facts::default(), None, None)?,
             Err(Miss::PrefixMismatch { .. })
         ));
         let mut crystal = chip(2.4, [1.0, 3.0])?;
@@ -1180,7 +1395,7 @@ mod tests {
             accepted(&crystal, &lands_of(&presets, "chip/resistor-1210")?),
             "the lands fit a 1210 chip"
         );
-        match presets.identify(&engine, &crystal, "Y", &Facts::default(), None)? {
+        match presets.identify(&engine, &crystal, "Y", &Facts::default(), None, None)? {
             // Nearest by centres is the XEL4030 (2.39 mm span), which declares L.
             Err(Miss::PrefixMismatch { nearest }) => {
                 assert_eq!(nearest, "power-inductor/power-inductor-xel4030");
@@ -1191,7 +1406,7 @@ mod tests {
         // gets its body, not the placeholder.
         let xel4030 = lands_of(&presets, "power-inductor/power-inductor-xel4030")?;
         let choice = presets
-            .identify(&engine, &xel4030, "L", &Facts::default(), None)?
+            .identify(&engine, &xel4030, "L", &Facts::default(), None, None)?
             .map_err(|miss| format!("XEL4030 under L: {miss}"))?;
         assert!(
             choice
@@ -1203,7 +1418,7 @@ mod tests {
         // A multi-pad package keeps its body under an unusual designator.
         let sot = lands_of(&presets, "tabbed/tabbed-sot-23-6")?;
         let choice = presets
-            .identify(&engine, &sot, "XQ", &Facts::default(), None)?
+            .identify(&engine, &sot, "XQ", &Facts::default(), None, None)?
             .map_err(|miss| format!("SOT-23-6 under XQ: {miss}"))?;
         assert!(choice.name.contains("tabbed/tabbed-sot-23-6"));
         for name in [
@@ -1213,11 +1428,11 @@ mod tests {
         ] {
             let pads = lands_of(&presets, name)?;
             let choice = presets
-                .identify(&engine, &pads, "U", &Facts::default(), None)?
+                .identify(&engine, &pads, "U", &Facts::default(), None, None)?
                 .map_err(|miss| format!("{name}: {miss}"))?;
             assert!(choice.name.contains(name));
             let repeated = presets
-                .identify(&engine, &pads, "U", &Facts::default(), None)?
+                .identify(&engine, &pads, "U", &Facts::default(), None, None)?
                 .map_err(|miss| miss.to_string())?;
             assert_eq!(choice.index, repeated.index);
             // Identifying makes nothing.
@@ -1228,7 +1443,7 @@ mod tests {
             far[0].position = PointNm::from_mm_f64_rounded([x - 1.0, y])?;
             assert!(
                 presets
-                    .identify(&engine, &far, "U", &Facts::default(), None)?
+                    .identify(&engine, &far, "U", &Facts::default(), None, None)?
                     .is_err(),
                 "far lands accepted for {name}"
             );
@@ -1284,7 +1499,7 @@ mod tests {
             ("CP_Elec_6.3x7.7", "electrolytic/electrolytic-panasonic-d8"),
         ] {
             let choice = presets
-                .identify(&engine, &lands, "C", &named(name), None)?
+                .identify(&engine, &lands, "C", &named(name), None, None)?
                 .map_err(|miss| format!("{name}: {miss}"))?;
             assert!(choice.name.contains(preset), "{}", choice.name);
             assert!(
@@ -1295,7 +1510,7 @@ mod tests {
             );
         }
         for name in ["CP_Elec_16.3x7.7", "CP_Own", ""] {
-            match presets.identify(&engine, &lands, "C", &named(name), None)? {
+            match presets.identify(&engine, &lands, "C", &named(name), None, None)? {
                 Err(Miss::Tie { presets: tied }) => {
                     for preset in [
                         "electrolytic/electrolytic-6.3x5.4",
@@ -1407,7 +1622,14 @@ mod tests {
             Ok(vec![pad])
         };
         let choice = presets
-            .identify(&engine, &plated(4.4)?, "U", &named("Own9774100360R"), None)?
+            .identify(
+                &engine,
+                &plated(4.4)?,
+                "U",
+                &named("Own9774100360R"),
+                None,
+                None,
+            )?
             .map_err(|miss| miss.to_string())?;
         assert!(choice.name.contains("standoff/standoff-wurth-9774100360r"));
         for (drill, name, prefix) in [
@@ -1415,11 +1637,12 @@ mod tests {
             (4.4, "Own_M3_Spacer", "U"),
             (3.2, "Own9774100360R", "U"),
         ] {
-            let got = presets.identify(&engine, &plated(drill)?, prefix, &named(name), None)?;
+            let got =
+                presets.identify(&engine, &plated(drill)?, prefix, &named(name), None, None)?;
             assert!(got.is_err(), "{drill} {name:?}: {:?}", got.map(|c| c.name));
         }
         assert!(matches!(
-            presets.identify(&engine, &plated(4.4)?, "H", &Facts::default(), None)?,
+            presets.identify(&engine, &plated(4.4)?, "H", &Facts::default(), None, None)?,
             Err(Miss::Unnamed { .. })
         ));
         Ok(())
@@ -1433,7 +1656,14 @@ mod tests {
         let buzzer = lands_of(&presets, "buzzer/buzzer-cmi-9653s-smt")?;
         let polar = renamed(&buzzer, &[("1", "N"), ("2", "P")]);
         let choice = presets
-            .identify(&engine, &polar, "LS", &named("Own_CMI-9653S-SMT"), None)?
+            .identify(
+                &engine,
+                &polar,
+                "LS",
+                &named("Own_CMI-9653S-SMT"),
+                None,
+                None,
+            )?
             .map_err(|miss| miss.to_string())?;
         assert!(
             choice.notes.join(" ").contains("P→1 (+)"),
@@ -1442,7 +1672,7 @@ mod tests {
         );
         assert_eq!(choice.placement.rotation_deg()[2], 180.0);
         assert!(matches!(
-            presets.identify(&engine, &polar, "LS", &Facts::default(), None)?,
+            presets.identify(&engine, &polar, "LS", &Facts::default(), None, None)?,
             Err(Miss::PrefixMismatch { .. })
         ));
         let header = lands_of(&presets, "wire-to-board/wtb-sh-side-4")?;
@@ -1451,7 +1681,7 @@ mod tests {
             &[("MP1", "S1"), ("MP2", "S2"), ("1", "01")],
         ))?;
         let choice = presets
-            .identify(&engine, &tabs, "J", &Facts::default(), None)?
+            .identify(&engine, &tabs, "J", &Facts::default(), None, None)?
             .map_err(|miss| miss.to_string())?;
         assert!(
             choice.name.contains("wire-to-board/wtb-sh-side-4"),
@@ -1462,7 +1692,7 @@ mod tests {
         let one_tab: Vec<Pad> = tabs.iter().filter(|p| p.number != "S2").cloned().collect();
         assert!(
             presets
-                .identify(&engine, &one_tab, "J", &Facts::default(), None)?
+                .identify(&engine, &one_tab, "J", &Facts::default(), None, None)?
                 .is_err()
         );
         Ok(())
@@ -1682,6 +1912,7 @@ mod tests {
                 "R",
                 &Facts::default(),
                 None,
+                None,
             )
             .err()
             .ok_or("an interrupted runtime was converted into a placeholder")?;
@@ -1715,7 +1946,7 @@ mod tests {
         );
         for (lands, what) in [(&oval, "oval"), (&round, "round")] {
             let choice = presets
-                .identify(&engine, lands, "J", &none, None)?
+                .identify(&engine, lands, "J", &none, None, None)?
                 .map_err(|miss| format!("{what}: {miss}"))?;
             assert_eq!(
                 choice.name, "header/header-1x4-2.54",
@@ -1733,7 +1964,7 @@ mod tests {
             (facts("Own_4", "", ""), Some("61300411821")),
         ] {
             let choice = presets
-                .identify(&engine, &oval, "J", &evidence, mpn)?
+                .identify(&engine, &oval, "J", &evidence, mpn, None)?
                 .map_err(|miss| format!("{evidence:?}: {miss}"))?;
             assert_eq!(
                 choice.name, "header/socket-1x4-2.54",
@@ -1742,5 +1973,22 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod code_name_tests {
+    use super::code_names;
+
+    #[test]
+    fn a_code_stands_for_its_parts_and_its_family_with_the_pin_count() {
+        let names = code_names("SOT-23 (DBV)", Some(5));
+        for expected in ["SOT23DBV", "SOT23", "DBV", "SOT235"] {
+            assert!(names.iter().any(|n| n == expected), "{expected}: {names:?}");
+        }
+        // A suffix already there is not doubled; short names are left out.
+        let names = code_names("SOT-23-5", Some(5));
+        assert_eq!(names, ["SOT235"]);
+        assert!(code_names("(A)", None).is_empty());
     }
 }

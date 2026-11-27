@@ -1,0 +1,14 @@
+{
+  "help": "The rows of the pin table asked for.",
+  "fields": {
+    "pins": {
+      "type": "list",
+      "help": "One object per row: number (as printed), name (as printed), type (the pin's type exactly as the table prints it, for example I, O, I/O, P), functions (a list: label, direction, and when the table gives them peripheral, role and mux)"
+    },
+    "peripherals": {
+      "type": "list",
+      "help": "The peripherals the functions name, each with label, kind and roles (label and capacity, the number of pins that may take the role at once); an empty list when none",
+      "optional": true
+    }
+  }
+}

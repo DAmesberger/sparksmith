@@ -553,9 +553,9 @@ impl Loaded<'_> {
         call.read(packed, call.limits.description_bytes, "description")
     }
 
-    /// Run `sparksmith_invoke` on raw request bytes and return the raw
-    /// reply.
-    pub fn generate_raw(&self, request: &[u8]) -> Result<Raw, Failure> {
+    /// Run `sparksmith_invoke` on raw request bytes (an encoded
+    /// `Invoke` of any capability) and return the raw reply.
+    pub fn invoke_raw(&self, request: &[u8]) -> Result<Raw, Failure> {
         let limit = self.runtime.limits.request_bytes;
         if request.len() > limit {
             return Err(fail(
@@ -626,7 +626,7 @@ impl Loaded<'_> {
                 format!("The request could not be written: {e}. It was not run."),
             )
         })?;
-        let raw = self.generate_raw(&bytes)?;
+        let raw = self.invoke_raw(&bytes)?;
         let limit = self.runtime.limits.response_bytes;
         match raw.status {
             v1::STATUS_OK => {
@@ -656,6 +656,92 @@ impl Loaded<'_> {
             other => Err(fail(
                 "generator.invalid_output",
                 format!("The generator returned an unknown status {other}. Nothing was changed."),
+            )),
+        }
+    }
+}
+
+/// What one step of a harness plugin returned and took.
+#[cfg(feature = "step")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stepped {
+    /// The next state and the requests, within the wire's bounds
+    /// ([`sparksmith_generator_abi::step::Output::check`]).
+    pub output: sparksmith_generator_abi::step::Output,
+    pub fuel_used: u64,
+    /// The module's linear memory at the end of the step.
+    pub memory_bytes: usize,
+}
+
+#[cfg(feature = "step")]
+impl Loaded<'_> {
+    /// The description of a harness plugin, decoded and checked
+    /// ([`validate::harness_description`]). Such a plugin is of effect
+    /// `none` and imports nothing.
+    pub fn describe_harness(&self) -> Result<Description, Failure> {
+        let limit = self.runtime.limits.description_bytes;
+        let bytes = self.describe_raw()?;
+        let description: Description =
+            codec::decode(&bytes, limit).map_err(|e| invalid_output("description", &e))?;
+        validate::harness_description(&description)?;
+        if self.imports && description.pure() {
+            return Err(fail(
+                "generator.has_imports",
+                "This plugin imports host functions, but every capability it offers is of effect none, which may import nothing. It was not run.",
+            ));
+        }
+        Ok(description)
+    }
+
+    /// One step (the `step` capability, effect `none`): a fresh instance
+    /// gets `state` (empty at the start) and `event`, and its output is
+    /// held to the wire's bounds before it is returned. A module's own
+    /// refusal comes back as its problems.
+    pub fn step(
+        &self,
+        state: &str,
+        event: &sparksmith_generator_abi::step::Event,
+    ) -> Result<Stepped, Failure> {
+        use sparksmith_generator_abi::step;
+        let unwritten = |e: CodecError| {
+            fail(
+                "generator.request_invalid",
+                format!("The step could not be written: {e}. It was not run."),
+            )
+        };
+        let invoke = step::invoke(state, event).map_err(unwritten)?;
+        let bytes = codec::encode(&invoke).map_err(unwritten)?;
+        let raw = self.invoke_raw(&bytes)?;
+        let limit = self.runtime.limits.response_bytes;
+        match raw.status {
+            v1::STATUS_OK => {
+                let output: step::Output =
+                    codec::decode(&raw.body, limit).map_err(|e| invalid_output("step", &e))?;
+                output.check().map_err(|problem| Failure {
+                    problems: vec![problem],
+                })?;
+                Ok(Stepped {
+                    output,
+                    fuel_used: raw.fuel_used,
+                    memory_bytes: raw.memory_bytes,
+                })
+            }
+            v1::STATUS_ERR => {
+                let body: ErrorBody = codec::decode(&raw.body, limit)
+                    .map_err(|e| invalid_output("error report", &e))?;
+                if body.errors.is_empty() {
+                    return Err(fail(
+                        "generator.invalid_output",
+                        "The plugin refused the step without saying why. Nothing was changed.",
+                    ));
+                }
+                Err(Failure {
+                    problems: body.errors,
+                })
+            }
+            other => Err(fail(
+                "generator.invalid_output",
+                format!("The plugin returned an unknown status {other}. Nothing was changed."),
             )),
         }
     }

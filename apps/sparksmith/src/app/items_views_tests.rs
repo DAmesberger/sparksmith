@@ -122,6 +122,7 @@ fn a_pinmap_paints_the_package_and_a_pin_answers_its_row() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([{"part": "pinmap", "id": "map", "at": "/package",
         "rows_at": "/rows", "key": "number"}]))?;
@@ -222,6 +223,7 @@ fn a_preview_draws_a_draft_and_two_candidates_over_each_other() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([
         {"part": "preview2d", "at": "/one"},
@@ -357,6 +359,7 @@ fn two_different_footprints_are_compared_over_each_other() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([{"part": "preview2d", "at": "/both"}]))?;
     let data = json!({"both": [first, second]});
@@ -412,6 +415,7 @@ fn a_diff_marks_what_differs_and_a_side_is_picked() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([
         {"part": "diff", "id": "values", "left_at": "/built", "right_at": "/drawing"},
@@ -508,6 +512,7 @@ fn a_3d_preview_shows_a_drafts_body() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([{"part": "preview3d", "at": "/part"}]))?;
     let data = json!({"part": component});

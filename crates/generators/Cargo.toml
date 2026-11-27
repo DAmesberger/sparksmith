@@ -12,6 +12,10 @@ workspace = true
 [features]
 # Explicit isolated pools for dependent crates' test fixtures only.
 test-fixtures = []
+# The host side of harness plugins (`docs/decision-engine.md`): the step
+# wire, the description check of a plugin that offers `step`, and one step
+# of a loaded module. Off where this crate is built as the wasm probe.
+step = ["sparksmith-generator-abi/step"]
 
 [dependencies]
 sparksmith-generator-abi = { workspace = true, features = ["nfc", "complete"] }

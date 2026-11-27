@@ -58,10 +58,10 @@ fn a_nested_layout_reads_in_order_with_each_components_text() -> Fallible {
         "actions": [{"id": "apply", "title": "Apply", "primary": true}]}))?;
     let data = json!({"title": "Supplies",
         "groups": [{"name": "VDD", "values": {"current": 2}}, {"name": "VDDIO", "values": {"current": "0.5"}}],
-        "source": {"source": "esp32-s31.pdf", "page": 41, "reference": "Table 5-1", "quote": "VDD 3.0 to 3.6 V"},
+        "source": {"source": "document", "reference": "esp32-s31.pdf", "page": 41, "location": "Table 5-1", "quote": "VDD 3.0 to 3.6 V"},
         "value": "3.3 V", "board": "draft:3",
         "steps": [{"title": "Pins", "done": 16, "total": 16, "state": "settled"}],
-        "packages": [{"value": "qfn", "title": "QFN-16 3×3", "evidence": [{"page": 52, "reference": "Figure 9", "quote": "16-pin QFN"}]},
+        "packages": [{"value": "qfn", "title": "QFN-16 3×3", "evidence": [{"page": 52, "location": "Figure 9", "quote": "16-pin QFN"}]},
                      {"value": "dfn", "title": "DFN-16"}]});
     let ledger = [
         LedgerLine {
@@ -88,7 +88,7 @@ fn a_nested_layout_reads_in_order_with_each_components_text() -> Fallible {
              - [2]\n      \
                **VDDIO**\n      \
                Current: 0.5 (field current/1: a number)\n  \
-           p.41 Table 5-1: \u{201c}VDD 3.0 to 3.6 V\u{201d} = 3.3 V\n\
+           p.41 Table 5-1 \u{b7} esp32-s31.pdf: \u{201c}VDD 3.0 to 3.6 V\u{201d} = 3.3 V\n\
          ## Run (tab run, choose view)\n  \
            Pins: 16 of 16, settled\n  \
            Decisions: 2 settled, 1 to check\n  \

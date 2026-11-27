@@ -107,7 +107,7 @@ pub enum ValueKind {
     Toggle,
     /// A row's state: `ok`, `check` or `open`. Never editable.
     State,
-    /// An evidence object, shown as "p.26 Table 2-3"; opens its excerpt.
+    /// An evidence object, shown as "p.26 Table 2-3 · esp32-s31.pdf"; opens its excerpt.
     Evidence,
     /// The id of an object of the design; choosing it selects it in the
     /// editor. Never editable.
@@ -872,7 +872,7 @@ impl ItemLayout {
 
 /// A value as an item shows it, in the window and in its text form: text
 /// as it is, a number in its decimal form, a toggle as `on` or `off`, an
-/// evidence object as its page and reference ("p.26 Table 2-3").
+/// evidence object as where it is ("p.26 Table 2-3 · esp32-s31.pdf").
 pub fn shown(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -887,20 +887,25 @@ pub fn shown(value: &Value) -> String {
     }
 }
 
-/// "p.26 Table 2-3" for an evidence object.
+/// Where an evidence object is: its page and location, then the document
+/// (the wire's `reference`): "p.26 Table 2-3 · esp32-s31.pdf".
 pub fn evidence_line(evidence: &Value) -> String {
     let page = match &evidence["page"] {
-        Value::Number(n) => format!("p.{n}"),
+        Value::Number(n) if n.as_u64() != Some(0) => format!("p.{n}"),
         Value::String(s) if !s.is_empty() => format!("p.{s}"),
         _ => String::new(),
     };
-    let reference = evidence["reference"].as_str().unwrap_or_default();
-    [page.as_str(), reference]
-        .iter()
-        .filter(|s| !s.is_empty())
-        .copied()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let text = |key: &str| evidence[key].as_str().unwrap_or_default();
+    let join = |parts: &[&str], by: &str| {
+        parts
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join(by)
+    };
+    let place = join(&[page.as_str(), text("location")], " ");
+    join(&[place.as_str(), text("reference")], " \u{b7} ")
 }
 
 /// A row's state as it reads: `✓ ok`, `? check`, `○ open`.

@@ -1,0 +1,10 @@
+{
+  "help": "The pages of one datasheet.",
+  "fields": {
+    "document": {"type": "text", "help": "The datasheet's title, as its outline is headed"},
+    "pin_table": {"type": "integer", "help": "The page of the pin table"},
+    "drawing": {"type": "integer", "help": "The page of the package's mechanical drawing"},
+    "land_pattern": {"type": "integer", "help": "The page of the recommended land pattern", "optional": true},
+    "ordering": {"type": "integer", "help": "The page of the ordering table", "optional": true}
+  }
+}

@@ -1,0 +1,628 @@
+//! Measuring a plugin's harness on a corpus (`docs/decision-engine.md`,
+//! slice T1; the design's "Tuning and testing").
+//!
+//! A **case** is a folder with the run's inputs and the **truth per
+//! decision**: which value each decision should come to. A run of the
+//! plugin on the case leaves a ledger; [`score`] holds every decision that
+//! has a truth to it, by decision kind: right, wrong, handed to the
+//! person, unverified. An accepted report is not a score.
+//!
+//! - The bench's person is an [`Oracle`]: a decision that reaches the
+//!   person is answered with its truth, so the run goes on, and counts as
+//!   handed to the person.
+//! - Model answers are cached by request ([`ModelCache`]): the same
+//!   prompt, values, context, schema and model give the kept answer, so a
+//!   corpus run again after a change asks the model only what changed.
+//! - [`results`] gathers the scores of a corpus into the harness's
+//!   `results.json`, naming the model, the harness's files and the module
+//!   it measured. Cases of the `held` split count in the totals only:
+//!   [`table`] prints no detail of them.
+use super::bundle::{Bundle, Harness};
+use super::drive::{End, ModelAnswered, Shown, Waited};
+use super::host::{Person, PluginOutcome, PluginRun, run_plugin};
+use super::run::Open;
+use crate::model::ModelBackend;
+use crate::run::RunConfig;
+use crate::workflow::InputType;
+use crate::workflow::plugin::{
+    BranchScore, HARNESS_FORMAT, KindScore, Medians, RESULTS_FILE, Results, SplitScore,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use sparksmith_automation::{Grant, Session};
+use sparksmith_generator_abi::step::{Decision, Outcome, Status, Waits};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A case's file in its folder.
+pub const CASE_FILE: &str = "case.json";
+/// A case's score, written beside its kept run.
+pub const SCORE_FILE: &str = "score.json";
+
+/// Which part of the corpus a case belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Split {
+    /// What a harness is tuned on.
+    Train,
+    /// What a change is judged on.
+    Dev,
+    /// What nobody tunes on: its cases give totals only.
+    Held,
+}
+
+/// What one decision should come to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Truth {
+    /// The decision's id; `*` stands for one segment between `/`
+    /// (`pin/*/function/*/direction`).
+    pub decision: String,
+    pub value: String,
+    /// For a whole number: how far the answer may be from `value`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<u64>,
+    /// Where the truth comes from: a vendor's data file, a page, a hand
+    /// check.
+    pub source: String,
+}
+
+/// One case of a corpus (`case.json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub id: String,
+    pub split: Split,
+    /// The run's inputs by name. A `files` input lists files of the case's
+    /// folder.
+    pub inputs: Map<String, Value>,
+    pub truth: Vec<Truth>,
+}
+
+impl Case {
+    /// Read the case in `folder`; its `files` inputs, named in `files`,
+    /// become paths in the folder.
+    pub fn load(folder: &Path, files: &[&str]) -> Result<Self, String> {
+        let path = folder.join(CASE_FILE);
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut case: Self =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // The id names a folder of the run's output.
+        let plain = !case.id.is_empty()
+            && case.id.len() <= 64
+            && case
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !plain {
+            return Err(format!(
+                "{}: a case's id is 1 to 64 letters, digits, '-' and '_'",
+                path.display()
+            ));
+        }
+        for name in files {
+            if let Some(Value::Array(list)) = case.inputs.get_mut(*name) {
+                for file in list {
+                    if let Some(relative) = file.as_str() {
+                        *file = json!(folder.join(relative).to_string_lossy());
+                    }
+                }
+            }
+        }
+        Ok(case)
+    }
+
+    /// The truth for the decision `id`: the first whose pattern fits.
+    pub fn expected(&self, id: &str) -> Option<&Truth> {
+        self.truth.iter().find(|truth| fits(&truth.decision, id))
+    }
+}
+
+fn fits(pattern: &str, id: &str) -> bool {
+    let mut wanted = pattern.split('/');
+    let mut got = id.split('/');
+    loop {
+        match (wanted.next(), got.next()) {
+            (None, None) => return true,
+            (Some(w), Some(g)) if w == "*" || w == g => {}
+            _ => return false,
+        }
+    }
+}
+
+/// How one decision came out against its truth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Right,
+    Wrong,
+    /// The person answered it.
+    Person,
+    /// Answered, and no verifier passed.
+    Unverified,
+}
+
+/// The mark of `decision` against `truth`; `None` for one still open.
+pub fn mark(decision: &Decision, truth: &Truth) -> Option<Mark> {
+    let answer = decision.answer.as_ref()?;
+    if answer.by == "person" {
+        return Some(Mark::Person);
+    }
+    if decision.status == Status::Unverified {
+        return Some(Mark::Unverified);
+    }
+    let same = answer.value == truth.value
+        || match (
+            truth.tolerance,
+            answer.value.parse::<i64>(),
+            truth.value.parse::<i64>(),
+        ) {
+            (Some(tolerance), Ok(got), Ok(wanted)) => got.abs_diff(wanted) <= tolerance,
+            _ => false,
+        };
+    Some(if same { Mark::Right } else { Mark::Wrong })
+}
+
+/// What a run on one case came to.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseScore {
+    pub case: String,
+    pub split: Split,
+    /// Decision kind → how its decisions with a truth came out.
+    pub kinds: BTreeMap<String, KindScore>,
+    /// Truths no decision of the ledger answered, by their pattern.
+    pub missing: Vec<String>,
+    /// The run ended made, every truth has its decision, and none is
+    /// wrong or unverified.
+    pub right: bool,
+    /// How the run ended: `made`, `partial`, `cancelled`, `failed`, or
+    /// `waiting` when it needed a person the bench is not.
+    pub ended: String,
+    /// The path the plugin says the case took (its result's `path`).
+    pub path: String,
+    pub requests: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub seconds: u32,
+}
+
+/// Score a run on `case` from what it left.
+pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
+    let mut kinds: BTreeMap<String, KindScore> = BTreeMap::new();
+    let mut every = true;
+    let mut answered = vec![false; case.truth.len()];
+    for decision in outcome.ledger.decisions() {
+        let Some(at) = case
+            .truth
+            .iter()
+            .position(|truth| fits(&truth.decision, &decision.id))
+        else {
+            continue;
+        };
+        let Some(mark) = mark(decision, &case.truth[at]) else {
+            continue;
+        };
+        answered[at] = true;
+        let score = kinds.entry(decision.kind.clone()).or_default();
+        match mark {
+            Mark::Right => score.right += 1,
+            Mark::Wrong => score.wrong += 1,
+            Mark::Person => score.person += 1,
+            Mark::Unverified => score.unverified += 1,
+        }
+        // A decision the person took is counted, and is not a fault of
+        // the result.
+        every &= matches!(mark, Mark::Right | Mark::Person);
+    }
+    let missing: Vec<String> = case
+        .truth
+        .iter()
+        .zip(&answered)
+        .filter(|(_, answered)| !**answered)
+        .map(|(truth, _)| truth.decision.clone())
+        .collect();
+    let (ended, path, made) = match &outcome.end {
+        End::Ended(ended) => (
+            match ended.outcome {
+                Outcome::Made => "made",
+                Outcome::Partial => "partial",
+                Outcome::Cancelled => "cancelled",
+                Outcome::Failed => "failed",
+            },
+            serde_json::from_str::<Value>(&ended.result)
+                .ok()
+                .and_then(|result| result["path"].as_str().map(str::to_owned))
+                .unwrap_or_default(),
+            ended.outcome == Outcome::Made,
+        ),
+        End::Waiting => ("waiting", String::new(), false),
+        End::Failed(_) => ("failed", String::new(), false),
+    };
+    CaseScore {
+        case: case.id.clone(),
+        split: case.split,
+        right: made && every && missing.is_empty(),
+        kinds,
+        missing,
+        ended: ended.into(),
+        path,
+        requests: outcome.facts.requests,
+        input_tokens: outcome.facts.input_tokens,
+        output_tokens: outcome.facts.output_tokens,
+        seconds: outcome
+            .facts
+            .elapsed_seconds
+            .round()
+            .clamp(0.0, f64::from(u32::MAX)) as u32,
+    }
+}
+
+/// The bench's person: a decision that reaches it is answered with the
+/// case's truth, so the run goes on and the decision counts as handed to
+/// the person. An item that waits and whose data names the decision it
+/// answers (`"decision": id`) is answered with the action whose id is that
+/// decision's truth. An item it cannot answer leaves the run waiting.
+pub struct Oracle<'a> {
+    case: &'a Case,
+    /// What is open and answered: the id, the action, its values.
+    asked: Vec<(u32, String, Value)>,
+}
+
+impl<'a> Oracle<'a> {
+    pub fn new(case: &'a Case) -> Self {
+        Self {
+            case,
+            asked: Vec::new(),
+        }
+    }
+}
+
+impl Person for Oracle<'_> {
+    fn show(&mut self, shown: &Shown<'_>) {
+        match shown {
+            Shown::Decision {
+                id,
+                decision,
+                recommended,
+            } => {
+                let has = |value: &str| decision.candidates.iter().any(|c| c.value == value);
+                let value = match self.case.expected(&decision.id) {
+                    Some(truth) if has(&truth.value) => truth.value.clone(),
+                    _ if has(recommended) => (*recommended).to_owned(),
+                    _ => decision
+                        .candidates
+                        .first()
+                        .map(|c| c.value.clone())
+                        .unwrap_or_default(),
+                };
+                self.asked.retain(|(open, _, _)| open != id);
+                self.asked
+                    .push((*id, "choose".into(), json!({"value": value})));
+            }
+            Shown::Item {
+                id, data, waits, ..
+            } => {
+                self.asked.retain(|(open, _, _)| open != id);
+                let truth = data["decision"]
+                    .as_str()
+                    .and_then(|decision| self.case.expected(decision));
+                if *waits != Waits::No
+                    && let Some(truth) = truth
+                {
+                    self.asked.push((*id, truth.value.clone(), json!({})));
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, id: u32) {
+        self.asked.retain(|(open, _, _)| *open != id);
+    }
+
+    fn wait(&mut self, open: &[(u32, Open)]) -> Waited {
+        let Some(at) = self
+            .asked
+            .iter()
+            .position(|(id, _, _)| open.iter().any(|(open, _)| open == id))
+        else {
+            return Waited::Gone;
+        };
+        let (id, action, values) = self.asked.remove(at);
+        Waited::Did { id, action, values }
+    }
+}
+
+/// Model answers kept by request, so a request asked before is not asked
+/// again.
+pub trait ModelCache {
+    fn get(&mut self, key: &str) -> Option<ModelAnswered>;
+    fn put(&mut self, key: &str, answered: &ModelAnswered);
+}
+
+/// The key of a model request: everything the answer depends on. The same
+/// model, system text, prompt, values, context, schema, tools and number
+/// of samples give the same key; a change to any of them another.
+pub fn request_key(model: &str, parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in std::iter::once(&model).chain(parts) {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part.as_bytes());
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A [`ModelCache`] in a folder: one file per request, named by its key.
+#[derive(Clone, Debug)]
+pub struct FolderCache {
+    folder: PathBuf,
+    /// Requests answered from the folder, and requests that were asked.
+    pub hits: u32,
+    pub misses: u32,
+}
+
+impl FolderCache {
+    pub fn new(folder: &Path) -> std::io::Result<Self> {
+        std::fs::create_dir_all(folder)?;
+        Ok(Self {
+            folder: folder.to_path_buf(),
+            hits: 0,
+            misses: 0,
+        })
+    }
+}
+
+impl ModelCache for FolderCache {
+    fn get(&mut self, key: &str) -> Option<ModelAnswered> {
+        let kept = std::fs::read(self.folder.join(format!("{key}.json")))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        if kept.is_some() {
+            self.hits += 1;
+        } else {
+            self.misses += 1;
+        }
+        kept
+    }
+
+    fn put(&mut self, key: &str, answered: &ModelAnswered) {
+        if let Ok(bytes) = serde_json::to_vec(answered) {
+            // A cache that cannot be written only costs a request later.
+            let _ = std::fs::write(self.folder.join(format!("{key}.json")), bytes);
+        }
+    }
+}
+
+fn median(mut values: Vec<u64>) -> u64 {
+    values.sort_unstable();
+    values.get(values.len() / 2).copied().unwrap_or(0)
+}
+
+fn medians(cases: &[&CaseScore]) -> Medians {
+    let of = |f: &dyn Fn(&CaseScore) -> u64| median(cases.iter().map(|c| f(c)).collect());
+    Medians {
+        requests: u32::try_from(of(&|c| u64::from(c.requests))).unwrap_or(u32::MAX),
+        input_tokens: of(&|c| c.input_tokens),
+        output_tokens: of(&|c| c.output_tokens),
+        seconds: u32::try_from(of(&|c| u64::from(c.seconds))).unwrap_or(u32::MAX),
+    }
+}
+
+/// What the measured model was declared to be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Measured<'a> {
+    pub model: &'a str,
+    pub context_tokens: u64,
+    pub vision: bool,
+    /// The corpus's id and digest.
+    pub corpus: &'a str,
+    /// The day, `YYYY-MM-DD`.
+    pub day: &'a str,
+}
+
+/// The harness's `results.json` from the scores of a corpus: per decision
+/// kind over the `dev` and `held` cases, the totals of both splits, and
+/// the medians per case and per path. `train` cases are what a harness is
+/// tuned on and count in none of it.
+pub fn results(
+    bundle: &Bundle,
+    harness: &Harness,
+    measured: &Measured<'_>,
+    cases: &[CaseScore],
+) -> Results {
+    let judged: Vec<&CaseScore> = cases.iter().filter(|c| c.split != Split::Train).collect();
+    let mut kinds: BTreeMap<String, KindScore> = BTreeMap::new();
+    for case in &judged {
+        for (kind, score) in &case.kinds {
+            let total = kinds.entry(kind.clone()).or_default();
+            total.right += score.right;
+            total.wrong += score.wrong;
+            total.person += score.person;
+            total.unverified += score.unverified;
+        }
+    }
+    let split = |split: Split| {
+        let of: Vec<&&CaseScore> = judged.iter().filter(|c| c.split == split).collect();
+        SplitScore {
+            cases: u32::try_from(of.len()).unwrap_or(u32::MAX),
+            right: u32::try_from(of.iter().filter(|c| c.right).count()).unwrap_or(u32::MAX),
+        }
+    };
+    let mut paths: BTreeMap<String, Vec<&CaseScore>> = BTreeMap::new();
+    for case in judged.iter().filter(|c| !c.path.is_empty()) {
+        paths.entry(case.path.clone()).or_default().push(*case);
+    }
+    Results {
+        format: HARNESS_FORMAT,
+        harness: harness.file.name.clone(),
+        model: measured.model.to_owned(),
+        context_tokens: measured.context_tokens,
+        vision: measured.vision,
+        harness_digest: harness.digest.clone(),
+        module_sha256: bundle.module_sha256().to_owned(),
+        corpus: measured.corpus.to_owned(),
+        measured: measured.day.to_owned(),
+        kinds,
+        dev: split(Split::Dev),
+        held: split(Split::Held),
+        medians: medians(&judged),
+        branches: paths
+            .into_iter()
+            .map(|(path, of)| {
+                (
+                    path,
+                    BranchScore {
+                        cases: u32::try_from(of.len()).unwrap_or(u32::MAX),
+                        medians: medians(&of),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Write `results` as the `results.json` of the harness in `folder`. It
+/// is not part of the harness's digest, so writing it changes nothing it
+/// names.
+pub fn write_results(folder: &Path, results: &Results) -> std::io::Result<()> {
+    let mut text = serde_json::to_string_pretty(results)?;
+    text.push('\n');
+    std::fs::write(folder.join(RESULTS_FILE), text)
+}
+
+/// The corpus's id with the digest of its cases' files: what results name
+/// as what they measured on.
+pub fn corpus_digest(id: &str, folders: &[PathBuf]) -> std::io::Result<String> {
+    let mut sorted: Vec<&PathBuf> = folders.iter().collect();
+    sorted.sort();
+    let mut hash = Sha256::new();
+    for folder in sorted {
+        let bytes = std::fs::read(folder.join(CASE_FILE))?;
+        hash.update((bytes.len() as u64).to_le_bytes());
+        hash.update(&bytes);
+    }
+    let hex: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{id} sha256:{hex}"))
+}
+
+/// The scores as a table: one line per `train` and `dev` case with what
+/// went wrong, and totals only for `held`, so nobody tunes on what is held
+/// out.
+pub fn table(cases: &[CaseScore]) -> String {
+    let mut out = String::new();
+    for case in cases.iter().filter(|c| c.split != Split::Held) {
+        let mut wrong: Vec<String> = case
+            .kinds
+            .iter()
+            .filter(|(_, s)| s.wrong + s.person + s.unverified > 0)
+            .map(|(kind, s)| {
+                format!(
+                    "{kind}: {} wrong, {} with the person, {} unverified",
+                    s.wrong, s.person, s.unverified
+                )
+            })
+            .collect();
+        wrong.extend(case.missing.iter().map(|m| format!("no decision for {m}")));
+        out.push_str(&format!(
+            "{:<5} {:<24} {:<8} {:>3} requests  {}\n",
+            match case.split {
+                Split::Train => "train",
+                Split::Dev => "dev",
+                Split::Held => "held",
+            },
+            case.case,
+            match (case.right, case.ended.as_str()) {
+                (true, _) => "right",
+                (false, "made") => "wrong",
+                (false, ended) => ended,
+            },
+            case.requests,
+            wrong.join("; ")
+        ));
+    }
+    let held: Vec<&CaseScore> = cases.iter().filter(|c| c.split == Split::Held).collect();
+    if !held.is_empty() {
+        out.push_str(&format!(
+            "held  {} of {} cases right\n",
+            held.iter().filter(|c| c.right).count(),
+            held.len()
+        ));
+    }
+    out
+}
+
+/// A corpus to run: a plugin, the model and its settings, and the cases.
+pub struct Corpus<'a> {
+    pub bundle: &'a Bundle,
+    pub config: &'a RunConfig,
+    /// The harness the person named for the connection.
+    pub named: Option<&'a str>,
+    /// The caller's grant; each run's is this held to the plugin's reach.
+    pub grant: Grant,
+    /// The cases' folders.
+    pub cases: &'a [PathBuf],
+    /// Where each case's run is kept, in a folder of the case's id, with
+    /// its score ([`SCORE_FILE`]); none: nothing is kept.
+    pub out: Option<&'a Path>,
+}
+
+/// Run every case of `corpus` on `backend`, each on a session of its own
+/// from `fresh`, with the [`Oracle`] as its person, and score it. Stop
+/// ends the corpus after the case that is running.
+pub fn run_corpus(
+    corpus: &Corpus<'_>,
+    backend: &mut dyn ModelBackend,
+    fresh: &mut dyn FnMut() -> crate::Result<Session>,
+    mut cache: Option<&mut (dyn ModelCache + 'static)>,
+    cancel: &AtomicBool,
+) -> crate::Result<Vec<CaseScore>> {
+    let files: Vec<&str> = corpus
+        .bundle
+        .loaded
+        .workflow
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.ty == InputType::Files)
+        .map(|(name, _)| name.as_str())
+        .collect();
+    let mut scores = Vec::new();
+    for folder in corpus.cases {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let case = Case::load(folder, &files).map_err(crate::Error::Config)?;
+        let keep = match corpus.out {
+            Some(out) => {
+                let dir = out.join(&case.id);
+                std::fs::create_dir_all(&dir)?;
+                Some(dir)
+            }
+            None => None,
+        };
+        let mut session = fresh()?;
+        let outcome = run_plugin(
+            PluginRun {
+                bundle: corpus.bundle,
+                inputs: case.inputs.clone(),
+                grant: corpus.grant.clone(),
+                config: corpus.config,
+                named: corpus.named,
+                via: String::new(),
+                window: false,
+                keep: keep.as_deref(),
+                cache: cache.as_deref_mut(),
+            },
+            backend,
+            &mut session,
+            &mut Oracle::new(&case),
+            cancel,
+        )?;
+        let scored = score(&case, &outcome);
+        if let Some(dir) = &keep {
+            std::fs::write(dir.join(SCORE_FILE), serde_json::to_vec_pretty(&scored)?)?;
+        }
+        scores.push(scored);
+    }
+    Ok(scores)
+}

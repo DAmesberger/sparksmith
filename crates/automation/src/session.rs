@@ -514,6 +514,34 @@ pub enum Request {
     /// Assembly link: link, update or relink, as previewed.
     #[serde(rename = "assembly.update")]
     AssemblyUpdate(sparksmith_core::interface::assembly_link::UpdateParams),
+    /// Read a KiCad project the host attached, once, into tables and a handle.
+    #[serde(rename = "kicad.read")]
+    KicadRead(kicad::ReadParams),
+    /// The shipped presets that make a package, each with why it fits or not.
+    #[serde(rename = "library.match_generators")]
+    MatchGenerators(kicad::MatchParams),
+    /// A footprint's lands against the numbers its land pattern states.
+    #[serde(rename = "library.compare_lands")]
+    CompareLands(verify::CompareLandsParams),
+    /// Whether a value is printed on the page of an attached document it
+    /// is cited to.
+    #[serde(rename = "library.value_on_page")]
+    ValueOnPage(verify::ValueOnPageParams),
+    /// A pinout's rows against a package's terminals, by number.
+    #[serde(rename = "library.compare_pins")]
+    ComparePins(verify::ComparePinsParams),
+    /// Each pin rule's own verdict on a made selection.
+    #[serde(rename = "library.explain_rules")]
+    ExplainRules(rules_check::ExplainRulesParams),
+    /// What each pin rule blocks over every function and pair.
+    #[serde(rename = "library.rule_sweep")]
+    RuleSweep(rules_check::RuleSweepParams),
+    /// A footprint's copper against a read KiCad part's.
+    #[serde(rename = "kicad.compare_copper")]
+    KicadCompare(kicad::CompareParams),
+    /// Build the project a KiCad read holds, with the parts chosen.
+    #[serde(rename = "kicad.build")]
+    KicadBuild(kicad::BuildParams),
     /// The text of pages of a document the host attached.
     #[serde(rename = "assist.document_text")]
     DocumentText(assist::DocumentTextParams),
@@ -640,6 +668,15 @@ declare_requests! {
     AssemblyFollow "assembly.follow" Ask "Follow assembly geometry" [in model3d, returns(none)],
     AssemblyPreview "assembly.preview" Read "Preview a linked design update" [in model3d],
     AssemblyUpdate "assembly.update" Ask "Update from the linked design" [in model3d, returns(none)],
+    KicadRead "kicad.read" Read "Read an attached KiCad project" [in kicad, long, link, effect(World), since(1, 0)],
+    MatchGenerators "library.match_generators" Read "Match a package to generator presets" [in generators, link, since(4, 1)],
+    CompareLands "library.compare_lands" Read "Compare lands with land-pattern values" [in library, since(6, 1)],
+    ValueOnPage "library.value_on_page" Read "Find a value on a document's page" [in library, effect(World), since(6, 1)],
+    ComparePins "library.compare_pins" Read "Compare pin rows with package terminals" [in library, effect(World), since(6, 2)],
+    ExplainRules "library.explain_rules" Read "Explain pin rules on a made selection" [in library, effect(World), since(6, 3)],
+    RuleSweep "library.rule_sweep" Read "Sweep pin rules for blocked pairs" [in library, long, effect(World), since(6, 3)],
+    KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
+    KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World), since(1, 0)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World), since(1, 0)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World), since(1, 0)],
@@ -1088,6 +1125,51 @@ impl Request {
                 "Read a STEP AP214/242, GLB or .solidcraft model file and report its bodies (keys, source colours, glTF materials), bounds and whether it has textures, for the import wizard's explicit mapping. Not a document change.",
             ),
             entry!(
+                KicadRead,
+                "Read a KiCad project attached to this session, by its title, into tables and a handle.",
+                "Reads the board, project file and schematic sheets of a KiCad project the host attached (by its title, never a path) once, and answers a handle with its sheets, symbols, footprints, the distinct parts they are with their uses, nets, rules and what it did not understand. The session keeps at most 4 reads and 64 MiB of their files; a newer read releases the oldest, kicad.build releases its own, and all go with the session.",
+            ),
+            entry!(
+                MatchGenerators,
+                "Which shipped generator presets make a package, each with why it fits or not.",
+                "Every shipped preset against what is given of a package: its lands (footprint-local pads, as kicad.read's parts give them), terminal count, pitch, package name, part number and designator prefix, each left out at will. Each preset says whether it fits and why; with lands, the preset an import would choose.",
+            ),
+            entry!(
+                CompareLands,
+                "A footprint's lands against the numbers its land pattern states, each value ok or not.",
+                "A footprint draft's or revision's lands against what a land pattern states: each terminal land's size, the pitch, the row span (centre to centre of opposite rows), the exposed pad's size and the land count, each with its tolerance (exact to 1 µm when left out). Lengths are given as the surface takes them: millimetres, or text with a unit such as \"0.5mm\" or \"500um\". Answers each stated value with what was built, ok or not, in words such as \"Exposed pad 1.7 × 1.7 mm built, 1.68 × 1.68 mm stated\". The footprint model has no exposed or thermal pad kind, so the exposed pad is the largest land with at least 4 times the next one's area; `exposed_by` and `exposed_words` say so.",
+            ),
+            entry!(
+                ValueOnPage,
+                "Whether a value is printed on the page of an attached document it is cited to.",
+                "Finds every number on the cited page of a document attached to this session equal to the value (a decimal comma reads as a point; a number inside another word does not count), with the words around it and whether the unit given follows. A value that is the min, nom or max of a table row (three ascending numbers apart by spaces, as \"1.63 1.68 1.73\") or the low or high end of a printed range (\"1.63–1.73\"), or lies between, matches too; each match says its kind (exact, min, nom, max, in_range), and a row or range counts with its unit when the page prints the unit, as in a column heading. Not found on that page, it names the other pages that print it, and says when the page has no text or under 300 characters (`page_text` none or sparse, as a drawing with no text layer), so the value is unverified there rather than wrong. No model.",
+            ),
+            entry!(
+                ComparePins,
+                "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+                "The pin rows of a pinout document (one given, or the working document of assist.pinout_edit) in one package variant against the terminals of a package draft or revision, by number as printed (01 is not 1): the rows and numbers counted against the terminals, each terminal no row numbers, each number the package lacks and each number given twice, with the rows that give them, and rows with no number in the variant. Answers in words such as \"Number 17 (row ‘r17’) is not a terminal of the package.\". No model.",
+            ),
+            entry!(
+                ExplainRules,
+                "Each pin rule's own verdict on a made selection, through the rules panel's explain pipeline.",
+                "Resolves a made case (select: functions made active by pin and label, every other pin at its default; empty: nothing selected) for a pinout document (as the new part it would make, nothing stored; the working document of assist.pinout_edit when none is given) or a component draft or revision, and answers each rule's own verdict or failure with the resolution's conflicts, requirements, notes and rule failures. The same pipeline as the part editor's rules panel. No model.",
+            ),
+            entry!(
+                RuleSweep,
+                "What each pin rule blocks over every function and pair, and whether it cites a source.",
+                "Makes every function that is not its pin's default active alone, then every pair of them on two pins, and lists per rule the functions and pairs it forbids that it does not forbid with nothing selected, whether it cites a source, and where it failed. Pairs the declarations refuse (capacity, excludes) are counted apart. Bounded to 100000 pairs and 1000000000 rule operations (targets); a sweep that stops short says after how many pairs and before which. Reads a pinout document, the working one, or a component draft or revision; changes nothing. No model.",
+            ),
+            entry!(
+                KicadCompare,
+                "Compare a footprint of the project with a read KiCad part's copper: identical, or what differs.",
+                "A footprint revision of this project's library against a kicad.read part's lands: paired land by land in the frame that fits them best, then each pad's place (within a nanometre), shape, kind, hole and turn. Answers identical, or each difference in a sentence.",
+            ),
+            entry!(
+                KicadBuild,
+                "Build this session's project from a KiCad read, each part made as chosen.",
+                "Replaces the session's project with the one the kicad.read handle holds: board, copper, schematic and rules, on the fab profile given (else a new board's). Each part is made as chosen (auto, its source's own lands, or a shipped preset); a part not named is made as the import decides. The read is released.",
+            ),
+            entry!(
                 DocumentText,
                 "Read the text of pages of a document attached to this run, by its title.",
                 "The text taken from pages of a document the host attached to this session (an assistant run's datasheets), each marked === page N ===: every page, or pages such as 3-5 or 1, 4. By title, never by path; a session without attached documents refuses it.",
@@ -1290,6 +1372,8 @@ pub struct Session {
     shipped: Option<sparksmith_io::shipped::ShippedLibrary>,
     /// Attached documents and working pinout documents (`assist.*`).
     assist: assist::Assist,
+    /// Attached KiCad projects and what was read of them (`kicad.*`).
+    kicad: kicad::Kicad,
     /// The turns open in this session.
     pub(crate) turns: turns::Turns,
     /// The shipped generators' descriptions, once read (`library.search`'s
@@ -1347,6 +1431,7 @@ impl Session {
             help_search: Default::default(),
             shipped: None,
             assist: assist::Assist::default(),
+            kicad: kicad::Kicad::default(),
             turns: turns::Turns::default(),
             descriptions: std::sync::OnceLock::new(),
             online: None,
@@ -1924,6 +2009,15 @@ impl Session {
             Request::AssemblyFollow(params) => return self.assembly_follow(params),
             Request::AssemblyPreview(params) => return self.assembly_preview(params),
             Request::AssemblyUpdate(params) => return self.assembly_update(params),
+            Request::KicadRead(params) => return self.kicad_read(params),
+            Request::MatchGenerators(params) => return self.match_generators(params),
+            Request::KicadCompare(params) => return self.compare_copper(params),
+            Request::CompareLands(params) => return self.compare_lands(params),
+            Request::ValueOnPage(params) => return self.value_on_page(params),
+            Request::ComparePins(params) => return self.compare_pins(params),
+            Request::ExplainRules(params) => return self.explain_rules(params),
+            Request::RuleSweep(params) => return self.rule_sweep(params),
+            Request::KicadBuild(params) => return self.kicad_build(params),
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
             Request::PinoutEdit(params) => return self.pinout_edit(*params),
@@ -2433,6 +2527,7 @@ pub mod help;
 #[cfg(test)]
 mod help_registry;
 mod interface;
+pub mod kicad;
 mod marking;
 pub mod mechanical_parts;
 pub mod metadata;
@@ -2446,8 +2541,10 @@ pub(crate) mod rebase;
 mod replace;
 mod reply;
 mod reply_schema;
+pub mod rules_check;
 pub(crate) mod schema_walk;
 mod signature;
+pub mod verify;
 pub use reply::difference;
 pub mod shipped_parts;
 pub mod surface;

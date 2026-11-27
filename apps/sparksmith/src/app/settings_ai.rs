@@ -146,12 +146,18 @@ pub(crate) fn readiness(settings: &AssistSettings, keyring: Keyring) -> Result<(
     let env = setting.provider == Wire::Anthropic
         && cfg!(not(test))
         && std::env::var("ANTHROPIC_API_KEY").is_ok_and(|v| !v.trim().is_empty());
-    if endpoint.is_loopback() || has_key(keyring, setting) || env {
+    // A server on this computer, or one on the local network over plain
+    // HTTP, takes no key: none is sent there.
+    if endpoint.is_loopback() || endpoint.is_unencrypted() || has_key(keyring, setting) || env {
         Ok(())
     } else {
         Err(NOT_CONNECTED.into())
     }
 }
+
+/// What Connection says of a model server on another computer over plain
+/// HTTP.
+pub(crate) const UNENCRYPTED: &str = "Unencrypted: the model's requests and replies cross your network in plain text. No key is sent.";
 
 /// What the chat says when no model is connected.
 pub(crate) const NOT_CONNECTED: &str = "No model connected";
@@ -796,9 +802,14 @@ fn model_choice(
         }
     }
     let local = quick.local();
+    // Plain HTTP to another computer: a server on the local network. No key
+    // is asked for or sent; the person is told the connection is unencrypted.
+    let unencrypted = quick.draft.endpoint().is_ok_and(|e| e.is_unencrypted());
     let mut focus_key = focus;
     let mut changed = false;
-    if !local {
+    if unencrypted {
+        kit::note(ui, UNENCRYPTED);
+    } else if !local {
         if quick.stored && !quick.replacing {
             let mut replace = false;
             let mut remove = false;
@@ -847,7 +858,7 @@ fn model_choice(
     )
     .on_hover_text("The model's id, exactly as the provider or server names it");
     // What Test and Save need, and why not.
-    let needs_key = !local && !quick.stored && quick.key.trim().is_empty();
+    let needs_key = !local && !unencrypted && !quick.stored && quick.key.trim().is_empty();
     let missing = if quick.draft.model.trim().is_empty() {
         Some("Type the model's name first")
     } else if needs_key {

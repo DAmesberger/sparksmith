@@ -1,0 +1,30 @@
+{
+  "format": 1,
+  "decisions": {
+    "part.known": {"methods": [{"rule": "library-search"}]},
+    "pages": {
+      "methods": [{"model": {"prompt": "find-pages", "schema": "pages"}}],
+      "pass": ["page-in-document"],
+      "attempts": 3
+    },
+    "package.code": {
+      "methods": [{"model": {"prompt": "package", "schema": "package"}}],
+      "pass": ["written-on-page"],
+      "unverified": "mark",
+      "attempts": 3
+    },
+    "package.generator": {"methods": [{"check": "library.match_generators"}, "person"]},
+    "package.values": {
+      "methods": [{"model": {"prompt": "package-values", "schema": "package-values"}}],
+      "pass": ["generator-accepts", "stated-on-page", "lands-match-drawing"],
+      "unverified": "ask",
+      "attempts": 3
+    },
+    "package.lands": {"methods": ["person"]},
+    "pin.table": {
+      "methods": [{"model": {"prompt": "pin-table", "schema": "pin-table"}}],
+      "pass": ["pin-count", "type-direction"],
+      "attempts": 3
+    }
+  }
+}
