@@ -572,6 +572,12 @@ impl WorkflowCards {
         let mut by_type: Vec<(&'static str, Vec<PathBuf>)> = Vec::new();
         let mut refused = Vec::new();
         for path in paths {
+            // A project of another tool (a file of an extension a workflow
+            // names, or a folder holding one) offers that workflow with the
+            // path as its project input; the mapping is the workflows' data.
+            if self.offer_project(&path, &mut refused) {
+                continue;
+            }
             match media_type_of(&path) {
                 Some(media) => match by_type.iter_mut().find(|(m, _)| *m == media) {
                     Some((_, list)) => list.push(path),
@@ -629,6 +635,35 @@ impl WorkflowCards {
             }
         }
         refused
+    }
+
+    /// Offer each workflow whose `offer_when` names an extension `path`
+    /// signals (its own, or a file's in the folder it is), with `path` as
+    /// the workflow's project input. Answers whether one was offered.
+    fn offer_project(&mut self, path: &Path, refused: &mut Vec<String>) -> bool {
+        let mut offered = false;
+        for extension in offer::dropped_extensions(path) {
+            let signal = Signal::Extension(extension.clone());
+            let found: Vec<(String, String)> = offer::offered_on(self.listed(), &signal)
+                .into_iter()
+                .filter_map(|l| {
+                    let input = l.workflow.input_for_project(&extension)?;
+                    Some((l.workflow.id.clone(), input.to_owned()))
+                })
+                .collect();
+            for (id, input) in found {
+                let mut inputs = Map::new();
+                inputs.insert(
+                    input,
+                    Value::Array(vec![Value::String(path.display().to_string())]),
+                );
+                match self.offer(&id, inputs, &format!("You dropped {}.", file_name(path))) {
+                    Ok(_) => offered = true,
+                    Err(why) => refused.push(why),
+                }
+            }
+        }
+        offered
     }
 
     /// Files the host's picker returned for card `card`: they are attached,

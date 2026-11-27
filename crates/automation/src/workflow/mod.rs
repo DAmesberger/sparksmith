@@ -247,7 +247,8 @@ pub enum InputType {
     /// Pages such as `"1-5, 31, 32"`.
     PageRanges,
     /// A project of another tool the person dropped or picked: a file whose
-    /// extension is one of `accept` (`kicad_pro`), or a folder holding one.
+    /// extension is one of `accept` (`kicad_pro`), or a folder holding one,
+    /// as a list of that one path (the shape a file input's card gives).
     /// The host attaches it to the run's session and gives the plugin its
     /// title, never its path.
     Project,
@@ -1583,9 +1584,9 @@ impl Input {
                 }
                 Ok(())
             }
-            T::Project => match value.as_str() {
-                Some(path) if !path.is_empty() => Ok(()),
-                _ => Err("give the project's path as text".into()),
+            T::Project => match value.as_array().map(Vec::as_slice) {
+                Some([path]) if path.as_str().is_some_and(|p| !p.is_empty()) => Ok(()),
+                _ => Err("give the project's path, as a list of one path".into()),
             },
             T::Url => {
                 let url = value.as_str().ok_or("give a URL as text")?;

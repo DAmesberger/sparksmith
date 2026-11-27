@@ -1009,3 +1009,48 @@ fn a_datasheet_picker_loads_the_current_project_folder_and_selects_its_file() ->
     }
     Ok(())
 }
+
+/// A dropped KiCad project offers the KiCad-import plugin, by the
+/// extension its manifest names (`kicad_pro`), whether the project file or
+/// the folder holding it is dropped; the dropped path is its project input.
+/// No menu item or command imports KiCad: only this offer.
+#[test]
+fn a_dropped_kicad_project_offers_the_import_plugin() -> Fallible {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("workflows");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kicad-import/kicad-import"),
+        &folder.join("kicad-import"),
+    )?;
+    let project = dir.path().join("board");
+    std::fs::create_dir_all(&project)?;
+    let pro = project.join("board.kicad_pro");
+    std::fs::write(&pro, "{}")?;
+    std::fs::write(project.join("board.kicad_pcb"), "(kicad_pcb)")?;
+    for dropped in [pro.clone(), project.clone()] {
+        let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+        let refused = cards.drop_files(vec![dropped.clone()]);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(cards.offers(), 1, "{}", dropped.display());
+    }
+    // A file of another extension offers nothing.
+    let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "text")?;
+    assert_eq!(cards.drop_files(vec![notes]).len(), 1);
+    assert_eq!(cards.offers(), 0);
+    Ok(())
+}

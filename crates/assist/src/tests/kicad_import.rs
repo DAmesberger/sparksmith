@@ -211,7 +211,7 @@ fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<R
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
-    inputs.insert("project".into(), json!(project.to_string_lossy()));
+    inputs.insert("project".into(), json!([project.to_string_lossy()]));
     let mut person = Reader::default();
     let outcome = run_plugin(
         PluginRun {

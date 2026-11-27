@@ -843,7 +843,14 @@ fn attach_projects(
         .collect();
     let mut projects = Vec::new();
     for name in names {
-        let Some(path) = inputs.get(&name).and_then(Value::as_str).map(PathBuf::from) else {
+        let given = inputs.get(&name);
+        let Some(path) = given
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .or(given)
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+        else {
             return Err(format!("{name}: give the project's path"));
         };
         let title = path
