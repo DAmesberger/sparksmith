@@ -371,19 +371,12 @@ fn fb_direction_by_keyboard(ax: &mut Ax) -> Fallible {
     Ok(())
 }
 
-/// A waiting item holds the keyboard from when it appears until the person
-/// moves it. The run drafts the part, so the Component workspace's search
-/// asks for the keyboard after the pins item took it; it took it for good
-/// before, and Down and Enter did nothing in the table. Now, with no
-/// click, Down reaches FB's row, Enter edits its cell (it does not answer
-/// the item) and Esc leaves the item waiting.
+/// A waiting item takes the keyboard when it becomes active: with no
+/// click, Down reaches FB's row of the pins item's table, Enter edits its
+/// cell (it does not answer the item) and Esc leaves the item waiting.
 #[test]
 fn the_pins_item_takes_down_and_enter_on_its_table_without_a_click() -> Fallible {
     let mut ax = pins_waiting()?;
-    // The Component workspace's start page asks for the keyboard, as it
-    // does when the run drafts the part after the item took it.
-    ax.app.part.show_start();
-    ax.settle();
     fb_direction_by_keyboard(&mut ax)?;
     ax.key(egui::Key::Escape);
     ax.settle();
