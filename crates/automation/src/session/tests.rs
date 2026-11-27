@@ -1205,3 +1205,86 @@ fn input_definitions_can_be_read_from_their_advertised_pages() -> TestResult {
     }
     Ok(())
 }
+
+/// `assist.pinout_edit`'s `defaults` set and clear a row's default
+/// function by label; a row that is not in the document, or a default that
+/// is not one of the row's functions, refuses the whole edit and leaves
+/// the working document as it was (part design P3: the engine holds a
+/// default to the pin's own functions).
+#[test]
+fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
+    let mut session = Session::default();
+    let edit = |session: &mut Session, params: Value| {
+        session.dispatch(json!({"command": "assist.pinout_edit", "params": params}))
+    };
+    let made = edit(
+        &mut session,
+        json!({"new": true, "pins": [
+            {"row": "r5", "name": "IO5", "functions": [{"label": "gpio5"}, {"label": "spi_sck"}]},
+            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}]}]}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let handle = made["result"]["handle"].clone();
+    let set = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+    );
+    assert_eq!(set["result"]["changed"]["defaults set"], 1, "{set}");
+    // The same default again changes nothing: it is stored.
+    let again = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+    );
+    assert_eq!(again["ok"], true, "{again}");
+    assert!(
+        again["result"]["changed"].get("defaults set").is_none(),
+        "{again}"
+    );
+    let before = edit(&mut session, json!({"handle": handle}));
+    // A row the document does not have.
+    let unknown = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [
+            {"row": "r6", "default": "gpio6"}, {"row": "r9", "default": "gpio9"}]}),
+    );
+    assert_eq!(unknown["error"]["code"], "assist.pinout_edit", "{unknown}");
+    assert!(
+        unknown.to_string().contains("no row r9 in the document"),
+        "{unknown}"
+    );
+    // A default that is not one of the row's functions, naming them.
+    let foreign = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r5", "default": "uart_tx"}]}),
+    );
+    assert_eq!(foreign["error"]["code"], "assist.pinout_edit", "{foreign}");
+    assert!(
+        foreign
+            .to_string()
+            .contains("uart_tx is not a function of row r5; its functions are gpio5, spi_sck"),
+        "{foreign}"
+    );
+    // Both refusals left the document as it was: r6 has no default yet,
+    // so setting it now is a change, and r5 still holds spi_sck.
+    let after = edit(&mut session, json!({"handle": handle}));
+    assert_eq!(after["result"]["document"], before["result"]["document"]);
+    let r6 = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r6", "default": "gpio6"}]}),
+    );
+    assert_eq!(r6["result"]["changed"]["defaults set"], 1, "{r6}");
+    let kept = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r5", "default": "spi_sck"}]}),
+    );
+    assert!(
+        kept["result"]["changed"].get("defaults set").is_none(),
+        "{kept}"
+    );
+    // Without `default` the row has none again.
+    let cleared = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r5"}]}),
+    );
+    assert_eq!(cleared["result"]["changed"]["defaults set"], 1, "{cleared}");
+}

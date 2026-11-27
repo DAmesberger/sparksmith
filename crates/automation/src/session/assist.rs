@@ -190,6 +190,23 @@ pub struct PinoutEditParams {
     /// Rule labels to remove.
     #[serde(default)]
     pub remove_rules: Vec<Value>,
+    /// Set (or, without `default`, clear) the default function of rows
+    /// already in the document, after the pins above. A row that is not
+    /// there, or a default that is not one of that row's function labels,
+    /// refuses the whole edit.
+    #[serde(default)]
+    pub defaults: Vec<DefaultPatch>,
+}
+
+/// One row's default function, by its label.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultPatch {
+    /// The row's key.
+    pub row: String,
+    /// One of the row's function labels; left out, the row has no default.
+    #[serde(default)]
+    pub default: Option<String>,
 }
 
 /// `assist.pinout_preview`.
@@ -818,8 +835,65 @@ fn edit(
         "rules removed",
         remove(doc, "rules", "label", &params.remove_rules),
     );
+    changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
+}
+
+/// Set each patch's default on its row: the row must be in the document
+/// and the default one of its function labels (exactly, as the preview
+/// matches it). How many rows changed.
+fn set_defaults(
+    doc: &mut Map<String, Value>,
+    patches: &[DefaultPatch],
+) -> std::result::Result<usize, String> {
+    if patches.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} defaults"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match patches.first() {
+            Some(patch) => Err(format!("no row {} in the document", patch.row)),
+            None => Ok(0),
+        };
+    };
+    let mut changed = 0;
+    for patch in patches {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(patch.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", patch.row));
+        };
+        let before = row.get("default").cloned();
+        match &patch.default {
+            Some(label) => {
+                let labels: Vec<&str> = row
+                    .get("functions")
+                    .and_then(Value::as_array)
+                    .map(|fs| fs.iter().filter_map(|f| f["label"].as_str()).collect())
+                    .unwrap_or_default();
+                if !labels.contains(&label.as_str()) {
+                    return Err(format!(
+                        "{label} is not a function of row {}; its functions are {}",
+                        patch.row,
+                        if labels.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            labels.join(", ")
+                        }
+                    ));
+                }
+                row.insert("default".into(), Value::String(label.clone()));
+            }
+            None => {
+                row.remove("default");
+            }
+        }
+        if row.get("default") != before.as_ref() {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Upsert `items` into the array `key` of `doc`, matching on `field`.
