@@ -1771,6 +1771,7 @@ mod tests {
                 handles: vec!["blob:2".into()],
                 refusals: Vec::new(),
                 usage: Usage::default(),
+                samples: Vec::new(),
             },
         )?;
         let (id, entry, params) = called(&requests).ok_or("a recheck")?;
