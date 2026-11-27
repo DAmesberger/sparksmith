@@ -625,8 +625,9 @@ enum Picture {
 /// with the words that name it.
 type Decoded = (String, Result<(egui::ColorImage, String), String>);
 
-/// Largest blob picture decoded, in bytes of PNG.
-const MAX_PICTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest blob picture decoded, in bytes of PNG: the bound a run holds
+/// a picture to.
+const MAX_PICTURE_BYTES: usize = sparksmith_assist::engine::held::MAX_PICTURE_BYTES;
 
 /// The picture in the blob `handle` of the run kept at `run_file`: an
 /// object with `media_type` `image/png` and base64 `data` (as

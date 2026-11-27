@@ -754,12 +754,14 @@ fn go(
         config,
     };
     let label = host.label.clone();
-    let attached =
-        attach(&mut host, &mut inputs).and_then(|()| attach_projects(&mut host, &mut inputs));
     let mut state = match &kept {
         Some(kept) => kept.run.clone(),
         None => Run::new(),
     };
+    // A resumed run holds its files already.
+    let blobs = kept.is_none().then_some(&mut state.blobs);
+    let attached = attach(&mut host, &mut inputs, blobs)
+        .and_then(|()| attach_projects(&mut host, &mut inputs));
     let end = match attached {
         Err(why) => End::Failed(why),
         Ok(()) if kept.is_some() => drive::resume(&mut state, &module, &mut host, cancel),
@@ -883,23 +885,27 @@ fn attach_projects(
     .ok_or_else(|| "the project could not be attached".to_owned())
 }
 
-/// Attach every `files` input as the session's documents, their text read
-/// on this computer, and give the plugin each as its documents, `[{title,
-/// pages}]`, never as paths.
+/// Attach every `files` input: each PDF (or URL) as the session's
+/// documents, their text read on this computer, given to the plugin as
+/// `{title, pages}`; any other file read into the run's `blobs`
+/// ([`super::held`]), given as `{title, handle, media_type, bytes}`. Never
+/// a path. `blobs` is None for a resumed run, which holds its files.
 fn attach(
     host: &mut AppHost<'_>,
     inputs: &mut Map<String, Value>,
+    mut blobs: Option<&mut super::store::Blobs>,
 ) -> std::result::Result<(), String> {
     let workflow = &host.bundle.loaded.workflow;
-    let names: Vec<String> = workflow
+    let names: Vec<(String, Vec<String>)> = workflow
         .inputs
         .iter()
         .filter(|(name, input)| input.ty == InputType::Files && inputs.contains_key(*name))
-        .map(|(name, _)| name.clone())
+        .map(|(name, input)| (name.clone(), input.accept.clone()))
         .collect();
     let mut sheets = Vec::new();
     let mut owners = Vec::new();
-    for name in &names {
+    let mut held: Map<String, Value> = Map::new();
+    for (name, accept) in &names {
         for path in inputs
             .get(name)
             .and_then(Value::as_array)
@@ -909,8 +915,36 @@ fn attach(
             let Some(text) = path.as_str() else {
                 return Err(format!("{name}: give file paths"));
             };
-            sheets.push(Datasheet::parse(text));
-            owners.push(name.clone());
+            match Datasheet::parse(text) {
+                Datasheet::File(path) if !super::held::is_document(&path) => {
+                    let Some(blobs) = blobs.as_deref_mut() else {
+                        continue;
+                    };
+                    let file = super::held::read(&path, accept)?;
+                    let handle = blobs.put(file.value());
+                    if let Value::Array(list) = held
+                        .entry(name.clone())
+                        .or_insert_with(|| Value::Array(Vec::new()))
+                    {
+                        list.push(json!({
+                            "title": file.title,
+                            "handle": handle,
+                            "media_type": file.media_type,
+                            "bytes": file.bytes.len(),
+                        }));
+                    }
+                }
+                sheet => {
+                    sheets.push(sheet);
+                    owners.push(name.clone());
+                }
+            }
+        }
+    }
+    for (name, _) in &names {
+        if !owners.contains(name) {
+            let files = held.remove(name).unwrap_or(Value::Array(Vec::new()));
+            inputs.insert(name.clone(), files);
         }
     }
     if sheets.is_empty() {
@@ -930,8 +964,16 @@ fn attach(
             list.push(json!({"title": fact.title, "pages": fact.pages}));
         }
     }
-    for name in names {
-        let documents = attached.remove(&name).unwrap_or(Value::Array(Vec::new()));
+    for (name, _) in names {
+        if !owners.contains(&name) {
+            continue;
+        }
+        let mut documents = attached.remove(&name).unwrap_or(Value::Array(Vec::new()));
+        if let (Value::Array(list), Some(Value::Array(files))) =
+            (&mut documents, held.remove(&name))
+        {
+            list.extend(files);
+        }
         inputs.insert(name, documents);
     }
     host.document_facts = std::mem::take(&mut prepared.facts);

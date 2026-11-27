@@ -381,7 +381,7 @@ fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
         texts.iter().any(|t| t.contains("EXR-22 PIN TABLE")),
         "{texts:?}"
     );
-    while ready(&blocks) == 0 && std::time::Instant::now() < deadline {
+    while ready(&blocks) < 2 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(20));
         let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
     }
@@ -401,9 +401,10 @@ fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
     Ok(())
 }
 
-/// An `image` part shows the picture the run holds under its blob handle,
-/// read from the kept run alone; a handle the run does not hold, or one
-/// that is no picture, shows none.
+/// An `image` part shows the picture the run holds under its blob handle
+/// (a rendered page, or a file input the run holds), read from the kept
+/// run alone; a handle the run does not hold, or one that is no picture,
+/// shows none.
 #[test]
 fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
     use crate::kit::text::tests::Screen;
@@ -415,10 +416,14 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
     let blob = json!({"text": "Page 31 of exr6.pdf, rendered", "media_type": "image/png",
         "data": base64::engine::general_purpose::STANDARD.encode(&png)});
+    // The same picture as a file input the run holds.
+    let file = dir.path().join("mark.png");
+    std::fs::write(&file, &png)?;
+    let held = sparksmith_assist::engine::held::read(&file, &["image/png".to_owned()])?.value();
     std::fs::write(
         dir.path().join(RUN_FILE),
         json!({"on": {}, "run": {"blobs": {"next": 2,
-            "held": {"blob:1": blob, "blob:2": {"text": "not a picture"}}}}})
+            "held": {"blob:1": blob, "blob:2": {"text": "not a picture"}, "blob:3": held}}}})
         .to_string(),
     )?;
     let layout = r#"{"format": 1, "name": "drawing", "title": "Drawing",
@@ -437,7 +442,12 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
     let rows = [row(
         1,
         Event::Resume,
-        vec![item(1, "blob:1"), item(2, "blob:2"), item(3, "draft:9")],
+        vec![
+            item(1, "blob:1"),
+            item(2, "blob:2"),
+            item(3, "draft:9"),
+            item(4, "blob:3"),
+        ],
     )];
     let mut record = String::new();
     for row in &rows {
@@ -464,11 +474,12 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
         let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    assert_eq!(ready(&blocks), 1, "only blob:1 is a picture");
+    assert_eq!(ready(&blocks), 2, "only blob:1 and blob:3 are pictures");
     let block = blocks.get(key).ok_or("the block")?;
     let probe = egui::Context::default();
     let mut named = None;
-    let _ = probe.run_ui(egui::RawInput::default(), |ui| {
+    let mut held_name = None;
+    let mut probed = probe.run_ui(egui::RawInput::default(), |ui| {
         named = block
             .pages
             .image(ui, "blob:1")
@@ -477,9 +488,14 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
             block.pages.image(ui, "draft:9").is_none(),
             "a draft is no blob"
         );
+        held_name = block.pages.image(ui, "blob:3").map(|(_, _, name)| name);
     });
+    // No renderer takes the uploads: hand them over (debug assertion).
+    probed.textures_delta.clear();
     let (size, name) = named.ok_or("the picture")?;
     assert_eq!(size, egui::vec2(4.0, 2.0));
     assert_eq!(name, "Page 31 of exr6.pdf, rendered");
+    // A held file is named by its title.
+    assert_eq!(held_name.as_deref(), Some("mark.png"));
     Ok(())
 }
