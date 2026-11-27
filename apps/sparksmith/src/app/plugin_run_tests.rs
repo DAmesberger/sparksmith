@@ -8,6 +8,7 @@
 use super::super::ax_harness::{Ax, Fallible};
 use super::tests::{LARGE, SMALL, answer, app, text, wait};
 use crate::run_blocks::RunBlock;
+use crate::shell::Workspace;
 use egui::accesskit::Role;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -321,5 +322,53 @@ fn stop_ends_the_run_and_its_items_say_so() -> Fallible {
     ax.settle();
     assert!(!ax.has(Role::Button, "Choose"));
     assert!(ax.has(Role::Label, "This run was stopped"), "{}", ax.dump());
+    Ok(())
+}
+
+/// ⌘P and the plugin's title, or "Assistant:" and the start of it, then
+/// Enter: the plugin's entry is the palette's first row, so Enter shows
+/// its card, above commands that match the query worse ("Junction point",
+/// "Connect AI assistants").
+#[test]
+fn the_palette_ranks_a_plugin_named_by_the_query_first() -> Fallible {
+    let workspaces = [Workspace::Part, Workspace::Schematic, Workspace::Pcb];
+    for (workspace, query) in workspaces
+        .into_iter()
+        .flat_map(|w| [(w, "Step fixture"), (w, "Assistant: Step")])
+    {
+        let mut ax = app(LARGE, vec![])?;
+        ax.app.workspace = workspace;
+        ax.app
+            .engine
+            .set_context(sparksmith_io::standards::shipped_context()?);
+        let plugins = ax.dir.path().join("plugins");
+        plugin(&plugins)?;
+        ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
+            load::list(Some(&plugins), None, &HostCatalog),
+            None,
+        );
+        ax.app.palette.open();
+        ax.settle();
+        ax.type_text(query);
+        // The help search ranks the commands off the window thread.
+        for _ in 0..500 {
+            ax.settle();
+            if ax.app.help.commands(&ax.app.engine, query).is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ax.app.help.commands(&ax.app.engine, query).is_some());
+        ax.settle();
+        ax.find(Role::Label, "Assistant: Step fixture")?;
+        ax.key(egui::Key::Enter);
+        assert_eq!(
+            ax.app.workflow_cards.offers(),
+            1,
+            "{workspace:?} {query}: {}",
+            ax.dump()
+        );
+        assert!(!ax.app.palette.is_open());
+    }
     Ok(())
 }
