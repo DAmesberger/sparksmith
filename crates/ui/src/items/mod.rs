@@ -20,6 +20,7 @@
 //! The components this app draws are [`DRAWN`]; a layout naming another
 //! (one the contract knows but this app does not draw yet) is refused by
 //! name before anything is shown ([`supported`]).
+mod chart;
 mod containers;
 mod diff;
 mod drawing;
@@ -189,8 +190,8 @@ pub struct ItemState {
     focused: bool,
 }
 
-/// The components this app draws. The rest of the contract's (`canvas`,
-/// `chart`: slice E5) are refused by name.
+/// The components this app draws. The rest of the contract's (`canvas`:
+/// slice E5) are refused by name.
 pub const DRAWN: &[&str] = &[
     "stack",
     "row",
@@ -213,6 +214,7 @@ pub const DRAWN: &[&str] = &[
     "preview3d",
     "image",
     "drawing",
+    "chart",
 ];
 
 pub use sparksmith_items::name_of;

@@ -648,3 +648,88 @@ fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
     sparksmith_ui::theme::set_dark(false);
     Ok(())
 }
+
+/// `chart`: rows as bars, a line and points, each series in its role with
+/// a legend, painted by the drawing's painter; a click on a mark, then an
+/// arrow, chooses rows, and the answer names the row by its `x`. Both
+/// themes (pictures item-chart-*).
+#[test]
+fn a_chart_draws_its_rows_and_a_mark_answers_its_row() -> Fallible {
+    let layout = layout(json!([
+        {"part": "chart", "id": "loops", "at": "/loops", "kind": "bar", "x": "loop", "y": ["built", "example"]},
+        {"part": "chart", "id": "ripple", "at": "/ripple", "kind": "line", "x": "load", "y": ["mv"]},
+        {"part": "chart", "id": "spread", "at": "/ripple", "kind": "scatter", "x": "load", "y": ["mv"]}]))?;
+    let data = json!({
+        "loops": [
+            {"loop": "Input", "built": 12.4, "example": 4.0},
+            {"loop": "Boot", "built": 3.1, "example": 2.9},
+            {"loop": "Output", "built": 6.0, "example": 5.5}],
+        "ripple": [
+            {"load": "0.1 A", "mv": 4}, {"load": "0.5 A", "mv": 9},
+            {"load": "1 A", "mv": 15}, {"load": "2 A", "mv": 31}]});
+    let engine = Engine::demo()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+    };
+    let item = Item {
+        id: egui::Id::unique("chart"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        for shown in ["built", "example", "Input", "12.4", "mv", "2 A"] {
+            assert!(
+                views.texts.iter().any(|t| t == shown),
+                "{shown}: {:?}",
+                views.texts
+            );
+        }
+        let boot = views.find(Role::RadioButton, "Boot: built 3.1, example 2.9")?;
+        views.frame(click(boot.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loops"),
+            Some(&vec!["Boot".to_owned()])
+        );
+        views.frame(key(Key::ArrowRight), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loops"),
+            Some(&vec!["Output".to_owned()])
+        );
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(
+            Role::Group,
+            "Chart, 3 rows, Output: built 6, example 5.5 chosen",
+        )?;
+        let point = views.find(Role::RadioButton, "1 A: mv 15")?;
+        views.frame(click(point.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("ripple"),
+            Some(&vec!["1 A".to_owned()])
+        );
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-chart-dark"
+            } else {
+                "item-chart-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}

@@ -129,6 +129,9 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
         Part::Diff { id, left_at, right_at } => {
             super::diff::show(ui, draw, &super::diff::Spec { id, left_at, right_at }, data, suffix);
         }
+        Part::Chart { id, at, kind, x, y } => {
+            super::chart::show(ui, draw, &super::chart::Spec { id, at, kind: *kind, x, y }, data, suffix);
+        }
         Part::Drawing { id, at } => super::drawing::show(ui, draw, id, at, data, suffix),
         Part::Image { at } => super::image::show(ui, draw.host, at, data),
         Part::Preview3d { at } => super::preview3d::show(ui, draw.host, at, data),
@@ -137,6 +140,6 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
             super::pinmap::show(ui, draw, &super::pinmap::Spec { id, at, rows_at, key }, data, suffix);
         }
         // Refused before drawing (`supported`).
-        Part::Canvas { .. } | Part::Chart { .. } => {}
+        Part::Canvas { .. } => {}
     }
 }

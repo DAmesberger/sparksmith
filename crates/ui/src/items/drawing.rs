@@ -41,7 +41,6 @@ fn extent(drawing: &sparksmith_items::Drawing) -> Option<([f64; 2], [f64; 2])> {
 }
 
 pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, data: &Value, suffix: &str) {
-    let t = Tokens::get();
     let part = format!("{id}{suffix}");
     let drawing =
         serde_json::from_value::<sparksmith_items::Drawing>(read(data, at).clone()).map_err(|e| e.to_string()).and_then(|d| d.check().map(|()| d));
@@ -52,9 +51,36 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
             return;
         }
     };
-    let Some((lo, hi)) = extent(&drawing) else {
-        crate::chat_cards::note(ui, "The drawing is empty");
-        return;
+    let chosen: Option<String> = draw.state.answer.chosen.get(&part).and_then(|c| c.first().cloned());
+    let words = |name: &str| name.to_owned();
+    let count = format!("{} shapes", drawing.shapes.len());
+    let look = Look { what: "Drawing", count: &count, chosen: chosen.as_deref(), live: draw.live(), words: &words };
+    if let Some(name) = paint(ui, &part, &drawing, &look) {
+        let mut change = ItemAnswer::default();
+        change.chosen.insert(part.clone(), vec![name]);
+        draw.change(&part, change);
+    }
+}
+
+/// How [`paint`] shows a drawing: what it is called and how much it
+/// holds ("Chart", "3 rows"), which id is chosen, whether choosing is
+/// live, and the accessible words for a shape's id.
+pub(super) struct Look<'a> {
+    pub what: &'a str,
+    pub count: &'a str,
+    pub chosen: Option<&'a str>,
+    pub live: bool,
+    pub words: &'a dyn Fn(&str) -> String,
+}
+
+/// Paint `drawing` fitted to the width, its choosable ids as targets with
+/// keys and accessible names; the id newly chosen this frame. The one
+/// painter of typed shapes: `drawing` and `chart` both draw with it.
+pub(super) fn paint(ui: &mut Ui, part: &str, drawing: &sparksmith_items::Drawing, look: &Look<'_>) -> Option<String> {
+    let t = Tokens::get();
+    let Some((lo, hi)) = extent(drawing) else {
+        crate::chat_cards::note(ui, &format!("The {} is empty", look.what.to_lowercase()));
+        return None;
     };
     let span = [(hi[0] - lo[0]).max(1.0), (hi[1] - lo[1]).max(1.0)];
     let width = ui.available_width();
@@ -66,8 +92,8 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
     let at = |x: f64, y: f64| -> Pos2 { pos2(area.center().x + ((x - mid[0]) * scale) as f32, area.center().y - ((y - mid[1]) * scale) as f32) };
     let point = |q: &[i64; 2]| at(q[0] as f64, q[1] as f64);
     let painter = ui.painter_at(rect);
-    let chosen: Option<String> = draw.state.answer.chosen.get(&part).and_then(|c| c.first().cloned());
-    let live = draw.live();
+    let chosen = look.chosen.map(str::to_owned);
+    let live = look.live;
     // Each chosen-able id's screen box, in the drawing's order.
     let mut targets: BTreeMap<&str, Rect> = BTreeMap::new();
     let mut order: Vec<&str> = Vec::new();
@@ -143,17 +169,18 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
         painter.rect_stroke(rect, t.radius_md, Stroke::new(2.0, t.form_primary), egui::StrokeKind::Inside);
     }
     let summary = match &chosen {
-        Some(c) => format!("Drawing, {} shapes, {c} chosen", drawing.shapes.len()),
-        None => format!("Drawing, {} shapes", drawing.shapes.len()),
+        Some(c) => format!("{}, {}, {} chosen", look.what, look.count, (look.words)(c)),
+        None => format!("{}, {}", look.what, look.count),
     };
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Group, live, &summary));
     let mut picked = None;
     for (index, name) in order.iter().enumerate() {
         let Some(target) = targets.get(name) else { continue };
         let target = target.expand2(vec2((TARGET - target.width()).max(0.0) / 2.0, (TARGET - target.height()).max(0.0) / 2.0));
-        let one = ui.interact(target, ui.make_persistent_id((&part, "shape", index)), Sense::CLICK);
+        let one = ui.interact(target, ui.make_persistent_id((part, "shape", index)), Sense::CLICK);
         let selected = chosen.as_deref() == Some(*name);
-        one.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, live, selected, *name));
+        let words = (look.words)(name);
+        one.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, live, selected, &words));
         if one.clicked() && live {
             picked = Some((*name).to_owned());
             response.request_focus();
@@ -179,9 +206,5 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, id: &str, at: &str, dat
             picked = order.get(next).map(|n| (*n).to_owned());
         }
     }
-    if let Some(name) = picked.filter(|n| chosen.as_ref() != Some(n)) {
-        let mut change = ItemAnswer::default();
-        change.chosen.insert(part.clone(), vec![name]);
-        draw.change(&part, change);
-    }
+    picked.filter(|n| chosen.as_ref() != Some(n))
 }
