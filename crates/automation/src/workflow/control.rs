@@ -74,7 +74,7 @@ impl Control {
                 Self::Number
             }
             InputType::Enum | InputType::EnumFrom => Self::Choice,
-            InputType::Files => Self::Datasheet,
+            InputType::Files | InputType::Project => Self::Datasheet,
             InputType::Url => Self::Url,
             InputType::PageRanges => Self::PageRanges,
         }
@@ -90,7 +90,7 @@ impl Control {
                     InputType::Length | InputType::Angle | InputType::Number | InputType::Integer
                 )
                 | (Self::Choice, InputType::Enum | InputType::EnumFrom)
-                | (Self::Datasheet, InputType::Files)
+                | (Self::Datasheet, InputType::Files | InputType::Project)
                 | (Self::Url, InputType::Url)
                 | (Self::PageRanges, InputType::PageRanges)
         )

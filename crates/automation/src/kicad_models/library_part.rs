@@ -12,7 +12,6 @@ use sparksmith_core::{
 };
 use sparksmith_kicad::models::{Generated, PartRequest};
 
-
 /// `component` of `source` placed for `request`'s footprint: `Ok(Err(why))`
 /// when it cannot be (nothing changed).
 pub(super) fn place(

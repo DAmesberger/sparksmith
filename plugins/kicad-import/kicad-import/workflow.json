@@ -15,13 +15,12 @@
     {"module": "kicad", "major": 1, "minor": 1},
     {"module": "library", "major": 6, "minor": 1},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 1, "minor": 4}
+    {"module": "assist", "major": 2, "minor": 0}
   ],
   "reach": {"project": "read", "kicad": "ask", "library": "edit", "generators": "read", "assist": "read"},
   "inputs": {
     "project": {
-      "type": "files",
-      "project": true,
+      "type": "project",
       "title": "KiCad project",
       "help": "The project file (.kicad_pro) or the folder that holds it",
       "accept": ["kicad_pro"]

@@ -213,8 +213,7 @@ impl Workflow {
     pub fn input_for_project(&self, extension: &str) -> Option<&str> {
         self.inputs_in_order().into_iter().find(|name| {
             self.input(name).is_some_and(|i| {
-                i.ty == InputType::Files
-                    && i.project
+                i.ty == InputType::Project
                     && i.accept.iter().any(|a| a.eq_ignore_ascii_case(extension))
             })
         })

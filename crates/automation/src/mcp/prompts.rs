@@ -34,15 +34,6 @@ fn describe(workflow: &Workflow, name: &str) -> String {
         text.push_str(&input.help);
     }
     let how = match input.ty {
-        InputType::Files if input.project => format!(
-            "The path of a project file ({}) or of a folder holding one.",
-            input
-                .accept
-                .iter()
-                .map(|e| format!(".{e}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
         InputType::Files => format!(
             "File paths or URLs ({}), one per line. You read them with your own tools; {} does not.",
             input.accept.join(", "),
@@ -61,6 +52,15 @@ fn describe(workflow: &Workflow, name: &str) -> String {
                 .join(", ")
         ),
         InputType::Url => "An https URL.".to_owned(),
+        InputType::Project => format!(
+            "The path of a project file ({}) or of a folder holding one.",
+            input
+                .accept
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         InputType::Text | InputType::Number | InputType::Integer | InputType::EnumFrom => {
             String::new()
         }

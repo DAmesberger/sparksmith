@@ -185,7 +185,7 @@ impl Catalog for Fake {
         match id {
             "library" => Some((6, 0)),
             "generators" => Some((4, 0)),
-            "assist" => Some((1, 4)),
+            "assist" => Some((2, 0)),
             _ => None,
         }
     }
@@ -401,7 +401,7 @@ fn each_rule_names_its_field() -> Fallible {
         ),
         (
             Box::new(|v| v["inputs"]["part"]["accept"] = json!(["text/plain"])),
-            "/inputs/part/accept: is for files inputs, not text",
+            "/inputs/part/accept: is for files, project inputs, not text",
         ),
         (
             Box::new(|v| v["inputs"]["part"]["default"] = json!("x".repeat(65))),

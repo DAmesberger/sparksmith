@@ -838,9 +838,7 @@ fn attach_projects(
     let names: Vec<String> = workflow
         .inputs
         .iter()
-        .filter(|(name, input)| {
-            input.ty == InputType::Files && input.project && inputs.contains_key(*name)
-        })
+        .filter(|(name, input)| input.ty == InputType::Project && inputs.contains_key(*name))
         .map(|(name, _)| name.clone())
         .collect();
     let mut projects = Vec::new();
@@ -886,9 +884,7 @@ fn attach(
     let names: Vec<String> = workflow
         .inputs
         .iter()
-        .filter(|(name, input)| {
-            input.ty == InputType::Files && !input.project && inputs.contains_key(*name)
-        })
+        .filter(|(name, input)| input.ty == InputType::Files && inputs.contains_key(*name))
         .map(|(name, _)| name.clone())
         .collect();
     let mut sheets = Vec::new();
