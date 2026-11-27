@@ -24,6 +24,12 @@
 //! answer's own `usage` (the vote's tally) is kept as `stated`, beside the
 //! attributed tokens, and is never added to any sum.
 //!
+//! **Cached answers are reused, not spent.** An answer the model-answer
+//! cache gave (the bench's) was not sent: its model row says `cached`, its
+//! time is 0, and its usage (what the first answer cost) goes to `reused`,
+//! by the same rule and apart from the spent tokens, so `totals` is what
+//! the run spent.
+//!
 //! **Changed by the person** counts a decision the person answered with
 //! another value than the model's or a rule's last answer to it; the same
 //! value is `confirmed`.
@@ -80,8 +86,12 @@ pub struct ModelRow {
     /// does not count them apart.
     #[serde(default)]
     pub sample_usage: Vec<Usage>,
-    /// Wall time of the request, milliseconds.
+    /// Wall time of the request, milliseconds; 0 for a cached answer.
     pub ms: f64,
+    /// Answered from the model-answer cache: nothing was sent, and its
+    /// usage is what the first answer cost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
 }
 
 /// A run's record, read.
@@ -156,7 +166,11 @@ pub struct RequestMeasure {
     pub prompt: String,
     pub schema: String,
     pub samples: u32,
+    /// What it cost; for a cached answer, nothing: its usage is `reused`.
     pub spent: Spent,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reused: Spent,
+    pub cached: bool,
     pub sample_spent: Vec<Spent>,
     /// Samples that gave no fitting answer.
     pub refused: u32,
@@ -181,8 +195,11 @@ pub struct DecisionMeasure {
     /// value; `confirmed`, with the same one.
     pub changed: bool,
     pub confirmed: bool,
-    /// The model tokens attributed to it.
+    /// The model tokens attributed to it, and the cached answers' tokens
+    /// attributed by the same rule.
     pub spent: Spent,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reused: Spent,
     /// What the plugin wrote into the answer's own usage; never summed.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub stated: Spent,
@@ -205,6 +222,8 @@ pub struct KindMeasure {
     pub verifiers_passed: u32,
     pub verifiers_refused: u32,
     pub spent: Spent,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reused: Spent,
 }
 
 /// A run, measured.
@@ -212,13 +231,21 @@ pub struct KindMeasure {
 pub struct Measure {
     pub run: RunRow,
     pub steps: u64,
-    /// Every model request's usage, summed.
+    /// Every model request's usage that was sent, summed: what the run
+    /// spent.
     pub totals: Spent,
+    /// The cached answers' usage, summed: what they first cost, reused here
+    /// and never spent.
+    #[serde(default)]
+    pub reused: Spent,
     pub model_ms: f64,
     pub step_ms: f64,
     pub fuel: u64,
-    /// Tokens no decision took (answers no model-answered record followed).
+    /// Tokens no decision took (answers no model-answered record followed),
+    /// spent and reused.
     pub shared: Spent,
+    #[serde(default)]
+    pub shared_reused: Spent,
     pub requests: Vec<RequestMeasure>,
     pub decisions: Vec<DecisionMeasure>,
     pub kinds: BTreeMap<String, KindMeasure>,
@@ -314,20 +341,28 @@ pub fn measure(record: &Record) -> Measure {
             ..
         } = &step.event
         {
-            // The event's usage is what the plugin was told and what the
-            // totals sum; the model row adds what the request was.
-            let spent = Spent::from(*usage);
-            out.totals.add(spent);
+            // The event's usage is what the plugin was told; the model row
+            // says what the request was, and whether it was sent at all.
             let row = rows
                 .iter_mut()
                 .find(|r| r.is_some_and(|r| r.id == *id))
                 .and_then(Option::take);
+            let cached = row.is_some_and(|r| r.cached);
+            let (spent, reused) = if cached {
+                (Spent::default(), Spent::from(*usage))
+            } else {
+                (Spent::from(*usage), Spent::default())
+            };
+            out.totals.add(spent);
+            out.reused.add(reused);
             asked.push(RequestMeasure {
                 id: *id,
                 prompt: row.map(|r| r.prompt.clone()).unwrap_or_default(),
                 schema: row.map(|r| r.schema.clone()).unwrap_or_default(),
                 samples: row.map_or(0, |r| r.samples),
                 spent,
+                reused,
+                cached,
                 sample_spent: row
                     .map(|r| r.sample_usage.iter().copied().map(Spent::from).collect())
                     .unwrap_or_default(),
@@ -344,16 +379,18 @@ pub fn measure(record: &Record) -> Measure {
                 } => {
                     let takers: Vec<&Decision> =
                         recorded.iter().filter(|d| answered_by_model(d)).collect();
-                    let mut given: BTreeMap<String, Spent> = BTreeMap::new();
+                    let mut given: BTreeMap<String, (Spent, Spent)> = BTreeMap::new();
                     if !takers.is_empty() && !pending.is_empty() {
                         for at in std::mem::take(&mut pending) {
                             let Some(request) = asked.get_mut(at) else {
                                 continue;
                             };
-                            for (decision, part) in
-                                takers.iter().zip(split(request.spent, takers.len()))
-                            {
-                                given.entry(decision.id.clone()).or_default().add(part);
+                            let spent = split(request.spent, takers.len());
+                            let reused = split(request.reused, takers.len());
+                            for ((decision, part), again) in takers.iter().zip(spent).zip(reused) {
+                                let entry = given.entry(decision.id.clone()).or_default();
+                                entry.0.add(part);
+                                entry.1.add(again);
                                 request.decisions.push(decision.id.clone());
                             }
                         }
@@ -372,8 +409,9 @@ pub fn measure(record: &Record) -> Measure {
                         let entry = &mut decisions[at];
                         entry.kind = decision.kind.clone();
                         entry.status = status_name(decision.status).to_owned();
-                        if let Some(part) = given.get(&decision.id) {
+                        if let Some((part, again)) = given.get(&decision.id) {
                             entry.spent.add(*part);
+                            entry.reused.add(*again);
                         }
                         if let Some(answer) = &decision.answer {
                             entry.by = answer.by.clone();
@@ -421,6 +459,7 @@ pub fn measure(record: &Record) -> Measure {
     for at in pending {
         if let Some(request) = asked.get(at) {
             out.shared.add(request.spent);
+            out.shared_reused.add(request.reused);
         }
     }
     for decision in &decisions {
@@ -438,6 +477,7 @@ pub fn measure(record: &Record) -> Measure {
         kind.verifiers_passed += decision.verifiers_passed;
         kind.verifiers_refused += decision.verifiers_refused;
         kind.spent.add(decision.spent);
+        kind.reused.add(decision.reused);
     }
     // What a host could have done at once.
     for step in &record.steps {
@@ -492,6 +532,7 @@ pub struct LogLine {
     pub path: String,
     pub steps: u64,
     pub totals: Spent,
+    pub reused: Spent,
     pub shared: Spent,
     pub model_ms: f64,
     pub kinds: BTreeMap<String, KindMeasure>,
@@ -514,6 +555,7 @@ impl LogLine {
             path: measure.path.clone(),
             steps: measure.steps,
             totals: measure.totals,
+            reused: measure.reused,
             shared: measure.shared,
             model_ms: measure.model_ms,
             kinds: measure.kinds.clone(),
@@ -632,6 +674,36 @@ mod tests {
         assert!(b.confirmed && !b.changed && b.person);
         let kind = &measured.kinds["pin"];
         assert_eq!((kind.changed, kind.confirmed, kind.person), (1, 1, 2));
+    }
+
+    /// A cached answer was not sent: its tokens are reused, attributed by
+    /// the same rule, and the run spent none of them.
+    #[test]
+    fn a_cached_answer_is_reused_and_not_spent() {
+        let record = Record {
+            run: None,
+            steps: vec![
+                step(1, model_event(1, 9, 4), vec![answered("x", "model", "1")]),
+                step(2, model_event(2, 5, 1), vec![answered("y", "model", "2")]),
+            ],
+            models: vec![ModelRow {
+                record: "model".into(),
+                id: 1,
+                cached: true,
+                ..ModelRow::default()
+            }],
+        };
+        let measured = measure(&record);
+        let six = |requests, input_tokens, output_tokens| Spent {
+            requests,
+            input_tokens,
+            output_tokens,
+        };
+        assert_eq!(measured.totals, six(1, 5, 1));
+        assert_eq!(measured.reused, six(1, 9, 4));
+        let x = &measured.decisions[0];
+        assert_eq!((x.spent, x.reused), (Spent::default(), six(1, 9, 4)));
+        assert!(measured.requests[0].cached);
     }
 
     /// One answer that feeds three decisions is split evenly, the

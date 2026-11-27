@@ -441,7 +441,7 @@ impl AppHost<'_> {
     }
 
     /// A model request answered, for the record's next rows.
-    fn note_model(&mut self, ask: &ModelAsk<'_>, answered: &ModelAnswered, ms: f64) {
+    fn note_model(&mut self, ask: &ModelAsk<'_>, answered: &ModelAnswered, ms: f64, cached: bool) {
         use sha2::{Digest, Sha256};
         self.models.push(super::measure::ModelRow {
             record: "model".into(),
@@ -466,6 +466,7 @@ impl AppHost<'_> {
             usage: answered.usage,
             sample_usage: answered.samples.clone(),
             ms,
+            cached,
         });
     }
 
@@ -589,6 +590,7 @@ impl Host for AppHost<'_> {
         if let (Some(key), Some(cache)) = (&key, self.cache.as_mut())
             && let Some(kept) = cache.get(key)
         {
+            self.note_model(ask, &kept, 0.0, true);
             return kept;
         }
         let began = Instant::now();
@@ -596,7 +598,12 @@ impl Host for AppHost<'_> {
         if let (Some(key), Some(cache)) = (&key, self.cache.as_mut()) {
             cache.put(key, &answered);
         }
-        self.note_model(ask, &answered, began.elapsed().as_secs_f64() * 1000.0);
+        self.note_model(
+            ask,
+            &answered,
+            began.elapsed().as_secs_f64() * 1000.0,
+            false,
+        );
         answered
     }
 

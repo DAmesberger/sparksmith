@@ -630,9 +630,10 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
     let pass = |bundle: &Bundle,
                 replies: Vec<Value>,
                 cache: &mut FolderCache|
-     -> Fallible<(Vec<_>, usize)> {
+     -> Fallible<(Vec<_>, usize, Vec<crate::engine::measure::Measure>)> {
         let mut backend = openai(replies, &config);
         let mut scores = Vec::new();
+        let mut measures = Vec::new();
         for folder in &folders {
             let case = Case::load(folder, &["datasheets"])?;
             let mut session = profiled_session();
@@ -659,11 +660,12 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
             let measured =
                 crate::engine::measure::measure(&crate::engine::measure::read_record(&record)?);
             scores.push(score(&case, &outcome, &measured));
+            measures.push(measured);
         }
-        Ok((scores, backend.wire.posts.len()))
+        Ok((scores, backend.wire.posts.len(), measures))
     };
     let answers = || -> Vec<Value> { (1..=4).map(|n| count(&format!("a{n}"), json!(5))).collect() };
-    let (scores, asked) = pass(&bundle, answers(), &mut cache)?;
+    let (scores, asked, sent) = pass(&bundle, answers(), &mut cache)?;
     assert_eq!(asked, 4);
     assert_eq!((cache.hits, cache.misses), (0, 4));
 
@@ -743,13 +745,34 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
 
     // Run again with nothing changed: every answer comes from the cache
     // and the model is not asked. The scores are the same.
-    let (cached, asked) = pass(&again, Vec::new(), &mut cache)?;
+    let (cached, asked, reused) = pass(&again, Vec::new(), &mut cache)?;
     assert_eq!(asked, 0);
     assert_eq!(cache.hits, 4);
+    // Nothing was sent, so nothing was spent: each case's tokens are
+    // what the first pass spent, reused, with no model time.
+    for (first, again) in sent.iter().zip(&reused) {
+        assert_eq!(again.totals, crate::engine::measure::Spent::default());
+        assert_eq!(again.reused, first.totals);
+        assert_eq!(again.model_ms, 0.0);
+        assert!(again.requests.iter().all(|r| r.cached));
+    }
+    assert!(
+        cached
+            .iter()
+            .all(|c| c.requests == 0 && c.input_tokens == 0)
+    );
     let same = |a: &[crate::engine::bench::CaseScore], b: &[crate::engine::bench::CaseScore]| {
-        a.iter()
-            .zip(b)
-            .all(|(a, b)| (a.right, &a.kinds, &a.ended) == (b.right, &b.kinds, &b.ended))
+        a.iter().zip(b).all(|(a, b)| {
+            // How each decision came out; what it spent differs when an
+            // answer is reused from the cache.
+            let judged = |s: &crate::engine::bench::CaseScore| {
+                s.kinds
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.right, v.wrong, v.person, v.unverified))
+                    .collect::<Vec<_>>()
+            };
+            (a.right, judged(a), &a.ended) == (b.right, judged(b), &b.ended)
+        })
     };
     assert!(same(&scores, &cached));
 
