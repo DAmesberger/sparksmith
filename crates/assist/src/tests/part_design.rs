@@ -1350,3 +1350,110 @@ fn two_pins_on_one_tx_are_caught_by_the_preview() -> Fallible {
     assert_eq!(result["pins"], "read", "{result}");
     Ok(())
 }
+
+/// The table prints S for FB, a type the map does not know: the rules
+/// leave pin 6 open, and the vote asks for it again.
+const S_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB S";
+
+/// A vote sample's answer: pin 6 with one function going `direction`.
+fn fb_vote(id: &str, direction: &str) -> Value {
+    says(
+        id,
+        "pin-vote",
+        json!({"pins": [row("6", "FB", "S", Some(direction))]}),
+    )
+}
+
+/// The vote's tally as the run recorded it.
+fn tally(ran: &Ran) -> Fallible<Value> {
+    let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
+    Ok(serde_json::from_str(
+        &vote.answer.as_ref().ok_or("unanswered")?.value,
+    )?)
+}
+
+/// Both samples give FB the direction written: the row is settled by the
+/// vote, and the run records each sample's tokens and the agreement.
+#[test]
+fn two_samples_that_agree_settle_a_row_the_rules_left_open() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "read", "{result}\n{}", ran.record);
+    // Only pin 6 was asked about.
+    let asked: Vec<&String> = ran
+        .sent
+        .iter()
+        .filter(|s| s.contains("Give the rows of pins"))
+        .collect();
+    assert_eq!(asked.len(), 2, "two samples");
+    assert!(
+        asked[0].contains("Give the rows of pins 6 of the pin table"),
+        "{}",
+        asked[0]
+    );
+    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    assert_eq!(fb.status, Status::Settled, "{}", ran.record);
+    let answer = fb.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "vote");
+    assert!(
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "vote" && v.ok && v.note == "2 of 2 samples give input")
+    );
+    let tally = tally(&ran)?;
+    assert_eq!(
+        (tally["agreed"].as_u64(), tally["split"].as_u64()),
+        (Some(1), Some(0)),
+        "{tally}"
+    );
+    let samples = tally["samples"].as_array().ok_or("no samples")?;
+    assert_eq!(samples.len(), 2, "{tally}");
+    assert!(
+        samples
+            .iter()
+            .all(|s| s["output_tokens"].as_u64() > Some(0)),
+        "{tally}"
+    );
+    // The host's record has each sample's cost too, beside the sum.
+    assert!(
+        ran.record.contains(r#""samples":[{"requests":1"#),
+        "{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// The samples split (one reads FB as an output): the row stays
+/// unverified, with what each sample gave, for the person.
+#[test]
+fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+    )?;
+    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    assert_eq!(fb.status, Status::Unverified, "{}", ran.record);
+    assert!(
+        fb.answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "vote"
+                && !v.ok
+                && v.note == "written input; the samples give input / output"))
+    );
+    let tally = tally(&ran)?;
+    assert_eq!(
+        (tally["agreed"].as_u64(), tally["split"].as_u64()),
+        (Some(0), Some(1)),
+        "{tally}"
+    );
+    assert_eq!(tally["rows"][0]["samples"], json!([["input"], ["output"]]));
+    let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
+    assert_eq!(vote.status, Status::Unverified);
+    Ok(())
+}

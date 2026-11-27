@@ -111,6 +111,7 @@ impl Host for World {
                 input_tokens: 9_000,
                 output_tokens: 400,
             },
+            samples: Vec::new(),
         }
     }
 

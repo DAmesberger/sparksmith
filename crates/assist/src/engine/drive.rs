@@ -55,6 +55,9 @@ pub struct ModelAnswered {
     pub answers: Vec<Value>,
     pub refusals: Vec<Refusal>,
     pub usage: Usage,
+    /// What each sample cost, in the order asked.
+    #[serde(default)]
+    pub samples: Vec<Usage>,
 }
 
 /// Something a plugin shows.
@@ -353,6 +356,7 @@ impl Drive<'_> {
                     handles,
                     refusals: answered.refusals,
                     usage: answered.usage,
+                    samples: answered.samples,
                 })
             }
             Request::Item {

@@ -22,6 +22,9 @@ pub const KIND_PINS: &str = "pin.table";
 /// The bundle's map from a type as a pin table prints it to the directions
 /// its functions may take.
 pub const TYPE_MAP: &str = "data/maps/type-codes.json";
+/// The prompt of the vote on the rows the rules leave unsettled.
+pub const VOTE_PROMPT: &str = "pin-vote";
+
 /// The bundle's map of peripheral kinds and their single-signal roles.
 pub const ROLE_MAP: &str = "data/maps/role-kinds.json";
 
@@ -252,7 +255,8 @@ pub struct Seen {
     pub name: String,
     /// The type as printed; empty when the table gives none.
     pub code: String,
-    pub functions: usize,
+    /// The directions of its functions as written, in order.
+    pub directions: Vec<String>,
 }
 
 /// The kind of the role map a peripheral is: its stated kind, or the kind
@@ -354,64 +358,67 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
     state
         .chunk_rows
         .iter()
-        .map(|row| {
-            let known = state.type_map.contains_key(&row.code);
-            let note = if known {
-                String::new()
-            } else if no_type(&row.code) && row.functions == 0 {
-                // A pin with no function needs no type.
-                String::new()
-            } else if no_type(&row.code) {
-                "the table prints no type for this pin".into()
-            } else {
-                format!("the type {} is not in the type-code map", row.code)
-            };
-            let ok = note.is_empty();
-            let mut evidence = Evidence {
-                source: Source::Document,
-                reference: state.pages.document.clone(),
-                page: state.pages.pin_table,
-                location: "pin table".into(),
-                quote: row.name.clone(),
-            };
-            if !no_type(&row.code) {
-                evidence.location = "pin table, type".into();
-                evidence.quote = row.code.clone();
-            }
-            let mut made = decision(
-                &format!("pin/{}", row.number),
-                KIND_PINS,
-                cut(format!("What is pin {} of {}?", row.number, state.part)),
-                Answer {
-                    value: row.name.clone(),
-                    by: "model".into(),
-                    why: cut(format!(
-                        "Read off page {} of {}; type {} as printed.",
-                        state.pages.pin_table, state.pages.document, row.code
-                    )),
-                    verified: vec![verified("type-direction", ok, &cut(note.clone()))],
-                    confidence: if ok {
-                        Confidence::Medium
-                    } else {
-                        Confidence::Low
-                    },
-                    usage: Usage::default(),
-                    revision: 0,
-                },
-                if ok {
-                    Status::Settled
-                } else {
-                    Status::Unverified
-                },
-            );
-            made.candidates = vec![Candidate {
-                value: row.name.clone(),
-                title: cut(format!("{} (type {})", row.name, row.code)),
-                evidence: vec![evidence],
-            }];
-            made
-        })
+        .map(|row| row_decision(state, row))
         .collect()
+}
+
+/// One row as [`row_decisions`] records it.
+fn row_decision(state: &State, row: &Seen) -> crate::Decision {
+    let known = state.type_map.contains_key(&row.code);
+    let note = if known {
+        String::new()
+    } else if no_type(&row.code) && row.directions.is_empty() {
+        // A pin with no function needs no type.
+        String::new()
+    } else if no_type(&row.code) {
+        "the table prints no type for this pin".into()
+    } else {
+        format!("the type {} is not in the type-code map", row.code)
+    };
+    let ok = note.is_empty();
+    let mut evidence = Evidence {
+        source: Source::Document,
+        reference: state.pages.document.clone(),
+        page: state.pages.pin_table,
+        location: "pin table".into(),
+        quote: row.name.clone(),
+    };
+    if !no_type(&row.code) {
+        evidence.location = "pin table, type".into();
+        evidence.quote = row.code.clone();
+    }
+    let mut made = decision(
+        &format!("pin/{}", row.number),
+        KIND_PINS,
+        cut(format!("What is pin {} of {}?", row.number, state.part)),
+        Answer {
+            value: row.name.clone(),
+            by: "model".into(),
+            why: cut(format!(
+                "Read off page {} of {}; type {} as printed.",
+                state.pages.pin_table, state.pages.document, row.code
+            )),
+            verified: vec![verified("type-direction", ok, &cut(note.clone()))],
+            confidence: if ok {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            usage: Usage::default(),
+            revision: 0,
+        },
+        if ok {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    );
+    made.candidates = vec![Candidate {
+        value: row.name.clone(),
+        title: cut(format!("{} (type {})", row.name, row.code)),
+        evidence: vec![evidence],
+    }];
+    made
 }
 
 /// The rows of a chunk as `assist.pinout_edit` takes them, or why the
@@ -481,7 +488,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             number: number.clone(),
             name: row.name.trim().to_string(),
             code: row.code.trim().to_string(),
-            functions: row.functions.len(),
+            directions: functions.iter().map(|f| f.direction.to_string()).collect(),
         });
         pins.push(EditPin {
             row: row_key(&number),
@@ -562,6 +569,27 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 samples: 1,
             }
         }
+        "pin-vote" => Request::Model {
+            id,
+            prompt: VOTE_PROMPT.into(),
+            values: crate::text_map(&[
+                (
+                    "numbers",
+                    state
+                        .doubt
+                        .iter()
+                        .map(|row| row.number.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                ("package", state.code.clone()),
+                ("part", state.part.clone()),
+            ]),
+            context: vec![state.pin_text.clone()],
+            schema: "pin-table".into(),
+            tools: Vec::new(),
+            samples: state.vote_samples,
+        },
         "pin-map" => Request::Data {
             id,
             file: TYPE_MAP.into(),
@@ -678,6 +706,9 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     if state.attempt < state.attempts_pins {
         state.attempt += 1;
         state.chunk = 0;
+        // The rows are read again from the first: what was in doubt too.
+        state.doubt.clear();
+        state.split.clear();
         ask(state, "pins", Phase::Pins)
     } else {
         let mut requests = vec![Request::Record {
@@ -813,4 +844,157 @@ pub fn previewed(findings: &[(String, String)]) -> Option<String> {
             found.join(" ")
         )
     })
+}
+
+/// How one row fared in the vote.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Vote<'a> {
+    number: &'a str,
+    /// The directions as written, then as each sample gives them; a sample
+    /// that gave no row for the pin gives none.
+    written: &'a [String],
+    samples: Vec<Vec<String>>,
+    agree: bool,
+}
+
+/// What the vote cost and what it settled, for the bench: every sample's
+/// tokens and every row's agreement.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Tally<'a> {
+    rows: Vec<Vote<'a>>,
+    samples: &'a [Usage],
+    agreed: usize,
+    split: usize,
+}
+
+/// The vote's answers: a row is settled when every sample gives its
+/// functions the directions written; any other row stays unverified, for
+/// the person. Records each row and the vote's tally, then ends the pins.
+pub fn voted(
+    state: &mut State,
+    answers: &[String],
+    usage: Usage,
+    samples: &[Usage],
+) -> Vec<Request> {
+    // Each sample's directions by pin number; a sample whose answer does
+    // not read gives no rows.
+    let read: Vec<BTreeMap<String, Vec<String>>> = answers
+        .iter()
+        .map(|answer| {
+            codec::read::<Chunk>(answer.as_bytes(), limits::EVENT_BYTES)
+                .map(|chunk| {
+                    chunk
+                        .pins
+                        .iter()
+                        .map(|row| {
+                            let mut directions: Vec<String> = row
+                                .functions
+                                .iter()
+                                .map(|f| f.direction.trim().to_string())
+                                .collect();
+                            directions.sort();
+                            (row.number.text(), directions)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let asked = usize::try_from(state.vote_samples).unwrap_or(usize::MAX);
+    let doubt = core::mem::take(&mut state.doubt);
+    let mut rows = Vec::new();
+    let mut decisions = Vec::new();
+    for row in &doubt {
+        let mut written = row.directions.clone();
+        written.sort();
+        let given: Vec<Vec<String>> = read
+            .iter()
+            .map(|sample| sample.get(&row.number).cloned().unwrap_or_default())
+            .collect();
+        // Every sample asked answered, and each gives what was written.
+        let agree = read.len() == asked && given.iter().all(|g| *g == written);
+        let note = if agree {
+            format!(
+                "{} of {} samples give {}",
+                read.len(),
+                asked,
+                written.join(", ")
+            )
+        } else {
+            let said: Vec<String> = given
+                .iter()
+                .map(|g| {
+                    if g.is_empty() {
+                        "nothing".into()
+                    } else {
+                        g.join(", ")
+                    }
+                })
+                .collect();
+            format!(
+                "written {}; the samples give {}",
+                written.join(", "),
+                said.join(" / ")
+            )
+        };
+        let mut made = row_decision(state, row);
+        if let Some(answer) = made.answer.as_mut() {
+            answer.verified.push(verified("vote", agree, &cut(note)));
+            if agree {
+                answer.by = "vote".into();
+            }
+        }
+        if agree {
+            made.status = Status::Settled;
+        } else {
+            state.split.push(row.clone());
+        }
+        decisions.push(made);
+        rows.push(Vote {
+            number: &row.number,
+            written: &row.directions,
+            samples: given,
+            agree,
+        });
+    }
+    let agreed = rows.iter().filter(|r| r.agree).count();
+    let split = rows.len() - agreed;
+    let tally = json(&Tally {
+        rows,
+        samples,
+        agreed,
+        split,
+    });
+    decisions.push(decision(
+        "pins/vote",
+        KIND_PINS,
+        cut(format!(
+            "Do {} samples agree on the {} pins the rules left open?",
+            asked,
+            doubt.len()
+        )),
+        Answer {
+            value: tally,
+            by: "vote".into(),
+            why: cut(format!("{agreed} agree, {split} split.")),
+            verified: Vec::new(),
+            confidence: if split == 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            usage,
+            revision: 0,
+        },
+        if split == 0 {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    ));
+    let mut requests = vec![Request::Record { decisions }];
+    requests.extend(counted(state));
+    requests
 }

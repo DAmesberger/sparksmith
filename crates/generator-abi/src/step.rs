@@ -165,6 +165,10 @@ pub enum Event {
         /// Samples that gave no fitting answer, each with where it broke.
         refusals: Vec<Refusal>,
         usage: Usage,
+        /// What each sample cost, in the order they were asked; its sum is
+        /// `usage`. Empty from a host that does not count them apart.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        samples: Vec<Usage>,
     },
     /// The person's answer to [`Request::Item`] or [`Request::Decide`]
     /// `id`.
@@ -846,6 +850,11 @@ mod tests {
                     input_tokens: 9000,
                     output_tokens: 400,
                 },
+                samples: vec![Usage {
+                    requests: 1,
+                    input_tokens: 9000,
+                    output_tokens: 400,
+                }],
             },
             Event::Answer {
                 id: 4,

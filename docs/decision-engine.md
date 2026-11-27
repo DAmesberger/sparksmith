@@ -63,7 +63,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 |---|---|
 | `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
 | `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads; a `*` segment of a pointer reads every element of a list, so `/rows/*/name` is the list of the rows' names), `cut`, `revision?`, `refusal? {code, message}` |
-| `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage` |
+| `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage`, and `samples`: each sample's usage in the order asked, so a vote's cost is known per sample |
 | `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
 | `input` | To an item that stays `open`: one thing the person did in it. `action` (an action's id, or the id of the part that changed), `values` (text: an `ItemAnswer` holding that one change) |
 | `signal` | To `listen`: `name`, `values` (text) |

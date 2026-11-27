@@ -127,10 +127,44 @@ struct Policies {
 struct Policy {
     #[serde(default)]
     attempts: u32,
+    #[serde(default)]
+    methods: Vec<Method>,
     /// What happens to an answer no verifier bears out: `mark`, `ask` or
     /// `block`.
     #[serde(default)]
     unverified: String,
+}
+
+/// One way a decision may be answered, as the host's policy states it.
+/// Externally tagged as the host writes it, so no untagged buffering.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(rename_all = "snake_case")]
+enum Method {
+    Rule(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Check(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Generate(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Model {
+        prompt: String,
+        #[serde(default)]
+        samples: u32,
+    },
+    Person,
+}
+
+/// The samples of the policy's vote on the pin rows the rules leave
+/// unsettled: its `pin-vote` model method; 0 when it has none.
+fn vote_samples(policies: &Policies) -> u32 {
+    policies
+        .decisions
+        .get(pins::KIND_PINS)
+        .into_iter()
+        .flat_map(|policy| &policy.methods)
+        .find_map(|method| match method {
+            Method::Model { prompt, samples } if prompt == pins::VOTE_PROMPT => Some(*samples),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +191,7 @@ pub enum Phase {
     PinEdit,
     PinCount,
     PinPreview,
+    PinVote,
     Done,
     Cancelled,
     Failed,
@@ -309,6 +344,15 @@ pub struct State {
     /// The made component's draft, which the pins are imported onto.
     #[serde(default)]
     pub component_draft: u64,
+    /// Rows the rules could not settle, for the vote.
+    #[serde(default)]
+    pub doubt: Vec<pins::Seen>,
+    /// How many samples vote on them (the policy's `pin-vote` method).
+    #[serde(default)]
+    pub vote_samples: u32,
+    /// Rows the vote did not settle, for the person.
+    #[serde(default)]
+    pub split: Vec<pins::Seen>,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1184,6 +1228,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 chunk_rows: Vec::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
+                doubt: Vec::new(),
+                vote_samples: vote_samples(&policies),
+                split: Vec::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1399,6 +1446,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         .collect();
                     match pins::previewed(&findings) {
                         Some(why) => pins::refused(&mut state, why),
+                        // The rows the rules left open go to the vote.
+                        None if !state.doubt.is_empty() && state.vote_samples > 0 => {
+                            ask(&mut state, "pin-vote", Phase::PinVote)
+                        }
                         None => pins::counted(&mut state),
                     }
                 }
@@ -1416,9 +1467,15 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     match pins::not_on_page(&state, &page.text) {
                         Some(why) => pins::refused(&mut state, why),
                         None => {
-                            let mut requests = vec![Request::Record {
-                                decisions: pins::row_decisions(&state),
-                            }];
+                            let decisions = pins::row_decisions(&state);
+                            // The rows the rules leave unsettled go to the vote.
+                            for (row, made) in state.chunk_rows.clone().into_iter().zip(&decisions)
+                            {
+                                if made.status != Status::Settled {
+                                    state.doubt.push(row);
+                                }
+                            }
+                            let mut requests = vec![Request::Record { decisions }];
                             state.chunk_rows.clear();
                             requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
                             requests
@@ -1949,6 +2006,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 handles,
                 refusals,
                 usage,
+                samples,
             },
         ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
@@ -2089,6 +2147,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
                 }
+                "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
                         Ok((params, seen)) => {

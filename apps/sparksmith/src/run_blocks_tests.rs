@@ -48,6 +48,7 @@ fn rows(answered: bool) -> Vec<StepRow> {
                 handles: Vec::new(),
                 refusals: Vec::new(),
                 usage: Usage::default(),
+                samples: Vec::new(),
             },
             vec![Request::Item {
                 id: 2,
