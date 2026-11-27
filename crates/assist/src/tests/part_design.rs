@@ -60,6 +60,9 @@ fn bundle_that_marks(dir: &tempfile::TempDir) -> Fallible<Bundle> {
 struct Chooser {
     /// The actions to take in the items shown, in order.
     acts: Vec<&'static str>,
+    /// The values each act answers with, in the same order; `{}` past
+    /// the end.
+    values: Vec<Value>,
     asked: Vec<(u32, String, Value)>,
     shown: Vec<String>,
     /// Each item shown: its layout and its data.
@@ -84,7 +87,12 @@ impl Person for Chooser {
                 self.items.push(((*layout).to_owned(), (*data).clone()));
                 if !self.acts.is_empty() {
                     let action = self.acts.remove(0);
-                    self.asked.push((*id, action.into(), json!({})));
+                    let values = if self.values.is_empty() {
+                        json!({})
+                    } else {
+                        self.values.remove(0)
+                    };
+                    self.asked.push((*id, action.into(), values));
                 }
             }
         }
@@ -414,7 +422,7 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         ran.pins_sent[0].contains("EXR-6 PIN TABLE"),
         "the pin page's text"
     );
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     let table = ledger.get("pins/table").ok_or("no pin table decision")?;
     assert_eq!(table.status, Status::Settled, "{}", ran.record);
     assert!(
@@ -1113,7 +1121,7 @@ fn pin_rows_that_miss_a_terminal_go_back_with_the_engine_s_words() -> Fallible {
     let told = &ran.pins_sent[1];
     assert!(told.contains("do not number the package"), "{told}");
     assert!(told.contains('4') && told.contains('7'), "{told}");
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
 
@@ -1193,8 +1201,21 @@ fn pins_run(answers: Vec<Value>) -> Fallible<Ran> {
 }
 
 fn pins_run_on(pin_table: &str, answers: Vec<Value>) -> Fallible<Ran> {
+    pins_run_as(
+        Chooser::default(),
+        pin_table,
+        answers,
+        &mut profiled_session(),
+    )
+}
+
+fn pins_run_as(
+    person: Chooser,
+    pin_table: &str,
+    answers: Vec<Value>,
+    session: &mut Session,
+) -> Fallible<Ran> {
     let dir = tempfile::tempdir()?;
-    let mut session = profiled_session();
     let mut replies = vec![
         pages("a1", 2),
         package("a2", "SOT-23-6"),
@@ -1202,7 +1223,14 @@ fn pins_run_on(pin_table: &str, answers: Vec<Value>) -> Fallible<Ran> {
     ];
     replies.extend(answers);
     let sheet = datasheet_with(&dir, "SOT-23-6", pin_table)?;
-    run(sheet, "Exemplar EXR-6DBVR", replies, &mut session)
+    run_as(
+        &bundle()?,
+        person,
+        sheet,
+        "Exemplar EXR-6DBVR",
+        replies,
+        session,
+    )
 }
 
 /// A direction the printed type does not allow (the 24 November mistake:
@@ -1219,7 +1247,7 @@ fn a_direction_against_the_printed_type_goes_back_with_the_type() -> Fallible {
         told.contains("Pin 3 (EN) is printed as type I, which allows input or passive"),
         "{told}"
     );
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
 
@@ -1238,7 +1266,7 @@ fn a_name_the_page_does_not_print_goes_back() -> Fallible {
         "{}",
         ran.pins_sent[1]
     );
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
 
@@ -1330,7 +1358,7 @@ fn a_single_signal_role_wider_than_one_goes_back_with_the_reason() -> Fallible {
         told.contains("its capacity is 1: role TX of UART0 (a UART TX) has capacity 2"),
         "{told}"
     );
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
 
@@ -1347,7 +1375,7 @@ fn two_pins_on_one_tx_are_caught_by_the_preview() -> Fallible {
         told.contains("Role ‘TX’ of ‘UART0’ has capacity 1 but 2"),
         "{told}"
     );
-    assert_eq!(result["pins"], "read", "{result}");
+    assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
 
@@ -1382,7 +1410,7 @@ fn two_samples_that_agree_settle_a_row_the_rules_left_open() -> Fallible {
         vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
     )?;
     let (_, result) = result(&ran.outcome)?;
-    assert_eq!(result["pins"], "read", "{result}\n{}", ran.record);
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
     // Only pin 6 was asked about.
     let asked: Vec<&String> = ran
         .sent
@@ -1455,5 +1483,95 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
     assert_eq!(tally["rows"][0]["samples"], json!([["input"], ["output"]]));
     let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
     assert_eq!(vote.status, Status::Unverified);
+    Ok(())
+}
+
+/// The samples split on FB: the pins item shows the row, what each sample
+/// gave and the made part's pin map beside the page; the person sets the
+/// direction and applies, and the pins are written again, previewed and
+/// applied to the made part's draft.
+#[test]
+fn the_person_settles_a_split_row_in_the_pins_item_and_the_pins_are_applied() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"part": "pins", "row": "6", "column": "direction", "value": "output"}]})],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    // The item: the split row with the samples' words, editable, beside
+    // the made part's pin map and the pin table's page.
+    let (_, data) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "pins")
+        .ok_or("no pins item")?;
+    let component = session.engine().project().library.components[0].id;
+    assert_eq!(data["package"], format!("draft:{}", component.0));
+    assert_eq!(data["rows"][0]["pin"], "6");
+    assert_eq!(data["rows"][0]["number"], "6");
+    assert_eq!(data["rows"][0]["samples"], "input / output");
+    assert_eq!(data["rows"][0]["direction"], "input");
+    assert_eq!(data["source"]["page"], 1);
+    // The person's direction is recorded as theirs and written again.
+    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    assert_eq!(fb.status, Status::Settled);
+    let answer = fb.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person");
+    assert!(answer.why.contains("output"), "{}", answer.why);
+    assert!(
+        ran.record.contains(r#"\"direction\":\"output\""#),
+        "the row is written again with the person's direction"
+    );
+    assert!(ran.record.contains("assist.pinout_apply"), "{}", ran.record);
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err("the run did not end".into());
+    };
+    assert!(
+        ended.summary.contains("applied to its draft"),
+        "{}",
+        ended.summary
+    );
+    Ok(())
+}
+
+/// The person leaves the pins: they stay read and not applied, and the
+/// summary says why.
+#[test]
+fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let person = Chooser {
+        acts: vec!["leave"],
+        ..Chooser::default()
+    };
+    let ran = pins_run_as(
+        person,
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+        &mut profiled_session(),
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "read", "{result}");
+    assert!(!ran.record.contains("assist.pinout_apply"));
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err("the run did not end".into());
+    };
+    assert!(
+        ended
+            .summary
+            .contains("they are not applied: the person left them unapplied."),
+        "{}",
+        ended.summary
+    );
     Ok(())
 }

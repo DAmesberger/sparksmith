@@ -192,6 +192,9 @@ pub enum Phase {
     PinCount,
     PinPreview,
     PinVote,
+    PinCheck,
+    PinFix,
+    PinApply,
     Done,
     Cancelled,
     Failed,
@@ -326,7 +329,7 @@ pub struct State {
     pub package_id: u64,
     #[serde(default)]
     pub package_revision: u64,
-    /// The pins: empty, `read` or `unread`.
+    /// The pins: empty, `applied`, `read` (not applied) or `unread`.
     #[serde(default)]
     pub pins: String,
     /// What the run says of the package, kept for its end.
@@ -353,6 +356,12 @@ pub struct State {
     /// Rows the vote did not settle, for the person.
     #[serde(default)]
     pub split: Vec<pins::Seen>,
+    /// What the vote's samples gave each split row, in the same order.
+    #[serde(default)]
+    pub said: Vec<String>,
+    /// The document's revision after the last call.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -841,7 +850,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &'a str,
         pages: &'a Pages,
         path: &'a str,
-        /// The pins ([`State::pins`]): `read`, `unread`, or empty before.
+        /// The pins ([`State::pins`]): `applied` to the made part's draft, `read` and not applied, `unread`, or empty before.
         pins: &'a str,
         preset: &'a str,
         /// The stated lengths against their page ([`State::on_page`]).
@@ -1231,6 +1240,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 doubt: Vec::new(),
                 vote_samples: vote_samples(&policies),
                 split: Vec::new(),
+                said: Vec::new(),
+                revision: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1274,13 +1285,18 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 view,
                 cut,
                 refusal,
-                ..
+                revision,
             },
         ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
                 return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            // The document's revision as of the last call: the one an
+            // import is prepared against.
+            if let Some(revision) = revision {
+                state.revision = revision;
+            }
             let requests = match (entry.what.as_str(), refusal) {
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
@@ -1420,6 +1436,23 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     requests.extend(pins::finish(&mut state, "unread", &why));
                     requests
                 }
+                // The person's directions are written: previewed again, so the
+                // import applies what was previewed.
+                ("pin-fix", None) => ask(&mut state, "pin-preview", Phase::PinPreview),
+                ("pin-fix", Some(refusal)) => pins::finish(
+                    &mut state,
+                    "read",
+                    &pins::cut(format!(
+                        "the person's directions were refused: {}",
+                        refusal.message
+                    )),
+                ),
+                ("pin-apply", None) => pins::finish(&mut state, "applied", ""),
+                ("pin-apply", Some(refusal)) => pins::finish(
+                    &mut state,
+                    "read",
+                    &pins::cut(format!("the import was refused: {}", refusal.message)),
+                ),
                 ("pin-preview", Some(refusal)) => {
                     pins::refused(&mut state, refusal.message.clone())
                 }
@@ -2186,6 +2219,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            if entry.what == "pin-check" {
+                let requests = pins::answered(&mut state, &action, &values);
+                return Ok((state, requests));
+            }
             if entry.what == "differ" {
                 let requests = match action.as_str() {
                     APPLY => {

@@ -43,7 +43,7 @@ A plugin crate is named `sparksmith-gen-…` and depends on the SDK and the ABI 
 
 ## The wire
 
-The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "step"`, and two text parameters, `state` (empty at the start) and `event` (a canonical `step::Event`). `step::invoke` builds it and `step::read` reads it, on both sides. The reply is a status byte and the canonical `step::Output {state, requests}`.
+The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "step"`, and two text parameters, `state` (empty at the start) and `event` (a canonical `step::Event`). `step::invoke` builds it and `step::read` reads it, on both sides. The reply is a status byte and the canonical `step::Output {state, requests}`. A module built on another version of the step wire, which cannot read an event this host writes, is refused as `plugin.step_wire`: the message names the module, its version and ABI and the field it does not know (`field`), and says to rebuild it with this version's SDK.
 
 **Rules both sides keep:**
 
