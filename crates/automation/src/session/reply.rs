@@ -220,6 +220,29 @@ impl Session {
     /// The dry run of `target` ([`Session::rehearse`]).
     pub(crate) fn rehearse_target(&mut self, target: Target) -> Result<Value> {
         let Target { request, expected } = target;
+        // A part made in rehearsal: the generator's own rules on the
+        // values, without its part file and without a part. Refused with
+        // the module's words, field by field; accepted, nothing changes.
+        if let Request::GeneratePart(params) = request {
+            let problems = self.refusals(params)?;
+            if !problems.is_empty() {
+                let words: Vec<String> = problems
+                    .iter()
+                    .map(|p| match &p.field {
+                        Some(field) => format!("{field}: {}", p.message),
+                        None => p.message.clone(),
+                    })
+                    .collect();
+                return Err(sparksmith_core::Error::Invalid(words.join("; ")).into());
+            }
+            return Ok(json!({
+                "dry_run": true,
+                "accepted": true,
+                "revision": self.engine.revision(),
+                "can_undo": self.engine.can_undo(),
+                "can_redo": self.engine.can_redo(),
+            }));
+        }
         // Only what changes the engine alone: a folder import, for one,
         // also notes a recent in the person's settings.
         let pure = matches!(

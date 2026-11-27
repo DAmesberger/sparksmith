@@ -37,6 +37,7 @@
 extern crate alloc;
 
 mod pins;
+mod values;
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -306,6 +307,16 @@ pub struct State {
     /// refused those read off the drawing.
     #[serde(default)]
     pub preset_only: bool,
+    /// The values the person gives, by parameter, in nanometres.
+    #[serde(default)]
+    pub person_params: BTreeMap<String, i64>,
+    /// The open values item's id; 0 when none.
+    #[serde(default)]
+    pub values_item: u32,
+    /// The generator's last words on the person's values; empty: it
+    /// takes them.
+    #[serde(default)]
+    pub values_check: String,
     /// The data of the item that shows the difference, while it is open.
     pub differ: String,
     /// How the lands compare with the drawing: empty until compared, then
@@ -566,75 +577,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
             tools: Vec::new(),
             samples: 1,
         },
-        "make" => {
-            // The values stay with the host: the call names them by their
-            // handle.
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Held<'a> {
-                #[serde(rename = "$ref")]
-                handle: &'a str,
-                at: &'a str,
-            }
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Made<'a> {
-                id: u64,
-                kind: &'a str,
-                revision: u64,
-            }
-            /// The values read off the drawing, or none: the preset's own,
-            /// which the person chose after the generator refused them.
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            #[serde(untagged)]
-            enum Params<'a> {
-                Held(Held<'a>),
-                Preset {},
-            }
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Make<'a> {
-                generator: &'a str,
-                name: &'a str,
-                params: Params<'a>,
-                #[serde(skip_serializing_if = "Option::is_none")]
-                preset: Option<&'a str>,
-                /// Made again after a mismatch: the next revision of the
-                /// same part, not a second part.
-                #[serde(skip_serializing_if = "Option::is_none")]
-                replaces: Option<Made<'a>>,
-                scope: &'a str,
-            }
-            Request::Call {
-                id: entry.id,
-                entry: "library.generate_part".into(),
-                params: json(&Make {
-                    generator: &state.generator,
-                    name: part_number(&state.part),
-                    params: if state.preset_only {
-                        Params::Preset {}
-                    } else {
-                        Params::Held(Held {
-                            handle: &state.values,
-                            at: "/params",
-                        })
-                    },
-                    preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
-                    replaces: (state.root_id > 0).then_some(Made {
-                        id: state.root_id,
-                        kind: "component",
-                        revision: state.root_revision,
-                    }),
-                    scope: "component",
-                }),
-                want: vec![
-                    "/outcome/report/root".into(),
-                    "/outcome/report/revisions".into(),
-                ],
-                dry_run: false,
-            }
-        }
+        "make" => make_call(state, entry.id, false),
+        "values-check" => make_call(state, entry.id, true),
         "lands" => {
             // What the land pattern states stays with the host too, in the
             // model's answer.
@@ -734,6 +678,12 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
+        "values-read" => Request::Data {
+            id: entry.id,
+            file: state.values.clone(),
+            want: vec!["/params".into()],
+        },
+        "values-edit" => values::item(state, entry.id),
         "values-ask" => Request::Decide {
             id: entry.id,
             decision: values_decision(state, None, Status::Person),
@@ -1110,8 +1060,17 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
         ),
         answer(
             &state.values,
-            if state.preset_only { "person" } else { "model" },
-            if state.preset_only {
+            if state.preset_only || !state.person_params.is_empty() {
+                "person"
+            } else {
+                "model"
+            },
+            if !state.person_params.is_empty() {
+                pins::cut(format!(
+                    "The person gave the values after the generator refused those read off the drawing: {}",
+                    state.note
+                ))
+            } else if state.preset_only {
                 pins::cut(format!(
                     "The person chose the preset {}'s own values after the generator refused those read off the drawing: {}",
                     state.preset, state.note
@@ -1193,6 +1152,10 @@ fn refused(state: &mut State, what: &str, phase: Phase, limit: u32, why: String)
 /// the model while attempts remain. Then, with the `ask` policy, the
 /// person decides; never a failed run while the person can still answer.
 fn values_refused(state: &mut State, why: String) -> Vec<Request> {
+    // The person's own values: the generator's words go back to them.
+    if !state.person_params.is_empty() {
+        return values::checked(state, Some(&why));
+    }
     let limit = state.attempts_values;
     if state.attempt >= limit && state.ask_lands && !state.preset_only {
         state.note = why;
@@ -1236,6 +1199,11 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
                 evidence: vec![refusal.clone(), drawing.clone()],
             },
             Candidate {
+                value: EDIT_VALUES.into(),
+                title: "Give the values myself, in a table beside the drawing".into(),
+                evidence: vec![refusal.clone(), drawing.clone()],
+            },
+            Candidate {
                 value: UNMADE.into(),
                 title: "Leave the package unmade".into(),
                 evidence: vec![refusal, drawing],
@@ -1246,8 +1214,46 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     }
 }
 
+/// The package left unmade, as the person chose: their decision recorded,
+/// the values item closed, the run cancelled with why.
+fn unmade(state: &mut State) -> Vec<Request> {
+    let decision = values_decision(
+        state,
+        Some(answer(
+            UNMADE,
+            "person",
+            pins::cut(format!("Left unmade by the person: {}", state.note)),
+            Vec::new(),
+            Confidence::High,
+        )),
+        Status::Settled,
+    );
+    let summary = pins::cut(format!(
+        "{}: the package was left unmade; the generator refused the values read off the drawing: {}",
+        state.part, state.note
+    ));
+    let mut requests = close_values(state);
+    requests.push(Request::Record {
+        decisions: vec![decision],
+    });
+    let result = result(state, "", "", "");
+    requests.extend(end(state, Phase::Done, Outcome::Cancelled, summary, result));
+    requests
+}
+
+/// The values item closed, when it is open.
+fn close_values(state: &mut State) -> Vec<Request> {
+    let id = core::mem::take(&mut state.values_item);
+    if id == 0 {
+        return Vec::new();
+    }
+    state.open.retain(|o| o.id != id);
+    vec![Request::Close { id }]
+}
+
 /// The person's choices on the values card.
 const PRESET_VALUES: &str = "preset";
+const EDIT_VALUES: &str = "edit";
 const UNMADE: &str = "unmade";
 
 /// The whole plugin: the next state and the requests, from the state and
@@ -1308,6 +1314,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 unchecked: Vec::new(),
                 printed: BTreeMap::new(),
                 preset_only: false,
+                person_params: BTreeMap::new(),
+                values_item: 0,
+                values_check: String::new(),
                 ask_lands: policies
                     .decisions
                     .get(KIND_VALUES)
@@ -1840,6 +1849,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         make_or_compare(&mut state)
                     }
                 }
+                ("values-read", refusal) => {
+                    let view = if refusal.is_none() { view.as_str() } else { "" };
+                    values::read(&mut state, view)
+                }
+                ("values-check", refusal) => {
+                    values::checked(&mut state, refusal.as_ref().map(|r| r.message.as_str()))
+                }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
                     end(
@@ -2005,6 +2021,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("make", None) => {
                     // The generator took the values: what it made, and its
                     // footprint, for the comparison with the land pattern.
+                    let closed = close_values(&mut state);
                     state.made_params = core::mem::take(&mut state.asked_params);
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2033,7 +2050,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         state.package_id = package.id;
                         state.package_revision = package.revision;
                     }
-                    match report
+                    let next = match report
                         .revisions
                         .iter()
                         .find(|made| made.kind == "footprint")
@@ -2049,7 +2066,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             false,
                             "the generator's report names no footprint to compare",
                         ),
-                    }
+                    };
+                    let mut requests = closed;
+                    requests.extend(next);
+                    requests
                 }
                 ("lands", None) => {
                     #[derive(Default, Deserialize)]
@@ -2317,35 +2337,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         state.preset_only = true;
                         ask(&mut state, "make", Phase::Making)
                     }
-                    UNMADE => {
-                        let decision = values_decision(
-                            &state,
-                            Some(answer(
-                                UNMADE,
-                                "person",
-                                pins::cut(format!("Left unmade by the person: {}", state.note)),
-                                Vec::new(),
-                                Confidence::High,
-                            )),
-                            Status::Settled,
-                        );
-                        let summary = pins::cut(format!(
-                            "{}: the package was left unmade; the generator refused the values read off the drawing: {}",
-                            state.part, state.note
-                        ));
-                        let result = result(&state, "", "", "");
-                        let mut requests = vec![Request::Record {
-                            decisions: vec![decision],
-                        }];
-                        requests.extend(end(
-                            &mut state,
-                            Phase::Done,
-                            Outcome::Cancelled,
-                            summary,
-                            result,
-                        ));
-                        requests
-                    }
+                    UNMADE => unmade(&mut state),
+                    EDIT_VALUES => ask(&mut state, "values-read", Phase::Asking),
                     // Not one of the choices: the card is shown again.
                     _ => ask(&mut state, "values-ask", Phase::Asking),
                 };
@@ -2415,6 +2408,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             };
             (state, requests)
         }
+        (Some(mut state), Event::Input { id, action, values })
+            if id != 0 && id == state.values_item =>
+        {
+            let requests = values::input(&mut state, &action, &values);
+            (state, requests)
+        }
         (
             Some(state),
             Event::Changed { .. }
@@ -2443,6 +2442,83 @@ impl Plugin for PartDesign {
 }
 
 export_plugin!(PartDesign);
+
+/// `library.generate_part` with the values: the model's (by their handle),
+/// the person's, or none (the preset's own). A dry run only checks them
+/// against the generator's rules.
+fn make_call(state: &State, id: u32, dry_run: bool) -> Request {
+    // The values stay with the host: the call names them by their
+    // handle.
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Held<'a> {
+        #[serde(rename = "$ref")]
+        handle: &'a str,
+        at: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Made<'a> {
+        id: u64,
+        kind: &'a str,
+        revision: u64,
+    }
+    /// The values read off the drawing; the person's; or none: the
+    /// preset's own, which the person chose after the generator
+    /// refused them.
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    #[serde(untagged)]
+    enum Params<'a> {
+        Held(Held<'a>),
+        Person(&'a BTreeMap<String, i64>),
+        Preset {},
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Make<'a> {
+        generator: &'a str,
+        name: &'a str,
+        params: Params<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset: Option<&'a str>,
+        /// Made again after a mismatch: the next revision of the
+        /// same part, not a second part.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        replaces: Option<Made<'a>>,
+        scope: &'a str,
+    }
+    Request::Call {
+        id,
+        entry: "library.generate_part".into(),
+        params: json(&Make {
+            generator: &state.generator,
+            name: part_number(&state.part),
+            params: if !state.person_params.is_empty() {
+                Params::Person(&state.person_params)
+            } else if state.preset_only {
+                Params::Preset {}
+            } else {
+                Params::Held(Held {
+                    handle: &state.values,
+                    at: "/params",
+                })
+            },
+            preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
+            replaces: (state.root_id > 0).then_some(Made {
+                id: state.root_id,
+                kind: "component",
+                revision: state.root_revision,
+            }),
+            scope: "component",
+        }),
+        want: vec![
+            "/outcome/report/root".into(),
+            "/outcome/report/revisions".into(),
+        ],
+        dry_run,
+    }
+}
 
 #[cfg(test)]
 mod tests {

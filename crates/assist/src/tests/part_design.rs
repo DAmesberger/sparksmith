@@ -63,6 +63,9 @@ struct Chooser {
     /// The values each act answers with, in the same order; `{}` past
     /// the end.
     values: Vec<Value>,
+    /// The value to choose on a decision's card, by its id; the first
+    /// candidate otherwise.
+    picks: Vec<(&'static str, &'static str)>,
     asked: Vec<(u32, String, Value)>,
     shown: Vec<String>,
     /// Each item shown: its layout and its data.
@@ -74,7 +77,12 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let first = decision.candidates.first().map(|c| c.value.clone());
+                let first = self
+                    .picks
+                    .iter()
+                    .find(|(id, _)| *id == decision.id)
+                    .map(|(_, value)| (*value).to_owned())
+                    .or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
                     "choose".into(),
@@ -1690,7 +1698,7 @@ fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() ->
         .flatten()
         .filter_map(|c| c["value"].as_str())
         .collect();
-    assert_eq!(choices, ["preset", "unmade"]);
+    assert_eq!(choices, ["preset", "edit", "unmade"]);
     assert!(
         card["candidates"][0]["evidence"]
             .as_array()
@@ -1721,4 +1729,99 @@ fn decided(ran: &Ran, id: &str) -> Fallible<Value> {
         }
     }
     Err(format!("no card for {id}").into())
+}
+
+/// The person gives the values: from the card, the values item shows the
+/// model's last values with the generator's refusal beside them. A value
+/// changed in the table is checked against the generator at once (its
+/// words come back into the same item); Make makes the package with the
+/// person's values, recorded as theirs.
+#[test]
+fn the_person_gives_the_values_the_generator_refused_and_the_package_is_made() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        picks: vec![("package/values", "edit")],
+        // A value the generator still refuses, then the right one, then
+        // Make.
+        acts: vec!["values", "values", "make"],
+        values: vec![
+            json!({"cells": [{"part": "values", "row": "lead_thickness", "column": "value", "value": "0.4"}]}),
+            json!({"cells": [{"part": "values", "row": "lead_thickness", "column": "value", "value": "0.1"}]}),
+        ],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            refused_values("a3"),
+            refused_values("a4"),
+            refused_values("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome).map_err(|e| format!("{e}\n{}", ran.record))?;
+    assert_ne!(outcome, Outcome::Failed, "{result}\n{}", ran.record);
+    // The item, first with the model's values and the refusal, then with
+    // the generator's words on the person's 0.4, then taking 0.1.
+    let shown: Vec<&Value> = ran
+        .person
+        .items
+        .iter()
+        .filter(|(layout, _)| layout == "values")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(shown.len(), 3, "{:?}", ran.person.items);
+    let thickness = |data: &Value| {
+        data["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["param"] == "lead_thickness"))
+            .map(|r| r["value"].clone())
+    };
+    assert_eq!(thickness(shown[0]), Some(json!("0.3")));
+    assert!(
+        shown[0]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("lead thickness")),
+        "{}",
+        shown[0]
+    );
+    assert_eq!(thickness(shown[1]), Some(json!("0.4")));
+    assert!(
+        shown[1]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("refuses")),
+        "{}",
+        shown[1]
+    );
+    assert_eq!(thickness(shown[2]), Some(json!("0.1")));
+    assert!(
+        shown[2]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("accepts")),
+        "{}",
+        shown[2]
+    );
+    assert_eq!(shown[0]["source"]["page"], 2);
+    // Made with the person's values, by the person.
+    assert!(
+        ran.record.contains(r#"\"lead_thickness\":100000"#),
+        "{}",
+        ran.record
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    let answer = values.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person", "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
 }

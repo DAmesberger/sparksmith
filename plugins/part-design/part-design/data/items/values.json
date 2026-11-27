@@ -1,0 +1,12 @@
+{"format": 1, "name": "values", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "row", "parts": [
+   {"part": "table", "id": "values", "at": "/rows", "key": "param", "columns": [
+     {"id": "param", "title": "Parameter", "kind": "text"},
+     {"id": "value", "title": "Value", "kind": "number", "editable": true},
+     {"id": "unit", "title": "Unit", "kind": "text"},
+     {"id": "state", "title": "State", "kind": "state"}]},
+   {"part": "excerpt", "at": "/source"}]}],
+ "actions": [{"id": "leave", "title": "Leave the package unmade"},
+             {"id": "make", "title": "Make the package with these values", "primary": true}]}
