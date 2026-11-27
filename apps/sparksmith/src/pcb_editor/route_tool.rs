@@ -378,7 +378,7 @@ impl PcbEditor {
         {
             return Some((net, pad.center(), self.layer));
         }
-        if let Some(via) = self.pick_via(project, at) {
+        if let Some(via) = self.pick_via(project, at, 0.0) {
             return Some((via.net, via.position, self.layer));
         }
         let reach = f64::from(8.0 / scale);
@@ -885,6 +885,21 @@ impl PcbEditor {
                 }
             }
             return None;
+        }
+        // A pad of the routed net with no copper on the routing layer (a top
+        // pad clicked while routing on Inner 1) ends the route on it through
+        // a via at the head, as the layer's key and a click on the pad do;
+        // a via the step cannot place keeps the route on its layer and says
+        // why. It was a corner under the pad before, silently (run 5, A15).
+        if self.pending_via.is_none()
+            && self.route_pad(project, at, scale).is_none()
+            && let Some((_, layer)) = self.route_pad_elsewhere(at, scale)
+        {
+            self.change_layer_to(layer, None);
+            if let Some(why) = self.refuse_layer_change(project) {
+                self.route.refused = Some(why);
+                return None;
+            }
         }
         let snapped = self
             .route_pad(project, at, scale)
