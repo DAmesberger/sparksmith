@@ -1626,3 +1626,99 @@ fn recorded(ran: &Ran, id: &str) -> Fallible<Vec<(String, String)>> {
     }
     Ok(out)
 }
+
+/// Values the generator refuses (its leads thicker than the span leaves
+/// outside the body), as the several-presets-fit run read them.
+fn refused_values(id: &str) -> Value {
+    says(
+        id,
+        "package-values",
+        json!({"params": {"body_height": 1_450_000, "body_length": 2_900_000,
+            "body_width": 1_600_000, "foot_length": 450_000, "lead_thickness": 300_000,
+            "pitch": 950_000, "standoff": 100_000},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    )
+}
+
+/// The generator refuses the values read off the drawing on every
+/// attempt. package.values asks when unverified, so once the attempts are
+/// spent the person decides, with the refusal and the drawing's page;
+/// the run does not fail. The person takes the preset's own values: the
+/// package is made from them, held to the drawing, by the person.
+#[test]
+fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            refused_values("a3"),
+            refused_values("a4"),
+            refused_values("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_ne!(outcome, Outcome::Failed, "{result}\n{}", ran.record);
+    // The card: the generator's refusal and the drawing's page as evidence.
+    assert!(
+        ran.person.shown.iter().any(|id| id == "package/values"),
+        "{:?}",
+        ran.person.shown
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    let answer = values.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person", "{}", ran.record);
+    assert!(
+        answer.why.contains("The generator refused these values"),
+        "{}",
+        answer.why
+    );
+    // The card the person saw, in the record: both choices, the
+    // generator's refusal quoted beside the drawing's page.
+    let card = decided(&ran, "package/values")?;
+    let choices: Vec<&str> = card["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["value"].as_str())
+        .collect();
+    assert_eq!(choices, ["preset", "unmade"]);
+    assert!(
+        card["candidates"][0]["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["reference"] == "library.generate_part"
+                && e["quote"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("lead thickness"))),
+        "{card}"
+    );
+    // Made from the preset alone, then the pins as usual.
+    assert!(ran.record.contains(r#"\"params\":{}"#), "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// The decision of the first card the run asked the person about with id
+/// `id`, as its record has it.
+fn decided(ran: &Ran, id: &str) -> Fallible<Value> {
+    for line in ran.record.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        for request in row["requests"].as_array().into_iter().flatten() {
+            if request["decide"]["decision"]["id"] == id {
+                return Ok(request["decide"]["decision"].clone());
+            }
+        }
+    }
+    Err(format!("no card for {id}").into())
+}
