@@ -246,12 +246,6 @@ pub enum InputType {
     Url,
     /// Pages such as `"1-5, 31, 32"`.
     PageRanges,
-    /// A project of another tool the person dropped or picked: a file whose
-    /// extension is one of `accept` (`kicad_pro`), or a folder holding one,
-    /// as a list of that one path (the shape a file input's card gives).
-    /// The host attaches it to the run's session and gives the plugin its
-    /// title, never its path.
-    Project,
 }
 
 impl InputType {
@@ -267,7 +261,6 @@ impl InputType {
             Self::Files => "files",
             Self::Url => "url",
             Self::PageRanges => "page_ranges",
-            Self::Project => "project",
         }
     }
 
@@ -311,9 +304,15 @@ pub struct Input {
     /// Text: several lines.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
-    /// Files: the media types taken.
+    /// Files: the media types taken; for a project, the file extensions.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accept: Vec<String>,
+    /// Files: one project of another tool the person dropped or picked, a
+    /// file whose extension is one of `accept` (`kicad_pro`) or a folder
+    /// holding one. The host attaches it to the run's session and gives the
+    /// plugin its title, never its path.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub project: bool,
     /// Enum: the options.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<ChoiceOption>,
@@ -1359,12 +1358,8 @@ impl Input {
         };
         use InputType as T;
         only("multiline", self.multiline, &[T::Text], out);
-        only(
-            "accept",
-            !self.accept.is_empty(),
-            &[T::Files, T::Project],
-            out,
-        );
+        only("project", self.project, &[T::Files], out);
+        only("accept", !self.accept.is_empty(), &[T::Files], out);
         only("options", !self.options.is_empty(), &[T::Enum], out);
         only("multiple", self.multiple, &[T::Enum, T::EnumFrom], out);
         only("from", self.from.is_some(), &[T::EnumFrom], out);
@@ -1432,30 +1427,34 @@ impl Input {
                         format!("files: min ≤ max, max from 1 to {MAX_FILES}"),
                     ));
                 }
-                if self.accept.is_empty() {
+                if self.project && max != 1 {
+                    out.push(problem(
+                        format!("{at}/max"),
+                        "a project input takes one project",
+                    ));
+                }
+                if self.accept.is_empty() && !self.project {
                     out.push(problem(
                         format!("{at}/accept"),
                         "name the media types taken",
                     ));
                 }
                 for (k, media) in self.accept.iter().enumerate() {
-                    if !valid_media_type(media) {
+                    if !self.project && !valid_media_type(media) {
                         out.push(problem(
                             format!("{at}/accept/{k}"),
                             format!("{media:?} is not a media type such as application/pdf"),
                         ));
                     }
                 }
-            }
-            T::Project => {
-                if self.accept.is_empty() {
+                if self.project && self.accept.is_empty() {
                     out.push(problem(
                         format!("{at}/accept"),
                         "name the file extensions taken, such as kicad_pro",
                     ));
                 }
                 for (k, extension) in self.accept.iter().enumerate() {
-                    if !valid_extension(extension) {
+                    if self.project && !valid_extension(extension) {
                         out.push(problem(
                             format!("{at}/accept/{k}"),
                             format!("{extension:?}: an extension of 1–16 characters a–z, 0–9 or '_', without its dot"),
@@ -1584,10 +1583,7 @@ impl Input {
                 }
                 Ok(())
             }
-            T::Project => match value.as_array().map(Vec::as_slice) {
-                Some([path]) if path.as_str().is_some_and(|p| !p.is_empty()) => Ok(()),
-                _ => Err("give the project's path, as a list of one path".into()),
-            },
+
             T::Url => {
                 let url = value.as_str().ok_or("give a URL as text")?;
                 if !url.starts_with("https://") || url.len() > 2048 {

@@ -20,7 +20,8 @@
   "reach": {"project": "read", "kicad": "ask", "library": "edit", "generators": "read", "assist": "read"},
   "inputs": {
     "project": {
-      "type": "project",
+      "type": "files",
+      "project": true,
       "title": "KiCad project",
       "help": "The project file (.kicad_pro) or the folder that holds it",
       "accept": ["kicad_pro"]

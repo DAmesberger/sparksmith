@@ -583,7 +583,7 @@ pub fn run_corpus(
         .workflow
         .inputs
         .iter()
-        .filter(|(_, input)| input.ty == InputType::Files)
+        .filter(|(_, input)| input.ty == InputType::Files && !input.project)
         .map(|(name, _)| name.as_str())
         .collect();
     let mut scores = Vec::new();
