@@ -396,6 +396,9 @@ fn the_reads_kept_are_the_ones_that_answer_from_the_session() {
         [
             "kicad.read",
             "library.value_on_page",
+            "library.compare_pins",
+            "library.explain_rules",
+            "library.rule_sweep",
             "kicad.compare_copper",
             "assist.document_text",
             "assist.document_page",

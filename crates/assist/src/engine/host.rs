@@ -310,6 +310,11 @@ impl AppHost<'_> {
         let estimate = run::first_estimate(&self.system, &self.specs, 0)
             .saturating_add(crate::usage::estimated_tokens(chars.sum::<usize>() as u64));
         for _ in 0..ask.samples {
+            let before = (
+                self.tally.requests,
+                self.tally.usage.input_tokens,
+                self.tally.usage.output_tokens,
+            );
             let open = OpenStep {
                 step: ask.prompt.to_owned(),
                 output: output.clone(),
@@ -386,6 +391,11 @@ impl AppHost<'_> {
             self.pages = context.pages.take();
             desk::with(self.desk, |session| {
                 session.open_step(None);
+            });
+            answered.samples.push(Usage {
+                requests: self.tally.requests.saturating_sub(before.0),
+                input_tokens: self.tally.usage.input_tokens.saturating_sub(before.1),
+                output_tokens: self.tally.usage.output_tokens.saturating_sub(before.2),
             });
             match finished {
                 Some(Finished::Step(answer)) => answered.answers.push(answer),

@@ -1,6 +1,6 @@
 {
   "exr6.pdf": [
-    "EXR-6 LOW DROPOUT REGULATOR\nPIN CONFIGURATION AND FUNCTIONS\nPIN 1 IN Input supply. Bypass to ground with a 1 uF capacitor.\nPIN 2 GND Ground.\nPIN 3 EN Enable. Drive high to turn the regulator on.\nPIN 4 NC Not connected inside. Leave open or tie to ground.\nPIN 5 OUT Regulated output. Bypass to ground with a 1 uF capacitor.\nPIN 6 FB Feedback input of the error amplifier.\nTHE ENABLE PIN HAS NO PULL-UP INSIDE THE PART.",
+    "EXR-6 LOW DROPOUT REGULATOR\nPIN CONFIGURATION AND FUNCTIONS\nPIN 1 IN P Input supply. Bypass to ground with a 1 uF capacitor.\nPIN 2 GND P Ground.\nPIN 3 EN I Enable. Drive high to turn the regulator on.\nPIN 4 NC - Not connected inside. Leave open or tie to ground.\nPIN 5 OUT O Regulated output. Bypass to ground with a 1 uF capacitor.\nPIN 6 FB I Feedback input of the error amplifier.\nTHE ENABLE PIN HAS NO PULL-UP INSIDE THE PART.",
     "",
     ""
   ]

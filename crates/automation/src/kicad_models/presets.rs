@@ -129,6 +129,50 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+/// The names a package code the caller gave stands for, plain
+/// ([`plain`]): the code as a whole, the code without what is in brackets,
+/// and each bracketed vendor code (`SOT-23 (DBV)` is `SOT23DBV`, `SOT23`
+/// and `DBV`); with a terminal count, each also with the count run on as a
+/// family's pin-count suffix (`SOT23` with 5 terminals is also `SOT235`).
+/// Names shorter than three characters are left out.
+fn code_names(package: &str, terminals: Option<usize>) -> Vec<String> {
+    let mut outer = String::new();
+    let mut inner: Vec<String> = Vec::new();
+    let mut depth = 0usize;
+    for c in package.chars() {
+        match c {
+            '(' | '[' => {
+                depth += 1;
+                inner.push(String::new());
+            }
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth > 0 => {
+                if let Some(last) = inner.last_mut() {
+                    last.push(c);
+                }
+            }
+            c => outer.push(c),
+        }
+    }
+    let mut names: Vec<String> = std::iter::once(package.to_owned())
+        .chain(std::iter::once(outer))
+        .chain(inner)
+        .map(|n| plain(&n))
+        .filter(|n| n.len() >= 3)
+        .collect();
+    if let Some(n) = terminals {
+        let suffixed: Vec<String> = names
+            .iter()
+            .filter(|name| !name.ends_with(&n.to_string()))
+            .map(|name| format!("{name}{n}"))
+            .collect();
+        names.extend(suffixed);
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// The polarity of each of a generation's pads, by label, when the part
 /// names its terminals `+` and `−` (or anode and cathode).
 fn polarities(generation: &v1::Generation) -> BTreeMap<String, Polarity> {
@@ -476,16 +520,32 @@ impl Presets {
             return Ok((Vec::new(), chosen));
         };
         let imported = ask.pads.map(|p| Lands::new(p, Polarity::of));
+        // A code names a preset when one of its names is in the preset's
+        // name or aliases. A code that names no preset at all decides
+        // nothing: the terminals, the pitch and the lands then do.
+        let asked = ask.package.map(|p| code_names(p, ask.terminals));
+        let named = |candidate: &Candidate| {
+            asked.as_ref().is_some_and(|asked| {
+                asked.iter().any(|a| {
+                    plain(&candidate.name).contains(a.as_str())
+                        || candidate.names.iter().any(|n| n.contains(a.as_str()))
+                })
+            })
+        };
+        let code_decides = candidates.iter().any(named);
         let mut out = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             super::check_cancelled()?;
             let mut fits = true;
             let mut why = Vec::new();
             if let Some(package) = ask.package {
-                let asked = plain(package);
-                let named = plain(&candidate.name).contains(&asked)
-                    || candidate.names.iter().any(|n| n.contains(&asked));
-                if !named {
+                if !code_decides {
+                    why.push(format!(
+                        "no preset is named {package}, so it decides nothing"
+                    ));
+                } else if named(candidate) {
+                    why.push(format!("named {package}"));
+                } else {
                     fits = false;
                     why.push(format!("not named {package}"));
                 }
@@ -550,6 +610,27 @@ impl Presets {
                 why: why.join("; "),
             });
         }
+        // Without lands, what is asked chooses only when exactly one preset
+        // fits it; several are never picked between silently.
+        let chosen = match (ask.pads, &chosen) {
+            (None, Err(_)) if ask.package.is_some() || ask.terminals.is_some() => {
+                let fitting: Vec<&Assessed> = out.iter().filter(|a| a.fits).collect();
+                match fitting.as_slice() {
+                    [one] => Ok(one.name.clone()),
+                    [] => Err("no preset fits what is asked".to_owned()),
+                    several => Err(format!(
+                        "{} presets fit what is asked ({}); choose one",
+                        several.len(),
+                        several
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+            _ => chosen,
+        };
         Ok((out, chosen))
     }
 
@@ -1892,5 +1973,22 @@ mod tests {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod code_name_tests {
+    use super::code_names;
+
+    #[test]
+    fn a_code_stands_for_its_parts_and_its_family_with_the_pin_count() {
+        let names = code_names("SOT-23 (DBV)", Some(5));
+        for expected in ["SOT23DBV", "SOT23", "DBV", "SOT235"] {
+            assert!(names.iter().any(|n| n == expected), "{expected}: {names:?}");
+        }
+        // A suffix already there is not doubled; short names are left out.
+        let names = code_names("SOT-23-5", Some(5));
+        assert_eq!(names, ["SOT235"]);
+        assert!(code_names("(A)", None).is_empty());
     }
 }

@@ -7333,6 +7333,7 @@ name = "sparksmith"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "block2 0.6.2",
  "eframe",
  "egui",
@@ -7348,7 +7349,6 @@ dependencies = [
  "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
- "spade",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",
@@ -7816,6 +7816,7 @@ dependencies = [
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
+ "spade",
  "sparksmith-core",
  "sparksmith-items",
  "tempfile",

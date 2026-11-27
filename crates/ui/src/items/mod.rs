@@ -20,18 +20,23 @@
 //! The components this app draws are [`DRAWN`]; a layout naming another
 //! (one the contract knows but this app does not draw yet) is refused by
 //! name before anything is shown ([`supported`]).
+mod canvas;
+mod chart;
 mod containers;
 mod diff;
+mod drawing;
 mod fields;
+mod image;
 mod options;
 mod pinmap;
 mod preview2d;
+mod preview3d;
 mod run;
 mod table;
 
 use egui::{RichText, Ui};
 use serde_json::Value;
-pub use sparksmith_items::{Action, ItemAnswer, ItemLayout, Part};
+pub use sparksmith_items::{Action, ItemAnswer, ItemLayout, Part, Phase, Pointer};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// How an item takes its answer.
@@ -96,6 +101,53 @@ pub trait Host {
     fn preview2d(&self, _painter: &egui::Painter, _rect: egui::Rect, _handles: &[(&str, Option<egui::Color32>)]) -> Option<Vec<String>> {
         None
     }
+    /// Draw the 3D model of the draft `handle` names in `size`, turning,
+    /// with the app's own part preview; its response and the part's name.
+    /// `None` when the host has no such draft.
+    fn preview3d(&self, _ui: &mut Ui, _size: egui::Vec2, _handle: &str) -> Option<(egui::Response, String)> {
+        None
+    }
+    /// The picture a handle names (an attached file, a rendering), as a
+    /// texture with its size in points and the words that name it; `None`
+    /// when the host holds no such picture. `handle` is exactly the text
+    /// at the part's `at`: one the host itself issued to the plugin (a
+    /// run's blob, `blob:41`). A document page never comes this way: the
+    /// plugin gives an evidence object, drawn through [`Host::page`].
+    fn image(&self, _ui: &Ui, _handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
+        None
+    }
+    /// Paint the design object `handle` names (a draft's footprint) in
+    /// `rect` as its editor draws it, at `view` (`None`: fitted); the view
+    /// used, what it is called and the objects drawn with their screen
+    /// boxes. `None` when the host has no such object.
+    fn canvas(&self, _painter: &egui::Painter, _rect: egui::Rect, _handle: &str, _view: Option<CanvasView>) -> Option<CanvasScene> {
+        None
+    }
+}
+
+/// Where a `canvas` looks: the design point at its centre, in nanometres,
+/// and its zoom in screen points per nanometre.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CanvasView {
+    pub centre: [f64; 2],
+    pub scale: f32,
+}
+
+/// One object a canvas drew: its id in the design (what a pick answers),
+/// the words that name it, and its box on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasObject {
+    pub id: String,
+    pub name: String,
+    pub rect: egui::Rect,
+}
+
+/// What a host drew on a canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CanvasScene {
+    pub view: CanvasView,
+    pub name: String,
+    pub objects: Vec<CanvasObject>,
 }
 
 /// How one pin of a `pinmap` is drawn.
@@ -167,13 +219,13 @@ pub struct ItemState {
     typed: BTreeMap<String, String>,
     refused: BTreeMap<String, String>,
     tables: BTreeMap<String, table::TableState>,
+    /// Each canvas's view, by its id, once the person moved it.
+    views: BTreeMap<String, CanvasView>,
     /// Whether the first field or table took the keyboard already.
     focused: bool,
 }
 
-/// The components this app draws. The rest of the contract's
-/// (`image`, `preview3d`, `canvas`, `chart`,
-/// `drawing`: slice E5) are refused by name.
+/// The components this app draws: every one of the contract's.
 pub const DRAWN: &[&str] = &[
     "stack",
     "row",
@@ -193,6 +245,11 @@ pub const DRAWN: &[&str] = &[
     "pinmap",
     "preview2d",
     "diff",
+    "preview3d",
+    "image",
+    "drawing",
+    "chart",
+    "canvas",
 ];
 
 pub use sparksmith_items::name_of;

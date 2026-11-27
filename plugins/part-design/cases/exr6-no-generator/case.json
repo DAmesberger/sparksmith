@@ -16,7 +16,7 @@
     {
       "decision": "package/generator",
       "value": "none",
-      "source": "no shipped generator makes an XQ-77 (the case is made up: its datasheet is the text in pages.json)"
+      "source": "no shipped generator makes seven leads on a 1.1 mm pitch (the case is made up: its datasheet is the text in pages.json)"
     }
   ]
 }

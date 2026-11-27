@@ -465,3 +465,43 @@ fn a_typed_path_becomes_a_chip() -> Fallible {
     assert_eq!(ax.app.assistant.composer, "read please");
     Ok(())
 }
+
+/// Esc in the card's open file list closes the list and nothing else; Esc
+/// again dismisses the card (Just chat), and the keyboard goes back to the
+/// composer, so the next keys are the person's message, not the canvas's
+/// shortcuts.
+#[test]
+fn esc_closes_the_cards_open_list_only_and_a_dismissed_card_hands_the_keyboard_to_the_composer()
+-> Fallible {
+    let mut ax = app(LARGE, Vec::new())?;
+    drop_datasheet(&mut ax)?;
+    let files = ax.find_prefix(Role::Button, "exr22.pdf · 2 pages")?.name;
+    ax.click(Role::Button, &files)?;
+    ax.settle();
+    assert!(egui::Popup::is_any_open(&ax.ctx), "the file list is open");
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!egui::Popup::is_any_open(&ax.ctx), "Esc closed the list");
+    assert!(
+        ax.has(Role::Button, "Accept and continue"),
+        "and only the list: {}",
+        ax.dump()
+    );
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!ax.has(Role::Button, "Accept and continue"), "dismissed");
+    assert_eq!(
+        ax.ctx.memory(|m| m.focused()),
+        Some(crate::assistant::Assistant::composer_id())
+    );
+    let revision = ax.app.engine.revision();
+    ax.type_text("so");
+    ax.settle();
+    assert_eq!(ax.app.assistant.composer, "so");
+    assert_eq!(
+        ax.app.engine.revision(),
+        revision,
+        "nothing reached the canvas"
+    );
+    Ok(())
+}

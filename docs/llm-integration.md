@@ -30,7 +30,7 @@ What that means in practice:
 - a `ChatBackend` seam the panel talks to, with two backends: ACP (a coding agent the user already has, on their own login, with no keys in the app) and API (OpenAI-compatible and Anthropic-compatible endpoints, including Ollama, LM Studio and OpenRouter presets);
 - a gate: every tool request runs, waits for Allow or Deny, or never runs;
 - each message's changes merge into one undo step;
-- keys come from the system keychain and are refused over plain HTTP to another computer;
+- keys come from the system keychain and are refused over plain HTTP to another computer; a model server on the local network over plain HTTP is used with no key, its connection shown as unencrypted;
 - the selection attached as context, and a note when the design changed by hand.
 
 **But it can't be used as it stands.** `mod.rs` imports `SolveApp`, the gate lists Solidcraft's command names, and the API backend starts `solidcraft-cli mcp --connect`. So the panel belongs to Solidcraft's app; only some of the modules are protocol code.
@@ -61,7 +61,7 @@ One neutral interface in `crates/assist`, with no vendor shapes above it:
   - OpenAI-compatible: Ollama, LM Studio, `llama-server`, OpenAI, OpenRouter, any URL.
   - ACP: an agent the user already has. It runs its own loop and calls our MCP server, so it sits at the run level, not the model level.
 - **Setup:** the user enters each agent's settings in Preferences (endpoint, model, key), as in Solidcraft. The app doesn't detect or suggest models.
-- **Keys:** from the system keychain, for one connection only, never in a file or log. Refused over plain HTTP to another computer.
+- **Keys:** from the system keychain, for one connection only, never in a file or log. Refused over plain HTTP to another computer. A model server on the local network over plain HTTP is used with no key (`Endpoint::is_unencrypted`), and Settings › AI says the connection is unencrypted.
 
 **Degrading openly:** a model without native PDF gets rendered pages or extracted text, and the review report says which. A model without vision gets text views only. A feature that can't work on a model says why, instead of giving a worse result silently.
 

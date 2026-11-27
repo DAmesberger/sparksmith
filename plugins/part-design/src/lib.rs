@@ -36,6 +36,8 @@
 
 extern crate alloc;
 
+mod pins;
+
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -64,6 +66,27 @@ pub const KIND_LANDS: &str = "package.lands";
 /// The item layout that shows how the made lands differ from the drawing
 /// (`data/items/lands.json`), and its two actions.
 const LANDS_LAYOUT: &str = "lands";
+/// The lengths a land pattern may state: the compared value each belongs
+/// to (as `library.compare_lands` names it), where it is in the model's
+/// answer, and its name in words.
+const STATED: [(&str, &str, &str); 6] = [
+    ("pitch", "/stated/pitch/value", "the pitch"),
+    ("row_span", "/stated/row_span/value", "the row span"),
+    ("pad", "/stated/pad/width", "a land's width"),
+    ("pad", "/stated/pad/length", "a land's length"),
+    (
+        "exposed_pad",
+        "/stated/exposed_pad/width",
+        "the exposed pad's width",
+    ),
+    (
+        "exposed_pad",
+        "/stated/exposed_pad/length",
+        "the exposed pad's length",
+    ),
+];
+/// The longest words kept around a value a page prints.
+const MAX_QUOTE: usize = 160;
 const APPLY: &str = "apply";
 const KEEP: &str = "keep";
 
@@ -104,10 +127,44 @@ struct Policies {
 struct Policy {
     #[serde(default)]
     attempts: u32,
+    #[serde(default)]
+    methods: Vec<Method>,
     /// What happens to an answer no verifier bears out: `mark`, `ask` or
     /// `block`.
     #[serde(default)]
     unverified: String,
+}
+
+/// One way a decision may be answered, as the host's policy states it.
+/// Externally tagged as the host writes it, so no untagged buffering.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(rename_all = "snake_case")]
+enum Method {
+    Rule(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Check(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Generate(sparksmith_generator_sdk::step::serde::de::IgnoredAny),
+    Model {
+        prompt: String,
+        #[serde(default)]
+        samples: u32,
+    },
+    Person,
+}
+
+/// The samples of the policy's vote on the pin rows the rules leave
+/// unsettled: its `pin-vote` model method; 0 when it has none.
+fn vote_samples(policies: &Policies) -> u32 {
+    policies
+        .decisions
+        .get(pins::KIND_PINS)
+        .into_iter()
+        .flat_map(|policy| &policy.methods)
+        .find_map(|method| match method {
+            Method::Model { prompt, samples } if prompt == pins::VOTE_PROMPT => Some(*samples),
+            _ => None,
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,8 +182,16 @@ pub enum Phase {
     Describing,
     Values,
     Making,
+    Checking,
     Comparing,
     Asking,
+    PinText,
+    Pins,
+    PinCite,
+    PinEdit,
+    PinCount,
+    PinPreview,
+    PinVote,
     Done,
     Cancelled,
     Failed,
@@ -220,6 +285,17 @@ pub struct State {
     /// the land pattern states is compared again, not made again.
     pub asked_params: String,
     pub made_params: String,
+    /// The stated lengths against their page: `found` (the page prints
+    /// each), `missing` (it does not print one), `no-text` (the page has
+    /// no text to check against), `none` (no length is stated); empty
+    /// before the check.
+    pub on_page: String,
+    /// The engine's words for each stated length the page does not print,
+    /// and for each that could not be checked.
+    pub not_printed: Vec<String>,
+    pub unchecked: Vec<String>,
+    /// By compared value: the page's words around a stated length.
+    pub printed: BTreeMap<String, String>,
     /// Whether the person is asked when the made lands differ from what
     /// the land pattern states (the values' policy: `unverified` is `ask`).
     pub ask_lands: bool,
@@ -230,6 +306,53 @@ pub struct State {
     /// or `unchecked`.
     pub lands: String,
     pub tokens: u64,
+    /// How often the model is asked for the pin table.
+    #[serde(default)]
+    pub attempts_pins: u32,
+    /// The handle of the pin table's page text.
+    #[serde(default)]
+    pub pin_text: String,
+    /// The working pinout document's handle (`assist.pinout_edit`).
+    #[serde(default)]
+    pub pin_doc: String,
+    /// The parameters of the next `assist.pinout_edit`, while it is out.
+    #[serde(default)]
+    pub pin_edit: String,
+    /// The chunk of the pin table being read, from 0.
+    #[serde(default)]
+    pub chunk: u32,
+    /// The made package's revision, which the pins are held to; 0 until made.
+    #[serde(default)]
+    pub package_id: u64,
+    #[serde(default)]
+    pub package_revision: u64,
+    /// The pins: empty, `read` or `unread`.
+    #[serde(default)]
+    pub pins: String,
+    /// What the run says of the package, kept for its end.
+    #[serde(default)]
+    pub made_summary: String,
+    /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
+    #[serde(default)]
+    pub type_map: BTreeMap<String, Vec<String>>,
+    /// The rows of the chunk being checked against its page.
+    #[serde(default)]
+    pub chunk_rows: Vec<pins::Seen>,
+    /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
+    #[serde(default)]
+    pub role_kinds: BTreeMap<String, pins::RoleKind>,
+    /// The made component's draft, which the pins are imported onto.
+    #[serde(default)]
+    pub component_draft: u64,
+    /// Rows the rules could not settle, for the vote.
+    #[serde(default)]
+    pub doubt: Vec<pins::Seen>,
+    /// How many samples vote on them (the policy's `pin-vote` method).
+    #[serde(default)]
+    pub vote_samples: u32,
+    /// Rows the vote did not settle, for the person.
+    #[serde(default)]
+    pub split: Vec<pins::Seen>,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -537,6 +660,54 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        "stated" => Request::Data {
+            id: entry.id,
+            file: state.values.clone(),
+            want: vec!["/stated".into()],
+        },
+        "printed" => {
+            // One stated length against the page it is read off.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct OnPage<'a> {
+                document: &'a str,
+                page: u32,
+                unit: &'a str,
+                value: Held<'a>,
+            }
+            let at = STATED
+                .get(entry.sheet as usize)
+                .map_or("", |stated| stated.1);
+            call(
+                "library.value_on_page",
+                json(&OnPage {
+                    document: &state.pages.document,
+                    page: stated_page(&state.pages),
+                    unit: "mm",
+                    value: Held {
+                        handle: &state.values,
+                        at,
+                    },
+                }),
+                &[
+                    "/found",
+                    "/page_text",
+                    "/words",
+                    "/matches/*/words",
+                    "/elsewhere",
+                ],
+            )
+        }
+        what if what.starts_with("pin") => {
+            pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         "differ" => Request::Item {
             id: entry.id,
             layout: LANDS_LAYOUT.into(),
@@ -670,7 +841,11 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &'a str,
         pages: &'a Pages,
         path: &'a str,
+        /// The pins ([`State::pins`]): `read`, `unread`, or empty before.
+        pins: &'a str,
         preset: &'a str,
+        /// The stated lengths against their page ([`State::on_page`]).
+        stated: &'a str,
         terminals: u32,
     }
     json(&Shown {
@@ -679,7 +854,9 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         lands: &state.lands,
         pages: &state.pages,
         path,
+        pins: &state.pins,
         preset,
+        stated: &state.on_page,
         terminals: state.terminals,
     })
 }
@@ -730,6 +907,30 @@ fn decided(
     requests
 }
 
+/// The page the land pattern's values are read off: the land pattern's,
+/// or the drawing's where the datasheet has no land pattern page.
+fn stated_page(pages: &Pages) -> u32 {
+    if pages.land_pattern > 0 {
+        pages.land_pattern
+    } else {
+        pages.drawing
+    }
+}
+
+/// The values are read and the page has been asked about each stated
+/// length: make the part, or compare the made lands again when the
+/// generator's parameters are those the part was made with.
+fn make_or_compare(state: &mut State) -> Vec<Request> {
+    let same = state.footprint_id != 0
+        && !state.asked_params.is_empty()
+        && state.asked_params == state.made_params;
+    if same {
+        ask(state, "lands", Phase::Comparing)
+    } else {
+        ask(state, "make", Phase::Making)
+    }
+}
+
 /// The text at `at` of a column of a view, empty when the column is short.
 fn nth(list: &[String], at: usize) -> &str {
     list.get(at).map_or("", String::as_str)
@@ -772,6 +973,8 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Differ<'a> {
         decision: &'a str,
+        /// The generated footprint, drawn beside the drawing's page.
+        footprint: String,
         rows: Vec<Row<'a>>,
         source: Evidence,
         stated: &'a str,
@@ -781,13 +984,17 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
     let differing = rows.iter().filter(|row| !row.ok).count();
     let first = rows.iter().find(|row| !row.ok);
     let stated = first.map_or("", |row| row.stated);
-    let page = if state.pages.land_pattern > 0 {
-        state.pages.land_pattern
-    } else {
-        state.pages.drawing
-    };
+    let page = stated_page(&state.pages);
+    // The page's own words around the value, where the page prints it.
+    let quote = first
+        .and_then(|row| state.printed.get(row.what))
+        .map_or(stated, String::as_str);
     json(&Differ {
         decision: "package/lands",
+        footprint: format!(
+            "footprint:{}@{}",
+            state.footprint_id, state.footprint_revision
+        ),
         rows: rows
             .iter()
             .map(|row| Row {
@@ -802,7 +1009,7 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
             reference: state.pages.document.clone(),
             page,
             location: first.map_or("", |row| land_title(row.what)).into(),
-            quote: stated.into(),
+            quote: quote.into(),
         },
         stated,
         summary: format!(
@@ -853,6 +1060,16 @@ fn lands_decision(state: &State, choice: &str) -> Decision {
 /// steps).
 fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     state.lands = lands.to_string();
+    // What the page says of the stated lengths: a page without text
+    // leaves them unverified, which is not the same as wrong.
+    let (printed, on_page) = match state.on_page.as_str() {
+        "found" => (true, String::new()),
+        "none" | "" => (true, "the answer states no length".into()),
+        "missing" => (false, state.not_printed.join("; ")),
+        _ => (false, state.unchecked.join("; ")),
+    };
+    let lands_ok = ok;
+    let ok = lands_ok && printed;
     let settled = decision(
         "package/values",
         KIND_VALUES,
@@ -870,7 +1087,8 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
             ),
             vec![
                 verified("generator-accepts", true, ""),
-                verified("lands-match-drawing", ok, note),
+                verified("stated-on-page", printed, &on_page),
+                verified("lands-match-drawing", lands_ok, note),
             ],
             if ok {
                 Confidence::High
@@ -886,26 +1104,31 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     );
     let summary = if ok {
         format!(
-            "{}: the package {} was made by the generator {}, and its lands are what the drawing states. The pins come next.",
+            "{}: the package {} was made by the generator {}, and its lands are what the drawing states.",
+            state.part, state.code, state.generator
+        )
+    } else if lands_ok {
+        format!(
+            "{}: the package {} was made by the generator {}, and its lands are what was read off the drawing; the page does not bear those values out ({on_page}).",
             state.part, state.code, state.generator
         )
     } else if lands == "kept" {
         format!(
-            "{}: the package {} was made by the generator {}; its lands differ from what was read off the drawing ({note}) and were kept as generated. The pins come next.",
+            "{}: the package {} was made by the generator {}; its lands differ from what was read off the drawing ({note}) and were kept as generated.",
             state.part, state.code, state.generator
         )
     } else {
         format!(
-            "{}: the package {} was made by the generator {}; its lands are not borne out by the drawing ({note}). The pins come next.",
+            "{}: the package {} was made by the generator {}; its lands are not borne out by the drawing ({note}).",
             state.part, state.code, state.generator
         )
     };
-    let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
+    // The package stands: on to its pins.
+    state.made_summary = summary;
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
     }];
-    requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+    requests.extend(pins::start(state));
     requests
 }
 
@@ -981,6 +1204,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 footprint_revision: 0,
                 asked_params: String::new(),
                 made_params: String::new(),
+                on_page: String::new(),
+                not_printed: Vec::new(),
+                unchecked: Vec::new(),
+                printed: BTreeMap::new(),
                 ask_lands: policies
                     .decisions
                     .get(KIND_VALUES)
@@ -988,6 +1215,22 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 differ: String::new(),
                 lands: String::new(),
                 tokens: 0,
+                attempts_pins: attempts(pins::KIND_PINS),
+                pin_text: String::new(),
+                pin_doc: String::new(),
+                pin_edit: String::new(),
+                chunk: 0,
+                package_id: 0,
+                package_revision: 0,
+                pins: String::new(),
+                made_summary: String::new(),
+                type_map: BTreeMap::new(),
+                chunk_rows: Vec::new(),
+                role_kinds: BTreeMap::new(),
+                component_draft: 0,
+                doubt: Vec::new(),
+                vote_samples: vote_samples(&policies),
+                split: Vec::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1114,6 +1357,178 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         }
                     }
                 }
+                ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
+                ("pin-read", None) => {
+                    state.pin_text = handle;
+                    if state.type_map.is_empty() {
+                        ask(&mut state, "pin-map", Phase::PinText)
+                    } else {
+                        ask(&mut state, "pins", Phase::Pins)
+                    }
+                }
+                // Without its map the types settle no direction: each row
+                // stays unverified, which is not wrong.
+                ("pin-map", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Codes {
+                        #[serde(rename = "/codes", default)]
+                        codes: BTreeMap<String, Vec<String>>,
+                    }
+                    if refusal.is_none() {
+                        let read: Codes = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        state.type_map = read.codes;
+                    }
+                    ask(&mut state, "pin-roles", Phase::PinText)
+                }
+                // Without its map no role is known to carry one signal.
+                ("pin-roles", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Kinds {
+                        #[serde(rename = "/kinds", default)]
+                        kinds: BTreeMap<String, pins::RoleKind>,
+                    }
+                    if refusal.is_none() {
+                        let read: Kinds = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        state.role_kinds = read.kinds;
+                    }
+                    ask(&mut state, "pins", Phase::Pins)
+                }
+                // The made part drafted: the pins are previewed onto its
+                // component draft. Nothing new drafted means its lineages
+                // have drafts already, under the same ids.
+                ("pin-draft", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Drafted {
+                        #[serde(rename = "/outcome/ids", default)]
+                        ids: Vec<u64>,
+                    }
+                    let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
+                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                }
+                ("pin-draft", Some(refusal)) => {
+                    let why = pins::cut(format!(
+                        "the made part could not be drafted: {}",
+                        refusal.message
+                    ));
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![pins::pins_decision(&state, false, &why)],
+                    }];
+                    requests.extend(pins::finish(&mut state, "unread", &why));
+                    requests
+                }
+                ("pin-preview", Some(refusal)) => {
+                    pins::refused(&mut state, refusal.message.clone())
+                }
+                ("pin-preview", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Finding {
+                        #[serde(default)]
+                        code: String,
+                        #[serde(default)]
+                        message: String,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Found {
+                        #[serde(rename = "/findings", default)]
+                        findings: Vec<Finding>,
+                    }
+                    let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let findings: Vec<(String, String)> = found
+                        .findings
+                        .into_iter()
+                        .map(|f| (f.code, f.message))
+                        .collect();
+                    match pins::previewed(&findings) {
+                        Some(why) => pins::refused(&mut state, why),
+                        // The rows the rules left open go to the vote.
+                        None if !state.doubt.is_empty() && state.vote_samples > 0 => {
+                            ask(&mut state, "pin-vote", Phase::PinVote)
+                        }
+                        None => pins::counted(&mut state),
+                    }
+                }
+                ("pin-cite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let page: Page = match refusal {
+                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        Some(_) => Page::default(),
+                    };
+                    match pins::not_on_page(&state, &page.text) {
+                        Some(why) => pins::refused(&mut state, why),
+                        None => {
+                            let decisions = pins::row_decisions(&state);
+                            // The rows the rules leave unsettled go to the vote.
+                            for (row, made) in state.chunk_rows.clone().into_iter().zip(&decisions)
+                            {
+                                if made.status != Status::Settled {
+                                    state.doubt.push(row);
+                                }
+                            }
+                            let mut requests = vec![Request::Record { decisions }];
+                            state.chunk_rows.clear();
+                            requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
+                            requests
+                        }
+                    }
+                }
+                ("pin-edit", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows do not make a pinout: {}", refusal.message),
+                ),
+                ("pin-edit", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Edited {
+                        #[serde(rename = "/handle", default)]
+                        handle: String,
+                    }
+                    let edited: Edited = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    if !edited.handle.is_empty() {
+                        state.pin_doc = edited.handle;
+                    }
+                    state.pin_edit.clear();
+                    pins::written(&mut state)
+                }
+                ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
+                ("pin-count", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Counted {
+                        #[serde(rename = "/ok", default)]
+                        ok: bool,
+                        #[serde(rename = "/terminals", default)]
+                        terminals: u32,
+                        #[serde(rename = "/words", default)]
+                        words: Vec<String>,
+                    }
+                    let counted: Counted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    if counted.ok {
+                        // The package's own count, where the model gave none.
+                        if state.terminals == 0 {
+                            state.terminals = counted.terminals;
+                        }
+                        ask(&mut state, "pin-draft", Phase::PinPreview)
+                    } else {
+                        pins::refused(
+                            &mut state,
+                            format!(
+                                "The rows do not number the package's terminals: {}",
+                                counted.words.join(" ")
+                            ),
+                        )
+                    }
+                }
                 ("make", Some(refusal)) => {
                     // The generator's own words go back to the model.
                     let limit = state.attempts_values;
@@ -1149,13 +1564,161 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         None if !cut => codec::hex(&codec::sha256(view.as_bytes())),
                         _ => String::new(),
                     };
-                    let same = state.footprint_id != 0
-                        && !state.asked_params.is_empty()
-                        && state.asked_params == state.made_params;
-                    if same {
-                        ask(&mut state, "lands", Phase::Comparing)
+                    ask(&mut state, "stated", Phase::Checking)
+                }
+                ("stated", refusal) => {
+                    // Which lengths the answer states: each is held to
+                    // the page it was read off, a group of calls at once.
+                    use sparksmith_generator_sdk::step::serde::de::IgnoredAny;
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct One {
+                        #[serde(default)]
+                        value: Option<IgnoredAny>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Size {
+                        #[serde(default)]
+                        width: Option<IgnoredAny>,
+                        #[serde(default)]
+                        length: Option<IgnoredAny>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Stated {
+                        #[serde(default)]
+                        pitch: Option<One>,
+                        #[serde(default)]
+                        row_span: Option<One>,
+                        #[serde(default)]
+                        pad: Option<Size>,
+                        #[serde(default)]
+                        exposed_pad: Option<Size>,
+                    }
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct View {
+                        #[serde(rename = "/stated", default)]
+                        stated: Option<Stated>,
+                    }
+                    let stated = match refusal {
+                        None => codec::read::<View>(view.as_bytes(), limit)
+                            .unwrap_or_default()
+                            .stated
+                            .unwrap_or_default(),
+                        Some(_) => Stated::default(),
+                    };
+                    let size = |size: &Option<Size>| {
+                        size.as_ref().map_or((false, false), |size| {
+                            (size.width.is_some(), size.length.is_some())
+                        })
+                    };
+                    let one =
+                        |one: &Option<One>| one.as_ref().is_some_and(|one| one.value.is_some());
+                    let (pad, exposed) = (size(&stated.pad), size(&stated.exposed_pad));
+                    // In the order of [`STATED`].
+                    let given = [
+                        one(&stated.pitch),
+                        one(&stated.row_span),
+                        pad.0,
+                        pad.1,
+                        exposed.0,
+                        exposed.1,
+                    ];
+                    state.on_page.clear();
+                    state.not_printed.clear();
+                    state.unchecked.clear();
+                    state.printed.clear();
+                    state.phase = Phase::Checking;
+                    let mut requests = Vec::new();
+                    for (at, given) in given.iter().enumerate() {
+                        if *given {
+                            let entry = open(&mut state, "printed", u32::try_from(at).unwrap_or(0));
+                            requests.push(request_for(&state, &entry));
+                        }
+                    }
+                    if requests.is_empty() {
+                        state.on_page = "none".into();
+                        make_or_compare(&mut state)
                     } else {
-                        ask(&mut state, "make", Phase::Making)
+                        requests
+                    }
+                }
+                ("printed", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct OnPage {
+                        #[serde(rename = "/found", default)]
+                        found: bool,
+                        #[serde(rename = "/page_text", default)]
+                        page_text: String,
+                        #[serde(rename = "/words", default)]
+                        words: String,
+                        #[serde(rename = "/matches/*/words", default)]
+                        around: Vec<String>,
+                        #[serde(rename = "/elsewhere", default)]
+                        elsewhere: Vec<u32>,
+                    }
+                    let (what, _, name) = STATED
+                        .get(entry.sheet as usize)
+                        .copied()
+                        .unwrap_or_default();
+                    match refusal {
+                        // The engine could not take the value as a number.
+                        Some(refusal) => {
+                            state.unchecked.push(format!("{name}: {}", refusal.message))
+                        }
+                        None => {
+                            let on: OnPage =
+                                codec::read(view.as_bytes(), limit).unwrap_or_default();
+                            // The drawing's page counts too where the land
+                            // pattern has a page of its own.
+                            let other = on.elsewhere.contains(&state.pages.drawing);
+                            if on.found || other {
+                                if let Some(words) = on.around.first() {
+                                    let mut words = words.clone();
+                                    if words.len() > MAX_QUOTE {
+                                        let mut end = MAX_QUOTE;
+                                        while !words.is_char_boundary(end) {
+                                            end -= 1;
+                                        }
+                                        words.truncate(end);
+                                    }
+                                    state.printed.entry(what.to_string()).or_insert(words);
+                                }
+                            } else if on.page_text == "text" {
+                                state.not_printed.push(format!("{name}: {}", on.words));
+                            } else {
+                                state.unchecked.push(format!("{name}: {}", on.words));
+                            }
+                        }
+                    }
+                    if state.open.iter().any(|o| o.what == "printed") {
+                        Vec::new()
+                    } else if !state.not_printed.is_empty() {
+                        state.on_page = "missing".into();
+                        let told = state.not_printed.join("; ");
+                        if state.attempt < state.attempts_values {
+                            // The model read a value the page does not
+                            // print: it reads again, with the page's say.
+                            state.attempt += 1;
+                            state.note = format!(
+                                "What you gave as stated by the land pattern is not printed on page {} ({told}). Read the values off the land pattern again, as printed.",
+                                stated_page(&state.pages)
+                            );
+                            ask(&mut state, "values", Phase::Values)
+                        } else {
+                            make_or_compare(&mut state)
+                        }
+                    } else {
+                        state.on_page = if state.unchecked.is_empty() {
+                            "found"
+                        } else {
+                            "no-text"
+                        }
+                        .into();
+                        make_or_compare(&mut state)
                     }
                 }
                 (what, Some(refusal)) => {
@@ -1345,6 +1908,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     let report: Report = codec::read(view.as_bytes(), limit).unwrap_or_default();
                     state.root_id = report.root.id;
                     state.root_revision = report.root.revision;
+                    if let Some(package) =
+                        report.revisions.iter().find(|made| made.kind == "package")
+                    {
+                        state.package_id = package.id;
+                        state.package_revision = package.revision;
+                    }
                     match report
                         .revisions
                         .iter()
@@ -1437,6 +2006,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 handles,
                 refusals,
                 usage,
+                samples,
             },
         ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
@@ -1468,8 +2038,16 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     match found {
                         None => refused(&mut state, "pages", Phase::Pages, limit, said),
                         Some(found) => {
+                            // One document given: it is the one, whatever title
+                            // the model wrote (a local model gave the datasheet's
+                            // heading three times over). The pages are still held
+                            // to its page count.
+                            let document = match state.sheets.as_slice() {
+                                [only] => only.title.clone(),
+                                _ => found.document,
+                            };
                             let pages = Pages {
-                                document: found.document,
+                                document,
                                 pin_table: found.pin_table,
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
@@ -1485,8 +2063,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             let within = |page: u32| count.is_some_and(|count| page <= count);
                             let problem = match count {
                                 None => Some(format!(
-                                    "\"{}\" is not one of the documents given.",
-                                    pages.document
+                                    "\"{}\" is not one of the documents given; answer with one of their titles exactly: {}.",
+                                    pages.document,
+                                    state
+                                        .sheets
+                                        .iter()
+                                        .map(|sheet| sheet.title.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 )),
                                 Some(count) => [
                                     ("pin_table", pages.pin_table, true),
@@ -1563,6 +2147,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
                 }
+                "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
+                "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                    Some(text) => match pins::edit_params(&state, text) {
+                        Ok((params, seen)) => {
+                            state.pin_edit = params;
+                            state.chunk_rows = seen;
+                            ask(&mut state, "pin-cite", Phase::PinCite)
+                        }
+                        Err(why) => pins::refused(&mut state, why),
+                    },
+                    // An answer too long to read here: fewer rows a chunk
+                    // is the harness's to set; the model is told.
+                    None if !handles.is_empty() => pins::refused(
+                        &mut state,
+                        "The answer is too long to read; give the rows in fewer words.".into(),
+                    ),
+                    None => pins::refused(&mut state, said),
+                },
                 "values" => {
                     let limit = state.attempts_values;
                     match handles.first() {

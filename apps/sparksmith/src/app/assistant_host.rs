@@ -229,7 +229,7 @@ impl App {
         let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
         let key = if endpoint.check_key_allowed().is_ok() && keyring.has(&endpoint) {
             KeySource::Keychain
-        } else if endpoint.is_loopback() {
+        } else if endpoint.is_loopback() || endpoint.is_unencrypted() {
             KeySource::None
         } else {
             match profile.provider {

@@ -48,6 +48,7 @@ fn rows(answered: bool) -> Vec<StepRow> {
                 handles: Vec::new(),
                 refusals: Vec::new(),
                 usage: Usage::default(),
+                samples: Vec::new(),
             },
             vec![Request::Item {
                 id: 2,
@@ -122,7 +123,9 @@ fn a_finished_run_draws_again_from_its_folder_alone() -> Fallible {
     let dir = tempfile::tempdir()?;
     std::fs::write(
         dir.path().join(ITEMS_FILE),
-        json!({"title": "Part design", "layouts": {"review": REVIEW}}).to_string(),
+        json!({"title": "Part design", "layouts": {"review": REVIEW},
+            "warning": "Not tuned for your model; it runs on the harness made for Baseline"})
+        .to_string(),
     )?;
     let mut record = String::new();
     for row in rows(false) {
@@ -140,6 +143,12 @@ fn a_finished_run_draws_again_from_its_folder_alone() -> Fallible {
     )?;
     let block = RunBlock::from_folder(dir.path())?;
     assert_eq!(block.title, "Part design");
+    assert!(
+        block
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("Not tuned"))
+    );
     assert!(!block.live);
     assert_eq!(block.line(), "stopped at the pins");
     assert_eq!(block.item_ids(), vec![2]);
@@ -389,5 +398,88 @@ fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
         "the page instead of the quoted words: {texts:?}"
     );
     screen.picture("run-block-excerpt-page", &out, 1.0)?;
+    Ok(())
+}
+
+/// An `image` part shows the picture the run holds under its blob handle,
+/// read from the kept run alone; a handle the run does not hold, or one
+/// that is no picture, shows none.
+#[test]
+fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
+    use crate::kit::text::tests::Screen;
+    use base64::Engine as _;
+    let dir = tempfile::tempdir()?;
+    // A 4×2 picture, as assist.document_page replies.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let blob = json!({"text": "Page 31 of exr6.pdf, rendered", "media_type": "image/png",
+        "data": base64::engine::general_purpose::STANDARD.encode(&png)});
+    std::fs::write(
+        dir.path().join(RUN_FILE),
+        json!({"on": {}, "run": {"blobs": {"next": 2,
+            "held": {"blob:1": blob, "blob:2": {"text": "not a picture"}}}}})
+        .to_string(),
+    )?;
+    let layout = r#"{"format": 1, "name": "drawing", "title": "Drawing",
+        "parts": [{"part": "image", "at": "/picture"}]}"#;
+    std::fs::write(
+        dir.path().join(ITEMS_FILE),
+        json!({"title": "Part design", "layouts": {"drawing": layout}}).to_string(),
+    )?;
+    let item = |id: u32, handle: &str| Request::Item {
+        id,
+        layout: "drawing".into(),
+        data: json!({"picture": handle}).to_string(),
+        waits: Waits::No,
+        place: "chat".into(),
+    };
+    let rows = [row(
+        1,
+        Event::Resume,
+        vec![item(1, "blob:1"), item(2, "blob:2"), item(3, "draft:9")],
+    )];
+    let mut record = String::new();
+    for row in &rows {
+        record.push_str(&serde_json::to_string(row)?);
+        record.push('\n');
+    }
+    std::fs::write(dir.path().join(RECORD_FILE), record)?;
+
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(RunBlock::from_folder(dir.path())?);
+    if let Some(block) = blocks.get_mut(key) {
+        block.folded = Some(false);
+    }
+    let screen = Screen::new(egui::vec2(900.0, 900.0));
+    let engine = sparksmith_core::Engine::default();
+    let ready = |blocks: &RunBlocks| blocks.get(key).map_or(0, |b| b.pages.pictures_ready());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ready(&blocks) == 0 && std::time::Instant::now() < deadline {
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Some frames more: the two that hold no picture are settled too.
+    for _ in 0..5 {
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(ready(&blocks), 1, "only blob:1 is a picture");
+    let block = blocks.get(key).ok_or("the block")?;
+    let probe = egui::Context::default();
+    let mut named = None;
+    let _ = probe.run_ui(egui::RawInput::default(), |ui| {
+        named = block
+            .pages
+            .image(ui, "blob:1")
+            .map(|(_, size, name)| (size, name));
+        assert!(
+            block.pages.image(ui, "draft:9").is_none(),
+            "a draft is no blob"
+        );
+    });
+    let (size, name) = named.ok_or("the picture")?;
+    assert_eq!(size, egui::vec2(4.0, 2.0));
+    assert_eq!(name, "Page 31 of exr6.pdf, rendered");
     Ok(())
 }

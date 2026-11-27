@@ -17,16 +17,21 @@ use std::path::Path;
 
 /// A three-page datasheet: the pin table, the drawing with the package's
 /// code and its land pattern, the ordering table (as the plugin's own tests
-/// write it).
+/// write it). The drawing prints a lead width of 0.5 mm, so
+/// the model's wrong pitch (it reads that width) stands on its page and
+/// only the made lands give it away.
 fn datasheet(dir: &Path) -> Fallible<std::path::PathBuf> {
     let path = dir.join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     std::fs::write(
         &path,
         sparksmith_assist::fixtures::text_pdf(&[
-            &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
             &words(
-                "PACKAGE OUTLINE SOT-23 6 LEADS 0.95 MM PITCH",
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(
@@ -61,9 +66,22 @@ fn started() -> Fallible<Ax> {
                 "package",
                 json!({"code": "SOT-23", "terminals": 0, "pitch": "0.95mm"}),
             ),
-            // A wrong pitch off the land pattern, then the right one.
+            // A wrong pitch off the land pattern (the lead width the page
+            // prints), then the right one.
             values(0.5),
             values(0.95),
+            // The pin table, read right.
+            answer(
+                "pin-table",
+                json!({"pins": [
+                    {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+                    {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                    {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+                    {"number": "4", "name": "NC", "type": "-", "functions": []},
+                    {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+                    {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
+                    "peripherals": []}),
+            ),
             text("The package is made."),
         ],
     )?;
@@ -86,6 +104,9 @@ fn started() -> Fallible<Ax> {
     ax.app.start_run(&ctx, "part-design", inputs);
     Ok(ax)
 }
+
+/// What the block says of a run on the plugin's fallback harness.
+const NOT_TUNED: &str = "Not tuned for your model; it runs on the harness made for Baseline";
 
 fn block(ax: &Ax) -> Option<&RunBlock> {
     ax.app
@@ -125,6 +146,9 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         "several presets: {}",
         ax.dump()
     );
+    // No harness of the plugin lists the scripted model: it runs on the
+    // baseline, and the block says so.
+    assert!(ax.has(Role::Label, NOT_TUNED), "{}", ax.dump());
     pictures(&mut ax, "m1-generator-choice")?;
     ax.button("Choose")?;
 
@@ -139,6 +163,13 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         ax.dump()
     );
     assert!(ax.has(Role::Button, "Keep the generated lands"));
+    // The generated footprint is drawn beside the drawing's page, by its
+    // published revision: nothing is drafted yet.
+    assert!(
+        !ax.all_prefix(Role::Image, "Preview of ").is_empty(),
+        "{}",
+        ax.dump()
+    );
     for shown in ["Pitch", "0.5 mm", "0.95 mm"] {
         assert!(
             ax.texts.iter().any(|t| t.contains(shown)),
@@ -164,6 +195,7 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         .unwrap_or_default()
         .to_owned();
     assert!(!summary.is_empty(), "{}", ax.dump());
+    assert!(summary.contains("6 pins are read"), "{summary}");
     assert!(
         !ax.all_prefix(Role::DisclosureTriangle, &format!("{summary}: "))
             .is_empty(),
@@ -174,6 +206,13 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
     // One component made, its lands what the drawing states.
     let library = &ax.app.engine.project().library;
     assert!(!library.components.is_empty(), "the part was made");
+    // Folded, the block still says so, and so does the model's note.
+    assert!(ax.has(Role::Label, NOT_TUNED), "{}", ax.dump());
+    assert!(
+        ax.app.assistant.notes.iter().any(|n| n.contains(NOT_TUNED)),
+        "{:?}",
+        ax.app.assistant.notes
+    );
     pictures(&mut ax, "m1-done")?;
     Ok(())
 }

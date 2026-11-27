@@ -11,7 +11,7 @@ The contract of the [design](design/decision-engine.md) (slice E0), with the hos
 | Harness | A folder of data under `harnesses/`, tuned for the models its `harness.json` lists: prompts, policies, schemas, examples, tool selection, loop settings, and the measured results |
 | Step | One call of the module: `step(state, event) → (state, requests)` |
 | State | The plugin's own canonical JSON text, opaque to the host, at most 24 KiB. It holds what is open, never content or settled decisions |
-| Handle | Text the host issues for something it keeps: a call's reply, a model answer, a document page, a draft (`blob:17`, `draft:26`). Opaque to the plugin |
+| Handle | Text naming something the host keeps: a call's reply, a model answer, a document page (`blob:17`), issued by the host and opaque to the plugin; or a draft (`draft:26`) or a published footprint revision (`footprint:31@1`, from the ids a generator's report gives), which the app's views draw |
 | View | The parts of a reply a request asked to see, as canonical JSON text |
 | Decision | A question, candidates with evidence, and its answer once it has one |
 | Ledger | The run's decisions, kept by the host; the plugin appends with `record` |
@@ -63,7 +63,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 |---|---|
 | `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
 | `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads; a `*` segment of a pointer reads every element of a list, so `/rows/*/name` is the list of the rows' names), `cut`, `revision?`, `refusal? {code, message}` |
-| `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage` |
+| `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage`, and `samples`: each sample's usage in the order asked, so a vote's cost is known per sample |
 | `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
 | `input` | To an item that stays `open`: one thing the person did in it. `action` (an action's id, or the id of the part that changed), `values` (text: an `ItemAnswer` holding that one change) |
 | `signal` | To `listen`: `name`, `values` (text) |

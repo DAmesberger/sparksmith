@@ -165,6 +165,12 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         assert!(ax.has(Role::DisclosureTriangle, "project.bom: done"));
         assert!(ax.has(Role::Button, "Stop Step fixture"));
         assert!(ax.has(Role::Button, "Choose"));
+        // A harness lists the model: no word of tuning.
+        assert!(ax.all_prefix(Role::Label, "Not tuned").is_empty());
+        // The chat's meter (drawn while the chat runs) counts the run's model
+        // request: the scripted reply's 2,000 prompt and 300 output tokens.
+        let usage = &ax.app.assistant.conversation.usage;
+        assert_eq!((usage.requests, usage.tokens), (1, 2_300), "{usage:?}");
 
         // Larger: the same item over the canvas; the chat says where it is.
         ax.button(&format!("Open {QUESTION} larger"))?;
@@ -227,6 +233,9 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         );
         assert_eq!(ax.app.engine.project().name, name, "the rename undone");
         assert!(!ax.has(Role::Button, "Undo run"));
+        // The run's model use counts in the conversation's.
+        let spent = &ax.app.assistant.conversation.spent;
+        assert_eq!((spent.input_tokens, spent.output_tokens), (2_000, 300));
         // The model is told the run ended, with its summary.
         assert!(
             ax.app.assistant.notes.iter().any(|n| n.contains(&summary)),

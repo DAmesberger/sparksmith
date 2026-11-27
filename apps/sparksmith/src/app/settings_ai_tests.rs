@@ -805,3 +805,46 @@ fn after_a_keychain_refusal_save_retries_the_saved_connection() -> Fallible {
     );
     Ok(())
 }
+
+/// A model server on another computer of the local network, over plain
+/// HTTP (an LLM server on a workstation): Connection asks for no key, says
+/// the connection is unencrypted, tests and saves it, and the chat is
+/// ready without a key. A key for it is still refused
+/// (`a_key_for_plain_http_to_another_computer_is_refused_and_never_kept`).
+#[test]
+fn a_server_on_the_local_network_over_plain_http_takes_no_key_and_says_it_is_unencrypted()
+-> Fallible {
+    test_keyring::KEYS.with(|k| k.borrow_mut().clear());
+    let mut ax = settings_at(LARGE)?;
+    let shipped = Shipped::locate()?;
+    let index = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.endpoint().is_ok_and(|e| e.is_loopback()))
+        .ok_or("a local choice")?;
+    let keyring = ax.app.settings_window.ai.keyring();
+    let state = page(&mut ax)?;
+    let settings = state.settings.clone()?;
+    let mut quick = Quick::open(Choice::Model(index), state, &settings, &shipped, keyring);
+    quick.draft.base_url = "http://192.168.1.20:8000/v1".into();
+    quick.draft.model = "m".into();
+    state.quick = Some(quick);
+    ax.settle();
+    assert!(!ax.has(Role::PasswordInput, "API key"), "{}", ax.dump());
+    assert!(ax.texts.iter().any(|t| t == UNENCRYPTED), "{:?}", ax.texts);
+    let test = scroll_to(&mut ax, Role::Button, "Test connection")?;
+    assert!(!test.disabled, "Test needs no key here");
+    press(&mut ax, "Save")?;
+    ax.settle();
+    let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
+    assert_eq!(
+        saved.run_endpoint().map(|e| e.base_url.as_str()),
+        Some("http://192.168.1.20:8000/v1")
+    );
+    assert_eq!(readiness(&saved, test_keyring::MEMORY), Ok(()));
+    assert!(
+        test_keyring::KEYS.with(|k| k.borrow().is_empty()),
+        "no key kept"
+    );
+    Ok(())
+}

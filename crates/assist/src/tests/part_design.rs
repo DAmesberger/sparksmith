@@ -133,14 +133,25 @@ fn says(id: &str, step: &str, result: Value) -> Value {
 /// code, the ordering table. Each page has enough words to be read as
 /// text (a page with few reads as a drawing).
 fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
+    datasheet_with(
+        dir,
+        code,
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+    )
+}
+
+/// [`datasheet`] with its pin table's heading row as `pin_table`.
+fn datasheet_with(dir: &tempfile::TempDir, code: &str, pin_table: &str) -> Fallible<String> {
     let path = dir.path().join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     std::fs::write(
         &path,
         crate::fixtures::text_pdf(&[
-            &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
+            &words(pin_table, "PIN 1 IN PIN 2 GND PIN 3 EN "),
             &words(
-                &format!("PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH"),
+                &format!(
+                    "PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM"
+                ),
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(
@@ -155,6 +166,8 @@ fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
 struct Ran {
     outcome: PluginOutcome,
     sent: Vec<String>,
+    /// The pin table's model requests.
+    pins_sent: Vec<String>,
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
@@ -181,6 +194,12 @@ fn run_as(
     session: &mut Session,
 ) -> Fallible<Ran> {
     let config = local_config(131_072)?;
+    // Every run that makes the package goes on to the pins: the model
+    // reads them right, last, unless a test scripts them itself.
+    let mut replies = replies;
+    if !replies.iter().any(|r| r.to_string().contains("pin-table")) {
+        replies.push(pin_rows("ap"));
+    }
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
@@ -203,20 +222,44 @@ fn run_as(
         &mut person,
         &AtomicBool::new(false),
     )?;
-    let sent = backend
+    // The package's requests, and apart from them the pin table's.
+    let (pins_sent, sent): (Vec<String>, Vec<String>) = backend
         .wire
         .posts
         .iter()
         .map(|(_, _, body, _)| body["messages"].to_string())
-        .collect();
+        .partition(|text| text.contains("Give rows "));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
+        pins_sent,
         person,
         record,
     })
+}
+
+/// The pin table of the EXR-6 as the model reads it right: six rows, the
+/// types as printed.
+fn pin_rows(id: &str) -> Value {
+    let row = |number: &str, name: &str, kind: &str, direction: Option<&str>| {
+        let functions =
+            direction.map_or_else(Vec::new, |d| vec![json!({"label": name, "direction": d})]);
+        json!({"number": number, "name": name, "type": kind, "functions": functions})
+    };
+    says(
+        id,
+        "pin-table",
+        json!({"pins": [
+            row("1", "IN", "P", Some("power_input")),
+            row("2", "GND", "P", Some("power_input")),
+            row("3", "EN", "I", Some("input")),
+            row("4", "NC", "-", None),
+            row("5", "OUT", "O", Some("power_output")),
+            row("6", "FB", "I", Some("input")),
+        ], "peripherals": []}),
+    )
 }
 
 fn pages(id: &str, drawing: u32) -> Value {
@@ -237,6 +280,15 @@ fn package_at(id: &str, code: &str, pitch: &str) -> Value {
         id,
         "package",
         json!({"code": code, "terminals": 6, "pitch": pitch}),
+    )
+}
+
+/// The package as the model read it: its code, terminals and lead pitch.
+fn package_shape(id: &str, code: &str, terminals: u32, pitch: &str) -> Value {
+    says(
+        id,
+        "package",
+        json!({"code": code, "terminals": terminals, "pitch": pitch}),
     )
 }
 
@@ -354,10 +406,50 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
                 .any(|v| v.by == "lands-match-drawing" && v.ok)
     }));
     assert_eq!(result["lands"], "match", "{result}");
+    // Then the pins: one request for the six rows, written into a working
+    // pinout and held to the made package's terminals.
+    assert_eq!(ran.pins_sent.len(), 1, "{}", ran.record);
+    assert!(ran.pins_sent[0].contains("Give rows 1 to 6 of the pin table"));
+    assert!(
+        ran.pins_sent[0].contains("EXR-6 PIN TABLE"),
+        "the pin page's text"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    let table = ledger.get("pins/table").ok_or("no pin table decision")?;
+    assert_eq!(table.status, Status::Settled, "{}", ran.record);
+    assert!(
+        table
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "pin-count" && v.ok))
+    );
     // The part is in the project's library, made in one undo step that
     // carries the run's name.
     let engine = session.engine();
     assert_eq!(engine.project().library.components.len(), 1);
+    // The made part is drafted, and the pins were previewed onto its
+    // component draft, so they can be applied there.
+    let component = engine.project().library.components[0].id;
+    assert!(
+        engine.drafts().get(component).is_some(),
+        "the made component is drafted"
+    );
+    assert!(
+        table
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "pin-preview" && v.ok)),
+        "{}",
+        ran.record
+    );
+    assert!(
+        ran.record.contains(&format!(
+            r#"\"target\":{{\"id\":{},\"target\":\"draft\"}}"#,
+            component.0
+        )),
+        "the preview targets the component draft: {}",
+        ran.record
+    );
     assert_eq!(
         engine.undo_step().and_then(|step| step.label),
         Some("Part design: Exemplar EXR-6DBVR".into())
@@ -400,6 +492,60 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
     Ok(())
 }
 
+/// With one datasheet given, it is the document the pages are on, whatever
+/// title the model wrote for it (a local model gave the datasheet's heading
+/// three times over on TLV757P): no try is spent on the title.
+#[test]
+fn with_one_datasheet_the_pages_are_on_it_whatever_title_the_model_gives() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let heading = says(
+        "a1",
+        "find-pages",
+        json!({"document": "EXR-6 Low Dropout Regulator", "pin_table": 1, "drawing": 2, "ordering": 3}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![heading, package("a2", "SOT-23-6"), values("a3", 0.95)],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(result["pages"]["document"], "exr6.pdf", "{result}");
+    assert_eq!(result["path"], "generator", "{result}");
+    assert_eq!(
+        ran.sent.len(),
+        3,
+        "no try spent on the title: {}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// A code no preset names, on a shape a generator makes (six leads on a
+/// 0.95 mm pitch): the generator is found by the shape, not the name.
+#[test]
+fn an_unnamed_code_on_a_known_shape_finds_its_generator_by_the_shape() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "XQ-77")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), package("a2", "XQ-77"), values("a3", 0.95)],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(result["path"], "generator", "{result}");
+    assert_eq!(result["generator"], "tabbed", "{result}");
+    assert_eq!(result["lands"], "match", "{result}");
+    Ok(())
+}
+
+/// A code no preset names decides nothing by itself (library.match_generators):
+/// the shape does. Seven leads on a 1.1 mm pitch is a shape no generator
+/// makes, so the package is worked out from scratch.
 #[test]
 fn a_package_no_generator_knows_is_worked_out_from_scratch() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -407,7 +553,7 @@ fn a_package_no_generator_knows_is_worked_out_from_scratch() -> Fallible {
     let ran = run(
         datasheet(&dir, "XQ-77")?,
         "Exemplar EXR-6DBVR",
-        vec![pages("a1", 2), package("a2", "XQ-77")],
+        vec![pages("a1", 2), package_shape("a2", "XQ-77", 7, "1.1mm")],
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
@@ -456,6 +602,67 @@ fn a_code_read_off_a_drawing_without_text_stays_unverified() -> Fallible {
             .any(|v| !v.ok && v.note.contains("drawings with no text"))
     }));
     assert_eq!(result["generator"], "tabbed", "{result}");
+    // The stated values could not be held to a page without text either:
+    // unverified, which is not wrong. The lands were still compared.
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Unverified);
+    assert!(
+        made.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "stated-on-page" && !v.ok && v.note.contains("no text"))),
+        "{:?}",
+        made.answer
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stated_value_the_page_does_not_print_goes_back_to_the_model() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The model reads a pitch of 0.65 mm; page 2 prints no such value.
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.65),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.sent.len(), 4, "{}", ran.record);
+    assert!(
+        ran.sent[3].contains("is not printed on page 2"),
+        "{}",
+        ran.sent[3]
+    );
+    // Nothing was made from the wrong reading, and nobody was asked.
+    assert!(ran.person.items.is_empty(), "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(made.status, Status::Settled);
+    assert!(
+        made.answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "stated-on-page" && v.ok)),
+        "{:?}",
+        made.answer
+    );
     Ok(())
 }
 
@@ -635,29 +842,34 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     assert_eq!(
         told,
         [
+            // The model read the body's width as the pitch: the page prints
+            // the value, the made lands differ, the person kept them.
+            "exr6-body-width-read-as-pitch: partial generator requests=4 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
-            "exr6-drawing-without-text: partial generator requests=3 right=false missing=[] \
+            "exr6-drawing-without-text: partial generator requests=4 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=3 right=false missing=[] \
+            "exr6-generator: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // A pitch the page does not print went back to the model: one
+            // more model request, and nothing for the person.
+            "exr6-pitch-not-printed: partial generator requests=5 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=3 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=4 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            // The model read a wrong pitch off the land pattern: the person
-            // saw the difference and kept the generated lands.
-            "exr6-wrong-pitch-first: partial generator requests=3 right=false missing=[] \
-             | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
              | part.known 1/0/0/0",
         ],
         "{records}"
     );
-    assert_eq!(backend.wire.posts.len(), 14);
+    // One more request a case on the generator path: its pin table.
+    assert_eq!(backend.wire.posts.len(), 23);
     Ok(())
 }
 
@@ -754,10 +966,17 @@ fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() 
     );
     assert_eq!(data["rows"][1]["what"], "Lands", "{data}");
     assert_eq!(data["rows"][1]["state"], "ok", "{data}");
-    assert_eq!(
-        data["source"],
-        json!({"source": "document", "reference": "exr6.pdf", "page": 2,
-               "location": "Pitch", "quote": "0.5 mm"}),
+    // The excerpt is the land pattern's page, with the page's own words
+    // around the value.
+    let source = &data["source"];
+    assert_eq!(source["source"], "document", "{data}");
+    assert_eq!(source["reference"], "exr6.pdf", "{data}");
+    assert_eq!(source["page"], 2, "{data}");
+    assert_eq!(source["location"], "Pitch", "{data}");
+    assert!(
+        source["quote"]
+            .as_str()
+            .is_some_and(|quote| quote.contains("LEAD WIDTH 0.5 MM")),
         "{data}"
     );
     assert_eq!(data["stated"], "0.5 mm");
@@ -855,5 +1074,386 @@ fn the_person_keeps_the_generated_lands_and_the_values_stay_unverified() -> Fall
         "{:?}",
         made.answer
     );
+    Ok(())
+}
+
+/// Rows that do not number the package's terminals go back to the model
+/// in the engine's words; the next answer numbers them all.
+#[test]
+fn pin_rows_that_miss_a_terminal_go_back_with_the_engine_s_words() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The first answer skips pin 4 and numbers a pin 7 the package lacks.
+    let short = says(
+        "p1",
+        "pin-table",
+        json!({"pins": [
+            {"number": "1", "name": "IN", "type": "P", "functions": [{"label": "IN", "direction": "power_input"}]},
+            {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+            {"number": "3", "name": "EN", "type": "I", "functions": [{"label": "EN", "direction": "input"}]},
+            {"number": "5", "name": "OUT", "type": "O", "functions": [{"label": "OUT", "direction": "power_output"}]},
+            {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]},
+            {"number": "7", "name": "NC", "type": "-", "functions": []}]}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            short,
+            pin_rows("p2"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(told.contains("do not number the package"), "{told}");
+    assert!(told.contains('4') && told.contains('7'), "{told}");
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// When the tries are spent, the run still ends with the package made:
+/// the pins are unread, with why, and nothing of the package is lost.
+#[test]
+fn pins_that_never_hold_leave_the_package_made_and_the_pins_unread() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let wrong = |id: &str| {
+        says(
+            id,
+            "pin-table",
+            json!({"pins": [{"number": "1", "name": "IN", "type": "P",
+                "functions": [{"label": "IN", "direction": "sideways"}]}]}),
+        )
+    };
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            wrong("p1"),
+            wrong("p2"),
+            wrong("p3"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 3, "the policy's three tries");
+    assert!(
+        ran.pins_sent[1].contains("the direction is one of"),
+        "{}",
+        ran.pins_sent[1]
+    );
+    assert_eq!(result["pins"], "unread", "{result}");
+    assert_eq!(result["lands"], "match", "{result}");
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pin table decision")?;
+    assert_eq!(table.status, Status::Unverified);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    Ok(())
+}
+
+/// A row of the pin table, as the model may give it.
+fn row(number: &str, name: &str, kind: &str, direction: Option<&str>) -> Value {
+    let functions =
+        direction.map_or_else(Vec::new, |d| vec![json!({"label": name, "direction": d})]);
+    json!({"number": number, "name": name, "type": kind, "functions": functions})
+}
+
+/// The six rows of the EXR-6 with `change` applied to one of them.
+fn pins_with(id: &str, change: impl FnOnce(&mut Vec<Value>)) -> Value {
+    let mut rows = vec![
+        row("1", "IN", "P", Some("power_input")),
+        row("2", "GND", "P", Some("power_input")),
+        row("3", "EN", "I", Some("input")),
+        row("4", "NC", "-", None),
+        row("5", "OUT", "O", Some("power_output")),
+        row("6", "FB", "I", Some("input")),
+    ];
+    change(&mut rows);
+    says(id, "pin-table", json!({"pins": rows, "peripherals": []}))
+}
+
+fn pins_run(answers: Vec<Value>) -> Fallible<Ran> {
+    pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+        answers,
+    )
+}
+
+fn pins_run_on(pin_table: &str, answers: Vec<Value>) -> Fallible<Ran> {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let mut replies = vec![
+        pages("a1", 2),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+    ];
+    replies.extend(answers);
+    let sheet = datasheet_with(&dir, "SOT-23-6", pin_table)?;
+    run(sheet, "Exemplar EXR-6DBVR", replies, &mut session)
+}
+
+/// A direction the printed type does not allow (the 24 November mistake:
+/// an input pin given as an output) goes back to the model with the type
+/// and what it allows.
+#[test]
+fn a_direction_against_the_printed_type_goes_back_with_the_type() -> Fallible {
+    let wrong = pins_with("p1", |rows| rows[2] = row("3", "EN", "I", Some("output")));
+    let ran = pins_run(vec![wrong, pin_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(
+        told.contains("Pin 3 (EN) is printed as type I, which allows input or passive"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// A name or a type the pin table's page does not print (a row read off
+/// another page, or made up) goes back, naming each.
+#[test]
+fn a_name_the_page_does_not_print_goes_back() -> Fallible {
+    let wrong = pins_with("p1", |rows| {
+        rows[4] = row("5", "VOUT", "O", Some("power_output"))
+    });
+    let ran = pins_run(vec![wrong, pin_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    assert!(
+        ran.pins_sent[1].contains("Not printed on page 1 as given: pin 5's name VOUT"),
+        "{}",
+        ran.pins_sent[1]
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// Each pin is a decision with its printed type as the evidence; a type
+/// the map does not know settles no direction: that pin is unverified.
+#[test]
+fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
+    // The table prints S for FB: a type the map does not know.
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB S",
+        vec![odd],
+    )?;
+    let ledger = &ran.outcome.ledger;
+    let out = ledger.get("pin/5").ok_or("no decision for pin 5")?;
+    assert_eq!(out.status, Status::Settled);
+    let evidence = &out.candidates[0].evidence[0];
+    assert_eq!(
+        (
+            evidence.page,
+            evidence.location.as_str(),
+            evidence.quote.as_str()
+        ),
+        (1, "pin table, type", "O")
+    );
+    assert_eq!(evidence.reference, "exr6.pdf");
+    let fb = ledger.get("pin/6").ok_or("no decision for pin 6")?;
+    assert_eq!(fb.status, Status::Unverified);
+    assert!(
+        fb.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "type-direction"
+                && v.note.contains("type S is not in the type-code map")))
+    );
+    // A pin with no function needs no type.
+    let nc = ledger.get("pin/4").ok_or("no decision for pin 4")?;
+    assert_eq!(nc.status, Status::Settled);
+    Ok(())
+}
+
+/// The EXR-6 with pins 3 and 6 both given UART0's TX as their first (the
+/// default) function, and the TX role given `capacity`.
+fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
+    let tx = |name: &str, number: &str, own: &str| {
+        json!({"number": number, "name": name, "type": "I/O", "functions": [
+            {"label": format!("UART0_TX_{number}"), "direction": "output", "peripheral": "UART0", "role": "TX"},
+            {"label": name, "direction": own},
+        ]})
+    };
+    says(
+        id,
+        "pin-table",
+        json!({
+            "pins": [
+                row("1", "IN", "P", Some("power_input")),
+                row("2", "GND", "P", Some("power_input")),
+                tx("EN", "3", "input"),
+                row("4", "NC", "-", None),
+                row("5", "OUT", "O", Some("power_output")),
+                tx("FB", "6", "input"),
+            ],
+            "peripherals": [{"label": "UART0", "roles": [{"label": "TX", "capacity": capacity}]}],
+        }),
+    )
+}
+
+const IO_TABLE: &str =
+    "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I/O 4 NC - 5 OUT O 6 FB I/O";
+
+/// The right rows of [`IO_TABLE`]: EN and FB as printed, I/O, used as inputs.
+fn io_rows(id: &str) -> Value {
+    pins_with(id, |rows| {
+        rows[2] = row("3", "EN", "I/O", Some("input"));
+        rows[5] = row("6", "FB", "I/O", Some("input"));
+    })
+}
+
+/// The 24 November mistake, first half: a single-signal role (a UART TX,
+/// by the bundle's role-kind map) given room for every pad that can carry
+/// it. The plugin refuses it with the reason; nothing reaches the preview.
+#[test]
+fn a_single_signal_role_wider_than_one_goes_back_with_the_reason() -> Fallible {
+    let ran = pins_run_on(IO_TABLE, vec![two_pins_on_tx("p1", 2), io_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(
+        told.contains("its capacity is 1: role TX of UART0 (a UART TX) has capacity 2"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// Second half: with the capacity right, the preview catches two pins on
+/// the one TX, and the rows go back with the preview's words.
+#[test]
+fn two_pins_on_one_tx_are_caught_by_the_preview() -> Fallible {
+    let ran = pins_run_on(IO_TABLE, vec![two_pins_on_tx("p1", 1), io_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(told.contains("The preview of the rows finds:"), "{told}");
+    assert!(
+        told.contains("Role ‘TX’ of ‘UART0’ has capacity 1 but 2"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// The table prints S for FB, a type the map does not know: the rules
+/// leave pin 6 open, and the vote asks for it again.
+const S_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB S";
+
+/// A vote sample's answer: pin 6 with one function going `direction`.
+fn fb_vote(id: &str, direction: &str) -> Value {
+    says(
+        id,
+        "pin-vote",
+        json!({"pins": [row("6", "FB", "S", Some(direction))]}),
+    )
+}
+
+/// The vote's tally as the run recorded it.
+fn tally(ran: &Ran) -> Fallible<Value> {
+    let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
+    Ok(serde_json::from_str(
+        &vote.answer.as_ref().ok_or("unanswered")?.value,
+    )?)
+}
+
+/// Both samples give FB the direction written: the row is settled by the
+/// vote, and the run records each sample's tokens and the agreement.
+#[test]
+fn two_samples_that_agree_settle_a_row_the_rules_left_open() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "read", "{result}\n{}", ran.record);
+    // Only pin 6 was asked about.
+    let asked: Vec<&String> = ran
+        .sent
+        .iter()
+        .filter(|s| s.contains("Give the rows of pins"))
+        .collect();
+    assert_eq!(asked.len(), 2, "two samples");
+    assert!(
+        asked[0].contains("Give the rows of pins 6 of the pin table"),
+        "{}",
+        asked[0]
+    );
+    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    assert_eq!(fb.status, Status::Settled, "{}", ran.record);
+    let answer = fb.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "vote");
+    assert!(
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "vote" && v.ok && v.note == "2 of 2 samples give input")
+    );
+    let tally = tally(&ran)?;
+    assert_eq!(
+        (tally["agreed"].as_u64(), tally["split"].as_u64()),
+        (Some(1), Some(0)),
+        "{tally}"
+    );
+    let samples = tally["samples"].as_array().ok_or("no samples")?;
+    assert_eq!(samples.len(), 2, "{tally}");
+    assert!(
+        samples
+            .iter()
+            .all(|s| s["output_tokens"].as_u64() > Some(0)),
+        "{tally}"
+    );
+    // The host's record has each sample's cost too, beside the sum.
+    assert!(
+        ran.record.contains(r#""samples":[{"requests":1"#),
+        "{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// The samples split (one reads FB as an output): the row stays
+/// unverified, with what each sample gave, for the person.
+#[test]
+fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+    )?;
+    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    assert_eq!(fb.status, Status::Unverified, "{}", ran.record);
+    assert!(
+        fb.answer
+            .as_ref()
+            .is_some_and(|a| a.verified.iter().any(|v| v.by == "vote"
+                && !v.ok
+                && v.note == "written input; the samples give input / output"))
+    );
+    let tally = tally(&ran)?;
+    assert_eq!(
+        (tally["agreed"].as_u64(), tally["split"].as_u64()),
+        (Some(0), Some(1)),
+        "{tally}"
+    );
+    assert_eq!(tally["rows"][0]["samples"], json!([["input"], ["output"]]));
+    let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
+    assert_eq!(vote.status, Status::Unverified);
     Ok(())
 }

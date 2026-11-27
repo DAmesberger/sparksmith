@@ -12,13 +12,20 @@ fn layout(parts: Value) -> Result<ItemLayout, String> {
     load(&text, "pins.json")
 }
 
+/// Since E5 this app draws every component of the contract, nested ones
+/// too; one the contract does not know is refused by its name.
 #[test]
 fn a_component_this_app_does_not_draw_is_refused_by_name() -> Fallible {
     let nested = json!([{"part": "section", "title": "Board", "parts": [
-        {"part": "canvas", "id": "board", "at": "/board"}]}]);
-    let refused = layout(nested).err().ok_or("a canvas was taken")?;
-    assert!(refused.contains("component `canvas` is not in this app"), "{refused}");
-    // One the contract does not know either is refused by its name.
+        {"part": "canvas", "id": "board", "at": "/board"},
+        {"part": "chart", "id": "c", "at": "/rows", "kind": "bar", "x": "a", "y": ["b"]},
+        {"part": "drawing", "id": "d", "at": "/drawing"},
+        {"part": "image", "at": "/picture"},
+        {"part": "preview2d", "at": "/a"},
+        {"part": "preview3d", "at": "/a"},
+        {"part": "diff", "id": "f", "left_at": "/a", "right_at": "/b"},
+        {"part": "pinmap", "id": "p", "at": "/a", "rows_at": "/rows", "key": "n"}]}]);
+    assert_eq!(supported(&layout(nested)?), Ok(()));
     let unknown = layout(json!([{"part": "carousel", "at": "/x"}])).err().ok_or("taken")?;
     assert!(unknown.contains("carousel"), "{unknown}");
     // Every component this app draws loads.
@@ -75,4 +82,62 @@ fn values_and_evidence_read_as_shown() {
         "p.26 Table 2-3 \u{b7} esp32-s31.pdf"
     );
     assert_eq!(shown(&Value::Null), "");
+}
+
+/// A host holding one picture, by handle and as a document page.
+struct Pictures(egui::TextureId);
+
+impl Host for Pictures {
+    fn page(&self, _ui: &Ui, _evidence: &Value) -> Option<(egui::TextureId, egui::Vec2)> {
+        Some((self.0, egui::vec2(800.0, 1100.0)))
+    }
+    fn image(&self, _ui: &Ui, handle: &str) -> Option<(egui::TextureId, egui::Vec2, String)> {
+        (handle == "blob:41").then(|| (self.0, egui::vec2(320.0, 200.0), "Attached: land pattern.png".to_owned()))
+    }
+}
+
+/// `image`: a handle's picture and an evidence object's page, each fitted
+/// and named for AccessKit; an unknown handle says it is not shown.
+#[test]
+fn an_image_shows_the_hosts_picture_by_handle_or_page() -> Fallible {
+    let layout = layout(json!([
+        {"part": "image", "at": "/file"},
+        {"part": "image", "at": "/page"},
+        {"part": "image", "at": "/missing"}]))?;
+    let data = json!({"file": "blob:41", "page": {"source": "tps62130.pdf", "page": 41, "quote": "LAND PATTERN EXAMPLE"},
+        "missing": "blob:9"});
+    let ctx = egui::Context::default();
+    crate::fonts::setup_bundled_fonts(&ctx);
+    ctx.enable_accesskit();
+    let texture = ctx.load_texture("picture", egui::ColorImage::filled([4, 4], egui::Color32::GRAY), egui::TextureOptions::LINEAR);
+    let host = Pictures(texture.id());
+    let item = Item { id: egui::Id::unique("image"), layout: &layout, data: &data, waits: Waits::No, closed: None, large: false, active: false };
+    let mut state = ItemState::default();
+    let mut labels = Vec::new();
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 2400.0))), ..Default::default() };
+        let out = ctx.run_ui(input, |ui| {
+            show(ui, &item, &host, &mut state);
+        });
+        labels = out
+            .platform_output
+            .accesskit_update
+            .map(|u| u.nodes.iter().filter_map(|(_, n)| n.label().map(str::to_owned)).collect())
+            .unwrap_or_default();
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        texts.clear();
+        out.shapes.iter().for_each(|s| walk(&s.shape, &mut texts));
+    }
+    assert!(labels.iter().any(|l| l == "Attached: land pattern.png"), "{labels:?}");
+    assert!(labels.iter().any(|l| l.starts_with("p.41")), "{labels:?}");
+    assert!(texts.iter().any(|t| t == "The picture is not shown here"), "{texts:?}");
+    Ok(())
 }

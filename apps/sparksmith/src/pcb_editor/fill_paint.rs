@@ -82,7 +82,7 @@ impl FillMesh {
                 .collect()
         };
         for region in tiles.iter().filter(|r| r.outer.len() >= 3) {
-            let (points, tris) = triangulate(&loops_of(region));
+            let (points, tris) = sparksmith_ui::fill::triangulate(&loops_of(region));
             let base = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
             vertices.extend(points);
             triangles.extend(tris.into_iter().map(|t| t.map(|i| base.saturating_add(i))));
@@ -172,81 +172,6 @@ fn crosses(ring: &[Point], p: Point) -> bool {
         }
     }
     inside
-}
-
-/// Triangles covering the even-odd inside of closed `rings`: a constrained
-/// Delaunay triangulation of every ring edge, each face inside when an
-/// odd number of constraint edges separates it from the outer face.
-/// Points the triangulation cannot take (non-finite or huge) are skipped,
-/// and a crossing edge is left out rather than panic.
-fn triangulate(rings: &[Vec<Point>]) -> (Vec<Point>, Vec<[u32; 3]>) {
-    use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
-    let mut cdt = ConstrainedDelaunayTriangulation::<Point2<f64>>::new();
-    for ring in rings {
-        let handles: Vec<_> = ring
-            .iter()
-            .filter(|p| p[0].is_finite() && p[1].is_finite())
-            .filter_map(|p| cdt.insert(Point2::new(p[0], p[1])).ok())
-            .collect();
-        let n = handles.len();
-        for k in 0..n {
-            let (a, b) = (handles[k], handles[(k + 1) % n]);
-            if a != b && cdt.can_add_constraint(a, b) {
-                cdt.add_constraint(a, b);
-            }
-        }
-    }
-    let mut inside: Vec<Option<bool>> = vec![None; cdt.num_all_faces()];
-    let mut queue = std::collections::VecDeque::new();
-    for face in cdt.inner_faces() {
-        for edge in face.adjacent_edges() {
-            if edge.rev().face().is_outer() {
-                let index = face.fix().index();
-                if let Some(slot) = inside.get_mut(index)
-                    && slot.is_none()
-                {
-                    *slot = Some(edge.is_constraint_edge());
-                    queue.push_back(face.fix());
-                }
-            }
-        }
-    }
-    while let Some(fixed) = queue.pop_front() {
-        let face = cdt.face(fixed);
-        let here = inside
-            .get(fixed.index())
-            .copied()
-            .flatten()
-            .unwrap_or(false);
-        for edge in face.adjacent_edges() {
-            let Some(next) = edge.rev().face().as_inner() else {
-                continue;
-            };
-            let index = next.fix().index();
-            if let Some(slot) = inside.get_mut(index)
-                && slot.is_none()
-            {
-                *slot = Some(here != edge.is_constraint_edge());
-                queue.push_back(next.fix());
-            }
-        }
-    }
-    let vertices = cdt
-        .vertices()
-        .map(|v| {
-            let p = v.position();
-            [p.x, p.y]
-        })
-        .collect();
-    let triangles = cdt
-        .inner_faces()
-        .filter(|f| inside.get(f.fix().index()).copied().flatten() == Some(true))
-        .map(|f| {
-            f.vertices()
-                .map(|v| u32::try_from(v.fix().index()).unwrap_or(u32::MAX))
-        })
-        .collect();
-    (vertices, triangles)
 }
 
 /// FNV-1a over the copper's coordinates.

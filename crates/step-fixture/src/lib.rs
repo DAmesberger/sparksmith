@@ -561,6 +561,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 handles,
                 refusals,
                 usage,
+                ..
             },
         ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
