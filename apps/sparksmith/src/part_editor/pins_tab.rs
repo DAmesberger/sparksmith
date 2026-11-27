@@ -222,6 +222,28 @@ pub fn add_rule(component: &mut ComponentDefinition) -> Result<RuleId, &'static 
     Ok(id)
 }
 
+/// What Confirm shown rows confirms, named: the rows by terminal name, at
+/// most twelve, and how many of them the import flagged uncertain.
+pub fn confirm_shown_tip(rows: &[&sparksmith_core::library::Terminal], flagged: usize) -> String {
+    const NAMED: usize = 12;
+    let names: Vec<&str> = rows.iter().take(NAMED).map(|t| t.name.as_str()).collect();
+    let more = rows.len().saturating_sub(NAMED);
+    let more = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    let flagged = match flagged {
+        0 => String::new(),
+        1 => "; 1 of them was flagged uncertain".to_owned(),
+        n => format!("; {n} of them were flagged uncertain"),
+    };
+    format!(
+        "You checked these rows against the datasheet: {}{more}{flagged}",
+        names.join(", ")
+    )
+}
+
 /// Confirm an imported row: it leaves the import review (F8). An empty
 /// review is removed.
 pub fn confirm_row(component: &mut ComponentDefinition, terminal: TerminalId) {
@@ -501,8 +523,40 @@ impl PartEditor {
             );
             return;
         }
+        // Run 4, C4: the shown rows that wait for review, confirmed at once.
+        let review = component.review.as_deref();
+        let pending: Vec<&sparksmith_core::library::Terminal> = rows
+            .iter()
+            .filter_map(|i| component.terminals.get(*i))
+            .filter(|t| pins_table::unreviewed(review, t.id))
+            .collect();
+        let mut confirm_shown = Vec::new();
+        if !pending.is_empty() {
+            let flagged = pending
+                .iter()
+                .filter(|t| review.is_some_and(|r| r.uncertain.contains(&t.id)))
+                .count();
+            let label = match pending.len() {
+                1 => "Confirm 1 shown row".to_owned(),
+                n => format!("Confirm {n} shown rows"),
+            };
+            let clicked = ui_kit::button(ui, label, Button::Small)
+                .on_hover_text(confirm_shown_tip(&pending, flagged))
+                .clicked();
+            if clicked {
+                confirm_shown = pending.iter().map(|t| t.id).collect();
+            }
+            ui.add_space(t.space_4);
+        }
         let pads = pins_table::pads_by_terminal(set);
         let event = pins_table::table(ui, component, &pads, &rows, self.pins.lit());
+        if !confirm_shown.is_empty()
+            && let Some(set) = self.draft.as_mut()
+        {
+            for terminal in confirm_shown {
+                confirm_row(&mut set.component, terminal);
+            }
+        }
         self.pins_event(event);
     }
 
@@ -594,6 +648,10 @@ impl PartEditor {
     /// Preview (`library.pinout_preview`) and Apply (`library.pinout_apply`).
     fn paste_dialog(&mut self, ui: &mut Ui, engine: &Engine) -> Option<Operation> {
         let id = egui::Id::unique("pins-paste-table");
+        if let Some(refs) = self.pins.table.paste.as_mut().and_then(|f| f.locate.take()) {
+            crate::issues::Locate::locate(self, engine, &refs);
+            return None;
+        }
         let set = self.draft.as_ref()?;
         let lineage = self.lineage?;
         let device = set.metas.component.name.clone();
@@ -609,6 +667,30 @@ impl PartEditor {
             flow.sent = None;
         }
         let rows = flow.rows();
+        // Which preview findings name something the draft shows now: those
+        // offer Locate. A finding on an object of the draft (a pin, a pad)
+        // locates it; one on a whole draft (the designator prefix, the
+        // body size) opens the tab that sets it. One naming a pin the
+        // import would add has nothing to show yet.
+        let parts = super::part_props::PartProps::draft_ids(engine, set.ids.component);
+        let locatable: Vec<bool> = flow.plan.as_ref().map_or_else(Vec::new, |(_, plan)| {
+            plan.findings
+                .iter()
+                .map(|f| {
+                    let targets: Vec<_> = f
+                        .objects
+                        .iter()
+                        .map(|r| super::target(set, &parts, r))
+                        .collect();
+                    let object = targets
+                        .iter()
+                        .flatten()
+                        .any(|t| !matches!(t, super::Target::Tab(_)));
+                    let whole = !targets.is_empty() && targets.iter().all(Option::is_some);
+                    object || whole
+                })
+                .collect()
+        });
         let (document, problems) = match &rows {
             Ok(rows) => pins_table::document(rows, &flow.mapping, &device, &variant),
             Err(_) => (None, Vec::new()),
@@ -671,7 +753,7 @@ impl PartEditor {
         panel.refusal = shown_refusal.as_deref();
         panel.reset_scroll = std::mem::take(&mut flow.opened);
         let action = panel.show(ui, |ui| {
-            paste_body(ui, flow, &rows, document.as_ref(), &problems);
+            paste_body(ui, flow, &rows, document.as_ref(), &problems, &locatable);
         });
         // A pasted table is not thrown away by one Esc or Cancel: the
         // person says so first.
@@ -1341,6 +1423,7 @@ fn paste_body(
     rows: &Result<Vec<Vec<String>>, String>,
     document: Option<&sparksmith_core::library::pinout::PinoutDocument>,
     problems: &[pins_table::RowProblem],
+    locatable: &[bool],
 ) {
     let text_id = ui.scope_id().with("paste-text");
     kit::note(
@@ -1451,12 +1534,41 @@ fn paste_body(
         return;
     };
     let rejected = &mut flow.rejected;
+    let all_rows = flow.all_rows;
     let mut show_all = false;
+    let mut locate = None;
     kit::section(ui, "paste-plan", "Preview", true, None, |ui| {
         kit::value_row(ui, "Pins", &document.pins.len().to_string());
         kit::value_row(ui, "Peripherals", &document.peripherals.len().to_string());
         kit::value_row(ui, "Changes", &plan.changes.len().to_string());
         kit::value_row(ui, "Findings", &plan.findings.len().to_string());
+        // Run 4, C5: what the findings are, not only how many.
+        let shown = if all_rows {
+            plan.findings.len()
+        } else {
+            kit::LIST_MAX_ROWS
+        };
+        let listed = kit::list_frame(ui, plan.findings.len(), shown, |ui, index| {
+            let Some(finding) = plan.findings.get(index) else {
+                return;
+            };
+            if finding.blocks.is_some() {
+                kit::refusal(ui, &finding.message);
+            } else {
+                kit::warning_row(ui, &finding.message);
+            }
+            if locatable.get(index).copied().unwrap_or(false) {
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(ui, "Locate", Button::Small)
+                        .on_hover_text("Show it in the draft")
+                        .clicked()
+                    {
+                        locate = Some(finding.objects.clone());
+                    }
+                });
+            }
+        });
+        show_all |= listed.show_all;
         kit::value_row(ui, "Flagged rows", &plan.review.len().to_string());
         kit::note(ui, "Untick a row to leave it out of the import");
         let count = document.pins.len();
@@ -1500,10 +1612,13 @@ fn paste_body(
                 }
             }
         });
-        show_all = listed.show_all;
+        show_all |= listed.show_all;
     });
     if show_all {
         flow.all_rows = true;
+    }
+    if locate.is_some() {
+        flow.locate = locate;
     }
 }
 

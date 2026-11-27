@@ -531,6 +531,11 @@ impl App {
             Operation::Schematic(command) => Some(command.clone()),
             _ => None,
         };
+        // A delete in Layout says what went, with Undo (run 4, N3).
+        let deleted = deleted_line(&operation);
+        // A part move says at once which pads it made touch another net's.
+        let moving =
+            moved_parts(&operation).map(|parts| (self.engine.project_arc().clone(), parts));
         // A placement says what it joined and the issues it added.
         let placing = matches!(
             &operation,
@@ -612,20 +617,31 @@ impl App {
                 {
                     self.placed(&before, counts, *instance, designator);
                 }
-                // Moved parts' dragged copper the engine re-routed, or
-                // left unrouted, in the same undo step, and the parts their
-                // dimensions put over the board's edge: one toast, since
-                // only the newest shows.
+                if let Some(text) = deleted {
+                    self.say_with(Level::Ok, text, vec![ToastAction::Undo]);
+                }
+                // Pads a part move made touch another net's: a short, said
+                // at once with both nets, as a refusal is (run 5, A14: only
+                // Issues showed it). Moved parts' dragged copper the engine
+                // re-routed, or left unrouted, in the same undo step, and
+                // the parts their dimensions put over the board's edge: one
+                // toast, since only the newest shows.
+                let shorts = moving.map_or_else(Vec::new, |(before, parts)| {
+                    sparksmith_core::layout::pad_shorts_made(&before, self.engine.project(), &parts)
+                });
                 let rerouted = self.engine.rerouted();
-                let lines: Vec<String> = rerouted
-                    .over_edge
+                let lines: Vec<String> = shorts
                     .iter()
-                    .cloned()
+                    .map(|s| format!("Short: {s}"))
+                    .chain(rerouted.over_edge.iter().cloned())
                     .chain(rerouted.line())
                     .collect();
                 if !lines.is_empty() {
                     let line = lines.join(". ");
-                    let level = if rerouted.unrouted.is_empty() && rerouted.over_edge.is_empty() {
+                    let level = if shorts.is_empty()
+                        && rerouted.unrouted.is_empty()
+                        && rerouted.over_edge.is_empty()
+                    {
                         Level::Info
                     } else {
                         Level::Warning
@@ -951,7 +967,7 @@ impl App {
             request @ part_editor::Request::Discard(_) => {
                 match part_editor::run(&mut self.engine, request) {
                     Ok(Some(text)) => {
-                        self.part.show_start();
+                        self.part.show_start_after_discard();
                         self.say_with(Level::Ok, text, vec![ToastAction::Undo]);
                         return;
                     }
@@ -1386,12 +1402,17 @@ impl App {
         path: Option<PathBuf>,
         identity: Option<sparksmith_io::DiskIdentity>,
         recovered: bool,
+        saved: Option<EditorFile>,
     ) {
         let name = path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| document.project.name.clone());
-        if let Err(error) = self.engine.replace_document(document) {
+        let replaced = match saved {
+            Some(saved) => self.engine.recover_over(saved, document),
+            None => self.engine.replace_document(document),
+        };
+        if let Err(error) = replaced {
             self.say(Level::Error, format!("Open failed: {error}"));
             return;
         }
@@ -1554,7 +1575,8 @@ impl App {
                     path,
                     identity,
                     recovered,
-                } => self.replace(*document, path, identity, recovered),
+                    saved,
+                } => self.replace(*document, path, identity, recovered, saved.map(|s| *s)),
 
                 Effect::FirstSave { given, saved } => {
                     self.engine.adopt_first_save(&given);
@@ -2296,8 +2318,14 @@ mod mapping_scroll_tests;
 #[path = "app/open_project_tests.rs"]
 mod open_project_tests;
 #[cfg(test)]
+#[path = "app/part_discard_tests.rs"]
+mod part_discard_tests;
+#[cfg(test)]
 #[path = "app/parts_band_tests.rs"]
 mod parts_band_tests;
+#[cfg(test)]
+#[path = "app/paste_table_tests.rs"]
+mod paste_table_tests;
 #[cfg(test)]
 #[path = "app/power_port_tests.rs"]
 mod power_port_tests;
@@ -2566,4 +2594,37 @@ mod theme_tests {
             assert!(told.is_empty(), "{told:?}");
         }
     }
+}
+
+/// The parts a Layout command moves (a drag, a typed position, a turn or
+/// flip, a group move, align or distribute), whose pads the app checks for
+/// a new short once it is applied.
+fn moved_parts(operation: &Operation) -> Option<Vec<sparksmith_core::Id>> {
+    use sparksmith_core::layout::LayoutCommand;
+    match operation {
+        Operation::Layout(LayoutCommand::Move { instance, .. }) => Some(vec![*instance]),
+        Operation::Layout(LayoutCommand::MoveParts { moves, .. }) => {
+            Some(moves.iter().map(|m| m.instance).collect())
+        }
+        Operation::Layout(
+            LayoutCommand::Align { instances, .. } | LayoutCommand::Distribute { instances, .. },
+        ) => Some(instances.clone()),
+        _ => None,
+    }
+}
+
+/// What a Layout delete says once it is applied: the object it removed.
+fn deleted_line(operation: &Operation) -> Option<&'static str> {
+    use sparksmith_core::instances::blocks::BlockCommand;
+    use sparksmith_core::layout::LayoutCommand;
+    Some(match operation {
+        Operation::Layout(LayoutCommand::DeleteTrack { .. }) => "Deleted the track",
+        Operation::Layout(LayoutCommand::DeleteVia { .. }) => "Deleted the via",
+        Operation::Layout(LayoutCommand::DeleteText { .. }) => "Deleted the text",
+        Operation::Fill(FillCommand::Delete { .. }) => "Deleted the fill",
+        Operation::Fill(FillCommand::DeleteKeepout { .. }) => "Deleted the keep-out",
+        Operation::Block(BlockCommand::Delete { ids }) if ids.len() == 1 => "Deleted the block",
+        Operation::Block(BlockCommand::Delete { .. }) => "Deleted the blocks",
+        _ => return None,
+    })
 }
