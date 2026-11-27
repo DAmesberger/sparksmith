@@ -711,7 +711,63 @@ impl Loaded<'_> {
         };
         let invoke = step::invoke(state, event).map_err(unwritten)?;
         let bytes = codec::encode(&invoke).map_err(unwritten)?;
-        let raw = self.invoke_raw(&bytes)?;
+        self.stepped(&bytes)
+    }
+
+    /// One step whose event is given as text, as a host of another
+    /// version of the step wire would write it: what [`Self::step`] does
+    /// after writing its event.
+    pub fn step_text(&self, state: &str, event: &str) -> Result<Stepped, Failure> {
+        use sparksmith_generator_abi::step;
+        let mut params = v1::Params::new();
+        params.insert(step::PARAM_STATE.into(), v1::ParamValue::Text(state.into()));
+        params.insert(step::PARAM_EVENT.into(), v1::ParamValue::Text(event.into()));
+        let invoke = v1::Invoke {
+            abi: v1::ABI,
+            capability: step::STEP.into(),
+            params,
+            scope: None,
+        };
+        let bytes = codec::encode(&invoke).map_err(|e| {
+            fail(
+                "generator.request_invalid",
+                format!("The step could not be written: {e}. It was not run."),
+            )
+        })?;
+        self.stepped(&bytes)
+    }
+
+    /// The refusal of a module that cannot read the host's event: built on
+    /// an older (or newer) step wire. Names the module, its ABI and the
+    /// field it does not know, from its own words.
+    fn wire_behind(&self, said: &str) -> Failure {
+        let field = said
+            .split_once("unknown field `")
+            .and_then(|(_, rest)| rest.split_once('`'))
+            .map(|(field, _)| field.to_owned());
+        let module = self.describe_harness().map_or_else(
+            |_| "The plugin".to_owned(),
+            |d| format!("The plugin {} version {} (ABI {})", d.id, d.version, d.abi),
+        );
+        let what = field.as_deref().map_or_else(
+            || "an event".to_owned(),
+            |f| format!("the field `{f}` of an event"),
+        );
+        Failure {
+            problems: vec![v1::Problem {
+                code: "plugin.step_wire".into(),
+                field,
+                message: format!(
+                    "{module} cannot read {what} this application writes: it was built on another version of the step wire, so rebuild it with this version's SDK. It said: {said} Nothing was changed."
+                ),
+            }],
+        }
+    }
+
+    /// Run one written step and read its output or its refusal.
+    fn stepped(&self, bytes: &[u8]) -> Result<Stepped, Failure> {
+        use sparksmith_generator_abi::step;
+        let raw = self.invoke_raw(bytes)?;
         let limit = self.runtime.limits.response_bytes;
         match raw.status {
             v1::STATUS_OK => {
@@ -734,6 +790,11 @@ impl Loaded<'_> {
                         "generator.invalid_output",
                         "The plugin refused the step without saying why. Nothing was changed.",
                     ));
+                }
+                // A module built on an older step wire cannot read an event
+                // this host writes: name the module, its ABI and the field.
+                if let Some(behind) = body.errors.iter().find(|p| p.code == "step.event") {
+                    return Err(self.wire_behind(&behind.message));
                 }
                 Err(Failure {
                     problems: body.errors,

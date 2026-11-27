@@ -1014,3 +1014,113 @@ fn a_datasheet_picker_loads_the_current_project_folder_and_selects_its_file() ->
     }
     Ok(())
 }
+
+/// A dropped KiCad project offers the KiCad-import plugin, by the
+/// extension its manifest names (`kicad_pro`), whether the project file or
+/// the folder holding it is dropped; the dropped path is its project input.
+/// No menu item or command imports KiCad: only this offer.
+#[test]
+fn a_dropped_kicad_project_offers_the_import_plugin() -> Fallible {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("workflows");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kicad-import/kicad-import"),
+        &folder.join("kicad-import"),
+    )?;
+    let project = dir.path().join("board");
+    std::fs::create_dir_all(&project)?;
+    let pro = project.join("board.kicad_pro");
+    std::fs::write(&pro, "{}")?;
+    std::fs::write(project.join("board.kicad_pcb"), "(kicad_pcb)")?;
+    for dropped in [pro.clone(), project.clone()] {
+        let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+        let refused = cards.drop_files(vec![dropped.clone()]);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(cards.offers(), 1, "{}", dropped.display());
+    }
+    // A file of another extension offers nothing.
+    let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "text")?;
+    assert_eq!(cards.drop_files(vec![notes]).len(), 1);
+    assert_eq!(cards.offers(), 0);
+    Ok(())
+}
+
+/// A project value has its own picker, never the datasheet one: File…
+/// asks for a file filtered to the input's accepted extensions, Folder…
+/// for a folder, which must hold such a file; the path is its value.
+#[test]
+fn a_project_field_picks_a_file_or_folder_of_its_extensions() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Project {
+            field: field("project", "KiCad project", false),
+            accept: vec!["kicad_pro".into()],
+            path: None,
+        },
+    );
+    chat.settle();
+    chat.click(Role::Button, "File…")?;
+    let [CardAction::PickProject { card, picker }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        picker,
+        &ProjectPicker {
+            mode: PickMode::File,
+            extensions: vec!["kicad_pro".into()],
+        }
+    );
+    let card = card.clone();
+    chat.actions.clear();
+    chat.click(Role::Button, "Folder…")?;
+    let [CardAction::PickProject { picker, .. }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(picker.mode, PickMode::Folder);
+    chat.actions.clear();
+    // A folder without a project file, or a PDF, is refused; a folder
+    // holding one is taken.
+    let empty = chat.dir.path().join("empty");
+    std::fs::create_dir_all(&empty)?;
+    assert!(chat.cards.project_picked(&card, empty).is_some());
+    let pdf = chat.pdf("sheet.pdf")?;
+    assert!(chat.cards.project_picked(&card, pdf).is_some());
+    let board = chat.dir.path().join("board");
+    std::fs::create_dir_all(&board)?;
+    std::fs::write(board.join("board.kicad_pro"), "{}")?;
+    assert_eq!(chat.cards.project_picked(&card, board.clone()), None);
+    chat.read()?;
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        Value::Object(values.clone()),
+        json!({"project": [board.display().to_string()]})
+    );
+    Ok(())
+}

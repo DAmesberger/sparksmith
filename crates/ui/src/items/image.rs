@@ -10,7 +10,7 @@ use serde_json::Value;
 /// The tallest picture, in points.
 const MAX_HEIGHT: f32 = 480.0;
 
-pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value) {
+pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value, large: bool) {
     let value = read(data, at);
     let picture = match value {
         Value::Object(_) => host.page(ui, value).map(|(texture, size)| (texture, size, evidence_line(value))),
@@ -20,6 +20,6 @@ pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value) 
         crate::chat_cards::note(ui, "The picture is not shown here");
         return;
     };
-    let scale = (ui.available_width() / size.x.max(1.0)).min(MAX_HEIGHT / size.y.max(1.0)).min(1.0);
+    let scale = (ui.available_width() / size.x.max(1.0)).min(super::room(ui, large, MAX_HEIGHT) / size.y.max(1.0)).min(1.0);
     ui.add(egui::Image::new((texture, size * scale)).alt_text(name));
 }

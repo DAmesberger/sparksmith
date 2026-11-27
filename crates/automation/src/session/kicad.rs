@@ -132,9 +132,10 @@ struct FootprintRow {
 struct PartRow {
     index: usize,
     lib_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null when it has none: every part has the key, so a list of the
+    /// parts' values (`/parts/*/value`) stays aligned with the parts.
     value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Null when it has none, as `value`.
     part_number: Option<String>,
     prefix: String,
     /// Its lands in the footprint's frame, as `library.match_generators`
@@ -244,6 +245,11 @@ pub enum Make {
     SourceLands,
     /// This shipped preset (`generator/preset`), when its lands fit.
     Preset(String),
+    /// This revision of the open project's library (the component's lineage
+    /// and revision), placed as that part, not made again: copied with its
+    /// closure and posed on the source's lands. Its copper may differ from
+    /// the file's; `kicad.compare_copper` says how.
+    Library(sparksmith_core::ComponentRef),
 }
 
 /// One part's choice.
@@ -281,6 +287,22 @@ pub(super) struct BuildReply {
     report: Vec<CaseRow>,
     /// The report for people: counts only, no names from the file.
     summary: String,
+    /// How each of the read's parts was made, by its index: what
+    /// `kicad.compare_copper` then holds against the source.
+    parts: Vec<BuiltPart>,
+}
+
+/// One part as the build made it.
+#[derive(Serialize, JsonSchema)]
+struct BuiltPart {
+    part: usize,
+    /// The footprint its first use placed; null when it has none, so
+    /// `/parts/*/footprint` stays aligned with the parts.
+    footprint: Option<sparksmith_core::FootprintRef>,
+    /// The generator that made it (`generator/preset`, or the generator
+    /// alone); absent for a part of the source's own lands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generator: Option<String>,
 }
 
 fn cases(report: &sparksmith_kicad::Report) -> Vec<CaseRow> {
@@ -556,6 +578,18 @@ impl Session {
                     named("a preset", &name)?;
                     Choice::Preset(name)
                 }
+                Make::Library(component) => {
+                    if self.engine.project().library.component(component).is_none() {
+                        return Err(refused(
+                            "kicad.build",
+                            format!(
+                                "the library holds no component {} revision {}",
+                                component.id.0, component.revision.0
+                            ),
+                        ));
+                    }
+                    Choice::Library(component)
+                }
             };
             if choices.insert(choice.part, make).is_some() {
                 return Err(refused(
@@ -582,8 +616,47 @@ impl Session {
             Some(runtime),
             &mut self.kicad.presets,
             &choices,
+            Some(std::sync::Arc::new(self.engine.project().library.clone())),
         )
         .map_err(|why| refused("kicad.build", why))?;
+        let inventory = source
+            .inventory()
+            .map_err(|why| refused("kicad.build", why))?;
+        let project = built.engine.project();
+        let made: Vec<BuiltPart> = inventory
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(part, row)| {
+                let instance = row
+                    .uses
+                    .first()
+                    .and_then(|r| project.instance_by_designator(r));
+                let footprint = instance
+                    .and_then(|i| sparksmith_core::instances::resolve(&project.library, i).ok())
+                    .and_then(|r| r.physical)
+                    .map(|p| sparksmith_core::FootprintRef {
+                        id: p.footprint.id,
+                        revision: p.footprint.revision,
+                    });
+                let generator = instance.and_then(|i| {
+                    project
+                        .library
+                        .generated
+                        .iter()
+                        .find(|g| g.root.id == i.component.id)
+                        .map(|g| match &g.from.preset {
+                            Some(preset) => format!("{}/{preset}", g.from.generator),
+                            None => g.from.generator.clone(),
+                        })
+                });
+                BuiltPart {
+                    part,
+                    footprint,
+                    generator,
+                }
+            })
+            .collect();
         self.engine.replace_document(built.engine.to_file())?;
         self.path = None;
         self.disk = None;
@@ -596,6 +669,7 @@ impl Session {
             revision: self.engine.revision(),
             report: cases(&built.report),
             summary: built.report.summary(),
+            parts: made,
         })?)
     }
 }

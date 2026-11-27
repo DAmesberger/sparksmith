@@ -936,3 +936,55 @@ fn an_item_that_stays_open_gets_each_thing_the_person_does() -> Fallible {
     assert_eq!(inputs, 3);
     Ok(())
 }
+
+/// A module built on another version of the step wire cannot read an
+/// event this host writes (as a module built before the model event's
+/// `samples` cannot): the step fails with a named refusal that says which
+/// module, its ABI and the field, never a bare decoding error.
+#[test]
+fn a_module_on_another_step_wire_is_refused_by_name_and_field() -> Fallible {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let module = runtime.load(&fixture()?).map_err(|f| f.to_string())?;
+    let described = module.describe_harness().map_err(|f| f.to_string())?;
+    // A model event with a field this module's wire does not have.
+    let event = json!({"model": {"id": 1, "answers": [], "handles": [], "refusals": [],
+        "usage": {"requests": 1, "input_tokens": 10, "output_tokens": 5}, "later": []}});
+    let Err(failure) = module.step_text("", &event.to_string()) else {
+        return Err("the module read a field it does not know".into());
+    };
+    let problem = failure.problems.first().ok_or("no problem")?;
+    assert_eq!(problem.code, "plugin.step_wire", "{failure}");
+    assert_eq!(problem.field.as_deref(), Some("later"));
+    for named in [
+        format!("The plugin {} version {}", described.id, described.version),
+        format!("(ABI {})", described.abi),
+        "cannot read the field `later` of an event".to_owned(),
+        "rebuild it with this version's SDK".to_owned(),
+    ] {
+        assert!(
+            problem.message.contains(&named),
+            "{named}: {}",
+            problem.message
+        );
+    }
+    // The same event as the host writes it reads.
+    let written = Event::Model {
+        id: 1,
+        answers: Vec::new(),
+        handles: Vec::new(),
+        refusals: Vec::new(),
+        usage: Usage::default(),
+        samples: vec![Usage::default()],
+    };
+    let text = serde_json::to_value(&written)?.to_string();
+    if let Err(failure) = module.step_text("", &text) {
+        assert!(
+            failure
+                .problems
+                .iter()
+                .all(|p| p.code != "plugin.step_wire"),
+            "{failure}"
+        );
+    }
+    Ok(())
+}

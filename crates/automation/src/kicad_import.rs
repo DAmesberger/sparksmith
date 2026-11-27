@@ -153,6 +153,7 @@ fn import_with(
         runtime.map(|runtime| runtime()),
         presets,
         &Choices::new(),
+        None,
     )
 }
 
@@ -247,6 +248,10 @@ pub enum Choice {
     /// This shipped preset (`generator/preset`), when its lands fit; else
     /// a project part of the source's lands, saying why.
     Preset(String),
+    /// This revision of the open project's library, placed as that part:
+    /// copied with its closure and posed on the source's lands; else a
+    /// project part of the source's lands, saying why.
+    Library(sparksmith_core::ComponentRef),
 }
 
 /// The choices of a build, by part index; a part not named is [`Choice::Auto`].
@@ -262,13 +267,14 @@ pub(crate) fn build(
     >,
     presets: &mut crate::kicad_models::presets::Presets,
     choices: &Choices,
+    library: Option<std::sync::Arc<sparksmith_core::library::Library>>,
 ) -> Result<KicadImport, String> {
     let folder = sparksmith_io::kicad_files::folder(&source.board);
     let defaults = sparksmith_io::new_project::shipped().map_err(|e| e.to_string())?;
     let mut models = runtime
         .map(|runtime| crate::kicad_models::Models::new(folder, runtime, presets))
         .transpose()?
-        .map(|m| m.with_choices(choices.clone()));
+        .map(|m| m.with_choices(choices.clone()).with_library(library));
     let imported = sparksmith_kicad::import::import_with_models(
         &source.bytes,
         &sparksmith_kicad::Setup {

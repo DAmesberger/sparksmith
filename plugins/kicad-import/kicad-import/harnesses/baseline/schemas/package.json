@@ -1,0 +1,6 @@
+{
+  "help": "The package a part number names.",
+  "fields": {
+    "code": {"type": "text", "help": "The package's code as the manufacturer writes it; empty when the part number does not tell it"}
+  }
+}

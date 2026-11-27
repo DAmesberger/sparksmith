@@ -52,8 +52,9 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
         .collect();
     let chosen: Option<String> = draw.state.answer.chosen.get(&part).and_then(|c| c.first().cloned());
     let live = draw.live();
-    let side = ui.available_width().clamp(0.0, MAX_SIDE);
+    let side = ui.available_width().clamp(0.0, super::room(ui, draw.item.large, MAX_SIDE));
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    super::hold_arrows(ui, &response);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, t.control_radius, t.field);
     let look = |number: &str| PinLook {

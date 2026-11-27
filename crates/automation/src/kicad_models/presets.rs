@@ -23,11 +23,11 @@ use std::sync::Arc;
 
 /// Least bound on each land centre's distance from the preset's, after the
 /// best common translation and quarter turn: 0.15 mm.
-const CENTRE_FLOOR_NM: f64 = 150_000.0;
+pub(super) const CENTRE_FLOOR_NM: f64 = 150_000.0;
 /// The bound grows to this fraction of the preset's smallest centre-to-centre
 /// distance (its pitch, or a two-pad part's span) when that is larger. 15%
 /// admits common chip land spans (a 0603 chip's pads 1.3 to 1.65 mm apart).
-const CENTRE_FRACTION: f64 = 0.15;
+pub(super) const CENTRE_FRACTION: f64 = 0.15;
 /// Lands of at most this many pads need a preset of the designator's prefix
 /// or the footprint's name.
 const PREFIX_REQUIRED_MAX_PADS: usize = 2;

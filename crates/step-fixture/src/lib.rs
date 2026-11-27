@@ -16,6 +16,11 @@
 //! allows, hand the case to the person when it does not, let the person
 //! choose the generator, then make the part. Settled decisions go to the
 //! host's ledger; the state keeps what is open.
+//!
+//! With the `show` input it does only this instead: it shows the item of
+//! its bundle's layout `show` with the data `show_data`, waits for the
+//! person's answer and ends with that answer as its result, so a test can
+//! drive any of the app's item components end to end.
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 extern crate alloc;
@@ -30,8 +35,8 @@ use sparksmith_generator_sdk::export_plugin;
 use sparksmith_generator_sdk::step::Plugin;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, Request, Source, Status,
-    Usage, Verified,
+    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, PLACE_CHAT, Request, Source,
+    Status, Usage, Verified, Waits,
 };
 
 /// The state format this module writes.
@@ -46,7 +51,9 @@ pub const KIND_GENERATOR: &str = "package.generator";
 pub struct Inputs {
     pub part: String,
     /// The attached datasheets, as the host gives a `files` input: the
-    /// first is read, its first two pages.
+    /// first is read, its first two pages. A `show` run reads none, and
+    /// the host leaves an optional input it was not given out.
+    #[serde(default)]
     pub datasheets: Vec<Sheet>,
     /// The package's terminals: what the plugin's own rule checks.
     pub terminals: u32,
@@ -62,6 +69,13 @@ pub struct Inputs {
     /// Ballast carried in the state, for size measurements only.
     #[serde(default)]
     pub pad: String,
+    /// An item layout of the bundle to show instead of the toy part
+    /// design; its answer is the run's result.
+    #[serde(default)]
+    pub show: String,
+    /// The shown item's data, as JSON text.
+    #[serde(default)]
+    pub show_data: String,
 }
 
 /// One attached document.
@@ -119,7 +133,7 @@ pub enum Phase {
 #[serde(deny_unknown_fields)]
 pub struct Open {
     pub id: u32,
-    /// `read`, `model`, `check`, `choose`, `escalate` or `apply`.
+    /// `read`, `model`, `check`, `choose`, `escalate`, `apply` or `show`.
     pub what: String,
     /// The page of a `read`.
     pub page: u32,
@@ -161,6 +175,11 @@ pub struct State {
     pub generator: String,
     pub tokens: u64,
     pub pad: String,
+    /// The layout and data of the item a `show` run shows.
+    #[serde(default)]
+    pub show: String,
+    #[serde(default)]
+    pub show_data: String,
 }
 
 fn open(state: &mut State, what: &str, page: u32) -> Open {
@@ -275,6 +294,13 @@ fn request_for(state: &State, entry: &Open) -> Request {
             want: vec!["/findings".into()],
             dry_run: false,
         },
+        "show" => Request::Item {
+            id: entry.id,
+            layout: state.show.clone(),
+            data: state.show_data.clone(),
+            waits: Waits::Once,
+            place: PLACE_CHAT.into(),
+        },
         "choose" => Request::Decide {
             id: entry.id,
             decision: generator_decision(state, None, Status::Person),
@@ -340,6 +366,36 @@ fn refused(state: &mut State, problems: Vec<String>) -> Vec<Request> {
     }
 }
 
+/// A `show` run: the item, then its answer as the result.
+fn show(inputs: Inputs) -> (State, Vec<Request>) {
+    let mut state = State {
+        v: STATE_VERSION,
+        phase: Phase::Choosing,
+        part: inputs.part,
+        document: String::new(),
+        terminals: inputs.terminals,
+        max_attempts: 1,
+        candidates: Vec::new(),
+        check: String::new(),
+        apply: String::new(),
+        next_id: 1,
+        open: Vec::new(),
+        pages: Vec::new(),
+        attempt: 0,
+        attempts_total: 0,
+        proposal: String::new(),
+        problems: Vec::new(),
+        generator: String::new(),
+        tokens: 0,
+        pad: String::new(),
+        show: inputs.show,
+        show_data: inputs.show_data,
+    };
+    let entry = open(&mut state, "show", 0);
+    let requests = vec![request_for(&state, &entry)];
+    (state, requests)
+}
+
 fn end(state: &mut State, phase: Phase, outcome: Outcome, summary: String) -> Vec<Request> {
     state.phase = phase;
     state.open.clear();
@@ -385,6 +441,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 .map_err(|e| format!("the inputs do not read: {e}"))?;
             let policies: Policies = codec::read(policies.as_bytes(), limit)
                 .map_err(|e| format!("the policies do not read: {e}"))?;
+            if !inputs.show.is_empty() {
+                return Ok(show(inputs));
+            }
             let max_attempts = policies
                 .decisions
                 .get(KIND_PIN_TABLE)
@@ -429,6 +488,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 generator: String::new(),
                 tokens: 0,
                 pad: inputs.pad,
+                show: String::new(),
+                show_data: String::new(),
             };
             let mut requests = Vec::new();
             // A parallel group: the replies may come in any order.
@@ -599,11 +660,31 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             };
             (state, requests)
         }
-        (Some(mut state), Event::Answer { id, values, .. }) => {
+        (
+            Some(mut state),
+            Event::Answer {
+                id, action, values, ..
+            },
+        ) => {
             let Some(at) = state.open.iter().position(|o| o.id == id) else {
                 return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            if entry.what == "show" {
+                state.phase = Phase::Done;
+                state.open.clear();
+                // The action and the answer, as the result card's data.
+                let summary = format!("Answered {} with {action}", state.show);
+                let result = format!("{{\"action\":{},\"values\":{values}}}", json(&action));
+                return Ok((
+                    state,
+                    vec![Request::Done {
+                        outcome: Outcome::Made,
+                        summary,
+                        result,
+                    }],
+                ));
+            }
             #[derive(Deserialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Chosen {

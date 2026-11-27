@@ -10,10 +10,10 @@ use serde_json::Value;
 /// The tallest preview, in points.
 const MAX_HEIGHT: f32 = 320.0;
 
-pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value) {
+pub(super) fn show(ui: &mut Ui, host: &dyn super::Host, at: &str, data: &Value, large: bool) {
     let handle = shown(read(data, at));
     let width = ui.available_width();
-    let size = vec2(width, (width * 0.8).min(MAX_HEIGHT));
+    let size = vec2(width, (width * 0.8).min(super::room(ui, large, MAX_HEIGHT)));
     match host.preview3d(ui, size, &handle) {
         Some((response, name)) => {
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("3D preview of {name}")));

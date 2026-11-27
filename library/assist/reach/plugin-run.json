@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "plugin-run",
+  "about": "What a plugin run may reach, owned by the app and not by any plugin (docs/decision-engine.md §8): what the chat may reach, and the kicad module up to an ask, for the KiCad-import plugin. A run gets the smaller of this and its plugin's manifest reach; the chat's own model has no kicad module, so a KiCad project is imported only through the plugin's rules.",
+  "modules": {
+    "help": "read",
+    "project": "edit",
+    "files": "ask",
+    "schematic": "edit",
+    "layout": "edit",
+    "rules": "edit",
+    "library": "ask",
+    "generators": "edit",
+    "checks": "edit",
+    "fab": "ask",
+    "model3d": "ask",
+    "kicad": "ask",
+    "assist": "edit",
+    "view": "show"
+  },
+  "reach": ["window", "files", "runtime"],
+  "unasked": ["library.publish", "library.publish_with_parts"]
+}

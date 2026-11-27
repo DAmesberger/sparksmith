@@ -257,6 +257,25 @@ pub struct Seen {
     pub code: String,
     /// The directions of its functions as written, in order.
     pub directions: Vec<String>,
+    /// Its functions whole, kept only for a row whose type the map does not
+    /// settle: the person may change a direction, and the row is written
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<Said>,
+}
+
+/// One function of a row as written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Said {
+    pub label: String,
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peripheral: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mux: String,
 }
 
 /// The kind of the role map a peripheral is: its stated kind, or the kind
@@ -489,6 +508,20 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             name: row.name.trim().to_string(),
             code: row.code.trim().to_string(),
             directions: functions.iter().map(|f| f.direction.to_string()).collect(),
+            functions: if state.type_map.contains_key(row.code.trim()) {
+                Vec::new()
+            } else {
+                functions
+                    .iter()
+                    .map(|f| Said {
+                        label: f.label.into(),
+                        direction: f.direction.into(),
+                        peripheral: f.peripheral.into(),
+                        role: f.role.into(),
+                        mux: f.mux.into(),
+                    })
+                    .collect()
+            },
         });
         pins.push(EditPin {
             row: row_key(&number),
@@ -568,6 +601,30 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 tools: Vec::new(),
                 samples: 1,
             }
+        }
+        "pin-check" => Request::Item {
+            id,
+            layout: PINS_LAYOUT.into(),
+            data: check_data(state),
+            waits: sparksmith_generator_sdk::step::wire::Waits::Once,
+            place: crate::PLACE_CHAT.into(),
+        },
+        "pin-fix" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-apply" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Apply<'a> {
+                handle: &'a str,
+                expected_revision: u64,
+            }
+            call(
+                "assist.pinout_apply",
+                json(&Apply {
+                    handle: &state.pin_doc,
+                    expected_revision: state.revision,
+                }),
+                &[],
+            )
         }
         "pin-vote" => Request::Model {
             id,
@@ -709,6 +766,7 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
         state.split.clear();
+        state.said.clear();
         ask(state, "pins", Phase::Pins)
     } else {
         let mut requests = vec![Request::Record {
@@ -785,12 +843,17 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
     )
 }
 
-/// The count held: the table is settled.
+/// The count held: the table is settled. Rows the vote split go to the
+/// person; then the pinout is applied to the made part's draft.
 pub fn counted(state: &mut State) -> Vec<Request> {
     let mut requests = vec![Request::Record {
         decisions: vec![pins_decision(state, true, "")],
     }];
-    requests.extend(finish(state, "read", ""));
+    requests.extend(if state.split.is_empty() {
+        crate::ask(state, "pin-apply", Phase::PinApply)
+    } else {
+        crate::ask(state, "pin-check", Phase::PinCheck)
+    });
     requests
 }
 
@@ -798,9 +861,14 @@ pub fn counted(state: &mut State) -> Vec<Request> {
 /// or `unread` with why.
 pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
     state.pins = pins.to_string();
-    let summary = cut(if pins == "read" {
+    let summary = cut(if pins == "applied" {
         format!(
-            "{} Its {} pins are read and numbered as the package.",
+            "{} Its {} pins are read, numbered as the package and applied to its draft.",
+            state.made_summary, state.terminals
+        )
+    } else if pins == "read" {
+        format!(
+            "{} Its {} pins are read and numbered as the package; they are not applied: {why}",
             state.made_summary, state.terminals
         )
     } else {
@@ -915,6 +983,17 @@ pub fn voted(
             .collect();
         // Every sample asked answered, and each gives what was written.
         let agree = read.len() == asked && given.iter().all(|g| *g == written);
+        let said = given
+            .iter()
+            .map(|g| {
+                if g.is_empty() {
+                    "nothing".into()
+                } else {
+                    g.join(", ")
+                }
+            })
+            .collect::<Vec<String>>()
+            .join(" / ");
         let note = if agree {
             format!(
                 "{} of {} samples give {}",
@@ -923,21 +1002,7 @@ pub fn voted(
                 written.join(", ")
             )
         } else {
-            let said: Vec<String> = given
-                .iter()
-                .map(|g| {
-                    if g.is_empty() {
-                        "nothing".into()
-                    } else {
-                        g.join(", ")
-                    }
-                })
-                .collect();
-            format!(
-                "written {}; the samples give {}",
-                written.join(", "),
-                said.join(" / ")
-            )
+            format!("written {}; the samples give {said}", written.join(", "))
         };
         let mut made = row_decision(state, row);
         if let Some(answer) = made.answer.as_mut() {
@@ -950,6 +1015,7 @@ pub fn voted(
             made.status = Status::Settled;
         } else {
             state.split.push(row.clone());
+            state.said.push(said);
         }
         decisions.push(made);
         rows.push(Vote {
@@ -997,4 +1063,209 @@ pub fn voted(
     let mut requests = vec![Request::Record { decisions }];
     requests.extend(counted(state));
     requests
+}
+
+/// The layout of the item that asks the person about the rows the vote
+/// split (`data/items/pins.json`).
+pub const PINS_LAYOUT: &str = "pins";
+
+/// A function of a split row as the pins item shows it.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct CheckRow<'a> {
+    /// The table's key: the pin's number, with the function's place
+    /// after the first (`6`, `6 (2)`).
+    pin: String,
+    /// The pin's number, which the pin map colours.
+    number: &'a str,
+    name: &'a str,
+    #[serde(rename = "type")]
+    code: &'a str,
+    function: &'a str,
+    /// What each sample of the vote gave the pin.
+    samples: String,
+    direction: &'a str,
+    state: &'static str,
+    detail: Evidence,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Check<'a> {
+    title: String,
+    summary: String,
+    /// The made part's component draft: the pin map draws its package.
+    package: String,
+    rows: Vec<CheckRow<'a>>,
+    /// The pin table's page, beside the table.
+    source: Evidence,
+}
+
+/// The pin table's page as evidence, quoting `quote`.
+fn page(state: &State, quote: &str) -> Evidence {
+    Evidence {
+        source: Source::Document,
+        reference: state.pages.document.clone(),
+        page: state.pages.pin_table,
+        location: "pin table".into(),
+        quote: quote.into(),
+    }
+}
+
+/// The pins item's data: each function of each split row, its direction
+/// as written and editable, what the samples gave, the pin map of the made
+/// part and the pin table's page.
+fn check_data(state: &State) -> String {
+    let mut rows = Vec::new();
+    for (row, said) in state.split.iter().zip(&state.said) {
+        for (n, function) in row.functions.iter().enumerate() {
+            rows.push(CheckRow {
+                pin: if n == 0 {
+                    row.number.clone()
+                } else {
+                    format!("{} ({})", row.number, n + 1)
+                },
+                number: &row.number,
+                name: &row.name,
+                code: &row.code,
+                function: &function.label,
+                samples: said.clone(),
+                direction: &function.direction,
+                state: "check",
+                detail: page(state, &row.name),
+            });
+        }
+    }
+    let first = state.split.first().map_or("", |row| row.name.as_str());
+    json(&Check {
+        title: cut(format!("Pins of {} to check", state.part)),
+        summary: cut(format!(
+            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as page {} gives it, then apply the pins to the made part.",
+            state.split.len(),
+            state.pages.pin_table
+        )),
+        package: format!("draft:{}", state.component_draft),
+        rows,
+        source: page(state, first),
+    })
+}
+
+/// A table cell the person changed, as the item answers it.
+#[derive(Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Cell {
+    row: String,
+    column: String,
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Answered {
+    #[serde(default)]
+    cells: Vec<Cell>,
+}
+
+/// The person's answer to the pins item: `apply` writes each split row
+/// again with the directions as the person left them, records them as the
+/// person's, and previews again before the pins are applied; any other
+/// action leaves the pins read and not applied.
+pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    if action != "apply" {
+        state.split.clear();
+        state.said.clear();
+        return finish(state, "read", "the person left them unapplied.");
+    }
+    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let mut split = core::mem::take(&mut state.split);
+    state.said.clear();
+    for cell in answer.cells.iter().filter(|c| c.column == "direction") {
+        let value = cell.value.trim();
+        if !DIRECTIONS.contains(&value) {
+            continue;
+        }
+        // `6` is the first function of pin 6, `6 (2)` its second.
+        let (number, place) = match cell.row.split_once(" (") {
+            Some((number, rest)) => (
+                number,
+                rest.trim_end_matches(')').parse::<usize>().unwrap_or(1),
+            ),
+            None => (cell.row.as_str(), 1),
+        };
+        if let Some(function) = split
+            .iter_mut()
+            .find(|row| row.number == number)
+            .and_then(|row| row.functions.get_mut(place.saturating_sub(1)))
+        {
+            function.direction = value.into();
+        }
+    }
+    let mut decisions = Vec::new();
+    for row in &mut split {
+        row.directions = row.functions.iter().map(|f| f.direction.clone()).collect();
+        let mut made = row_decision(state, row);
+        if let Some(answer) = made.answer.as_mut() {
+            answer.by = "person".into();
+            answer.why = cut(format!(
+                "Set by the person from page {}: {}.",
+                state.pages.pin_table,
+                row.directions.join(", ")
+            ));
+            answer.verified.push(verified("person", true, ""));
+            answer.confidence = Confidence::High;
+        }
+        made.status = Status::Settled;
+        decisions.push(made);
+    }
+    state.pin_edit = fix_params(state, &split);
+    let mut requests = vec![Request::Record { decisions }];
+    requests.extend(crate::ask(state, "pin-fix", Phase::PinFix));
+    requests
+}
+
+/// `assist.pinout_edit` writing `rows` again into the working document.
+fn fix_params(state: &State, rows: &[Seen]) -> String {
+    let pins = rows
+        .iter()
+        .map(|row| {
+            let functions: Vec<EditFunction<'_>> = row
+                .functions
+                .iter()
+                .map(|f| {
+                    let (signal, drive) = signal_and_drive(&f.direction);
+                    EditFunction {
+                        label: &f.label,
+                        direction: &f.direction,
+                        signal,
+                        drive,
+                        peripheral: &f.peripheral,
+                        role: &f.role,
+                        mux: &f.mux,
+                    }
+                })
+                .collect();
+            EditPin {
+                row: row_key(&row.number),
+                number: BTreeMap::from([(state.code.as_str(), row.number.clone())]),
+                name: &row.name,
+                class: if functions.is_empty() {
+                    "device_nc"
+                } else {
+                    "electrical"
+                },
+                default: (functions.len() > 1).then(|| functions[0].label),
+                functions,
+            }
+        })
+        .collect();
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fix<'a> {
+        handle: &'a str,
+        pins: Vec<EditPin<'a>>,
+    }
+    json(&Fix {
+        handle: &state.pin_doc,
+        pins,
+    })
 }

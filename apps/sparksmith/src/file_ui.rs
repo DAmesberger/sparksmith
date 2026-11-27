@@ -1195,6 +1195,44 @@ impl FileUi {
         }));
         receiver
     }
+    /// Pick one project for a workflow's project field, with the same
+    /// parented native picker: a file of one of `picker`'s extensions, or a
+    /// folder. The path (none when cancelled) arrives on the returned
+    /// channel.
+    pub fn pick_project(
+        &self,
+        picker: &crate::workflow_cards::ProjectPicker,
+    ) -> Receiver<Option<PathBuf>> {
+        let dialog = self.picker.clone().set_directory(&self.folder);
+        let future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
+        > = match picker.mode {
+            crate::workflow_cards::PickMode::Folder => Box::pin(
+                dialog
+                    .set_title("Choose the project's folder")
+                    .pick_folder(),
+            ),
+            crate::workflow_cards::PickMode::File => {
+                let extensions: Vec<String> = picker
+                    .extensions
+                    .iter()
+                    .flat_map(|e| [e.to_ascii_lowercase(), e.to_ascii_uppercase()])
+                    .collect();
+                Box::pin(
+                    dialog
+                        .set_title("Choose the project")
+                        .add_filter("Project", &extensions)
+                        .pick_file(),
+                )
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let picked = pollster::block_on(future).map(|handle| handle.path().to_path_buf());
+            let _ = sender.send(picked);
+        }));
+        receiver
+    }
     /// Pick PDF documents for a workflow's datasheet field, with the same
     /// parented native picker; the paths (none when cancelled) arrive on
     /// the returned channel.
