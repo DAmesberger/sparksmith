@@ -135,6 +135,11 @@ impl ListView<'_> {
         self.id.with("focus")
     }
 
+    /// Whether this list holds the keyboard.
+    pub fn has_focus(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(self.focus_id()))
+    }
+
     /// Give this list the keyboard.
     pub fn request_focus(&self, ctx: &egui::Context) {
         let mut state = ListState::load(ctx, self.id);

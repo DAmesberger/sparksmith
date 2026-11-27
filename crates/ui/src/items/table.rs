@@ -321,10 +321,8 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
         footer.push_str(&format!(" \u{b7} {} selected", out.state.selection.len()));
     }
     view::footer(ui, &footer);
-    if draw.item.active && !draw.state.focused {
-        draw.state.focused = true;
-        list_view.request_focus(ui.ctx());
-    }
+    let inside = list_view.has_focus(ui.ctx()) || tstate.editing.is_some();
+    super::keep_keyboard(ui, draw, id, inside, || list_view.request_focus(ui.ctx()));
     draw.state.tables.insert(part, tstate);
 }
 

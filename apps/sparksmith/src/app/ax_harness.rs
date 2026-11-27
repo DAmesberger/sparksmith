@@ -107,6 +107,10 @@ impl Ax {
         // The icons the window installs at startup (`App::new`), once per
         // process; without them a test's frames draw none.
         sparksmith_ui::icon_svg::install();
+        // The lists' keys too: without them a test's lists take no key, or
+        // take them only when an earlier test of the process installed
+        // them.
+        crate::kit::list::install();
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut files = FileUi::with_directory(

@@ -58,10 +58,8 @@ fn control(ui: &mut Ui, draw: &mut Draw<'_, '_>, column: &Column, key: &str, hel
             } else {
                 crate::chat_cards::text_input(ui, id, &mut text, false, MAX_TEXT, invalid)
             };
-            if draw.item.active && !draw.state.focused {
-                draw.state.focused = true;
-                response.request_focus();
-            }
+            let inside = response.has_focus();
+            super::keep_keyboard(ui, draw, response.id, inside, || response.request_focus());
             draw.state.typed.insert(key.to_owned(), text.clone());
             if !response.lost_focus() || text == shown(held) {
                 return None;

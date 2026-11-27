@@ -241,8 +241,53 @@ pub struct ItemState {
     tables: BTreeMap<String, table::TableState>,
     /// Each canvas's view, by its id, once the person moved it.
     views: BTreeMap<String, CanvasView>,
-    /// Whether the first field or table took the keyboard already.
-    focused: bool,
+    /// Where the item's keyboard stands ([`keep_keyboard`]).
+    keyboard: Keyboard,
+}
+
+/// The keyboard of a waiting item: its first field or table takes it when
+/// the item becomes active and holds it until the person moves it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Keyboard {
+    /// Not asked for yet.
+    #[default]
+    Unasked,
+    /// Held by the widget `owner`; `acted` when the person clicked or
+    /// pressed Tab since the item last saw it hold the keyboard.
+    Held { owner: egui::Id, acted: bool },
+    /// The person moved it: the item does not ask again.
+    Released,
+}
+
+/// The waiting item's keyboard for the widget `owner` (its first field or
+/// table): taken (`take`) when the item becomes active, and taken back
+/// while the person has not moved it. Another widget that asks for the
+/// keyboard in between, such as the Component workspace's search that
+/// shows once the run drafts a part, took it for good before: the table's
+/// Down and Enter then did nothing, and Enter answered the item. A click or
+/// Tab that moves it releases it. `inside` says whether the keyboard is on
+/// this widget or on its own editor.
+pub(crate) fn keep_keyboard(ui: &Ui, draw: &mut Draw<'_, '_>, owner: egui::Id, inside: bool, take: impl FnOnce()) {
+    if !draw.item.active {
+        return;
+    }
+    let person = ui.input(|i| i.pointer.any_pressed() || i.pointer.any_released() || i.key_pressed(egui::Key::Tab));
+    match draw.state.keyboard {
+        Keyboard::Unasked => {
+            draw.state.keyboard = Keyboard::Held { owner, acted: false };
+            take();
+        }
+        Keyboard::Held { owner: held, acted } if held == owner => {
+            if inside {
+                draw.state.keyboard = Keyboard::Held { owner, acted: person };
+            } else if acted || person {
+                draw.state.keyboard = Keyboard::Released;
+            } else {
+                take();
+            }
+        }
+        Keyboard::Held { .. } | Keyboard::Released => {}
+    }
 }
 
 /// The components this app draws: every one of the contract's.

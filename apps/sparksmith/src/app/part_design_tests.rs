@@ -268,6 +268,51 @@ fn drafted_direction(ax: &Ax, label: &str) -> Option<String> {
 /// presses Apply the pins, and the made part's draft has that direction.
 #[test]
 fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallible {
+    let mut ax = pins_waiting()?;
+    // Before: nothing is applied, so no FB of the draft goes out.
+    assert_ne!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
+    pictures(&mut ax, "p2-pins-item")?;
+    // The table holds the keyboard: Down to the row, Enter edits it.
+    fb_direction_by_keyboard(&mut ax)?;
+    ax.type_text("output");
+    ax.key(egui::Key::Enter);
+    ax.settle();
+    assert!(
+        !ax.has(Role::TextInput, "Direction of 6"),
+        "the edit is committed: {}",
+        ax.dump()
+    );
+    // Then down to Apply, above the composer.
+    let composer = ax
+        .find(Role::Label, "Component · nothing selected")?
+        .rect
+        .top();
+    let mut apply = ax.find(Role::Button, "Apply the pins")?;
+    for _ in 0..40 {
+        if apply.rect.bottom() < composer {
+            break;
+        }
+        scroll(&mut ax, apply.center().x, -60.0);
+        apply = ax.find(Role::Button, "Apply the pins")?;
+    }
+    ax.click_at(apply.center());
+    wait(&mut ax, "the run's end", |ax| {
+        ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
+    })?;
+    ax.settle();
+    let summary = block(&ax)
+        .and_then(|b| b.summary())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(summary.contains("applied to its draft"), "{summary}");
+    // After: the made part's draft has FB as the person set it.
+    assert_eq!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
+    Ok(())
+}
+
+/// The run up to the pins item waiting on FB's split vote, its page
+/// ready.
+fn pins_waiting() -> Fallible<Ax> {
     let mut ax = started_with(
         S_TABLE,
         vec![
@@ -318,52 +363,44 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
     wait(&mut ax, "the cited page", |ax| {
         block(ax).is_some_and(|b| b.pages.ready() == 1)
     })?;
-    // Before: nothing is applied, so no FB of the draft goes out.
-    assert_ne!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
-    // The chat stands at its end: scroll it back until the row shows under
-    // the panel's header, then a click on the row's Direction cell edits it.
-    shown(&mut ax, "Pin: 6, Name: FB")?;
-    pictures(&mut ax, "p2-pins-item")?;
-    let row = shown(&mut ax, "Pin: 6, Name: FB")?;
-    let column = ax.find(Role::ColumnHeader, "Direction")?;
-    ax.click_at(egui::pos2(column.center().x, row.center().y));
-    wait(&mut ax, "the direction field", |ax| {
+    Ok(ax)
+}
+
+/// Down to FB's row on the pins item's table, which holds the keyboard
+/// without a click, and Enter: its Direction cell opens for typing.
+fn fb_direction_by_keyboard(ax: &mut Ax) -> Fallible {
+    for _ in 0..8 {
+        ax.key(egui::Key::ArrowDown);
+    }
+    ax.key(egui::Key::Enter);
+    wait(ax, "the direction field", |ax| {
         ax.has(Role::TextInput, "Direction of 6")
     })?;
-    // The field opens with its text selected: typing replaces it.
-    ax.type_text("output");
-    ax.key(egui::Key::Enter);
-    ax.settle();
     assert!(
-        !ax.has(Role::TextInput, "Direction of 6"),
-        "the edit is committed: {}",
-        ax.dump()
+        ax.has(Role::Button, "Apply the pins"),
+        "Enter edited the cell, it did not answer the item"
     );
-    // Then down to Apply, above the composer.
-    let composer = ax
-        .find(Role::Label, "Component · nothing selected")?
-        .rect
-        .top();
-    let mut apply = ax.find(Role::Button, "Apply the pins")?;
-    for _ in 0..40 {
-        if apply.rect.bottom() < composer {
-            break;
-        }
-        scroll(&mut ax, apply.center().x, -60.0);
-        apply = ax.find(Role::Button, "Apply the pins")?;
-    }
-    ax.click_at(apply.center());
-    wait(&mut ax, "the run's end", |ax| {
-        ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
-    })?;
+    Ok(())
+}
+
+/// A waiting item holds the keyboard from when it appears until the person
+/// moves it. The run drafts the part, so the Component workspace's search
+/// asks for the keyboard after the pins item took it; it took it for good
+/// before, and Down and Enter did nothing in the table. Now, with no
+/// click, Down reaches FB's row, Enter edits its cell (it does not answer
+/// the item) and Esc leaves the item waiting.
+#[test]
+fn the_pins_item_takes_down_and_enter_on_its_table_without_a_click() -> Fallible {
+    let mut ax = pins_waiting()?;
+    // The Component workspace's start page asks for the keyboard, as it
+    // does when the run drafts the part after the item took it.
+    ax.app.part.show_start();
     ax.settle();
-    let summary = block(&ax)
-        .and_then(|b| b.summary())
-        .unwrap_or_default()
-        .to_owned();
-    assert!(summary.contains("applied to its draft"), "{summary}");
-    // After: the made part's draft has FB as the person set it.
-    assert_eq!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
+    fb_direction_by_keyboard(&mut ax)?;
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!ax.has(Role::TextInput, "Direction of 6"), "{}", ax.dump());
+    assert!(ax.has(Role::Button, "Apply the pins"));
     Ok(())
 }
 
@@ -378,19 +415,4 @@ fn scroll(ax: &mut Ax, x: f32, dy: f32) {
         phase: egui::TouchPhase::Move,
     }]);
     ax.settle();
-}
-
-/// The chat scrolled back until the row named from `prefix` shows whole
-/// under the panel's header; the row.
-fn shown(ax: &mut Ax, prefix: &str) -> Fallible<super::super::ax_harness::Node> {
-    let header = ax.find_prefix(Role::Label, "Assistant")?.rect.bottom() + 40.0;
-    let mut row = ax.find_prefix(Role::Row, prefix)?;
-    for _ in 0..40 {
-        if row.rect.top() > header {
-            return Ok(row);
-        }
-        scroll(ax, row.center().x, 60.0);
-        row = ax.find_prefix(Role::Row, prefix)?;
-    }
-    Err(format!("the row does not show: {row:?}").into())
 }
