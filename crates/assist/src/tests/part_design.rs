@@ -109,24 +109,6 @@ impl Person for Chooser {
     }
 }
 
-/// A session on the test profile whose project library holds the made-up
-/// maker ExampleCo's parts, each with its part number.
-fn stocked_session() -> Fallible<Session> {
-    use sparksmith_core::format::{EditorFile, FILE_VERSION};
-    let mut project = sparksmith_core::catalog::synthetic::project_with_parts(
-        4,
-        &sparksmith_core::NewBoard::fixture(),
-    )?;
-    project.rules = sparksmith_core::rules::fixtures::rules()?;
-    Ok(Session::fixture(sparksmith_core::Engine::from_file(
-        EditorFile {
-            version: FILE_VERSION,
-            project,
-            drafts: sparksmith_core::library::Drafts::default(),
-        },
-    )?))
-}
-
 /// The model's answer to one of the plugin's questions.
 fn says(id: &str, step: &str, result: Value) -> Value {
     chat_call(
@@ -820,10 +802,16 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             log: None,
         },
         &mut backend,
-        &mut || stocked_session().map_err(|e| crate::Error::Config(e.to_string())),
+        // A fresh session for every case, as the bench command gives: a case
+        // that expects a part in the library states it in its setup.
+        &mut || Ok(profiled_session()),
         None,
         &AtomicBool::new(false),
     )?;
+    // Every case reaches its end; none is left waiting for a person.
+    for score in &scores {
+        assert_ne!(score.ended, "waiting", "{}", score.case);
+    }
     // Per case: how it ended, its path, its model requests, whether it is
     // right as a whole, and per decision kind judged against a truth
     // right/wrong/person/unverified (every kind also carries its tokens).

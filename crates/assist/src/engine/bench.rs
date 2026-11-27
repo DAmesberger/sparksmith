@@ -79,6 +79,50 @@ pub struct Case {
     /// folder.
     pub inputs: Map<String, Value>,
     pub truth: Vec<Truth>,
+    /// What the case's project holds before the run, as the entries that
+    /// make it: each called on the fresh session, in order, before the
+    /// plugin starts (for example a `library.generate_part` that puts the
+    /// part a case expects to find into the library). The case's own data,
+    /// never a starter set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<SetupCall>,
+}
+
+/// One entry a case calls to set its project up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupCall {
+    pub entry: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+}
+
+/// Most setup calls one case makes.
+pub const MAX_SETUP: usize = 32;
+
+/// Call `case`'s setup entries on `session` through the front door, as the
+/// corpus's caller; each that takes the document's revision is given the
+/// current one. A refused call refuses the case, naming it.
+pub fn set_up(case: &Case, session: &mut Session, grant: &Grant) -> Result<(), String> {
+    if case.setup.len() > MAX_SETUP {
+        return Err(format!("case {}: at most {MAX_SETUP} setup calls", case.id));
+    }
+    for call in &case.setup {
+        let reply = crate::desk::Desk::call(
+            session,
+            grant,
+            None,
+            &call.entry,
+            Value::Object(call.params.clone()),
+        );
+        if reply["ok"] != true {
+            return Err(format!(
+                "case {}: its setup call {} was refused: {}",
+                case.id, call.entry, reply["error"]
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Case {
@@ -629,6 +673,7 @@ pub fn run_corpus(
         std::fs::create_dir_all(&dir)?;
         let keep = Some(dir.clone());
         let mut session = fresh()?;
+        set_up(&case, &mut session, &corpus.grant).map_err(crate::Error::Config)?;
         let outcome = run_plugin(
             PluginRun {
                 bundle: corpus.bundle,
