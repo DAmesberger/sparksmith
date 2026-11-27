@@ -192,7 +192,7 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
 
     // Apply: the model is asked again, the part made again in place, and
     // the run folds to its summary with Undo run.
-    ax.button("Apply the drawing's values")?;
+    ax.chat_button("Apply the drawing's values")?;
     wait(&mut ax, "the run's end", |ax| {
         ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
     })?;
@@ -283,19 +283,7 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
         ax.dump()
     );
     // Then down to Apply, above the composer.
-    let composer = ax
-        .find(Role::Label, "Component · nothing selected")?
-        .rect
-        .top();
-    let mut apply = ax.find(Role::Button, "Apply the pins")?;
-    for _ in 0..40 {
-        if apply.rect.bottom() < composer {
-            break;
-        }
-        scroll(&mut ax, apply.center().x, -60.0);
-        apply = ax.find(Role::Button, "Apply the pins")?;
-    }
-    ax.click_at(apply.center());
+    ax.chat_button("Apply the pins")?;
     wait(&mut ax, "the run's end", |ax| {
         ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
     })?;
@@ -404,15 +392,35 @@ fn the_pins_item_takes_down_and_enter_on_its_table_without_a_click() -> Fallible
     Ok(())
 }
 
-/// One wheel notch of `dy` points over the chat at `x`.
-fn scroll(ax: &mut Ax, x: f32, dy: f32) {
-    ax.hover(egui::pos2(x, 600.0));
-    ax.frame(vec![egui::Event::MouseWheel {
-        source: egui::MouseWheelSource::Unknown,
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, dy),
-        modifiers: egui::Modifiers::NONE,
-        phase: egui::TouchPhase::Move,
-    }]);
+/// A tall item that starts to wait comes into view at its top: its table
+/// shows between the panel's header and the composer, without a scroll,
+/// and stays there through a theme change. The chat followed its end
+/// before, and only the bottom of the item showed.
+#[test]
+fn the_pins_items_table_is_in_view_when_the_item_starts_to_wait() -> Fallible {
+    let mut ax = pins_waiting()?;
+    let in_view = |ax: &Ax| -> Fallible {
+        let header = ax.find_prefix(Role::Label, "Assistant")?.rect.bottom();
+        let composer = ax
+            .find(Role::Label, "Component · nothing selected")?
+            .rect
+            .top();
+        let column = ax.find(Role::ColumnHeader, "Direction")?.rect;
+        let row = ax.find_prefix(Role::Row, "Pin: 6, Name: FB")?.rect;
+        if column.top() > header && row.bottom() < composer {
+            Ok(())
+        } else {
+            Err(format!(
+                "the table is out of view: header {header}, column {column:?}, row {row:?}, composer {composer}"
+            )
+            .into())
+        }
+    };
+    in_view(&ax)?;
+    ax.theme = Some(egui::Theme::Light);
     ax.settle();
+    in_view(&ax)?;
+    ax.theme = None;
+    ax.settle();
+    in_view(&ax)
 }
