@@ -593,6 +593,7 @@ fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let item = Item {
         id: egui::Id::unique("drawing"),
@@ -676,6 +677,7 @@ fn a_chart_draws_its_rows_and_a_mark_answers_its_row() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let item = Item {
         id: egui::Id::unique("chart"),
@@ -750,6 +752,7 @@ fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
     let host = AppItemsHost {
         engine: &engine,
         ledger: &[],
+        pages: None,
     };
     let layout = layout(json!([
         {"part": "canvas", "id": "land", "at": "/part", "overlay_at": "/marks", "select": "many"}]))?;

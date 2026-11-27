@@ -23,7 +23,7 @@ fn repository() -> PathBuf {
 /// datasheet workflow's manifest with its steps taken out and the
 /// fixture's module, inputs, decision kinds and harness put in (as the
 /// engine's own tests make it, `crates/assist/src/tests/plugin_run.rs`).
-fn plugin(dir: &Path) -> Fallible<PathBuf> {
+pub(super) fn plugin(dir: &Path) -> Fallible<PathBuf> {
     let root = repository();
     let module = std::fs::read(root.join("crates/step-fixture/module/step-fixture.wasm"))?;
     let sha256: String = Sha256::digest(&module)
