@@ -44,11 +44,9 @@ impl Harness {
             ..Default::default()
         };
         let column = egui::Rect::from_min_max(egui::pos2(self.size.x - self.column, 0.0), egui::pos2(self.size.x, self.size.y));
-        let mut out = self.ctx.run_ui(input, |ui| {
+        let mut out = crate::test_frame::run(&self.ctx, input, |ui| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(column.shrink(8.0)), |ui| draw(ui));
         });
-        // Nothing is painted here.
-        out.textures_delta.clear();
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
         }

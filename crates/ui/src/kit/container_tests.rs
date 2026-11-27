@@ -9,14 +9,12 @@ fn dock_width(row: impl Fn(&mut egui::Ui)) -> f32 {
     for _ in 0..3 {
         let input =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 900.0))), ..Default::default() };
-        let mut out = ctx.run_ui(input, |ui| {
+        crate::test_frame::run(&ctx, input, |ui| {
             let host = Container::new(ui.ctx(), Surface::Panel);
             let panel = host.edge("dock", Edge::Right).resizable(true).default_size(360.0).size_range(300.0..=560.0);
             let frame = Frame::new().inner_margin(egui::Margin::same(8));
             width = host.show_edge(ui, panel, frame, |ui| row(ui)).response.rect.width();
         });
-        // Nothing is painted here.
-        out.textures_delta.clear();
     }
     width
 }
