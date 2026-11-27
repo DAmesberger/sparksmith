@@ -8,7 +8,7 @@ use crate::part_preview::{FootprintDrawing, paint_footprints, paint_symbols};
 use crate::pin_mux::{model::PadView, package};
 use egui::{Color32, Painter, Rect, Stroke};
 use sparksmith_core::Engine;
-use sparksmith_core::ids::DefinitionId;
+use sparksmith_core::ids::{DefinitionId, DefinitionKind, DefinitionRef, Revision};
 use sparksmith_core::library::Definition;
 use sparksmith_core::schematic::{self, DefinitionUnit, PlacedUnit};
 use sparksmith_ui::items::{Host, LedgerRow, PinLook};
@@ -24,19 +24,67 @@ pub struct AppItemsHost<'a> {
     pub pages: Option<&'a crate::run_blocks::Pages>,
 }
 
+/// What a handle names: a draft of the open document (`draft:26`), or a
+/// published footprint revision of its library (`footprint:31@1`), which
+/// is what a generator makes before anything is drafted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    Draft(DefinitionId),
+    Footprint(DefinitionRef),
+}
+
+impl Handle {
+    pub fn parse(handle: &str) -> Option<Self> {
+        if let Some(id) = handle.strip_prefix("draft:") {
+            return id.parse().ok().map(|id| Self::Draft(DefinitionId(id)));
+        }
+        let (id, revision) = handle.strip_prefix("footprint:")?.split_once('@')?;
+        Some(Self::Footprint(DefinitionRef {
+            kind: DefinitionKind::Footprint,
+            id: DefinitionId(id.parse().ok()?),
+            revision: Revision(revision.parse().ok()?),
+        }))
+    }
+}
+
 /// The draft a handle names: `draft:26`.
 fn draft(handle: &str) -> Option<DefinitionId> {
-    handle
-        .strip_prefix("draft:")?
-        .parse()
-        .ok()
-        .map(DefinitionId)
+    match Handle::parse(handle)? {
+        Handle::Draft(id) => Some(id),
+        Handle::Footprint(_) => None,
+    }
+}
+
+impl AppItemsHost<'_> {
+    /// The published footprint revision a `footprint:` handle names, and
+    /// its name.
+    fn published(
+        &self,
+        handle: &str,
+    ) -> Option<(sparksmith_core::library::FootprintDefinition, String)> {
+        let Handle::Footprint(r) = Handle::parse(handle)? else {
+            return None;
+        };
+        match self.engine.project().library.definition(r)? {
+            (meta, Definition::Footprint(footprint)) => Some((footprint, meta.name)),
+            _ => None,
+        }
+    }
 }
 
 impl AppItemsHost<'_> {
     /// The pads of the footprint a handle names: a footprint draft, or a
     /// component draft's own footprint, joined to its terminals.
     fn pads(&self, handle: &str) -> Option<Vec<PadView>> {
+        if let Some((footprint, _)) = self.published(handle) {
+            return Some(
+                footprint
+                    .pads
+                    .iter()
+                    .map(|p| PadView::of(p, None))
+                    .collect(),
+            );
+        }
         let id = draft(handle)?;
         let drafts = self.engine.drafts();
         match &drafts.get(id)?.definition {
@@ -74,6 +122,10 @@ impl AppItemsHost<'_> {
     /// What a handle draws, and its name: a footprint draft, a symbol
     /// draft's first unit, or a component draft's footprint.
     fn drawn(&self, handle: &str) -> Option<(Drawn, String)> {
+        if let Some((footprint, name)) = self.published(handle) {
+            let drawing = crate::part_preview::drawing(&footprint);
+            return Some((Drawn::Footprint(drawing), name));
+        }
         let id = draft(handle)?;
         let drafts = self.engine.drafts();
         let found = drafts.get(id)?;
@@ -133,6 +185,9 @@ impl AppItemsHost<'_> {
         &self,
         handle: &str,
     ) -> Option<(sparksmith_core::library::FootprintDefinition, String)> {
+        if let Some(published) = self.published(handle) {
+            return Some(published);
+        }
         let id = draft(handle)?;
         let drafts = self.engine.drafts();
         let found = drafts.get(id)?;

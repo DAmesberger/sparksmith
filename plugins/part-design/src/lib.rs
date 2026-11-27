@@ -926,6 +926,8 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Differ<'a> {
         decision: &'a str,
+        /// The generated footprint, drawn beside the drawing's page.
+        footprint: String,
         rows: Vec<Row<'a>>,
         source: Evidence,
         stated: &'a str,
@@ -942,6 +944,10 @@ fn differ_data(state: &State, rows: &[Compared<'_>]) -> String {
         .map_or(stated, String::as_str);
     json(&Differ {
         decision: "package/lands",
+        footprint: format!(
+            "footprint:{}@{}",
+            state.footprint_id, state.footprint_revision
+        ),
         rows: rows
             .iter()
             .map(|row| Row {

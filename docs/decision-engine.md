@@ -11,7 +11,7 @@ The contract of the [design](design/decision-engine.md) (slice E0), with the hos
 | Harness | A folder of data under `harnesses/`, tuned for the models its `harness.json` lists: prompts, policies, schemas, examples, tool selection, loop settings, and the measured results |
 | Step | One call of the module: `step(state, event) → (state, requests)` |
 | State | The plugin's own canonical JSON text, opaque to the host, at most 24 KiB. It holds what is open, never content or settled decisions |
-| Handle | Text the host issues for something it keeps: a call's reply, a model answer, a document page, a draft (`blob:17`, `draft:26`). Opaque to the plugin |
+| Handle | Text naming something the host keeps: a call's reply, a model answer, a document page (`blob:17`), issued by the host and opaque to the plugin; or a draft (`draft:26`) or a published footprint revision (`footprint:31@1`, from the ids a generator's report gives), which the app's views draw |
 | View | The parts of a reply a request asked to see, as canonical JSON text |
 | Decision | A question, candidates with evidence, and its answer once it has one |
 | Ledger | The run's decisions, kept by the host; the plugin appends with `record` |

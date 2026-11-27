@@ -893,3 +893,92 @@ fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
     );
     Ok(())
 }
+
+/// A handle names a draft (`draft:26`) or a published footprint revision
+/// (`footprint:31@1`, what a generator makes before anything is drafted);
+/// anything else names nothing.
+#[test]
+fn handles_name_a_draft_or_a_published_footprint() {
+    use crate::items_host::Handle;
+    use sparksmith_core::ids::{DefinitionId, DefinitionKind, DefinitionRef, Revision};
+    assert_eq!(
+        Handle::parse("draft:26"),
+        Some(Handle::Draft(DefinitionId(26)))
+    );
+    assert_eq!(
+        Handle::parse("footprint:31@2"),
+        Some(Handle::Footprint(DefinitionRef {
+            kind: DefinitionKind::Footprint,
+            id: DefinitionId(31),
+            revision: Revision(2),
+        }))
+    );
+    for bad in [
+        "footprint:31",
+        "footprint:x@1",
+        "symbol:3@1",
+        "blob:4",
+        "draft:",
+    ] {
+        assert_eq!(Handle::parse(bad), None, "{bad}");
+    }
+}
+
+/// A published footprint revision, by its `footprint:` handle, draws in a
+/// 2D preview and as a pin map, with no draft opened; a revision the
+/// library does not hold draws nothing.
+#[test]
+fn a_published_footprint_revision_previews_without_a_draft() -> Fallible {
+    let engine = Engine::demo()?;
+    let published = engine
+        .project()
+        .library
+        .footprints
+        .first()
+        .ok_or("the demo library has no footprint")?
+        .clone();
+    let handle = format!("footprint:{}@{}", published.id.0, published.revision.0);
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+        pages: None,
+    };
+    let layout = layout(json!([
+        {"part": "preview2d", "at": "/footprint"},
+        {"part": "pinmap", "id": "map", "at": "/footprint", "rows_at": "/rows", "key": "number"},
+        {"part": "preview2d", "at": "/missing"}]))?;
+    let first = published
+        .definition
+        .pads
+        .first()
+        .ok_or("no pads")?
+        .number
+        .clone();
+    let data = json!({"footprint": handle,
+        "missing": format!("footprint:{}@999", published.id.0),
+        "rows": [{"number": first, "name": "A", "state": "ok"}]});
+    let item = Item {
+        id: egui::Id::unique("published"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::No,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    let mut state = ItemState::default();
+    views.frame(vec![], &item, &host, &mut state);
+    views.frame(vec![], &item, &host, &mut state);
+    views.find(Role::Image, &format!("Preview of {}", published.meta.name))?;
+    views.find(Role::Image, "Preview: not shown here")?;
+    assert!(
+        !views
+            .texts
+            .iter()
+            .any(|t| t == "The package is not shown here"),
+        "the pin map drew: {:?}",
+        views.texts
+    );
+    Ok(())
+}

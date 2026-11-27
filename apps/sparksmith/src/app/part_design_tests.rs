@@ -163,6 +163,13 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         ax.dump()
     );
     assert!(ax.has(Role::Button, "Keep the generated lands"));
+    // The generated footprint is drawn beside the drawing's page, by its
+    // published revision: nothing is drafted yet.
+    assert!(
+        !ax.all_prefix(Role::Image, "Preview of ").is_empty(),
+        "{}",
+        ax.dump()
+    );
     for shown in ["Pitch", "0.5 mm", "0.95 mm"] {
         assert!(
             ax.texts.iter().any(|t| t.contains(shown)),
