@@ -79,6 +79,50 @@ pub struct Case {
     /// folder.
     pub inputs: Map<String, Value>,
     pub truth: Vec<Truth>,
+    /// What the case's project holds before the run, as the entries that
+    /// make it: each called on the fresh session, in order, before the
+    /// plugin starts (for example a `library.generate_part` that puts the
+    /// part a case expects to find into the library). The case's own data,
+    /// never a starter set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup: Vec<SetupCall>,
+}
+
+/// One entry a case calls to set its project up.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupCall {
+    pub entry: String,
+    #[serde(default)]
+    pub params: Map<String, Value>,
+}
+
+/// Most setup calls one case makes.
+pub const MAX_SETUP: usize = 32;
+
+/// Call `case`'s setup entries on `session` through the front door, as the
+/// corpus's caller; each that takes the document's revision is given the
+/// current one. A refused call refuses the case, naming it.
+pub fn set_up(case: &Case, session: &mut Session, grant: &Grant) -> Result<(), String> {
+    if case.setup.len() > MAX_SETUP {
+        return Err(format!("case {}: at most {MAX_SETUP} setup calls", case.id));
+    }
+    for call in &case.setup {
+        let reply = crate::desk::Desk::call(
+            session,
+            grant,
+            None,
+            &call.entry,
+            Value::Object(call.params.clone()),
+        );
+        if reply["ok"] != true {
+            return Err(format!(
+                "case {}: its setup call {} was refused: {}",
+                case.id, call.entry, reply["error"]
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl Case {
@@ -188,8 +232,14 @@ pub struct CaseScore {
     pub seconds: u32,
 }
 
-/// Score a run on `case` from what it left.
-pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
+/// Score a run on `case` from what it left: its ledger against the
+/// truth, and its measurement ([`super::measure::measure`] of its record)
+/// for what it spent, in all and per decision kind.
+pub fn score(
+    case: &Case,
+    outcome: &PluginOutcome,
+    measured: &super::measure::Measure,
+) -> CaseScore {
     let mut kinds: BTreeMap<String, KindScore> = BTreeMap::new();
     let mut every = true;
     let mut answered = vec![false; case.truth.len()];
@@ -215,6 +265,12 @@ pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
         // A decision the person took is counted, and is not a fault of
         // the result.
         every &= matches!(mark, Mark::Right | Mark::Person);
+    }
+    for (kind, spent) in &measured.kinds {
+        let score = kinds.entry(kind.clone()).or_default();
+        score.requests = spent.spent.requests;
+        score.input_tokens = spent.spent.input_tokens;
+        score.output_tokens = spent.spent.output_tokens;
     }
     let missing: Vec<String> = case
         .truth
@@ -248,9 +304,9 @@ pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
         missing,
         ended: ended.into(),
         path,
-        requests: outcome.facts.requests,
-        input_tokens: outcome.facts.input_tokens,
-        output_tokens: outcome.facts.output_tokens,
+        requests: measured.totals.requests,
+        input_tokens: measured.totals.input_tokens,
+        output_tokens: measured.totals.output_tokens,
         seconds: outcome
             .facts
             .elapsed_seconds
@@ -440,6 +496,9 @@ pub fn results(
             total.wrong += score.wrong;
             total.person += score.person;
             total.unverified += score.unverified;
+            total.requests = total.requests.saturating_add(score.requests);
+            total.input_tokens = total.input_tokens.saturating_add(score.input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(score.output_tokens);
         }
     }
     let split = |split: Split| {
@@ -565,6 +624,9 @@ pub struct Corpus<'a> {
     /// Where each case's run is kept, in a folder of the case's id, with
     /// its score ([`SCORE_FILE`]); none: nothing is kept.
     pub out: Option<&'a Path>,
+    /// The person's measurements log each case's run appends its line to
+    /// ([`super::measure::LOG_FILE`]); none: nothing is logged.
+    pub log: Option<&'a Path>,
 }
 
 /// Run every case of `corpus` on `backend`, each on a session of its own
@@ -592,15 +654,26 @@ pub fn run_corpus(
             break;
         }
         let case = Case::load(folder, &files).map_err(crate::Error::Config)?;
-        let keep = match corpus.out {
-            Some(out) => {
-                let dir = out.join(&case.id);
-                std::fs::create_dir_all(&dir)?;
-                Some(dir)
-            }
-            None => None,
+        // Every case is kept, so its measurement is its record's: in the
+        // corpus's output, or for the case's run alone.
+        let (dir, passing) = match corpus.out {
+            Some(out) => (out.join(&case.id), false),
+            None => (
+                std::env::temp_dir().join(format!(
+                    "sparksmith-bench-{}-{}",
+                    std::process::id(),
+                    scores.len()
+                )),
+                true,
+            ),
         };
+        if passing && dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        let keep = Some(dir.clone());
         let mut session = fresh()?;
+        set_up(&case, &mut session, &corpus.grant).map_err(crate::Error::Config)?;
         let outcome = run_plugin(
             PluginRun {
                 bundle: corpus.bundle,
@@ -612,14 +685,21 @@ pub fn run_corpus(
                 window: false,
                 keep: keep.as_deref(),
                 cache: cache.as_deref_mut(),
+                log: corpus.log,
             },
             backend,
             &mut session,
             &mut Oracle::new(&case),
             cancel,
         )?;
-        let scored = score(&case, &outcome);
-        if let Some(dir) = &keep {
+        let record = std::fs::read_to_string(dir.join(super::RECORD_FILE))?;
+        let measured = super::measure::measure(
+            &super::measure::read_record(&record).map_err(crate::Error::Config)?,
+        );
+        let scored = score(&case, &outcome, &measured);
+        if passing {
+            std::fs::remove_dir_all(&dir)?;
+        } else {
             std::fs::write(dir.join(SCORE_FILE), serde_json::to_vec_pretty(&scored)?)?;
         }
         scores.push(scored);

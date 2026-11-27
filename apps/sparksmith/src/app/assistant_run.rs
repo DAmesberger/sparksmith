@@ -251,12 +251,18 @@ impl App {
         let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
-        let folder = self
+        let data = self
             .assistant
             .data_dir
             .clone()
-            .or_else(|| sparksmith_io::settings::UserDirs::data_from_env().ok())
+            .or_else(|| sparksmith_io::settings::UserDirs::data_from_env().ok());
+        let folder = data
+            .as_ref()
             .map(|data| data.join(RUNS_FOLDER).join(format!("run-{started}-{key}")));
+        // Every run is a measurement: its log line goes beside `runs/`.
+        let log = data
+            .as_ref()
+            .map(|data| data.join(sparksmith_assist::engine::measure::LOG_FILE));
         let mut job = plugin_worker::start_plugin_run(
             PluginStart {
                 loaded,
@@ -264,6 +270,7 @@ impl App {
                 grant,
                 config,
                 folder,
+                log,
             },
             connect,
             wake,

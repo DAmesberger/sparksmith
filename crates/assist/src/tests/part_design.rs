@@ -117,24 +117,6 @@ impl Person for Chooser {
     }
 }
 
-/// A session on the test profile whose project library holds the made-up
-/// maker ExampleCo's parts, each with its part number.
-fn stocked_session() -> Fallible<Session> {
-    use sparksmith_core::format::{EditorFile, FILE_VERSION};
-    let mut project = sparksmith_core::catalog::synthetic::project_with_parts(
-        4,
-        &sparksmith_core::NewBoard::fixture(),
-    )?;
-    project.rules = sparksmith_core::rules::fixtures::rules()?;
-    Ok(Session::fixture(sparksmith_core::Engine::from_file(
-        EditorFile {
-            version: FILE_VERSION,
-            project,
-            drafts: sparksmith_core::library::Drafts::default(),
-        },
-    )?))
-}
-
 /// The model's answer to one of the plugin's questions.
 fn says(id: &str, step: &str, result: Value) -> Value {
     chat_call(
@@ -187,6 +169,9 @@ struct Ran {
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
+    /// Its measurement (`measure.json`) and the measurements log it wrote.
+    measure: String,
+    log: String,
 }
 
 fn run(sheet: String, part: &str, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
@@ -232,6 +217,7 @@ fn run_as(
             window: false,
             keep: Some(keep.path()),
             cache: None,
+            log: Some(&keep.path().join(crate::engine::measure::LOG_FILE)),
         },
         &mut backend,
         session,
@@ -247,12 +233,18 @@ fn run_as(
         .partition(|text| text.contains("Give rows "));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
+    let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))
+        .unwrap_or_default();
+    let log = std::fs::read_to_string(keep.path().join(crate::engine::measure::LOG_FILE))
+        .unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
         pins_sent,
         person,
         record,
+        measure,
+        log,
     })
 }
 
@@ -815,20 +807,29 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             grant: config.reach.grant(),
             cases: &folders,
             out: Some(&out),
+            log: None,
         },
         &mut backend,
-        &mut || stocked_session().map_err(|e| crate::Error::Config(e.to_string())),
+        // A fresh session for every case, as the bench command gives: a case
+        // that expects a part in the library states it in its setup.
+        &mut || Ok(profiled_session()),
         None,
         &AtomicBool::new(false),
     )?;
+    // Every case reaches its end; none is left waiting for a person.
+    for score in &scores {
+        assert_ne!(score.ended, "waiting", "{}", score.case);
+    }
     // Per case: how it ended, its path, its model requests, whether it is
-    // right as a whole, and per decision kind right/wrong/person/unverified.
+    // right as a whole, and per decision kind judged against a truth
+    // right/wrong/person/unverified (every kind also carries its tokens).
     let told: Vec<String> = scores
         .iter()
         .map(|score| {
             let kinds: Vec<String> = score
                 .kinds
                 .iter()
+                .filter(|(_, k)| k.right + k.wrong + k.person + k.unverified > 0)
                 .map(|(kind, k)| {
                     format!(
                         "{kind} {}/{}/{}/{}",
@@ -848,6 +849,22 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             )
         })
         .collect();
+    // What a host could carry out at once, per case (review/t1-report.md).
+    for score in &scores {
+        let text = std::fs::read_to_string(out.join(&score.case).join(crate::engine::RECORD_FILE))?;
+        let measured =
+            crate::engine::measure::measure(&crate::engine::measure::read_record(&text)?);
+        eprintln!(
+            "groups {}: steps {} requests {} largest {} sampled {} samples {} of {} model requests",
+            score.case,
+            measured.groups.steps,
+            measured.groups.requests,
+            measured.groups.largest,
+            measured.groups.sampled,
+            measured.groups.samples,
+            measured.requests.len()
+        );
+    }
     let records: String = scores
         .iter()
         .map(|score| {
@@ -1494,6 +1511,81 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
     Ok(())
 }
 
+/// Every run is a measurement, derived from its record alone: the written
+/// `measure.json` is what the record recomputes to; the tokens given to
+/// decisions and the shared ones sum to the run's totals; the vote's
+/// samples are each counted, and the tally's own figure is never summed;
+/// the log line holds hashes and figures, never a prompt's text.
+#[test]
+fn a_run_s_measurement_is_its_record_s_and_its_tokens_add_up() -> Fallible {
+    use crate::engine::measure::{Measure, Spent, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
+    )?;
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    let again = measure(&read_record(&ran.record)?);
+    assert_eq!(written, again);
+    // The arm names what ran.
+    assert_eq!(written.run.plugin, "part-design");
+    assert!(!written.run.module_sha256.is_empty() && !written.run.harness_digest.is_empty());
+    // Every request counted; the totals are the facts the run reports.
+    assert!(written.totals.requests >= 4, "{:?}", written.totals);
+    assert_eq!(
+        u64::from(written.totals.requests),
+        u64::from(ran.outcome.facts.requests),
+        "{:?}",
+        written.totals
+    );
+    assert_eq!(written.totals.input_tokens, ran.outcome.facts.input_tokens);
+    assert_eq!(
+        written.totals.output_tokens,
+        ran.outcome.facts.output_tokens
+    );
+    // Attribution adds up, exactly.
+    let mut summed = written.shared;
+    for decision in &written.decisions {
+        summed.requests += decision.spent.requests;
+        summed.input_tokens += decision.spent.input_tokens;
+        summed.output_tokens += decision.spent.output_tokens;
+    }
+    assert_eq!(summed, written.totals);
+    // The vote asked two samples: each one's cost is there.
+    let vote = written
+        .requests
+        .iter()
+        .find(|r| r.prompt == "pin-vote")
+        .ok_or("the vote's request")?;
+    assert_eq!(vote.sample_spent.len(), 2, "{vote:?}");
+    let sampled = vote
+        .sample_spent
+        .iter()
+        .fold(Spent::default(), |a, s| Spent {
+            requests: a.requests + s.requests,
+            input_tokens: a.input_tokens + s.input_tokens,
+            output_tokens: a.output_tokens + s.output_tokens,
+        });
+    assert_eq!(sampled, vote.spent);
+    // What a host could carry out at once: the vote's two samples.
+    assert_eq!((written.groups.sampled, written.groups.samples), (1, 2));
+    // The tally states its own figure; it is kept, never summed.
+    let tally = written
+        .decisions
+        .iter()
+        .find(|d| d.id == "pins/vote")
+        .ok_or("the tally")?;
+    assert_ne!(tally.stated, Spent::default(), "{tally:?}");
+    // One log line of hashes and figures: no prompt text, no values.
+    let lines: Vec<&str> = ran.log.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", ran.log);
+    assert!(lines[0].contains(&written.run.harness_digest));
+    for text in ["Give the rows of pins", "EXR-6", "PIN TABLE"] {
+        assert!(!lines[0].contains(text), "{text} in the log: {}", lines[0]);
+    }
+    Ok(())
+}
+
 /// The samples split on FB: the pins item shows the row, what each sample
 /// gave and the made part's pin map beside the page; the person sets the
 /// direction and applies, and the pins are written again, previewed and
@@ -1599,6 +1691,37 @@ fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
         "{}",
         ended.summary
     );
+    Ok(())
+}
+
+/// Write the corpus's cases as the bench command reads them (each case's
+/// `case.json` with its datasheets made from `pages.json`) into the folder
+/// `SPARKSMITH_BENCH_CORPUS_OUT` names, for a live bench run of the
+/// command. Run with `cargo test -p sparksmith-assist
+/// write_the_corpus_for_the_bench_command -- --ignored`.
+#[test]
+#[ignore = "writes a corpus for a live bench run"]
+fn write_the_corpus_for_the_bench_command() -> Fallible {
+    use std::collections::BTreeMap;
+    let out = PathBuf::from(
+        std::env::var_os("SPARKSMITH_BENCH_CORPUS_OUT").ok_or("set SPARKSMITH_BENCH_CORPUS_OUT")?,
+    );
+    let cases = plugin_folder().join("cases");
+    for entry in std::fs::read_dir(&cases)? {
+        let from = entry?.path();
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        let to = out.join(name);
+        std::fs::create_dir_all(&to)?;
+        std::fs::copy(from.join("case.json"), to.join("case.json"))?;
+        let sheets: BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&std::fs::read(from.join("pages.json"))?)?;
+        for (file, pages) in &sheets {
+            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+            std::fs::write(to.join(file), crate::fixtures::text_pdf(&pages))?;
+        }
+    }
     Ok(())
 }
 
@@ -1823,5 +1946,48 @@ fn the_person_gives_the_values_the_generator_refused_and_the_package_is_made() -
     assert_eq!(answer.by, "person", "{}", ran.record);
     assert_eq!(session.engine().project().library.components.len(), 1);
     assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// The whole path, measured: the vote splits on FB, the person sets the
+/// other direction in the pins item and the pins are applied; the run's
+/// measurement counts pin 6 as changed by the person, not confirmed.
+#[test]
+fn a_direction_the_person_changes_in_the_pins_item_is_measured_as_changed() -> Fallible {
+    use crate::engine::measure::{Measure, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"part": "pins", "row": "6", "column": "direction", "value": "output"}]})],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}");
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    assert_eq!(written, measure(&read_record(&ran.record)?));
+    let fb = written
+        .decisions
+        .iter()
+        .find(|d| d.id == FB)
+        .ok_or("FB's direction measured")?;
+    assert!(
+        fb.person && fb.changed && !fb.confirmed,
+        "{fb:?}\n{}",
+        ran.record
+    );
+    assert_eq!(
+        (fb.kind.as_str(), fb.by.as_str()),
+        ("pin.direction", "person")
+    );
+    let kind = written.kinds.get(&fb.kind).ok_or("its kind")?;
+    assert_eq!((kind.changed, kind.confirmed), (1, 0), "{kind:?}");
     Ok(())
 }

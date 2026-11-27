@@ -16,6 +16,7 @@ pub mod bench;
 mod bundle;
 mod drive;
 mod host;
+pub mod measure;
 mod run;
 mod store;
 mod view;

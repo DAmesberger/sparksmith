@@ -149,6 +149,8 @@ pub struct PluginStart {
     pub grant: Grant,
     pub config: RunConfig,
     pub folder: Option<PathBuf>,
+    /// The person's measurements log, in their data folder.
+    pub log: Option<PathBuf>,
 }
 
 /// Run the plugin of `start` on the model `connect` reaches, on a thread
@@ -210,6 +212,7 @@ pub fn start_plugin_run(
                         window: true,
                         keep: start.folder.as_deref(),
                         cache: None,
+                        log: start.log.as_deref(),
                     },
                     backend.as_mut(),
                     &mut WindowDesk {
