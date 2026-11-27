@@ -1,0 +1,7 @@
+{"format": 1, "name": "datasheets", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "datasheets", "at": "/rows", "key": "part", "columns": [
+    {"id": "part", "title": "Part", "kind": "text"},
+    {"id": "number", "title": "Part number", "kind": "text"}]}],
+ "actions": [{"id": "continue", "title": "Continue without them", "primary": true}]}

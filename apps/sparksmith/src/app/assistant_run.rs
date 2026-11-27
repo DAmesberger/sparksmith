@@ -144,7 +144,9 @@ impl App {
                     }
                 }
                 // The window carries these out when they are chosen.
-                CardAction::Show { .. } | CardAction::PickFiles { .. } => {}
+                CardAction::Show { .. }
+                | CardAction::PickFiles { .. }
+                | CardAction::PickProject { .. } => {}
             }
         }
         self.workflow_cards.outbox.extend(waiting);
@@ -182,8 +184,14 @@ impl App {
             }
         };
         self.assistant.permissions = Some(permissions);
-        let started = self
-            .chat_grant()
+        // A plugin run reaches what the app's plugin-run profile allows (held
+        // to the plugin's own reach); a prompt workflow, what the chat does.
+        let grant = if loaded.workflow.module.is_some() {
+            self.plugin_grant()
+        } else {
+            self.chat_grant()
+        };
+        let started = grant
             .and_then(|(grant, _)| {
                 Ok((
                     grant,

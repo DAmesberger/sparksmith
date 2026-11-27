@@ -7557,6 +7557,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-kicad-import"
+version = "0.1.0"
+dependencies = [
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-microsd"
 version = "0.1.0"
 dependencies = [

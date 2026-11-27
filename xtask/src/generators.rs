@@ -70,6 +70,13 @@ const HARNESS_PLUGINS: &[HarnessPlugin] = &[
         module: "plugins/part-design/part-design/part-design.wasm",
         manifest: Some("plugins/part-design/part-design/workflow.json"),
     },
+    // KiCad import, in its bundle.
+    HarnessPlugin {
+        package: "sparksmith-gen-kicad-import",
+        name: "kicad-import",
+        module: "plugins/kicad-import/kicad-import/kicad-import.wasm",
+        manifest: Some("plugins/kicad-import/kicad-import/workflow.json"),
+    },
 ];
 
 /// The text of a manifest with its module's hash set to `sha256`; `None`

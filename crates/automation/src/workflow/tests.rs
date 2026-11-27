@@ -185,7 +185,7 @@ impl Catalog for Fake {
         match id {
             "library" => Some((6, 0)),
             "generators" => Some((4, 0)),
-            "assist" => Some((1, 4)),
+            "assist" => Some((2, 0)),
             _ => None,
         }
     }
@@ -401,7 +401,7 @@ fn each_rule_names_its_field() -> Fallible {
         ),
         (
             Box::new(|v| v["inputs"]["part"]["accept"] = json!(["text/plain"])),
-            "/inputs/part/accept: is for files inputs, not text",
+            "/inputs/part/accept: is for files, project inputs, not text",
         ),
         (
             Box::new(|v| v["inputs"]["part"]["default"] = json!("x".repeat(65))),
@@ -562,7 +562,7 @@ fn each_rule_names_its_field() -> Fallible {
 }
 
 #[test]
-fn ten_controls_each_with_its_inputs() -> Fallible {
+fn eleven_controls_each_with_its_inputs() -> Fallible {
     let names: Vec<&str> = Control::ALL.iter().map(|c| c.name()).collect();
     assert_eq!(
         names,
@@ -571,6 +571,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
             "number",
             "choice",
             "datasheet",
+            "project",
             "url",
             "page_ranges",
             "impact",
@@ -583,7 +584,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
         assert_eq!(serde_json::to_value(control)?, json!(control.name()));
     }
     // Each input type has a default control that shows it; only the first
-    // six take input.
+    // seven take input.
     for ty in [
         InputType::Text,
         InputType::Length,
@@ -593,6 +594,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
         InputType::Enum,
         InputType::EnumFrom,
         InputType::Files,
+        InputType::Project,
         InputType::Url,
         InputType::PageRanges,
     ] {
@@ -603,7 +605,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
             ty.name()
         );
     }
-    assert_eq!(Control::ALL.iter().filter(|c| c.takes_input()).count(), 6);
+    assert_eq!(Control::ALL.iter().filter(|c| c.takes_input()).count(), 7);
     Ok(())
 }
 

@@ -326,7 +326,7 @@
   {"name":"library.use_part_file","class":"edit","schema":"0c9c07c7bf83b70d","reply":"c1bfead10427500e","fields":[["builtin","428293de17850c2e"],["expected_revision","9295ea67127970c6"],["licence","428293de17850c2e"],["name","428293de17850c2e"],["package","dd016f7f1c3e2ab4"],["path","428293de17850c2e"],["redistribution","f8cdd37b92f07225"],["values","2905ffaa50c97ef9"]],"required":["expected_revision","package"]},
   {"name":"project.export_native","class":"ask","schema":"ee897275b361b97f","reply":"4f9e6b9016f5e366","fields":[["path","f186891b5656c9ae"],["tier","f68f07ffbe12713d"],["write_anyway","e3ce44acd037492c"]],"required":["path"]}
  ]},
- {"id": "assist", "version": "1.6", "digest": "sha256:5b9c4a413e7140e9bf3d39650261e29d8cd0f73da464ba97f1a30f6efc7f0f24", "entries": [
+ {"id": "assist", "version": "2.0", "digest": "sha256:3c0204e6df3ade12dff722d69ad82af139c742caf2c0373aedaef79d367b2283", "entries": [
   {"name":"assist.ask","class":"show","schema":"1e55c84494331d45","reply":"58cd53a0bb1ef171","fields":[["questions","3cbc3ab2a32b7ee2"],["title","428293de17850c2e"],["why","428293de17850c2e"]],"required":["questions"]},
   {"name":"assist.document_page","class":"read","schema":"f4a74bbffa04b3c9","reply":"385a3732a57542f8","fields":[["document","40bd5b57f4261fe2"],["page","bb9a2e7fd64c1bc0"]],"required":["page"]},
   {"name":"assist.document_text","class":"read","schema":"e25142077f5a6f5b","reply":"d32421fd9a61009c","fields":[["document","40bd5b57f4261fe2"],["outline","e3ce44acd037492c"],["pages","40bd5b57f4261fe2"]],"required":[]},
@@ -334,7 +334,7 @@
   {"name":"assist.pinout_edit","class":"read","schema":"3943579687fc2dbb","reply":"9d8b283e9b405270","fields":[["clear","e3ce44acd037492c"],["device","cb7e544b2d5ab491"],["format","9cbf9d9d6ca5231c"],["handle","40bd5b57f4261fe2"],["new","e3ce44acd037492c"],["peripherals","c2e69b224693b920"],["pins","c2e69b224693b920"],["remove_pins","3f6ee292fd1c8a11"],["remove_rules","3f6ee292fd1c8a11"],["rules","c2e69b224693b920"],["variants","9f497374c819d207"]],"required":[]},
   {"name":"assist.pinout_preview","class":"read","schema":"fa1f64e041f99fab","reply":"d787334c4d547fe4","fields":[["document","cb7e544b2d5ab491"],["handle","40bd5b57f4261fe2"],["target","d40a6de66404f735"]],"required":["target"]},
   {"name":"assist.step_result","class":"read","schema":"62d1f9b0c9d2a315","reply":"31d6ccf2478bfa30","fields":[["result","3239974ff60fabf0"],["step","f186891b5656c9ae"]],"required":["result","step"]},
-  {"name":"assist.workflows","class":"read","schema":"d2a6eaec77fd86c3","reply":"4f2c9f73b52903eb","fields":[["limit","178b2cc08ce4e9d4"],["text","428293de17850c2e"],["unavailable","90c3f0cfcf6ff8f0"]],"required":[]}
+  {"name":"assist.workflows","class":"read","schema":"d2a6eaec77fd86c3","reply":"36514c0f59ea770e","fields":[["limit","178b2cc08ce4e9d4"],["text","428293de17850c2e"],["unavailable","90c3f0cfcf6ff8f0"]],"required":[]}
  ]},
  {"id": "help", "version": "1.1", "digest": "sha256:0cb2daced10c40220b99e6f06671c7cdb8fdf41cbd952935220a1b53638fec08", "entries": [
   {"name":"help.search","class":"read","schema":"1f140fc7181dbb28","reply":"d82c8847b89a7767","fields":[["kinds","74f398496713266b"],["limit","726129b43889f18b"],["text","f186891b5656c9ae"]],"required":["text"]},
@@ -345,9 +345,9 @@
   {"name":"view.open","class":"show","schema":"f138f09bd022744a","reply":"a23bb56d058c381d","fields":[["definition","6fcbdbe3a9c678cf"],["sheet","3b67158582ea34e4"],["view","c6274c58684e265b"],["workspace","145314089e5b05c0"]],"required":["workspace"]},
   {"name":"view.select","class":"show","schema":"5cda9cf6fa83864e","reply":"361e4f1a4e54ae59","fields":[["designators","4becd9a3f6ae1227"],["ids","6d2acba515ad7076"],["objects","2a47a4b6dfe11e5f"]],"required":[]}
  ]},
- {"id": "kicad", "version": "1.0", "digest": "sha256:6fab1fcd07880031e1676dcbfee8cf4e99d52486390416eccd4e8ba3f6aa11e5", "entries": [
-  {"name":"kicad.build","class":"ask","schema":"bea6d93ed699ba05","reply":"e35e0657a0b366a0","fields":[["expected_revision","9295ea67127970c6"],["parts","385042fe467bfb9f"],["profile","a1dafdeba672b0c9"],["source","f186891b5656c9ae"]],"required":["expected_revision","source"]},
+ {"id": "kicad", "version": "1.1", "digest": "sha256:340fa606713cf87bb278799d8b670f6cecf78b1279cd44a6f592b4d2f3f28f3a", "entries": [
+  {"name":"kicad.build","class":"ask","schema":"6fbb72b40b223923","reply":"909166b6b3949c24","fields":[["expected_revision","9295ea67127970c6"],["parts","a532e57df3820cb6"],["profile","a1dafdeba672b0c9"],["source","f186891b5656c9ae"]],"required":["expected_revision","source"]},
   {"name":"kicad.compare_copper","class":"read","schema":"3965c42c89e6f54d","reply":"7740959a5ca18339","fields":[["part","22aa48fd0ddcd4f9"],["source","f186891b5656c9ae"],["source_part","2edcfeee1addbd20"]],"required":["part","source","source_part"]},
-  {"name":"kicad.read","class":"read","schema":"30c1ffa43d51c1c1","reply":"15c9542af38ade1a","fields":[["source","f186891b5656c9ae"]],"required":["source"]}
+  {"name":"kicad.read","class":"read","schema":"30c1ffa43d51c1c1","reply":"7696d5feb4a3b7ca","fields":[["source","f186891b5656c9ae"]],"required":["source"]}
  ]}
 ]}

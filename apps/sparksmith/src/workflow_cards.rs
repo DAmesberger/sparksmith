@@ -60,6 +60,8 @@ pub(crate) enum CardAction {
     Show { call: String, params: Value },
     /// Choose…: the host's file picker for this card's documents.
     PickFiles { card: String },
+    /// Choose…: the host's picker for this card's project input.
+    PickProject { card: String, picker: ProjectPicker },
     /// Stop: the run ends at the next step boundary; what completed stays.
     Stop { run: String },
 }
@@ -572,6 +574,12 @@ impl WorkflowCards {
         let mut by_type: Vec<(&'static str, Vec<PathBuf>)> = Vec::new();
         let mut refused = Vec::new();
         for path in paths {
+            // A project of another tool (a file of an extension a workflow
+            // names, or a folder holding one) offers that workflow with the
+            // path as its project input; the mapping is the workflows' data.
+            if self.offer_project(&path, &mut refused) {
+                continue;
+            }
             match media_type_of(&path) {
                 Some(media) => match by_type.iter_mut().find(|(m, _)| *m == media) {
                     Some((_, list)) => list.push(path),
@@ -631,6 +639,35 @@ impl WorkflowCards {
         refused
     }
 
+    /// Offer each workflow whose `offer_when` names an extension `path`
+    /// signals (its own, or a file's in the folder it is), with `path` as
+    /// the workflow's project input. Answers whether one was offered.
+    fn offer_project(&mut self, path: &Path, refused: &mut Vec<String>) -> bool {
+        let mut offered = false;
+        for extension in offer::dropped_extensions(path) {
+            let signal = Signal::Extension(extension.clone());
+            let found: Vec<(String, String)> = offer::offered_on(self.listed(), &signal)
+                .into_iter()
+                .filter_map(|l| {
+                    let input = l.workflow.input_for_project(&extension)?;
+                    Some((l.workflow.id.clone(), input.to_owned()))
+                })
+                .collect();
+            for (id, input) in found {
+                let mut inputs = Map::new();
+                inputs.insert(
+                    input,
+                    Value::Array(vec![Value::String(path.display().to_string())]),
+                );
+                match self.offer(&id, inputs, &format!("You dropped {}.", file_name(path))) {
+                    Ok(_) => offered = true,
+                    Err(why) => refused.push(why),
+                }
+            }
+        }
+        offered
+    }
+
     /// Files the host's picker returned for card `card`: they are attached,
     /// and its datasheet value takes them (one replaces a single file).
     pub(crate) fn picked(&mut self, card: &str, paths: Vec<PathBuf>) {
@@ -653,6 +690,48 @@ impl WorkflowCards {
                 self.add_document(index, path, true);
             }
         }
+    }
+
+    /// The path the host's picker returned for card `card`'s project input:
+    /// a file of an accepted extension, or a folder holding one, else
+    /// refused with why. Answers the refusal, if any.
+    pub(crate) fn project_picked(&mut self, card: &str, path: PathBuf) -> Option<String> {
+        let index = self.items.iter().position(|item| match item {
+            Item::Inputs {
+                card: c,
+                state: State::Waiting,
+                ..
+            }
+            | Item::Offer {
+                card: c,
+                state: State::Waiting,
+                ..
+            } => c == card,
+            _ => false,
+        })?;
+        let field = self
+            .fields_mut(index)?
+            .iter_mut()
+            .find(|f| matches!(f.card, ControlCard::Project { .. }))?;
+        let ControlCard::Project { accept, .. } = &field.card else {
+            return None;
+        };
+        let found = offer::dropped_extensions(&path);
+        if !accept
+            .iter()
+            .any(|a| found.iter().any(|e| e.eq_ignore_ascii_case(a)))
+        {
+            let names: Vec<String> = accept.iter().map(|a| format!(".{a}")).collect();
+            return Some(format!(
+                "{} is not a project: it is not, and does not hold, a {} file",
+                file_name(&path),
+                names.join(" or ")
+            ));
+        }
+        field.text = path.display().to_string();
+        field.error = None;
+        field.edited = true;
+        None
     }
 
     /// The fields of the item at `index` that take input.
@@ -1071,6 +1150,10 @@ impl WorkflowCards {
                             Some(CardAction::JustChat { card: card.clone() })
                         }
                         Compact::Pick => Some(CardAction::PickFiles { card: card.clone() }),
+                        Compact::PickProject(picker) => Some(CardAction::PickProject {
+                            card: card.clone(),
+                            picker,
+                        }),
                     }
                 }
                 Item::Run {
@@ -1138,6 +1221,12 @@ impl WorkflowCards {
                         Compact::Decline => ("Declined", ControlAnswer::Decline),
                         Compact::Pick => {
                             return Some(CardAction::PickFiles { card: card.clone() });
+                        }
+                        Compact::PickProject(picker) => {
+                            return Some(CardAction::PickProject {
+                                card: card.clone(),
+                                picker,
+                            });
                         }
                     };
                     *state = State::Answered(label);
@@ -1427,6 +1516,7 @@ impl FieldEdit {
             | ControlCard::PageRanges { value, .. } => {
                 (value.clone().unwrap_or_default(), Vec::new())
             }
+            ControlCard::Project { path, .. } => (path.clone().unwrap_or_default(), Vec::new()),
             ControlCard::Number {
                 quantity, value, ..
             } => (
@@ -1565,6 +1655,14 @@ impl FieldEdit {
                         .collect(),
                 )))
             }
+            ControlCard::Project { field, .. } => {
+                if empty {
+                    return required(field.optional);
+                }
+                Ok(Some(Value::Array(vec![Value::String(
+                    self.text.trim().to_owned(),
+                )])))
+            }
             ControlCard::Url { field, .. } => {
                 if empty {
                     return required(field.optional);
@@ -1610,6 +1708,37 @@ enum Compact {
     Decline,
     /// Change… on a datasheet value: the host's picker.
     Pick,
+    /// File… or Folder… on a project value: the host's picker for it.
+    PickProject(ProjectPicker),
+}
+
+/// How the host's picker chooses a project input's one path: a file of
+/// one of the accepted extensions, or a folder (which must hold such a
+/// file; [`WorkflowCards::project_picked`] checks it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectPicker {
+    pub(crate) mode: PickMode,
+    /// The extensions taken, without their dots (`kicad_pro`).
+    pub(crate) extensions: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PickMode {
+    File,
+    Folder,
+}
+
+impl ProjectPicker {
+    /// The picker a project card's field asks for in `mode`.
+    pub(crate) fn for_card(card: &ControlCard, mode: PickMode) -> Option<Self> {
+        match card {
+            ControlCard::Project { accept, .. } => Some(Self {
+                mode,
+                extensions: accept.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// A compact confirmation: one line per input that shows (a value given,
@@ -1628,6 +1757,7 @@ fn show_compact(
     toggle: &mut Option<PathBuf>,
 ) -> Option<Compact> {
     let mut pick = false;
+    let mut project_pick: Option<ProjectPicker> = None;
     let focus_once = egui::Id::unique(("workflow-confirm-focus", card));
     let first_wait = active
         && !ui
@@ -1726,6 +1856,25 @@ fn show_compact(
                     }
                     None
                 }
+                ControlCard::Project { .. } => {
+                    let shown = if text.is_empty() {
+                        String::new()
+                    } else {
+                        file_name(Path::new(text.as_str()))
+                    };
+                    ui.horizontal(|ui| {
+                        if !shown.is_empty() {
+                            ui.label(&shown);
+                        }
+                        if ui.small_button("File…").clicked() {
+                            project_pick = ProjectPicker::for_card(control, PickMode::File);
+                        }
+                        if ui.small_button("Folder…").clicked() {
+                            project_pick = ProjectPicker::for_card(control, PickMode::Folder);
+                        }
+                    });
+                    None
+                }
                 ControlCard::Url { .. } => Some(cards::url_input(ui, id, text, invalid)),
                 ControlCard::PageRanges { pages, .. } => {
                     Some(cards::pages_input(ui, id, text, *pages, invalid))
@@ -1759,6 +1908,9 @@ fn show_compact(
     }
     if pick {
         return Some(Compact::Pick);
+    }
+    if let Some(picker) = project_pick {
+        return Some(Compact::PickProject(picker));
     }
     match choice? {
         cards::ConfirmChoice::Decline => Some(Compact::Decline),
@@ -1828,6 +1980,7 @@ fn heading(card: &ControlCard) -> Option<cards::Field<'_>> {
         | ControlCard::Number { field, .. }
         | ControlCard::Choice { field, .. }
         | ControlCard::Datasheet { field, .. }
+        | ControlCard::Project { field, .. }
         | ControlCard::Url { field, .. }
         | ControlCard::PageRanges { field, .. } => field,
         _ => return None,
@@ -1845,6 +1998,7 @@ fn input_name(card: &ControlCard) -> String {
         | ControlCard::Number { field, .. }
         | ControlCard::Choice { field, .. }
         | ControlCard::Datasheet { field, .. }
+        | ControlCard::Project { field, .. }
         | ControlCard::Url { field, .. }
         | ControlCard::PageRanges { field, .. } => field.input.clone(),
         _ => String::new(),

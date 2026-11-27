@@ -1,0 +1,42 @@
+{
+  "format": 1,
+  "id": "kicad-import",
+  "version": "0.1",
+  "title": "KiCad import",
+  "summary": "Bring a KiCad project in as real parts and a board: each part made by a generator and held to the file's copper, the open ones listed.",
+  "intents": [
+    "import this KiCad project",
+    "open my KiCad board",
+    "bring this KiCad design in"
+  ],
+  "offer_when": [{"extension": "kicad_pro"}],
+  "needs": [
+    {"module": "project", "major": 11, "minor": 0},
+    {"module": "kicad", "major": 1, "minor": 1},
+    {"module": "library", "major": 6, "minor": 1},
+    {"module": "generators", "major": 4, "minor": 1},
+    {"module": "assist", "major": 2, "minor": 0}
+  ],
+  "reach": {"project": "read", "kicad": "ask", "library": "edit", "generators": "read", "assist": "read"},
+  "inputs": {
+    "project": {
+      "type": "project",
+      "title": "KiCad project",
+      "help": "The project file (.kicad_pro) or the folder that holds it",
+      "accept": ["kicad_pro"]
+    }
+  },
+  "module": {
+    "file": "kicad-import.wasm",
+    "sha256": "884ea9c4804381ff978b843ed049eee5ecebad01f54b734ece6449737d4ff119"
+  },
+  "decisions": [
+    {"kind": "part.known", "title": "Whether a library has the part already"},
+    {"kind": "part.make", "title": "How each distinct part is made", "verifiers": ["copper-identical"]},
+    {"kind": "package.code", "title": "The package a part number names", "verifiers": ["copper-identical"]},
+    {"kind": "part.copper", "title": "The built copper against the file's", "verifiers": ["copper-identical"]},
+    {"kind": "findings", "title": "What the read and the build did not understand"}
+  ],
+  "harnesses": ["baseline"],
+  "fallback": "baseline"
+}

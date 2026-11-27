@@ -754,7 +754,8 @@ fn go(
         config,
     };
     let label = host.label.clone();
-    let attached = attach(&mut host, &mut inputs);
+    let attached =
+        attach(&mut host, &mut inputs).and_then(|()| attach_projects(&mut host, &mut inputs));
     let mut state = match &kept {
         Some(kept) => kept.run.clone(),
         None => Run::new(),
@@ -797,6 +798,11 @@ fn go(
     facts.elapsed_seconds = started.elapsed().as_secs_f64();
     facts.documents = document_facts;
     report::tally_facts(&mut facts, &tally);
+    // A project attached for the run is the run's alone: once it ends, no
+    // later call (the chat's among them) can read or build it.
+    let _ = desk::with(desk, |session| {
+        session.attach_kicad(None);
+    });
     facts.stop = match &end {
         End::Ended(ended) => ended.summary.clone(),
         End::Waiting => "waiting for the person".into(),
@@ -812,6 +818,69 @@ fn go(
         label,
         facts,
     })
+}
+
+/// Projects a run was given, by title, and where each is: what
+/// `kicad.read` reads (the session's [`KicadSources`]).
+struct Projects(Vec<(String, PathBuf)>);
+
+impl sparksmith_automation::session::kicad::KicadSources for Projects {
+    fn titles(&self) -> Vec<String> {
+        self.0.iter().map(|(t, _)| t.clone()).collect()
+    }
+    fn locate(&self, title: &str) -> std::result::Result<PathBuf, String> {
+        self.0
+            .iter()
+            .find(|(t, _)| t == title)
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| format!("no project {title} is attached"))
+    }
+}
+
+/// Attach every `project` input to the session for `kicad.read`, and give
+/// the plugin each as `{title}`, never as a path. The title is the
+/// project's file stem (a folder's name for a folder).
+fn attach_projects(
+    host: &mut AppHost<'_>,
+    inputs: &mut Map<String, Value>,
+) -> std::result::Result<(), String> {
+    let workflow = &host.bundle.loaded.workflow;
+    let names: Vec<String> = workflow
+        .inputs
+        .iter()
+        .filter(|(name, input)| input.ty == InputType::Project && inputs.contains_key(*name))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut projects = Vec::new();
+    for name in names {
+        let given = inputs.get(&name);
+        let Some(path) = given
+            .and_then(Value::as_array)
+            .and_then(|list| list.first())
+            .or(given)
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+        else {
+            return Err(format!("{name}: give the project's path"));
+        };
+        let title = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| format!("{name}: the project's path names no file"))?
+            .to_owned();
+        inputs.insert(name, json!({"title": title}));
+        projects.push((title, path));
+    }
+    if projects.is_empty() {
+        return Ok(());
+    }
+    let sources: Box<dyn sparksmith_automation::session::kicad::KicadSources> =
+        Box::new(Projects(projects));
+    desk::with(host.desk, move |session| {
+        session.attach_kicad(Some(sources));
+    })
+    .ok_or_else(|| "the project could not be attached".to_owned())
 }
 
 /// Attach every `files` input as the session's documents, their text read
