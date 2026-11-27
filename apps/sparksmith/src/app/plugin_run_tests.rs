@@ -174,7 +174,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         assert_eq!((usage.requests, usage.tokens), (1, 2_300), "{usage:?}");
 
         // Larger: the same item over the canvas; the chat says where it is.
-        ax.button(&format!("Open {QUESTION} larger"))?;
+        ax.chat_button(&format!("Open {QUESTION} larger"))?;
         ax.settle();
         assert!(ax.has(Role::Button, &format!("Put {QUESTION} back in the chat")));
         assert!(ax.has(Role::Label, &format!("{QUESTION} is open larger")));
@@ -191,7 +191,7 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
             ax.app.assistant.blocks.larger.is_none(),
             "Esc: back in the chat"
         );
-        ax.button(&format!("Open {QUESTION} larger"))?;
+        ax.chat_button(&format!("Open {QUESTION} larger"))?;
         ax.settle();
         // The second generator, chosen there.
         ax.click(Role::RadioButton, "Gull-wing (SOIC, SOP)")?;

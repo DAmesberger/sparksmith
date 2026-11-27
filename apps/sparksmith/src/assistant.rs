@@ -230,6 +230,12 @@ pub struct Assistant {
     pub run: Option<RunJob>,
     /// The chat's plugin runs, each one block (`crate::run_blocks`).
     pub blocks: crate::run_blocks::RunBlocks,
+    /// The transcript follows its end: until the person scrolls away from
+    /// it, or a newly waiting item is brought into view at its top; again
+    /// once the person scrolls back to the end or sends a message.
+    follow: bool,
+    /// Where the transcript shows, last frame (tests reach its buttons).
+    pub(crate) transcript_rect: egui::Rect,
     /// The app's data folder plugin runs are kept in: this one (tests),
     /// else the user's (`UserDirs::data_from_env`).
     pub data_dir: Option<std::path::PathBuf>,
@@ -279,6 +285,8 @@ impl Default for Assistant {
             job: None,
             run: None,
             blocks: crate::run_blocks::RunBlocks::default(),
+            follow: true,
+            transcript_rect: egui::Rect::NOTHING,
             data_dir: None,
             runs: Vec::new(),
             notes: Vec::new(),
@@ -405,12 +413,34 @@ impl Assistant {
             + self.slash_height()
             + self.mention_height();
         let transcript = (ui.available_height() - composer).max(t.control_height * 2.0);
-        egui::ScrollArea::vertical()
+        // The person's own scroll this frame: the wheel or a drag over the
+        // transcript, or a key that scrolls it.
+        let scrolled = ui.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+                || i.pointer.primary_down()
+                || [
+                    egui::Key::PageUp,
+                    egui::Key::PageDown,
+                    egui::Key::Home,
+                    egui::Key::End,
+                ]
+                .iter()
+                .any(|k| i.key_pressed(*k))
+        });
+        // egui's own stick re-sticks whenever a frame ends at the end,
+        // as one does after a re-layout (a theme change) shortened the
+        // content: the chat then followed its end while the person read an
+        // item above it. Whether it follows is the person's, kept here.
+        let shown = egui::ScrollArea::vertical()
             .id_salt("assistant-transcript")
             .max_height(transcript)
             .min_scrolled_height(transcript)
             .auto_shrink([false, false])
-            .stick_to_bottom(true)
+            .stick_to_bottom(self.follow)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if self.conversation.items.is_empty() {
@@ -421,6 +451,18 @@ impl Assistant {
                 }
                 self.transcript(ui, now, cards, engine, &mut actions);
             });
+        self.transcript_rect = shown.inner_rect;
+        let hovered = ui.rect_contains_pointer(shown.inner_rect);
+        if hovered && scrolled {
+            let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+            self.follow = shown.state.clamped_offset().y >= end - 1.0;
+        }
+        if self.blocks.take_revealed() {
+            self.follow = false;
+        }
+        if actions.iter().any(|a| matches!(a, Action::Send)) {
+            self.follow = true;
+        }
         kit::rule(ui);
         self.slash_menu(ui, cards, &mut actions);
         self.mention_menu(ui);

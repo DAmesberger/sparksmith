@@ -107,6 +107,10 @@ impl Ax {
         // The icons the window installs at startup (`App::new`), once per
         // process; without them a test's frames draw none.
         sparksmith_ui::icon_svg::install();
+        // The lists' keys too: without them a test's lists take no key, or
+        // take them only when an earlier test of the process installed
+        // them.
+        crate::kit::list::install();
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut files = FileUi::with_directory(
@@ -384,6 +388,36 @@ impl Ax {
     /// Click the button named `name`.
     pub(crate) fn button(&mut self, name: &str) -> Fallible {
         self.click(Role::Button, name)
+    }
+
+    /// Press the chat's button `name` as a person would: scroll the
+    /// transcript with the wheel until the button shows whole in it, then
+    /// click it. A waiting item comes into view at its top, so a tall
+    /// one's buttons start below the transcript.
+    pub(crate) fn chat_button(&mut self, name: &str) -> Fallible {
+        for _ in 0..60 {
+            let shown = self.app.assistant.transcript_rect;
+            let button = self.find(Role::Button, name)?;
+            if shown.contains_rect(button.rect) {
+                self.click_at(button.center());
+                return Ok(());
+            }
+            let dy = if button.rect.bottom() > shown.bottom() {
+                -60.0
+            } else {
+                60.0
+            };
+            self.hover(shown.center());
+            self.frame(vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            }]);
+            self.settle();
+        }
+        Err(format!("{name} does not come into the chat's view").into())
     }
 
     /// One key press and release with `modifiers`.
