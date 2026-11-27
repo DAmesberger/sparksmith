@@ -112,6 +112,11 @@ pub fn run(args: &[String]) -> Result<()> {
             .map_err(|why| sparksmith_assist::Error::Config(why.to_string()))?;
         Ok(super::user_session(engine))
     };
+    // Every run is a measurement: the bench's runs log theirs in the
+    // person's data folder too, beside the app's.
+    let log = sparksmith_io::settings::UserDirs::data_from_env()
+        .ok()
+        .map(|data| data.join(sparksmith_assist::engine::measure::LOG_FILE));
     let scores = Cancel::from(Arc::clone(&cancel)).scope(|| {
         run_corpus(
             &Corpus {
@@ -121,6 +126,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 grant: config.reach.grant(),
                 cases: &folders,
                 out: Some(&out),
+                log: log.as_deref(),
             },
             backend.as_mut(),
             &mut fresh,

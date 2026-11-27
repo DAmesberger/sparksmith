@@ -817,6 +817,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             grant: config.reach.grant(),
             cases: &folders,
             out: Some(&out),
+            log: None,
         },
         &mut backend,
         &mut || stocked_session().map_err(|e| crate::Error::Config(e.to_string())),
@@ -1676,5 +1677,36 @@ fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
         "{}",
         ended.summary
     );
+    Ok(())
+}
+
+/// Write the corpus's cases as the bench command reads them (each case's
+/// `case.json` with its datasheets made from `pages.json`) into the folder
+/// `SPARKSMITH_BENCH_CORPUS_OUT` names, for a live bench run of the
+/// command. Run with `cargo test -p sparksmith-assist
+/// write_the_corpus_for_the_bench_command -- --ignored`.
+#[test]
+#[ignore = "writes a corpus for a live bench run"]
+fn write_the_corpus_for_the_bench_command() -> Fallible {
+    use std::collections::BTreeMap;
+    let out = PathBuf::from(
+        std::env::var_os("SPARKSMITH_BENCH_CORPUS_OUT").ok_or("set SPARKSMITH_BENCH_CORPUS_OUT")?,
+    );
+    let cases = plugin_folder().join("cases");
+    for entry in std::fs::read_dir(&cases)? {
+        let from = entry?.path();
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        let to = out.join(name);
+        std::fs::create_dir_all(&to)?;
+        std::fs::copy(from.join("case.json"), to.join("case.json"))?;
+        let sheets: BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&std::fs::read(from.join("pages.json"))?)?;
+        for (file, pages) in &sheets {
+            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+            std::fs::write(to.join(file), crate::fixtures::text_pdf(&pages))?;
+        }
+    }
     Ok(())
 }

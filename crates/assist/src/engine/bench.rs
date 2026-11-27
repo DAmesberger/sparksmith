@@ -580,6 +580,9 @@ pub struct Corpus<'a> {
     /// Where each case's run is kept, in a folder of the case's id, with
     /// its score ([`SCORE_FILE`]); none: nothing is kept.
     pub out: Option<&'a Path>,
+    /// The person's measurements log each case's run appends its line to
+    /// ([`super::measure::LOG_FILE`]); none: nothing is logged.
+    pub log: Option<&'a Path>,
 }
 
 /// Run every case of `corpus` on `backend`, each on a session of its own
@@ -637,7 +640,7 @@ pub fn run_corpus(
                 window: false,
                 keep: keep.as_deref(),
                 cache: cache.as_deref_mut(),
-                log: None,
+                log: corpus.log,
             },
             backend,
             &mut session,

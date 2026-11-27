@@ -774,6 +774,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
             grant: caller(&config),
             cases: &folders,
             out: Some(&out),
+            log: None,
         },
         &mut backend,
         &mut || Ok(profiled_session()),
