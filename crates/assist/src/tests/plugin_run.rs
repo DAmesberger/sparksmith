@@ -636,6 +636,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
         for folder in &folders {
             let case = Case::load(folder, &["datasheets"])?;
             let mut session = profiled_session();
+            let kept = tempfile::tempdir()?;
             let outcome = run_plugin(
                 PluginRun {
                     bundle,
@@ -645,7 +646,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                     named: None,
                     via: String::new(),
                     window: false,
-                    keep: None,
+                    keep: Some(kept.path()),
                     cache: Some(&mut *cache),
                     log: None,
                 },
@@ -654,7 +655,11 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                 &mut Oracle::new(&case),
                 &AtomicBool::new(false),
             )?;
-            scores.push(score(&case, &outcome));
+            let record = std::fs::read_to_string(kept.path().join(RECORD_FILE))?;
+            let measured = crate::engine::measure::measure(
+                &crate::engine::measure::read_record(&record)?,
+            );
+            scores.push(score(&case, &outcome, &measured));
         }
         Ok((scores, backend.wire.posts.len()))
     };
@@ -702,6 +707,11 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
         (2, 1)
     );
     assert_eq!(measured.kinds["package.generator"].person, 3);
+    // Each kind carries what its decisions spent, from the runs' measurements:
+    // the pin table's one request a case, over the dev and held cases.
+    assert_eq!(measured.kinds["pin.table"].requests, 3);
+    assert!(measured.kinds["pin.table"].input_tokens > 0);
+    assert_eq!(measured.kinds["package.generator"].requests, 0);
     assert_eq!(measured.medians.requests, 1);
     let folder = bundle.loaded.folder.join("harnesses/small");
     write_results(&folder, &measured)?;

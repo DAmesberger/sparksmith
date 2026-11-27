@@ -188,8 +188,10 @@ pub struct CaseScore {
     pub seconds: u32,
 }
 
-/// Score a run on `case` from what it left.
-pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
+/// Score a run on `case` from what it left: its ledger against the
+/// truth, and its measurement ([`super::measure::measure`] of its record)
+/// for what it spent, in all and per decision kind.
+pub fn score(case: &Case, outcome: &PluginOutcome, measured: &super::measure::Measure) -> CaseScore {
     let mut kinds: BTreeMap<String, KindScore> = BTreeMap::new();
     let mut every = true;
     let mut answered = vec![false; case.truth.len()];
@@ -215,6 +217,12 @@ pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
         // A decision the person took is counted, and is not a fault of
         // the result.
         every &= matches!(mark, Mark::Right | Mark::Person);
+    }
+    for (kind, spent) in &measured.kinds {
+        let score = kinds.entry(kind.clone()).or_default();
+        score.requests = spent.spent.requests;
+        score.input_tokens = spent.spent.input_tokens;
+        score.output_tokens = spent.spent.output_tokens;
     }
     let missing: Vec<String> = case
         .truth
@@ -248,9 +256,9 @@ pub fn score(case: &Case, outcome: &PluginOutcome) -> CaseScore {
         missing,
         ended: ended.into(),
         path,
-        requests: outcome.facts.requests,
-        input_tokens: outcome.facts.input_tokens,
-        output_tokens: outcome.facts.output_tokens,
+        requests: measured.totals.requests,
+        input_tokens: measured.totals.input_tokens,
+        output_tokens: measured.totals.output_tokens,
         seconds: outcome
             .facts
             .elapsed_seconds
@@ -440,6 +448,9 @@ pub fn results(
             total.wrong += score.wrong;
             total.person += score.person;
             total.unverified += score.unverified;
+            total.requests = total.requests.saturating_add(score.requests);
+            total.input_tokens = total.input_tokens.saturating_add(score.input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(score.output_tokens);
         }
     }
     let split = |split: Split| {
@@ -592,14 +603,24 @@ pub fn run_corpus(
             break;
         }
         let case = Case::load(folder, &files).map_err(crate::Error::Config)?;
-        let keep = match corpus.out {
-            Some(out) => {
-                let dir = out.join(&case.id);
-                std::fs::create_dir_all(&dir)?;
-                Some(dir)
-            }
-            None => None,
+        // Every case is kept, so its measurement is its record's: in the
+        // corpus's output, or for the case's run alone.
+        let (dir, passing) = match corpus.out {
+            Some(out) => (out.join(&case.id), false),
+            None => (
+                std::env::temp_dir().join(format!(
+                    "sparksmith-bench-{}-{}",
+                    std::process::id(),
+                    scores.len()
+                )),
+                true,
+            ),
         };
+        if passing && dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+        }
+        std::fs::create_dir_all(&dir)?;
+        let keep = Some(dir.clone());
         let mut session = fresh()?;
         let outcome = run_plugin(
             PluginRun {
@@ -619,8 +640,14 @@ pub fn run_corpus(
             &mut Oracle::new(&case),
             cancel,
         )?;
-        let scored = score(&case, &outcome);
-        if let Some(dir) = &keep {
+        let record = std::fs::read_to_string(dir.join(super::RECORD_FILE))?;
+        let measured = super::measure::measure(
+            &super::measure::read_record(&record).map_err(crate::Error::Config)?,
+        );
+        let scored = score(&case, &outcome, &measured);
+        if passing {
+            std::fs::remove_dir_all(&dir)?;
+        } else {
             std::fs::write(dir.join(SCORE_FILE), serde_json::to_vec_pretty(&scored)?)?;
         }
         scores.push(scored);

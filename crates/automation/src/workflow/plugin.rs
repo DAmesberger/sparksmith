@@ -576,6 +576,14 @@ pub struct KindScore {
     /// Handed to the person.
     pub person: u32,
     pub unverified: u32,
+    /// The model requests and tokens the run's measurement gives this
+    /// kind's decisions (every decision of the kind, with a truth or not).
+    #[serde(default)]
+    pub requests: u32,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
 }
 
 /// Cases of one split and how many came out right in every decision.

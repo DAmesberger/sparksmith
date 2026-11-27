@@ -816,13 +816,15 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         &AtomicBool::new(false),
     )?;
     // Per case: how it ended, its path, its model requests, whether it is
-    // right as a whole, and per decision kind right/wrong/person/unverified.
+    // right as a whole, and per decision kind judged against a truth
+    // right/wrong/person/unverified (every kind also carries its tokens).
     let told: Vec<String> = scores
         .iter()
         .map(|score| {
             let kinds: Vec<String> = score
                 .kinds
                 .iter()
+                .filter(|(_, k)| k.right + k.wrong + k.person + k.unverified > 0)
                 .map(|(kind, k)| {
                     format!(
                         "{kind} {}/{}/{}/{}",
