@@ -569,3 +569,327 @@ fn a_3d_preview_shows_a_drafts_body() -> Fallible {
     );
     Ok(())
 }
+
+/// `drawing`: typed shapes in the theme's roles, fitted to the room (a
+/// concave L filled exactly); a
+/// click on a shape with an id, then an arrow, chooses shapes, and the
+/// answer names the last; a drawing out of bounds says why. Both themes
+/// (pictures item-drawing-*).
+#[test]
+fn a_drawing_paints_typed_shapes_and_a_shape_is_chosen() -> Fallible {
+    let layout = layout(json!([{"part": "drawing", "id": "loop", "at": "/drawing"},
+        {"part": "drawing", "id": "bad", "at": "/bad"}]))?;
+    let data = json!({
+        "drawing": {"width": 1000, "height": 500, "shapes": [
+            {"draw": {"path": {"points": [[100, 100], [400, 100], [400, 400], [100, 400]], "closed": true, "filled": true}}, "role": "first", "id": "input"},
+            {"draw": {"label": {"at": [120, 420], "text": "Input capacitor"}}, "role": "ink", "id": "input"},
+            {"draw": {"circle": {"centre": [700, 250], "radius": 120, "filled": true}}, "role": "second", "id": "switch"},
+            {"draw": {"line": {"from": [400, 250], "to": [580, 250]}}, "role": "muted"},
+            {"draw": {"arc": {"centre": [700, 250], "radius": 180, "start": 0, "sweep": 180000}}, "role": "warn"},
+            {"draw": {"path": {"points": [[50, 50], [200, 30], [350, 60], [500, 20], [650, 70], [950, 40]], "closed": false, "filled": false}}, "role": "accent"},
+            {"draw": {"path": {"points": [[850, 120], [980, 120], [980, 160], [890, 160], [890, 460], [850, 460]], "closed": true, "filled": true}}, "role": "ok"}]},
+        "bad": {"width": 10, "height": 10, "shapes": [{"draw": {"circle": {"centre": [0, 0], "radius": 0, "filled": false}}, "role": "ink"}]}});
+    let engine = Engine::demo()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+        pages: None,
+    };
+    let item = Item {
+        id: egui::Id::unique("drawing"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(Role::Group, "Drawing, 7 shapes")?;
+        assert!(
+            views.texts.iter().any(|t| t == "Input capacitor"),
+            "{:?}",
+            views.texts
+        );
+        assert!(
+            views
+                .texts
+                .iter()
+                .any(|t| t.starts_with("The drawing cannot be shown: shape 0")),
+            "{:?}",
+            views.texts
+        );
+        let input = views.find(Role::RadioButton, "input")?;
+        views.frame(click(input.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loop"),
+            Some(&vec!["input".to_owned()])
+        );
+        views.frame(key(Key::ArrowRight), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loop"),
+            Some(&vec!["switch".to_owned()])
+        );
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(Role::Group, "Drawing, 7 shapes, switch chosen")?;
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-drawing-dark"
+            } else {
+                "item-drawing-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
+
+/// `chart`: rows as bars, a line and points, each series in its role with
+/// a legend, painted by the drawing's painter; a click on a mark, then an
+/// arrow, chooses rows, and the answer names the row by its `x`. Both
+/// themes (pictures item-chart-*).
+#[test]
+fn a_chart_draws_its_rows_and_a_mark_answers_its_row() -> Fallible {
+    let layout = layout(json!([
+        {"part": "chart", "id": "loops", "at": "/loops", "kind": "bar", "x": "loop", "y": ["built", "example"]},
+        {"part": "chart", "id": "ripple", "at": "/ripple", "kind": "line", "x": "load", "y": ["mv"]},
+        {"part": "chart", "id": "spread", "at": "/ripple", "kind": "scatter", "x": "load", "y": ["mv"]}]))?;
+    let data = json!({
+        "loops": [
+            {"loop": "Input", "built": 12.4, "example": 4.0},
+            {"loop": "Boot", "built": 3.1, "example": 2.9},
+            {"loop": "Output", "built": 6.0, "example": 5.5}],
+        "ripple": [
+            {"load": "0.1 A", "mv": 4}, {"load": "0.5 A", "mv": 9},
+            {"load": "1 A", "mv": 15}, {"load": "2 A", "mv": 31}]});
+    let engine = Engine::demo()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+        pages: None,
+    };
+    let item = Item {
+        id: egui::Id::unique("chart"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        for shown in ["built", "example", "Input", "12.4", "mv", "2 A"] {
+            assert!(
+                views.texts.iter().any(|t| t == shown),
+                "{shown}: {:?}",
+                views.texts
+            );
+        }
+        let boot = views.find(Role::RadioButton, "Boot: built 3.1, example 2.9")?;
+        views.frame(click(boot.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loops"),
+            Some(&vec!["Boot".to_owned()])
+        );
+        views.frame(key(Key::ArrowRight), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("loops"),
+            Some(&vec!["Output".to_owned()])
+        );
+        views.frame(vec![], &item, &host, &mut state);
+        views.find(
+            Role::Group,
+            "Chart, 3 rows, Output: built 6, example 5.5 chosen",
+        )?;
+        let point = views.find(Role::RadioButton, "1 A: mv 15")?;
+        views.frame(click(point.center()), &item, &host, &mut state);
+        assert_eq!(
+            state.answer.chosen.get("ripple"),
+            Some(&vec!["1 A".to_owned()])
+        );
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-chart-dark"
+            } else {
+                "item-chart-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
+
+/// `canvas`: a generated QFN's footprint drawn by the footprint renderer
+/// at a view the keys move, a plugin's overlay over it in nanometres; a
+/// click picks a pad (Shift adds one), and with `pointer` a primary drag
+/// reaches the plugin as press, drag and release with the point in
+/// nanometres and the pad under it. Both themes (pictures item-canvas-*).
+#[test]
+fn a_canvas_shows_a_footprint_picks_pads_and_tells_the_pointer() -> Fallible {
+    let (engine, _, [component, _]) = two_qfn()?;
+    let host = AppItemsHost {
+        engine: &engine,
+        ledger: &[],
+        pages: None,
+    };
+    let layout = layout(json!([
+        {"part": "canvas", "id": "land", "at": "/part", "overlay_at": "/marks", "select": "many"}]))?;
+    let data = json!({"part": component, "marks": {"width": 0, "height": 0, "shapes": [
+        {"draw": {"circle": {"centre": [0, 0], "radius": 850000, "filled": false}}, "role": "warn"},
+        {"draw": {"label": {"at": [-1500000, 2000000], "text": "keep out"}}, "role": "warn"}]}});
+    let item = Item {
+        id: egui::Id::unique("canvas"),
+        layout: &layout,
+        data: &data,
+        waits: Waits::Once,
+        closed: None,
+        large: false,
+        active: false,
+    };
+    let mut views = Views::new();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let mut state = ItemState::default();
+        views.frame(vec![], &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let canvas = views
+            .nodes
+            .iter()
+            .find(|n| n.role == Role::Group && n.name.starts_with("Canvas of QFN-16 EP 1.70"))
+            .cloned()
+            .ok_or("no canvas")?;
+        assert!(canvas.name.ends_with("17 objects"), "{}", canvas.name);
+        assert!(
+            views.texts.iter().any(|t| t == "keep out"),
+            "{:?}",
+            views.texts
+        );
+        let pad1 = views.find(Role::CheckBox, "Pad 1")?;
+        let pad2 = views.find(Role::CheckBox, "Pad 2")?;
+        views.frame(click(pad1.center()), &item, &host, &mut state);
+        let first = state.answer.chosen.get("land").cloned().unwrap_or_default();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let shift_click = |at: egui::Pos2| {
+            let button = |pressed| Event::PointerButton {
+                pos: at,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::SHIFT,
+            };
+            // As the window tells it: Shift goes down first.
+            vec![
+                Event::ModifiersChanged(Modifiers::SHIFT),
+                Event::PointerMoved(at),
+                button(true),
+                button(false),
+            ]
+        };
+        views.frame(shift_click(pad2.center()), &item, &host, &mut state);
+        views.frame(
+            vec![Event::ModifiersChanged(Modifiers::NONE)],
+            &item,
+            &host,
+            &mut state,
+        );
+        assert_eq!(state.answer.chosen.get("land").map(Vec::len), Some(2));
+        // The keys zoom in, then 0 fits again.
+        let before = views.find(Role::CheckBox, "Pad 1")?.rect;
+        views.frame(key(Key::Plus), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let zoomed = views.find(Role::CheckBox, "Pad 1")?.rect;
+        assert!(
+            zoomed.width() > before.width() * 1.2,
+            "{before:?} {zoomed:?}"
+        );
+        views.frame(key(Key::Num0), &item, &host, &mut state);
+        views.frame(vec![], &item, &host, &mut state);
+        let fitted = views.find(Role::CheckBox, "Pad 1")?.rect;
+        assert!(
+            (fitted.width() - before.width()).abs() < 0.5,
+            "{before:?} {fitted:?}"
+        );
+        let mut shown = state.clone();
+        let out = views.screen.run(vec![], |ui: &mut Ui| {
+            items::show(ui, &item, &host, &mut shown);
+        });
+        views.screen.picture(
+            if dark {
+                "item-canvas-dark"
+            } else {
+                "item-canvas-light"
+            },
+            &out,
+            2.0,
+        )?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+
+    // The pointer: press, drag and release on pad 1, told as they happen.
+    let layout =
+        self::layout(json!([{"part": "canvas", "id": "draw", "at": "/part", "pointer": true}]))?;
+    let item = Item {
+        layout: &layout,
+        waits: Waits::Open,
+        id: egui::Id::unique("canvas-pointer"),
+        ..item
+    };
+    let mut state = ItemState::default();
+    views.frame(vec![], &item, &host, &mut state);
+    views.frame(vec![], &item, &host, &mut state);
+    let pad = views.find(Role::CheckBox, "Pad 1")?.center();
+    let button = |pressed, at| Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let mut told = Vec::new();
+    for events in [
+        vec![Event::PointerMoved(pad), button(true, pad)],
+        vec![Event::PointerMoved(pad + egui::vec2(12.0, 0.0))],
+        vec![Event::PointerMoved(pad + egui::vec2(24.0, 0.0))],
+        vec![button(false, pad + egui::vec2(24.0, 0.0))],
+    ] {
+        if let Some(ItemEvent::Input { values, .. }) = views.frame(events, &item, &host, &mut state)
+            && let Some(pointer) = values.pointer
+        {
+            told.push(pointer);
+        }
+    }
+    let phases: Vec<_> = told.iter().map(|p| p.phase).collect();
+    assert_eq!(phases.first(), Some(&items::Phase::Press), "{told:?}");
+    assert!(phases.contains(&items::Phase::Drag), "{told:?}");
+    assert_eq!(phases.last(), Some(&items::Phase::Release), "{told:?}");
+    assert!(told.iter().all(|p| p.part == "draw"));
+    assert!(
+        told[0].hit.first().is_some_and(|h| h.starts_with("pad:")),
+        "{told:?}"
+    );
+    assert!(
+        told.last().map(|p| p.at[0]) > told.first().map(|p| p.at[0]),
+        "the release is right of the press"
+    );
+    Ok(())
+}

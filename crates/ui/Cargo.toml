@@ -42,6 +42,8 @@ egui.workspace = true
 egui-wgpu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The triangulation filled outlines share (`fill`), as Layout's copper used it.
+spade = "2.15"
 log = "0.4"
 web-time = "1"
 tiny-skia = "0.12"

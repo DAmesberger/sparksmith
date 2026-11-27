@@ -12,13 +12,20 @@ fn layout(parts: Value) -> Result<ItemLayout, String> {
     load(&text, "pins.json")
 }
 
+/// Since E5 this app draws every component of the contract, nested ones
+/// too; one the contract does not know is refused by its name.
 #[test]
 fn a_component_this_app_does_not_draw_is_refused_by_name() -> Fallible {
     let nested = json!([{"part": "section", "title": "Board", "parts": [
-        {"part": "canvas", "id": "board", "at": "/board"}]}]);
-    let refused = layout(nested).err().ok_or("a canvas was taken")?;
-    assert!(refused.contains("component `canvas` is not in this app"), "{refused}");
-    // One the contract does not know either is refused by its name.
+        {"part": "canvas", "id": "board", "at": "/board"},
+        {"part": "chart", "id": "c", "at": "/rows", "kind": "bar", "x": "a", "y": ["b"]},
+        {"part": "drawing", "id": "d", "at": "/drawing"},
+        {"part": "image", "at": "/picture"},
+        {"part": "preview2d", "at": "/a"},
+        {"part": "preview3d", "at": "/a"},
+        {"part": "diff", "id": "f", "left_at": "/a", "right_at": "/b"},
+        {"part": "pinmap", "id": "p", "at": "/a", "rows_at": "/rows", "key": "n"}]}]);
+    assert_eq!(supported(&layout(nested)?), Ok(()));
     let unknown = layout(json!([{"part": "carousel", "at": "/x"}])).err().ok_or("taken")?;
     assert!(unknown.contains("carousel"), "{unknown}");
     // Every component this app draws loads.

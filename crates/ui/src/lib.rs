@@ -28,6 +28,7 @@ mod box_select;
 pub mod chat_cards;
 mod chrome;
 mod dim_label;
+pub mod fill;
 mod font_setup;
 mod icon_paint;
 mod icon_set;

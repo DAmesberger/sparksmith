@@ -129,13 +129,19 @@ fn one(ui: &mut Ui, draw: &mut Draw<'_, '_>, part: &Part, data: &Value, suffix: 
         Part::Diff { id, left_at, right_at } => {
             super::diff::show(ui, draw, &super::diff::Spec { id, left_at, right_at }, data, suffix);
         }
+        Part::Canvas { id, at, overlay_at, select, pointer } => {
+            let spec = super::canvas::Spec { id, at, overlay_at: overlay_at.as_deref(), select: *select, pointer: *pointer };
+            super::canvas::show(ui, draw, &spec, data, suffix);
+        }
+        Part::Chart { id, at, kind, x, y } => {
+            super::chart::show(ui, draw, &super::chart::Spec { id, at, kind: *kind, x, y }, data, suffix);
+        }
+        Part::Drawing { id, at } => super::drawing::show(ui, draw, id, at, data, suffix),
         Part::Image { at } => super::image::show(ui, draw.host, at, data),
         Part::Preview3d { at } => super::preview3d::show(ui, draw.host, at, data),
         Part::Preview2d { at } => super::preview2d::show(ui, draw.host, at, data),
         Part::Pinmap { id, at, rows_at, key } => {
             super::pinmap::show(ui, draw, &super::pinmap::Spec { id, at, rows_at, key }, data, suffix);
-        }
-        // Refused before drawing (`supported`).
-        Part::Canvas { .. } | Part::Chart { .. } | Part::Drawing { .. } => {}
+        } // Refused before drawing (`supported`).
     }
 }

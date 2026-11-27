@@ -444,7 +444,7 @@ fn well(painter: &egui::Painter, rect: Rect) {
 }
 
 /// Fit `bounds` (mm) into `rect`, y up.
-fn fitted(bounds: sparksmith_core::geometry::Bounds, rect: Rect) -> crate::symbol_view::View {
+pub fn fitted(bounds: sparksmith_core::geometry::Bounds, rect: Rect) -> crate::symbol_view::View {
     let [w, h] = bounds.size();
     let scale = (rect.width() / w.max(0.1) as f32).min(rect.height() / h.max(0.1) as f32) * 0.9;
     let [cx, cy] = bounds.center();
@@ -476,8 +476,19 @@ pub fn paint_footprints(
     else {
         return false;
     };
+    paint_footprints_at(painter, rect, fitted(bounds, rect), footprints);
+    true
+}
+
+/// [`paint_footprints`] at a given `view` instead of fitted: a plugin's
+/// canvas, which the person pans and zooms, clipped to `rect`.
+pub fn paint_footprints_at(
+    painter: &egui::Painter,
+    rect: Rect,
+    view: crate::symbol_view::View,
+    footprints: &[(&FootprintDrawing, Option<Color32>)],
+) {
     let t = Tokens::get();
-    let view = fitted(bounds, rect);
     let painter = painter.with_clip_rect(rect);
     for (index, (footprint, tint)) in footprints.iter().enumerate() {
         for (shape, width, layer) in &footprint.lines {
@@ -503,7 +514,6 @@ pub fn paint_footprints(
             crate::symbol_view::paint_shape(&painter, view, &shape, Some(t.control_fill), None);
         }
     }
-    true
 }
 
 fn paint_symbol(ui: &Ui, rect: Rect, unit: &PlacedUnit) {
