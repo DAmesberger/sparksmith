@@ -29,28 +29,6 @@ pub const USAGE: &str = "plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--har
                                    score each decision against the case's truth, and print the
                                    harness's results; --write-results yes writes them into the harness";
 
-/// The day as `YYYY-MM-DD` (UTC), from days since 1970-01-01.
-fn day(days: u64) -> String {
-    // Civil date from a day count (the proleptic Gregorian calendar).
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + u64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
-fn today() -> String {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    day(seconds / 86_400)
-}
-
 /// The cases of `corpus`: its folders that hold a case file, by name.
 fn cases(corpus: &Path) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = std::fs::read_dir(corpus)
@@ -174,7 +152,7 @@ pub fn run(args: &[String]) -> Result<()> {
             context_tokens: config.profile.capabilities.context_tokens,
             vision: config.profile.capabilities.vision,
             corpus: &digest,
-            day: &today(),
+            day: &sparksmith_assist::engine::measure::today(),
         },
         &scores,
     );
@@ -203,9 +181,15 @@ mod tests {
 
     #[test]
     fn a_day_count_is_its_civil_date() {
-        assert_eq!(day(0), "1970-01-01");
-        assert_eq!(day(59), "1970-03-01");
-        assert_eq!(day(11_016), "2000-02-29");
-        assert_eq!(day(20_783), "2026-11-26");
+        assert_eq!(sparksmith_assist::engine::measure::day(0), "1970-01-01");
+        assert_eq!(sparksmith_assist::engine::measure::day(59), "1970-03-01");
+        assert_eq!(
+            sparksmith_assist::engine::measure::day(11_016),
+            "2000-02-29"
+        );
+        assert_eq!(
+            sparksmith_assist::engine::measure::day(20_783),
+            "2026-11-26"
+        );
     }
 }

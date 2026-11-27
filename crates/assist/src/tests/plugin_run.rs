@@ -219,6 +219,7 @@ fn run(
             window: true,
             keep,
             cache: None,
+            log: None,
         },
         &mut backend,
         &mut session,
@@ -307,10 +308,9 @@ fn a_plugin_runs_on_the_session_through_the_front_door_and_is_kept() -> Fallible
     );
 
     // What was kept replays with no model and no session.
-    let rows: Vec<StepRow> = std::fs::read_to_string(keep.join(RECORD_FILE))?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<_, _>>()?;
+    let rows: Vec<StepRow> =
+        crate::engine::measure::read_record(&std::fs::read_to_string(keep.join(RECORD_FILE))?)?
+            .steps;
     assert_eq!(rows.len() as u64, ran.chat.steps);
     assert!(rows.iter().all(|row| row.record == "step" && row.fuel > 0));
     let runtime = WasmiRuntime::new(Limits::DEFAULT);
@@ -435,6 +435,7 @@ fn a_kept_run_goes_on_in_another_process_on_the_plugin_it_started_with() -> Fall
                 window: true,
                 keep: Some(&keep),
                 cache: None,
+                log: None,
             },
             backend,
             session,
@@ -501,6 +502,7 @@ fn a_model_without_a_tuned_harness_runs_with_the_warning() -> Fallible {
             window: true,
             keep: None,
             cache: None,
+            log: None,
         },
         &mut backend,
         &mut session,
@@ -645,6 +647,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                     window: false,
                     keep: None,
                     cache: Some(&mut *cache),
+                    log: None,
                 },
                 &mut backend,
                 &mut session,

@@ -612,6 +612,7 @@ pub fn run_corpus(
                 window: false,
                 keep: keep.as_deref(),
                 cache: cache.as_deref_mut(),
+                log: None,
             },
             backend,
             &mut session,

@@ -171,6 +171,9 @@ struct Ran {
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
+    /// Its measurement (`measure.json`) and the measurements log it wrote.
+    measure: String,
+    log: String,
 }
 
 fn run(sheet: String, part: &str, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
@@ -216,6 +219,7 @@ fn run_as(
             window: false,
             keep: Some(keep.path()),
             cache: None,
+            log: Some(&keep.path().join(crate::engine::measure::LOG_FILE)),
         },
         &mut backend,
         session,
@@ -231,12 +235,18 @@ fn run_as(
         .partition(|text| text.contains("Give rows "));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
+    let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))
+        .unwrap_or_default();
+    let log = std::fs::read_to_string(keep.path().join(crate::engine::measure::LOG_FILE))
+        .unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
         pins_sent,
         person,
         record,
+        measure,
+        log,
     })
 }
 
@@ -1455,5 +1465,78 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
     assert_eq!(tally["rows"][0]["samples"], json!([["input"], ["output"]]));
     let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
     assert_eq!(vote.status, Status::Unverified);
+    Ok(())
+}
+
+/// Every run is a measurement, derived from its record alone: the written
+/// `measure.json` is what the record recomputes to; the tokens given to
+/// decisions and the shared ones sum to the run's totals; the vote's
+/// samples are each counted, and the tally's own figure is never summed;
+/// the log line holds hashes and figures, never a prompt's text.
+#[test]
+fn a_run_s_measurement_is_its_record_s_and_its_tokens_add_up() -> Fallible {
+    use crate::engine::measure::{Measure, Spent, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
+    )?;
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    let again = measure(&read_record(&ran.record)?);
+    assert_eq!(written, again);
+    // The arm names what ran.
+    assert_eq!(written.run.plugin, "part-design");
+    assert!(!written.run.module_sha256.is_empty() && !written.run.harness_digest.is_empty());
+    // Every request counted; the totals are the facts the run reports.
+    assert!(written.totals.requests >= 4, "{:?}", written.totals);
+    assert_eq!(
+        u64::from(written.totals.requests),
+        u64::from(ran.outcome.facts.requests),
+        "{:?}",
+        written.totals
+    );
+    assert_eq!(written.totals.input_tokens, ran.outcome.facts.input_tokens);
+    assert_eq!(
+        written.totals.output_tokens,
+        ran.outcome.facts.output_tokens
+    );
+    // Attribution adds up, exactly.
+    let mut summed = written.shared;
+    for decision in &written.decisions {
+        summed.requests += decision.spent.requests;
+        summed.input_tokens += decision.spent.input_tokens;
+        summed.output_tokens += decision.spent.output_tokens;
+    }
+    assert_eq!(summed, written.totals);
+    // The vote asked two samples: each one's cost is there.
+    let vote = written
+        .requests
+        .iter()
+        .find(|r| r.prompt == "pin-vote")
+        .ok_or("the vote's request")?;
+    assert_eq!(vote.sample_spent.len(), 2, "{vote:?}");
+    let sampled = vote
+        .sample_spent
+        .iter()
+        .fold(Spent::default(), |a, s| Spent {
+            requests: a.requests + s.requests,
+            input_tokens: a.input_tokens + s.input_tokens,
+            output_tokens: a.output_tokens + s.output_tokens,
+        });
+    assert_eq!(sampled, vote.spent);
+    // The tally states its own figure; it is kept, never summed.
+    let tally = written
+        .decisions
+        .iter()
+        .find(|d| d.id == "pins/vote")
+        .ok_or("the tally")?;
+    assert_ne!(tally.stated, Spent::default(), "{tally:?}");
+    // One log line of hashes and figures: no prompt text, no values.
+    let lines: Vec<&str> = ran.log.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", ran.log);
+    assert!(lines[0].contains(&written.run.harness_digest));
+    for text in ["Give the rows of pins", "EXR-6", "PIN TABLE"] {
+        assert!(!lines[0].contains(text), "{text} in the log: {}", lines[0]);
+    }
     Ok(())
 }

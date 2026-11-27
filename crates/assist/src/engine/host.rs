@@ -90,6 +90,10 @@ pub struct PluginRun<'a> {
     /// Model answers kept by request: a request asked before is answered
     /// from here and not sent (the bench's, [`ModelCache`]).
     pub cache: Option<&'a mut (dyn ModelCache + 'static)>,
+    /// The person's measurements log ([`super::measure::LOG_FILE`] in their
+    /// data folder): the run's [`super::measure::LogLine`] is appended when
+    /// it ends; none: nothing is logged.
+    pub log: Option<&'a Path>,
 }
 
 /// How a plugin run ended and what it leaves.
@@ -221,6 +225,10 @@ struct AppHost<'a> {
     on: On,
     /// Rows of the record already written.
     written: usize,
+    /// The model requests answered since the record was last written.
+    models: Vec<super::measure::ModelRow>,
+    /// The arm, written as the record's first row.
+    arm: super::measure::RunRow,
 }
 
 impl AppHost<'_> {
@@ -432,16 +440,73 @@ impl AppHost<'_> {
         answered
     }
 
+    /// A model request answered, for the record's next rows.
+    fn note_model(&mut self, ask: &ModelAsk<'_>, answered: &ModelAnswered, ms: f64) {
+        use sha2::{Digest, Sha256};
+        self.models.push(super::measure::ModelRow {
+            record: "model".into(),
+            after: self.written as u64,
+            id: 0,
+            prompt: ask.prompt.to_owned(),
+            schema: ask.schema.to_owned(),
+            samples: ask.samples,
+            values: ask.values.clone(),
+            context_sha256: ask
+                .context
+                .iter()
+                .map(|value| {
+                    Sha256::digest(shown(value).as_bytes())
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect()
+                })
+                .collect(),
+            answers: answered.answers.clone(),
+            refusals: answered.refusals.clone(),
+            usage: answered.usage,
+            sample_usage: answered.samples.clone(),
+            ms,
+        });
+    }
+
     /// Keep what a host needs to go on with the run, and the new rows of
-    /// its record.
+    /// its record: the arm first, then each model request's row before the
+    /// step it answered.
     fn keep(&mut self, run: &Run) -> std::io::Result<()> {
         let Some(folder) = &self.keep else {
+            self.models.clear();
             return Ok(());
         };
+        let path = folder.join(RECORD_FILE);
+        let fresh = !path.exists();
         let mut record = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(folder.join(RECORD_FILE))?;
+            .open(&path)?;
+        if fresh {
+            serde_json::to_writer(&mut record, &self.arm)?;
+            record.write_all(b"\n")?;
+        }
+        // Each model row names the request the step it answered took.
+        let answered: Vec<u32> = run
+            .rows()
+            .iter()
+            .skip(self.written)
+            .filter_map(|row| match &row.event {
+                sparksmith_generator_abi::step::Event::Model { id, .. } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for (mut model, id) in std::mem::take(&mut self.models).into_iter().zip(
+            answered
+                .into_iter()
+                .map(Some)
+                .chain(std::iter::repeat(None)),
+        ) {
+            model.id = id.unwrap_or_default();
+            serde_json::to_writer(&mut record, &model)?;
+            record.write_all(b"\n")?;
+        }
         for row in run.rows().iter().skip(self.written) {
             serde_json::to_writer(&mut record, row)?;
             record.write_all(b"\n")?;
@@ -526,10 +591,12 @@ impl Host for AppHost<'_> {
         {
             return kept;
         }
+        let began = Instant::now();
         let answered = self.asked(ask);
         if let (Some(key), Some(cache)) = (&key, self.cache.as_mut()) {
             cache.put(key, &answered);
         }
+        self.note_model(ask, &answered, began.elapsed().as_secs_f64() * 1000.0);
         answered
     }
 
@@ -727,6 +794,17 @@ fn go(
     });
     let legacy = backend.legacy_tools();
     let facts = run::run_facts(&config, backend);
+    let arm = super::measure::RunRow {
+        record: "run".into(),
+        plugin: on.plugin.clone(),
+        version: on.version.clone(),
+        bundle: on.digest.clone(),
+        module_sha256: on.module_sha256.clone(),
+        harness: on.harness.clone(),
+        harness_digest: on.harness_digest.clone(),
+        model: on.model.clone(),
+        capabilities: facts.capabilities.clone(),
+    };
     let mut inputs = on.given.clone();
     let mut host = AppHost {
         bundle,
@@ -749,8 +827,10 @@ fn go(
         started: Instant::now(),
         keep: run.keep.map(Path::to_path_buf),
         cache: run.cache,
+        arm,
         on,
         written: 0,
+        models: Vec::new(),
         config,
     };
     let label = host.label.clone();
@@ -802,6 +882,14 @@ fn go(
         End::Waiting => "waiting for the person".into(),
         End::Failed(why) => why.clone(),
     };
+    // The run's measurement, from its record alone.
+    if let Some(folder) = run.keep {
+        if let Err(why) = write_measure(folder, run.log) {
+            facts
+                .warnings
+                .push(format!("The run's measurement was not written: {why}"));
+        }
+    }
     Ok(PluginOutcome {
         end,
         harness: harness.file.name.clone(),
@@ -812,6 +900,31 @@ fn go(
         label,
         facts,
     })
+}
+
+/// Measure the run kept in `folder` from its record, write the measurement
+/// beside it and append its log line to `log`.
+fn write_measure(folder: &Path, log: Option<&Path>) -> std::io::Result<()> {
+    let text = std::fs::read_to_string(folder.join(RECORD_FILE))?;
+    let record = super::measure::read_record(&text).map_err(std::io::Error::other)?;
+    let measured = super::measure::measure(&record);
+    let mut written = serde_json::to_string_pretty(&measured)?;
+    written.push('\n');
+    std::fs::write(folder.join(super::measure::MEASURE_FILE), written)?;
+    if let Some(log) = log {
+        if let Some(parent) = log.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let day = super::measure::today();
+        let mut line = serde_json::to_string(&super::measure::LogLine::of(&measured, &day))?;
+        line.push('\n');
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log)?
+            .write_all(line.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Attach every `files` input as the session's documents, their text read
