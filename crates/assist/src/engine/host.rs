@@ -889,12 +889,12 @@ fn go(
         End::Failed(why) => why.clone(),
     };
     // The run's measurement, from its record alone.
-    if let Some(folder) = run.keep {
-        if let Err(why) = write_measure(folder, run.log) {
-            facts
-                .warnings
-                .push(format!("The run's measurement was not written: {why}"));
-        }
+    if let Some(folder) = run.keep
+        && let Err(why) = write_measure(folder, run.log)
+    {
+        facts
+            .warnings
+            .push(format!("The run's measurement was not written: {why}"));
     }
     Ok(PluginOutcome {
         end,

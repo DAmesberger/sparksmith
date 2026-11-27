@@ -191,7 +191,11 @@ pub struct CaseScore {
 /// Score a run on `case` from what it left: its ledger against the
 /// truth, and its measurement ([`super::measure::measure`] of its record)
 /// for what it spent, in all and per decision kind.
-pub fn score(case: &Case, outcome: &PluginOutcome, measured: &super::measure::Measure) -> CaseScore {
+pub fn score(
+    case: &Case,
+    outcome: &PluginOutcome,
+    measured: &super::measure::Measure,
+) -> CaseScore {
     let mut kinds: BTreeMap<String, KindScore> = BTreeMap::new();
     let mut every = true;
     let mut answered = vec![false; case.truth.len()];

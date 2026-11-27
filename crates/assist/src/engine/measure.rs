@@ -226,6 +226,27 @@ pub struct Measure {
     /// names, when it names one.
     pub outcome: String,
     pub path: String,
+    /// What could have been carried out at once: steps that asked for
+    /// several answers together, and model requests of several samples.
+    pub groups: Groups,
+}
+
+/// The run's requests that a host could carry out at once (the host does
+/// them one after the other): what the measurement of that choice reads.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Groups {
+    /// Steps whose requests hold two or more calls, data reads or model
+    /// requests, and how many such requests they hold.
+    pub steps: u32,
+    pub requests: u32,
+    /// The most such requests one step held.
+    pub largest: u32,
+    /// Model requests of two or more samples, and their samples.
+    pub sampled: u32,
+    pub samples: u32,
+    /// Wall time of the model requests in those steps and of the sampled
+    /// ones, milliseconds: the most at once could save.
+    pub model_ms: f64,
 }
 
 fn answered_by_model(decision: &Decision) -> bool {
@@ -418,6 +439,36 @@ pub fn measure(record: &Record) -> Measure {
         kind.verifiers_refused += decision.verifiers_refused;
         kind.spent.add(decision.spent);
     }
+    // What a host could have done at once.
+    for step in &record.steps {
+        let answered: Vec<&Request> = step
+            .requests
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Request::Call { .. } | Request::Data { .. } | Request::Model { .. }
+                )
+            })
+            .collect();
+        if answered.len() >= 2 {
+            out.groups.steps += 1;
+            out.groups.requests += answered.len() as u32;
+            out.groups.largest = out.groups.largest.max(answered.len() as u32);
+            for request in &answered {
+                if let Request::Model { id, .. } = request {
+                    out.groups.model_ms += asked.iter().find(|a| a.id == *id).map_or(0.0, |a| a.ms);
+                }
+            }
+        }
+    }
+    for request in &asked {
+        if request.samples >= 2 {
+            out.groups.sampled += 1;
+            out.groups.samples += request.samples;
+            out.groups.model_ms += request.ms;
+        }
+    }
     out.requests = asked;
     out.decisions = decisions;
     out
@@ -495,6 +546,14 @@ pub fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_count_is_its_civil_date() {
+        assert_eq!(day(0), "1970-01-01");
+        assert_eq!(day(59), "1970-03-01");
+        assert_eq!(day(11_016), "2000-02-29");
+        assert_eq!(day(20_783), "2026-11-26");
+    }
     use sparksmith_generator_abi::step::{Answer, Confidence, Usage};
 
     fn answered(id: &str, by: &str, value: &str) -> Decision {

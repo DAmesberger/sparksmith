@@ -852,6 +852,22 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             )
         })
         .collect();
+    // What a host could carry out at once, per case (review/t1-report.md).
+    for score in &scores {
+        let text = std::fs::read_to_string(out.join(&score.case).join(crate::engine::RECORD_FILE))?;
+        let measured =
+            crate::engine::measure::measure(&crate::engine::measure::read_record(&text)?);
+        eprintln!(
+            "groups {}: steps {} requests {} largest {} sampled {} samples {} of {} model requests",
+            score.case,
+            measured.groups.steps,
+            measured.groups.requests,
+            measured.groups.largest,
+            measured.groups.sampled,
+            measured.groups.samples,
+            measured.requests.len()
+        );
+    }
     let records: String = scores
         .iter()
         .map(|score| {
@@ -1554,6 +1570,8 @@ fn a_run_s_measurement_is_its_record_s_and_its_tokens_add_up() -> Fallible {
             output_tokens: a.output_tokens + s.output_tokens,
         });
     assert_eq!(sampled, vote.spent);
+    // What a host could carry out at once: the vote's two samples.
+    assert_eq!((written.groups.sampled, written.groups.samples), (1, 2));
     // The tally states its own figure; it is kept, never summed.
     let tally = written
         .decisions

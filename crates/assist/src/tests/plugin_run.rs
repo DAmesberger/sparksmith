@@ -656,9 +656,8 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                 &AtomicBool::new(false),
             )?;
             let record = std::fs::read_to_string(kept.path().join(RECORD_FILE))?;
-            let measured = crate::engine::measure::measure(
-                &crate::engine::measure::read_record(&record)?,
-            );
+            let measured =
+                crate::engine::measure::measure(&crate::engine::measure::read_record(&record)?);
             scores.push(score(&case, &outcome, &measured));
         }
         Ok((scores, backend.wire.posts.len()))

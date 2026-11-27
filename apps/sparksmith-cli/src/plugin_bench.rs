@@ -174,22 +174,3 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_day_count_is_its_civil_date() {
-        assert_eq!(sparksmith_assist::engine::measure::day(0), "1970-01-01");
-        assert_eq!(sparksmith_assist::engine::measure::day(59), "1970-03-01");
-        assert_eq!(
-            sparksmith_assist::engine::measure::day(11_016),
-            "2000-02-29"
-        );
-        assert_eq!(
-            sparksmith_assist::engine::measure::day(20_783),
-            "2026-11-26"
-        );
-    }
-}
