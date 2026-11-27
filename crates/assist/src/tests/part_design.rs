@@ -1310,7 +1310,7 @@ fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
         (1, "pin table, type", "O")
     );
     assert_eq!(evidence.reference, "exr6.pdf");
-    let fb = ledger.get("pin/6").ok_or("no decision for pin 6")?;
+    let fb = ledger.get(FB).ok_or("no decision for FB")?;
     assert_eq!(fb.status, Status::Unverified);
     assert!(
         fb.answer.as_ref().is_some_and(|a| a
@@ -1440,7 +1440,7 @@ fn two_samples_that_agree_settle_a_row_the_rules_left_open() -> Fallible {
         "{}",
         asked[0]
     );
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Settled, "{}", ran.record);
     let answer = fb.answer.as_ref().ok_or("unanswered")?;
     assert_eq!(answer.by, "vote");
@@ -1482,7 +1482,7 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
         S_TABLE,
         vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
     )?;
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Unverified, "{}", ran.record);
     assert!(
         fb.answer
@@ -1616,11 +1616,29 @@ fn the_person_settles_a_split_row_in_the_pins_item_and_the_pins_are_applied() ->
     assert_eq!(data["rows"][0]["direction"], "input");
     assert_eq!(data["source"]["page"], 1);
     // The person's direction is recorded as theirs and written again.
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Settled);
     let answer = fb.answer.as_ref().ok_or("unanswered")?;
-    assert_eq!(answer.by, "person");
-    assert!(answer.why.contains("output"), "{}", answer.why);
+    assert_eq!(
+        (answer.by.as_str(), answer.value.as_str()),
+        ("person", "output")
+    );
+    // The model's answer before it is in the run's record: a different
+    // value, by another hand, which the bench can tell apart.
+    assert_eq!(
+        recorded(&ran, FB)?,
+        vec![
+            ("model".to_owned(), "input".to_owned()),
+            ("model".to_owned(), "input".to_owned()),
+            ("person".to_owned(), "output".to_owned()),
+        ],
+        "written, split by the vote, set by the person"
+    );
+    // The pin itself, its name and printed type, stays the model's.
+    let pin = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let read = pin.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!((read.by.as_str(), read.value.as_str()), ("model", "FB"));
+    assert_eq!(pin.candidates[0].evidence[0].quote, "S");
     assert!(
         ran.record.contains(r#"\"direction\":\"output\""#),
         "the row is written again with the person's direction"
@@ -1696,5 +1714,80 @@ fn write_the_corpus_for_the_bench_command() -> Fallible {
             std::fs::write(to.join(file), crate::fixtures::text_pdf(&pages))?;
         }
     }
+    Ok(())
+}
+
+/// The decision id of FB's one function's direction.
+const FB: &str = "pin/6/function/FB/direction";
+
+/// Each answer the run recorded for decision `id`, in order: who gave it
+/// and its value.
+fn recorded(ran: &Ran, id: &str) -> Fallible<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for line in ran.record.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        for request in row["requests"].as_array().into_iter().flatten() {
+            for decision in request["record"]["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if decision["id"] == id {
+                    out.push((
+                        decision["answer"]["by"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        decision["answer"]["value"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+/// The whole path, measured: the vote splits on FB, the person sets the
+/// other direction in the pins item and the pins are applied; the run's
+/// measurement counts pin 6 as changed by the person, not confirmed.
+#[test]
+fn a_direction_the_person_changes_in_the_pins_item_is_measured_as_changed() -> Fallible {
+    use crate::engine::measure::{Measure, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"part": "pins", "row": "6", "column": "direction", "value": "output"}]})],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}");
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    assert_eq!(written, measure(&read_record(&ran.record)?));
+    let fb = written
+        .decisions
+        .iter()
+        .find(|d| d.id == FB)
+        .ok_or("FB's direction measured")?;
+    assert!(
+        fb.person && fb.changed && !fb.confirmed,
+        "{fb:?}\n{}",
+        ran.record
+    );
+    assert_eq!(
+        (fb.kind.as_str(), fb.by.as_str()),
+        ("pin.direction", "person")
+    );
+    let kind = written.kinds.get(&fb.kind).ok_or("its kind")?;
+    assert_eq!((kind.changed, kind.confirmed), (1, 0), "{kind:?}");
     Ok(())
 }

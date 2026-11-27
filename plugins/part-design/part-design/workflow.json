@@ -33,7 +33,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "46f51490199cfb6dca4ffddf3c0d86b6d13cfd67ef88ae63e7e96edbe87a45b4"
+    "sha256": "158c41e4f60ee3bb9bfee1a5a2a0dc36329250954056b5e3e0763244afa96587"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -42,7 +42,8 @@
     {"kind": "package.generator", "title": "The generator that makes the package"},
     {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing"]},
     {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
-    {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "type-direction", "role-capacity", "pin-preview", "vote"]}
+    {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
+    {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"
