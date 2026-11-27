@@ -15,8 +15,9 @@
 //! 3. **On the model.** `library.set_marking` puts the lines on the
 //!    model's marking area of the component draft, the part number as
 //!    `{mpn}` and each placeholder as `{var:<name>}`, which a placed part
-//!    fills in. What the engine refuses leaves the part unmarked, with its
-//!    words.
+//!    fills in. What the engine refuses goes back to the model in its
+//!    words, then to the person; refused on the person's go, the part
+//!    stays unmarked.
 use crate::{
     Phase, State, answer, ask, decision, end, json, names, open, part_number, result, text_map,
     verified, written,
@@ -104,6 +105,9 @@ pub struct Marking {
     pub missing: Vec<String>,
     /// `marked`, `unmarked`, or empty before the step ends.
     pub status: String,
+    /// The person chose to mark the part with the lines as read.
+    #[serde(default)]
+    pub by_person: bool,
 }
 
 impl Marking {
@@ -591,11 +595,25 @@ pub fn replied(
             }
         }
         ("mark-set", None) => finish(state, "marked", ""),
-        ("mark-set", Some(refusal)) => finish(
+        // What the engine refuses (a line too long for a template, a
+        // marking that does not fit) goes back to the model in its words,
+        // then to the person; refused again on the person's go, the part
+        // stays unmarked.
+        ("mark-set", Some(refusal)) if state.marking.by_person => finish(
             state,
             "unmarked",
             &format!("the marking was refused: {}", refusal.message),
         ),
+        ("mark-set", Some(refusal)) => {
+            state.marking.missing.clear();
+            refused(
+                state,
+                format!(
+                    "The engine refused the marking: {} Give the lines so that it takes them.",
+                    refusal.message
+                ),
+            )
+        }
         _ => Vec::new(),
     }
 }
@@ -698,11 +716,19 @@ fn page_refused(state: &mut State, why: String) -> Vec<Request> {
 pub fn answered(state: &mut State, action: &str) -> Vec<Request> {
     match action {
         APPLY => {
-            let why = format!(
-                "The person marked the part with the lines as read, which page {} does not print as given: {}.",
-                state.marking.page,
-                state.marking.missing.join(", ")
-            );
+            state.marking.by_person = true;
+            let why = if state.marking.missing.is_empty() {
+                format!(
+                    "The person marked the part with the lines as read: {}",
+                    state.marking.note
+                )
+            } else {
+                format!(
+                    "The person marked the part with the lines as read, which page {} does not print as given: {}.",
+                    state.marking.page,
+                    state.marking.missing.join(", ")
+                )
+            };
             let mut requests = vec![Request::Record {
                 decisions: vec![marking_decision(state, "person", true, why)],
             }];

@@ -213,3 +213,57 @@ fn a_datasheet_without_a_marking_leaves_the_part_unmarked() -> Fallible {
     );
     Ok(())
 }
+
+/// The person marks the part with lines the page does not bear out: the
+/// decision is theirs, and the lines are put on the model as read.
+#[test]
+fn the_person_marks_the_part_with_the_lines_as_read() -> Fallible {
+    let person = Chooser {
+        acts: vec!["apply"],
+        ..Chooser::default()
+    };
+    let (ran, session) = marking_run(
+        person,
+        vec![lines("m1", "X7"), lines("m2", "X7"), lines("m3", "X7")],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "marked", "{result}\n{}", ran.record);
+    let marking = ran
+        .outcome
+        .ledger
+        .get("marking/text")
+        .ok_or("no marking decision")?;
+    assert_eq!(marking.status, Status::Settled);
+    assert_eq!(
+        marking.answer.as_ref().map(|a| a.by.as_str()),
+        Some("person")
+    );
+    assert_eq!(
+        drafted_template(&session).as_deref(),
+        Some("{mpn}\nX7 {var:date}")
+    );
+    Ok(())
+}
+
+/// A line longer than a marking template takes is printed on the page,
+/// but the engine refuses it: its words go back to the model.
+#[test]
+fn what_the_engine_refuses_goes_back_to_the_model_in_its_words() -> Fallible {
+    let long = "THE MARKING IS LASER ETCHED ON THE TOP OF THE PACKAGE".repeat(3);
+    let long = says(
+        "m1",
+        "marking",
+        json!({"lines": [{"parts": [{"text": long, "kind": "text"}]}]}),
+    );
+    let (ran, session) = marking_run(Chooser::default(), vec![long, lines("m2", "X6")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "marked", "{result}\n{}", ran.record);
+    assert_eq!(ran.marking_sent.len(), 2, "{:?}", ran.marking_sent);
+    assert!(
+        ran.marking_sent[1].contains("The engine refused the marking"),
+        "{}",
+        ran.marking_sent[1]
+    );
+    assert_eq!(drafted_template(&session).as_deref(), Some(TEMPLATE));
+    Ok(())
+}
