@@ -2702,6 +2702,32 @@ impl PcbEditor {
             .map(|(b, _, _)| &b.placed)
     }
 
+    /// During a route, a visible pad of the routed net within 8 pixels of
+    /// `at` that has no copper on the routing layer (a top pad while the
+    /// route is on Inner 1), with the stackup layer its copper is on.
+    fn route_pad_elsewhere(&self, at: Point, scale: f32) -> Option<(&PlacedPad, CopperLayer)> {
+        let net = self.route_start.and(self.net)?;
+        let reach = f64::from(8.0 / scale);
+        let seen = self.seen();
+        self.board_pads
+            .iter()
+            .filter(|b| {
+                let p = &b.placed;
+                p.net == Some(net) && !p.on_copper(self.layer) && seen.pad(p)
+            })
+            .filter_map(|b| {
+                let layer = self
+                    .stack
+                    .iter()
+                    .copied()
+                    .find(|l| b.placed.on_copper(*l))?;
+                Some((b, layer, b.outline.distance(at, true)))
+            })
+            .filter(|(_, _, edge)| *edge < reach)
+            .min_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(b, layer, _)| (&b.placed, layer))
+    }
+
     /// The pad a route step at `at` snaps to: not another net's pad while
     /// copper of the routed net is just as close.
     fn route_pad(&self, project: &Project, at: Point, scale: f32) -> Option<&PlacedPad> {
@@ -2806,16 +2832,24 @@ impl PcbEditor {
     }
 
     /// The topmost visible via whose pad is under `at`.
-    fn pick_via<'a>(&self, project: &'a Project, at: Point) -> Option<&'a Via> {
+    /// The visible via under `at`, or within `tolerance` of its ring (a
+    /// few pixels, as tracks pick): a via in a pour is a few pixels wide,
+    /// and a click just off it must not fall through to the pour (run 4,
+    /// D1). The nearest wins when several are in reach.
+    fn pick_via<'a>(&self, project: &'a Project, at: Point, tolerance: f64) -> Option<&'a Via> {
         let seen = self.seen();
-        project.vias.iter().rev().find(|via| {
-            seen.via(via, &self.stack)
-                && !self.via_hidden(via.id)
-                && self
-                    .layout_copper
-                    .via_extent(via.id)
-                    .is_some_and(|(c, r)| sparksmith_core::geometry::distance(c, at) <= r)
-        })
+        project
+            .vias
+            .iter()
+            .rev()
+            .filter(|via| seen.via(via, &self.stack) && !self.via_hidden(via.id))
+            .filter_map(|via| {
+                let (c, r) = self.layout_copper.via_extent(via.id)?;
+                let gap = sparksmith_core::geometry::distance(c, at) - r;
+                (gap <= tolerance.max(0.0)).then_some((via, gap.max(0.0)))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(via, _)| via)
     }
 
     /// The topmost (last drawn) visible pad under `at`, against the cached
@@ -2888,7 +2922,7 @@ impl PcbEditor {
                     .and_then(|pad| pass(self.pad_hit(pad.instance, pad.pad.id, pad.net)))
             })
             .or_else(|| {
-                self.pick_via(project, at)
+                self.pick_via(project, at, tolerance)
                     .and_then(|via| pass(Hit::Via(via.id, via.net)))
             })
             .or_else(|| {
