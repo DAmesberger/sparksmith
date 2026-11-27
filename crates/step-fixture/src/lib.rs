@@ -51,7 +51,9 @@ pub const KIND_GENERATOR: &str = "package.generator";
 pub struct Inputs {
     pub part: String,
     /// The attached datasheets, as the host gives a `files` input: the
-    /// first is read, its first two pages.
+    /// first is read, its first two pages. A `show` run reads none, and
+    /// the host leaves an optional input it was not given out.
+    #[serde(default)]
     pub datasheets: Vec<Sheet>,
     /// The package's terminals: what the plugin's own rule checks.
     pub terminals: u32,
