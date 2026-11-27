@@ -118,9 +118,11 @@ fn an_image_shows_the_hosts_picture_by_handle_or_page() -> Fallible {
     for _ in 0..2 {
         let input =
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 2400.0))), ..Default::default() };
-        let out = ctx.run_ui(input, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
             show(ui, &item, &host, &mut state);
         });
+        // Nothing is painted here.
+        out.textures_delta.clear();
         labels = out
             .platform_output
             .accesskit_update

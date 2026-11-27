@@ -47,6 +47,8 @@ impl Harness {
         let mut out = self.ctx.run_ui(input, |ui| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(column.shrink(8.0)), |ui| draw(ui));
         });
+        // Nothing is painted here.
+        out.textures_delta.clear();
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
         }
