@@ -153,6 +153,7 @@ pub enum Phase {
     Asking,
     PinText,
     Pins,
+    PinCite,
     PinEdit,
     PinCount,
     Done,
@@ -295,6 +296,12 @@ pub struct State {
     /// What the run says of the package, kept for its end.
     #[serde(default)]
     pub made_summary: String,
+    /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
+    #[serde(default)]
+    pub type_map: BTreeMap<String, Vec<String>>,
+    /// The rows of the chunk being checked against its page.
+    #[serde(default)]
+    pub chunk_rows: Vec<pins::Seen>,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1160,6 +1167,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 package_revision: 0,
                 pins: String::new(),
                 made_summary: String::new(),
+                type_map: BTreeMap::new(),
+                chunk_rows: Vec::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1289,7 +1298,49 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
                 ("pin-read", None) => {
                     state.pin_text = handle;
+                    if state.type_map.is_empty() {
+                        ask(&mut state, "pin-map", Phase::PinText)
+                    } else {
+                        ask(&mut state, "pins", Phase::Pins)
+                    }
+                }
+                // Without its map the types settle no direction: each row
+                // stays unverified, which is not wrong.
+                ("pin-map", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Codes {
+                        #[serde(rename = "/codes", default)]
+                        codes: BTreeMap<String, Vec<String>>,
+                    }
+                    if refusal.is_none() {
+                        let read: Codes = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        state.type_map = read.codes;
+                    }
                     ask(&mut state, "pins", Phase::Pins)
+                }
+                ("pin-cite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let page: Page = match refusal {
+                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        Some(_) => Page::default(),
+                    };
+                    match pins::not_on_page(&state, &page.text) {
+                        Some(why) => pins::refused(&mut state, why),
+                        None => {
+                            let mut requests = vec![Request::Record {
+                                decisions: pins::row_decisions(&state),
+                            }];
+                            state.chunk_rows.clear();
+                            requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
+                            requests
+                        }
+                    }
                 }
                 ("pin-edit", Some(refusal)) => pins::refused(
                     &mut state,
@@ -1957,9 +2008,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
-                        Ok(params) => {
+                        Ok((params, seen)) => {
                             state.pin_edit = params;
-                            ask(&mut state, "pin-edit", Phase::PinEdit)
+                            state.chunk_rows = seen;
+                            ask(&mut state, "pin-cite", Phase::PinCite)
                         }
                         Err(why) => pins::refused(&mut state, why),
                     },

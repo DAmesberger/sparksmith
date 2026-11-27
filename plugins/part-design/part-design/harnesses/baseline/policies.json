@@ -23,7 +23,7 @@
     "package.lands": {"methods": ["person"]},
     "pin.table": {
       "methods": [{"model": {"prompt": "pin-table", "schema": "pin-table"}}],
-      "pass": ["pin-count"],
+      "pass": ["pin-count", "type-direction"],
       "attempts": 3
     }
   }

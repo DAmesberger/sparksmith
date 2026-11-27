@@ -26,7 +26,10 @@ fn datasheet(dir: &Path) -> Fallible<std::path::PathBuf> {
     std::fs::write(
         &path,
         sparksmith_assist::fixtures::text_pdf(&[
-            &words("EXR-6 PIN TABLE", "PIN 1 IN PIN 2 GND PIN 3 EN "),
+            &words(
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
             &words(
                 "PACKAGE OUTLINE SOT-23 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
                 "ALL DIMENSIONS IN MILLIMETRES ",

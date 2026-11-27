@@ -133,15 +133,21 @@ fn says(id: &str, step: &str, result: Value) -> Value {
 /// code, the ordering table. Each page has enough words to be read as
 /// text (a page with few reads as a drawing).
 fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
+    datasheet_with(
+        dir,
+        code,
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+    )
+}
+
+/// [`datasheet`] with its pin table's heading row as `pin_table`.
+fn datasheet_with(dir: &tempfile::TempDir, code: &str, pin_table: &str) -> Fallible<String> {
     let path = dir.path().join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     std::fs::write(
         &path,
         crate::fixtures::text_pdf(&[
-            &words(
-                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
-                "PIN 1 IN PIN 2 GND PIN 3 EN ",
-            ),
+            &words(pin_table, "PIN 1 IN PIN 2 GND PIN 3 EN "),
             &words(
                 &format!(
                     "PACKAGE OUTLINE {code} 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM"
@@ -1132,5 +1138,121 @@ fn pins_that_never_hold_leave_the_package_made_and_the_pins_unread() -> Fallible
         .ok_or("no pin table decision")?;
     assert_eq!(table.status, Status::Unverified);
     assert_eq!(session.engine().project().library.components.len(), 1);
+    Ok(())
+}
+
+/// A row of the pin table, as the model may give it.
+fn row(number: &str, name: &str, kind: &str, direction: Option<&str>) -> Value {
+    let functions =
+        direction.map_or_else(Vec::new, |d| vec![json!({"label": name, "direction": d})]);
+    json!({"number": number, "name": name, "type": kind, "functions": functions})
+}
+
+/// The six rows of the EXR-6 with `change` applied to one of them.
+fn pins_with(id: &str, change: impl FnOnce(&mut Vec<Value>)) -> Value {
+    let mut rows = vec![
+        row("1", "IN", "P", Some("power_input")),
+        row("2", "GND", "P", Some("power_input")),
+        row("3", "EN", "I", Some("input")),
+        row("4", "NC", "-", None),
+        row("5", "OUT", "O", Some("power_output")),
+        row("6", "FB", "I", Some("input")),
+    ];
+    change(&mut rows);
+    says(id, "pin-table", json!({"pins": rows, "peripherals": []}))
+}
+
+fn pins_run(answers: Vec<Value>) -> Fallible<Ran> {
+    pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+        answers,
+    )
+}
+
+fn pins_run_on(pin_table: &str, answers: Vec<Value>) -> Fallible<Ran> {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let mut replies = vec![
+        pages("a1", 2),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+    ];
+    replies.extend(answers);
+    let sheet = datasheet_with(&dir, "SOT-23-6", pin_table)?;
+    run(sheet, "Exemplar EXR-6DBVR", replies, &mut session)
+}
+
+/// A direction the printed type does not allow (the 24 November mistake:
+/// an input pin given as an output) goes back to the model with the type
+/// and what it allows.
+#[test]
+fn a_direction_against_the_printed_type_goes_back_with_the_type() -> Fallible {
+    let wrong = pins_with("p1", |rows| rows[2] = row("3", "EN", "I", Some("output")));
+    let ran = pins_run(vec![wrong, pin_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    let told = &ran.pins_sent[1];
+    assert!(
+        told.contains("Pin 3 (EN) is printed as type I, which allows input or passive"),
+        "{told}"
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// A name or a type the pin table's page does not print (a row read off
+/// another page, or made up) goes back, naming each.
+#[test]
+fn a_name_the_page_does_not_print_goes_back() -> Fallible {
+    let wrong = pins_with("p1", |rows| {
+        rows[4] = row("5", "VOUT", "O", Some("power_output"))
+    });
+    let ran = pins_run(vec![wrong, pin_rows("p2")])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    assert!(
+        ran.pins_sent[1].contains("Not printed on page 1 as given: pin 5's name VOUT"),
+        "{}",
+        ran.pins_sent[1]
+    );
+    assert_eq!(result["pins"], "read", "{result}");
+    Ok(())
+}
+
+/// Each pin is a decision with its printed type as the evidence; a type
+/// the map does not know settles no direction: that pin is unverified.
+#[test]
+fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
+    // The table prints S for FB: a type the map does not know.
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB S",
+        vec![odd],
+    )?;
+    let ledger = &ran.outcome.ledger;
+    let out = ledger.get("pin/5").ok_or("no decision for pin 5")?;
+    assert_eq!(out.status, Status::Settled);
+    let evidence = &out.candidates[0].evidence[0];
+    assert_eq!(
+        (
+            evidence.page,
+            evidence.location.as_str(),
+            evidence.quote.as_str()
+        ),
+        (1, "pin table, type", "O")
+    );
+    assert_eq!(evidence.reference, "exr6.pdf");
+    let fb = ledger.get("pin/6").ok_or("no decision for pin 6")?;
+    assert_eq!(fb.status, Status::Unverified);
+    assert!(
+        fb.answer.as_ref().is_some_and(|a| a
+            .verified
+            .iter()
+            .any(|v| v.by == "type-direction"
+                && v.note.contains("type S is not in the type-code map")))
+    );
+    // A pin with no function needs no type.
+    let nc = ledger.get("pin/4").ok_or("no decision for pin 4")?;
+    assert_eq!(nc.status, Status::Settled);
     Ok(())
 }

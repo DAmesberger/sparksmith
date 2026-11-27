@@ -13,10 +13,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
-use sparksmith_generator_sdk::step::wire::{Answer, Confidence, Outcome, Status, Usage, limits};
+use sparksmith_generator_sdk::step::wire::{
+    Answer, Candidate, Confidence, Evidence, Outcome, Source, Status, Usage, limits,
+};
 
 /// The decision kind of the pin table, as the manifest declares it.
 pub const KIND_PINS: &str = "pin.table";
+/// The bundle's map from a type as a pin table prints it to the directions
+/// its functions may take.
+pub const TYPE_MAP: &str = "data/maps/type-codes.json";
 /// Most rows one model request reads.
 pub const CHUNK: u32 = 40;
 /// Most functions one row lists (`library.pinout_preview`'s bound).
@@ -38,7 +43,6 @@ struct Row {
     number: Number,
     name: String,
     /// The pin's type as the table prints it (`I`, `O`, `I/O`, `P`).
-    #[allow(dead_code, reason = "the direction check reads it next")]
     #[serde(default, rename = "type")]
     code: String,
     #[serde(default)]
@@ -227,9 +231,129 @@ struct Edit<'a> {
     pins: Vec<EditPin<'a>>,
 }
 
+/// A row as read, kept while its chunk is checked against the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Seen {
+    pub number: String,
+    pub name: String,
+    /// The type as printed; empty when the table gives none.
+    pub code: String,
+    pub functions: usize,
+}
+
+/// Whether `word` is printed on the page as a word of its own (a cell of a
+/// table), whatever the case: `IN` is not found in `PIN`.
+pub fn printed(text: &str, word: &str) -> bool {
+    let word = word.trim();
+    !word.is_empty()
+        && text
+            .split_whitespace()
+            .map(|token| {
+                token.trim_matches(|c: char| {
+                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
+                })
+            })
+            .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+/// A type the table prints for no pin (a dash), which no map needs.
+fn no_type(code: &str) -> bool {
+    matches!(code, "" | "-" | "\u{2014}" | "\u{2013}")
+}
+
+/// Why the rows of a chunk are not as the page prints them: each name and
+/// type that is not on the pin table's page. None when every one is.
+pub fn not_on_page(state: &State, text: &str) -> Option<String> {
+    let mut missing = Vec::new();
+    for row in &state.chunk_rows {
+        if !printed(text, &row.name) {
+            missing.push(format!("pin {}'s name {}", row.number, row.name));
+        }
+        if !no_type(&row.code) && !printed(text, &row.code) {
+            missing.push(format!("pin {}'s type {}", row.number, row.code));
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "Not printed on page {} as given: {}. Give each name and type exactly as the pin table prints them.",
+            state.pages.pin_table,
+            missing.join(", ")
+        )
+    })
+}
+
+/// Each row of the chunk as a decision: its name as read, with the printed
+/// type as the evidence the direction rests on. Settled when the type is
+/// one the map knows (the directions were held to it); unverified when the
+/// table prints none or one the map does not know.
+pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
+    state
+        .chunk_rows
+        .iter()
+        .map(|row| {
+            let known = state.type_map.contains_key(&row.code);
+            let note = if known {
+                String::new()
+            } else if no_type(&row.code) && row.functions == 0 {
+                // A pin with no function needs no type.
+                String::new()
+            } else if no_type(&row.code) {
+                "the table prints no type for this pin".into()
+            } else {
+                format!("the type {} is not in the type-code map", row.code)
+            };
+            let ok = note.is_empty();
+            let mut evidence = Evidence {
+                source: Source::Document,
+                reference: state.pages.document.clone(),
+                page: state.pages.pin_table,
+                location: "pin table".into(),
+                quote: row.name.clone(),
+            };
+            if !no_type(&row.code) {
+                evidence.location = "pin table, type".into();
+                evidence.quote = row.code.clone();
+            }
+            let mut made = decision(
+                &format!("pin/{}", row.number),
+                KIND_PINS,
+                cut(format!("What is pin {} of {}?", row.number, state.part)),
+                Answer {
+                    value: row.name.clone(),
+                    by: "model".into(),
+                    why: cut(format!(
+                        "Read off page {} of {}; type {} as printed.",
+                        state.pages.pin_table, state.pages.document, row.code
+                    )),
+                    verified: vec![verified("type-direction", ok, &cut(note.clone()))],
+                    confidence: if ok {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                    usage: Usage::default(),
+                    revision: 0,
+                },
+                if ok {
+                    Status::Settled
+                } else {
+                    Status::Unverified
+                },
+            );
+            made.candidates = vec![Candidate {
+                value: row.name.clone(),
+                title: cut(format!("{} (type {})", row.name, row.code)),
+                evidence: vec![evidence],
+            }];
+            made
+        })
+        .collect()
+}
+
 /// The rows of a chunk as `assist.pinout_edit` takes them, or why the
 /// answer is refused, in words the model reads.
-pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
+pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), String> {
     let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The answer does not read as rows: {e}."))?;
     let (from, to) = rows_of(state.terminals, state.chunk);
@@ -237,6 +361,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
     }
     let mut pins = Vec::new();
+    let mut seen = Vec::new();
     for row in &chunk.pins {
         let number = row.number.text();
         if number.is_empty() || row.name.trim().is_empty() {
@@ -258,6 +383,22 @@ pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
                     DIRECTIONS.join(", ")
                 ));
             }
+            // The direction the printed type allows (the bundle's map).
+            let code = row.code.trim();
+            if let Some(allowed) = state.type_map.get(code)
+                && !allowed.iter().any(|a| a == direction)
+            {
+                return Err(format!(
+                    "Pin {number} ({}) is printed as type {code}, which allows {}: its function {} cannot be {direction}.",
+                    row.name.trim(),
+                    if allowed.is_empty() {
+                        "no function".into()
+                    } else {
+                        allowed.join(" or ")
+                    },
+                    function.label.trim(),
+                ));
+            }
             let (signal, drive) = signal_and_drive(direction);
             functions.push(EditFunction {
                 label: function.label.trim(),
@@ -270,6 +411,12 @@ pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
             });
         }
         let default = (functions.len() > 1).then(|| functions[0].label);
+        seen.push(Seen {
+            number: number.clone(),
+            name: row.name.trim().to_string(),
+            code: row.code.trim().to_string(),
+            functions: row.functions.len(),
+        });
         pins.push(EditPin {
             row: row_key(&number),
             number: BTreeMap::from([(state.code.as_str(), number)]),
@@ -285,7 +432,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
     }
     let rows = pins.len();
     let first = state.chunk == 0;
-    Ok(json(&Edit {
+    let params = json(&Edit {
         handle: (!first).then_some(state.pin_doc.as_str()),
         new: first && state.pin_doc.is_empty(),
         clear: first && !state.pin_doc.is_empty(),
@@ -307,7 +454,8 @@ pub fn edit_params(state: &State, answer: &str) -> Result<String, String> {
         }],
         peripherals: chunk.peripherals,
         pins,
-    }))
+    });
+    Ok((params, seen))
 }
 
 /// The request of an open pin step.
@@ -348,6 +496,16 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 samples: 1,
             }
         }
+        "pin-map" => Request::Data {
+            id,
+            file: TYPE_MAP.into(),
+            want: vec!["/codes".into()],
+        },
+        "pin-cite" => Request::Data {
+            id,
+            file: state.pin_text.clone(),
+            want: vec!["/text".into()],
+        },
         "pin-edit" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
         "pin-count" => {
             #[derive(Serialize)]
