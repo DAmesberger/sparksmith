@@ -736,6 +736,47 @@ fn end(
     }]
 }
 
+/// The stages after the pins, in their order (`docs/design/decision-engine.md`
+/// §7.1 steps 2 and 3): the pin modes, the pin-mode rule script, the
+/// marking, publishing. Each starts from [`next`] and hands on to it when
+/// it is done; whether a stage runs on pins that were not applied is its
+/// own call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Modes,
+    Rules,
+    Marking,
+    Publish,
+}
+
+/// The stages in their order.
+const STAGES: [Stage; 4] = [Stage::Modes, Stage::Rules, Stage::Marking, Stage::Publish];
+
+/// After the pins (`after` is `None`) or after the stage `after`: start
+/// the next stage this plugin has, else end the run ([`done`]).
+pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
+    let from = after
+        .and_then(|done| STAGES.iter().position(|s| *s == done))
+        .map_or(0, |at| at + 1);
+    for stage in STAGES.iter().skip(from) {
+        match stage {
+            // Not built yet: on to the one after.
+            Stage::Modes | Stage::Rules | Stage::Marking | Stage::Publish => {}
+        }
+    }
+    done(state)
+}
+
+/// End the run with what it says of the part (`made_summary`, which the
+/// pins and every later stage extend) and its result. Partial until
+/// publishing exists, which decides whether the part is made.
+pub fn done(state: &mut State) -> Vec<Request> {
+    let summary = pins::cut(state.made_summary.clone());
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Partial, summary, result)
+}
+
 fn finished(state: &State) -> bool {
     matches!(state.phase, Phase::Done | Phase::Cancelled | Phase::Failed)
 }
