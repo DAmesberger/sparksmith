@@ -469,3 +469,54 @@ fn to_the_end(ax: &mut Ax) -> Fallible {
     }
     Err(format!("the run did not end: {}", ax.dump()).into())
 }
+
+/// Whether the chat follows its end is read from the scroll itself, not
+/// from keys or the wheel: dragging the scrollbar away from the end stops
+/// it, and stays stopped through a re-layout (a theme change); the wheel
+/// back down onto the end starts it again.
+#[test]
+fn dragging_the_chats_scrollbar_away_from_its_end_stops_it_following() -> Fallible {
+    let mut ax = pins_waiting()?;
+    let wheel_to_end = |ax: &mut Ax| -> Fallible {
+        for _ in 0..80 {
+            if ax.app.assistant.follow {
+                return Ok(());
+            }
+            let shown = ax.app.assistant.transcript_rect;
+            ax.hover(shown.center());
+            ax.frame(vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            }]);
+            ax.settle();
+        }
+        Err("the wheel down to the end does not make the chat follow it".into())
+    };
+    // The waiting item came into view at its top: not following.
+    if ax.app.assistant.follow {
+        return Err("the chat follows its end while an item waits at its top".into());
+    }
+    wheel_to_end(&mut ax)?;
+    // The scrollbar, from the bottom of the transcript to its top.
+    let shown = ax.app.assistant.transcript_rect;
+    let x = shown.right() - 3.0;
+    ax.drag(
+        egui::pos2(x, shown.bottom() - 6.0),
+        egui::pos2(x, shown.top() + 6.0),
+    );
+    ax.settle();
+    if ax.app.assistant.follow {
+        return Err("the chat still follows its end after the scrollbar was dragged up".into());
+    }
+    ax.theme = Some(egui::Theme::Light);
+    ax.settle();
+    if ax.app.assistant.follow {
+        return Err("a theme change made the chat follow its end again".into());
+    }
+    ax.theme = None;
+    ax.settle();
+    wheel_to_end(&mut ax)
+}

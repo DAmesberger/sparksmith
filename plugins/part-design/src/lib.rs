@@ -242,6 +242,43 @@ pub struct Pages {
     pub drawing: u32,
     pub land_pattern: u32,
     pub ordering: u32,
+    /// The function tables that print each function's own type (an IO MUX
+    /// table, a low-power one), when the pin table prints one type a pin;
+    /// each a page of a document given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_tables: Vec<FunctionTable>,
+}
+
+/// A page that prints each function's own type, in its document.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct FunctionTable {
+    pub document: String,
+    pub page: u32,
+}
+
+impl Pages {
+    /// The function tables' pages by document, in order: each document
+    /// once, with its pages as `document_text` takes them (`23, 25`).
+    pub fn function_reads(&self) -> Vec<(String, String)> {
+        let mut reads: Vec<(String, String)> = Vec::new();
+        for table in &self.function_tables {
+            match reads.iter_mut().find(|(d, _)| *d == table.document) {
+                Some((_, pages)) => *pages = format!("{pages}, {}", table.page),
+                None => reads.push((table.document.clone(), table.page.to_string())),
+            }
+        }
+        reads
+    }
+
+    /// The function table a function cites by its page, else the first.
+    pub fn function_table(&self, page: u32) -> Option<&FunctionTable> {
+        self.function_tables
+            .iter()
+            .find(|t| t.page == page)
+            .or_else(|| self.function_tables.first())
+    }
 }
 
 /// A generator and its preset that carries the package's code.
@@ -385,6 +422,19 @@ pub struct State {
     /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
     #[serde(default)]
     pub type_map: BTreeMap<String, Vec<String>>,
+    /// The map's strict reading of a function's own printed type.
+    #[serde(default)]
+    pub fn_map: BTreeMap<String, Vec<String>>,
+    /// The handles of the function tables' text, a document each; empty
+    /// for one that could not be read.
+    #[serde(default)]
+    pub fn_texts: Vec<String>,
+    /// Of those, how many the chunk's functions have been held to.
+    #[serde(default)]
+    pub fn_cited: u32,
+    /// Each function type of the chunk found on a function table so far.
+    #[serde(default)]
+    pub fn_found: Vec<bool>,
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
@@ -1609,6 +1659,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 stages: Vec::new(),
                 open_questions: alloc::collections::BTreeSet::new(),
                 type_map: BTreeMap::new(),
+                fn_map: BTreeMap::new(),
+                fn_texts: Vec::new(),
+                fn_cited: 0,
+                fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
@@ -1795,7 +1849,26 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
                 ("pin-read", None) => {
                     state.pin_text = handle;
-                    if state.type_map.is_empty() {
+                    if state.fn_texts.len() < state.pages.function_reads().len() {
+                        ask(&mut state, "pin-fread", Phase::PinText)
+                    } else if state.type_map.is_empty() {
+                        ask(&mut state, "pin-map", Phase::PinText)
+                    } else {
+                        ask(&mut state, "pins", Phase::Pins)
+                    }
+                }
+                // The function table's page, read beside the pin table's.
+                ("pin-fread", refusal) => {
+                    // A table that cannot be read leaves its functions to the
+                    // row's type; the run goes on.
+                    state.fn_texts.push(if refusal.is_none() {
+                        handle
+                    } else {
+                        String::new()
+                    });
+                    if state.fn_texts.len() < state.pages.function_reads().len() {
+                        ask(&mut state, "pin-fread", Phase::PinText)
+                    } else if state.type_map.is_empty() {
                         ask(&mut state, "pin-map", Phase::PinText)
                     } else {
                         ask(&mut state, "pins", Phase::Pins)
@@ -1809,10 +1882,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     struct Codes {
                         #[serde(rename = "/codes", default)]
                         codes: BTreeMap<String, Vec<String>>,
+                        #[serde(rename = "/functions", default)]
+                        functions: BTreeMap<String, Vec<String>>,
                     }
                     if refusal.is_none() {
                         let read: Codes = codec::read(view.as_bytes(), limit).unwrap_or_default();
                         state.type_map = read.codes;
+                        state.fn_map = read.functions;
                     }
                     ask(&mut state, "pin-roles", Phase::PinText)
                 }
@@ -1921,22 +1997,34 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     };
                     match pins::not_on_page(&state, &page.text) {
                         Some(why) => pins::refused(&mut state, why),
-                        None => {
-                            let decisions = pins::row_decisions(&state);
-                            // The rows the rules leave unsettled go to the vote.
-                            for row in state.chunk_rows.clone() {
-                                if !pins::type_check(&state, &row).0 {
-                                    state.doubt.push(row);
-                                }
-                            }
-                            let mut requests = pins::records(decisions);
-                            // Each pin's functions, which its default is chosen among.
-                            modes::keep(&mut state);
-                            state.chunk_rows.clear();
-                            requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
-                            requests
+                        // The functions' own types are held to their table's page.
+                        None if state.fn_texts.iter().any(|t| !t.is_empty()) => {
+                            state.fn_cited = u32::try_from(
+                                state
+                                    .fn_texts
+                                    .iter()
+                                    .position(|t| !t.is_empty())
+                                    .unwrap_or(0),
+                            )
+                            .unwrap_or(0);
+                            state.fn_found.clear();
+                            ask(&mut state, "pin-fcite", Phase::PinCite)
                         }
+                        None => pins::cited(&mut state),
                     }
+                }
+                ("pin-fcite", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Page {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let page: Page = match refusal {
+                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        Some(_) => Page::default(),
+                    };
+                    pins::fcited(&mut state, &page.text)
                 }
                 ("pin-edit", Some(refusal)) => pins::refused(
                     &mut state,
@@ -2502,6 +2590,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 "pages" => {
                     #[derive(Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct FunctionTableIn {
+                        #[serde(default)]
+                        document: Option<String>,
+                        page: u32,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Found {
                         document: String,
                         pin_table: u32,
@@ -2510,6 +2605,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         land_pattern: Option<u32>,
                         #[serde(default)]
                         ordering: Option<u32>,
+                        #[serde(default)]
+                        function_tables: Vec<FunctionTableIn>,
                     }
                     let found = answers
                         .first()
@@ -2526,12 +2623,24 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 [only] => only.title.clone(),
                                 _ => found.document,
                             };
+                            let document_name = document.clone();
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
                                 ordering: found.ordering.unwrap_or(0),
+                                function_tables: found
+                                    .function_tables
+                                    .iter()
+                                    .map(|t| FunctionTable {
+                                        document: t
+                                            .document
+                                            .clone()
+                                            .unwrap_or_else(|| document_name.clone()),
+                                        page: t.page,
+                                    })
+                                    .collect(),
                             };
                             // The rule: each page is a page of a document
                             // that was given.
@@ -2567,6 +2676,27 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     )
                                 }),
                             };
+                            // Each function table a page of a document given.
+                            let problem = problem.or_else(|| {
+                                pages.function_tables.iter().find_map(|table| {
+                                    let count = state
+                                        .sheets
+                                        .iter()
+                                        .find(|sheet| sheet.title == table.document)
+                                        .map(|sheet| sheet.pages);
+                                    match count {
+                                        None => Some(format!(
+                                            "The function table's document \"{}\" is not one of the documents given.",
+                                            table.document
+                                        )),
+                                        Some(count) if table.page == 0 || table.page > count => Some(format!(
+                                            "A function table is page {}; {} has pages 1 to {count}.",
+                                            table.page, table.document
+                                        )),
+                                        Some(_) => None,
+                                    }
+                                })
+                            });
                             match problem {
                                 Some(why) => refused(&mut state, "pages", Phase::Pages, limit, why),
                                 None => {
@@ -2935,6 +3065,7 @@ mod tests {
             drawing: 31,
             land_pattern: 31,
             ordering: 4,
+            ..Pages::default()
         };
         assert_eq!(pages_to_read(&pages), "4, 31");
     }
