@@ -638,6 +638,18 @@ pub fn fixture_runtime() -> Arc<dyn GeneratorRuntime + Send + Sync> {
     Arc::new(sparksmith_generators::worker::Worker::fixture())
 }
 
+/// The window's runtime ([`window_runtime`]) over a test fixture's
+/// isolated four-worker pool: tests take the window's own path (calls held
+/// while their module runs, answers kept) without sharing the host's
+/// workers.
+#[cfg(any(test, feature = "test-fixtures"))]
+pub fn fixture_window_runtime(wake: impl Fn() + Send + Sync + 'static) -> Arc<Deferred> {
+    Arc::new(Deferred::new(
+        sparksmith_generators::worker::Worker::fixture(),
+        wake,
+    ))
+}
+
 /// `library.generators`' answer.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
