@@ -837,11 +837,11 @@ pub struct RunBlocks {
     pub larger: Option<(u64, u32)>,
     pub outbox: Vec<RunAction>,
     /// A newly waiting item was brought into view this frame
-    /// ([`Self::take_revealed`]).
-    revealed: bool,
+    /// ([`Self::take_revealed`]): where it is drawn.
+    revealed: Option<egui::Id>,
     /// A step the person opened was scrolled into view since the last
-    /// call ([`Self::take_brought`]).
-    brought: bool,
+    /// call ([`Self::take_brought`]): where it is drawn.
+    brought: Option<egui::Id>,
 }
 
 impl RunBlocks {
@@ -903,14 +903,14 @@ impl RunBlocks {
 
     /// Whether a step the person opened was scrolled into view since the
     /// last call: that scroll is not the person's.
-    pub fn take_brought(&mut self) -> bool {
-        std::mem::take(&mut self.brought)
+    pub fn take_brought(&mut self) -> Option<egui::Id> {
+        self.brought.take()
     }
 
     /// Whether a newly waiting item was brought into view since the last
     /// call: the chat then stops following its end.
-    pub fn take_revealed(&mut self) -> bool {
-        std::mem::take(&mut self.revealed)
+    pub fn take_revealed(&mut self) -> Option<egui::Id> {
+        self.revealed.take()
     }
 
     /// The title of the item open larger.
@@ -941,8 +941,8 @@ impl RunBlocks {
                 Did::Run(action) => self.outbox.push(action),
                 Did::Larger(id) => self.larger = Some((key, id)),
                 Did::Back => self.larger = None,
-                Did::Revealed => self.revealed = true,
-                Did::Brought => self.brought = true,
+                Did::Revealed(at) => self.revealed = Some(at),
+                Did::Brought(at) => self.brought = Some(at),
             }
         }
     }
@@ -997,7 +997,7 @@ impl RunBlocks {
                 Did::Run(action) => self.outbox.push(action),
                 Did::Larger(_) => {}
                 Did::Back => self.larger = None,
-                Did::Revealed | Did::Brought => {}
+                Did::Revealed(_) | Did::Brought(_) => {}
             }
         }
         true
@@ -1017,19 +1017,73 @@ enum Did {
     Larger(u32),
     Back,
     /// A newly waiting item was scrolled to its top: the chat stops
-    /// following its end.
-    Revealed,
+    /// following its end. Where it is drawn ([`drawn`]).
+    Revealed(egui::Id),
     /// A step the person opened was scrolled into view: the scroll is
-    /// the chat's, not the person's.
-    Brought,
+    /// the chat's, not the person's. Where it is drawn ([`drawn`]).
+    Brought(egui::Id),
+}
+
+/// A scroll the chat started towards something a block draws: where it is
+/// drawn ([`drawn`]) and how it is aligned (`None`: the least scroll that
+/// shows it). While it is under way the block asks for it again each
+/// frame from where the thing is now, so egui's target follows it when
+/// content above it changes ([`steer`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Steer {
+    pub at: egui::Id,
+    pub align: Option<egui::Align>,
+}
+
+fn steer_key() -> egui::Id {
+    egui::Id::unique("run-blocks-steer")
+}
+
+/// The chat's scroll under way, if any, for the blocks to keep asking for.
+pub fn steer(ctx: &egui::Context, steer: Option<Steer>) {
+    ctx.data_mut(|d| d.insert_temp(steer_key(), steer));
+}
+
+/// Where the thing `at` names was drawn this pass; `None` when it was not
+/// drawn this pass (folded, gone).
+pub fn drawn(ctx: &egui::Context, at: egui::Id) -> Option<egui::Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(egui::Rect, u64)>(at))
+        .and_then(|(rect, drawn)| (drawn == pass).then_some(rect))
+}
+
+/// Keep where `rect` was drawn, under `ui`'s id, and ask for the chat's
+/// scroll towards it again while one is under way.
+fn mark(ui: &egui::Ui, rect: egui::Rect) -> egui::Id {
+    let at = ui.scope_id().with("drawn");
+    let pass = ui.ctx().cumulative_pass_nr();
+    ui.ctx().data_mut(|d| d.insert_temp(at, (rect, pass)));
+    if let Some(Some(steer)) = ui.ctx().data(|d| d.get_temp::<Option<Steer>>(steer_key()))
+        && steer.at == at
+    {
+        ui.scroll_to_rect(aligned(rect, steer.align), steer.align);
+    }
+    at
+}
+
+/// The part of `rect` a scroll aligned so lines up: its top line for
+/// `TOP`, all of it otherwise.
+fn aligned(rect: egui::Rect, align: Option<egui::Align>) -> egui::Rect {
+    match align {
+        Some(egui::Align::TOP) => {
+            egui::Rect::from_min_size(rect.min, egui::vec2(rect.width(), 1.0))
+        }
+        _ => rect,
+    }
 }
 
 /// What a step the person just opened (`opened`) shows comes into view,
 /// with the least scroll that shows it.
 fn bring(ui: &egui::Ui, opened: bool, drawn: egui::Rect, actions: &mut Vec<Did>) {
+    let at = mark(ui, drawn);
     if opened {
         ui.scroll_to_rect(drawn, None);
-        actions.push(Did::Brought);
+        actions.push(Did::Brought(at));
     }
 }
 
@@ -1140,17 +1194,15 @@ fn show_block(
                                 })
                                 .response
                                 .rect;
+                            let at = mark(ui, drawn);
                             // A newly waiting item comes into view at its
                             // top, once: a tall one showed only its bottom
                             // while the chat followed its end.
                             if holds && block.revealed != Some(id) {
                                 block.revealed = Some(id);
-                                let top = egui::Rect::from_min_size(
-                                    drawn.min,
-                                    egui::vec2(drawn.width(), 1.0),
-                                );
-                                ui.scroll_to_rect(top, Some(egui::Align::TOP));
-                                actions.push(Did::Revealed);
+                                let top = Some(egui::Align::TOP);
+                                ui.scroll_to_rect(aligned(drawn, top), top);
+                                actions.push(Did::Revealed(at));
                             }
                         }
                     }

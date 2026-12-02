@@ -236,9 +236,10 @@ pub struct Assistant {
     pub(crate) follow: bool,
     /// The transcript's scroll offset at the end of the last frame.
     transcript_offset: Option<f32>,
-    /// A reveal's scroll is still under way: the frames it animates over
-    /// are ours, not the person's (see [`Reveal`]).
-    reveal: Reveal,
+    /// The chat's own scroll under way (a reveal, a step brought into
+    /// view): the frames it animates over are ours, not the person's, until
+    /// the offset reaches its target.
+    steer: Option<crate::run_blocks::Steer>,
     /// Where the transcript shows, last frame (tests reach its buttons).
     pub(crate) transcript_rect: egui::Rect,
     /// The app's data folder plugin runs are kept in: this one (tests),
@@ -292,7 +293,7 @@ impl Default for Assistant {
             blocks: crate::run_blocks::RunBlocks::default(),
             follow: true,
             transcript_offset: None,
-            reveal: Reveal::None,
+            steer: None,
             transcript_rect: egui::Rect::NOTHING,
             data_dir: None,
             runs: Vec::new(),
@@ -446,37 +447,24 @@ impl Assistant {
         // offset moved this frame and nothing of ours moved it. Away from
         // the end stops following; down onto the end starts it again. A
         // re-layout that shortens the content clamps the offset up onto
-        // the end, which is not the person coming back to it. A reveal's
-        // own scroll is animated over the frames after it asks: those moves
-        // are ours too, until the offset comes to rest.
-        let offset = shown.state.clamped_offset().y;
-        let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        // the end, which is not the person coming back to it. The chat's
+        // own scroll (a reveal, a step brought into view) is animated over
+        // the frames after it asks: those moves are ours too, until the
+        // offset reaches the target egui scrolls to, recomputed each frame
+        // from where the thing is drawn now.
+        let frame = Scrolled {
+            offset: shown.state.clamped_offset().y,
+            end: (shown.content_size.y - shown.inner_rect.height()).max(0.0),
+            view: shown.inner_rect,
+            spacing: ui.spacing().item_spacing.y,
+        };
         let revealed = self.blocks.take_revealed();
         let brought = self.blocks.take_brought();
-        let moved = self
-            .transcript_offset
-            .is_some_and(|before| (offset - before).abs() > 0.5);
-        self.reveal = if revealed || brought {
-            Reveal::Asked(0)
-        } else {
-            self.reveal.after(moved)
-        };
-        if let Some(before) = self.transcript_offset
-            && moved
-            && !revealed
-            && !brought
-            && self.reveal == Reveal::None
-        {
-            if offset < end - 1.0 {
-                self.follow = false;
-            } else if offset > before {
-                self.follow = true;
-            }
-        }
-        self.transcript_offset = Some(offset);
-        if revealed {
-            self.follow = false;
-        }
+        let ctx = ui.ctx().clone();
+        self.scrolled(frame, revealed, brought, |at| {
+            crate::run_blocks::drawn(&ctx, at)
+        });
+        crate::run_blocks::steer(&ctx, self.steer);
         if actions.iter().any(|a| matches!(a, Action::Send)) {
             self.follow = true;
         }
@@ -485,6 +473,70 @@ impl Assistant {
         self.mention_menu(ui);
         self.composer(ui, now, &mut actions);
         actions
+    }
+
+    /// After the transcript's frame: whether it follows its end, from how
+    /// its offset moved and who moved it. `drawn` is where a thing the
+    /// chat scrolls to was drawn this frame.
+    fn scrolled(
+        &mut self,
+        frame: Scrolled,
+        revealed: Option<egui::Id>,
+        brought: Option<egui::Id>,
+        drawn: impl Fn(egui::Id) -> Option<egui::Rect>,
+    ) {
+        let Scrolled {
+            offset,
+            end,
+            view,
+            spacing,
+        } = frame;
+        // This frame was drawn at the offset the last one ended at.
+        let drawn_at = self.transcript_offset.unwrap_or(offset);
+        if let Some(at) = revealed {
+            self.steer = Some(crate::run_blocks::Steer {
+                at,
+                align: Some(egui::Align::TOP),
+            });
+        } else if let Some(at) = brought {
+            self.steer = Some(crate::run_blocks::Steer { at, align: None });
+        }
+        let ours = match self.steer {
+            Some(steer) => match drawn(steer.at) {
+                Some(rect) => {
+                    let target = scroll_target(rect, steer.align, view, drawn_at, spacing, end);
+                    // egui's own arrival: within a point of the target. A
+                    // scroll that needs none is done at once.
+                    if (offset - target).abs() < 1.0 {
+                        self.steer = None;
+                    }
+                    true
+                }
+                // Not drawn any more: nothing to scroll to.
+                None => {
+                    self.steer = None;
+                    false
+                }
+            },
+            None => false,
+        };
+        let moved = self
+            .transcript_offset
+            .is_some_and(|before| (offset - before).abs() > 0.5);
+        if let Some(before) = self.transcript_offset
+            && moved
+            && !ours
+        {
+            if offset < end - 1.0 {
+                self.follow = false;
+            } else if offset > before {
+                self.follow = true;
+            }
+        }
+        self.transcript_offset = Some(offset);
+        if revealed.is_some() {
+            self.follow = false;
+        }
     }
 
     fn header(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
@@ -1371,38 +1423,171 @@ fn card_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// Where a reveal's scroll stands. egui applies a `scroll_to_rect` from
-/// the next frame on, animated over several: the transcript's offset moves
-/// with nobody scrolling.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Reveal {
-    None,
-    /// Asked, this many frames ago, and not yet moving.
-    Asked(u8),
-    /// Moving towards the item.
-    Moving,
+/// The transcript after a frame: its offset, the offset of its end, the
+/// view and the content's item spacing.
+#[derive(Clone, Copy, Debug)]
+struct Scrolled {
+    offset: f32,
+    end: f32,
+    view: egui::Rect,
+    spacing: f32,
 }
 
-impl Reveal {
-    /// Frames a reveal may take to start moving; a reveal that needs no
-    /// scroll never does.
-    const START_FRAMES: u8 = 4;
-
-    /// The state after a frame in which the offset `moved` or not.
-    fn after(self, moved: bool) -> Self {
-        match (self, moved) {
-            (Reveal::None, _) => Reveal::None,
-            (Reveal::Asked(_) | Reveal::Moving, true) => Reveal::Moving,
-            (Reveal::Moving, false) => Reveal::None,
-            (Reveal::Asked(n), false) if n + 1 >= Self::START_FRAMES => Reveal::None,
-            (Reveal::Asked(n), false) => Reveal::Asked(n + 1),
+/// The offset egui's scroll towards `rect` comes to rest at, as egui
+/// works it out (`ScrollArea`'s scroll target): `rect` drawn this frame
+/// with the transcript at `drawn_at`, aligned by `align` (`TOP`: its top
+/// at the view's top; `None`: the least scroll that shows it), with the
+/// content's item spacing, within `0..=end`.
+fn scroll_target(
+    rect: egui::Rect,
+    align: Option<egui::Align>,
+    view: egui::Rect,
+    drawn_at: f32,
+    spacing: f32,
+    end: f32,
+) -> f32 {
+    let (start, stop) = (rect.top(), rect.bottom());
+    let delta = match align {
+        Some(align) => {
+            let f = align.to_factor();
+            let at = egui::lerp(start..=stop, f);
+            let seen = view.top() + f * view.height();
+            at - seen + spacing * (2.0 * f - 1.0)
         }
-    }
+        None if start < view.top() && stop < view.bottom() => {
+            -(view.top() - start + spacing).min(view.bottom() - stop - spacing)
+        }
+        None if stop > view.bottom() && start > view.top() => {
+            (stop - view.bottom() + spacing).min(start - view.top() - spacing)
+        }
+        None => 0.0,
+    };
+    (drawn_at + delta).clamp(0.0, end)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The transcript's view in these tests: 400 points tall from y 100.
+    fn view() -> egui::Rect {
+        egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(300.0, 400.0))
+    }
+
+    /// A frame ending at `offset`, the content's end at `end`.
+    fn frame(offset: f32, end: f32) -> Scrolled {
+        Scrolled {
+            offset,
+            end,
+            view: view(),
+            spacing: 8.0,
+        }
+    }
+
+    /// Where something `height` tall at content y `y` is drawn when the
+    /// transcript is at `drawn_at`.
+    fn at(y: f32, height: f32, drawn_at: f32) -> egui::Rect {
+        egui::Rect::from_min_size(
+            egui::pos2(0.0, view().top() + y - drawn_at),
+            egui::vec2(300.0, height),
+        )
+    }
+
+    fn item() -> egui::Id {
+        egui::Id::unique("item")
+    }
+
+    /// A reveal that needs no scroll (the item already sits where the
+    /// scroll would take it) is done at once: the person's scroll on the
+    /// very next frames counts, away from the end and back onto it.
+    #[test]
+    fn a_reveal_that_needs_no_scroll_lets_the_persons_next_scroll_count() {
+        let mut a = Assistant::default();
+        a.scrolled(frame(600.0, 600.0), None, None, |_| None);
+        // A short item at the end: its top would go to the view's top past
+        // the end, so the scroll stays at the end.
+        a.scrolled(frame(600.0, 600.0), Some(item()), None, |_| {
+            Some(at(950.0, 40.0, 600.0))
+        });
+        assert_eq!(a.steer, None, "no scroll to wait for");
+        assert!(!a.follow, "a reveal stops following");
+        a.scrolled(frame(540.0, 600.0), None, None, |_| None);
+        assert!(!a.follow);
+        a.scrolled(frame(600.0, 600.0), None, None, |_| None);
+        assert!(a.follow, "the person scrolled back onto the end at once");
+    }
+
+    /// The m1 failure: a reveal whose animated scroll lands on the end is
+    /// the chat's own scroll, not the person coming back to the end.
+    #[test]
+    fn a_reveal_scrolling_onto_the_end_is_not_the_persons_scroll() {
+        let mut a = Assistant::default();
+        a.scrolled(frame(0.0, 1089.0), None, None, |_| None);
+        a.scrolled(frame(0.0, 1089.0), Some(item()), None, |_| {
+            Some(at(1100.0, 600.0, 0.0))
+        });
+        assert!(a.steer.is_some());
+        a.scrolled(frame(1059.0, 1089.0), None, None, |_| {
+            Some(at(1100.0, 600.0, 0.0))
+        });
+        assert!(a.steer.is_some(), "still on its way");
+        a.scrolled(frame(1089.0, 1089.0), None, None, |_| {
+            Some(at(1100.0, 600.0, 1059.0))
+        });
+        assert_eq!(a.steer, None, "arrived");
+        assert!(!a.follow, "the chat does not follow its end again");
+    }
+
+    /// Content above the item grows while the reveal scrolls: the target is
+    /// worked out again from where the item is drawn, so the scroll stays
+    /// the chat's until it reaches the new one.
+    #[test]
+    fn a_reveal_follows_its_item_when_content_above_it_grows() {
+        let mut a = Assistant::default();
+        a.scrolled(frame(0.0, 1089.0), None, None, |_| None);
+        a.scrolled(frame(0.0, 1089.0), Some(item()), None, |_| {
+            Some(at(1100.0, 600.0, 0.0))
+        });
+        // 200 points more above the item: it is at 1300 now.
+        a.scrolled(frame(1089.0, 1289.0), None, None, |_| {
+            Some(at(1300.0, 600.0, 0.0))
+        });
+        assert!(
+            a.steer.is_some(),
+            "the old target is not the item's place any more"
+        );
+        a.scrolled(frame(1289.0, 1289.0), None, None, |_| {
+            Some(at(1300.0, 600.0, 1089.0))
+        });
+        assert_eq!(a.steer, None);
+        assert!(!a.follow);
+    }
+
+    /// The target is egui's: the top line at the view's top less the item
+    /// spacing, or the least scroll that shows the whole rect, within the
+    /// content.
+    #[test]
+    fn the_scroll_target_is_where_egui_brings_the_rect() {
+        let top = Some(egui::Align::TOP);
+        assert_eq!(
+            scroll_target(at(500.0, 40.0, 0.0), top, view(), 0.0, 8.0, 1000.0),
+            492.0
+        );
+        assert_eq!(
+            scroll_target(at(500.0, 40.0, 0.0), top, view(), 0.0, 8.0, 300.0),
+            300.0
+        );
+        // Below the view: just enough to show its bottom.
+        assert_eq!(
+            scroll_target(at(480.0, 40.0, 100.0), None, view(), 100.0, 8.0, 1000.0),
+            128.0
+        );
+        // Already in view: no scroll.
+        assert_eq!(
+            scroll_target(at(150.0, 40.0, 100.0), None, view(), 100.0, 8.0, 1000.0),
+            100.0
+        );
+    }
 
     #[test]
     fn the_usage_line_counts_requests_tokens_and_time() {
