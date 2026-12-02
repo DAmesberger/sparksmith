@@ -73,6 +73,8 @@ const MAX_FINDINGS: usize = 16;
 const MAX_SHEETS: usize = 32;
 /// The longest text kept of a value, part number or code.
 const MAX_TEXT: usize = 64;
+/// The longest note kept of a child run's end.
+const MAX_NOTE: usize = 160;
 /// Search rows looked at for a part number, and the pointers that read each
 /// row's part number and pinned component by its index (a list of an
 /// optional field would leave the rows without one out and misalign).
@@ -147,6 +149,8 @@ pub enum Phase {
     Deciding,
     /// Reading the first pages of the documents given, for part numbers.
     Matching,
+    /// Making the parts that have a datasheet, as child runs.
+    Children,
     Showing,
     Building,
     Rereading,
@@ -225,6 +229,15 @@ pub struct Part {
     pub sheet: String,
     #[serde(default)]
     pub sheet_page: u32,
+    /// The manufacturer the file names.
+    #[serde(default)]
+    pub manufacturer: String,
+    /// Its child run of part design: empty before, `making`, `made` (and
+    /// published) or `not made`, with what it ended with.
+    #[serde(default)]
+    pub child: String,
+    #[serde(default)]
+    pub child_note: String,
 }
 
 /// A request the plugin waits on: what it is, for which part.
@@ -280,6 +293,12 @@ pub struct State {
     pub sheets: Vec<Sheet>,
     #[serde(default)]
     pub matched: bool,
+    /// Whether the children were started, and the id of the item that
+    /// shows them as they end (0 before).
+    #[serde(default)]
+    pub children: bool,
+    #[serde(default)]
+    pub progress: u32,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -338,6 +357,28 @@ fn request_for(state: &State, entry: &Open) -> Request {
     };
     let this = part(state, entry.part);
     match entry.what.as_str() {
+        "child" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Given<'a> {
+                datasheets: Vec<&'a str>,
+                part: String,
+            }
+            let (part, sheet) = this.map_or((String::new(), ""), |p| {
+                (
+                    format!("{} {}", p.manufacturer, p.mpn).trim().to_string(),
+                    p.sheet.as_str(),
+                )
+            });
+            Request::Sub {
+                id: entry.id,
+                plugin: PART_DESIGN.into(),
+                inputs: json(&Given {
+                    datasheets: vec![sheet],
+                    part,
+                }),
+            }
+        }
         "sheet" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -378,6 +419,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                         "/parts/*/value",
                         "/parts/*/part_number",
                         "/parts/*/uses",
+                        "/parts/*/manufacturer",
                         "/parts/*/datasheet_url",
                         "/parts/*/datasheet_file",
                         "/not_understood/*/code",
@@ -965,6 +1007,192 @@ fn sheets_or_items(state: &mut State) -> Vec<Request> {
     requests
 }
 
+/// The plugin a part with a datasheet is made by, as a child run.
+pub const PART_DESIGN: &str = "part-design";
+/// The decision kind of a part made from its datasheet by a child run.
+pub const KIND_DESIGN: &str = "part.design";
+/// The layout that shows the children as they end.
+const CHILDREN: &str = "children";
+/// Most parts made by children in one import.
+const MAX_CHILDREN: usize = 16;
+
+/// The parts no generator makes and that have a datasheet: each is made by
+/// part design from it, as a child run, all in one group; an item shows
+/// them as they end. None: the items.
+fn children_or_items(state: &mut State) -> Vec<Request> {
+    if state.children {
+        return items(state);
+    }
+    state.children = true;
+    let made: Vec<u32> = state
+        .parts
+        .iter()
+        .filter(|p| needs_datasheet(p) && !p.sheet.is_empty())
+        .map(|p| p.index)
+        .take(MAX_CHILDREN)
+        .collect();
+    if made.is_empty() {
+        return items(state);
+    }
+    state.phase = Phase::Children;
+    for p in state.parts.iter_mut().filter(|p| made.contains(&p.index)) {
+        p.child = "making".into();
+    }
+    state.progress = state.next_id;
+    state.next_id += 1;
+    let mut requests = vec![progress(state)];
+    for index in made {
+        let entry = open(state, "child", index);
+        requests.push(request_for(state, &entry));
+    }
+    requests
+}
+
+/// The item that shows the children: each part, its datasheet, and how its
+/// run stands. Sent again, under the same id, as each ends.
+fn progress(state: &State) -> Request {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Row<'a> {
+        part: String,
+        number: &'a str,
+        sheet: &'a str,
+        state: &'a str,
+        note: &'a str,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Data<'a> {
+        title: String,
+        summary: String,
+        rows: Vec<Row<'a>>,
+    }
+    let rows: Vec<Row<'_>> = state
+        .parts
+        .iter()
+        .filter(|p| !p.child.is_empty())
+        .map(|p| Row {
+            part: format!("{} {}", p.first, p.value),
+            number: &p.mpn,
+            sheet: &p.sheet,
+            state: &p.child,
+            note: &p.child_note,
+        })
+        .collect();
+    let running = rows.iter().filter(|r| r.state == "making").count();
+    Request::Item {
+        id: state.progress,
+        layout: CHILDREN.into(),
+        data: json(&Data {
+            title: format!("Parts from their datasheets ─ {}", rows.len()),
+            summary: if running > 0 {
+                format!("Part design makes each from its datasheet; {running} still running.")
+            } else {
+                "Part design has made what it could; the build places each made part.".into()
+            },
+            rows,
+        }),
+        waits: Waits::No,
+        place: PLACE_CHAT.into(),
+    }
+}
+
+/// A child run ended for the part `index`: a part made and published is
+/// placed as that part; otherwise the part stays open, saying why. The
+/// child's ledger is cited by its handle.
+fn child_ended(
+    state: &mut State,
+    index: u32,
+    outcome: Outcome,
+    result: &str,
+    ledger: &str,
+) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Made {
+        #[serde(default)]
+        component: u64,
+        #[serde(default)]
+        revision: u64,
+        #[serde(default)]
+        mpn: String,
+        #[serde(default)]
+        published: bool,
+        #[serde(default)]
+        error: String,
+    }
+    let made: Made = codec::read(result.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let at = position(state, index);
+    let Some(p) = state.parts.get_mut(at) else {
+        return Vec::new();
+    };
+    let placed =
+        outcome == Outcome::Made && made.published && made.component > 0 && made.revision > 0;
+    if placed {
+        p.standing = Standing::Library;
+        p.library_id = made.component;
+        p.library_revision = made.revision;
+        p.known = clip(if made.mpn.is_empty() {
+            &p.mpn
+        } else {
+            &made.mpn
+        });
+        p.child = "made".into();
+        p.child_note = clip_to(&format!("made from {} and published", p.sheet), MAX_NOTE);
+    } else {
+        p.child = "not made".into();
+        p.child_note = clip_to(
+            &if !made.error.is_empty() {
+                made.error.clone()
+            } else if outcome == Outcome::Made || outcome == Outcome::Partial {
+                "part design ended without publishing it".into()
+            } else {
+                "part design could not make it".into()
+            },
+            MAX_NOTE,
+        );
+    }
+    let evidence = Evidence {
+        source: Source::Object,
+        reference: ledger.into(),
+        page: 0,
+        location: "the child run's ledger".into(),
+        quote: p.child_note.clone(),
+    };
+    let decision = Decision {
+        id: format!("part/{}/design", p.index),
+        kind: KIND_DESIGN.into(),
+        question: format!("Is {} made from its datasheet?", p.mpn),
+        candidates: vec![Candidate {
+            value: p.child.clone(),
+            title: p.child_note.clone(),
+            evidence: vec![evidence],
+        }],
+        answer: Some(Answer {
+            value: p.child.clone(),
+            by: format!("check:{PART_DESIGN}"),
+            why: p.child_note.clone(),
+            verified: Vec::new(),
+            confidence: Confidence::High,
+            usage: Usage::default(),
+            revision: 0,
+        }),
+        status: if placed {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    };
+    let mut requests = vec![Request::Record {
+        decisions: vec![decision],
+    }];
+    requests.push(progress(state));
+    if !state.open.iter().any(|o| o.what == "child") {
+        requests.extend(items(state));
+    }
+    requests
+}
+
 /// A word as a page or a part number has it, for comparing: no
 /// punctuation at its ends, any case.
 fn word(token: &str) -> String {
@@ -1248,6 +1476,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 summary: String::new(),
                 sheets: inputs.datasheets.into_iter().take(MAX_SHEETS).collect(),
                 matched: false,
+                children: false,
+                progress: 0,
             };
             let requests = ask(&mut state, "read", 0, Phase::Reading);
             (state, requests)
@@ -1332,7 +1562,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         requests.push(Request::Record { decisions });
                     }
                     if !state.open.iter().any(|o| o.what == "sheet") {
-                        requests.extend(items(&mut state));
+                        requests.extend(children_or_items(&mut state));
                     }
                     requests
                 }
@@ -1357,6 +1587,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         mpn: Vec<Option<String>>,
                         #[serde(rename = "/parts/*/uses", default)]
                         uses: Vec<Vec<String>>,
+                        #[serde(rename = "/parts/*/manufacturer", default)]
+                        maker: Vec<Option<String>>,
                         #[serde(rename = "/parts/*/datasheet_url", default)]
                         url: Vec<Option<String>>,
                         #[serde(rename = "/parts/*/datasheet_file", default)]
@@ -1411,6 +1643,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 link: read.url.get(k).is_some_and(Option::is_some),
                                 sheet: String::new(),
                                 sheet_page: 0,
+                                manufacturer: clip(
+                                    read.maker.get(k).and_then(Option::as_deref).unwrap_or(""),
+                                ),
+                                child: String::new(),
+                                child_note: String::new(),
                             }
                         })
                         .collect();
@@ -1797,12 +2034,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             (state, requests)
         }
         (
-            Some(state),
-            Event::Input { .. }
-            | Event::Changed { .. }
-            | Event::Child { .. }
-            | Event::Signal { .. },
-        ) => (state, Vec::new()),
+            Some(mut state),
+            Event::Child {
+                id,
+                outcome,
+                result,
+                ledger,
+            },
+        ) => {
+            let Some(at) = state.open.iter().position(|o| o.id == id) else {
+                return Ok((state, Vec::new()));
+            };
+            let entry = state.open.remove(at);
+            let requests = child_ended(&mut state, entry.part, outcome, &result, &ledger);
+            (state, requests)
+        }
+        (Some(state), Event::Input { .. } | Event::Changed { .. } | Event::Signal { .. }) => {
+            (state, Vec::new())
+        }
     };
     state.open.sort_by_key(|o| o.id);
     Ok((state, requests))
@@ -1874,6 +2123,9 @@ mod tests {
             link: false,
             sheet: String::new(),
             sheet_page: 0,
+            manufacturer: String::new(),
+            child: String::new(),
+            child_note: String::new(),
         };
         assert!(passive(&part));
         let open = Part {

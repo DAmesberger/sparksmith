@@ -432,7 +432,11 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 json(&Publish {
                     drafts: publish_set(state),
                 }),
-                &["/outcome/revisions/*/id"],
+                &[
+                    "/outcome/revisions/*/kind",
+                    "/outcome/revisions/*/id",
+                    "/outcome/revisions/*/revision",
+                ],
                 false,
             )
         }
@@ -660,6 +664,25 @@ pub fn replied(
             }
         }
         "pub-publish" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Published {
+                #[serde(rename = "/outcome/revisions/*/kind", default)]
+                kinds: Vec<String>,
+                #[serde(rename = "/outcome/revisions/*/id", default)]
+                ids: Vec<u64>,
+                #[serde(rename = "/outcome/revisions/*/revision", default)]
+                revisions: Vec<u64>,
+            }
+            let published: Published = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            // The made component's new revision: what a parent run places.
+            state.published_revision = published
+                .kinds
+                .iter()
+                .zip(&published.ids)
+                .zip(&published.revisions)
+                .find(|((kind, id), _)| *kind == "component" && **id == state.root_id)
+                .map_or(0, |(_, revision)| *revision);
             let summary = crate::pins::cut(format!(
                 "Published as {} by {}; a later run finds it. {}",
                 state.mpn, state.manufacturer, state.made_summary

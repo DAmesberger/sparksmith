@@ -17,7 +17,7 @@
     {"module": "generators", "major": 4, "minor": 1},
     {"module": "assist", "major": 2, "minor": 0}
   ],
-  "reach": {"project": "read", "kicad": "ask", "library": "edit", "generators": "read", "assist": "read"},
+  "reach": {"project": "read", "kicad": "ask", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
     "project": {
       "type": "project",
@@ -36,7 +36,7 @@
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "93fe57e049bd26f107711c4f23e7ac046560a43fb3b2cd5646c8541dd6196189"
+    "sha256": "708f6fb2590a429642b5951564e5bdc157b73078a6d438019e9747524ea8160a"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -44,6 +44,7 @@
     {"kind": "package.code", "title": "The package a part number names", "verifiers": ["copper-identical"]},
     {"kind": "part.copper", "title": "The built copper against the file's", "verifiers": ["copper-identical"]},
     {"kind": "part.datasheet", "title": "The datasheet that prints a part's number", "verifiers": ["printed-part-number"]},
+    {"kind": "part.design", "title": "Whether part design made it from its datasheet"},
     {"kind": "findings", "title": "What the read and the build did not understand"}
   ],
   "harnesses": ["baseline"],

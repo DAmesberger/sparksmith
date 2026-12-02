@@ -151,6 +151,8 @@ pub struct PluginStart {
     pub folder: Option<PathBuf>,
     /// The person's measurements log, in their data folder.
     pub log: Option<PathBuf>,
+    /// The other plugins it may start as children (`sub`).
+    pub children: Vec<Loaded>,
 }
 
 /// Run the plugin of `start` on the model `connect` reaches, on a thread
@@ -178,6 +180,13 @@ pub fn start_plugin_run(
             };
             let outcome = stop.scope(|| {
                 let bundle = Bundle::load(start.loaded, None)?;
+                // A child that cannot load is not offered; its parent's `sub`
+                // of it is refused by name.
+                let children: Vec<Bundle> = start
+                    .children
+                    .into_iter()
+                    .filter_map(|loaded| Bundle::load(loaded, None).ok())
+                    .collect();
                 let layouts = layouts(&bundle);
                 let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
                 let warning = not_tuned(&bundle, &start.config.profile.model);
@@ -213,7 +222,7 @@ pub fn start_plugin_run(
                         keep: start.folder.as_deref(),
                         cache: None,
                         log: start.log.as_deref(),
-                        children: &[],
+                        children: &children,
                     },
                     backend.as_mut(),
                     &mut WindowDesk {

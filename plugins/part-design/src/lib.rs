@@ -479,6 +479,9 @@ pub struct State {
     /// The handle of the review report the host built from the ledger.
     #[serde(default)]
     pub report: String,
+    /// The made component's revision its publish made; 0 until published.
+    #[serde(default)]
+    pub published_revision: u64,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -926,32 +929,45 @@ fn searchable(text: &str) -> bool {
 
 /// The run's result, as the bench and the result item read it.
 fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
+    // The fields in name order: the result is canonical JSON text.
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Shown<'a> {
         code: &'a str,
+        /// The made component's lineage: what a parent run places as that
+        /// part, at `revision`.
+        component: u64,
         generator: &'a str,
         lands: &'a str,
         /// The marking ([`marking::Marking::status`]): `marked`, `unmarked`, or empty before.
         marking: &'a str,
+        /// Its part number, as the person confirmed it; empty before.
+        mpn: &'a str,
         pages: &'a Pages,
         path: &'a str,
         /// The pins ([`State::pins`]): `applied` to the made part's draft, `read` and not applied, `unread`, or empty before.
         pins: &'a str,
         preset: &'a str,
+        published: bool,
+        /// The component's revision its publish made; 0 until published.
+        revision: u64,
         /// The stated lengths against their page ([`State::on_page`]).
         stated: &'a str,
         terminals: u32,
     }
     json(&Shown {
         code: &state.code,
+        component: state.root_id,
         generator,
         lands: &state.lands,
         marking: &state.marking.status,
+        mpn: &state.mpn,
         pages: &state.pages,
         path,
         pins: &state.pins,
         preset,
+        published: state.published_revision > 0,
+        revision: state.published_revision,
         stated: &state.on_page,
         terminals: state.terminals,
     })
@@ -1481,6 +1497,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 blocked: Vec::new(),
                 publishing: String::new(),
                 report: String::new(),
+                published_revision: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)

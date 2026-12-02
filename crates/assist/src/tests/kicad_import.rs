@@ -27,7 +27,7 @@ fn bundle() -> Fallible<Bundle> {
 /// A person who answers each item that waits with its primary action.
 #[derive(Default)]
 struct Reader {
-    asked: Vec<(u32, String)>,
+    asked: Vec<(u32, String, Value)>,
     /// Each item shown: its layout and its data, in order.
     items: Vec<(String, Value)>,
 }
@@ -35,13 +35,19 @@ struct Reader {
 impl Person for Reader {
     fn show(&mut self, shown: &Shown<'_>) {
         match shown {
-            Shown::Decision { id, .. } => self.asked.push((*id, "choose".into())),
+            // A decision takes its first candidate.
+            Shown::Decision { id, decision, .. } => self.asked.push((
+                *id,
+                "choose".into(),
+                json!({"value": decision.candidates.first().map(|c| c.value.clone())}),
+            )),
             Shown::Item {
                 id, layout, data, ..
             } => {
                 self.items.push(((*layout).to_owned(), (*data).clone()));
-                if *layout != "built" {
-                    self.asked.push((*id, "continue".into()));
+                // What only shows (the build, the children) takes no answer.
+                if *layout != "built" && *layout != "children" {
+                    self.asked.push((*id, "continue".into(), json!({})));
                 }
             }
         }
@@ -53,12 +59,8 @@ impl Person for Reader {
         if self.asked.is_empty() {
             return Waited::Gone;
         }
-        let (id, action) = self.asked.remove(0);
-        Waited::Did {
-            id,
-            action,
-            values: json!({}),
-        }
+        let (id, action, values) = self.asked.remove(0);
+        Waited::Did { id, action, values }
     }
 }
 
@@ -201,9 +203,21 @@ struct Ran {
     sent: Vec<String>,
     person: Reader,
     record: String,
+    /// The children's kept records, in the order they ran.
+    children: Vec<String>,
 }
 
 fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
+    run_with(project, replies, session, &[])
+}
+
+/// [`run`] that may start `children`.
+fn run_with(
+    project: &Path,
+    replies: Vec<Value>,
+    session: &mut Session,
+    children: &[Bundle],
+) -> Fallible<Ran> {
     // A plugin run reaches what the app's plugin-run profile allows, held
     // to the plugin's own reach.
     let mut config = local_config(131_072)?;
@@ -225,7 +239,7 @@ fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<R
             keep: Some(keep.path()),
             cache: None,
             log: None,
-            children: &[],
+            children,
         },
         &mut backend,
         &mut Allowing(session),
@@ -238,6 +252,16 @@ fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<R
         .iter()
         .map(|(_, _, body, _)| body["messages"].to_string())
         .collect();
+    let children = (1..=crate::engine::MAX_CHILDREN)
+        .map(|n| {
+            keep.path()
+                .join(crate::engine::CHILDREN_FOLDER)
+                .join(n.to_string())
+                .join(crate::engine::RECORD_FILE)
+        })
+        .take_while(|path| path.exists())
+        .map(|path| std::fs::read_to_string(path).unwrap_or_default())
+        .collect();
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     Ok(Ran {
@@ -245,6 +269,7 @@ fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<R
         sent,
         person,
         record,
+        children,
     })
 }
 
@@ -764,5 +789,217 @@ fn a_datasheet_link_is_listed_and_never_fetched() -> Fallible {
             assert!(!params.contains("example.com"), "{request}");
         }
     }
+    Ok(())
+}
+
+/// The part-design plugin, which an import starts as a child.
+fn part_design() -> Fallible<Bundle> {
+    Ok(Bundle::load(
+        load::load_folder(
+            &plugin_folder().join("../part-design/part-design"),
+            Source::Shipped,
+        )?,
+        None,
+    )?)
+}
+
+/// A three-page datasheet as part design reads it: the pin table (with
+/// `number` on it), the SOT-23-6 drawing, the ordering table printing
+/// `number`. Each page has words enough to be read as text.
+fn part_sheet(path: &Path, number: &str) -> Fallible {
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(
+        path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                &format!(
+                    "{number} PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I"
+                ),
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                &format!("ORDERING INFORMATION {number} SOT-23-6 TAPE AND REEL"),
+                "ORDERABLE PART NUMBERS ",
+            ),
+        ]),
+    )?;
+    Ok(())
+}
+
+/// What part design's model says, for the sensor's datasheet: its pages,
+/// its package, the drawing's values, the pin table and no marking.
+fn sensor_answers() -> Vec<Value> {
+    let row = |number: &str, name: &str, kind: &str, direction: Option<&str>| {
+        let functions =
+            direction.map_or_else(Vec::new, |d| vec![json!({"label": name, "direction": d})]);
+        json!({"number": number, "name": name, "type": kind, "functions": functions})
+    };
+    vec![
+        says(
+            "s1",
+            "find-pages",
+            json!({"document": "exq3.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+        ),
+        says(
+            "s2",
+            "package",
+            json!({"code": "SOT-23-6", "terminals": 6, "pitch": "0.95mm"}),
+        ),
+        says(
+            "s3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+        ),
+        says(
+            "s4",
+            "pin-table",
+            json!({"pins": [
+                row("1", "IN", "P", Some("power_input")),
+                row("2", "GND", "P", Some("power_input")),
+                row("3", "EN", "I", Some("input")),
+                row("4", "NC", "-", None),
+                row("5", "OUT", "O", Some("power_output")),
+                row("6", "FB", "I", Some("input")),
+            ], "peripherals": []}),
+        ),
+        says("s5", "marking-page", json!({"page": 0})),
+    ]
+}
+
+/// The sixty-part board with two open parts that have a datasheet in the
+/// project folder: the sensor (EXQ-3, by Exemplar) and the pads J1 and J2
+/// (EXP-2), whose datasheet holds no pin table.
+fn two_open_parts(dir: &Path) -> Fallible<PathBuf> {
+    let text = sixty()
+        .replace(
+            r#"(property "MPN" "EXQ-3")"#,
+            r#"(property "MPN" "EXQ-3") (property "Manufacturer" "Exemplar")"#,
+        )
+        .replace(
+            r#"(property "Reference" "J1") (property "Value" "Pads")"#,
+            r#"(property "Reference" "J1") (property "Value" "Pads") (property "MPN" "EXP-2")"#,
+        )
+        .replace(
+            r#"(property "Reference" "J2") (property "Value" "Pads")"#,
+            r#"(property "Reference" "J2") (property "Value" "Pads") (property "MPN" "EXP-2")"#,
+        );
+    let project = project_of(dir, &text)?;
+    part_sheet(&dir.join("sheets/exq3.pdf"), "EXQ-3")?;
+    pdf(&dir.join("sheets/exp2.pdf"), "EXP-2 PADS ONE PAGE NOTE")?;
+    Ok(project)
+}
+
+/// Slice K2: the parts no generator makes, each with a datasheet, are made
+/// by part design as children of the import. One makes and publishes its
+/// part, which the build then takes from the library; the other fails. The
+/// import ends partial, citing both children's ledgers, and keeps both
+/// runs. A second import of the board finds the made part at step 0 and
+/// starts no child for it.
+#[test]
+fn two_children_one_failing_leave_the_import_partial_with_both_ledgers() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let project = two_open_parts(dir.path())?;
+    let mut session = profiled_session();
+    let children = [part_design()?];
+    let mut replies = vec![
+        says("a1", "package", json!({"code": "SOT-23-3"})),
+        says("a2", "package", json!({"code": "SOT-23-3"})),
+    ];
+    replies.extend(sensor_answers());
+    // The pads' datasheet: pages it does not have, three times.
+    for k in 0..3 {
+        replies.push(says(
+            &format!("p{k}"),
+            "find-pages",
+            json!({"document": "exp2.pdf", "pin_table": 1, "drawing": 9}),
+        ));
+    }
+    let ran = run_with(&project, replies, &mut session, &children)?;
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err(format!("{:?}\n{}", ran.outcome.end, ran.record).into());
+    };
+    assert_eq!(ended.outcome, Outcome::Partial, "{}", ran.record);
+    // Both children ran and were kept.
+    assert_eq!(ran.children.len(), 2, "{}", ran.record);
+    // Each is a decision of the import, citing its child's ledger.
+    let designed: Vec<(String, String, String)> = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .filter(|d| d.kind == "part.design")
+        .map(|d| {
+            (
+                d.question.clone(),
+                d.answer
+                    .as_ref()
+                    .map(|a| a.value.clone())
+                    .unwrap_or_default(),
+                d.candidates[0].evidence[0].reference.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(designed.len(), 2, "{designed:?}\n{}", ran.record);
+    let state = |number: &str| {
+        designed
+            .iter()
+            .find(|(question, _, _)| question.contains(number))
+            .map(|(_, value, ledger)| (value.clone(), ledger.starts_with("blob:")))
+    };
+    assert_eq!(state("EXQ-3"), Some(("made".into(), true)), "{designed:?}");
+    assert_eq!(
+        state("EXP-2"),
+        Some(("not made".into(), true)),
+        "{designed:?}"
+    );
+    // The children's item ended with both.
+    let (_, shown) = ran
+        .person
+        .items
+        .iter()
+        .rev()
+        .find(|(layout, _)| layout == "children")
+        .ok_or("no children item")?;
+    let rows: Vec<(String, String)> = shown["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r["number"].as_str().unwrap_or_default().to_owned(),
+                r["state"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("EXQ-3".to_owned(), "made".to_owned()),
+            ("EXP-2".to_owned(), "not made".to_owned())
+        ]
+    );
+    // The next import finds the made part in the library and makes it no
+    // more.
+    let mut replies = vec![says("b1", "package", json!({"code": "SOT-23-3"}))];
+    for k in 0..3 {
+        replies.push(says(
+            &format!("q{k}"),
+            "find-pages",
+            json!({"document": "exp2.pdf", "pin_table": 1, "drawing": 9}),
+        ));
+    }
+    let again = run_with(&project, replies, &mut session, &children)?;
+    assert_eq!(again.children.len(), 1, "{}", again.record);
+    assert!(
+        !again.children[0].contains("EXQ-3"),
+        "the sensor is not made again"
+    );
     Ok(())
 }

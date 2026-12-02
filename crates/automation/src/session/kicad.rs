@@ -137,6 +137,9 @@ struct PartRow {
     value: Option<String>,
     /// Null when it has none, as `value`.
     part_number: Option<String>,
+    /// The manufacturer its first footprint names; null when none, as
+    /// `value`.
+    manufacturer: Option<String>,
     /// Its `Datasheet` field when it is a web link: listed for the person
     /// to open, never fetched by the app. Null otherwise, as `value`.
     datasheet_url: Option<String>,
@@ -478,6 +481,7 @@ impl Session {
                     lib_id: p.lib_id,
                     value: p.value,
                     part_number: p.mpn,
+                    manufacturer: p.manufacturer,
                     datasheet_url: p.datasheet.as_deref().and_then(datasheet_url),
                     datasheet_file: p.datasheet.as_deref().and_then(datasheet_file),
                     prefix: p.prefix,
