@@ -88,8 +88,6 @@ pub struct Marking {
     pub ask: bool,
     /// Why the last answer was refused, for the next request.
     pub note: String,
-    /// What the run says of the part before the marking.
-    pub summary: String,
     /// The pages whose heading names the marking, as the outlines come.
     pub headings: Vec<Heading>,
     /// The marking's page, and how it was found (`rule:heading` or
@@ -184,11 +182,9 @@ pub fn artwork(files: &[HeldFile], licence: &str) -> Result<Option<Artwork>, Str
     }))
 }
 
-/// The marking stage, from [`crate::next`]: what the run says so far is
-/// `state.made_summary`.
+/// The marking stage, from [`crate::next`].
 pub fn start(state: &mut State) -> Vec<Request> {
     let marking = &mut state.marking;
-    marking.summary = state.made_summary.clone();
     marking.attempt = 1;
     marking.note.clear();
     marking.headings.clear();
@@ -1015,7 +1011,12 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     } else {
         format!("It is not marked: {why}")
     };
-    state.made_summary = crate::pins::cut(format!("{} {said}", state.marking.summary));
+    let status = if status == "marked" {
+        crate::STATUS_DONE
+    } else {
+        crate::STATUS_OPEN
+    };
+    crate::report(state, crate::Stage::Marking.name(), status, &said);
     state.open.clear();
     crate::next(state, Some(crate::Stage::Marking))
 }

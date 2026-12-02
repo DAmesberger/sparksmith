@@ -66,6 +66,21 @@ fn summary(ran: &Ran) -> String {
     }
 }
 
+/// A stage's (status, reason) in the run's result.
+fn stage(ran: &Ran, name: &str) -> Fallible<(String, String)> {
+    let (_, result) = result(&ran.outcome)?;
+    let found = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == name)
+        .ok_or(format!("no {name} stage in {result}"))?;
+    Ok((
+        found["status"].as_str().unwrap_or_default().to_owned(),
+        found["reason"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
 /// Pins that were not applied leave the step not reached: one open,
 /// unanswered decision that says why, and no request for the defaults.
 #[test]
@@ -96,6 +111,14 @@ fn pins_that_were_not_applied_leave_the_defaults_not_reached() -> Fallible {
         defaults.question
     );
     assert!(asked(&ran).is_empty(), "the defaults were not asked for");
+    assert_eq!(
+        stage(&ran, "defaults")?,
+        (
+            "not_reached".into(),
+            "Not reached: the pins were not read.".into()
+        )
+    );
+    assert_eq!(stage(&ran, "pins")?.0, "failed");
     Ok(())
 }
 
@@ -126,15 +149,25 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
         assert_eq!((got.as_str(), method.as_str()), (value, by), "pin {pin}");
         assert_eq!(status, Status::Settled, "pin {pin}");
     }
-    // The run's line now starts with publishing and is cut at 256 bytes,
-    // so what the defaults came to is read from the ledger (above) and the
-    // pinout they were written into.
-    assert!(
-        ran.record.contains(
-            r#"\"defaults\":[{\"default\":\"EN\",\"row\":\"r3\"},{\"row\":\"r4\"},{\"default\":\"FB\",\"row\":\"r6\"}]"#
-        ),
-        "the printed defaults are written: {}",
-        ran.record
+    assert_eq!(
+        stage(&ran, "defaults")?,
+        (
+            "done".into(),
+            "2 set; 1 with none, a state at reset.".into()
+        )
+    );
+    // The summary is one sentence; each stage's outcome is in the result.
+    let stages: Vec<&str> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["stage"].as_str())
+        .collect();
+    assert_eq!(stages, ["package", "pins", "defaults"], "{result}");
+    assert_eq!(
+        summary(&ran),
+        "Made Exemplar EXR-6DBVR, not published.",
+        "{result}"
     );
     Ok(())
 }
@@ -235,6 +268,12 @@ fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
             decision.question
         );
     }
+    assert_eq!(stage(&ran, "defaults")?.0, "open");
+    assert!(
+        summary(&ran).ends_with("; 2 questions open."),
+        "{}",
+        summary(&ran)
+    );
     // The item said why they were open.
     let item = defaults_item(&ran)?;
     assert!(
@@ -291,50 +330,63 @@ fn the_person_sets_the_defaults_the_model_could_not() -> Fallible {
             "pin {pin}: the read value stays beside the person's"
         );
     }
-    // The run's line now starts with publishing and is cut at 256 bytes:
-    // the two defaults set are counted in the ledger instead.
-    let set = ran
-        .outcome
-        .ledger
-        .decisions()
-        .iter()
-        .filter(|d| d.id.ends_with("/default") && d.status == Status::Settled)
-        .count();
-    assert_eq!(set, 2, "{}", ran.record);
+    assert_eq!(stage(&ran, "defaults")?.0, "done");
+    assert!(
+        stage(&ran, "defaults")?.1.starts_with("2 set"),
+        "{:?}",
+        stage(&ran, "defaults")?
+    );
     Ok(())
 }
 
 /// The person's choice is held like the model's: a choice that still
-/// breaks the part's rules is not written, and is not sent back to the
-/// model; the pins stay open with the preview's words.
+/// breaks the part's rules is not written and not sent to the model. The
+/// same item shows again with the engine's words beside the pins it
+/// refused, and the person's next, valid choice is written as theirs.
 #[test]
-fn a_persons_default_that_breaks_a_rule_is_not_written() -> Fallible {
+fn a_persons_refused_default_shows_the_item_again_and_the_next_is_written() -> Fallible {
     let ran = sck_run(Chooser {
-        acts: vec!["apply"],
-        values: vec![json!({"chosen": {"default/0": ["SCK"], "default/1": ["SCK"]}})],
+        acts: vec!["apply", "apply"],
+        values: vec![
+            json!({"chosen": {"default/0": ["SCK"], "default/1": ["SCK"]}}),
+            json!({"chosen": {"default/0": ["EN"]}}),
+        ],
         ..Chooser::default()
     })?;
-    assert_eq!(
-        ran.person
-            .items
-            .iter()
-            .filter(|(l, _)| l == "defaults")
-            .count(),
-        1,
-        "the person is asked once"
-    );
-    let decision = ran
-        .outcome
-        .ledger
-        .get("pin/3/default")
-        .ok_or("no decision")?;
-    assert_eq!(decision.status, Status::Open, "{decision:?}");
+    let shown: Vec<&Value> = ran
+        .person
+        .items
+        .iter()
+        .filter(|(layout, _)| layout == "defaults")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(shown.len(), 2, "shown, then again\n{}", ran.record);
+    let again = shown[1];
     assert!(
-        decision
-            .question
-            .contains("Not written: With these defaults the part breaks its own rules"),
-        "{}",
-        decision.question
+        again["summary"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("The engine refuses these choices:")),
+        "{again}"
     );
+    for pin in 0..2 {
+        assert!(
+            again["pins"][pin]["check"]
+                .as_str()
+                .is_some_and(|s| s.contains("breaks its own rules")),
+            "pin {pin}: the engine's words beside it\n{again}"
+        );
+    }
+    assert_eq!(shown[0]["pins"][0]["check"], "", "nothing refused at first");
+    // The second choice: EN on pin 3, SCK still on pin 6.
+    for (pin, value) in [("3", "EN"), ("6", "SCK")] {
+        let id = format!("pin/{pin}/default");
+        let ((got, by), status) =
+            answered(&ran, &id).map_err(|e| format!("{e}\n{}", ran.record))?;
+        assert_eq!(
+            (got.as_str(), by.as_str(), status),
+            (value, "person", Status::Settled),
+            "pin {pin}"
+        );
+    }
     Ok(())
 }

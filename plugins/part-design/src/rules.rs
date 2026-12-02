@@ -1135,6 +1135,17 @@ fn decisions(state: &State) -> Vec<Decision> {
 fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     state.rules.status = status.into();
     state.rules.why = crate::pins::cut(why.to_string());
+    let count = written_rules(&state.rules).count();
+    let (stage, reason) = match status {
+        "applied" => (crate::STATUS_DONE, format!("{count} rule(s) applied.")),
+        "none" => (
+            crate::STATUS_DONE,
+            "The datasheet states no restriction on the pins.".to_string(),
+        ),
+        "not reached" => (crate::STATUS_NOT_REACHED, why.to_string()),
+        _ => (crate::STATUS_OPEN, format!("Not written: {why}")),
+    };
+    crate::report(state, Stage::Rules.name(), stage, &reason);
     state.open.clear();
     let mut requests = Vec::new();
     if status == "not reached" {
