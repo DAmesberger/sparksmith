@@ -37,6 +37,7 @@
 extern crate alloc;
 
 mod pins;
+mod rules;
 mod values;
 
 use alloc::collections::BTreeMap;
@@ -196,6 +197,7 @@ pub enum Phase {
     PinCheck,
     PinFix,
     PinApply,
+    Rules,
     Done,
     Cancelled,
     Failed,
@@ -377,6 +379,9 @@ pub struct State {
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
+    /// The pin-rule stage's own state.
+    #[serde(default)]
+    pub rules: rules::Rules,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -675,6 +680,10 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what == "rules" || what.starts_with("rule-") => {
+            rules::request(state, what, entry.id, entry.sheet)
+                .unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -761,7 +770,8 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     for stage in STAGES.iter().skip(from) {
         match stage {
             // Not built yet: on to the one after.
-            Stage::Modes | Stage::Rules | Stage::Marking | Stage::Publish => {}
+            Stage::Rules => return rules::start(state),
+            Stage::Modes | Stage::Marking | Stage::Publish => {}
         }
     }
     done(state)
@@ -1383,6 +1393,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 split: Vec::new(),
                 said: Vec::new(),
                 revision: 0,
+                rules: rules::Rules::new(
+                    attempts(rules::KIND_RULE),
+                    policies
+                        .decisions
+                        .get(rules::KIND_RULE)
+                        .is_some_and(|policy| policy.unverified == "ask"),
+                ),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1439,6 +1456,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 state.revision = revision;
             }
             let requests = match (entry.what.as_str(), refusal) {
+                (what, refusal) if what.starts_with("rule-") => {
+                    rules::replied(&mut state, what, entry.sheet, handle, &view, refusal)
+                }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
                     #[derive(Default, Deserialize)]
@@ -2327,6 +2347,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
                 }
+                "rules" => rules::modelled(&mut state, &answers, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -2383,6 +2404,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     // Not one of the choices: the card is shown again.
                     _ => ask(&mut state, "values-ask", Phase::Asking),
                 };
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "rule-check" {
+                let requests = rules::answered(&mut state, &action, &values);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }

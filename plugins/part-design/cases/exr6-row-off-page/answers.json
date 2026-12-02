@@ -165,5 +165,11 @@
       ],
       "peripherals": []
     }
+  },
+  {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
   }
 ]

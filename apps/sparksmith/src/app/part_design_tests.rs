@@ -80,6 +80,8 @@ fn started() -> Fallible<Ax> {
                     {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
                     "peripherals": []}),
             ),
+            // The pin rules: this datasheet states none.
+            answer("pin-rules", json!({"rules": []})),
             text("The package is made."),
         ],
     )
@@ -345,6 +347,8 @@ fn pins_waiting() -> Fallible<Ax> {
             ),
             fb_vote("input"),
             fb_vote("output"),
+            // The pin rules: this datasheet states none.
+            answer("pin-rules", json!({"rules": []})),
             text("The pins are applied."),
         ],
     )?;

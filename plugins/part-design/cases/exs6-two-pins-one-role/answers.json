@@ -227,5 +227,11 @@
         }
       ]
     }
+  },
+  {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
   }
 ]
