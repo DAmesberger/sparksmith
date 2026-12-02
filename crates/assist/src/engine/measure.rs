@@ -86,6 +86,9 @@ pub struct ModelRow {
     /// does not count them apart.
     #[serde(default)]
     pub sample_usage: Vec<Usage>,
+    /// Of its output, the reasoning and the answer.
+    #[serde(default)]
+    pub reasoning: super::drive::Reasoning,
     /// Wall time of the request, milliseconds; 0 for a cached answer.
     pub ms: f64,
     /// Answered from the model-answer cache: nothing was sent, and its
@@ -175,6 +178,10 @@ pub struct RequestMeasure {
     /// Samples that gave no fitting answer.
     pub refused: u32,
     pub ms: f64,
+    /// Of its output, the reasoning and the answer; nothing for a cached
+    /// answer, which was not sent.
+    #[serde(default)]
+    pub reasoning: super::drive::Reasoning,
     /// The decisions its tokens went to; empty when they are `shared`.
     pub decisions: Vec<String>,
 }
@@ -234,6 +241,9 @@ pub struct Measure {
     /// Every model request's usage that was sent, summed: what the run
     /// spent.
     pub totals: Spent,
+    /// Of the sent requests' output, the reasoning and the answer, summed.
+    #[serde(default)]
+    pub reasoning: super::drive::Reasoning,
     /// The cached answers' usage, summed: what they first cost, reused here
     /// and never spent.
     #[serde(default)]
@@ -355,6 +365,11 @@ pub fn measure(record: &Record) -> Measure {
             };
             out.totals.add(spent);
             out.reused.add(reused);
+            let reasoning = row
+                .filter(|r| !r.cached)
+                .map(|r| r.reasoning)
+                .unwrap_or_default();
+            out.reasoning.add(reasoning);
             asked.push(RequestMeasure {
                 id: *id,
                 prompt: row.map(|r| r.prompt.clone()).unwrap_or_default(),
@@ -369,6 +384,7 @@ pub fn measure(record: &Record) -> Measure {
                 refused: u32::try_from(refusals.len()).unwrap_or(u32::MAX),
                 ms: row.map_or(0.0, |r| r.ms),
                 decisions: Vec::new(),
+                reasoning,
             });
             pending.push(asked.len() - 1);
         }

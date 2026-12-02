@@ -2430,3 +2430,42 @@ impl crate::desk::Desk for AsTheApp<'_> {
         work(self.session);
     }
 }
+
+/// Per model request, how much of the output was reasoning and how much
+/// the answer: reasoning tokens where the server reports them (here the
+/// pages request), and the characters of each always; summed in the run's
+/// measurement and its facts.
+#[test]
+fn each_model_request_records_its_reasoning_beside_its_answer() -> Fallible {
+    use crate::engine::measure::Measure;
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let mut first = pages("a1", 2);
+    first["usage"]["completion_tokens_details"] = json!({"reasoning_tokens": 120});
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![first, package("a2", "SOT-23-6"), values("a3", 0.95)],
+        &mut session,
+    )?;
+    let measured: Measure = serde_json::from_str(&ran.measure)?;
+    let sent: Vec<_> = measured.requests.iter().filter(|r| !r.cached).collect();
+    assert!(!sent.is_empty());
+    // Each scripted reply reasons "I should call query." before its call.
+    let said = "I should call query.".chars().count() as u64;
+    for request in &sent {
+        assert_eq!(request.reasoning.chars, said, "{request:?}");
+        assert!(request.reasoning.answer_chars > said, "{request:?}");
+    }
+    assert_eq!(sent[0].prompt, "find-pages");
+    assert_eq!(sent[0].reasoning.tokens, 120);
+    assert!(sent[1..].iter().all(|r| r.reasoning.tokens == 0));
+    let chars: u64 = sent.iter().map(|r| r.reasoning.chars).sum();
+    assert_eq!(measured.reasoning.chars, chars);
+    assert_eq!(measured.reasoning.tokens, 120);
+    // The run's facts say the same of the whole run.
+    assert_eq!(ran.outcome.facts.reasoning_tokens, 120);
+    assert_eq!(ran.outcome.facts.reasoning_chars, chars);
+    assert!(ran.outcome.facts.answer_chars > chars);
+    Ok(())
+}

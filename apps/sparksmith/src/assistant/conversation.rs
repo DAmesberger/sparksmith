@@ -776,6 +776,7 @@ mod tests {
             cache_write_tokens: 40_000,
             cache_read_tokens: 60_000,
             output_tokens: 2_000,
+            reasoning_tokens: 0,
         };
         c.ended(card(2, second), &chat::End::Answered);
         let Some(Item::Summary(last)) = c.items.last() else {

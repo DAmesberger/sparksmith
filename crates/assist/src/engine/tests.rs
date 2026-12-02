@@ -112,6 +112,7 @@ impl Host for World {
                 output_tokens: 400,
             },
             samples: Vec::new(),
+            reasoning: super::drive::Reasoning::default(),
         }
     }
 
