@@ -31,7 +31,7 @@ Choose evidence by the changed behavior:
 | Performance | Reproducible workload and machine/settings; latency distributions and invalidation/upload counters |
 | Crash/data-loss fix | Reproducer and regression; file/transaction state remains recoverable |
 
-For whole-app UI flows, drive the headless app through its accessibility tree with the `Ax` harness (`apps/sparksmith/src/app/ax_harness.rs`, flows in `ax_tests.rs`): find widgets by role and name, click and type with real events. A widget a test cannot find by name needs an accessible label, not a pixel position.
+For whole-app UI flows, drive the headless app through its accessibility tree with the `Ax` harness (`apps/sparksmith/src/app/ax_harness.rs`, flows in `ax_tests.rs`): find widgets by role and name, click and type with real events. A widget a test cannot find by name needs an accessible label, not a pixel position. Any other headless frame runs through `crate::test_frame::run` (or `run_keeping`, which also hands a picturing test the uploads) in the app and in `crates/ui`: it hands egui's texture uploads over, and `cargo xtask test-frames` rejects a frame run by hand.
 
 Run focused checks during development and the implemented aggregate gate before merging or handing off executable changes. Broaden testing when a shared boundary changes. Documentation-only work needs link/skill validation, not a full CAD build. Do not add superficial tests that only mirror implementation text.
 
