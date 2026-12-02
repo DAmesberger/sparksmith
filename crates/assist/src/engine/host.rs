@@ -440,6 +440,11 @@ impl AppHost<'_> {
             self.tally.usage.input_tokens,
             self.tally.usage.output_tokens,
         );
+        let before = super::drive::Reasoning {
+            tokens: self.tally.usage.reasoning_tokens,
+            chars: self.tally.reasoning_chars,
+            answer_chars: self.tally.answer_chars,
+        };
         if let Err(refusal) = self.ask(ask, &mut answered) {
             answered.refusals.push(refusal);
         }
@@ -447,6 +452,15 @@ impl AppHost<'_> {
             requests: self.tally.requests.saturating_sub(requests),
             input_tokens: self.tally.usage.input_tokens.saturating_sub(input),
             output_tokens: self.tally.usage.output_tokens.saturating_sub(output),
+        };
+        answered.reasoning = super::drive::Reasoning {
+            tokens: self
+                .tally
+                .usage
+                .reasoning_tokens
+                .saturating_sub(before.tokens),
+            chars: self.tally.reasoning_chars.saturating_sub(before.chars),
+            answer_chars: self.tally.answer_chars.saturating_sub(before.answer_chars),
         };
         answered
     }
@@ -476,6 +490,7 @@ impl AppHost<'_> {
             refusals: answered.refusals.clone(),
             usage: answered.usage,
             sample_usage: answered.samples.clone(),
+            reasoning: answered.reasoning,
             ms,
             cached,
         });

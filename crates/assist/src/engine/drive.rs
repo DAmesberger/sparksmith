@@ -48,6 +48,24 @@ pub struct ModelAsk<'a> {
     pub samples: u32,
 }
 
+/// Of a model request's output, what was reasoning and what the answer:
+/// reasoning tokens as the server reports them (0 when it reports none),
+/// and the characters of each always.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Reasoning {
+    pub tokens: u64,
+    pub chars: u64,
+    pub answer_chars: u64,
+}
+
+impl Reasoning {
+    pub fn add(&mut self, other: Reasoning) {
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.chars = self.chars.saturating_add(other.chars);
+        self.answer_chars = self.answer_chars.saturating_add(other.answer_chars);
+    }
+}
+
 /// What a model request answered: each sample either fits the schema or
 /// says where it broke.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -58,6 +76,9 @@ pub struct ModelAnswered {
     /// What each sample cost, in the order asked.
     #[serde(default)]
     pub samples: Vec<Usage>,
+    /// Of its output, the reasoning and the answer.
+    #[serde(default)]
+    pub reasoning: Reasoning,
 }
 
 /// Something a plugin shows.

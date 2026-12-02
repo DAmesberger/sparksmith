@@ -219,6 +219,9 @@ impl Driver<'_> {
             }
         };
         self.tally.usage.add(&reply.usage);
+        let (reasoning, answer) = crate::usage::chars_of(&reply.content);
+        self.tally.reasoning_chars = self.tally.reasoning_chars.saturating_add(reasoning);
+        self.tally.answer_chars = self.tally.answer_chars.saturating_add(answer);
         self.tally.usage_estimated |= reply.usage_estimated;
         (self.events)(Event::Response {
             n,

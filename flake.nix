@@ -66,6 +66,9 @@
             (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             pkgs.git
             pkgs.sccache
+            # A tool, not a dependency: the dev board's authoring and rebase
+            # scripts (examples/esp32-s31-devboard/regenerate.sh --rebase).
+            pkgs.python3
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ];
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (

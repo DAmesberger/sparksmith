@@ -230,6 +230,10 @@ pub struct CaseScore {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub seconds: u32,
+    /// Of its output, the reasoning and the answer (reasoning tokens when
+    /// the server reports them, characters of each always).
+    #[serde(default)]
+    pub reasoning: super::drive::Reasoning,
 }
 
 /// Score a run on `case` from what it left: its ledger against the
@@ -307,6 +311,7 @@ pub fn score(
         requests: measured.totals.requests,
         input_tokens: measured.totals.input_tokens,
         output_tokens: measured.totals.output_tokens,
+        reasoning: measured.reasoning,
         seconds: outcome
             .facts
             .elapsed_seconds
@@ -584,7 +589,7 @@ pub fn table(cases: &[CaseScore]) -> String {
             .collect();
         wrong.extend(case.missing.iter().map(|m| format!("no decision for {m}")));
         out.push_str(&format!(
-            "{:<5} {:<24} {:<8} {:>3} requests  {}\n",
+            "{:<5} {:<24} {:<8} {:>3} requests  {:>7} reasoning / {:>6} answer chars  {}\n",
             match case.split {
                 Split::Train => "train",
                 Split::Dev => "dev",
@@ -597,6 +602,8 @@ pub fn table(cases: &[CaseScore]) -> String {
                 (false, ended) => ended,
             },
             case.requests,
+            case.reasoning.chars,
+            case.reasoning.answer_chars,
             wrong.join("; ")
         ));
     }
