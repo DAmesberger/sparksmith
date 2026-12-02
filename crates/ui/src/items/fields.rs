@@ -78,6 +78,23 @@ fn control(ui: &mut Ui, draw: &mut Draw<'_, '_>, column: &Column, key: &str, hel
                 }
             }
         }
+        // Its host, a link the person opens in their own browser.
+        ValueKind::Link => {
+            match held.as_str().and_then(|url| super::table::link_host(url).map(|host| (url, host))) {
+                Some((url, host)) => {
+                    let name = format!("{}: {host}", column.title);
+                    let response = ui.link(host);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &name));
+                    if response.on_hover_text(url).clicked() {
+                        draw.host.open_link(url);
+                    }
+                }
+                None => {
+                    crate::chat_cards::line(ui, &shown(held));
+                }
+            }
+            None
+        }
         // Shown, never edited.
         ValueKind::State | ValueKind::Evidence | ValueKind::Object => {
             crate::chat_cards::line(ui, &shown(held));
@@ -108,7 +125,7 @@ pub(super) fn checked(column: &Column, text: &str) -> Result<Value, String> {
         ValueKind::Text if text.is_empty() => Err(format!("{}: give some text", column.title)),
         ValueKind::Text if text.len() > MAX_TEXT => Err(format!("{}: at most {MAX_TEXT} bytes", column.title)),
         ValueKind::Text => Ok(Value::String(text.to_owned())),
-        ValueKind::State | ValueKind::Evidence | ValueKind::Object => Err(format!("{} is not edited", column.title)),
+        ValueKind::State | ValueKind::Evidence | ValueKind::Object | ValueKind::Link => Err(format!("{} is not edited", column.title)),
     }
 }
 

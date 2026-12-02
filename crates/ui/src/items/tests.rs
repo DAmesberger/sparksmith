@@ -141,3 +141,74 @@ fn an_image_shows_the_hosts_picture_by_handle_or_page() -> Fallible {
     assert!(texts.iter().any(|t| t == "The picture is not shown here"), "{texts:?}");
     Ok(())
 }
+
+/// A host that records the links it was asked to open.
+#[derive(Default)]
+struct Browser(std::cell::RefCell<Vec<String>>);
+
+impl Host for Browser {
+    fn open_link(&self, url: &str) -> bool {
+        self.0.borrow_mut().push(url.to_owned());
+        true
+    }
+}
+
+/// `link`: an `http(s)` address shows as its host and is a link AccessKit
+/// names by its column and host; the person's click opens it through the
+/// host, and nothing opens it before. Anything else shows as its text and
+/// is no link.
+#[test]
+fn a_link_cell_shows_its_host_and_opens_only_on_the_persons_click() -> Fallible {
+    let layout = layout(json!([{"part": "table", "id": "sheets", "at": "/rows", "key": "part", "columns": [
+        {"id": "part", "title": "Part", "kind": "text"},
+        {"id": "sheet", "title": "Datasheet", "kind": "link"}]}]))?;
+    let data = json!({"rows": [
+        {"part": "EXR-6", "sheet": "https://docs.example.com:443/exr6.pdf?rev=2"},
+        {"part": "EXR-7", "sheet": "ftp://files.example.com/exr7.pdf"}]});
+    let ctx = egui::Context::default();
+    crate::fonts::setup_bundled_fonts(&ctx);
+    ctx.enable_accesskit();
+    let host = Browser::default();
+    let item = Item { id: egui::Id::unique("links"), layout: &layout, data: &data, waits: Waits::Once, closed: None, large: false, active: false };
+    let mut state = ItemState::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        let input =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 600.0))), events, ..Default::default() };
+        crate::test_frame::run(&ctx, input, |ui| {
+            show(ui, &item, &host, &mut state);
+        })
+    };
+    frame(Vec::new());
+    let out = frame(Vec::new());
+    let nodes: Vec<(egui::accesskit::Role, String, Option<egui::accesskit::Rect>)> = out
+        .platform_output
+        .accesskit_update
+        .map(|u| u.nodes.iter().map(|(_, n)| (n.role(), n.label().unwrap_or_default().to_owned(), n.bounds())).collect())
+        .unwrap_or_default();
+    let links: Vec<&(egui::accesskit::Role, String, Option<egui::accesskit::Rect>)> =
+        nodes.iter().filter(|(role, ..)| *role == egui::accesskit::Role::Link).collect();
+    assert_eq!(links.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>(), ["Datasheet: docs.example.com"], "{nodes:?}");
+    assert!(
+        nodes.iter().any(|(role, name, _)| *role == egui::accesskit::Role::Row && name.contains("Datasheet: ftp://files.example.com/exr7.pdf")),
+        "the other address is its text: {nodes:?}"
+    );
+    assert!(host.0.borrow().is_empty(), "nothing opens before the click");
+    let bounds = links[0].2.ok_or("the link has no bounds")?;
+    let at = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    frame(vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        frame(vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+    }
+    assert_eq!(*host.0.borrow(), ["https://docs.example.com:443/exr6.pdf?rev=2"]);
+    Ok(())
+}
+
+#[test]
+fn a_links_host_is_read_from_http_addresses_only() {
+    assert_eq!(table::link_host("https://user@docs.example.com:8443/a?b#c"), Some("docs.example.com"));
+    assert_eq!(table::link_host("http://example.com"), Some("example.com"));
+    assert_eq!(table::link_host("ftp://example.com/a"), None);
+    assert_eq!(table::link_host("https://"), None);
+    assert_eq!(table::link_host("https://exa mple.com/"), None);
+    assert_eq!(table::link_host("javascript:alert(1)"), None);
+}

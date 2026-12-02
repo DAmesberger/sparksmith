@@ -112,6 +112,10 @@ pub enum ValueKind {
     /// The id of an object of the design; choosing it selects it in the
     /// editor. Never editable.
     Object,
+    /// An `http` or `https` address, shown as its host. The person's click
+    /// opens it in their own browser; the app never fetches it. Never
+    /// editable.
+    Link,
 }
 
 /// A column of a table, or a field of a form.
@@ -560,10 +564,12 @@ fn check_columns(out: &mut Vec<Problem>, at: &str, columns: &[Column]) {
                     "a choice needs two options or more",
                 ));
             }
-            ValueKind::State | ValueKind::Evidence | ValueKind::Object if column.editable => {
+            ValueKind::State | ValueKind::Evidence | ValueKind::Object | ValueKind::Link
+                if column.editable =>
+            {
                 out.push(problem(
                     format!("{at}/editable"),
-                    "a state, a piece of evidence or an object is not edited",
+                    "a state, a piece of evidence, an object or a link is not edited",
                 ));
             }
             ValueKind::Text
@@ -572,6 +578,7 @@ fn check_columns(out: &mut Vec<Problem>, at: &str, columns: &[Column]) {
             | ValueKind::State
             | ValueKind::Evidence
             | ValueKind::Object
+            | ValueKind::Link
                 if !column.options.is_empty() =>
             {
                 out.push(problem(
@@ -1032,6 +1039,11 @@ mod tests {
             (
                 json!(["parts", 0, "columns", 4, "editable", true]),
                 "/parts/0/columns/4/editable",
+            ),
+            // A link is never edited.
+            (
+                json!(["parts", 0, "columns", 3, {"id": "source", "title": "Source", "kind": "link", "editable": true}]),
+                "/parts/0/columns/3/editable",
             ),
             (
                 json!(["parts", 0, "columns", 2, "options", ["input"]]),

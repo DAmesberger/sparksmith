@@ -203,6 +203,12 @@ impl AppItemsHost<'_> {
 }
 
 impl Host for AppItemsHost<'_> {
+    /// A link cell the person clicked: their own browser, through the
+    /// app's one open-in-browser path (`http(s)` only, never waited on).
+    fn open_link(&self, url: &str) -> bool {
+        crate::online_library::open_in_browser(url)
+    }
+
     fn canvas(
         &self,
         painter: &Painter,
