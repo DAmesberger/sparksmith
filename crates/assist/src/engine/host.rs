@@ -404,6 +404,9 @@ impl AppHost<'_> {
                     first_estimate: estimate,
                     document_tokens: 0,
                     max_requests,
+                    // Without tools a step has one request; a refused
+                    // answer gets one more, to send it corrected.
+                    retry_refused_answer: u32::from(ask.tools.is_empty()),
                 },
             );
             self.document_facts = std::mem::take(&mut context.facts);
@@ -424,7 +427,20 @@ impl AppHost<'_> {
                         Some(reply) => format!(
                             "The model gave no answer that fits. Its last call was answered: {reply}"
                         ),
-                        None => format!("The model gave no answer that fits ({stop})."),
+                        // Stopped at the output limit: that, not the
+                        // request count it then reached, is the cause.
+                        None => match self.facts.request_log.last() {
+                            Some(last)
+                                if self.tally.requests > before.0
+                                    && last.stop_reason == "cut_off" =>
+                            {
+                                format!(
+                                "The answer was cut off at the output limit ({} tokens) before it called assist.step_result, while still deliberating: decide sooner, and leave out what would need long deliberation.",
+                                last.output_tokens
+                            )
+                            }
+                            _ => format!("The model gave no answer that fits ({stop})."),
+                        },
                     },
                 )),
             }

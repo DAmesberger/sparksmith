@@ -655,10 +655,10 @@ fn a_step_answer_is_checked_against_its_output() -> Fallible {
     assert_eq!(
         text,
         [
-            "/generator: give text",
-            "/pages: missing",
-            "/why: missing",
-            "/colour: not a field of this answer; its fields: generator, pages, params, preset, why",
+            "/generator: give `generator` as text",
+            "/pages: add the field `pages`: it is required",
+            "/why: add the field `why`: it is required",
+            "/colour: remove the field `colour`: this answer has only the fields generator, pages, params, preset, why, and nothing else",
         ]
     );
     Ok(())

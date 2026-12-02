@@ -533,6 +533,7 @@ pub fn run(
         first_estimate: estimate,
         document_tokens: prepared.tokens,
         max_requests: config.budget.max_requests,
+        retry_refused_answer: 0,
     };
     let (stop, finished) = converse(
         &mut Driver {
@@ -576,6 +577,10 @@ pub(crate) struct Conversation<'a> {
     pub(crate) document_tokens: u64,
     /// The conversation stops once the tally reaches this many requests.
     pub(crate) max_requests: Option<u32>,
+    /// Requests allowed past `max_requests`, one each time the answering
+    /// call (`assist.step_result`) was refused, so the model reads the
+    /// refusal and sends the call again corrected.
+    pub(crate) retry_refused_answer: u32,
 }
 
 /// What drives conversations, shared by a workflow's model steps: the
@@ -611,8 +616,9 @@ pub(crate) fn converse(
         first_estimate,
         document_tokens,
         max_requests,
+        mut retry_refused_answer,
     } = conversation;
-    let request_budget = Budget {
+    let mut request_budget = Budget {
         max_requests,
         ..*budget
     };
@@ -633,7 +639,15 @@ pub(crate) fn converse(
     // succeeded, to notice a model repeating one.
     let mut refused: HashMap<(String, String), u32> = HashMap::new();
     let mut repeated: Option<String> = None;
+    // The last round's answering call was refused for its form.
+    let mut answer_refused = false;
     let stop = loop {
+        if answer_refused && retry_refused_answer > 0 {
+            retry_refused_answer -= 1;
+            request_budget.max_requests =
+                request_budget.max_requests.map(|max| max.saturating_add(1));
+        }
+        answer_refused = false;
         let tally = &mut *driver.tally;
         let facts = &mut *driver.facts;
         let allowance = match (crate::request::Driver {
@@ -881,6 +895,9 @@ pub(crate) fn converse(
                 continue;
             }
             harness.surface_view.apply(&name, &mut input);
+            let answering = finish == Finish::StepResult
+                && name == verbs::QUERY
+                && input["name"] == "assist.step_result";
             events(row(CallState::Running {
                 input: input.clone(),
             }));
@@ -935,6 +952,7 @@ pub(crate) fn converse(
                     step,
                     images,
                 } => {
+                    answer_refused |= answering;
                     if !error {
                         // Something may have changed (a preview refused, the
                         // document edited, the same preview fine): only

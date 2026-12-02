@@ -1612,25 +1612,30 @@ impl Output {
         let Some(map) = value.as_object() else {
             return Err(vec![problem("", "the answer is an object of named fields")]);
         };
+        // Each problem says exactly what to change, so one corrected call
+        // is enough.
+        let known: Vec<&str> = self.fields.keys().map(String::as_str).collect();
         let mut out = Vec::new();
         for (name, field) in &self.fields {
             match map.get(name) {
                 None | Some(Value::Null) if field.optional => {}
-                None | Some(Value::Null) => out.push(problem(format!("/{name}"), "missing")),
+                None | Some(Value::Null) => out.push(problem(
+                    format!("/{name}"),
+                    format!("add the field `{name}`: it is required"),
+                )),
                 Some(v) if !field.ty.admits(v) => out.push(problem(
                     format!("/{name}"),
-                    format!("give {}", field.ty.name()),
+                    format!("give `{name}` as {}", field.ty.name()),
                 )),
                 Some(_) => {}
             }
         }
         for name in map.keys() {
             if !self.fields.contains_key(name) {
-                let known: Vec<&str> = self.fields.keys().map(String::as_str).collect();
                 out.push(problem(
                     format!("/{name}"),
                     format!(
-                        "not a field of this answer; its fields: {}",
+                        "remove the field `{name}`: this answer has only the fields {}, and nothing else",
                         known.join(", ")
                     ),
                 ));
