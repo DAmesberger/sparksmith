@@ -5,6 +5,7 @@
     {"part": "stack", "parts": [
       {"part": "each", "at": "/pins", "parts": [
         {"part": "text", "at": "/heading", "style": "heading"},
+        {"part": "text", "at": "/check", "style": "note"},
         {"part": "options", "id": "default", "at": "/options"}]}]},
     {"part": "excerpt", "at": "/source"}]}],
  "actions": [{"id": "leave", "title": "Leave the defaults open"},

@@ -295,36 +295,53 @@ fn the_person_sets_the_defaults_the_model_could_not() -> Fallible {
 }
 
 /// The person's choice is held like the model's: a choice that still
-/// breaks the part's rules is not written, and is not sent back to the
-/// model; the pins stay open with the preview's words.
+/// breaks the part's rules is not written and not sent to the model. The
+/// same item shows again with the engine's words beside the pins it
+/// refused, and the person's next, valid choice is written as theirs.
 #[test]
-fn a_persons_default_that_breaks_a_rule_is_not_written() -> Fallible {
+fn a_persons_refused_default_shows_the_item_again_and_the_next_is_written() -> Fallible {
     let ran = sck_run(Chooser {
-        acts: vec!["apply"],
-        values: vec![json!({"chosen": {"default/0": ["SCK"], "default/1": ["SCK"]}})],
+        acts: vec!["apply", "apply"],
+        values: vec![
+            json!({"chosen": {"default/0": ["SCK"], "default/1": ["SCK"]}}),
+            json!({"chosen": {"default/0": ["EN"]}}),
+        ],
         ..Chooser::default()
     })?;
-    assert_eq!(
-        ran.person
-            .items
-            .iter()
-            .filter(|(l, _)| l == "defaults")
-            .count(),
-        1,
-        "the person is asked once"
-    );
-    let decision = ran
-        .outcome
-        .ledger
-        .get("pin/3/default")
-        .ok_or("no decision")?;
-    assert_eq!(decision.status, Status::Open, "{decision:?}");
+    let shown: Vec<&Value> = ran
+        .person
+        .items
+        .iter()
+        .filter(|(layout, _)| layout == "defaults")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(shown.len(), 2, "shown, then again\n{}", ran.record);
+    let again = shown[1];
     assert!(
-        decision
-            .question
-            .contains("Not written: With these defaults the part breaks its own rules"),
-        "{}",
-        decision.question
+        again["summary"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("The engine refuses these choices:")),
+        "{again}"
     );
+    for pin in 0..2 {
+        assert!(
+            again["pins"][pin]["check"]
+                .as_str()
+                .is_some_and(|s| s.contains("breaks its own rules")),
+            "pin {pin}: the engine's words beside it\n{again}"
+        );
+    }
+    assert_eq!(shown[0]["pins"][0]["check"], "", "nothing refused at first");
+    // The second choice: EN on pin 3, SCK still on pin 6.
+    for (pin, value) in [("3", "EN"), ("6", "SCK")] {
+        let id = format!("pin/{pin}/default");
+        let ((got, by), status) =
+            answered(&ran, &id).map_err(|e| format!("{e}\n{}", ran.record))?;
+        assert_eq!(
+            (got.as_str(), by.as_str(), status),
+            (value, "person", Status::Settled),
+            "pin {pin}"
+        );
+    }
     Ok(())
 }

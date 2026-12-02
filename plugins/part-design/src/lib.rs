@@ -2416,10 +2416,6 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
-            if entry.what == "mode-ask" {
-                let requests = modes::answered(&mut state, &action, &values, limit);
-                return Ok((state, requests));
-            }
             if entry.what == "pin-check" {
                 let requests = pins::answered(&mut state, &action, &values);
                 return Ok((state, requests));
@@ -2487,6 +2483,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             if id != 0 && id == state.values_item =>
         {
             let requests = values::input(&mut state, &action, &values);
+            (state, requests)
+        }
+        (Some(mut state), Event::Input { id, action, values })
+            if id != 0 && id == state.modes.item =>
+        {
+            let requests = modes::input(&mut state, &action, &values, limit);
             (state, requests)
         }
         (
