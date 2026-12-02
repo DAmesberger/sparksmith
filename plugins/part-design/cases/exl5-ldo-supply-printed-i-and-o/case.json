@@ -1,0 +1,52 @@
+{
+  "id": "exl5-ldo-supply-printed-i-and-o",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exl5.pdf"
+    ],
+    "part": "Exemplar EXL-5DBVR"
+  },
+  "truth": [
+    {
+      "decision": "part/known",
+      "value": "no",
+      "source": "no library has it (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pages",
+      "value": "{\"document\":\"exl5.pdf\",\"drawing\":2,\"land_pattern\":0,\"ordering\":3,\"pin_table\":1}",
+      "source": "the three pages (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/code",
+      "value": "SOT-23-5",
+      "source": "page 2, the drawing's heading (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/generator",
+      "value": "tabbed/tabbed-sot-23-5",
+      "source": "five leads on a 0.95 mm pitch, page 2 (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pin/1/function/IN/direction",
+      "value": "power_input",
+      "source": "page 1: IN, printed I, is the input supply (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pin/2/function/GND/direction",
+      "value": "power_input",
+      "source": "page 1: ground (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pin/3/function/EN/direction",
+      "value": "input",
+      "source": "page 1, the pin table's type column (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pin/5/function/OUT/direction",
+      "value": "power_output",
+      "source": "page 1: OUT, printed O, is the regulated output (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}

@@ -935,6 +935,12 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // the function's own type catches SPI2 read as inputs.
             // A GPIO printed I/O/T given as an input and an output: one
             // bidirectional function.
+            // A regulator's supply printed I and output printed O: the
+            // first pin table is accepted as it is (one pin-table request);
+            // the two more are the vote on GND, printed with no type.
+            "exl5-ldo-supply-printed-i-and-o: partial generator requests=8 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
             "exm6-gpio-split-in-two: partial generator requests=7 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 2/0/0/0",
@@ -1022,7 +1028,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // for each made-up case, whose first table is refused; and two for
     // its marking: the page, which no heading names, and the lines (one,
     // the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 81);
+    assert_eq!(backend.wire.posts.len(), 89);
     Ok(())
 }
 
@@ -1389,7 +1395,7 @@ fn a_direction_against_the_printed_type_goes_back_with_the_type() -> Fallible {
     assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
     let told = &ran.pins_sent[1];
     assert!(
-        told.contains("Pin 3 (EN) is printed as type I, which allows input or passive"),
+        told.contains("Pin 3 (EN) is printed as type I, which allows input or power_input or passive"),
         "{told}"
     );
     assert_eq!(result["pins"], "applied", "{result}");
@@ -1521,6 +1527,40 @@ fn two_pins_on_one_tx_are_caught_by_the_preview() -> Fallible {
         "{told}"
     );
     assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// A regulator's table as TI prints it: the supply IN typed I, the
+/// output OUT typed O. A printed type gives the direction, not whether
+/// the pin is power or signal.
+const LDO_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN I 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I";
+
+/// The live TLV757P run's first answer, right but refused when `I`
+/// allowed only input or passive: IN as power_input on an `I` pin is
+/// settled by the map, with no second pin-table request.
+#[test]
+fn a_supply_pin_printed_i_is_a_power_input() -> Fallible {
+    let ldo = pins_with("p1", |rows| rows[0] = row("1", "IN", "I", Some("power_input")));
+    let ran = pins_run_on(LDO_TABLE, vec![ldo])?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 1, "{}", ran.record);
+    for (key, value) in [
+        ("pin/1/function/IN/direction", "power_input"),
+        ("pin/5/function/OUT/direction", "power_output"),
+    ] {
+        let decision = ran.outcome.ledger.get(key).ok_or(key)?;
+        let answer = decision.answer.as_ref().ok_or(key)?;
+        assert_eq!(answer.value, value, "{key}");
+        assert_eq!(answer.by, "model", "{key}");
+        assert!(
+            answer
+                .verified
+                .iter()
+                .any(|v| v.by == "type-direction" && v.ok),
+            "{key}: {decision:?}"
+        );
+    }
     Ok(())
 }
 
@@ -1943,6 +1983,11 @@ fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() ->
         .filter_map(|c| c["value"].as_str())
         .collect();
     assert_eq!(choices, ["preset", "edit", "unmade"]);
+    let question = card["question"].as_str().unwrap_or_default();
+    assert!(
+        question.starts_with("The generator tabbed refuses the values"),
+        "{question}"
+    );
     assert!(
         card["candidates"][0]["evidence"]
             .as_array()
@@ -1967,6 +2012,52 @@ fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() ->
     lineages.dedup();
     assert_eq!(lineages.len(), 1, "one part, published with its pins");
     assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// Values not in the answer's form: the request's schema refuses them
+/// before any generator sees them.
+fn off_form_values(id: &str) -> Value {
+    says(
+        id,
+        "package-values",
+        json!({"package": "SOT-23-6", "pitch_mm": 0.95, "count": 6}),
+    )
+}
+
+/// The live TLV757P run: the generator refused once, then the model's
+/// answers no longer fit the request. The card says what last went wrong,
+/// the model's answers, and not that the generator refuses.
+#[test]
+fn values_the_model_never_gives_in_form_are_not_called_the_generators_refusal() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            refused_values("a3"),
+            off_form_values("a4"),
+            off_form_values("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_ne!(outcome, Outcome::Failed, "{result}\n{}", ran.record);
+    let card = decided(&ran, "package/values")?;
+    let question = card["question"].as_str().unwrap_or_default();
+    assert!(
+        question.starts_with(
+            "The model gave no values for Exemplar EXR-6DBVR that fit the request, \
+             so the generator tabbed never saw any."
+        ),
+        "{question}"
+    );
+    assert!(!question.contains("refuses"), "{question}");
+    let evidence = &card["candidates"][0]["evidence"][0];
+    assert_eq!(evidence["reference"], "package-values", "{card}");
     Ok(())
 }
 

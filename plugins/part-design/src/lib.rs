@@ -360,6 +360,10 @@ pub struct State {
     /// refused those read off the drawing.
     #[serde(default)]
     pub preset_only: bool,
+    /// Who refused the values last: the generator (true), or the model,
+    /// whose answers never fit the request (false).
+    #[serde(default)]
+    pub values_by_generator: bool,
     /// The values the person gives, by parameter, in nanometres.
     #[serde(default)]
     pub person_params: BTreeMap<String, i64>,
@@ -1292,7 +1296,11 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     };
     let refusal = Evidence {
         source: Source::Check,
-        reference: "library.generate_part".into(),
+        reference: if state.values_by_generator {
+            "library.generate_part".into()
+        } else {
+            "package-values".into()
+        },
         page: 0,
         location: state.generator.clone(),
         quote: pins::cut(state.note.clone()),
@@ -1301,8 +1309,9 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
         id: "package/values".into(),
         kind: KIND_VALUES.into(),
         question: pins::cut(format!(
-            "The generator {} refuses the values read off the drawing of {}. Make the package with the preset {}'s own values, or leave it unmade?",
-            state.generator, state.part, state.preset
+            "{} Make the package with the preset {}'s own values, give the values yourself, or leave it unmade?",
+            values_trouble(state),
+            state.preset
         )),
         candidates: vec![
             Candidate {
@@ -1329,6 +1338,23 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     }
 }
 
+/// What went wrong with the values, in words that say who: the generator
+/// refused the values read off the drawing, or the model never gave values
+/// that fit the request (cut off, or not in the answer's form).
+fn values_trouble(state: &State) -> String {
+    if state.values_by_generator {
+        format!(
+            "The generator {} refuses the values read off the drawing of {}.",
+            state.generator, state.part
+        )
+    } else {
+        format!(
+            "The model gave no values for {} that fit the request, so the generator {} never saw any.",
+            state.part, state.generator
+        )
+    }
+}
+
 /// The package left unmade, as the person chose: their decision recorded,
 /// the values item closed, the run cancelled with why.
 fn unmade(state: &mut State) -> Vec<Request> {
@@ -1344,8 +1370,10 @@ fn unmade(state: &mut State) -> Vec<Request> {
         Status::Settled,
     );
     let summary = pins::cut(format!(
-        "{}: the package was left unmade; the generator refused the values read off the drawing: {}",
-        state.part, state.note
+        "{}: the package was left unmade. {} {}",
+        state.part,
+        values_trouble(state),
+        state.note
     ));
     let mut requests = close_values(state);
     requests.push(Request::Record {
@@ -1430,6 +1458,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 unchecked: Vec::new(),
                 printed: BTreeMap::new(),
                 preset_only: false,
+                values_by_generator: false,
                 person_params: BTreeMap::new(),
                 values_item: 0,
                 values_check: String::new(),
@@ -1847,6 +1876,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 ("make", Some(refusal)) => {
                     // The generator's own words go back to the model.
+                    state.values_by_generator = true;
                     values_refused(
                         &mut state,
                         format!("The generator refused these values: {}", refusal.message),
@@ -2559,7 +2589,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             state.values = handle.clone();
                             ask(&mut state, "params", Phase::Making)
                         }
-                        None => values_refused(&mut state, said),
+                        None => {
+                            state.values_by_generator = false;
+                            values_refused(&mut state, said)
+                        }
                     }
                 }
                 _ => Vec::new(),

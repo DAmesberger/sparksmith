@@ -2,6 +2,7 @@
   "codes": {
     "I": [
       "input",
+      "power_input",
       "passive"
     ],
     "AI": [
@@ -68,6 +69,7 @@
   "functions": {
     "I": [
       "input",
+      "power_input",
       "passive"
     ],
     "I0": [
