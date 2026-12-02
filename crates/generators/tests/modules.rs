@@ -182,6 +182,7 @@ fn module_outputs_match_the_native_build() -> TestResult {
 /// generator under the default limits.
 const PROBE_LIMITS: Limits = Limits {
     module_bytes: 16 * 1024 * 1024,
+    step_module_bytes: 16 * 1024 * 1024,
     fuel: 200_000_000_000,
     memory_bytes: 512 * 1024 * 1024,
     table_elements: 100_000,

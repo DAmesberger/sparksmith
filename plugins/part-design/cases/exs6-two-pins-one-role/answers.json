@@ -229,6 +229,18 @@
     }
   },
   {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
+  },
+  {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
+  },
+  {
     "step": "marking-page",
     "result": {
       "document": "exr6.pdf",

@@ -59,12 +59,20 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
     let End::Ended(ended) = &ran.outcome.end else {
         return Err("the run did not end".into());
     };
+    // The run's sentence, and the publishing in its stage's line.
+    assert_eq!(ended.summary, "Made and published Exemplar EXR-6DBVR.");
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert_eq!(publish["status"], "done", "{card}");
     assert!(
-        ended
-            .summary
-            .starts_with("Published as EXR-6DBVR by Exemplar"),
-        "{}",
-        ended.summary
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("Published as EXR-6DBVR by Exemplar")),
+        "{card}"
     );
     // The part number is the one the ordering table prints; the maker
     // is not printed on the pages read, so it is the person's, unverified.

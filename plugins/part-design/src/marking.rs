@@ -19,8 +19,8 @@
 //!    words, then to the person; refused on the person's go, the part
 //!    stays unmarked.
 use crate::{
-    Phase, State, answer, ask, decision, end, json, names, open, part_number, result, text_map,
-    verified, written,
+    Phase, State, answer, ask, decision, json, names, open, part_number, text_map, verified,
+    written,
 };
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -29,8 +29,7 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Confidence, Decision, Evidence, Outcome, PLACE_CHAT, Refusal, Request, Source, Status, Waits,
-    limits,
+    Confidence, Decision, Evidence, PLACE_CHAT, Refusal, Request, Source, Status, Waits, limits,
 };
 
 /// The decision kind, as the manifest declares it.
@@ -89,8 +88,6 @@ pub struct Marking {
     pub ask: bool,
     /// Why the last answer was refused, for the next request.
     pub note: String,
-    /// What the run says of the part before the marking.
-    pub summary: String,
     /// The pages whose heading names the marking, as the outlines come.
     pub headings: Vec<Heading>,
     /// The marking's page, and how it was found (`rule:heading` or
@@ -185,11 +182,9 @@ pub fn artwork(files: &[HeldFile], licence: &str) -> Result<Option<Artwork>, Str
     }))
 }
 
-/// The marking step, once the pins have their outcome: `summary` is what
-/// the run says so far.
-pub fn start(state: &mut State, summary: String) -> Vec<Request> {
+/// The marking stage, from [`crate::next`].
+pub fn start(state: &mut State) -> Vec<Request> {
     let marking = &mut state.marking;
-    marking.summary = summary;
     marking.attempt = 1;
     marking.note.clear();
     marking.headings.clear();
@@ -1016,15 +1011,14 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     } else {
         format!("It is not marked: {why}")
     };
-    let summary = crate::pins::cut(format!("{} {said}", state.marking.summary));
-    // A part whose pins are applied goes on to be published.
-    if state.pins == "applied" {
-        state.made_summary = summary;
-        return crate::publish::start(state);
-    }
-    let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
-    end(state, Phase::Done, Outcome::Partial, summary, result)
+    let status = if status == "marked" {
+        crate::STATUS_DONE
+    } else {
+        crate::STATUS_OPEN
+    };
+    crate::report(state, crate::Stage::Marking.name(), status, &said);
+    state.open.clear();
+    crate::next(state, Some(crate::Stage::Marking))
 }
 
 #[cfg(test)]

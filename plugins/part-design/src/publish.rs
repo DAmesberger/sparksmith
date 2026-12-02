@@ -388,7 +388,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 json(&Report {
                     ledger: Ledger { handle: LEDGER },
                     part: &state.mpn,
-                    summary: &state.made_summary,
+                    summary: &stages_text(state),
                 }),
                 &[],
                 false,
@@ -449,13 +449,26 @@ pub fn start(state: &mut State) -> Vec<Request> {
     ask(state, "pub-read", Phase::PartNumber)
 }
 
+/// Each stage's outcome as one line, what the review report says the run
+/// came to.
+fn stages_text(state: &State) -> String {
+    state
+        .stages
+        .iter()
+        .map(|s| format!("{} {}: {}", s.stage, s.status, s.reason))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// End with the part made and not published, saying why.
 fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
-    let summary = crate::pins::cut(format!(
-        "Not published: {}. {}",
-        why.trim_end_matches('.'),
-        state.made_summary
-    ));
+    crate::report(
+        state,
+        crate::Stage::Publish.name(),
+        crate::STATUS_OPEN,
+        &format!("Not published: {}.", why.trim_end_matches('.')),
+    );
+    let summary = crate::summary_line(state, Outcome::Partial);
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
@@ -660,10 +673,17 @@ pub fn replied(
             }
         }
         "pub-publish" => {
-            let summary = crate::pins::cut(format!(
-                "Published as {} by {}; a later run finds it. {}",
-                state.mpn, state.manufacturer, state.made_summary
-            ));
+            let published = format!(
+                "Published as {} by {}; a later run finds it.",
+                state.mpn, state.manufacturer
+            );
+            crate::report(
+                state,
+                crate::Stage::Publish.name(),
+                crate::STATUS_DONE,
+                &published,
+            );
+            let summary = crate::summary_line(state, Outcome::Made);
             let (generator, preset) = (state.generator.clone(), state.preset.clone());
             let result = result(state, "generator", &generator, &preset);
             end(state, Phase::Done, Outcome::Made, summary, result)

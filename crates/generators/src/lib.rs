@@ -41,8 +41,13 @@ pub use sparksmith_generator_abi as abi;
 /// measurements of the chip generator (`generators/README.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Largest module accepted.
+    /// Largest generator module: one function (a part from parameters),
+    /// and the bound every module that offers `generate-part` is held to.
     pub module_bytes: usize,
+    /// Largest module that declares the `step` capability: a whole harness
+    /// (its steps, verifiers and loops), held to this bound instead
+    /// (`docs/generator-plugins.md`, "Module size").
+    pub step_module_bytes: usize,
     /// Fuel per call (`describe` or `generate`, instantiation included).
     pub fuel: u64,
     /// Largest linear memory, initial size included.
@@ -67,6 +72,7 @@ impl Limits {
     /// natively.
     pub const DEFAULT: Self = Self {
         module_bytes: 1024 * 1024,
+        step_module_bytes: 4 * 1024 * 1024,
         fuel: 500_000_000,
         memory_bytes: 32 * 1024 * 1024,
         table_elements: 10_000,
@@ -108,6 +114,8 @@ pub struct Loaded<'r> {
     /// Whether it imports any host function (then its description must
     /// offer a capability of an effect other than `none`).
     imports: bool,
+    /// Its size in bytes: what it declares decides the bound it is held to.
+    bytes: usize,
 }
 
 /// The raw reply of a `generate` call: its status byte and body, before
@@ -130,7 +138,20 @@ fn check_module_size(bytes: usize, limit: usize) -> Result<(), Failure> {
         return Err(fail(
             "generator.too_large",
             format!(
-                "The generator module is {bytes} bytes, more than the {limit} allowed. It was not run."
+                "The generator module is {bytes} bytes, more than the {limit} a generator may be. It was not run."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A module that declares the `step` capability is held to the step bound.
+fn check_step_module_size(bytes: usize, limit: usize) -> Result<(), Failure> {
+    if bytes > limit {
+        return Err(fail(
+            "generator.too_large",
+            format!(
+                "The step plugin module is {bytes} bytes, more than the {limit} a step plugin may be. It was not run."
             ),
         ));
     }
@@ -182,9 +203,16 @@ impl WasmiRuntime {
         self.limits
     }
 
-    /// Check and compile `bytes`.
+    /// Check and compile `bytes`. Before parsing it is held to the larger
+    /// bound, the step plugin's; what it declares holds it to its own when
+    /// it is described: a generator to [`Limits::module_bytes`], a step
+    /// plugin to [`Limits::step_module_bytes`].
     pub fn load(&self, bytes: &[u8]) -> Result<Loaded<'_>, Failure> {
-        check_module_size(bytes.len(), self.limits.module_bytes)?;
+        if self.limits.step_module_bytes >= self.limits.module_bytes {
+            check_step_module_size(bytes.len(), self.limits.step_module_bytes)?;
+        } else {
+            check_module_size(bytes.len(), self.limits.module_bytes)?;
+        }
         let module = Module::new(&self.engine, bytes).map_err(|e| {
             let detail = e.to_string();
             // wasmparser (pinned) words a float instruction as
@@ -275,6 +303,7 @@ impl WasmiRuntime {
             runtime: self,
             module,
             imports,
+            bytes: bytes.len(),
         })
     }
 }
@@ -526,8 +555,10 @@ impl Loaded<'_> {
         Ok(call)
     }
 
-    /// The module's description, decoded and checked.
+    /// The module's description, decoded and checked: a generator's, held
+    /// to the generator bound.
     pub fn describe(&self) -> Result<Description, Failure> {
+        check_module_size(self.bytes, self.runtime.limits.module_bytes)?;
         let limit = self.runtime.limits.description_bytes;
         let bytes = self.describe_raw()?;
         let description: Description =
@@ -616,6 +647,7 @@ impl Loaded<'_> {
     /// Run `request` (the `generate-part` capability, effect `none`) and
     /// return the validated result.
     pub fn generate(&self, request: &Request) -> Result<Generated, Failure> {
+        check_module_size(self.bytes, self.runtime.limits.module_bytes)?;
         if self.imports {
             // Checks that a plugin with imports offers some other effect.
             self.describe()?;
@@ -679,6 +711,7 @@ impl Loaded<'_> {
     /// ([`validate::harness_description`]). Such a plugin is of effect
     /// `none` and imports nothing.
     pub fn describe_harness(&self) -> Result<Description, Failure> {
+        check_step_module_size(self.bytes, self.runtime.limits.step_module_bytes)?;
         let limit = self.runtime.limits.description_bytes;
         let bytes = self.describe_raw()?;
         let description: Description =
@@ -718,6 +751,7 @@ impl Loaded<'_> {
     /// version of the step wire would write it: what [`Self::step`] does
     /// after writing its event.
     pub fn step_text(&self, state: &str, event: &str) -> Result<Stepped, Failure> {
+        check_step_module_size(self.bytes, self.runtime.limits.step_module_bytes)?;
         use sparksmith_generator_abi::step;
         let mut params = v1::Params::new();
         params.insert(step::PARAM_STATE.into(), v1::ParamValue::Text(state.into()));
@@ -810,6 +844,8 @@ impl Loaded<'_> {
 
 impl GeneratorRuntime for WasmiRuntime {
     fn describe(&self, module: &[u8]) -> Result<Description, Failure> {
+        // A generator is held to its bound before it is parsed.
+        check_module_size(module.len(), self.limits.module_bytes)?;
         self.load(module)?.describe()
     }
 
@@ -824,6 +860,8 @@ impl GeneratorRuntime for WasmiRuntime {
                 ),
             ));
         }
+        // A generator is held to its bound before it is parsed.
+        check_module_size(module.len(), self.limits.module_bytes)?;
         self.load(module)?.generate(request)
     }
 }

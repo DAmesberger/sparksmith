@@ -30,6 +30,22 @@
       "pass": ["pin-count"],
       "attempts": 3
     },
+    "pin.default": {
+      "methods": [
+        {"rule": "reset-state-map"},
+        {"model": {"prompt": "pin-defaults", "schema": "pin-defaults"}},
+        "person"
+      ],
+      "pass": ["on-page", "is-a-function", "rules-hold"],
+      "unverified": "ask",
+      "attempts": 3
+    },
+    "pin.rule": {
+      "methods": [{"model": {"prompt": "pin-rules", "schema": "pin-rules"}}, "person"],
+      "pass": ["compiles", "on-page", "cases", "sweep"],
+      "unverified": "ask",
+      "attempts": 3
+    },
     "marking.text": {
       "methods": [
         {"rule": "marking-heading"},
