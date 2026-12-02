@@ -27,7 +27,8 @@ mod tests;
 pub use bundle::{Bundle, Chosen, Harness, How};
 pub use drive::{Called, End, Host, ModelAnswered, ModelAsk, Shown, Start, Waited, resume, start};
 pub use host::{
-    Person, PluginOutcome, PluginRun, RECORD_FILE, RUN_FILE, resume_plugin, run_plugin,
+    CHILDREN_FOLDER, MAX_CHILDREN, Person, PluginOutcome, PluginRun, RECORD_FILE, RUN_FILE,
+    resume_plugin, run_plugin,
 };
 pub use run::{Ended, Open, Run, StepRow, Stepped, Stepper, replay};
 pub use store::{Blobs, LEDGER, Ledger};

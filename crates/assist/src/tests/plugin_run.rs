@@ -220,6 +220,7 @@ fn run(
             keep,
             cache: None,
             log: None,
+            children: &[],
         },
         &mut backend,
         &mut session,
@@ -436,6 +437,7 @@ fn a_kept_run_goes_on_in_another_process_on_the_plugin_it_started_with() -> Fall
                 keep: Some(&keep),
                 cache: None,
                 log: None,
+                children: &[],
             },
             backend,
             session,
@@ -503,6 +505,7 @@ fn a_model_without_a_tuned_harness_runs_with_the_warning() -> Fallible {
             keep: None,
             cache: None,
             log: None,
+            children: &[],
         },
         &mut backend,
         &mut session,
@@ -650,6 +653,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                     keep: Some(kept.path()),
                     cache: Some(&mut *cache),
                     log: None,
+                    children: &[],
                 },
                 &mut backend,
                 &mut session,
@@ -837,3 +841,5 @@ fn the_session_says_what_was_touched_since_a_state_it_kept() -> Fallible {
     assert!(session.touched_since(before + 1000).is_none());
     Ok(())
 }
+
+mod children;

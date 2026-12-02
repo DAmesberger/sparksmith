@@ -121,13 +121,14 @@ pub trait Host {
     /// will answer. `open` is what waits.
     fn wait(&mut self, open: &[(u32, Open)]) -> Waited;
     /// Run another plugin as a child and wait for its end: its outcome,
-    /// its result and the handle of its ledger.
-    fn sub(&mut self, plugin: &str, inputs: Value) -> (Outcome, Value, String) {
+    /// its result and its ledger (`{"decisions": [...]}`), which the run
+    /// keeps under a handle. A host that runs no children answers so.
+    fn sub(&mut self, plugin: &str, inputs: Value) -> (Outcome, Value, Value) {
         let _ = inputs;
         (
             Outcome::Failed,
-            json!({"error": format!("This version does not run {plugin} as a child yet.")}),
-            String::new(),
+            json!({"error": format!("This host does not run {plugin} as a child.")}),
+            Value::Null,
         )
     }
     /// Close the run's undo step and open the next under `label`.
@@ -392,6 +393,13 @@ impl Drive<'_> {
                 let inputs = view::parse(&inputs, limits::TEXT_BYTES)?;
                 let (outcome, result, ledger) = self.host.sub(&plugin, inputs);
                 self.revision = self.host.revision().or(self.revision);
+                // The child's ledger stays with the host, under a handle the
+                // parent can cite and pass on.
+                let ledger = if ledger.is_null() {
+                    String::new()
+                } else {
+                    self.run.blobs.put(ledger)
+                };
                 Some(Event::Child {
                     id,
                     outcome,

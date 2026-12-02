@@ -225,6 +225,7 @@ fn run(project: &Path, replies: Vec<Value>, session: &mut Session) -> Fallible<R
             keep: Some(keep.path()),
             cache: None,
             log: None,
+            children: &[],
         },
         &mut backend,
         &mut Allowing(session),

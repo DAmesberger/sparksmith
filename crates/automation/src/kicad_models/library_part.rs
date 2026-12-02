@@ -55,6 +55,14 @@ pub(super) fn place(
     let Some(fit) = lands::fit(&theirs, &ours, tolerance) else {
         return refuse("the library part's lands do not pair with the file's".into());
     };
+    // A library part's pads are held to the file's by number: a land that
+    // pairs only with a land of another number would join the wrong nets.
+    if !fit.pairing.is_empty() {
+        return refuse(format!(
+            "the library part's pads are not numbered as the file's ({})",
+            fit.pairing.join(", ")
+        ));
+    }
     if fit.error_nm > fit.tolerance_nm {
         return refuse(format!(
             "the library part's land centres lie up to {:.3} mm from the file's",

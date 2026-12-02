@@ -213,6 +213,7 @@ pub fn start_plugin_run(
                         keep: start.folder.as_deref(),
                         cache: None,
                         log: start.log.as_deref(),
+                        children: &[],
                     },
                     backend.as_mut(),
                     &mut WindowDesk {

@@ -512,3 +512,75 @@ fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible
     );
     Ok(())
 }
+
+/// A chip of two lands 1.5 mm apart with `value`, its pads numbered
+/// `numbers`.
+fn chip_numbered(name: &str, x: f64, value: &str, numbers: [&str; 2]) -> String {
+    format!(
+        r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (pad "{}" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "{}" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#,
+        numbers[0], numbers[1]
+    )
+}
+
+/// A library part is placed as that part only when its pads pair with the
+/// file's by number; lands that pair only across other numbers would join
+/// the wrong nets, so the part is made of the file's lands instead.
+#[test]
+fn a_library_part_is_placed_only_when_its_pads_pair_by_number() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let text = board(
+        &[
+            chip_numbered("R1", 20.0, "10k", ["1", "2"]),
+            chip_numbered("D1", 60.0, "red", ["A", "K"]),
+        ]
+        .concat(),
+    );
+    let (mut session, _) = attached(dir.path(), "numbers", &text)?;
+    let made = session.dispatch(
+        serde_json::json!({"command": "library.generate_part", "params": {
+        "generator": "chip", "scope": "component", "preset": "resistor-0603",
+        "params": {}, "expected_revision": session.engine().revision()}}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let component = session.engine().project().library.components[0].clone();
+    let library = sparksmith_core::ComponentRef::new(component.id, component.revision);
+    let reply = read(&mut session, "numbers")?;
+    let (r1, d1) = (part_of(&reply, "R1")?, part_of(&reply, "D1")?);
+    build(
+        &mut session,
+        &handle(&reply)?,
+        vec![
+            PartChoice {
+                part: r1,
+                make: Make::Library(library),
+            },
+            PartChoice {
+                part: d1,
+                make: Make::Library(library),
+            },
+        ],
+    )?;
+    // A part placed from the library pins a copy that an origin names.
+    let project = session.engine().project();
+    let copied = |designator: &str| {
+        project.instance_by_designator(designator).is_some_and(|i| {
+            project
+                .library
+                .origins
+                .iter()
+                .any(|o| o.local.id == i.component.id)
+        })
+    };
+    assert!(
+        copied("R1"),
+        "numbered as the file: placed as the library part"
+    );
+    assert!(
+        !copied("D1"),
+        "numbered otherwise: made of the file's lands"
+    );
+    Ok(())
+}
