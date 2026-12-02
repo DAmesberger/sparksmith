@@ -128,7 +128,8 @@ impl Canvas {
             ctx,
             ..
         } = self;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
                 events: all,
@@ -136,7 +137,6 @@ impl Canvas {
             },
             |ui| command = editor.canvas(ui, engine),
         );
-        output.textures_delta.clear();
         (output, command)
     }
 

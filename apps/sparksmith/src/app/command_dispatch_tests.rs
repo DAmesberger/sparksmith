@@ -18,7 +18,7 @@ fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
 /// Run one headless frame. Its texture changes are cleared: there is no
 /// renderer to apply them, and egui's debug check rejects dropping them.
 fn run(ctx: &egui::Context, input: egui::RawInput, add: impl FnMut(&mut egui::Ui)) {
-    ctx.run_ui(input, add).textures_delta.clear();
+    crate::test_frame::run(ctx, input, add);
 }
 
 /// A focused text field owns ⌘Z and plain letters; ⌘S still saves. With

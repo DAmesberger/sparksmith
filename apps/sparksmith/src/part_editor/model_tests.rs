@@ -73,7 +73,8 @@ impl Harness {
             &mut self.viewport,
             &mut self.sent,
         );
-        let mut output = self.ctx.run_ui(
+        crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
                 time: Some(self.time),
@@ -86,14 +87,14 @@ impl Harness {
                 sent.extend(editor.model_view(ui, viewport, engine));
             },
         );
-        output.textures_delta.clear();
     }
 
     /// One inspector frame; the texts drawn and their centres.
     fn inspector(&mut self, events: Vec<egui::Event>) -> Vec<(String, Pos2)> {
         self.time += 0.1;
         let (editor, engine, sent) = (&mut self.editor, &self.engine, &mut self.sent);
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 2400.0))),
                 time: Some(self.time),
@@ -104,7 +105,6 @@ impl Harness {
                 sent.extend(editor.inspector(ui, engine));
             },
         );
-        output.textures_delta.clear();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((

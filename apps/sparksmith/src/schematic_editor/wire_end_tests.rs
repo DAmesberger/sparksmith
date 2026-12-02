@@ -22,7 +22,8 @@ fn frame(
 ) -> (Vec<egui::Shape>, Option<Operation>) {
     let mut operation = None;
     let time = ctx.input(|i| i.time) + 0.4;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -35,7 +36,6 @@ fn frame(
             });
         },
     );
-    output.textures_delta.clear();
     let mut shapes = Vec::new();
     fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
         match shape {

@@ -39,7 +39,8 @@ impl Nav {
         self.time += 1.0 / 60.0;
         let (viewport, caps) = (&mut self.viewport, self.caps);
         let mut pick = None;
-        let mut output = self.ctx.run_ui(
+        crate::test_frame::run(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
                 time: Some(self.time),
@@ -48,7 +49,6 @@ impl Nav {
             },
             |ui| pick = viewport.show(ui, caps),
         );
-        output.textures_delta.clear();
         pick
     }
 

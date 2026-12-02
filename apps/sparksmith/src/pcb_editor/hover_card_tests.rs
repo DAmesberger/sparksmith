@@ -51,7 +51,8 @@ impl Bench {
             ..
         } = self;
         let mut at = Rect::NOTHING;
-        let mut out = ctx.run_ui(
+        let out = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
                 events,
@@ -69,7 +70,6 @@ impl Bench {
             editor.pan,
             editor.from_bottom,
         );
-        out.textures_delta.clear();
         self.texts = crate::kit::text::tests::painted(&out)
             .into_iter()
             .map(|(text, rect, ..)| (text, rect))

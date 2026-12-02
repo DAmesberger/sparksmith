@@ -37,7 +37,8 @@ impl Harness {
     /// `events`: the texts drawn and their centres, and the operation.
     fn card(&mut self, events: Vec<egui::Event>) -> (Vec<(String, Pos2)>, Option<Operation>) {
         let mut operation = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 2400.0))),
                 events,
@@ -45,7 +46,6 @@ impl Harness {
             },
             |ui| operation = self.editor.inspector(ui, &self.engine),
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
@@ -476,7 +476,8 @@ fn the_details_preview_takes_no_input() -> TestResult {
     let mut h = Harness::new()?;
     let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0));
     let frame = |h: &mut Harness, events: Vec<egui::Event>| {
-        let mut output = h.ctx.run_ui(
+        crate::test_frame::run(
+            &h.ctx,
             egui::RawInput {
                 screen_rect: Some(canvas),
                 events,
@@ -486,7 +487,6 @@ fn the_details_preview_takes_no_input() -> TestResult {
                 h.editor.canvas(ui, &h.engine);
             },
         );
-        output.textures_delta.clear();
     };
     frame(&mut h, vec![]);
     let at = canvas.center();
@@ -528,7 +528,8 @@ fn the_regions_split_body_and_footer() -> TestResult {
     let mut body = Vec::new();
     let mut footer = Vec::new();
     for (region, out) in [(Region::Body, &mut body), (Region::Footer, &mut footer)] {
-        let mut output = h.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &h.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 2400.0))),
                 ..Default::default()
@@ -537,7 +538,6 @@ fn the_regions_split_body_and_footer() -> TestResult {
                 h.editor.inspector_region(ui, &h.engine, region);
             },
         );
-        output.textures_delta.clear();
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),

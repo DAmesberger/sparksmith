@@ -48,7 +48,8 @@ impl Harness {
     fn frame(&mut self, events: Vec<egui::Event>) -> (Texts, Option<Operation>) {
         self.time += 0.05;
         let mut operation = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1260.0, 1400.0))),
                 time: Some(self.time),
@@ -71,7 +72,6 @@ impl Harness {
                 operation = a.or(b);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Texts) {
             match shape {
@@ -380,7 +380,8 @@ fn peripheral_role_captions_use_the_room_they_have() -> TestResult {
     let component = h.component()?.clone();
     let ctx = egui::Context::default();
     fonts::setup_bundled_fonts(&ctx);
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 900.0))),
             ..Default::default()
@@ -389,7 +390,6 @@ fn peripheral_role_captions_use_the_room_they_have() -> TestResult {
             let _ = pins_table::peripherals(ui, &component, pins_table::Lit::default());
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, bool)>) {
         match shape {
             egui::Shape::Text(text) => out.push((text.galley.job.text.clone(), text.galley.elided)),

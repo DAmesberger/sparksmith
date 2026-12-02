@@ -456,6 +456,7 @@ pub(crate) fn run_fast(args: &[String]) -> Result<()> {
         ("ui-containers", crate::ui_containers::check),
         ("ui-forms", crate::ui_forms::check),
         ("raw-keys", crate::raw_keys::check),
+        ("test-frames", crate::test_frames::check),
     ];
     if lock_changed {
         structural.push(("licences", crate::licences::check));

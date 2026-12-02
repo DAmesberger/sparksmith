@@ -1155,7 +1155,8 @@ mod tests {
 
         fn card(&mut self, events: Vec<egui::Event>) -> (Vec<(String, Pos2)>, Option<Operation>) {
             let mut operation = None;
-            let mut output = self.ctx.run_ui(
+            let output = crate::test_frame::run(
+                &self.ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
                     events,
@@ -1163,7 +1164,6 @@ mod tests {
                 },
                 |ui| operation = self.editor.inspector(ui, &self.engine),
             );
-            output.textures_delta.clear();
             let mut out = Vec::new();
             fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
                 match shape {

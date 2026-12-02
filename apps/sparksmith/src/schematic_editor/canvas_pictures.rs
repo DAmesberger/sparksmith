@@ -114,7 +114,8 @@ fn picture(
 ) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(SIZE, SIZE));
     ctx.set_pixels_per_point(ppp);
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run_keeping(
+        ctx,
         egui::RawInput {
             screen_rect: Some(rect),
             events,
@@ -137,30 +138,33 @@ fn picture(
                 }
             });
         },
-    );
-    for (id, deltas) in &output.textures_delta.set {
-        for delta in deltas {
-            let egui::ImageData::Color(image) = &delta.image;
-            let image: &egui::ColorImage = image;
-            match delta.pos {
-                None => {
-                    textures.insert(*id, image.clone());
-                }
-                Some([x0, y0]) => {
-                    if let Some(t) = textures.get_mut(id) {
-                        for y in 0..image.size[1] {
-                            for x in 0..image.size[0] {
-                                if let Some(d) = t.pixels.get_mut((y0 + y) * t.size[0] + x0 + x) {
-                                    *d = image.pixels[y * image.size[0] + x];
+        |uploads| {
+            for (id, deltas) in &uploads.set {
+                for delta in deltas {
+                    let egui::ImageData::Color(image) = &delta.image;
+                    let image: &egui::ColorImage = image;
+                    match delta.pos {
+                        None => {
+                            textures.insert(*id, image.clone());
+                        }
+                        Some([x0, y0]) => {
+                            if let Some(t) = textures.get_mut(id) {
+                                for y in 0..image.size[1] {
+                                    for x in 0..image.size[0] {
+                                        if let Some(d) =
+                                            t.pixels.get_mut((y0 + y) * t.size[0] + x0 + x)
+                                        {
+                                            *d = image.pixels[y * image.size[0] + x];
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-    output.textures_delta.clear();
+        },
+    );
     let primitives = ctx.tessellate(output.shapes, ppp);
     let n = (SIZE * ppp) as usize;
     let rgba = rasterize(&primitives, textures, n, n, ppp);

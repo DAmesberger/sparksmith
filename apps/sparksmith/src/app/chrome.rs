@@ -1174,11 +1174,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| {
+            crate::test_frame::run(&ctx, input, |ui| {
                 ui.horizontal(|ui| tab_rect = tab(ui, &name, &path).rect);
-            });
-            output.textures_delta.clear();
-            output
+            })
         });
         assert_eq!(cuts, 1, "the name is cut");
         assert!(missing.is_empty(), "{missing:?}");
@@ -1312,7 +1310,8 @@ mod tests {
         let mut frame = |width: &mut f32, events: Vec<egui::Event>| {
             time += 0.05;
             let mut resized = shell::Resized::default();
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
                     time: Some(time),
@@ -1336,7 +1335,6 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
             resized
         };
         let button = |pos, pressed| egui::Event::PointerButton {

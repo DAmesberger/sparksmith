@@ -191,10 +191,18 @@ impl Ax {
             ..Default::default()
         };
         let Self {
-            app, ctx, frame, ..
+            app,
+            ctx,
+            frame,
+            atlas,
+            ..
         } = self;
-        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
-        self.atlas.take(&mut out);
+        let mut out = crate::test_frame::run_keeping(
+            ctx,
+            input,
+            |ui| eframe::App::ui(app, ui, frame),
+            |uploads| atlas.take(uploads),
+        );
         let painted = crate::kit::text::tests::painted(&out);
         self.seen = painted
             .iter()

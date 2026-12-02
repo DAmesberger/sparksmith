@@ -1248,14 +1248,13 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         let mut scale = 0.0;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
             let view =
                 super::super::board_view(rect, project.board_size, 1.0, egui::Vec2::ZERO, false);
             scale = view.view.scale;
             editor.paint_route_preview(ui.painter(), view, project, [10.0, 5.0]);
         });
-        output.textures_delta.clear();
         let t = sparksmith_ui::theme::Tokens::get();
         let added: Vec<&egui::epaint::PathShape> = output
             .shapes
@@ -1331,7 +1330,7 @@ mod tests {
                 Rc::new(Planned::Single(Box::new(plan(layer)))),
             ));
             let ctx = egui::Context::default();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
                 let view = super::super::board_view(
                     rect,
@@ -1342,7 +1341,6 @@ mod tests {
                 );
                 editor.paint_route_preview(ui.painter(), view, project, [10.0, 5.0]);
             });
-            output.textures_delta.clear();
             output
                 .shapes
                 .iter()

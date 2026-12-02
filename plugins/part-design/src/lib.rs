@@ -36,6 +36,7 @@
 
 extern crate alloc;
 
+mod marking;
 mod pins;
 mod values;
 
@@ -104,6 +105,12 @@ const MAX_LENGTH_TEXT: usize = 16;
 struct Inputs {
     part: String,
     datasheets: Vec<Sheet>,
+    /// The person's own artwork for the marking, a file the run holds.
+    #[serde(default)]
+    artwork: Vec<marking::HeldFile>,
+    /// The artwork's licence: an SPDX id or the owner's terms.
+    #[serde(default)]
+    artwork_licence: String,
 }
 
 /// One attached document, as the host gives a `files` input.
@@ -196,6 +203,7 @@ pub enum Phase {
     PinCheck,
     PinFix,
     PinApply,
+    Marking,
     Done,
     Cancelled,
     Failed,
@@ -384,6 +392,9 @@ pub struct State {
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
+    /// The marking step's own state.
+    #[serde(default)]
+    pub marking: marking::Marking,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -682,6 +693,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what.starts_with("mark-") => marking::request(state, what, entry.id, entry.sheet)
+            .unwrap_or(Request::Close { id: entry.id }),
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -827,6 +840,8 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         code: &'a str,
         generator: &'a str,
         lands: &'a str,
+        /// The marking ([`marking::Marking::status`]): `marked`, `unmarked`, or empty before.
+        marking: &'a str,
         pages: &'a Pages,
         path: &'a str,
         /// The pins ([`State::pins`]): `applied` to the made part's draft, `read` and not applied, `unread`, or empty before.
@@ -840,6 +855,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         code: &state.code,
         generator,
         lands: &state.lands,
+        marking: &state.marking.status,
         pages: &state.pages,
         path,
         pins: &state.pins,
@@ -1281,6 +1297,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             if inputs.datasheets.is_empty() {
                 return Err("give at least one datasheet".into());
             }
+            let artwork = marking::artwork(&inputs.artwork, &inputs.artwork_licence)?;
             let attempts = |kind: &str| {
                 policies
                     .decisions
@@ -1351,6 +1368,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 split: Vec::new(),
                 said: Vec::new(),
                 revision: 0,
+                marking: marking::Marking::new(
+                    attempts(marking::KIND_MARKING),
+                    policies
+                        .decisions
+                        .get(marking::KIND_MARKING)
+                        .is_some_and(|policy| policy.unverified == "ask"),
+                )
+                .with_artwork(artwork),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1407,6 +1432,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 state.revision = revision;
             }
             let requests = match (entry.what.as_str(), refusal) {
+                (what, refusal) if what.starts_with("mark-") => {
+                    marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
+                }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
                     #[derive(Default, Deserialize)]
@@ -2295,6 +2323,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         _ => refused(&mut state, "package", Phase::Package, limit, said),
                     }
                 }
+                what if what.starts_with("mark-") => {
+                    marking::modelled(&mut state, what, &answers, said)
+                }
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -2339,6 +2370,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 return Ok((state, Vec::new()));
             };
             let entry = state.open.remove(at);
+            if entry.what == "mark-check" {
+                let requests = marking::answered(&mut state, &action);
+                return Ok((state, requests));
+            }
             if entry.what == "values-ask" {
                 #[derive(Default, Deserialize)]
                 #[serde(crate = "sparksmith_generator_sdk::step::serde")]

@@ -14,7 +14,8 @@ pub(super) fn frame(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -25,7 +26,6 @@ pub(super) fn frame(
         },
         |ui| command = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     (output, command)
 }
 

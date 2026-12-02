@@ -40,7 +40,8 @@ impl Canvas {
         let mut command = None;
         let mut events = events;
         events.insert(0, egui::Event::ModifiersChanged(modifiers));
-        let mut output = self.ctx.run_ui(
+        crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     Pos2::ZERO,
@@ -55,7 +56,6 @@ impl Canvas {
                 dispatch_layer_keys(ui.ctx(), editor);
             },
         );
-        output.textures_delta.clear();
         command
     }
 
@@ -659,7 +659,8 @@ fn finishing_keys_end_the_route_and_the_card_lists_the_keys() -> TestResult {
     // The card shows the mode and the keys.
     editor.on_tool("route", &engine);
     let mut shown = Vec::new();
-    let mut output = canvas.ctx.run_ui(
+    let output = crate::test_frame::run(
+        &canvas.ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 1400.0))),
             ..Default::default()
@@ -668,7 +669,6 @@ fn finishing_keys_end_the_route_and_the_card_lists_the_keys() -> TestResult {
             editor.subject_slot(ui, &engine);
         },
     );
-    output.textures_delta.clear();
     fn collect(shape: &Shape, out: &mut Vec<String>) {
         match shape {
             Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
@@ -1104,7 +1104,8 @@ fn the_route_card_via_size_follows_a_profile_set_later() -> TestResult {
     editor.on_tool("route", &engine);
     assert!(editor.tool == Tool::Select, "not armed without a profile");
     let card = |editor: &mut PcbEditor, engine: &Engine| {
-        let mut output = canvas.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &canvas.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 1400.0))),
                 ..Default::default()
@@ -1113,7 +1114,6 @@ fn the_route_card_via_size_follows_a_profile_set_later() -> TestResult {
                 editor.subject_slot(ui, engine);
             },
         );
-        output.textures_delta.clear();
         fn collect(shape: &Shape, out: &mut Vec<String>) {
             match shape {
                 Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),

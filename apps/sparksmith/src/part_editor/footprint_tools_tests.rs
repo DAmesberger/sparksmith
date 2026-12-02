@@ -522,7 +522,8 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> Option<Operation> {
     let mut sent = None;
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -532,7 +533,6 @@ fn frame(
             sent = editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     // As the app: the canvas frame, then the editor's commit.
     sent.or_else(|| editor.commit(ctx, engine))
 }
@@ -756,7 +756,8 @@ fn ribbon_frame(
         expanded: false,
     };
     let mut tool = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 400.0))),
             events,
@@ -770,7 +771,6 @@ fn ribbon_frame(
             }
         },
     );
-    output.textures_delta.clear();
     (tool, output)
 }
 

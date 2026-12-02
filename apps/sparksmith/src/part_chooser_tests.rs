@@ -26,7 +26,8 @@ impl Frames {
         mut add: impl FnMut(&mut Ui),
     ) -> Vec<(String, egui::Pos2)> {
         self.time += 0.1;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -38,7 +39,6 @@ impl Frames {
             },
             |ui| add(ui),
         );
-        output.textures_delta.clear();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((

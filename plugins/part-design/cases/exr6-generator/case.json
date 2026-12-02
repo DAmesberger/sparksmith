@@ -27,6 +27,11 @@
       "decision": "package/generator",
       "value": "tabbed/tabbed-sot-23-6",
       "source": "six leads on a 0.95 mm pitch, page 2 (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "marking/text",
+      "value": "EX6",
+      "source": "page 3, top marking (the case is made up: its datasheet is the text in pages.json)"
     }
   ]
 }

@@ -48,10 +48,15 @@ impl Views {
             ..Default::default()
         };
         let mut event = None;
-        let mut out = self.screen.ctx.run_ui(input, |ui: &mut Ui| {
-            event = items::show(ui, item, host, state);
-        });
-        self.screen.keep(&mut out);
+        let screen = &self.screen;
+        let mut out = crate::test_frame::run_keeping(
+            &screen.ctx,
+            input,
+            |ui: &mut Ui| {
+                event = items::show(ui, item, host, state);
+            },
+            |uploads| screen.keep(uploads),
+        );
         self.texts = painted(&out).into_iter().map(|(text, ..)| text).collect();
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
