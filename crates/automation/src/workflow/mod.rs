@@ -25,6 +25,7 @@ pub mod event;
 /// Items a plugin shows: the `sparksmith-items` crate.
 pub use sparksmith_items as items;
 pub mod load;
+pub mod lock;
 pub mod offer;
 pub mod plugin;
 pub mod text_form;

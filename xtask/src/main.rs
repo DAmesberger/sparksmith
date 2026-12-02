@@ -86,6 +86,11 @@ fn run() -> Result<()> {
         return surface(rest);
     }
     if let Some((command, rest)) = args.split_first()
+        && command == "workflows"
+    {
+        return workflows(rest);
+    }
+    if let Some((command, rest)) = args.split_first()
         && command == "fast"
     {
         return affected::run_fast(rest);
@@ -144,6 +149,7 @@ fn run() -> Result<()> {
             copper_source::check()?;
             f64_lengths::check()?;
             surface(&["--check".into()])?;
+            workflows(&["--check".into()])?;
             help::run(&["--check".into()])?;
             licences::check()?;
             brand_crates::check()?;
@@ -207,7 +213,7 @@ fn run() -> Result<()> {
         _ => Err(
             "usage: cargo xtask agent-bench ARGS | package [--out DIR] | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
-             | surface --check | --update | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
+             | surface --check | --update | workflows --check | --update | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
                 .into(),
         ),
     }
@@ -247,6 +253,43 @@ fn surface(args: &[String]) -> Result<()> {
     let status = command.status()?;
     if !status.success() {
         return Err(format!("surface {} failed: {status}", args.join(" ")).into());
+    }
+    Ok(())
+}
+
+/// `cargo xtask workflows --check | --update`: every shipped workflow and
+/// plugin bundle against the committed `library/assist/workflows/versions.lock`
+/// (its version and the digest of every file in its folder). A bundle whose
+/// files changed without a newer version fails; `--update` records the lock
+/// once the versions are right. The check is the automation crate's test
+/// `workflow::lock::tests::the_lock_holds`.
+fn workflows(args: &[String]) -> Result<()> {
+    let update = match args {
+        [flag] if flag == "--check" => false,
+        [flag] if flag == "--update" => true,
+        _ => return Err("usage: cargo xtask workflows --check | --update".into()),
+    };
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
+        .args([
+            "test",
+            "--locked",
+            "--profile",
+            "ci",
+            "-p",
+            "sparksmith-automation",
+            "--lib",
+            "workflow::lock::tests::the_lock_holds",
+            "--",
+            "--exact",
+        ])
+        .current_dir(root()?);
+    if update {
+        command.env("SPARKSMITH_WORKFLOWS_UPDATE", "1");
+    }
+    let status = command.status()?;
+    if !status.success() {
+        return Err(format!("workflows {} failed: {status}", args.join(" ")).into());
     }
     Ok(())
 }
