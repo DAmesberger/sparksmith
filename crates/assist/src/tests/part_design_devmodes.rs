@@ -100,12 +100,13 @@ fn stage(ran: &Ran, name: &str) -> Fallible<(String, String)> {
     ))
 }
 
-/// The made component's functions of the terminal named `pin`, by label.
-fn functions_of(session: &Session, pin: &str) -> Vec<String> {
+/// The made component's functions of the terminal named `pin`, by label,
+/// and its default's label.
+fn functions_of(session: &Session, pin: &str) -> (Vec<String>, Option<String>) {
     let engine = session.engine();
     let library = &engine.project().library;
     let Some(component) = library.components.first().map(|c| c.id) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let drafted = engine.drafts().get(component).map(|d| d.definition.clone());
     let latest = || {
@@ -115,16 +116,27 @@ fn functions_of(session: &Session, pin: &str) -> Vec<String> {
             .find(|p| p.id == component)
             .map(|p| sparksmith_core::library::Definition::Component(p.definition.clone()))
     };
-    match drafted.or_else(latest) {
-        Some(sparksmith_core::library::Definition::Component(c)) => c
-            .terminals
-            .iter()
-            .filter(|t| t.name == pin)
-            .filter_map(|t| t.functions())
-            .flat_map(|f| f.functions.iter().map(|f| f.label.clone()))
-            .collect(),
-        _ => Vec::new(),
-    }
+    let Some(sparksmith_core::library::Definition::Component(c)) = drafted.or_else(latest) else {
+        return (Vec::new(), None);
+    };
+    let Some(functions) = c
+        .terminals
+        .iter()
+        .find(|t| t.name == pin)
+        .and_then(|t| t.functions())
+    else {
+        return (Vec::new(), None);
+    };
+    let labels = functions
+        .functions
+        .iter()
+        .map(|f| f.label.clone())
+        .collect();
+    let default = functions
+        .design_default
+        .and_then(|d| functions.function(d))
+        .map(|f| f.label.clone());
+    (labels, default)
 }
 
 /// The boot-mode table's tied state is not in the pin table: it is held to
@@ -161,10 +173,11 @@ fn a_tied_state_is_added_held_to_its_page_and_gives_the_strapping_rule() -> Fall
             "1 pin state(s) read; 1 tied state(s) added as functions.".into()
         )
     );
-    assert!(
-        functions_of(&session, "IO0").contains(&"low".to_string()),
-        "{:?}",
-        functions_of(&session, "IO0")
+    // IO0's table prints no default: it has none, the tied state beside
+    // its functions.
+    assert_eq!(
+        functions_of(&session, "IO0"),
+        (vec!["IO0".to_string(), "TCK".into(), "low".into()], None)
     );
     // The strapping rule is the mode decision's, on its page.
     let rule = ran
@@ -291,7 +304,11 @@ fn no_mode_text_gives_none_stated() -> Fallible {
         stage(&ran, "modes")?,
         ("done".into(), "The datasheet states no device mode.".into())
     );
-    assert_eq!(functions_of(&session, "IO0"), ["IO0", "TCK"]);
+    // No mode, nothing added; and no default where the table prints none.
+    assert_eq!(
+        functions_of(&session, "IO0"),
+        (vec!["IO0".to_string(), "TCK".into()], None)
+    );
     assert_eq!(stage(&ran, "rules")?.0, "done", "{}", ran.record);
     Ok(())
 }

@@ -1520,13 +1520,12 @@ fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
     Ok(())
 }
 
-/// The EXR-6 with pins 3 and 6 both given UART0's TX as their first (the
-/// default) function, and the TX role given `capacity`.
+/// The EXR-6 with pins 3 and 6 both given UART0's TX as their only
+/// function (fixed, so always active), and the TX role given `capacity`.
 fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
-    let tx = |name: &str, number: &str, own: &str| {
+    let tx = |name: &str, number: &str| {
         json!({"number": number, "name": name, "type": "I/O", "functions": [
             {"label": format!("UART0_TX_{number}"), "direction": "output", "peripheral": "UART0", "role": "TX"},
-            {"label": name, "direction": own},
         ]})
     };
     says(
@@ -1536,10 +1535,10 @@ fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
             "pins": [
                 row("1", "IN", "P", Some("power_input")),
                 row("2", "GND", "P", Some("power_input")),
-                tx("EN", "3", "input"),
+                tx("EN", "3"),
                 row("4", "NC", "-", None),
                 row("5", "OUT", "O", Some("power_output")),
-                tx("FB", "6", "input"),
+                tx("FB", "6"),
             ],
             "peripherals": [{"label": "UART0", "roles": [{"label": "TX", "capacity": capacity}]}],
         }),

@@ -392,9 +392,9 @@ fn edit_params(state: &State, clear: bool) -> String {
 }
 
 /// The function pin `number` takes with nothing selected: the default the
-/// pin defaults wrote (none for a state at reset), else the first of its
-/// functions, which the pins are written with as their default (the only
-/// one of a pin with one).
+/// pins' defaults wrote (none for a state at reset, or where the table
+/// prints none), else the pin's only function (which stays its default
+/// once a tied state is added beside it).
 pub fn default_of<'s>(state: &'s State, number: &str) -> Option<&'s str> {
     let row = crate::pins::row_key(number);
     if state.modes.written.contains(&row) {
@@ -405,12 +405,15 @@ pub fn default_of<'s>(state: &'s State, number: &str) -> Option<&'s str> {
             .find(|r| r.number == number && !r.default.is_empty())
             .map(|r| r.default.as_str());
     }
-    state
-        .modes
-        .functions
-        .get(number)
-        .and_then(|labels| labels.first())
-        .map(String::as_str)
+    only_function(state, number)
+}
+
+/// The function of a pin that the pin table gives one.
+fn only_function<'s>(state: &'s State, number: &str) -> Option<&'s str> {
+    match state.modes.functions.get(number).map(Vec::as_slice) {
+        Some([only]) => Some(only.as_str()),
+        _ => None,
+    }
 }
 
 /// The model's rows, read: their shape first, then each held to its page.
@@ -732,12 +735,24 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
         .modes
         .iter()
         .map(|mode| {
-            let added = state
-                .devices
-                .added
-                .iter()
-                .any(|a| a.label == mode.state.trim() && Some(&a.row) == state.devices.names.get(mode.pin.trim()).map(|n| crate::pins::row_key(n)).as_ref());
-            let why = if added {
+            let number = state.devices.names.get(mode.pin.trim());
+            let added = number.is_some_and(|n| {
+                let row = crate::pins::row_key(n);
+                state
+                    .devices
+                    .added
+                    .iter()
+                    .any(|a| a.label == mode.state.trim() && a.row == row)
+            });
+            let kept = number
+                .and_then(|n| only_function(state, n))
+                .filter(|_| added);
+            let why = if let Some(kept) = kept {
+                format!(
+                    "Page {} states it: {}. The pin table does not list {}: added as a function of {}, which keeps {kept}, its only function before, as its default.",
+                    mode.page, mode.quote, mode.state, mode.pin
+                )
+            } else if added {
                 format!(
                     "Page {} states it: {}. The pin table does not list {}: added as a function of {}.",
                     mode.page, mode.quote, mode.state, mode.pin
