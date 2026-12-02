@@ -165,7 +165,11 @@ pub fn start(state: &mut State) -> Vec<Request> {
         let mut requests = vec![Request::Record {
             decisions: vec![not_reached(state, why)],
         }];
-        say(state, &format!("Defaults not reached: {why}."));
+        say(
+            state,
+            crate::STATUS_NOT_REACHED,
+            &format!("Not reached: {why}."),
+        );
         requests.extend(crate::next(state, Some(Stage::Modes)));
         return requests;
     }
@@ -187,13 +191,9 @@ fn not_reached(state: &State, why: &str) -> crate::Decision {
     }
 }
 
-/// Add a sentence to what the run says of the part.
-fn say(state: &mut State, sentence: &str) {
-    state.made_summary = if state.made_summary.is_empty() {
-        sentence.to_string()
-    } else {
-        format!("{} {sentence}", state.made_summary)
-    };
+/// Report the defaults stage's outcome (the result's `stages`).
+fn say(state: &mut State, status: &str, reason: &str) {
+    crate::report(state, Stage::Modes.name(), status, reason);
 }
 
 /// The request for `what`, a `mode-*` step.
@@ -472,7 +472,11 @@ pub fn modeled(state: &mut State, answers: &[String], said: String, limit: usize
             let mut requests = vec![Request::Record {
                 decisions: vec![decision],
             }];
-            say(state, "Defaults: none stated.");
+            say(
+                state,
+                crate::STATUS_DONE,
+                "The pin table states no default for any pin.",
+            );
             requests.extend(crate::next(state, Some(Stage::Modes)));
             requests
         }
@@ -685,10 +689,21 @@ fn settled(state: &mut State) -> Vec<Request> {
         .filter(|r| !r.default.is_empty())
         .count();
     let reset = state.modes.rows.len() - set;
-    // Short: the run's summary is at most 256 bytes over every stage; the
-    // ledger holds each pin's default with its page.
-    let sentence = format!("Defaults: {set} set, {reset} at reset with none.");
-    say(state, &sentence);
+    // One line; the ledger holds each pin's default with its page.
+    let sentence = if state.modes.left.is_empty() {
+        format!("{set} set; {reset} with none, a state at reset.")
+    } else {
+        format!(
+            "{set} set; {reset} with none, a state at reset; {} left open by the person.",
+            state.modes.left.len()
+        )
+    };
+    let status = if state.modes.left.is_empty() {
+        crate::STATUS_DONE
+    } else {
+        crate::STATUS_OPEN
+    };
+    say(state, status, &sentence);
     requests.extend(crate::next(state, Some(Stage::Modes)));
     requests
 }
@@ -767,7 +782,7 @@ fn unsettled(state: &mut State) -> Vec<Request> {
 /// Past the defaults without writing any: say why and hand on.
 fn handed_on(state: &mut State) -> Vec<Request> {
     let why = crate::pins::cut(state.modes.note.clone());
-    say(state, &format!("Defaults not written: {why}"));
+    say(state, crate::STATUS_OPEN, &format!("Not written: {why}"));
     crate::next(state, Some(Stage::Modes))
 }
 

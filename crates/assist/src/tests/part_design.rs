@@ -1705,13 +1705,14 @@ fn the_person_settles_a_split_row_in_the_pins_item_and_the_pins_are_applied() ->
         "the row is written again with the person's direction"
     );
     assert!(ran.record.contains("assist.pinout_apply"), "{}", ran.record);
-    let End::Ended(ended) = &ran.outcome.end else {
-        return Err("the run did not end".into());
-    };
+    let pins = &result["stages"][1];
+    assert_eq!(pins["stage"], "pins", "{result}");
+    assert_eq!(pins["status"], "done", "{result}");
     assert!(
-        ended.summary.contains("applied to its draft"),
-        "{}",
-        ended.summary
+        pins["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("applied to its draft")),
+        "{result}"
     );
     Ok(())
 }
@@ -1734,15 +1735,13 @@ fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
     let (_, result) = result(&ran.outcome)?;
     assert_eq!(result["pins"], "read", "{result}");
     assert!(!ran.record.contains("assist.pinout_apply"));
-    let End::Ended(ended) = &ran.outcome.end else {
-        return Err("the run did not end".into());
-    };
+    let pins = &result["stages"][1];
+    assert_eq!(pins["status"], "open", "{result}");
     assert!(
-        ended
-            .summary
-            .contains("they are not applied: the person left them unapplied."),
-        "{}",
-        ended.summary
+        pins["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("they are not applied: the person left them unapplied.")),
+        "{result}"
     );
     Ok(())
 }

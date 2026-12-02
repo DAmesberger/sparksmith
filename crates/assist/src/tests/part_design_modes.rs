@@ -66,6 +66,21 @@ fn summary(ran: &Ran) -> String {
     }
 }
 
+/// A stage's (status, reason) in the run's result.
+fn stage(ran: &Ran, name: &str) -> Fallible<(String, String)> {
+    let (_, result) = result(&ran.outcome)?;
+    let found = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == name)
+        .ok_or(format!("no {name} stage in {result}"))?;
+    Ok((
+        found["status"].as_str().unwrap_or_default().to_owned(),
+        found["reason"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
 /// Pins that were not applied leave the step not reached: one open,
 /// unanswered decision that says why, and no request for the defaults.
 #[test]
@@ -96,6 +111,14 @@ fn pins_that_were_not_applied_leave_the_defaults_not_reached() -> Fallible {
         defaults.question
     );
     assert!(asked(&ran).is_empty(), "the defaults were not asked for");
+    assert_eq!(
+        stage(&ran, "defaults")?,
+        (
+            "not_reached".into(),
+            "Not reached: the pins were not read.".into()
+        )
+    );
+    assert_eq!(stage(&ran, "pins")?.0, "failed");
     Ok(())
 }
 
@@ -126,10 +149,25 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
         assert_eq!((got.as_str(), method.as_str()), (value, by), "pin {pin}");
         assert_eq!(status, Status::Settled, "pin {pin}");
     }
-    assert!(
-        summary(&ran).contains("Defaults: 2 set, 1 at reset with none."),
-        "{}",
-        summary(&ran)
+    assert_eq!(
+        stage(&ran, "defaults")?,
+        (
+            "done".into(),
+            "2 set; 1 with none, a state at reset.".into()
+        )
+    );
+    // The summary is one sentence; each stage's outcome is in the result.
+    let stages: Vec<&str> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["stage"].as_str())
+        .collect();
+    assert_eq!(stages, ["package", "pins", "defaults"], "{result}");
+    assert_eq!(
+        summary(&ran),
+        "Made Exemplar EXR-6DBVR, not published.",
+        "{result}"
     );
     Ok(())
 }
@@ -230,6 +268,12 @@ fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
             decision.question
         );
     }
+    assert_eq!(stage(&ran, "defaults")?.0, "open");
+    assert!(
+        summary(&ran).ends_with("; 2 questions open."),
+        "{}",
+        summary(&ran)
+    );
     // The item said why they were open.
     let item = defaults_item(&ran)?;
     assert!(
@@ -286,10 +330,11 @@ fn the_person_sets_the_defaults_the_model_could_not() -> Fallible {
             "pin {pin}: the read value stays beside the person's"
         );
     }
+    assert_eq!(stage(&ran, "defaults")?.0, "done");
     assert!(
-        summary(&ran).contains("Defaults: 2 set"),
-        "{}",
-        summary(&ran)
+        stage(&ran, "defaults")?.1.starts_with("2 set"),
+        "{:?}",
+        stage(&ran, "defaults")?
     );
     Ok(())
 }

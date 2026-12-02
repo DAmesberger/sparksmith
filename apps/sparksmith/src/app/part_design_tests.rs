@@ -202,7 +202,11 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         .unwrap_or_default()
         .to_owned();
     assert!(!summary.is_empty(), "{}", ax.dump());
-    assert!(summary.contains("6 pins are read"), "{summary}");
+    // One sentence: each stage's outcome is in the run's result.
+    assert!(
+        summary.starts_with("Made ") && summary.contains(", not published"),
+        "{summary}"
+    );
     assert!(
         !ax.all_prefix(Role::DisclosureTriangle, &format!("{summary}: "))
             .is_empty(),
@@ -292,7 +296,10 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
         .and_then(|b| b.summary())
         .unwrap_or_default()
         .to_owned();
-    assert!(summary.contains("applied to its draft"), "{summary}");
+    assert!(
+        summary.starts_with("Made ") && summary.contains(", not published"),
+        "{summary}"
+    );
     // After: the made part's draft has FB as the person set it.
     assert_eq!(drafted_direction(&ax, "FB").as_deref(), Some("output"));
     // The ledger the run kept: FB's direction is the person's, its value
