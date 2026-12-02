@@ -498,6 +498,10 @@ pub struct State {
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
+    /// The page the part number is looked for on now: the ordering table's
+    /// first, then each after it.
+    #[serde(default)]
+    pub number_page: u32,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1735,6 +1739,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .get(rules::KIND_RULE)
                         .is_some_and(|policy| policy.unverified == "ask"),
                 ),
+                number_page: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
