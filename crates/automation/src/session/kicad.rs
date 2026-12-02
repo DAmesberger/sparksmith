@@ -137,6 +137,17 @@ struct PartRow {
     value: Option<String>,
     /// Null when it has none, as `value`.
     part_number: Option<String>,
+    /// The manufacturer its first footprint names; null when none, as
+    /// `value`.
+    manufacturer: Option<String>,
+    /// Its `Datasheet` field when it is a web link: listed for the person
+    /// to open, never fetched by the app. Null otherwise, as `value`.
+    datasheet_url: Option<String>,
+    /// Its `Datasheet` field when it names a PDF inside the project
+    /// folder: the path relative to it, `/`-separated. Null otherwise,
+    /// and for a name that leaves the folder (`..`, an absolute path, any
+    /// variable but the project's own).
+    datasheet_file: Option<String>,
     prefix: String,
     /// Its lands in the footprint's frame, as `library.match_generators`
     /// and `kicad.compare_copper` take them.
@@ -296,6 +307,12 @@ pub(super) struct BuildReply {
 #[derive(Serialize, JsonSchema)]
 struct BuiltPart {
     part: usize,
+    /// Placed as the library part it was chosen as (a copy an origin names).
+    library: bool,
+    /// Why a library part chosen for it was not placed, so it was made of
+    /// the file's lands; null otherwise, so `/parts/*/refused` stays
+    /// aligned.
+    refused: Option<String>,
     /// The footprint its first use placed; null when it has none, so
     /// `/parts/*/footprint` stays aligned with the parts.
     footprint: Option<sparksmith_core::FootprintRef>,
@@ -303,6 +320,40 @@ struct BuiltPart {
     /// alone); absent for a part of the source's own lands.
     #[serde(skip_serializing_if = "Option::is_none")]
     generator: Option<String>,
+}
+
+/// A `Datasheet` field that is a web link (`http` or `https`), as written.
+fn datasheet_url(field: &str) -> Option<String> {
+    let field = field.trim();
+    let lower = field.to_ascii_lowercase();
+    ((lower.starts_with("https://") || lower.starts_with("http://"))
+        && !field.contains(char::is_whitespace))
+    .then(|| field.to_owned())
+}
+
+/// A `Datasheet` field that names a PDF inside the project folder: the
+/// path relative to it, `/`-separated. KiCad's `${KIPRJMOD}` is the
+/// folder; an absolute path, another variable, a drive, `.` or `..` leave
+/// it, and are not taken.
+fn datasheet_file(field: &str) -> Option<String> {
+    let field = field.trim().replace('\\', "/");
+    if datasheet_url(&field).is_some() {
+        return None;
+    }
+    let relative = field
+        .strip_prefix("${KIPRJMOD}/")
+        .or_else(|| field.strip_prefix("$(KIPRJMOD)/"))
+        .unwrap_or(&field);
+    let parts: Vec<&str> = relative.split('/').collect();
+    let inside = !relative.is_empty()
+        && !relative.starts_with('/')
+        && !relative.contains('$')
+        && !relative.contains(':')
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..");
+    let pdf = relative.to_ascii_lowercase().ends_with(".pdf");
+    (inside && pdf).then(|| relative.to_owned())
 }
 
 fn cases(report: &sparksmith_kicad::Report) -> Vec<CaseRow> {
@@ -436,6 +487,9 @@ impl Session {
                     lib_id: p.lib_id,
                     value: p.value,
                     part_number: p.mpn,
+                    manufacturer: p.manufacturer,
+                    datasheet_url: p.datasheet.as_deref().and_then(datasheet_url),
+                    datasheet_file: p.datasheet.as_deref().and_then(datasheet_file),
                     prefix: p.prefix,
                     lands: p.lands,
                     symbol: p.symbol,
@@ -650,8 +704,29 @@ impl Session {
                             None => g.from.generator.clone(),
                         })
                 });
+                let library = instance.is_some_and(|i| {
+                    project
+                        .library
+                        .origins
+                        .iter()
+                        .any(|o| o.local.id == i.component.id)
+                });
+                let chosen = matches!(choices.get(&part), Some(Choice::Library(_)));
+                let refused = (chosen && !library)
+                    .then(|| {
+                        let first = row.uses.first()?;
+                        built
+                            .report
+                            .details()
+                            .iter()
+                            .find(|d| &d.footprint == first && d.path.contains("library part"))
+                            .map(|d| d.path.clone())
+                    })
+                    .flatten();
                 BuiltPart {
                     part,
+                    library,
+                    refused,
                     footprint,
                     generator,
                 }

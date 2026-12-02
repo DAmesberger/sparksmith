@@ -270,6 +270,7 @@ fn run_as(
             keep: Some(keep.path()),
             cache: None,
             log: Some(&keep.path().join(crate::engine::measure::LOG_FILE)),
+            children: &[],
         },
         &mut backend,
         &mut AsTheApp {

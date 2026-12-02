@@ -345,6 +345,7 @@ fn artwork_run(
             keep: None,
             cache: None,
             log: None,
+            children: &[],
         },
         &mut backend,
         &mut session,

@@ -4,6 +4,8 @@
 //! CLI's tests run the workflow on these (feature `test-fixtures`).
 use serde_json::{Value, json};
 
+pub mod kicad;
+
 /// A valid PDF, written by hand, with one page per text and a known size
 /// (612 × 792 points); a page with empty text has none, and a text's lines
 /// are the page's lines.

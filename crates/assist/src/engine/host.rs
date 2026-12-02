@@ -35,7 +35,7 @@ use sparksmith_automation::Grant;
 use sparksmith_automation::session::assist::{Documents, OpenStep};
 use sparksmith_automation::session::metadata;
 use sparksmith_core::Class;
-use sparksmith_generator_abi::step::{Host as HostFacts, Refusal, Usage};
+use sparksmith_generator_abi::step::{Host as HostFacts, Outcome, Refusal, Usage};
 use sparksmith_generators::{Limits, WasmiRuntime};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -94,6 +94,9 @@ pub struct PluginRun<'a> {
     /// data folder): the run's [`super::measure::LogLine`] is appended when
     /// it ends; none: nothing is logged.
     pub log: Option<&'a Path>,
+    /// The plugins the run may start as children (`sub`), by id; empty: it
+    /// starts none. A child is given none, so a child starts no child.
+    pub children: &'a [Bundle],
 }
 
 /// How a plugin run ended and what it leaves.
@@ -229,6 +232,14 @@ struct AppHost<'a> {
     models: Vec<super::measure::ModelRow>,
     /// The arm, written as the record's first row.
     arm: super::measure::RunRow,
+    /// The plugins it may start as children, and how many it started.
+    children: &'a [Bundle],
+    started_children: u32,
+    /// Each attached document's title and the file it was read from: how
+    /// a child is given a document by its title.
+    documents: Vec<(String, String)>,
+    /// The window draws the run's items.
+    window: bool,
 }
 
 impl AppHost<'_> {
@@ -648,12 +659,196 @@ impl Host for AppHost<'_> {
         desk::with(self.desk, move |session| session.touched_since(revision)).flatten()
     }
 
+    /// A child run of a plugin this run may start: under this run's grant
+    /// held to the child's reach, on the same model, cache and person, in
+    /// undo steps of its own, kept in `children/<n>` of this run's folder.
+    /// It is given documents by the titles this run holds them under, and
+    /// it starts no child of its own.
+    fn sub(&mut self, plugin: &str, inputs: Value) -> (Outcome, Value, Value) {
+        let failed = |why: String| (Outcome::Failed, json!({"error": why}), Value::Null);
+        let Some(bundle) = self
+            .children
+            .iter()
+            .find(|bundle| bundle.loaded.workflow.id == plugin)
+        else {
+            return failed(format!("This run may not start {plugin} as a child."));
+        };
+        if self.started_children >= MAX_CHILDREN {
+            return failed(format!("A run starts at most {MAX_CHILDREN} children."));
+        }
+        self.started_children += 1;
+        let n = self.started_children;
+        let Value::Object(mut given) = inputs else {
+            return failed("A child's inputs are an object, by name.".into());
+        };
+        // A document is named by its title here, and the child is given
+        // the file this run read it from: never a path from the plugin.
+        for (name, input) in &bundle.loaded.workflow.inputs {
+            if input.ty != InputType::Files {
+                continue;
+            }
+            let Some(list) = given.get(name).and_then(Value::as_array) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            for item in list {
+                let title = item.as_str().or_else(|| item["title"].as_str());
+                match title.and_then(|t| self.documents.iter().find(|(held, _)| held == t)) {
+                    Some((_, path)) => paths.push(Value::String(path.clone())),
+                    None => {
+                        return failed(format!("{name}: {item} is not a document this run holds."));
+                    }
+                }
+            }
+            given.insert(name.clone(), Value::Array(paths));
+        }
+        // The child's edits are undo steps of its own.
+        if let Err(refusal) = self.close_turn() {
+            return failed(refusal.message);
+        }
+        let keep = self
+            .keep
+            .as_ref()
+            .map(|folder| folder.join(CHILDREN_FOLDER).join(n.to_string()));
+        if let Some(folder) = &keep
+            && let Err(why) = std::fs::create_dir_all(folder)
+        {
+            return failed(format!("The child run could not be kept: {why}"));
+        }
+        let config = self.config.clone();
+        let child = PluginRun {
+            bundle,
+            inputs: given,
+            grant: self.grant.clone(),
+            config: &config,
+            named: None,
+            via: format!("{CHILD_OF}{}", self.on.plugin),
+            window: self.window,
+            keep: keep.as_deref(),
+            cache: self.cache.as_deref_mut(),
+            log: None,
+            children: &[],
+        };
+        let mut person = ChildPerson {
+            inner: &mut *self.person,
+            offset: n.saturating_mul(CHILD_IDS),
+        };
+        match go(
+            child,
+            &mut *self.backend,
+            &mut *self.desk,
+            &mut person,
+            self.cancel,
+            None,
+        ) {
+            Ok(outcome) => {
+                let ledger = outcome.ledger.value();
+                match outcome.end {
+                    End::Ended(ended) => (
+                        ended.outcome,
+                        serde_json::from_str(&ended.result).unwrap_or(Value::String(ended.result)),
+                        ledger,
+                    ),
+                    End::Waiting => (
+                        Outcome::Failed,
+                        json!({"error": "The child waits for the person, and nobody answered."}),
+                        ledger,
+                    ),
+                    End::Failed(why) => (Outcome::Failed, json!({"error": why}), ledger),
+                }
+            }
+            Err(why) => failed(why.to_string()),
+        }
+    }
+
     fn stepped(&mut self, run: &Run) {
         if let Err(why) = self.keep(run) {
             self.person
                 .model_event(&Event::Warning(format!("The run could not be kept: {why}")));
         }
         self.person.stepped(run);
+    }
+}
+
+/// Most children one run starts.
+pub const MAX_CHILDREN: u32 = 64;
+/// The folder of a run's children, each in a folder of its number.
+pub const CHILDREN_FOLDER: &str = "children";
+/// How a child run says where it was started from (its `via`).
+const CHILD_OF: &str = "child of ";
+/// The ids of child `n`'s items and decisions start at `n * CHILD_IDS`, so
+/// they never meet the parent's or another child's.
+const CHILD_IDS: u32 = 1 << 20;
+
+/// The person as a child run reaches them: its items inside the parent's
+/// block, under ids of their own.
+struct ChildPerson<'a> {
+    inner: &'a mut dyn Person,
+    offset: u32,
+}
+
+impl ChildPerson<'_> {
+    fn id(&self, id: u32) -> u32 {
+        self.offset.saturating_add(id)
+    }
+}
+
+impl Person for ChildPerson<'_> {
+    fn show(&mut self, shown: &Shown<'_>) {
+        let shown = match *shown {
+            Shown::Item {
+                id,
+                layout,
+                data,
+                waits,
+                place,
+            } => Shown::Item {
+                id: self.id(id),
+                layout,
+                data,
+                waits,
+                place,
+            },
+            Shown::Decision {
+                id,
+                decision,
+                recommended,
+            } => Shown::Decision {
+                id: self.id(id),
+                decision,
+                recommended,
+            },
+        };
+        self.inner.show(&shown);
+    }
+
+    fn close(&mut self, id: u32) {
+        let id = self.id(id);
+        self.inner.close(id);
+    }
+
+    fn wait(&mut self, open: &[(u32, Open)]) -> Waited {
+        let open: Vec<(u32, Open)> = open
+            .iter()
+            .map(|(id, what)| (self.id(*id), *what))
+            .collect();
+        match self.inner.wait(&open) {
+            Waited::Did { id, action, values } => Waited::Did {
+                id: id.saturating_sub(self.offset),
+                action,
+                values,
+            },
+            Waited::Signal { id, name, values } => Waited::Signal {
+                id: id.saturating_sub(self.offset),
+                name,
+                values,
+            },
+            other => other,
+        }
+    }
+
+    fn model_event(&mut self, event: &Event) {
+        self.inner.model_event(event);
     }
 }
 
@@ -854,8 +1049,15 @@ fn go(
         written: 0,
         models: Vec::new(),
         config,
+        children: run.children,
+        started_children: 0,
+        documents: Vec::new(),
+        window: run.window,
     };
     let label = host.label.clone();
+    // The PDFs already in a project's folder are attached with the
+    // documents the person gave.
+    add_project_documents(&host.bundle.loaded.workflow, &mut inputs);
     let mut state = match &kept {
         Some(kept) => kept.run.clone(),
         None => Run::new(),
@@ -864,10 +1066,11 @@ fn go(
     let blobs = kept.is_none().then_some(&mut state.blobs);
     let attached = attach(&mut host, &mut inputs, blobs)
         .and_then(|()| attach_projects(&mut host, &mut inputs));
+    let projects = matches!(attached, Ok(true));
     let end = match attached {
         Err(why) => End::Failed(why),
-        Ok(()) if kept.is_some() => drive::resume(&mut state, &module, &mut host, cancel),
-        Ok(()) => {
+        Ok(_) if kept.is_some() => drive::resume(&mut state, &module, &mut host, cancel),
+        Ok(_) => {
             let start = Start {
                 inputs: Value::Object(inputs),
                 policies,
@@ -903,10 +1106,13 @@ fn go(
     facts.documents = document_facts;
     report::tally_facts(&mut facts, &tally);
     // A project attached for the run is the run's alone: once it ends, no
-    // later call (the chat's among them) can read or build it.
-    let _ = desk::with(desk, |session| {
-        session.attach_kicad(None);
-    });
+    // later call (the chat's among them) can read or build it. A run that
+    // attached none (a child) leaves its parent's as it is.
+    if projects {
+        let _ = desk::with(desk, |session| {
+            session.attach_kicad(None);
+        });
+    }
     facts.stop = match &end {
         End::Ended(ended) => ended.summary.clone(),
         End::Waiting => "waiting for the person".into(),
@@ -957,6 +1163,116 @@ fn write_measure(folder: &Path, log: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Most PDFs a project's folder lends a run.
+pub const MAX_PROJECT_PDFS: usize = 32;
+/// How deep below a project's folder its PDFs are looked for.
+const PROJECT_DEPTH: usize = 3;
+
+/// The PDFs inside the folder of the run's project input, added to its
+/// first `files` input (after what the person gave) for a plugin that has
+/// both: only files whose real path stays inside the folder (a link out of
+/// it is not followed), hidden folders left out, at most
+/// [`MAX_PROJECT_PDFS`], in path order. Nothing is fetched; nothing is
+/// written.
+fn add_project_documents(workflow: &crate::workflow::Workflow, inputs: &mut Map<String, Value>) {
+    let Some(files) = workflow
+        .inputs
+        .iter()
+        .find(|(_, input)| input.ty == InputType::Files)
+        .map(|(name, _)| name.clone())
+    else {
+        return;
+    };
+    let Some(path) = workflow
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.ty == InputType::Project)
+        .find_map(|(name, _)| {
+            let given = inputs.get(name)?;
+            given
+                .as_array()
+                .and_then(|list| list.first())
+                .or(Some(given))
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+    else {
+        return;
+    };
+    let folder = if path.is_dir() {
+        path
+    } else {
+        match path.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return,
+        }
+    };
+    let found = project_pdfs(&folder);
+    if found.is_empty() {
+        return;
+    }
+    let list = inputs
+        .entry(files)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(list) = list {
+        for pdf in found {
+            let pdf = Value::String(pdf.to_string_lossy().into_owned());
+            if !list.contains(&pdf) && list.len() < MAX_PROJECT_PDFS {
+                list.push(pdf);
+            }
+        }
+    }
+}
+
+/// The PDFs inside `folder`, by their real paths, each checked to stay
+/// inside it.
+pub fn project_pdfs(folder: &Path) -> Vec<PathBuf> {
+    let Ok(root) = folder.canonicalize() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut walk = vec![(root.clone(), 0usize)];
+    while let Some((dir, depth)) = walk.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for entry in entries {
+            let hidden = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n.starts_with('.'));
+            // Its real path: a link that leads out of the folder is not
+            // taken, wherever it points.
+            let Ok(real) = entry.canonicalize() else {
+                continue;
+            };
+            if hidden || !real.starts_with(&root) {
+                continue;
+            }
+            if real.is_dir() {
+                if depth + 1 < PROJECT_DEPTH {
+                    walk.push((real, depth + 1));
+                }
+            } else if real
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && !found.contains(&real)
+            {
+                found.push(real);
+            }
+            if found.len() >= MAX_PROJECT_PDFS {
+                found.sort();
+                return found;
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Projects a run was given, by title, and where each is: what
 /// `kicad.read` reads (the session's [`KicadSources`]).
 struct Projects(Vec<(String, PathBuf)>);
@@ -980,7 +1296,7 @@ impl sparksmith_automation::session::kicad::KicadSources for Projects {
 fn attach_projects(
     host: &mut AppHost<'_>,
     inputs: &mut Map<String, Value>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<bool, String> {
     let workflow = &host.bundle.loaded.workflow;
     let names: Vec<String> = workflow
         .inputs
@@ -1010,13 +1326,14 @@ fn attach_projects(
         projects.push((title, path));
     }
     if projects.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     let sources: Box<dyn sparksmith_automation::session::kicad::KicadSources> =
         Box::new(Projects(projects));
     desk::with(host.desk, move |session| {
         session.attach_kicad(Some(sources));
     })
+    .map(|()| true)
     .ok_or_else(|| "the project could not be attached".to_owned())
 }
 
@@ -1039,6 +1356,7 @@ fn attach(
         .collect();
     let mut sheets = Vec::new();
     let mut owners = Vec::new();
+    let mut paths = Vec::new();
     let mut held: Map<String, Value> = Map::new();
     for (name, accept) in &names {
         for path in inputs
@@ -1072,6 +1390,7 @@ fn attach(
                 sheet => {
                     sheets.push(sheet);
                     owners.push(name.clone());
+                    paths.push(text.to_owned());
                 }
             }
         }
@@ -1111,6 +1430,12 @@ fn attach(
         }
         inputs.insert(name, documents);
     }
+    host.documents = prepared
+        .facts
+        .iter()
+        .zip(paths)
+        .map(|(fact, path)| (fact.title.clone(), path))
+        .collect();
     host.document_facts = std::mem::take(&mut prepared.facts);
     host.pages = Some(prepared.pages.renderer());
     let store: Box<dyn Documents> = Box::new(std::mem::take(&mut prepared.pages));

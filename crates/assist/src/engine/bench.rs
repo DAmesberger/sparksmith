@@ -693,6 +693,7 @@ pub fn run_corpus(
                 keep: keep.as_deref(),
                 cache: cache.as_deref_mut(),
                 log: corpus.log,
+                children: &[],
             },
             backend,
             &mut session,

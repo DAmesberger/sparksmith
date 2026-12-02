@@ -12,29 +12,39 @@
   "offer_when": [{"extension": "kicad_pro"}],
   "needs": [
     {"module": "project", "major": 11, "minor": 0},
-    {"module": "kicad", "major": 1, "minor": 1},
+    {"module": "kicad", "major": 1, "minor": 2},
     {"module": "library", "major": 6, "minor": 1},
     {"module": "generators", "major": 4, "minor": 1},
     {"module": "assist", "major": 2, "minor": 0}
   ],
-  "reach": {"project": "read", "kicad": "ask", "library": "edit", "generators": "read", "assist": "read"},
+  "reach": {"project": "read", "kicad": "ask", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
     "project": {
       "type": "project",
       "title": "KiCad project",
       "help": "The project file (.kicad_pro) or the folder that holds it",
       "accept": ["kicad_pro"]
+    },
+    "datasheets": {
+      "type": "files",
+      "title": "Datasheets",
+      "help": "PDFs of the parts no generator makes; those in the project's folder are read too",
+      "accept": ["application/pdf"],
+      "optional": true,
+      "max": 16
     }
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "884ea9c4804381ff978b843ed049eee5ecebad01f54b734ece6449737d4ff119"
+    "sha256": "dbe29e25d397e29b81f2217947c35cd1d37515bf6421e9ca1f3dd62d444e6d9e"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
     {"kind": "part.make", "title": "How each distinct part is made", "verifiers": ["copper-identical"]},
     {"kind": "package.code", "title": "The package a part number names", "verifiers": ["copper-identical"]},
     {"kind": "part.copper", "title": "The built copper against the file's", "verifiers": ["copper-identical"]},
+    {"kind": "part.datasheet", "title": "The datasheet that prints a part's number", "verifiers": ["printed-part-number"]},
+    {"kind": "part.design", "title": "Whether part design made it from its datasheet"},
     {"kind": "findings", "title": "What the read and the build did not understand"}
   ],
   "harnesses": ["baseline"],

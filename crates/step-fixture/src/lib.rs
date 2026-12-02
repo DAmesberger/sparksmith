@@ -76,6 +76,13 @@ pub struct Inputs {
     /// The shown item's data, as JSON text.
     #[serde(default)]
     pub show_data: String,
+    /// A plugin to start as a child instead, given this run's part,
+    /// terminals, datasheets (by title), `show` and `show_data`, and
+    /// `grandchild` as its own `child`; the run ends as the child did.
+    #[serde(default)]
+    pub child: String,
+    #[serde(default)]
+    pub grandchild: String,
 }
 
 /// One attached document.
@@ -125,6 +132,8 @@ pub enum Phase {
     Done,
     Cancelled,
     Failed,
+    /// Waiting for its child.
+    Child,
 }
 
 /// A request the plugin waits on.
@@ -180,6 +189,11 @@ pub struct State {
     pub show: String,
     #[serde(default)]
     pub show_data: String,
+    /// The child a `child` run starts, and its inputs as JSON text.
+    #[serde(default)]
+    pub child: String,
+    #[serde(default)]
+    pub child_inputs: String,
 }
 
 fn open(state: &mut State, what: &str, page: u32) -> Open {
@@ -294,6 +308,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
             want: vec!["/findings".into()],
             dry_run: false,
         },
+        "child" => Request::Sub {
+            id: entry.id,
+            plugin: state.child.clone(),
+            inputs: state.child_inputs.clone(),
+        },
         "show" => Request::Item {
             id: entry.id,
             layout: state.show.clone(),
@@ -390,8 +409,49 @@ fn show(inputs: Inputs) -> (State, Vec<Request>) {
         pad: String::new(),
         show: inputs.show,
         show_data: inputs.show_data,
+        child: String::new(),
+        child_inputs: String::new(),
     };
     let entry = open(&mut state, "show", 0);
+    let requests = vec![request_for(&state, &entry)];
+    (state, requests)
+}
+
+/// A `child` run: one child, then the child's end as its own.
+fn parent(inputs: Inputs) -> (State, Vec<Request>) {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Given<'a> {
+        part: &'a str,
+        terminals: u32,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        datasheets: Vec<&'a str>,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        child: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        show: &'a str,
+        #[serde(skip_serializing_if = "str::is_empty")]
+        show_data: &'a str,
+    }
+    let child_inputs = json(&Given {
+        part: &inputs.part,
+        terminals: inputs.terminals,
+        datasheets: inputs.datasheets.iter().map(|s| s.title.as_str()).collect(),
+        child: &inputs.grandchild,
+        show: &inputs.show,
+        show_data: &inputs.show_data,
+    });
+    let (mut state, _) = show(Inputs {
+        show: String::new(),
+        show_data: String::new(),
+        ..inputs.clone()
+    });
+    state.open.clear();
+    state.next_id = 1;
+    state.phase = Phase::Child;
+    state.child = inputs.child;
+    state.child_inputs = child_inputs;
+    let entry = open(&mut state, "child", 0);
     let requests = vec![request_for(&state, &entry)];
     (state, requests)
 }
@@ -441,6 +501,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 .map_err(|e| format!("the inputs do not read: {e}"))?;
             let policies: Policies = codec::read(policies.as_bytes(), limit)
                 .map_err(|e| format!("the policies do not read: {e}"))?;
+            if !inputs.child.is_empty() {
+                return Ok(parent(inputs));
+            }
             if !inputs.show.is_empty() {
                 return Ok(show(inputs));
             }
@@ -490,6 +553,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 pad: inputs.pad,
                 show: String::new(),
                 show_data: String::new(),
+                child: String::new(),
+                child_inputs: String::new(),
             };
             let mut requests = Vec::new();
             // A parallel group: the replies may come in any order.
@@ -745,6 +810,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             (state, requests)
         }
         // This toy has no child and reads no object the person can touch.
+        (
+            Some(mut state),
+            Event::Child {
+                id,
+                outcome,
+                result,
+                ledger,
+            },
+        ) if state.phase == Phase::Child && state.open.iter().any(|o| o.id == id) => {
+            state.phase = Phase::Done;
+            state.open.clear();
+            let done = Request::Done {
+                outcome,
+                summary: "The child ended.".into(),
+                result: format!("{{\"child\":{result},\"ledger\":{}}}", json(&ledger)),
+            };
+            (state, vec![done])
+        }
         (
             Some(state),
             Event::Changed { .. }
