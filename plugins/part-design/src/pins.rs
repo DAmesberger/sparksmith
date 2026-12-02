@@ -656,6 +656,9 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
         if let Some(why) = split_function(state, row) {
             return Err(why);
         }
+        if let Some(why) = described_label(row) {
+            return Err(why);
+        }
         let mut functions = Vec::new();
         let mut codes: Vec<&str> = Vec::new();
         let mut cited: Vec<u32> = Vec::new();
@@ -1651,6 +1654,28 @@ pub fn cited(state: &mut State) -> Vec<Request> {
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests
+}
+
+/// A function labelled with the table's description ("Enable",
+/// "Regulated output voltage") instead of its printed name (EN, VOUT,
+/// GPIO5): words with a space, or one capitalised word, that are not the
+/// pin's own name. Its words, when so.
+fn described_label(row: &Row) -> Option<String> {
+    let name = row.name.trim();
+    row.functions.iter().find_map(|function| {
+        let label = function.label.trim();
+        let mut chars = label.chars();
+        let word = chars.next().is_some_and(char::is_uppercase)
+            && label.chars().count() >= 3
+            && chars.all(char::is_lowercase);
+        let described = label != name && (label.contains(char::is_whitespace) || word);
+        described.then(|| {
+            format!(
+                "Pin {} ({name}): the function label \"{label}\" reads as the table's description; give each function's name as the table prints it (the pin's name, {name}, for its own function, or the function table's name), not the description's words.",
+                row.number.text()
+            )
+        })
+    })
 }
 
 /// A signal that goes both ways given as two functions, one input and one

@@ -841,7 +841,7 @@ fn a_part_made_by_a_child_is_placed_from_the_library_with_the_file_s_copper() ->
     answers[2] = says(
         "w3",
         "package-values",
-        json!({"params": {"span": 3_300_000},
+        json!({"params": {"span": "3.3 mm"},
             "stated": {"count": 6, "pitch": {"value": 0.95}}}),
     );
     replies.extend(answers);
@@ -928,7 +928,7 @@ fn a_library_part_whose_nc_pin_the_board_wires_is_not_placed() -> Fallible {
     answers[2] = says(
         "w3",
         "package-values",
-        json!({"params": {"span": 3_300_000},
+        json!({"params": {"span": "3.3 mm"},
             "stated": {"count": 6, "pitch": {"value": 0.95}}}),
     );
     replies.extend(answers);
