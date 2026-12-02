@@ -1466,6 +1466,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 revision: 0,
                 modes: modes::Work {
                     attempts: attempts(modes::KIND_DEFAULT),
+                    ask: policies
+                        .decisions
+                        .get(modes::KIND_DEFAULT)
+                        .is_some_and(|policy| {
+                            policy.unverified == "ask"
+                                && policy.methods.iter().any(|m| matches!(m, Method::Person))
+                        }),
                     ..modes::Work::default()
                 },
                 marking: marking::Marking::new(
@@ -1760,6 +1767,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 }
                             }
                             let mut requests = pins::records(decisions);
+                            // Each pin's functions, which its default is chosen among.
+                            modes::keep(&mut state);
                             state.chunk_rows.clear();
                             requests.extend(ask(&mut state, "pin-edit", Phase::PinEdit));
                             requests
@@ -2537,6 +2546,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             }
             if entry.what == "pin-large" {
                 let requests = pins::large_answered(&mut state);
+                return Ok((state, requests));
+            }
+            if entry.what == "mode-ask" {
+                let requests = modes::answered(&mut state, &action, &values, limit);
                 return Ok((state, requests));
             }
             if entry.what == "pin-check" {

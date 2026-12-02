@@ -37,6 +37,7 @@
         "person"
       ],
       "pass": ["on-page", "is-a-function", "rules-hold"],
+      "unverified": "ask",
       "attempts": 3
     },
     "marking.text": {

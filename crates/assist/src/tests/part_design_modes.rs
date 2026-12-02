@@ -164,15 +164,12 @@ fn a_default_that_is_not_the_pins_goes_back_with_the_engines_words() -> Fallible
     Ok(())
 }
 
-/// The P3 case: defaults that break the part's own rules. Both pins start
-/// as SPI0's clock, a single signal; the preview of the document with the
-/// defaults finds the conflict, the model is told, and nothing is applied
-/// until the defaults hold. With every attempt spent the same way, no
-/// default is written and the decisions stay open with why.
-#[test]
-fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
+/// Both pins read as SPI0's clock, every attempt the same: the reading
+/// that breaks the part's own rules.
+fn sck_run(person: Chooser) -> Fallible<Ran> {
     let sck = |id: &str| defaults(id, &[("3", "SCK", "SCK"), ("6", "SCK", "SCK")]);
-    let ran = pins_run_on(
+    pins_run_as(
+        person,
         SCK_TABLE,
         vec![
             two_function_rows("p1"),
@@ -181,7 +178,32 @@ fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
             sck("d3"),
             sck("d4"),
         ],
-    )?;
+        &mut profiled_session(),
+    )
+}
+
+/// The defaults item the run showed: its data.
+fn defaults_item(ran: &Ran) -> Fallible<&Value> {
+    ran.person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "defaults")
+        .map(|(_, data)| data)
+        .ok_or_else(|| format!("no defaults item\n{}", ran.record).into())
+}
+
+/// The P3 case: defaults that break the part's own rules. Both pins start
+/// as SPI0's clock, a single signal; the preview of the document with the
+/// defaults finds the conflict, the model is told, and nothing is applied
+/// until the defaults hold. With every attempt spent the same way, no
+/// default is written; the person is asked (the policy says so), and when
+/// they leave them, the decisions stay open with why.
+#[test]
+fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
+    let ran = sck_run(Chooser {
+        acts: vec!["leave"],
+        ..Chooser::default()
+    })?;
     let (_, result) = result(&ran.outcome)?;
     assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
     let told = asked(&ran);
@@ -208,10 +230,111 @@ fn a_default_that_breaks_a_rule_is_caught_by_the_preview() -> Fallible {
         assert!(
             decision
                 .question
-                .contains("Not written: With these defaults the part breaks its own rules"),
+                .contains("Not written: the person left them open."),
             "{}",
             decision.question
         );
     }
+    // The item said why they were open.
+    let item = defaults_item(&ran)?;
+    assert!(
+        item["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("With these defaults the part breaks its own rules")),
+        "{item}"
+    );
+    Ok(())
+}
+
+/// A pin left open reaches the person: the defaults item offers each
+/// pin's own functions, marks the one read with the page that prints it,
+/// and shows the pin table's page beside them. The person's choices go
+/// through the same engine checks and are written as theirs: the read
+/// value stays as the candidate, the answer is the person's.
+#[test]
+fn the_person_sets_the_defaults_the_model_could_not() -> Fallible {
+    let ran = sck_run(Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"chosen": {"default/0": ["EN"], "default/1": ["SCK"]}})],
+        ..Chooser::default()
+    })?;
+    let item = defaults_item(&ran)?;
+    let pin3 = &item["pins"][0];
+    assert_eq!(pin3["heading"], "Pin 3: the table prints SCK", "{item}");
+    let titles: Vec<&str> = pin3["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| o["title"].as_str())
+        .collect();
+    assert_eq!(
+        titles,
+        ["EN", "SCK (read)", "None: a state at reset"],
+        "{item}"
+    );
+    assert_eq!(pin3["options"][1]["evidence"][0]["quote"], "SCK");
+    assert_eq!(item["source"]["page"], 1, "{item}");
+    for (pin, value, read) in [("3", "EN", "SCK"), ("6", "SCK", "SCK")] {
+        let id = format!("pin/{pin}/default");
+        let ((got, by), status) =
+            answered(&ran, &id).map_err(|e| format!("{e}\n{}", ran.record))?;
+        assert_eq!(
+            (got.as_str(), by.as_str(), status),
+            (value, "person", Status::Settled),
+            "pin {pin}\n{}",
+            ran.record
+        );
+        let decision = ran.outcome.ledger.get(&id).ok_or("no decision")?;
+        assert_eq!(
+            decision.candidates.first().map(|c| c.value.as_str()),
+            Some(read),
+            "pin {pin}: the read value stays beside the person's"
+        );
+    }
+    // The run's line now starts with publishing and is cut at 256 bytes:
+    // the two defaults set are counted in the ledger instead.
+    let set = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .filter(|d| d.id.ends_with("/default") && d.status == Status::Settled)
+        .count();
+    assert_eq!(set, 2, "{}", ran.record);
+    Ok(())
+}
+
+/// The person's choice is held like the model's: a choice that still
+/// breaks the part's rules is not written, and is not sent back to the
+/// model; the pins stay open with the preview's words.
+#[test]
+fn a_persons_default_that_breaks_a_rule_is_not_written() -> Fallible {
+    let ran = sck_run(Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"chosen": {"default/0": ["SCK"], "default/1": ["SCK"]}})],
+        ..Chooser::default()
+    })?;
+    assert_eq!(
+        ran.person
+            .items
+            .iter()
+            .filter(|(l, _)| l == "defaults")
+            .count(),
+        1,
+        "the person is asked once"
+    );
+    let decision = ran
+        .outcome
+        .ledger
+        .get("pin/3/default")
+        .ok_or("no decision")?;
+    assert_eq!(decision.status, Status::Open, "{decision:?}");
+    assert!(
+        decision
+            .question
+            .contains("Not written: With these defaults the part breaks its own rules"),
+        "{}",
+        decision.question
+    );
     Ok(())
 }

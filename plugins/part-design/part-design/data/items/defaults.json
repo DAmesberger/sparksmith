@@ -1,0 +1,11 @@
+{"format": 1, "name": "defaults", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "row", "parts": [
+    {"part": "stack", "parts": [
+      {"part": "each", "at": "/pins", "parts": [
+        {"part": "text", "at": "/heading", "style": "heading"},
+        {"part": "options", "id": "default", "at": "/options"}]}]},
+    {"part": "excerpt", "at": "/source"}]}],
+ "actions": [{"id": "leave", "title": "Leave the defaults open"},
+             {"id": "apply", "title": "Set the defaults", "primary": true}]}
