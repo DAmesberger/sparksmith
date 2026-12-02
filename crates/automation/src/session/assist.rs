@@ -412,6 +412,16 @@ impl Session {
         Ok((title, pages))
     }
 
+    /// `assist.review_report`: the run's report from its ledger alone.
+    pub(super) fn review_report(params: &crate::review::ReviewReportParams) -> Result<Value> {
+        crate::review::report_from_ledger(params)
+            .and_then(|report| {
+                serde_json::to_value(crate::review::ReviewReportReply { report })
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|why| refused("assist.review_report", why))
+    }
+
     pub(super) fn document_text(&mut self, params: DocumentTextParams) -> Result<Value> {
         let title = self.document_title(bounded(params.document.as_deref())?)?;
         let pages = match params.pages.as_deref() {

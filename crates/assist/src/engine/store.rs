@@ -42,28 +42,30 @@ impl Blobs {
     /// `value` with every `{"$ref": handle, "at"?: pointer}` object replaced
     /// by what the handle holds (at the pointer): how a call's parameters
     /// name content too large for a request. A handle this run does not
-    /// hold is an error naming it.
-    pub fn resolve(&self, value: &Value) -> Result<Value, String> {
+    /// hold is an error naming it. [`LEDGER`] names the run's ledger,
+    /// `ledger`, as it stands now.
+    pub fn resolve(&self, value: &Value, ledger: &Value) -> Result<Value, String> {
         match value {
             Value::Object(map) => {
                 if let Some(Value::String(handle)) = map.get("$ref")
                     && map.keys().all(|key| key == "$ref" || key == "at")
                 {
-                    let held = self
-                        .get(handle)
+                    let held = (handle == LEDGER)
+                        .then_some(ledger)
+                        .or_else(|| self.get(handle))
                         .ok_or_else(|| format!("The handle {handle} is not one this run holds."))?;
                     let at = map.get("at").and_then(Value::as_str).unwrap_or("");
                     return super::view::read(held, at)
                         .ok_or_else(|| format!("The handle {handle} holds nothing at {at:?}."));
                 }
                 map.iter()
-                    .map(|(key, value)| Ok((key.clone(), self.resolve(value)?)))
+                    .map(|(key, value)| Ok((key.clone(), self.resolve(value, ledger)?)))
                     .collect::<Result<serde_json::Map<String, Value>, String>>()
                     .map(Value::Object)
             }
             Value::Array(items) => items
                 .iter()
-                .map(|item| self.resolve(item))
+                .map(|item| self.resolve(item, ledger))
                 .collect::<Result<Vec<Value>, String>>()
                 .map(Value::Array),
             other => Ok(other.clone()),
@@ -128,14 +130,19 @@ mod tests {
             "document": {"$ref": "blob:1"},
             "first": {"$ref": "blob:1", "at": "/rows/0"},
             "note": {"$ref": "kept as it is", "other": true}});
-        let filled = blobs.resolve(&params)?;
+        let filled = blobs.resolve(&params, &json!({"decisions": [{"id": "pin/1"}]}))?;
+        let ledger = blobs.resolve(
+            &json!({"of": {"$ref": LEDGER, "at": "/decisions/0/id"}}),
+            &json!({"decisions": [{"id": "pin/1"}]}),
+        )?;
+        assert_eq!(ledger, json!({"of": "pin/1"}));
         assert_eq!(filled["document"]["rows"][1]["number"], "2");
         assert_eq!(filled["first"], json!({"number": "1"}));
         assert_eq!(filled["target"], json!({"draft": 26}));
         assert_eq!(filled["note"]["other"], true);
-        let gone = blobs.resolve(&json!({"document": {"$ref": "blob:9"}}));
+        let gone = blobs.resolve(&json!({"document": {"$ref": "blob:9"}}), &Value::Null);
         assert!(gone.is_err_and(|why| why.contains("blob:9")));
-        let nowhere = blobs.resolve(&json!({"$ref": "blob:1", "at": "/pins"}));
+        let nowhere = blobs.resolve(&json!({"$ref": "blob:1", "at": "/pins"}), &Value::Null);
         assert!(nowhere.is_err_and(|why| why.contains("/pins")));
         Ok(())
     }

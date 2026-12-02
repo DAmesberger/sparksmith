@@ -13,9 +13,9 @@
     {"module": "project", "major": 11, "minor": 0},
     {"module": "library", "major": 6, "minor": 1},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 2, "minor": 0}
+    {"module": "assist", "major": 2, "minor": 1}
   ],
-  "reach": {"project": "read", "library": "edit", "generators": "edit", "assist": "read"},
+  "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
     "datasheets": {
       "type": "files",
@@ -33,7 +33,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "c7dc0f55f6b91b6c44f742c5696c5d73bf2593d58d04a8b8a5d78488772a0004"
+    "sha256": "8aa238be65f2e438c728f2f494c5cca69eb391cedb6dba036b5f46979d3393b4"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -43,7 +43,10 @@
     {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing"]},
     {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
-    {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]}
+    {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},
+    {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
+    {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
+    {"kind": "part.publish", "title": "Whether the part is published to the library"}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

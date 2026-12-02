@@ -448,6 +448,9 @@ pub enum Request {
     /// Check a datasheet review report against the drafts.
     #[serde(rename = "library.review_check")]
     ReviewCheck(crate::review::ReviewCheckParams),
+    /// The review report of a plugin run, built from its ledger.
+    #[serde(rename = "assist.review_report")]
+    ReviewReport(crate::review::ReviewReportParams),
     /// C4: the emitted firmware pin-configuration text.
     #[serde(rename = "firmware.export_preview")]
     FirmwarePreview(firmware::FirmwareParams),
@@ -678,6 +681,7 @@ declare_requests! {
     KicadCompare "kicad.compare_copper" Read "Compare footprint copper with KiCad's" [in kicad, effect(World), since(1, 0)],
     KicadBuild "kicad.build" Ask "Build a project from a KiCad read" [in kicad, long, effect(World), since(1, 0)],
     DocumentText "assist.document_text" Read "Read an attached document's text" [in assist, link, effect(World), since(1, 0)],
+    ReviewReport "assist.review_report" Read "Review report from a run's ledger" [in assist, effect(Pure), since(2, 1)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World), since(1, 0)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World), since(1, 0)],
     WorkingPreview "assist.pinout_preview" Read "Preview a working pinout document" [in assist, long, link, effect(World), since(1, 0)],
@@ -1173,6 +1177,11 @@ impl Request {
                 DocumentText,
                 "Read the text of pages of a document attached to this run, by its title.",
                 "The text taken from pages of a document the host attached to this session (an assistant run's datasheets), each marked === page N ===: every page, or pages such as 3-5 or 1, 4. By title, never by path; a session without attached documents refuses it.",
+            ),
+            entry!(
+                ReviewReport,
+                "Build the review report of a plugin run from its ledger, for library.review_check.",
+                "The review report of a run's part from its ledger ({\"$ref\": \"ledger:\"} in a plugin run): one value for each answered decision read off a page, with its document, page, location, confidence and, in its note, the decision's id, method and checks; an open question for each decision a person checks first (what they set, what no check bore out, what the samples did not agree on), and these lead. Nothing is read again or added. Not a document change.",
             ),
             entry!(
                 DocumentPage,
@@ -1964,6 +1973,7 @@ impl Session {
             Request::ImportSvg(params) => return self.import_svg(params),
             Request::OpenPreview(params) => return self.open_preview(params),
             Request::PinoutSchema(_) => return self.pinout_schema(),
+            Request::ReviewReport(params) => return Self::review_report(&params),
             Request::ReviewCheck(params) => {
                 return match &params.body {
                     None => Ok(crate::review::check(

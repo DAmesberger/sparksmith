@@ -213,6 +213,23 @@ struct EditPin<'a> {
     functions: Vec<EditFunction<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<&'a str>,
+    /// The pin table's page, which every function of the row is read off:
+    /// the review holds each imported function to it.
+    source: Span,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Span {
+    page: u32,
+    table: &'static str,
+}
+
+fn span(state: &State) -> Span {
+    Span {
+        page: state.pages.pin_table,
+        table: "pin table",
+    }
 }
 
 #[derive(Serialize)]
@@ -616,6 +633,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             },
             functions,
             default,
+            source: span(state),
         });
     }
     let rows = pins.len();
@@ -1341,6 +1359,7 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
                 },
                 default: (functions.len() > 1).then(|| functions[0].label),
                 functions,
+                source: span(state),
             }
         })
         .collect();
