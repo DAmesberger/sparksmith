@@ -373,3 +373,33 @@ fn the_palette_ranks_a_plugin_named_by_the_query_first() -> Fallible {
     }
     Ok(())
 }
+
+/// A wait is for its condition, not a time: one that a run cannot bring
+/// any more (the run was stopped) gives up as soon as the run has ended,
+/// naming what it waited for, long before the bound for a hung test.
+#[test]
+fn a_wait_the_ended_run_cannot_meet_gives_up_naming_it() -> Fallible {
+    let (mut ax, _) = started(LARGE)?;
+    wait(&mut ax, "the generator choice", |ax| {
+        ax.has(Role::Button, "Choose")
+    })?;
+    ax.button("Stop Step fixture")?;
+    let started = std::time::Instant::now();
+    let Err(why) = ax.until("a card the stopped run never shows", |ax| {
+        ax.has(Role::Button, "Apply the drawing's values")
+    }) else {
+        return Err("a stopped run met the condition".into());
+    };
+    let why = why.to_string();
+    assert!(
+        why.starts_with(
+            "a card the stopped run never shows did not happen: the run ended without it"
+        ),
+        "{why}"
+    );
+    assert!(
+        started.elapsed() < super::super::ax_harness::PATIENCE / 4,
+        "it gave up at the run's end, not at the bound"
+    );
+    Ok(())
+}

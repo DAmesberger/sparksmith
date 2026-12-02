@@ -9,7 +9,7 @@
 //! undoes the whole run as one step. Stop mid-run leaves the document as it
 //! was; Just chat goes on as chat; the start page's Create from datasheet…
 //! opens the chat on the card. At 1024×640 and 1920×1080.
-use super::super::ax_harness::{Ax, Fallible, PATIENCE};
+use super::super::ax_harness::{Ax, Fallible};
 use crate::assistant::State;
 use crate::assistant::worker::ChatModel;
 use crate::shell::Workspace;
@@ -118,23 +118,11 @@ impl egui::DroppedFile for Dropped {
     }
 }
 
-/// Frames until `done`, for up to [`PATIENCE`] of real time (a run's steps
-/// take real work: the PDF read, the generator); the error shows the chat.
-pub(super) fn wait(ax: &mut Ax, what: &str, mut done: impl FnMut(&Ax) -> bool) -> Fallible {
-    let deadline = std::time::Instant::now() + PATIENCE;
-    while std::time::Instant::now() < deadline {
-        ax.frame(vec![]);
-        if done(ax) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    Err(format!(
-        "{what} did not happen; the chat is {:?}:\n{}",
-        ax.app.assistant.conversation.state,
-        ax.dump()
-    )
-    .into())
+/// Frames until `done` ([`Ax::until`]: the condition, not a time); the
+/// error shows the chat.
+pub(super) fn wait(ax: &mut Ax, what: &str, done: impl FnMut(&Ax) -> bool) -> Fallible {
+    ax.until(what, done)
+        .map_err(|why| format!("{why}:\n{}", ax.dump()).into())
 }
 
 /// Drop EXR-22's datasheet on the window; the workflow's compact card
