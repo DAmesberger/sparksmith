@@ -236,6 +236,9 @@ pub struct Assistant {
     pub(crate) follow: bool,
     /// The transcript's scroll offset at the end of the last frame.
     transcript_offset: Option<f32>,
+    /// A reveal's scroll is still under way: the frames it animates over
+    /// are ours, not the person's (see [`Reveal`]).
+    reveal: Reveal,
     /// Where the transcript shows, last frame (tests reach its buttons).
     pub(crate) transcript_rect: egui::Rect,
     /// The app's data folder plugin runs are kept in: this one (tests),
@@ -289,6 +292,7 @@ impl Default for Assistant {
             blocks: crate::run_blocks::RunBlocks::default(),
             follow: true,
             transcript_offset: None,
+            reveal: Reveal::None,
             transcript_rect: egui::Rect::NOTHING,
             data_dir: None,
             runs: Vec::new(),
@@ -442,13 +446,26 @@ impl Assistant {
         // offset moved this frame and nothing of ours moved it. Away from
         // the end stops following; down onto the end starts it again. A
         // re-layout that shortens the content clamps the offset up onto
-        // the end, which is not the person coming back to it.
+        // the end, which is not the person coming back to it. A reveal's
+        // own scroll is animated over the frames after it asks: those moves
+        // are ours too, until the offset comes to rest.
         let offset = shown.state.clamped_offset().y;
         let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
         let revealed = self.blocks.take_revealed();
+        let brought = self.blocks.take_brought();
+        let moved = self
+            .transcript_offset
+            .is_some_and(|before| (offset - before).abs() > 0.5);
+        self.reveal = if revealed || brought {
+            Reveal::Asked(0)
+        } else {
+            self.reveal.after(moved)
+        };
         if let Some(before) = self.transcript_offset
-            && (offset - before).abs() > 0.5
+            && moved
             && !revealed
+            && !brought
+            && self.reveal == Reveal::None
         {
             if offset < end - 1.0 {
                 self.follow = false;
@@ -1352,6 +1369,35 @@ fn card_frame(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
             ui.set_width(ui.available_width());
             add(ui);
         });
+}
+
+/// Where a reveal's scroll stands. egui applies a `scroll_to_rect` from
+/// the next frame on, animated over several: the transcript's offset moves
+/// with nobody scrolling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reveal {
+    None,
+    /// Asked, this many frames ago, and not yet moving.
+    Asked(u8),
+    /// Moving towards the item.
+    Moving,
+}
+
+impl Reveal {
+    /// Frames a reveal may take to start moving; a reveal that needs no
+    /// scroll never does.
+    const START_FRAMES: u8 = 4;
+
+    /// The state after a frame in which the offset `moved` or not.
+    fn after(self, moved: bool) -> Self {
+        match (self, moved) {
+            (Reveal::None, _) => Reveal::None,
+            (Reveal::Asked(_) | Reveal::Moving, true) => Reveal::Moving,
+            (Reveal::Moving, false) => Reveal::None,
+            (Reveal::Asked(n), false) if n + 1 >= Self::START_FRAMES => Reveal::None,
+            (Reveal::Asked(n), false) => Reveal::Asked(n + 1),
+        }
+    }
 }
 
 #[cfg(test)]

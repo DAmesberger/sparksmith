@@ -839,6 +839,9 @@ pub struct RunBlocks {
     /// A newly waiting item was brought into view this frame
     /// ([`Self::take_revealed`]).
     revealed: bool,
+    /// A step the person opened was scrolled into view since the last
+    /// call ([`Self::take_brought`]).
+    brought: bool,
 }
 
 impl RunBlocks {
@@ -898,6 +901,12 @@ impl RunBlocks {
         Ok(())
     }
 
+    /// Whether a step the person opened was scrolled into view since the
+    /// last call: that scroll is not the person's.
+    pub fn take_brought(&mut self) -> bool {
+        std::mem::take(&mut self.brought)
+    }
+
     /// Whether a newly waiting item was brought into view since the last
     /// call: the chat then stops following its end.
     pub fn take_revealed(&mut self) -> bool {
@@ -933,6 +942,7 @@ impl RunBlocks {
                 Did::Larger(id) => self.larger = Some((key, id)),
                 Did::Back => self.larger = None,
                 Did::Revealed => self.revealed = true,
+                Did::Brought => self.brought = true,
             }
         }
     }
@@ -987,7 +997,7 @@ impl RunBlocks {
                 Did::Run(action) => self.outbox.push(action),
                 Did::Larger(_) => {}
                 Did::Back => self.larger = None,
-                Did::Revealed => {}
+                Did::Revealed | Did::Brought => {}
             }
         }
         true
@@ -1009,6 +1019,18 @@ enum Did {
     /// A newly waiting item was scrolled to its top: the chat stops
     /// following its end.
     Revealed,
+    /// A step the person opened was scrolled into view: the scroll is
+    /// the chat's, not the person's.
+    Brought,
+}
+
+/// What a step the person just opened (`opened`) shows comes into view,
+/// with the least scroll that shows it.
+fn bring(ui: &egui::Ui, opened: bool, drawn: egui::Rect, actions: &mut Vec<Did>) {
+    if opened {
+        ui.scroll_to_rect(drawn, None);
+        actions.push(Did::Brought);
+    }
 }
 
 /// Draw `block` (the child at `path` of block `key`), its steps when open.
@@ -1143,17 +1165,25 @@ fn show_block(
                             "asked"
                         };
                         let shown = block.opened.contains(&index);
-                        if disclosure(ui, shown, &format!("Model: {prompt}"), state, None).clicked()
-                        {
+                        let clicked =
+                            disclosure(ui, shown, &format!("Model: {prompt}"), state, None)
+                                .clicked();
+                        if clicked {
                             toggle(&mut block.opened, index);
                         }
                         if block.opened.contains(&index) {
-                            crate::kit::note(ui, "Given");
-                            detail(ui, &cut(given));
-                            if let Some(answered) = answered {
-                                crate::kit::note(ui, "Answered");
-                                detail(ui, &cut(answered));
-                            }
+                            let drawn = ui
+                                .scope(|ui| {
+                                    crate::kit::note(ui, "Given");
+                                    detail(ui, &cut(given));
+                                    if let Some(answered) = answered {
+                                        crate::kit::note(ui, "Answered");
+                                        detail(ui, &cut(answered));
+                                    }
+                                })
+                                .response
+                                .rect;
+                            bring(ui, clicked, drawn, actions);
                         }
                     }
                     Step::Call {
@@ -1169,18 +1199,25 @@ fn show_block(
                             }
                         };
                         let shown = block.opened.contains(&index);
-                        if disclosure(ui, shown, entry, state, level).clicked() {
+                        let clicked = disclosure(ui, shown, entry, state, level).clicked();
+                        if clicked {
                             toggle(&mut block.opened, index);
                         }
                         if block.opened.contains(&index) {
-                            if !params.is_empty() {
-                                crate::kit::note(ui, "Input");
-                                detail(ui, &cut(params));
-                            }
-                            if let Some((reply, _)) = reply {
-                                crate::kit::note(ui, "Reply");
-                                detail(ui, &cut(reply));
-                            }
+                            let drawn = ui
+                                .scope(|ui| {
+                                    if !params.is_empty() {
+                                        crate::kit::note(ui, "Input");
+                                        detail(ui, &cut(params));
+                                    }
+                                    if let Some((reply, _)) = reply {
+                                        crate::kit::note(ui, "Reply");
+                                        detail(ui, &cut(reply));
+                                    }
+                                })
+                                .response
+                                .rect;
+                            bring(ui, clicked, drawn, actions);
                         }
                     }
                     Step::Child(child) => {
