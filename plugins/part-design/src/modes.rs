@@ -1,0 +1,744 @@
+//! Step 2 of the flow, the pin modes (`docs/design/decision-engine.md`
+//! §7.1): which function each pin takes when nothing is selected, its
+//! default. It runs after the pins are applied to the made part's draft
+//! ([`crate::next`]); with pins that were not applied it is not reached,
+//! and says so.
+//!
+//! The model reads off the pin table what the table prints for each pin's
+//! default or reset state (`printed`) and the function those words name.
+//! Every value is then held, before anything is written:
+//!
+//! - the printed words are on the pin table's page, as whole words;
+//! - words the bundle's reset map knows (`data/maps/reset-states.json`)
+//!   describe a state, never a function: the pin has no default, by that
+//!   rule, whatever the model named. A phrase the map does not know leaves
+//!   the pin to the model; nothing is guessed from a near match;
+//! - the engine sets each default by its label (`assist.pinout_edit`'s
+//!   `defaults`) and refuses a pin that is not there or a default that is
+//!   not one of that pin's functions;
+//! - the preview of the document with the defaults finds no conflict
+//!   between them and no rule they break.
+//!
+//! A refusal goes back to the model in the checker's words while the
+//! policy allows. Then no default is written: the decisions stay open,
+//! with why, for the review to list.
+use crate::{Phase, Request, Stage, State, ask, decision, json, verified};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use sparksmith_generator_sdk::abi::codec;
+use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
+use sparksmith_generator_sdk::step::wire::{
+    Answer, Candidate, Confidence, Evidence, Source, Status, Usage,
+};
+
+/// The decision kind of one pin's default, as the manifest declares it.
+pub const KIND_DEFAULT: &str = "pin.default";
+/// The bundle's phrases for a state at reset that is no function.
+pub const RESET_MAP: &str = "data/maps/reset-states.json";
+/// The prompt and schema of the model's reading.
+pub const PROMPT: &str = "pin-defaults";
+/// The preview's findings that mean the defaults do not hold together:
+/// two defaults on one single-signal role, a default that is not the
+/// pin's, a rule the defaults break, a combination the part forbids.
+const BROKEN: [&str; 4] = [
+    "function.default_conflict",
+    "function.design_default",
+    "rule.default_conflict",
+    "function.combination",
+];
+
+/// The step's own state ([`State::modes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Work {
+    /// How often the model is asked (the policy's `attempts`), and the
+    /// attempts made.
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default)]
+    pub attempt: u32,
+    /// The reset map's phrases, once read.
+    #[serde(default)]
+    pub reset: Vec<String>,
+    /// The pin table page's text, once read.
+    #[serde(default)]
+    pub page: String,
+    /// The defaults in hand, as read and judged.
+    #[serde(default)]
+    pub rows: Vec<Stated>,
+    /// The rows whose default this step changed in the working document,
+    /// so a refused answer is taken back before the next.
+    #[serde(default)]
+    pub written: Vec<String>,
+    /// Why the last answer was refused, for the next request.
+    #[serde(default)]
+    pub note: String,
+}
+
+/// One pin's default as read and judged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Stated {
+    pub number: String,
+    /// What the table prints for the pin's default or reset state.
+    pub printed: String,
+    /// The function label, empty for none.
+    pub default: String,
+    /// The method: `rule:reset-state-map`, `rule:printed-label` or `model`.
+    pub by: String,
+}
+
+/// One pin as the model reads it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Read {
+    number: String,
+    #[serde(default)]
+    printed: String,
+    #[serde(default)]
+    default: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Answered {
+    #[serde(default)]
+    defaults: Vec<Read>,
+}
+
+/// The pins are done: on to their defaults, or past them with why when
+/// the pins were not applied (the step is not reached; nothing failed).
+pub fn start(state: &mut State) -> Vec<Request> {
+    if state.pins != "applied" {
+        let why = if state.pins == "read" {
+            "the pins are read but not applied to the made part's draft"
+        } else {
+            "the pins were not read"
+        };
+        let mut requests = vec![Request::Record {
+            decisions: vec![not_reached(state, why)],
+        }];
+        say(state, &format!("Defaults not reached: {why}."));
+        requests.extend(crate::next(state, Some(Stage::Modes)));
+        return requests;
+    }
+    ask(state, "mode-map", Phase::Modes)
+}
+
+/// `pin/defaults`, open and unanswered: the step was not reached.
+fn not_reached(state: &State, why: &str) -> crate::Decision {
+    crate::Decision {
+        id: "pin/defaults".into(),
+        kind: KIND_DEFAULT.into(),
+        question: crate::pins::cut(format!(
+            "Which function does each pin of {} take by default? Not reached: {why}.",
+            state.part
+        )),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Open,
+    }
+}
+
+/// Add a sentence to what the run says of the part.
+fn say(state: &mut State, sentence: &str) {
+    state.made_summary = if state.made_summary.is_empty() {
+        sentence.to_string()
+    } else {
+        format!("{} {sentence}", state.made_summary)
+    };
+}
+
+/// The request for `what`, a `mode-*` step.
+pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
+    let call = |entry: &str, params: String, want: &[&str]| Request::Call {
+        id,
+        entry: entry.into(),
+        params,
+        want: want.iter().map(|w| (*w).to_string()).collect(),
+        dry_run: false,
+    };
+    Some(match what {
+        "mode-map" => Request::Data {
+            id,
+            file: RESET_MAP.into(),
+            want: vec!["/reset".into()],
+        },
+        "mode-page" => Request::Data {
+            id,
+            file: state.pin_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "mode-read" => Request::Model {
+            id,
+            prompt: PROMPT.into(),
+            values: crate::text_map(&[
+                ("attempt", state.modes.attempt.to_string()),
+                ("note", state.modes.note.clone()),
+                ("package", state.code.clone()),
+                ("part", state.part.clone()),
+                ("terminals", state.terminals.to_string()),
+            ]),
+            context: vec![state.pin_text.clone()],
+            schema: PROMPT.into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "mode-edit" | "mode-clear" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Patch<'a> {
+                row: String,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                default: Option<&'a str>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Edit<'a> {
+                handle: &'a str,
+                defaults: Vec<Patch<'a>>,
+            }
+            // Clear what an earlier answer wrote, then (for an edit) set
+            // this answer's defaults: a pin with none is cleared too.
+            let mut defaults: Vec<Patch<'_>> = state
+                .modes
+                .written
+                .iter()
+                .filter(|row| {
+                    what == "mode-clear"
+                        || !state
+                            .modes
+                            .rows
+                            .iter()
+                            .any(|s| crate::pins::row_key(&s.number) == **row)
+                })
+                .map(|row| Patch {
+                    row: row.clone(),
+                    default: None,
+                })
+                .collect();
+            if what == "mode-edit" {
+                defaults.extend(state.modes.rows.iter().map(|s| Patch {
+                    row: crate::pins::row_key(&s.number),
+                    default: (!s.default.is_empty()).then_some(s.default.as_str()),
+                }));
+            }
+            call(
+                "assist.pinout_edit",
+                json(&Edit {
+                    handle: &state.pin_doc,
+                    defaults,
+                }),
+                &["/handle"],
+            )
+        }
+        "mode-preview" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Target {
+                target: &'static str,
+                id: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview<'a> {
+                handle: &'a str,
+                target: Target,
+            }
+            call(
+                "assist.pinout_preview",
+                json(&Preview {
+                    handle: &state.pin_doc,
+                    target: Target {
+                        target: "draft",
+                        id: state.component_draft,
+                    },
+                }),
+                &["/findings"],
+            )
+        }
+        "mode-apply" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Apply<'a> {
+                handle: &'a str,
+                expected_revision: u64,
+            }
+            call(
+                "assist.pinout_apply",
+                json(&Apply {
+                    handle: &state.pin_doc,
+                    expected_revision: state.revision,
+                }),
+                &[],
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// A call or a data read answered: `view` is its reply as the `want`
+/// paths select it, `refusal` the host's or engine's words when refused.
+pub fn replied(
+    state: &mut State,
+    what: &str,
+    view: &str,
+    refusal: Option<String>,
+    limit: usize,
+) -> Vec<Request> {
+    match (what, refusal) {
+        ("mode-map", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Map {
+                #[serde(rename = "/reset", default)]
+                reset: Vec<String>,
+            }
+            let map: Map = match refusal {
+                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                Some(_) => Map::default(),
+            };
+            state.modes.reset = map.reset;
+            ask(state, "mode-page", Phase::Modes)
+        }
+        ("mode-page", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Page {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let page: Page = match refusal {
+                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                Some(_) => Page::default(),
+            };
+            state.modes.page = page.text;
+            ask(state, "mode-read", Phase::Modes)
+        }
+        ("mode-edit", Some(why)) => again(
+            state,
+            format!(
+                "The engine refused the defaults: {why}. Name for each pin one of the functions you gave it."
+            ),
+        ),
+        ("mode-edit", None) => {
+            state.modes.written = state
+                .modes
+                .rows
+                .iter()
+                .map(|s| crate::pins::row_key(&s.number))
+                .collect();
+            ask(state, "mode-preview", Phase::Modes)
+        }
+        ("mode-preview", Some(why)) => give_up(state, &format!("the preview was refused: {why}")),
+        ("mode-preview", None) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Finding {
+                #[serde(default)]
+                code: String,
+                #[serde(default)]
+                message: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Found {
+                #[serde(rename = "/findings", default)]
+                findings: Vec<Finding>,
+            }
+            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let broken: Vec<String> = found
+                .findings
+                .into_iter()
+                .filter(|f| BROKEN.contains(&f.code.as_str()))
+                .map(|f| f.message)
+                .collect();
+            if broken.is_empty() {
+                ask(state, "mode-apply", Phase::Modes)
+            } else {
+                again(
+                    state,
+                    format!(
+                        "With these defaults the part breaks its own rules: {} Give the defaults exactly as the table prints them.",
+                        broken.join(" ")
+                    ),
+                )
+            }
+        }
+        ("mode-apply", Some(why)) => give_up(state, &format!("the import was refused: {why}")),
+        ("mode-apply", None) => settled(state),
+        ("mode-clear", _) => {
+            state.modes.written.clear();
+            handed_on(state)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The model's reading answered.
+pub fn modeled(state: &mut State, answers: &[String], said: String, limit: usize) -> Vec<Request> {
+    let answer = answers
+        .first()
+        .and_then(|text| codec::read::<Answered>(text.as_bytes(), limit).ok());
+    let Some(answer) = answer else {
+        return again(state, said);
+    };
+    match judge(
+        &state.modes.page,
+        &state.modes.reset,
+        state.pages.pin_table,
+        &answer.defaults,
+    ) {
+        Err(why) => again(state, why),
+        Ok(rows) if rows.is_empty() => {
+            // The table states no default: nothing to write, which is the
+            // model's word for it and no more.
+            state.modes.rows.clear();
+            let decision = decision(
+                "pin/defaults",
+                KIND_DEFAULT,
+                question(state),
+                Answer {
+                    value: "none stated".into(),
+                    by: "model".into(),
+                    why: crate::pins::cut(format!(
+                        "Page {} states no default or reset state for any pin.",
+                        state.pages.pin_table
+                    )),
+                    verified: Vec::new(),
+                    confidence: Confidence::Low,
+                    usage: Usage::default(),
+                    revision: 0,
+                },
+                Status::Unverified,
+            );
+            let mut requests = vec![Request::Record {
+                decisions: vec![decision],
+            }];
+            say(state, "Defaults: none stated.");
+            requests.extend(crate::next(state, Some(Stage::Modes)));
+            requests
+        }
+        Ok(rows) => {
+            state.modes.rows = rows;
+            ask(state, "mode-edit", Phase::Modes)
+        }
+    }
+}
+
+/// The rules over the model's rows: each printed state on the page as
+/// whole words; a reset phrase is no default, by the map; a pin named
+/// twice, or a function given for words that name none, is refused.
+fn judge(
+    page: &str,
+    reset: &[String],
+    pin_table: u32,
+    read: &[Read],
+) -> Result<Vec<Stated>, String> {
+    let mut rows: Vec<Stated> = Vec::new();
+    let mut missing = Vec::new();
+    for row in read {
+        let number = row.number.trim();
+        let printed = row.printed.trim();
+        if rows.iter().any(|r| r.number == number) {
+            return Err(format!("Pin {number} is given twice. Give each pin once."));
+        }
+        if printed.is_empty() || !stated(page, printed) {
+            missing.push(format!("pin {number}'s {printed}"));
+            continue;
+        }
+        let default = row.default.trim();
+        let (default, by) = if reset.iter().any(|phrase| same(phrase, printed)) {
+            // A state at reset: the pin has no default, whatever was named.
+            (String::new(), "rule:reset-state-map")
+        } else if default.is_empty() {
+            return Err(format!(
+                "For pin {number} the table prints {printed}: name the function those words select, among the functions you gave the pin."
+            ));
+        } else if same(default, printed) {
+            (default.to_string(), "rule:printed-label")
+        } else {
+            (default.to_string(), "model")
+        };
+        rows.push(Stated {
+            number: number.to_string(),
+            printed: printed.to_string(),
+            default,
+            by: by.to_string(),
+        });
+    }
+    if missing.is_empty() {
+        Ok(rows)
+    } else {
+        Err(format!(
+            "Not printed on page {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
+            pin_table,
+            missing.join(", ")
+        ))
+    }
+}
+
+/// The words of `text`, lower case, without the punctuation that bounds
+/// a table cell (as the pins' page check reads a page).
+fn words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|token| {
+            token
+                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+                .to_ascii_lowercase()
+        })
+        .filter(|token| !token.is_empty())
+        .collect()
+}
+
+/// Whether `phrase` is printed in `page` as whole words, in order.
+pub fn stated(page: &str, phrase: &str) -> bool {
+    let (page, phrase) = (words(page), words(phrase));
+    !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
+}
+
+/// Whether two phrases are the same words, whatever the case.
+fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (words(a), words(b));
+    !a.is_empty() && a == b
+}
+
+fn question(state: &State) -> String {
+    crate::pins::cut(format!(
+        "Which function does each pin of {} take by default?",
+        state.part
+    ))
+}
+
+/// The pin table's page, with what it prints for a pin.
+fn evidence(state: &State, quote: &str) -> Evidence {
+    Evidence {
+        source: Source::Document,
+        reference: state.pages.document.clone(),
+        page: state.pages.pin_table,
+        location: "pin table".into(),
+        quote: quote.into(),
+    }
+}
+
+/// `pin/<n>/default` for each pin, as it stands after `verified` checks.
+fn decisions(state: &State, held: bool, note: &str) -> Vec<crate::Decision> {
+    state
+        .modes
+        .rows
+        .iter()
+        .map(|row| {
+            let value = if row.default.is_empty() {
+                "none".to_string()
+            } else {
+                row.default.clone()
+            };
+            let why = if row.default.is_empty() {
+                format!(
+                    "Page {} prints {} for it: a state at reset, no function.",
+                    state.pages.pin_table, row.printed
+                )
+            } else {
+                format!(
+                    "Page {} prints {} for it.",
+                    state.pages.pin_table, row.printed
+                )
+            };
+            let checks = vec![
+                verified("on-page", true, ""),
+                verified("is-a-function", true, ""),
+                verified("rules-hold", true, ""),
+            ];
+            let mut made = decision(
+                &format!("pin/{}/default", row.number),
+                KIND_DEFAULT,
+                crate::pins::cut(if held {
+                    format!(
+                        "Which function does pin {} of {} take by default?",
+                        row.number, state.part
+                    )
+                } else {
+                    // Open, so unanswered: what was read stands as the
+                    // candidate with its page, and the question says why it
+                    // was not written.
+                    format!(
+                        "Which function does pin {} of {} take by default? Not written: {note}",
+                        row.number, state.part
+                    )
+                }),
+                Answer {
+                    value: value.clone(),
+                    by: row.by.clone(),
+                    why: crate::pins::cut(why),
+                    verified: checks,
+                    confidence: if row.by == "model" {
+                        Confidence::Medium
+                    } else {
+                        Confidence::High
+                    },
+                    usage: Usage::default(),
+                    revision: state.revision,
+                },
+                if held { Status::Settled } else { Status::Open },
+            );
+            if !held {
+                made.answer = None;
+            }
+            made.candidates = vec![Candidate {
+                value,
+                title: crate::pins::cut(format!("{} (printed {})", row.number, row.printed)),
+                evidence: vec![evidence(state, &row.printed)],
+            }];
+            made
+        })
+        .collect()
+}
+
+/// The defaults are written and applied: record them and hand on.
+fn settled(state: &mut State) -> Vec<Request> {
+    let mut requests = crate::pins::records(decisions(state, true, ""));
+    let set = state
+        .modes
+        .rows
+        .iter()
+        .filter(|r| !r.default.is_empty())
+        .count();
+    let reset = state.modes.rows.len() - set;
+    // Short: the run's summary is at most 256 bytes over every stage; the
+    // ledger holds each pin's default with its page.
+    let sentence = format!("Defaults: {set} set, {reset} at reset with none.");
+    say(state, &sentence);
+    requests.extend(crate::next(state, Some(Stage::Modes)));
+    requests
+}
+
+/// A refusal: back to the model with why while the policy allows, else
+/// nothing is written.
+fn again(state: &mut State, why: String) -> Vec<Request> {
+    state.modes.note = why.clone();
+    if state.modes.attempt < state.modes.attempts {
+        state.modes.attempt += 1;
+        ask(state, "mode-read", Phase::Modes)
+    } else {
+        give_up(state, &why)
+    }
+}
+
+/// No default is written: the decisions stay open with why, and what an
+/// earlier answer wrote into the working document is taken back first.
+fn give_up(state: &mut State, why: &str) -> Vec<Request> {
+    state.modes.note = why.to_string();
+    let mut requests = Vec::new();
+    let open = if state.modes.rows.is_empty() {
+        vec![crate::Decision {
+            id: "pin/defaults".into(),
+            kind: KIND_DEFAULT.into(),
+            question: question(state),
+            candidates: Vec::new(),
+            answer: None,
+            status: Status::Open,
+        }]
+    } else {
+        decisions(state, false, why)
+    };
+    requests.extend(crate::pins::records(open));
+    if state.modes.written.is_empty() {
+        requests.extend(handed_on(state));
+    } else {
+        requests.extend(ask(state, "mode-clear", Phase::Modes));
+    }
+    requests
+}
+
+/// Past the defaults without writing any: say why and hand on.
+fn handed_on(state: &mut State) -> Vec<Request> {
+    let why = crate::pins::cut(state.modes.note.clone());
+    say(state, &format!("Defaults not written: {why}"));
+    crate::next(state, Some(Stage::Modes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phrase_is_found_as_whole_words_in_order() {
+        let page = "PIN 4 IO4 I/O Hi-Z (pull-up). PIN 5 GPIO5 High impedance";
+        assert!(stated(page, "Hi-Z"));
+        assert!(stated(page, "high impedance"));
+        assert!(stated(page, "pull-up"));
+        assert!(!stated(page, "impedance high"));
+        assert!(!stated(page, "IO"));
+        assert!(!stated(page, ""));
+        assert!(same("Weak Pull-Up", "weak pull-up"));
+        assert!(!same("pull-up", "weak pull-up"));
+    }
+
+    /// The reading judged against `page` (page 1) and the reset phrases.
+    fn judged(page: &str, reset: &[&str], rows: &[Read]) -> Result<Vec<Stated>, String> {
+        let reset: Vec<String> = reset.iter().map(|s| (*s).to_string()).collect();
+        judge(page, &reset, 1, rows)
+    }
+
+    fn read(number: &str, printed: &str, default: &str) -> Read {
+        Read {
+            number: number.into(),
+            printed: printed.into(),
+            default: default.into(),
+        }
+    }
+
+    #[test]
+    fn a_reset_phrase_is_no_default_and_a_printed_label_is_one_by_rule() -> Result<(), String> {
+        let rows = judged(
+            "PIN 4 IO4 Hi-Z PIN 5 GPIO5 U0TXD",
+            &["Hi-Z"],
+            &[
+                read("4", "Hi-Z", "gpio4"),
+                read("5", "U0TXD", "U0TXD"),
+                read("6", "GPIO5", "gpio5_alt"),
+            ],
+        )?;
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.number.as_str(), r.default.as_str(), r.by.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("4", "", "rule:reset-state-map"),
+                ("5", "U0TXD", "rule:printed-label"),
+                ("6", "gpio5_alt", "model"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn words_not_on_the_page_and_unknown_phrases_without_a_function_go_back() {
+        let off = judged("PIN 4 IO4 Hi-Z", &["Hi-Z"], &[read("4", "Tristate", "")]);
+        assert!(
+            off.as_ref()
+                .is_err_and(|why| why.contains("Not printed on page 1 as given: pin 4's Tristate")),
+            "{off:?}"
+        );
+        // Words the map does not know name no function the model gave: the
+        // pin is the model's, never a guess from a near match.
+        let open = judged(
+            "PIN 4 IO4 Floating-ish",
+            &["Hi-Z", "floating"],
+            &[read("4", "Floating-ish", "")],
+        );
+        assert!(
+            open.as_ref()
+                .is_err_and(|why| why.contains("name the function")),
+            "{open:?}"
+        );
+        let twice = judged(
+            "PIN 4 Hi-Z",
+            &["Hi-Z"],
+            &[read("4", "Hi-Z", ""), read("4", "Hi-Z", "")],
+        );
+        assert!(twice.is_err_and(|why| why.contains("given twice")));
+    }
+}

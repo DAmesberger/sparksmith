@@ -166,6 +166,8 @@ struct Ran {
     sent: Vec<String>,
     /// The pin table's model requests.
     pins_sent: Vec<String>,
+    /// The pin defaults' model requests (P3).
+    modes_sent: Vec<String>,
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
@@ -201,6 +203,14 @@ fn run_as(
     if !replies.iter().any(|r| r.to_string().contains("pin-table")) {
         replies.push(pin_rows("ap"));
     }
+    // Then their defaults (P3): the table states none, unless a test
+    // scripts them.
+    if !replies
+        .iter()
+        .any(|r| r.to_string().contains("pin-defaults"))
+    {
+        replies.push(says("ad", "pin-defaults", json!({"defaults": []})));
+    }
     let mut backend = openai(replies, &config);
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
@@ -225,11 +235,14 @@ fn run_as(
         &AtomicBool::new(false),
     )?;
     // The package's requests, and apart from them the pin table's.
-    let (pins_sent, sent): (Vec<String>, Vec<String>) = backend
+    let (modes_sent, rest): (Vec<String>, Vec<String>) = backend
         .wire
         .posts
         .iter()
         .map(|(_, _, body, _)| body["messages"].to_string())
+        .partition(|text| text.contains("default or reset state"));
+    let (pins_sent, sent): (Vec<String>, Vec<String>) = rest
+        .into_iter()
         .partition(|text| text.contains("Give rows "));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
@@ -241,6 +254,7 @@ fn run_as(
         outcome,
         sent,
         pins_sent,
+        modes_sent,
         person,
         record,
         measure,
@@ -872,41 +886,43 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
                 .unwrap_or_default()
         })
         .collect();
+    // Each case whose pins are applied asks the model once more: for the
+    // pins' defaults (P3; the made-up pages print none).
     assert_eq!(
         told,
         [
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
-            "exr6-body-width-read-as-pitch: partial generator requests=4 right=false missing=[] \
+            "exr6-body-width-read-as-pitch: partial generator requests=5 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
-            "exr6-drawing-without-text: partial generator requests=4 right=false missing=[] \
+            "exr6-drawing-without-text: partial generator requests=5 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=4 right=false missing=[] \
+            "exr6-generator: partial generator requests=5 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
-            "exr6-pitch-not-printed: partial generator requests=5 right=false missing=[] \
+            "exr6-pitch-not-printed: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // The 24 November mistakes, made up: each first pin table is
             // refused for what is wrong with it (below), the second is right.
-            "exr6-row-off-page: partial generator requests=5 right=false missing=[] \
+            "exr6-row-off-page: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.table 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=4 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=5 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            "exs6-role-capacity-pad-count: partial generator requests=5 right=false missing=[] \
+            "exs6-role-capacity-pad-count: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-spi-read-as-inputs: partial generator requests=5 right=false missing=[] \
+            "exs6-spi-read-as-inputs: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-two-pins-one-role: partial generator requests=5 right=false missing=[] \
+            "exs6-two-pins-one-role: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Found at step 0: made, with no model request.
@@ -936,8 +952,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         assert!(record.contains(caught), "{case}: {caught}\n{record}");
     }
     // One more request a case on the generator path: its pin table; two
-    // for each made-up case, whose first table is refused.
-    assert_eq!(backend.wire.posts.len(), 43);
+    // for each made-up case, whose first table is refused. Then one for
+    // the pins' defaults (P3) in each of the nine cases whose pins are
+    // applied: 43 + 9.
+    assert_eq!(backend.wire.posts.len(), 52);
     Ok(())
 }
 
@@ -2026,3 +2044,7 @@ fn a_direction_the_person_changes_in_the_pins_item_is_measured_as_changed() -> F
     assert_eq!((kind.changed, kind.confirmed), (1, 0), "{kind:?}");
     Ok(())
 }
+
+/// Step 2, the pin modes (P3): `plugins/part-design/src/modes.rs`.
+#[path = "part_design_modes.rs"]
+mod modes;

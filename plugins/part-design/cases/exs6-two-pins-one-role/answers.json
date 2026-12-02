@@ -227,5 +227,11 @@
         }
       ]
     }
+  },
+  {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
   }
 ]

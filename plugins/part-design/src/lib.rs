@@ -36,6 +36,7 @@
 
 extern crate alloc;
 
+mod modes;
 mod pins;
 mod values;
 
@@ -196,6 +197,7 @@ pub enum Phase {
     PinCheck,
     PinFix,
     PinApply,
+    Modes,
     Done,
     Cancelled,
     Failed,
@@ -377,6 +379,9 @@ pub struct State {
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
+    /// The pin modes' own state (`modes`).
+    #[serde(default)]
+    pub modes: modes::Work,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -675,6 +680,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what.starts_with("mode-") => {
+            modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -760,8 +768,9 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
         .map_or(0, |at| at + 1);
     for stage in STAGES.iter().skip(from) {
         match stage {
+            Stage::Modes => return modes::start(state),
             // Not built yet: on to the one after.
-            Stage::Modes | Stage::Rules | Stage::Marking | Stage::Publish => {}
+            Stage::Rules | Stage::Marking | Stage::Publish => {}
         }
     }
     done(state)
@@ -1383,6 +1392,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 split: Vec::new(),
                 said: Vec::new(),
                 revision: 0,
+                modes: modes::Work {
+                    attempts: attempts(modes::KIND_DEFAULT),
+                    ..modes::Work::default()
+                },
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1897,6 +1910,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("values-check", refusal) => {
                     values::checked(&mut state, refusal.as_ref().map(|r| r.message.as_str()))
                 }
+                // The pin modes take their own refusals: the engine's words
+                // go back to the model.
+                (what, refusal) if what.starts_with("mode-") => {
+                    modes::replied(&mut state, what, &view, refusal.map(|r| r.message), limit)
+                }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
                     end(
@@ -2355,6 +2373,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         }
                         None => values_refused(&mut state, said),
                     }
+                }
+                what if what.starts_with("mode-") => {
+                    modes::modeled(&mut state, &answers, said, limit)
                 }
                 _ => Vec::new(),
             };

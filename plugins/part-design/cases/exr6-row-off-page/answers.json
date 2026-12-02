@@ -165,5 +165,11 @@
       ],
       "peripherals": []
     }
+  },
+  {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
   }
 ]
