@@ -267,3 +267,127 @@ fn what_the_engine_refuses_goes_back_to_the_model_in_its_words() -> Fallible {
     assert_eq!(drafted_template(&session).as_deref(), Some(TEMPLATE));
     Ok(())
 }
+
+/// The person's own mark: a square, drawn for this test.
+const ARTWORK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+
+/// A run with the person's artwork (`artwork`, a file written into the
+/// run's folder) and its licence as further inputs.
+fn artwork_run(
+    artwork: &[u8],
+    name: &str,
+    licence: &str,
+) -> Fallible<(PluginOutcome, Vec<String>, Session)> {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let config = local_config(131_072)?;
+    let mut backend = openai(
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("a4"),
+        ],
+        &config,
+    );
+    let file = dir.path().join(name);
+    std::fs::write(&file, artwork)?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("datasheets".into(), json!([datasheet(&dir, "SOT-23-6")?]));
+    inputs.insert("part".into(), json!("Exemplar EXR-6DBVR"));
+    inputs.insert("artwork".into(), json!([file.to_string_lossy()]));
+    inputs.insert("artwork_licence".into(), json!(licence));
+    let bundle = bundle()?;
+    let outcome = run_plugin(
+        PluginRun {
+            bundle: &bundle,
+            inputs,
+            grant: config.reach.grant(),
+            config: &config,
+            named: None,
+            via: String::new(),
+            window: false,
+            keep: None,
+            cache: None,
+            log: None,
+        },
+        &mut backend,
+        &mut session,
+        &mut Chooser::default(),
+        &AtomicBool::new(false),
+    )?;
+    let sent = backend
+        .wire
+        .posts
+        .iter()
+        .map(|(_, _, body, _)| body["messages"].to_string())
+        .collect();
+    Ok((outcome, sent, session))
+}
+
+/// The person's SVG, held by the run, is the marking: put on the top face
+/// with its licence, and the datasheet is not read for a marking.
+#[test]
+fn the_person_s_artwork_is_the_marking() -> Fallible {
+    let (outcome, sent, session) = artwork_run(ARTWORK.as_bytes(), "mark.svg", "CC0-1.0")?;
+    let (_, result) = result(&outcome)?;
+    assert_eq!(result["marking"], "marked", "{result}");
+    assert!(
+        !sent.iter().any(|s| {
+            s.contains("Find the page that shows the part's marking")
+                || s.contains("Give the marking of")
+        }),
+        "no model request for the marking"
+    );
+    let decided = outcome
+        .ledger
+        .get("marking/text")
+        .and_then(|d| d.answer.as_ref())
+        .ok_or("no marking decision")?;
+    assert_eq!(decided.value, "artwork:mark.svg");
+    assert_eq!(decided.by, "person");
+    let engine = session.engine();
+    let component = engine
+        .project()
+        .library
+        .components
+        .first()
+        .ok_or("no part")?
+        .id;
+    let Some(Definition::Component(c)) = engine.drafts().get(component).map(|d| &d.definition)
+    else {
+        return Err("no component draft".into());
+    };
+    let spec = c.marking.as_ref().ok_or("no marking")?;
+    let licence = spec.items.iter().find_map(|item| match item {
+        MarkingItem::Artwork {
+            licence, size_nm, ..
+        } => Some((licence.clone(), *size_nm)),
+        _ => None,
+    });
+    let (licence, size) = licence.ok_or("no artwork item")?;
+    assert_eq!(licence.as_deref(), Some("CC0-1.0"));
+    assert!(size.iter().all(|nm| nm.get() > 0), "sized to the top face");
+    Ok(())
+}
+
+/// Artwork without its licence is refused before anything is asked; a
+/// file that is not an SVG whatever its name is refused by the host.
+#[test]
+fn artwork_without_a_licence_or_not_an_svg_is_refused() -> Fallible {
+    let (outcome, sent, _) = artwork_run(ARTWORK.as_bytes(), "mark.svg", " ")?;
+    match &outcome.end {
+        End::Failed(why) => assert!(why.contains("give the licence of mark.svg"), "{why}"),
+        other => return Err(format!("{other:?}").into()),
+    }
+    assert!(sent.is_empty(), "nothing was asked");
+    let (outcome, _, _) = artwork_run(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", "mark.svg", "CC0-1.0")?;
+    match &outcome.end {
+        End::Failed(why) => assert!(
+            why.contains("mark.svg is image/png; this input takes image/svg+xml"),
+            "{why}"
+        ),
+        other => return Err(format!("{other:?}").into()),
+    }
+    Ok(())
+}

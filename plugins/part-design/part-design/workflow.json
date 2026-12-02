@@ -29,11 +29,26 @@
       "title": "Part name",
       "help": "The manufacturer and the complete part number, e.g. Texas Instruments TPS22990DMLR",
       "max": 64
+    },
+    "artwork": {
+      "type": "files",
+      "title": "Marking artwork",
+      "help": "Your own SVG for the marking, in place of the datasheet's text. Never a logo you have no right to.",
+      "optional": true,
+      "accept": ["image/svg+xml"],
+      "max": 1
+    },
+    "artwork_licence": {
+      "type": "text",
+      "title": "Artwork licence",
+      "help": "The artwork's licence: an SPDX id or your own terms",
+      "optional": true,
+      "max": 256
     }
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "c04192b84398ece963e1408454fdbb486f83eeaf5efc474774c6b6187d6f8ca6"
+    "sha256": "0b0d5224c4b2ded7c91261e40b610a174fdd19e4ba35c0970691f9f529c6d185"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

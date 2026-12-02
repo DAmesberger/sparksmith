@@ -105,6 +105,12 @@ const MAX_LENGTH_TEXT: usize = 16;
 struct Inputs {
     part: String,
     datasheets: Vec<Sheet>,
+    /// The person's own artwork for the marking, a file the run holds.
+    #[serde(default)]
+    artwork: Vec<marking::HeldFile>,
+    /// The artwork's licence: an SPDX id or the owner's terms.
+    #[serde(default)]
+    artwork_licence: String,
 }
 
 /// One attached document, as the host gives a `files` input.
@@ -1284,6 +1290,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             if inputs.datasheets.is_empty() {
                 return Err("give at least one datasheet".into());
             }
+            let artwork = marking::artwork(&inputs.artwork, &inputs.artwork_licence)?;
             let attempts = |kind: &str| {
                 policies
                     .decisions
@@ -1358,7 +1365,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         .decisions
                         .get(marking::KIND_MARKING)
                         .is_some_and(|policy| policy.unverified == "ask"),
-                ),
+                )
+                .with_artwork(artwork),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)

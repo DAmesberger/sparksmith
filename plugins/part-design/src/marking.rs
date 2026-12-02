@@ -108,6 +108,15 @@ pub struct Marking {
     /// The person chose to mark the part with the lines as read.
     #[serde(default)]
     pub by_person: bool,
+    /// The person's own artwork, when given: the marking is that.
+    #[serde(default)]
+    pub artwork: Option<Artwork>,
+    /// The handle of the package's surfaces and the place of its top
+    /// face among them: the artwork takes that face's size.
+    #[serde(default)]
+    pub surfaces: String,
+    #[serde(default)]
+    pub top: u32,
 }
 
 impl Marking {
@@ -118,6 +127,62 @@ impl Marking {
             ..Self::default()
         }
     }
+
+    pub fn with_artwork(mut self, artwork: Option<Artwork>) -> Self {
+        self.by_person = artwork.is_some();
+        self.artwork = artwork;
+        self
+    }
+}
+
+/// A file the run holds, as the host gives a `files` input that is not a
+/// document: its handle, never its path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct HeldFile {
+    pub title: String,
+    pub handle: String,
+    pub media_type: String,
+    #[serde(default)]
+    pub bytes: u64,
+}
+
+/// The person's artwork for the marking and its licence.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct Artwork {
+    pub title: String,
+    pub handle: String,
+    pub licence: String,
+}
+
+/// The artwork input: none, or one SVG with its licence. Artwork without
+/// a licence is refused before anything is asked.
+pub fn artwork(files: &[HeldFile], licence: &str) -> Result<Option<Artwork>, String> {
+    let file = match files {
+        [] => return Ok(None),
+        [file] => file,
+        _ => return Err("give one artwork file".into()),
+    };
+    if file.media_type != "image/svg+xml" {
+        return Err(format!(
+            "{} is {}; the marking's artwork is an SVG",
+            file.title, file.media_type
+        ));
+    }
+    let licence = licence.trim();
+    if licence.is_empty() {
+        return Err(format!(
+            "give the licence of {}: an SPDX id or your own terms",
+            file.title
+        ));
+    }
+    Ok(Some(Artwork {
+        title: file.title.clone(),
+        handle: file.handle.clone(),
+        licence: licence.to_string(),
+    }))
 }
 
 /// The marking step, once the pins have their outcome: `summary` is what
@@ -134,7 +199,23 @@ pub fn start(state: &mut State, summary: String) -> Vec<Request> {
     if state.component_draft == 0 {
         return ask(state, "mark-draft", Phase::Marking);
     }
-    outlines(state)
+    after_draft(state)
+}
+
+/// The component is drafted: the person's artwork is sized to the top
+/// face, else the marking is read off the datasheet.
+fn after_draft(state: &mut State) -> Vec<Request> {
+    if state.marking.artwork.is_none() {
+        return outlines(state);
+    }
+    if state.package_id == 0 {
+        return finish(
+            state,
+            "unmarked",
+            "the generator's report names no package to put the artwork on.",
+        );
+    }
+    ask(state, "mark-surfaces", Phase::Marking)
 }
 
 /// The outlines' text, a parallel group: the rule looks for the heading.
@@ -246,37 +327,77 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
             waits: Waits::Once,
             place: PLACE_CHAT.into(),
         },
+        "mark-surfaces" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Surfaces {
+                package: u64,
+            }
+            call(
+                "library.marking_surfaces",
+                json(&Surfaces {
+                    package: state.package_id,
+                }),
+                &["/surfaces/*/on"],
+            )
+        }
         // "mark-set"
         _ => {
+            /// The held SVG's text, which the host puts in place.
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Item {
-                item: &'static str,
-                template: String,
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: String,
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Input {
-                items: Vec<Item>,
+            #[serde(tag = "item", rename_all = "snake_case")]
+            enum Item<'a> {
+                Text {
+                    template: String,
+                },
+                Artwork {
+                    svg: Held<'a>,
+                    size_mm: Held<'a>,
+                    licence: &'a str,
+                },
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Set {
+            struct Input<'a> {
+                items: Vec<Item<'a>>,
+            }
+            let item = match &marking.artwork {
+                Some(artwork) => Item::Artwork {
+                    svg: Held {
+                        handle: &artwork.handle,
+                        at: "/text".into(),
+                    },
+                    size_mm: Held {
+                        handle: &marking.surfaces,
+                        at: format!("/surfaces/{}/size", marking.top),
+                    },
+                    licence: &artwork.licence,
+                },
+                None => Item::Text {
+                    template: template(&marking.lines),
+                },
+            };
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Set<'a> {
                 expected_revision: u64,
                 draft: u64,
-                marking: Input,
+                marking: Input<'a>,
             }
             call(
                 "library.set_marking",
                 json(&Set {
                     expected_revision: state.revision,
                     draft: state.component_draft,
-                    marking: Input {
-                        items: vec![Item {
-                            item: "text",
-                            template: template(&marking.lines),
-                        }],
-                    },
+                    marking: Input { items: vec![item] },
                 }),
                 &[],
             )
@@ -460,6 +581,30 @@ fn marking_decision(state: &State, by: &str, ok: bool, why: String) -> Decision 
     )
 }
 
+/// The marking is the person's own artwork: theirs to decide, with its
+/// licence.
+fn artwork_decision(state: &State) -> Decision {
+    let (title, licence) = state
+        .marking
+        .artwork
+        .as_ref()
+        .map(|a| (a.title.as_str(), a.licence.as_str()))
+        .unwrap_or_default();
+    decision(
+        DECISION,
+        KIND_MARKING,
+        format!("What does the marking of {} read?", state.part),
+        answer(
+            &format!("artwork:{title}"),
+            "person",
+            format!("The person's own artwork {title}, under the licence {licence}."),
+            Vec::new(),
+            Confidence::High,
+        ),
+        Status::Settled,
+    )
+}
+
 /// The lines the page does not bear out: asked again with the reason
 /// while the policy allows; then the person where it asks, else the part
 /// stays unmarked.
@@ -509,7 +654,7 @@ pub fn replied(
             }
             let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
             state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
-            outlines(state)
+            after_draft(state)
         }
         ("mark-draft", Some(refusal)) => finish(
             state,
@@ -594,6 +739,55 @@ pub fn replied(
                 refused(state, why)
             }
         }
+        ("mark-surfaces", None) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct On {
+                #[serde(default)]
+                surface: String,
+                #[serde(default)]
+                face: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Surfaces {
+                #[serde(rename = "/surfaces/*/on", default)]
+                on: Vec<On>,
+            }
+            let read: Surfaces = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            // The top face of the package's outermost body: where the
+            // model's marking area is. Its size stays with the host (a
+            // plugin does no arithmetic in floating point): the call
+            // names it in the reply.
+            let top = read
+                .on
+                .iter()
+                .position(|on| on.surface == "face" && on.face == "top");
+            match top {
+                Some(at) => {
+                    state.marking.surfaces = handle;
+                    state.marking.top = u32::try_from(at).unwrap_or(0);
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![artwork_decision(state)],
+                    }];
+                    requests.extend(ask(state, "mark-set", Phase::Marking));
+                    requests
+                }
+                None => finish(
+                    state,
+                    "unmarked",
+                    "the package has no top face to put the artwork on.",
+                ),
+            }
+        }
+        ("mark-surfaces", Some(refusal)) => finish(
+            state,
+            "unmarked",
+            &format!(
+                "the package's surfaces could not be read: {}",
+                refusal.message
+            ),
+        ),
         ("mark-set", None) => finish(state, "marked", ""),
         // What the engine refuses (a line too long for a template, a
         // marking that does not fit) goes back to the model in its words,
@@ -810,7 +1004,9 @@ fn check_data(state: &State) -> String {
 /// why for an unmarked part.
 fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     state.marking.status = status.into();
-    let said = if status == "marked" {
+    let said = if let (true, Some(artwork)) = (status == "marked", &state.marking.artwork) {
+        format!("Its marking is the person's artwork {}.", artwork.title)
+    } else if status == "marked" {
         format!(
             "Its marking reads {} (page {} of {}).",
             as_read(&state.marking.lines),
@@ -881,6 +1077,25 @@ mod tests {
         assert!(shape(part_name, &line(vec![part("YYWW", "placeholder", "Date")])).is_some());
         assert!(shape(part_name, &line(vec![part("X6", "logo", "")])).is_some());
         assert!(shape(part_name, &line(Vec::new())).is_some());
+    }
+
+    #[test]
+    fn artwork_is_one_svg_with_its_licence() {
+        let file = |media: &str| HeldFile {
+            title: "mark.svg".into(),
+            handle: "blob:3".into(),
+            media_type: media.into(),
+            bytes: 90,
+        };
+        assert_eq!(artwork(&[], ""), Ok(None));
+        let given = artwork(&[file("image/svg+xml")], " CC0-1.0 ");
+        assert_eq!(
+            given.ok().flatten().map(|a| (a.handle, a.licence)),
+            Some(("blob:3".into(), "CC0-1.0".into()))
+        );
+        assert!(artwork(&[file("image/svg+xml")], " ").is_err());
+        assert!(artwork(&[file("image/png")], "CC0-1.0").is_err());
+        assert!(artwork(&[file("image/svg+xml"), file("image/svg+xml")], "CC0-1.0").is_err());
     }
 
     #[test]
