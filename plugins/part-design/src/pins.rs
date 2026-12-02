@@ -1648,6 +1648,7 @@ pub fn cited(state: &mut State) -> Vec<Request> {
     let mut requests = records(decisions);
     // Each pin's functions, which its default is chosen among (P3).
     crate::modes::keep(state);
+    crate::devmodes::keep(state);
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests

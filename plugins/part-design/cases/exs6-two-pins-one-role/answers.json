@@ -235,6 +235,12 @@
     }
   },
   {
+    "step": "device-modes",
+    "result": {
+      "modes": []
+    }
+  },
+  {
     "step": "pin-rules",
     "result": {
       "rules": []
