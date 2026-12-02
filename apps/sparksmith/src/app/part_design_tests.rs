@@ -204,9 +204,10 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
         .unwrap_or_default()
         .to_owned();
     assert!(!summary.is_empty(), "{}", ax.dump());
-    // One sentence: each stage's outcome is in the run's result.
+    // One sentence: each stage's outcome is in the run's result. The run
+    // goes on through the pin rules and the marking to publishing.
     assert!(
-        summary.starts_with("Made ") && summary.contains(", not published"),
+        summary.starts_with("Made and published Exemplar EXR-6DBVR"),
         "{summary}"
     );
     assert!(
@@ -304,7 +305,7 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
         .unwrap_or_default()
         .to_owned();
     assert!(
-        summary.starts_with("Made ") && summary.contains(", not published"),
+        summary.starts_with("Made and published Exemplar EXR-6DBVR"),
         "{summary}"
     );
     // After: the made part's draft has FB as the person set it.

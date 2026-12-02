@@ -50,13 +50,23 @@ fn rules_run(person: Chooser, answers: Vec<Value>) -> Fallible<(Ran, Session)> {
     Ok((ran, session))
 }
 
-/// The made component draft's rule labels.
+/// The made component's rule labels: its draft's, or once published, its
+/// latest revision's.
 fn written_rules(session: &Session) -> Vec<String> {
     let engine = session.engine();
-    let Some(component) = engine.project().library.components.first().map(|c| c.id) else {
+    let library = &engine.project().library;
+    let Some(component) = library.components.first().map(|c| c.id) else {
         return Vec::new();
     };
-    match engine.drafts().get(component).map(|d| &d.definition) {
+    let drafted = engine.drafts().get(component).map(|d| d.definition.clone());
+    let latest = || {
+        library
+            .latest_components()
+            .into_iter()
+            .find(|p| p.id == component)
+            .map(|p| Definition::Component(p.definition.clone()))
+    };
+    match drafted.or_else(latest) {
         Some(Definition::Component(c)) => c.pin_rules.iter().map(|r| r.label.clone()).collect(),
         _ => Vec::new(),
     }

@@ -975,15 +975,15 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // the function's own type catches SPI2 read as inputs.
             // A GPIO printed I/O/T given as an input and an output: one
             // bidirectional function.
-            "exm6-gpio-split-in-two: partial generator requests=7 right=false missing=[] \
+            "exm6-gpio-split-in-two: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 2/0/0/0",
-            "exm6-io-mux-spi-read-as-inputs: partial generator requests=7 right=false missing=[] \
+            "exm6-io-mux-spi-read-as-inputs: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Two function tables: the LP IO MUX's I1/O/T catches LP I2C
             // read as inputs.
-            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=7 right=false missing=[] \
+            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 3/0/0/0",
             // The model read the body's width as the pitch: the page prints
@@ -1061,10 +1061,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // One more request a case on the generator path: its pin table; two
     // for each made-up case, whose first table is refused; one for the
     // pins' defaults (P3) and one for the pin rules (P4, none stated) in
-    // each of the nine cases whose pins are applied; and two for its
+    // each of the twelve cases whose pins are applied; and two for its
     // marking: the page, which no heading names, and the lines (one, the
     // page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 99);
+    assert_eq!(backend.wire.posts.len(), 105);
     Ok(())
 }
 
@@ -2387,15 +2387,18 @@ fn a_row_too_large_alone_goes_to_the_person() -> Fallible {
         "{:?}",
         ran.person.shown
     );
-    let End::Ended(ended) = &ran.outcome.end else {
-        return Err("the run did not end".into());
-    };
+    // What became of the pins is the pins stage's own line.
+    let pins = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "pins")
+        .ok_or("no pins stage")?;
     assert!(
-        ended
-            .summary
-            .contains("Row 1 of the pin table alone is larger than an answer the run can read"),
-        "{}",
-        ended.summary
+        pins["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("Row 1 of the pin table alone is larger than an answer")),
+        "{result}"
     );
     Ok(())
 }

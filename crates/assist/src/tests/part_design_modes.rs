@@ -156,17 +156,22 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
             "2 set; 1 with none, a state at reset.".into()
         )
     );
-    // The summary is one sentence; each stage's outcome is in the result.
+    // The summary is one sentence; each stage's outcome is in the result,
+    // the chain in its order (pins, defaults, rules, marking, publishing).
     let stages: Vec<&str> = result["stages"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|s| s["stage"].as_str())
         .collect();
-    assert_eq!(stages, ["package", "pins", "defaults"], "{result}");
+    assert_eq!(
+        stages,
+        ["package", "pins", "defaults", "rules", "marking", "publish"],
+        "{result}"
+    );
     assert_eq!(
         summary(&ran),
-        "Made Exemplar EXR-6DBVR, not published.",
+        "Made and published Exemplar EXR-6DBVR.",
         "{result}"
     );
     Ok(())
