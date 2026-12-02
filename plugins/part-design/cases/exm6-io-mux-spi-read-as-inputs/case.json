@@ -15,7 +15,7 @@
     },
     {
       "decision": "pages",
-      "value": "{\"document\":\"exr6.pdf\",\"drawing\":2,\"function_table\":4,\"land_pattern\":0,\"ordering\":3,\"pin_table\":1}",
+      "value": "{\"document\":\"exr6.pdf\",\"drawing\":2,\"function_tables\":[{\"document\":\"exr6.pdf\",\"page\":4}],\"land_pattern\":0,\"ordering\":3,\"pin_table\":1}",
       "source": "the three pages (the case is made up: its datasheet is the text in pages.json)"
     },
     {

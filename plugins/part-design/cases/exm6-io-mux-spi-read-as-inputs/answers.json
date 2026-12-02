@@ -6,7 +6,11 @@
       "pin_table": 1,
       "drawing": 2,
       "ordering": 3,
-      "function_table": 4
+      "function_tables": [
+        {
+          "page": 4
+        }
+      ]
     }
   },
   {

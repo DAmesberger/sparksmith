@@ -5,7 +5,7 @@ Find the pages that hold:
 - the mechanical drawing of the package,
 - the recommended land pattern, when the datasheet has one,
 - the ordering table (the orderable part numbers with their packages), when it has one.
-- the function table that prints a type for each function of a pin (an IO MUX table), when the pin table prints only one type per pin; it may be in another of the datasheets (a chip's datasheet beside its module's).
+- each function table that prints a type for each function of a pin (an IO MUX table, and a low-power IO MUX table when there is one), when the pin table prints only one type per pin; one may be in another of the datasheets (a chip's datasheet beside its module's).
 
 Give page numbers as the outline numbers them, and the document's title exactly as its outline is headed. Leave out a page the datasheet does not have.
 

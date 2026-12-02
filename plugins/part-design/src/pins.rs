@@ -125,6 +125,10 @@ struct Function {
     /// empty when it gives none.
     #[serde(default, rename = "type")]
     code: String,
+    /// The page of the function table that prints that type; 0: the first
+    /// function table.
+    #[serde(default)]
+    page: u32,
     #[serde(default)]
     peripheral: String,
     #[serde(default)]
@@ -323,6 +327,10 @@ pub struct Seen {
     /// without.
     #[serde(default)]
     pub codes: Vec<String>,
+    /// The function table page each function's type is cited to; 0 for one
+    /// without.
+    #[serde(default)]
+    pub pages: Vec<u32>,
     /// The directions of its functions as written, in order.
     pub directions: Vec<String>,
     /// Its functions whole, kept only for a row whose type the map does not
@@ -587,15 +595,18 @@ pub fn direction_decisions(
             );
             // The function's own printed type, on the function table's page,
             // else the row's on the pin table's.
-            let evidence = match own {
-                Some(code) => Evidence {
+            let table = state
+                .pages
+                .function_table(row.pages.get(n).copied().unwrap_or(0));
+            let evidence = match (own, table) {
+                (Some(code), Some(table)) => Evidence {
                     source: Source::Document,
-                    reference: state.pages.function_source().into(),
-                    page: state.pages.function_table,
+                    reference: table.document.clone(),
+                    page: table.page,
                     location: "function table, type".into(),
                     quote: code.clone(),
                 },
-                None => printed_evidence(state, row),
+                _ => printed_evidence(state, row),
             };
             made.candidates = vec![Candidate {
                 value: direction.clone(),
@@ -642,8 +653,12 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                 row.functions.len()
             ));
         }
+        if let Some(why) = split_function(state, row) {
+            return Err(why);
+        }
         let mut functions = Vec::new();
         let mut codes: Vec<&str> = Vec::new();
+        let mut cited: Vec<u32> = Vec::new();
         for function in &row.functions {
             let direction = function.direction.trim();
             if !DIRECTIONS.contains(&direction) {
@@ -678,6 +693,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                     mux: function.mux.trim(),
                 });
                 codes.push(own);
+                cited.push(function.page);
                 continue;
             }
             // The direction the row's printed type allows (the bundle's map).
@@ -707,6 +723,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                 mux: function.mux.trim(),
             });
             codes.push("");
+            cited.push(0);
         }
         let default = (functions.len() > 1).then(|| functions[0].label);
         seen.push(Seen {
@@ -715,6 +732,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             code: row.code.trim().to_string(),
             labels: functions.iter().map(|f| f.label.to_string()).collect(),
             codes: codes.iter().map(|c| (*c).to_string()).collect(),
+            pages: cited.clone(),
             directions: functions.iter().map(|f| f.direction.to_string()).collect(),
             functions: if type_check(
                 state,
@@ -724,6 +742,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                     code: row.code.trim().to_string(),
                     labels: Vec::new(),
                     codes: codes.iter().map(|c| (*c).to_string()).collect(),
+                    pages: Vec::new(),
                     directions: functions.iter().map(|f| f.direction.to_string()).collect(),
                     functions: Vec::new(),
                 },
@@ -804,17 +823,22 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             ]),
             &[],
         ),
-        "pin-fread" => call(
-            "assist.document_text",
-            crate::text_map(&[
-                ("document", state.pages.function_source().to_string()),
-                ("pages", state.pages.function_table.to_string()),
-            ]),
-            &[],
-        ),
+        "pin-fread" => {
+            let reads = state.pages.function_reads();
+            let (document, pages) = reads.get(state.fn_texts.len()).cloned().unwrap_or_default();
+            call(
+                "assist.document_text",
+                crate::text_map(&[("document", document), ("pages", pages)]),
+                &[],
+            )
+        }
         "pin-fcite" => Request::Data {
             id,
-            file: state.fn_text.clone(),
+            file: state
+                .fn_texts
+                .get(usize::try_from(state.fn_cited).unwrap_or(usize::MAX))
+                .cloned()
+                .unwrap_or_default(),
             want: vec!["/text".into()],
         },
         "pins" => {
@@ -1545,32 +1569,60 @@ pub fn large_answered(state: &mut State) -> Vec<Request> {
 /// table's when the pages name one.
 fn pin_context(state: &State) -> Vec<String> {
     let mut context = vec![state.pin_text.clone()];
-    if !state.fn_text.is_empty() {
-        context.push(state.fn_text.clone());
-    }
+    context.extend(state.fn_texts.iter().filter(|t| !t.is_empty()).cloned());
     context
 }
 
-/// Why the functions' own types are not as the function table's page
-/// prints them: each type not found on it. None when every one is, or
-/// when no function gives one.
-pub fn types_not_on_page(state: &State, text: &str) -> Option<String> {
-    let mut missing = Vec::new();
-    for row in &state.chunk_rows {
-        for (label, code) in row.labels.iter().zip(&row.codes) {
-            if !code.is_empty() && !crate::written(text, code) {
-                missing.push(format!("{label}'s type {code}"));
-            }
+/// One function table's text read: each function type of the chunk found
+/// on it is marked; the next table is read, and once all are, a type found
+/// on none goes back to the model.
+pub fn fcited(state: &mut State, text: &str) -> Vec<Request> {
+    let typed: Vec<(String, String)> = state
+        .chunk_rows
+        .iter()
+        .flat_map(|row| row.labels.iter().cloned().zip(row.codes.iter().cloned()))
+        .filter(|(_, code)| !code.is_empty())
+        .collect();
+    if state.fn_found.len() != typed.len() {
+        state.fn_found = vec![false; typed.len()];
+    }
+    for (found, (_, code)) in state.fn_found.iter_mut().zip(&typed) {
+        if crate::written(text, code) {
+            *found = true;
         }
     }
-    (!missing.is_empty()).then(|| {
+    state.fn_cited += 1;
+    let at = |state: &State| usize::try_from(state.fn_cited).unwrap_or(usize::MAX);
+    while at(state) < state.fn_texts.len() && state.fn_texts[at(state)].is_empty() {
+        state.fn_cited += 1;
+    }
+    if at(state) < state.fn_texts.len() {
+        return ask(state, "pin-fcite", Phase::PinCite);
+    }
+    let missing: Vec<String> = typed
+        .iter()
+        .zip(&state.fn_found)
+        .filter(|(_, found)| !**found)
+        .map(|((label, code), _)| format!("{label}'s type {code}"))
+        .collect();
+    state.fn_found.clear();
+    if missing.is_empty() {
+        return cited(state);
+    }
+    let tables: Vec<String> = state
+        .pages
+        .function_tables
+        .iter()
+        .map(|t| format!("page {} of {}", t.page, t.document))
+        .collect();
+    refused(
+        state,
         cut(format!(
-            "Not printed on page {} of {} as given: {}. Give each function's type exactly as the function table prints it.",
-            state.pages.function_table,
-            state.pages.function_source(),
+            "Not printed on the function tables ({}) as given: {}. Give each function's type exactly as its table prints it.",
+            tables.join(", "),
             missing.join(", ")
-        ))
-    })
+        )),
+    )
 }
 
 /// The chunk's rows are as their pages print them: each recorded, the
@@ -1586,4 +1638,44 @@ pub fn cited(state: &mut State) -> Vec<Request> {
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests
+}
+
+/// A signal that goes both ways given as two functions, one input and one
+/// output (`GPIO5` and `GPIO5 (output)`), where its printed type reads both
+/// ways: it is one bidirectional function. Its words, when so.
+fn split_function(state: &State, row: &Row) -> Option<String> {
+    let base = |label: &str| -> String {
+        label
+            .split(|c: char| c == '(' || c.is_whitespace())
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    for (n, function) in row.functions.iter().enumerate() {
+        let name = base(&function.label);
+        let pair: Vec<&Function> = row
+            .functions
+            .iter()
+            .skip(n)
+            .filter(|f| base(&f.label) == name)
+            .collect();
+        let has = |d: &str| pair.iter().any(|f| f.direction.trim() == d);
+        if pair.len() < 2 || !has("input") || !has("output") {
+            continue;
+        }
+        let code = pair
+            .iter()
+            .map(|f| f.code.trim())
+            .find(|c| !c.is_empty())
+            .unwrap_or(row.code.trim());
+        if state.fn_map.get(code).is_some_and(|allowed| {
+            !allowed.is_empty() && allowed.iter().all(|a| a == "bidirectional")
+        }) {
+            return Some(format!(
+                "{name} is printed {code}: give it as one bidirectional function, not separate input and output."
+            ));
+        }
+    }
+    None
 }

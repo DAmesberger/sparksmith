@@ -238,27 +238,42 @@ pub struct Pages {
     pub drawing: u32,
     pub land_pattern: u32,
     pub ordering: u32,
-    /// The page of the function table that prints each function's own
-    /// type (an IO MUX table), when the pin table does not; 0 for none.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub function_table: u32,
-    /// The document of that page, when it is another than `document`.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub function_document: String,
+    /// The function tables that print each function's own type (an IO MUX
+    /// table, a low-power one), when the pin table prints one type a pin;
+    /// each a page of a document given.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub function_tables: Vec<FunctionTable>,
 }
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+/// A page that prints each function's own type, in its document.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct FunctionTable {
+    pub document: String,
+    pub page: u32,
 }
 
 impl Pages {
-    /// The document the function table is in.
-    pub fn function_source(&self) -> &str {
-        if self.function_document.is_empty() {
-            &self.document
-        } else {
-            &self.function_document
+    /// The function tables' pages by document, in order: each document
+    /// once, with its pages as `document_text` takes them (`23, 25`).
+    pub fn function_reads(&self) -> Vec<(String, String)> {
+        let mut reads: Vec<(String, String)> = Vec::new();
+        for table in &self.function_tables {
+            match reads.iter_mut().find(|(d, _)| *d == table.document) {
+                Some((_, pages)) => *pages = format!("{pages}, {}", table.page),
+                None => reads.push((table.document.clone(), table.page.to_string())),
+            }
         }
+        reads
+    }
+
+    /// The function table a function cites by its page, else the first.
+    pub fn function_table(&self, page: u32) -> Option<&FunctionTable> {
+        self.function_tables
+            .iter()
+            .find(|t| t.page == page)
+            .or_else(|| self.function_tables.first())
     }
 }
 
@@ -401,9 +416,16 @@ pub struct State {
     /// The map's strict reading of a function's own printed type.
     #[serde(default)]
     pub fn_map: BTreeMap<String, Vec<String>>,
-    /// The handle of the function table page's text, when the pages name one.
+    /// The handles of the function tables' text, a document each; empty
+    /// for one that could not be read.
     #[serde(default)]
-    pub fn_text: String,
+    pub fn_texts: Vec<String>,
+    /// Of those, how many the chunk's functions have been held to.
+    #[serde(default)]
+    pub fn_cited: u32,
+    /// Each function type of the chunk found on a function table so far.
+    #[serde(default)]
+    pub fn_found: Vec<bool>,
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
@@ -1431,7 +1453,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 made_summary: String::new(),
                 type_map: BTreeMap::new(),
                 fn_map: BTreeMap::new(),
-                fn_text: String::new(),
+                fn_texts: Vec::new(),
+                fn_cited: 0,
+                fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
@@ -1597,7 +1621,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
                 ("pin-read", None) => {
                     state.pin_text = handle;
-                    if state.pages.function_table > 0 && state.fn_text.is_empty() {
+                    if state.fn_texts.len() < state.pages.function_reads().len() {
                         ask(&mut state, "pin-fread", Phase::PinText)
                     } else if state.type_map.is_empty() {
                         ask(&mut state, "pin-map", Phase::PinText)
@@ -1607,10 +1631,16 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 // The function table's page, read beside the pin table's.
                 ("pin-fread", refusal) => {
-                    if refusal.is_none() {
-                        state.fn_text = handle;
-                    }
-                    if state.type_map.is_empty() {
+                    // A table that cannot be read leaves its functions to the
+                    // row's type; the run goes on.
+                    state.fn_texts.push(if refusal.is_none() {
+                        handle
+                    } else {
+                        String::new()
+                    });
+                    if state.fn_texts.len() < state.pages.function_reads().len() {
+                        ask(&mut state, "pin-fread", Phase::PinText)
+                    } else if state.type_map.is_empty() {
                         ask(&mut state, "pin-map", Phase::PinText)
                     } else {
                         ask(&mut state, "pins", Phase::Pins)
@@ -1740,7 +1770,16 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     match pins::not_on_page(&state, &page.text) {
                         Some(why) => pins::refused(&mut state, why),
                         // The functions' own types are held to their table's page.
-                        None if !state.fn_text.is_empty() => {
+                        None if state.fn_texts.iter().any(|t| !t.is_empty()) => {
+                            state.fn_cited = u32::try_from(
+                                state
+                                    .fn_texts
+                                    .iter()
+                                    .position(|t| !t.is_empty())
+                                    .unwrap_or(0),
+                            )
+                            .unwrap_or(0);
+                            state.fn_found.clear();
                             ask(&mut state, "pin-fcite", Phase::PinCite)
                         }
                         None => pins::cited(&mut state),
@@ -1757,10 +1796,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
                         Some(_) => Page::default(),
                     };
-                    match pins::types_not_on_page(&state, &page.text) {
-                        Some(why) => pins::refused(&mut state, why),
-                        None => pins::cited(&mut state),
-                    }
+                    pins::fcited(&mut state, &page.text)
                 }
                 ("pin-edit", Some(refusal)) => pins::refused(
                     &mut state,
@@ -2321,6 +2357,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 "pages" => {
                     #[derive(Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct FunctionTableIn {
+                        #[serde(default)]
+                        document: Option<String>,
+                        page: u32,
+                    }
+                    #[derive(Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Found {
                         document: String,
                         pin_table: u32,
@@ -2330,9 +2373,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         #[serde(default)]
                         ordering: Option<u32>,
                         #[serde(default)]
-                        function_table: Option<u32>,
-                        #[serde(default)]
-                        function_document: Option<String>,
+                        function_tables: Vec<FunctionTableIn>,
                     }
                     let found = answers
                         .first()
@@ -2349,18 +2390,24 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 [only] => only.title.clone(),
                                 _ => found.document,
                             };
+                            let document_name = document.clone();
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
                                 ordering: found.ordering.unwrap_or(0),
-                                function_table: found.function_table.unwrap_or(0),
-                                // Named only when it is another document given.
-                                function_document: found
-                                    .function_document
-                                    .filter(|d| state.sheets.iter().any(|s| &s.title == d))
-                                    .unwrap_or_default(),
+                                function_tables: found
+                                    .function_tables
+                                    .iter()
+                                    .map(|t| FunctionTable {
+                                        document: t
+                                            .document
+                                            .clone()
+                                            .unwrap_or_else(|| document_name.clone()),
+                                        page: t.page,
+                                    })
+                                    .collect(),
                             };
                             // The rule: each page is a page of a document
                             // that was given.
@@ -2396,6 +2443,27 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                     )
                                 }),
                             };
+                            // Each function table a page of a document given.
+                            let problem = problem.or_else(|| {
+                                pages.function_tables.iter().find_map(|table| {
+                                    let count = state
+                                        .sheets
+                                        .iter()
+                                        .find(|sheet| sheet.title == table.document)
+                                        .map(|sheet| sheet.pages);
+                                    match count {
+                                        None => Some(format!(
+                                            "The function table's document \"{}\" is not one of the documents given.",
+                                            table.document
+                                        )),
+                                        Some(count) if table.page == 0 || table.page > count => Some(format!(
+                                            "A function table is page {}; {} has pages 1 to {count}.",
+                                            table.page, table.document
+                                        )),
+                                        Some(_) => None,
+                                    }
+                                })
+                            });
                             match problem {
                                 Some(why) => refused(&mut state, "pages", Phase::Pages, limit, why),
                                 None => {
