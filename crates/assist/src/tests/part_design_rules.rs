@@ -258,3 +258,61 @@ fn rules_wait_for_applied_pins() -> Fallible {
     );
     Ok(())
 }
+
+/// The ledger after the rules item: a sourced rule the person left as it
+/// was stays the model's; one whose message the person edited is the
+/// person's, measured as changed; one the person accepted without a
+/// source is the person's.
+#[test]
+fn only_the_rules_the_person_changed_are_the_persons() -> Fallible {
+    use crate::engine::measure::{Measure, measure, read_record};
+    let reserved = json!({"template": "reserved", "pins": ["IO6"], "functions": ["IO6"],
+        "trigger": "U0RXD", "message": "IO6 is kept as IO6.", "quote": "", "page": 0});
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"row": "exclusion_IO3_IO6", "column": "message",
+             "value": "U0TXD and U0RXD exclude each other."},
+            {"row": "reserved_IO6", "column": "choice", "value": "accept"}]})],
+        ..Chooser::default()
+    };
+    let (ran, session) = rules_run(
+        person,
+        vec![rules(
+            "r1",
+            json!([
+                strapping(),
+                exclusion("U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", 1),
+                reserved
+            ]),
+        )],
+    )?;
+    let mut written = written_rules(&session);
+    written.sort();
+    assert_eq!(
+        written,
+        ["exclusion_IO3_IO6", "reserved_IO6", "strapping_IO3"],
+        "{}",
+        ran.record
+    );
+    let measured: Measure = serde_json::from_str(&ran.measure)?;
+    assert_eq!(measured, measure(&read_record(&ran.record)?));
+    let rule = |id: &str| {
+        measured
+            .decisions
+            .iter()
+            .find(|d| d.id == id)
+            .cloned()
+            .ok_or(format!("{id} not measured"))
+    };
+    let kept = rule("rules/strapping_IO3")?;
+    assert_eq!(kept.by, "model", "{kept:?}");
+    assert!(!kept.person && !kept.changed && !kept.confirmed, "{kept:?}");
+    let edited = rule("rules/exclusion_IO3_IO6")?;
+    assert_eq!(edited.by, "person", "{edited:?}");
+    assert!(edited.person && edited.changed, "{edited:?}");
+    let accepted = rule("rules/reserved_IO6")?;
+    assert_eq!(accepted.by, "person", "{accepted:?}");
+    assert!(accepted.person, "{accepted:?}");
+    Ok(())
+}

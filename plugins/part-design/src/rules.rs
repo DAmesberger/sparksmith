@@ -107,6 +107,11 @@ pub struct Rule {
     /// Accepted by the person (rules without a source need it).
     #[serde(default)]
     pub accepted: bool,
+    /// The person changed it in the rules item: removed it, edited its
+    /// message, or accepted it without a source. Its answer is then the
+    /// person's; a rule the person left as it was stays the model's.
+    #[serde(default)]
+    pub touched: bool,
 }
 
 impl Rule {
@@ -952,7 +957,11 @@ fn to_person(state: &mut State) -> Vec<Request> {
         ));
         return requests;
     }
-    crate::ask(state, "rule-check", Phase::Rules)
+    // The rules as read, recorded before the person sees them: what the
+    // person then changes shows as a changed value.
+    let mut requests = crate::pins::records(decisions(state));
+    requests.extend(crate::ask(state, "rule-check", Phase::Rules));
+    requests
 }
 
 /// The person's answer in the rules item: per rule `accept` or `remove`
@@ -997,9 +1006,21 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
             .unwrap_or_default();
         let rule = &mut state.rules.rules[at];
         match (cell.column.as_str(), cell.value.trim()) {
-            ("choice", ACCEPT) => rule.accepted = true,
-            ("choice", REMOVE) => rule.accepted = false,
-            ("message", message) if !message.is_empty() && message.len() <= MAX_MESSAGE => {
+            ("choice", ACCEPT) => {
+                // Accepting a rule that stands anyway changes nothing.
+                rule.touched |= !rule.sourced();
+                rule.accepted = true;
+            }
+            ("choice", REMOVE) => {
+                rule.touched = true;
+                rule.accepted = false;
+            }
+            ("message", message)
+                if !message.is_empty()
+                    && message.len() <= MAX_MESSAGE
+                    && message != rule.row.message.trim() =>
+            {
+                rule.touched = true;
                 rule.row.message = message.to_string();
                 rule.script = fill(&template, &rule.row);
             }
@@ -1085,12 +1106,12 @@ fn decisions(state: &State) -> Vec<Decision> {
         .map(|rule| {
             let written = written_rules(&state.rules).any(|r| r.label == rule.label);
             let ok = written && cases_wrong(state, rule).is_none();
-            let by = if state.rules.by_person {
-                "person"
-            } else {
-                "model"
-            };
+            // The person's only where they changed it.
+            let by = if rule.touched { "person" } else { "model" };
             let mut checks = Vec::new();
+            if rule.touched {
+                checks.push(verified("person", true, ""));
+            }
             if rule.sourced() {
                 checks.push(verified("on-page", true, ""));
             }
