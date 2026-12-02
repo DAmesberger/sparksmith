@@ -521,3 +521,266 @@ fn dragging_the_chats_scrollbar_away_from_its_end_stops_it_following() -> Fallib
     ax.settle();
     wheel_to_end(&mut ax)
 }
+
+/// M2's datasheet: the EXS-6 SPI sensor of the plugin's corpus (made up),
+/// with a default column, a second function on pins 5 and 6, the one
+/// restriction its notes state and a device marking page.
+const M2_PAGES: [&str; 4] = [
+    "EXS-6 SERIAL PERIPHERAL INTERFACE SENSOR PIN CONFIGURATION AND FUNCTIONS \
+     PIN NAME TYPE DEFAULT DESCRIPTION \
+     PIN 1 VDD P - SUPPLY BYPASS TO GROUND WITH A 100 NF CAPACITOR \
+     PIN 2 GND P - GROUND \
+     PIN 3 SCK I SCK SERIAL CLOCK FROM THE CONTROLLER \
+     PIN 4 SDI I SDI SERIAL DATA INTO THE PART \
+     PIN 5 SDO O SDO SERIAL DATA OUT OF THE PART OR INT THE INTERRUPT OUTPUT \
+     PIN 6 CS I/O CS CHIP SELECT ACTIVE LOW OR ALERT THE THRESHOLD OUTPUT \
+     NOTES: INT ON SDO AND ALERT ON CS CANNOT BE USED TOGETHER. THE INTERFACE IS SPI MODE 0.",
+    "PACKAGE OUTLINE SOT-23-6 SMALL OUTLINE PACKAGE WITH 6 LEADS LEAD PITCH 0.95 MM \
+     BODY 2.9 MM BY 1.6 MM HEIGHT 1.45 MM MAX LEAD THICKNESS 0.15 MM LEAD LENGTH 0.45 MM \
+     EXAMPLE BOARD LAYOUT LAND PATTERN 6 LANDS ON A 0.95 MM PITCH ALL LINEAR DIMENSIONS ARE IN MILLIMETRES",
+    "ORDERING INFORMATION ORDERABLE PART NUMBER EXS-6DBVR PACKAGE SOT-23-6 PACKING TAPE AND REEL 3000 PIECES \
+     OPERATING TEMPERATURE MINUS 40 TO 125 DEGREES CELSIUS ALL ORDERABLE PARTS ARE FREE OF LEAD AND OF HALOGENS",
+    "DEVICE MARKING LINE 1 EX6 LINE 2 YYWW WHERE YYWW IS THE DATE CODE \
+     THE MARKING IS LASER ETCHED ON THE TOP OF THE PACKAGE PIN 1 IS MARKED BY A DOT",
+];
+
+/// M2's run started on the EXS-6, the model answering each stage right:
+/// the pages, the package, its values, the pin table with SPI0's roles,
+/// the defaults the table prints, the restriction its notes state plus one
+/// no page states (for the person), and the marking.
+fn m2_started() -> Fallible<Ax> {
+    let mut ax = app(
+        LARGE,
+        vec![
+            answer(
+                "find-pages",
+                json!({"document": "exs6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+            ),
+            answer(
+                "package",
+                json!({"code": "SOT-23-6", "terminals": 6, "pitch": "0.95mm"}),
+            ),
+            values(0.95),
+            answer(
+                "pin-table",
+                json!({"pins": [
+                    {"number": "1", "name": "VDD", "type": "P", "functions": [{"label": "VDD", "direction": "power_input"}]},
+                    {"number": "2", "name": "GND", "type": "P", "functions": [{"label": "GND", "direction": "power_input"}]},
+                    {"number": "3", "name": "SCK", "type": "I", "functions": [
+                        {"label": "SCK", "direction": "input", "peripheral": "SPI0", "role": "SCK"}]},
+                    {"number": "4", "name": "SDI", "type": "I", "functions": [
+                        {"label": "SDI", "direction": "input", "peripheral": "SPI0", "role": "SDI"}]},
+                    {"number": "5", "name": "SDO", "type": "O", "functions": [
+                        {"label": "SDO", "direction": "output", "peripheral": "SPI0", "role": "SDO"},
+                        {"label": "INT", "direction": "output"}]},
+                    {"number": "6", "name": "CS", "type": "I/O", "functions": [
+                        {"label": "CS", "direction": "input"},
+                        {"label": "ALERT", "direction": "output"}]}],
+                    "peripherals": [{"label": "SPI0", "kind": "spi", "roles": [
+                        {"label": "SCK", "capacity": 1}, {"label": "SDI", "capacity": 1},
+                        {"label": "SDO", "capacity": 1}]}]}),
+            ),
+            answer(
+                "pin-defaults",
+                json!({"defaults": [
+                    {"number": "5", "printed": "SDO", "default": "SDO"},
+                    {"number": "6", "printed": "CS", "default": "CS"}]}),
+            ),
+            answer(
+                "pin-rules",
+                json!({"rules": [
+                    {"template": "exclusion", "pins": ["SDO", "CS"], "functions": ["INT", "ALERT"],
+                     "message": "INT and ALERT cannot be used together.",
+                     "quote": "INT ON SDO AND ALERT ON CS CANNOT BE USED TOGETHER", "page": 1},
+                    {"template": "strapping", "pins": ["CS"], "functions": ["CS"], "trigger": "ALERT",
+                     "message": "Keep CS as CS while the part starts.", "quote": "", "page": 0}]}),
+            ),
+            answer(
+                "marking",
+                json!({"lines": [
+                    {"parts": [{"text": "EX6", "kind": "text"}]},
+                    {"parts": [{"text": "YYWW", "kind": "placeholder", "name": "date"}]}]}),
+            ),
+            text("The part is made and published."),
+        ],
+    )?;
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/part-design");
+    let listed: Vec<_> = load::list(Some(&plugins), None, &HostCatalog)
+        .into_iter()
+        .filter(|l| l.id == "part-design")
+        .collect();
+    ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
+        listed,
+        Some(ax.dir.path().join("conversation")),
+    );
+    let pdf = ax.dir.path().join("exs6.pdf");
+    let pages: Vec<String> = M2_PAGES
+        .iter()
+        .map(|page| {
+            format!(
+                "{page} {}",
+                "THIS PAGE IS PART OF THE EXS-6 DATASHEET ".repeat(8)
+            )
+        })
+        .collect();
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    std::fs::write(&pdf, sparksmith_assist::fixtures::text_pdf(&pages))?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("datasheets".into(), json!([pdf.to_string_lossy()]));
+    inputs.insert("part".into(), json!("Exemplar EXS-6DBVR"));
+    ax.app.assistant.open = true;
+    let ctx = ax.ctx.clone();
+    ax.app.start_run(&ctx, "part-design", inputs);
+    Ok(ax)
+}
+
+/// M2's demonstration in the whole app: the part plugin through every
+/// stage on the EXS-6, each card answered through AccessKit as a person
+/// does. The model reads every value right; the person keeps the one rule
+/// no page states and chooses on the publishing cards. The run ends made
+/// and published, each stage done in its result, and the part is found
+/// in the library.
+#[test]
+fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
+    let mut ax = m2_started()?;
+    let mut answered = Vec::new();
+    for _ in 0..12 {
+        wait(&mut ax, "the run's end or a card", |ax| {
+            (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
+                || ax.has(Role::Button, "Choose")
+                || ax.has(Role::Button, "Write the accepted rules")
+        })?;
+        if ax.app.assistant.run.is_none() && block(&ax).is_some_and(|b| !b.live) {
+            break;
+        }
+        if ax.has(Role::Button, "Write the accepted rules") {
+            // The rules item: the stated exclusion kept with its page, the
+            // rule no page states waiting for the person.
+            ax.settle();
+            assert!(
+                !ax.all_prefix(Role::Row, "Rule: exclusion_SDO_CS")
+                    .is_empty()
+                    && !ax.all_prefix(Role::Row, "Rule: strapping_CS").is_empty(),
+                "{}",
+                ax.dump()
+            );
+            assert!(
+                ax.find_prefix(Role::Row, "Rule: strapping_CS")?
+                    .name
+                    .contains("Source: person, no source"),
+                "{}",
+                ax.dump()
+            );
+            pictures(&mut ax, "m2-rules")?;
+            // The person keeps it. A click on its row edits the row from
+            // its first editable cell, the message; Tab goes on to Keep,
+            // where they type accept.
+            let row = ax.find_prefix(Role::Row, "Rule: strapping_CS")?.rect;
+            ax.click_at(row.center());
+            wait(&mut ax, "the message field", |ax| {
+                ax.has(Role::TextInput, "Message of strapping_CS")
+            })?;
+            ax.key(egui::Key::Tab);
+            wait(&mut ax, "the keep field", |ax| {
+                ax.has(Role::TextInput, "Keep of strapping_CS")
+            })?;
+            ax.type_text("accept");
+            ax.key(egui::Key::Enter);
+            ax.settle();
+            ax.chat_button("Write the accepted rules")?;
+            answered.push("rules");
+        } else {
+            ax.chat_button("Choose")?;
+            answered.push("choose");
+        }
+        ax.settle();
+    }
+    assert_eq!(answered.first(), Some(&"rules"), "{answered:?}");
+    assert!(
+        answered.contains(&"choose"),
+        "the publishing cards: {answered:?}"
+    );
+    // Made and published: one sentence, and each stage done in the result.
+    let summary = block(&ax)
+        .and_then(|b| b.summary())
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(summary, "Made and published Exemplar EXS-6DBVR.");
+    let folder = block(&ax)
+        .and_then(|b| b.folder.clone())
+        .ok_or("the run is not kept")?;
+    let kept: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        folder.join(sparksmith_assist::engine::RUN_FILE),
+    )?)?;
+    let ended = &kept["run"]["ended"];
+    assert_eq!(ended["outcome"], "made", "{ended}");
+    let result: serde_json::Value =
+        serde_json::from_str(ended["result"].as_str().unwrap_or_default())?;
+    let stages: Vec<(String, String)> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["stage"].as_str().unwrap_or_default().to_owned(),
+                s["status"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let done = |stage: &str| (stage.to_owned(), "done".to_owned());
+    assert_eq!(
+        stages,
+        [
+            done("package"),
+            done("pins"),
+            done("defaults"),
+            done("rules"),
+            done("marking"),
+            done("publish")
+        ],
+        "{result}"
+    );
+    // The ledger: the defaults the table prints; both rules settled, the
+    // unstated one the person's.
+    let answer = |id: &str| {
+        kept["run"]["ledger"]["decisions"]
+            .as_array()
+            .and_then(|all| all.iter().find(|d| d["id"] == id))
+            .map(|d| {
+                (
+                    d["status"].clone(),
+                    d["answer"]["by"].clone(),
+                    d["answer"]["value"].clone(),
+                )
+            })
+    };
+    assert_eq!(
+        answer("pin/5/default"),
+        Some((json!("settled"), json!("rule:printed-label"), json!("SDO")))
+    );
+    assert_eq!(
+        answer("pin/6/default"),
+        Some((json!("settled"), json!("rule:printed-label"), json!("CS")))
+    );
+    assert_eq!(
+        answer("rules/exclusion_SDO_CS").map(|(status, _, _)| status),
+        Some(json!("settled"))
+    );
+    assert_eq!(
+        answer("rules/strapping_CS").map(|(status, by, _)| (status, by)),
+        Some((json!("settled"), json!("person")))
+    );
+    // Published: the library has it, and the run undoes as one step.
+    assert!(
+        !ax.app
+            .engine
+            .project()
+            .library
+            .latest_components()
+            .is_empty(),
+        "the part is published"
+    );
+    assert!(ax.has(Role::Button, "Undo run"), "{}", ax.dump());
+    pictures(&mut ax, "m2-done")?;
+    Ok(())
+}
