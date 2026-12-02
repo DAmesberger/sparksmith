@@ -166,7 +166,11 @@ pub struct App {
     /// The question card `assist.ask` showed, for the chat to hold its call.
     asks: window_host::AskSlot,
     /// A datasheet field's Choose…: its card and the picker's answer.
-    workflow_pick: Option<(String, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    workflow_pick: Option<(
+        String,
+        String,
+        std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>,
+    )>,
     /// A project field's File… or Folder…: its card and the picker's answer.
     project_pick: Option<(
         String,

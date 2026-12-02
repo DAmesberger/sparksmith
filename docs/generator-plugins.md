@@ -165,6 +165,10 @@ The generator modules replace the starter package rows.
 
 An entry that matches nothing fails the gate, so each is removed with the data it allowed.
 
+## Module size
+
+A module is held to the bound of what it declares, never to what it is called. A generator, which offers `generate-part`, is one function from parameters to a part: at most 1 MiB (`Limits::module_bytes`), checked before the generator entries parse it and again when a module describes itself as one. A step plugin, which offers `step`, is a whole harness (its steps, verifiers and loops; part design is about 1.1 MB): at most 4 MiB (`Limits::step_module_bytes`), room for the harness plugins to come while still bounding load time and memory. Any module is parsed only within the larger bound. A refusal (`generator.too_large`) names the bound that applied: "a generator may be" or "a step plugin may be".
+
 ## Decode bounds
 
 The integer-only canonical codec accepts at most 64 nesting levels, 524,288 total JSON values plus object keys, and 1 MiB of decoded UTF-8 across all keys and string values. The existing caller byte limits still apply (64 KiB request, 256 KiB description, 1 MiB response). Each structural node and decoded string byte is charged before its allocation; keys are checked with a tree set before their values are read, including duplicates written with different JSON escapes. Object order and canonical output bytes are unchanged.

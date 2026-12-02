@@ -58,8 +58,13 @@ pub(crate) enum CardAction {
     },
     /// A result card's button: a `show` call (Open in editor).
     Show { call: String, params: Value },
-    /// Choose…: the host's file picker for this card's documents.
-    PickFiles { card: String },
+    /// Choose…: the host's file picker for the card's file input `input`,
+    /// of the media types it `accept`s.
+    PickFiles {
+        card: String,
+        input: String,
+        accept: Vec<String>,
+    },
     /// Choose…: the host's picker for this card's project input.
     PickProject { card: String, picker: ProjectPicker },
     /// Stop: the run ends at the next step boundary; what completed stays.
@@ -668,9 +673,10 @@ impl WorkflowCards {
         offered
     }
 
-    /// Files the host's picker returned for card `card`: they are attached,
-    /// and its datasheet value takes them (one replaces a single file).
-    pub(crate) fn picked(&mut self, card: &str, paths: Vec<PathBuf>) {
+    /// Files the host's picker returned for card `card`'s file input
+    /// `input`: they are attached, and that value takes them (one replaces a
+    /// single file).
+    pub(crate) fn picked(&mut self, card: &str, input: &str, paths: Vec<PathBuf>) {
         self.attach(&paths);
         let index = self.items.iter().position(|item| match item {
             Item::Inputs {
@@ -687,7 +693,7 @@ impl WorkflowCards {
         });
         if let Some(index) = index {
             for path in paths {
-                self.add_document(index, path, true);
+                self.add_document_to(index, Some(input), path, true);
             }
         }
     }
@@ -762,16 +768,36 @@ impl WorkflowCards {
     /// Put `path` in the datasheet value of the item at `index`: added
     /// while it takes more, or, with `replace`, in place of a single file.
     fn add_document(&mut self, index: usize, path: PathBuf, replace: bool) {
+        self.add_document_to(index, None, path, replace);
+    }
+
+    /// [`Self::add_document`] into the file input `input`, or without one
+    /// the first file input that accepts the file's kind (a PDF, an SVG).
+    fn add_document_to(&mut self, index: usize, input: Option<&str>, path: PathBuf, replace: bool) {
+        let kind = media_type(&path);
         let document = self.document(path);
         let Some(fields) = self.fields_mut(index) else {
             return;
         };
-        let Some(field) = fields
-            .iter_mut()
-            .find(|f| matches!(f.card, ControlCard::Datasheet { .. }))
-        else {
+        let takes = |f: &FieldEdit| match &f.card {
+            ControlCard::Datasheet { accept, .. } => {
+                accept.is_empty() || kind.is_some_and(|k| accept.iter().any(|a| a == k))
+            }
+            _ => false,
+        };
+        let Some(field) = (match input {
+            Some(input) => fields.iter_mut().find(|f| input_name(&f.card) == input),
+            None => fields.iter_mut().find(|f| takes(f)),
+        }) else {
             return;
         };
+        if !takes(field) {
+            field.error = Some(format!(
+                "{} is not of a kind this takes",
+                file_name(&document.given)
+            ));
+            return;
+        }
         let ControlCard::Datasheet { max, .. } = field.card else {
             return;
         };
@@ -1149,7 +1175,11 @@ impl WorkflowCards {
                             *state = State::Answered("Just chat");
                             Some(CardAction::JustChat { card: card.clone() })
                         }
-                        Compact::Pick => Some(CardAction::PickFiles { card: card.clone() }),
+                        Compact::Pick { input, accept } => Some(CardAction::PickFiles {
+                            card: card.clone(),
+                            input,
+                            accept,
+                        }),
                         Compact::PickProject(picker) => Some(CardAction::PickProject {
                             card: card.clone(),
                             picker,
@@ -1219,8 +1249,12 @@ impl WorkflowCards {
                     )? {
                         Compact::Accept(values) => ("Accepted", ControlAnswer::Inputs { values }),
                         Compact::Decline => ("Declined", ControlAnswer::Decline),
-                        Compact::Pick => {
-                            return Some(CardAction::PickFiles { card: card.clone() });
+                        Compact::Pick { input, accept } => {
+                            return Some(CardAction::PickFiles {
+                                card: card.clone(),
+                                input,
+                                accept,
+                            });
                         }
                         Compact::PickProject(picker) => {
                             return Some(CardAction::PickProject {
@@ -1631,7 +1665,9 @@ impl FieldEdit {
                 field, min, max, ..
             } => {
                 if self.documents.is_empty() {
-                    return if field.optional && *min == 0 {
+                    // An optional input given nothing is left out, whatever
+                    // its count when it is given.
+                    return if field.optional {
                         Ok(None)
                     } else {
                         Err(format!("give {min} to {max} documents"))
@@ -1706,8 +1742,11 @@ enum Compact {
     /// Accept and continue, with the values of its inputs.
     Accept(Map<String, Value>),
     Decline,
-    /// Change… on a datasheet value: the host's picker.
-    Pick,
+    /// Change… on a file value: the host's picker for that input.
+    Pick {
+        input: String,
+        accept: Vec<String>,
+    },
     /// File… or Folder… on a project value: the host's picker for it.
     PickProject(ProjectPicker),
 }
@@ -1756,7 +1795,7 @@ fn show_compact(
     candidates: &[PathBuf],
     toggle: &mut Option<PathBuf>,
 ) -> Option<Compact> {
-    let mut pick = false;
+    let mut pick: Option<usize> = None;
     let mut project_pick: Option<ProjectPicker> = None;
     let focus_once = egui::Id::unique(("workflow-confirm-focus", card));
     let first_wait = active
@@ -1848,7 +1887,7 @@ fn show_compact(
                         })
                         .collect();
                     match cards::file_value(ui, id, &shown, &options) {
-                        Some(cards::FileChoice::Change) => pick = true,
+                        Some(cards::FileChoice::Change) => pick = Some(index),
                         Some(cards::FileChoice::Toggle(i)) => {
                             *toggle = candidates.get(i).cloned();
                         }
@@ -1906,8 +1945,15 @@ fn show_compact(
             None => {}
         }
     }
-    if pick {
-        return Some(Compact::Pick);
+    if let Some(field) = pick.and_then(|index| fields.get(index)) {
+        let accept = match &field.card {
+            ControlCard::Datasheet { accept, .. } => accept.clone(),
+            _ => Vec::new(),
+        };
+        return Some(Compact::Pick {
+            input: input_name(&field.card),
+            accept,
+        });
     }
     if let Some(picker) = project_pick {
         return Some(Compact::PickProject(picker));
@@ -2250,3 +2296,22 @@ pub(crate) fn palette_rows(listed: &[Listed], query: &str) -> Vec<MenuRow> {
 #[cfg(test)]
 #[path = "workflow_cards_tests.rs"]
 pub(crate) mod tests;
+
+/// The kind of a file a file input may take: by its first bytes, else (an
+/// SVG's text) by its extension; None for another.
+fn media_type(path: &Path) -> Option<&'static str> {
+    if let Some(kind) = media_type_of(path) {
+        return Some(kind);
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("pdf") => Some("application/pdf"),
+        Some("svg") => Some("image/svg+xml"),
+        Some("png") => Some("image/png"),
+        _ => None,
+    }
+}

@@ -1,0 +1,9 @@
+{
+  "help": "The restrictions the datasheet states on the pins.",
+  "fields": {
+    "rules": {
+      "type": "list",
+      "help": "One object per restriction: template, pins (a list), functions (a list), trigger (for strapping, debug, usb and reserved), message, quote (as printed) and page"
+    }
+  }
+}

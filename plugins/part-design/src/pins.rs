@@ -226,7 +226,7 @@ fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
 }
 
 /// A row key the working document keeps (`r12`, `rA3`).
-fn row_key(number: &str) -> String {
+pub(crate) fn row_key(number: &str) -> String {
     let kept: String = number
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1142,20 +1142,31 @@ pub fn counted(state: &mut State) -> Vec<Request> {
 /// or `unread` with why.
 pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
     state.pins = pins.to_string();
-    let summary = cut(if pins == "applied" {
-        format!(
-            "{} Its {} pins are read, numbered as the package and applied to its draft.",
-            state.made_summary, state.terminals
+    let (status, reason) = if pins == "applied" {
+        (
+            crate::STATUS_DONE,
+            format!(
+                "Its {} pins are read, numbered as the package and applied to its draft.",
+                state.terminals
+            ),
         )
     } else if pins == "read" {
-        format!(
-            "{} Its {} pins are read and numbered as the package; they are not applied: {why}",
-            state.made_summary, state.terminals
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "Its {} pins are read and numbered as the package; they are not applied: {why}",
+                state.terminals
+            ),
         )
     } else {
-        format!("{} The pins were not read: {why}", state.made_summary)
-    });
-    crate::marking::start(state, summary)
+        (
+            crate::STATUS_FAILED,
+            format!("The pins were not read: {why}"),
+        )
+    };
+    crate::report(state, crate::STAGE_PINS, status, &reason);
+    // The later stages report theirs; the last ends the run (`crate::next`).
+    crate::next(state, None)
 }
 
 #[derive(Serialize)]
@@ -1635,6 +1646,8 @@ pub fn cited(state: &mut State) -> Vec<Request> {
         }
     }
     let mut requests = records(decisions);
+    // Each pin's functions, which its default is chosen among (P3).
+    crate::modes::keep(state);
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests

@@ -256,7 +256,8 @@ fn a_plugin_run_is_one_block_answered_in_the_larger_pane_and_folds_to_its_summar
         assert!(!ax.has(Role::Button, "Choose"));
         // A call opens to its input and its reply (a model request to what
         // it was given and answered: `run_blocks`' tests).
-        ax.click(Role::DisclosureTriangle, "project.rename: done")?;
+        // Below the transcript's view: scrolled to, as a person does.
+        ax.chat_click(Role::DisclosureTriangle, "project.rename: done")?;
         ax.settle();
         assert!(
             ax.has(Role::Label, "Input") && ax.has(Role::Label, "Reply"),

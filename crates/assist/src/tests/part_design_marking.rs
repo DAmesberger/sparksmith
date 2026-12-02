@@ -122,16 +122,32 @@ fn the_marking_page_found_by_its_heading_is_read_and_put_on_the_model() -> Falli
     // On the made part's component draft: the part number and the date
     // filled in per placed part.
     assert_eq!(drafted_template(&session).as_deref(), Some(TEMPLATE));
-    // Then published: the run's line says so first; the marking as read
-    // stays in the ledger (the line is cut to its bound).
+    // Then published: the run's sentence says so, the marking and the
+    // publishing each in their stage's line; the marking as read stays in
+    // the ledger.
     match &ran.outcome.end {
-        End::Ended(ended) => assert!(
-            ended.summary.starts_with("Published as EXR-6DBVR"),
-            "{}",
-            ended.summary
-        ),
+        End::Ended(ended) => assert_eq!(ended.summary, "Made and published Exemplar EXR-6DBVR."),
         other => return Err(format!("{other:?}").into()),
     }
+    let line = |stage: &str| {
+        result["stages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|s| s["stage"] == stage)
+            .map(|s| (s["status"].clone(), s["reason"].clone()))
+    };
+    assert_eq!(
+        line("marking").map(|(status, _)| status),
+        Some(json!("done")),
+        "{result}"
+    );
+    assert!(
+        line("publish").is_some_and(|(_, reason)| reason
+            .as_str()
+            .is_some_and(|r| r.starts_with("Published as EXR-6DBVR"))),
+        "{result}"
+    );
     let read = ran
         .outcome
         .ledger

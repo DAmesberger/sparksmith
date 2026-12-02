@@ -1,0 +1,14 @@
+{"format": 1, "name": "rules", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "rules", "at": "/rows", "key": "rule", "columns": [
+    {"id": "rule", "title": "Rule", "kind": "text"},
+    {"id": "names", "title": "Names", "kind": "text"},
+    {"id": "source", "title": "Source", "kind": "text"},
+    {"id": "cases", "title": "Cases", "kind": "text"},
+    {"id": "message", "title": "Message", "kind": "text", "editable": true},
+    {"id": "choice", "title": "Keep", "kind": "choice", "editable": true, "options": ["accept", "remove"]},
+    {"id": "state", "title": "State", "kind": "state"}]},
+  {"part": "excerpt", "at": "/source"}],
+ "actions": [{"id": "leave", "title": "Write no rules"},
+             {"id": "apply", "title": "Write the accepted rules", "primary": true}]}

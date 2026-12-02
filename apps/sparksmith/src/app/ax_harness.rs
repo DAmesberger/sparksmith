@@ -423,9 +423,15 @@ impl Ax {
     /// click it. A waiting item comes into view at its top, so a tall
     /// one's buttons start below the transcript.
     pub(crate) fn chat_button(&mut self, name: &str) -> Fallible {
+        self.chat_click(Role::Button, name)
+    }
+
+    /// [`Ax::chat_button`] for any node of the chat: a step's disclosure,
+    /// a link.
+    pub(crate) fn chat_click(&mut self, role: Role, name: &str) -> Fallible {
         for _ in 0..60 {
             let shown = self.app.assistant.transcript_rect;
-            let button = self.find(Role::Button, name)?;
+            let button = self.find(role, name)?;
             if shown.contains_rect(button.rect) {
                 self.click_at(button.center());
                 return Ok(());

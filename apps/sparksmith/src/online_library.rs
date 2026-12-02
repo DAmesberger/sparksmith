@@ -24,12 +24,37 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Open an `http(s)` page in the system browser, without waiting for it;
-/// whether it was handed over. Anything else is refused.
+/// whether it was handed over. Anything else is refused. The app's one
+/// way to a browser: egui's own `open_url` is dropped here (egui-winit
+/// is built without its browser feature). Under test nothing is
+/// started; the address is kept for [`opened`].
 pub fn open_in_browser(url: &str) -> bool {
     let plain = url.chars().all(|c| c.is_ascii_graphic());
     if !plain || !(url.starts_with("https://") || url.starts_with("http://")) {
         return false;
     }
+    #[cfg(test)]
+    {
+        OPENED.with(|opened| opened.borrow_mut().push(url.to_owned()));
+        true
+    }
+    #[cfg(not(test))]
+    open_spawned(url)
+}
+
+#[cfg(test)]
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The addresses this test's thread handed to the browser, taken.
+#[cfg(test)]
+pub fn opened() -> Vec<String> {
+    OPENED.with(|opened| std::mem::take(&mut *opened.borrow_mut()))
+}
+
+#[cfg(not(test))]
+fn open_spawned(url: &str) -> bool {
     let mut command = if cfg!(target_os = "macos") {
         std::process::Command::new("open")
     } else if cfg!(target_os = "windows") {

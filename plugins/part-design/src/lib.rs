@@ -38,8 +38,10 @@
 extern crate alloc;
 
 mod marking;
+mod modes;
 mod pins;
 mod publish;
+mod rules;
 mod values;
 
 use alloc::collections::BTreeMap;
@@ -205,6 +207,8 @@ pub enum Phase {
     PinCheck,
     PinFix,
     PinApply,
+    Modes,
+    Rules,
     Marking,
     PartNumber,
     Manufacturer,
@@ -360,6 +364,10 @@ pub struct State {
     /// refused those read off the drawing.
     #[serde(default)]
     pub preset_only: bool,
+    /// Who refused the values last: the generator (true), or the model,
+    /// whose answers never fit the request (false).
+    #[serde(default)]
+    pub values_by_generator: bool,
     /// The values the person gives, by parameter, in nanometres.
     #[serde(default)]
     pub person_params: BTreeMap<String, i64>,
@@ -407,9 +415,14 @@ pub struct State {
     /// The pins: empty, `applied`, `read` (not applied) or `unread`.
     #[serde(default)]
     pub pins: String,
-    /// What the run says of the package, kept for its end.
+    /// Each stage's outcome as it stands, in the order the stages ran
+    /// ([`report`]); the result's `stages`.
     #[serde(default)]
-    pub made_summary: String,
+    pub stages: Vec<StageReport>,
+    /// The decisions the run has recorded open and not answered since, by
+    /// id: the summary counts them.
+    #[serde(default)]
+    pub open_questions: alloc::collections::BTreeSet<String>,
     /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
     #[serde(default)]
     pub type_map: BTreeMap<String, Vec<String>>,
@@ -450,6 +463,9 @@ pub struct State {
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
+    /// The pin modes' own state (`modes`).
+    #[serde(default)]
+    pub modes: modes::Work,
     /// The marking step's own state.
     #[serde(default)]
     pub marking: marking::Marking,
@@ -482,6 +498,13 @@ pub struct State {
     /// The made component's revision its publish made; 0 until published.
     #[serde(default)]
     pub published_revision: u64,
+    /// The pin-rule stage's own state.
+    #[serde(default)]
+    pub rules: rules::Rules,
+    /// The page the part number is looked for on now: the ordering table's
+    /// first, then each after it.
+    #[serde(default)]
+    pub number_page: u32,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -780,8 +803,15 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what.starts_with("mode-") => {
+            modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("mark-") => marking::request(state, what, entry.id, entry.sheet)
             .unwrap_or(Request::Close { id: entry.id }),
+        what if what == "rules" || what.starts_with("rule-") => {
+            rules::request(state, what, entry.id, entry.sheet)
+                .unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -844,6 +874,155 @@ fn end(
         summary,
         result,
     }]
+}
+
+/// The stages after the pins, in their order (`docs/design/decision-engine.md`
+/// §7.1 steps 2 and 3): the pin modes, the pin-mode rule script, the
+/// marking, publishing. Each starts from [`next`] and hands on to it when
+/// it is done; whether a stage runs on pins that were not applied is its
+/// own call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Modes,
+    Rules,
+    Marking,
+    Publish,
+}
+
+/// The stages in their order.
+const STAGES: [Stage; 4] = [Stage::Modes, Stage::Rules, Stage::Marking, Stage::Publish];
+
+/// The stages' names in the result's `stages`, in the flow's order.
+pub const STAGE_PACKAGE: &str = "package";
+pub const STAGE_PINS: &str = "pins";
+
+impl Stage {
+    /// Its name in the result's `stages`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Stage::Modes => "defaults",
+            Stage::Rules => "rules",
+            Stage::Marking => "marking",
+            Stage::Publish => "publish",
+        }
+    }
+}
+
+/// A stage's status: all it decided is written and settled.
+pub const STATUS_DONE: &str = "done";
+/// It ran, and left questions open or something unwritten.
+pub const STATUS_OPEN: &str = "open";
+/// It was skipped, with why: an earlier stage did not give it what it
+/// needs. Nothing failed.
+pub const STATUS_NOT_REACHED: &str = "not_reached";
+/// The stage itself could not do its work.
+pub const STATUS_FAILED: &str = "failed";
+
+/// Most bytes of a stage's reason.
+pub const REASON_BYTES: usize = 160;
+/// Most bytes of the part's name in the summary sentence, which leaves
+/// room in [`limits::NAME_BYTES`] for the rest of it.
+const SUMMARY_PART_BYTES: usize = 160;
+
+/// One stage's outcome in the result's `stages`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct StageReport {
+    pub stage: String,
+    pub status: String,
+    /// One line, at most [`REASON_BYTES`].
+    pub reason: String,
+}
+
+/// Report `stage`'s outcome: replaces an earlier report of it, else
+/// follows the others.
+pub fn report(state: &mut State, stage: &str, status: &str, reason: &str) {
+    let made = StageReport {
+        stage: stage.into(),
+        status: status.into(),
+        reason: cut_to(reason.trim(), REASON_BYTES),
+    };
+    match state.stages.iter_mut().find(|s| s.stage == stage) {
+        Some(held) => *held = made,
+        None => state.stages.push(made),
+    }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary, with an
+/// ellipsis where it was cut.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.into();
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
+
+/// The run's one-sentence summary at its end: what became of the part,
+/// and how many questions it left open. Each stage's own outcome is in
+/// the result's `stages`.
+pub fn summary_line(state: &State, outcome: Outcome) -> String {
+    let part = cut_to(&state.part, SUMMARY_PART_BYTES);
+    let made = match outcome {
+        Outcome::Made => format!("Made and published {part}"),
+        _ => format!("Made {part}, not published"),
+    };
+    let line = match state.open_questions.len() {
+        0 => format!("{made}."),
+        1 => format!("{made}; 1 question open."),
+        n => format!("{made}; {n} questions open."),
+    };
+    cut_to(&line, limits::NAME_BYTES)
+}
+
+/// Follow the decisions `requests` record: an open one is a question
+/// open until it is recorded answered.
+fn track_open(state: &mut State, requests: &[Request]) {
+    for request in requests {
+        if let Request::Record { decisions } = request {
+            for decision in decisions {
+                if decision.status == Status::Open {
+                    state.open_questions.insert(decision.id.clone());
+                } else {
+                    state.open_questions.remove(&decision.id);
+                }
+            }
+        }
+    }
+}
+
+/// After the pins (`after` is `None`) or after the stage `after`: start
+/// the next stage this plugin has, else end the run ([`done`]).
+pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
+    let from = after
+        .and_then(|done| STAGES.iter().position(|s| *s == done))
+        .map_or(0, |at| at + 1);
+    for stage in STAGES.iter().skip(from) {
+        match stage {
+            Stage::Modes => return modes::start(state),
+            Stage::Rules => return rules::start(state),
+            Stage::Marking => return marking::start(state),
+            // A part is published with its pins applied; else it ends
+            // made and unpublished.
+            Stage::Publish if state.pins == "applied" => return publish::start(state),
+            // Not for these pins: on to the one after.
+            Stage::Publish => {}
+        }
+    }
+    done(state)
+}
+
+/// End the run with its result, each stage's outcome in it. Partial
+/// until publishing exists, which decides whether the part is made; the
+/// summary sentence is written in one place, as the run ends ([`step`]).
+pub fn done(state: &mut State) -> Vec<Request> {
+    let summary = summary_line(state, Outcome::Partial);
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Partial, summary, result)
 }
 
 fn finished(state: &State) -> bool {
@@ -951,6 +1130,8 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         published: bool,
         /// The component's revision its publish made; 0 until published.
         revision: u64,
+        /// Each stage's outcome after the package ([`report`]).
+        stages: &'a [StageReport],
         /// The stated lengths against their page ([`State::on_page`]).
         stated: &'a str,
         terminals: u32,
@@ -968,6 +1149,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
         preset,
         published: state.published_revision > 0,
         revision: state.published_revision,
+        stages: &state.stages,
         stated: &state.on_page,
         terminals: state.terminals,
     })
@@ -1252,7 +1434,12 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
         )
     };
     // The package stands: on to its pins.
-    state.made_summary = summary;
+    report(
+        state,
+        STAGE_PACKAGE,
+        if ok { STATUS_DONE } else { STATUS_OPEN },
+        &summary,
+    );
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
     }];
@@ -1308,7 +1495,11 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     };
     let refusal = Evidence {
         source: Source::Check,
-        reference: "library.generate_part".into(),
+        reference: if state.values_by_generator {
+            "library.generate_part".into()
+        } else {
+            "package-values".into()
+        },
         page: 0,
         location: state.generator.clone(),
         quote: pins::cut(state.note.clone()),
@@ -1317,8 +1508,9 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
         id: "package/values".into(),
         kind: KIND_VALUES.into(),
         question: pins::cut(format!(
-            "The generator {} refuses the values read off the drawing of {}. Make the package with the preset {}'s own values, or leave it unmade?",
-            state.generator, state.part, state.preset
+            "{} Make the package with the preset {}'s own values, give the values yourself, or leave it unmade?",
+            values_trouble(state),
+            state.preset
         )),
         candidates: vec![
             Candidate {
@@ -1345,6 +1537,23 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     }
 }
 
+/// What went wrong with the values, in words that say who: the generator
+/// refused the values read off the drawing, or the model never gave values
+/// that fit the request (cut off, or not in the answer's form).
+fn values_trouble(state: &State) -> String {
+    if state.values_by_generator {
+        format!(
+            "The generator {} refuses the values read off the drawing of {}.",
+            state.generator, state.part
+        )
+    } else {
+        format!(
+            "The model gave no values for {} that fit the request, so the generator {} never saw any.",
+            state.part, state.generator
+        )
+    }
+}
+
 /// The package left unmade, as the person chose: their decision recorded,
 /// the values item closed, the run cancelled with why.
 fn unmade(state: &mut State) -> Vec<Request> {
@@ -1360,8 +1569,10 @@ fn unmade(state: &mut State) -> Vec<Request> {
         Status::Settled,
     );
     let summary = pins::cut(format!(
-        "{}: the package was left unmade; the generator refused the values read off the drawing: {}",
-        state.part, state.note
+        "{}: the package was left unmade. {} {}",
+        state.part,
+        values_trouble(state),
+        state.note
     ));
     let mut requests = close_values(state);
     requests.push(Request::Record {
@@ -1388,8 +1599,35 @@ const EDIT_VALUES: &str = "edit";
 const UNMADE: &str = "unmade";
 
 /// The whole plugin: the next state and the requests, from the state and
-/// one event.
+/// one event. The open questions are counted from what it records, and a
+/// run that made the part ends with the one summary sentence that counts
+/// them ([`summary_line`]), whichever stage ends it.
 pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), String> {
+    let (mut state, mut requests) = steps(state, event)?;
+    track_open(&mut state, &requests);
+    if !state.stages.is_empty() {
+        let line = |outcome| summary_line(&state, outcome);
+        let lines: Vec<Option<String>> = requests
+            .iter()
+            .map(|r| match r {
+                Request::Done {
+                    outcome: outcome @ (Outcome::Made | Outcome::Partial),
+                    ..
+                } => Some(line(*outcome)),
+                _ => None,
+            })
+            .collect();
+        for (request, made) in requests.iter_mut().zip(lines) {
+            if let (Request::Done { summary, .. }, Some(made)) = (request, made) {
+                *summary = made;
+            }
+        }
+    }
+    Ok((state, requests))
+}
+
+/// [`step`] before the summary is written.
+fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), String> {
     let limit = limits::EVENT_BYTES;
     let (mut state, requests) = match (state, event) {
         (
@@ -1446,6 +1684,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 unchecked: Vec::new(),
                 printed: BTreeMap::new(),
                 preset_only: false,
+                values_by_generator: false,
                 person_params: BTreeMap::new(),
                 values_item: 0,
                 values_check: String::new(),
@@ -1466,7 +1705,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 package_id: 0,
                 package_revision: 0,
                 pins: String::new(),
-                made_summary: String::new(),
+                stages: Vec::new(),
+                open_questions: alloc::collections::BTreeSet::new(),
                 type_map: BTreeMap::new(),
                 fn_map: BTreeMap::new(),
                 fn_texts: Vec::new(),
@@ -1480,6 +1720,17 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 split: Vec::new(),
                 said: Vec::new(),
                 revision: 0,
+                modes: modes::Work {
+                    attempts: attempts(modes::KIND_DEFAULT),
+                    ask: policies
+                        .decisions
+                        .get(modes::KIND_DEFAULT)
+                        .is_some_and(|policy| {
+                            policy.unverified == "ask"
+                                && policy.methods.iter().any(|m| matches!(m, Method::Person))
+                        }),
+                    ..modes::Work::default()
+                },
                 marking: marking::Marking::new(
                     attempts(marking::KIND_MARKING),
                     policies
@@ -1498,6 +1749,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 publishing: String::new(),
                 report: String::new(),
                 published_revision: 0,
+                rules: rules::Rules::new(
+                    attempts(rules::KIND_RULE),
+                    policies
+                        .decisions
+                        .get(rules::KIND_RULE)
+                        .is_some_and(|policy| policy.unverified == "ask"),
+                ),
+                number_page: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1559,6 +1818,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 (what, refusal) if what.starts_with("pub-") => {
                     publish::replied(&mut state, what, handle, &view, refusal.as_ref())
+                }
+                (what, refusal) if what.starts_with("rule-") => {
+                    rules::replied(&mut state, what, entry.sheet, handle, &view, refusal)
                 }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
@@ -1864,6 +2126,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 ("make", Some(refusal)) => {
                     // The generator's own words go back to the model.
+                    state.values_by_generator = true;
                     values_refused(
                         &mut state,
                         format!("The generator refused these values: {}", refusal.message),
@@ -2056,6 +2319,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 ("values-check", refusal) => {
                     values::checked(&mut state, refusal.as_ref().map(|r| r.message.as_str()))
+                }
+                // The pin modes take their own refusals: the engine's words
+                // go back to the model.
+                (what, refusal) if what.starts_with("mode-") => {
+                    modes::replied(&mut state, what, &view, refusal.map(|r| r.message), limit)
                 }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
@@ -2544,6 +2812,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 what if what.starts_with("mark-") => {
                     marking::modelled(&mut state, what, &answers, said)
                 }
+                "rules" => rules::modelled(&mut state, &answers, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -2576,8 +2845,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             state.values = handle.clone();
                             ask(&mut state, "params", Phase::Making)
                         }
-                        None => values_refused(&mut state, said),
+                        None => {
+                            state.values_by_generator = false;
+                            values_refused(&mut state, said)
+                        }
                     }
+                }
+                what if what.starts_with("mode-") => {
+                    modes::modeled(&mut state, &answers, said, limit)
                 }
                 _ => Vec::new(),
             };
@@ -2620,6 +2895,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             }
             if entry.what == "pin-large" {
                 let requests = pins::large_answered(&mut state);
+                return Ok((state, requests));
+            }
+            if entry.what == "rule-check" {
+                let requests = rules::answered(&mut state, &action, &values);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "pin-check" {
@@ -2689,6 +2969,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             if id != 0 && id == state.values_item =>
         {
             let requests = values::input(&mut state, &action, &values);
+            (state, requests)
+        }
+        (Some(mut state), Event::Input { id, action, values })
+            if id != 0 && id == state.modes.item =>
+        {
+            let requests = modes::input(&mut state, &action, &values, limit);
             (state, requests)
         }
         (
@@ -2837,5 +3123,108 @@ mod tests {
             ..Pages::default()
         };
         assert_eq!(pages_to_read(&pages), "4, 31");
+    }
+
+    /// A run started on `part`, as the host starts it.
+    fn started(part: &str) -> Result<State, String> {
+        let inputs = json(&Inputs {
+            part: part.into(),
+            datasheets: vec![Sheet {
+                title: "a.pdf".into(),
+                pages: 3,
+            }],
+            artwork: Vec::new(),
+            artwork_licence: String::new(),
+        });
+        let (state, _) = step(
+            None,
+            Event::Start {
+                inputs,
+                policies: "{\"format\": 1, \"decisions\": {}}".into(),
+                host: sparksmith_generator_sdk::step::wire::Host {
+                    window: true,
+                    vision: false,
+                },
+                via: String::new(),
+            },
+        )?;
+        Ok(state)
+    }
+
+    /// Every stage reported at its longest, a part name at its longest and
+    /// many questions open: the summary stays one sentence within the
+    /// wire's bound, each reason within its own, and the stages keep the
+    /// flow's order, a report again replacing the first.
+    #[test]
+    fn a_run_through_every_stage_stays_within_the_summary_bound() -> Result<(), String> {
+        let mut state = started(&"Exemplar EXR-6DBVR ".repeat(40))?;
+        let long = "a reason that goes on ".repeat(30);
+        let names = [
+            STAGE_PACKAGE,
+            STAGE_PINS,
+            Stage::Modes.name(),
+            Stage::Rules.name(),
+            Stage::Marking.name(),
+            Stage::Publish.name(),
+        ];
+        for stage in names {
+            report(&mut state, stage, STATUS_OPEN, &long);
+        }
+        report(
+            &mut state,
+            STAGE_PINS,
+            STATUS_DONE,
+            "Its 6 pins are applied.",
+        );
+        for n in 0..300 {
+            state.open_questions.insert(format!("pin/{n}/default"));
+        }
+        for outcome in [Outcome::Made, Outcome::Partial] {
+            let line = summary_line(&state, outcome);
+            assert!(
+                line.len() <= limits::NAME_BYTES,
+                "{} bytes: {line}",
+                line.len()
+            );
+            assert!(line.ends_with("; 300 questions open."), "{line}");
+        }
+        assert_eq!(
+            state
+                .stages
+                .iter()
+                .map(|s| s.stage.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert!(state.stages.iter().all(|s| s.reason.len() <= REASON_BYTES));
+        assert_eq!(state.stages[1].status, STATUS_DONE);
+        // The run ends through the step with that sentence, and the
+        // result carries the stages.
+        let requests = done(&mut state);
+        let Some(Request::Done {
+            summary, result, ..
+        }) = requests.last()
+        else {
+            return Err("the run did not end".into());
+        };
+        assert!(summary.len() <= limits::NAME_BYTES);
+        assert!(result.contains("\"stages\":[{\"reason\""), "{result}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_summary_counts_the_questions_left_open() -> Result<(), String> {
+        let mut state = started("Exemplar EXR-6DBVR")?;
+        report(&mut state, STAGE_PACKAGE, STATUS_DONE, "Made.");
+        assert_eq!(
+            summary_line(&state, Outcome::Partial),
+            "Made Exemplar EXR-6DBVR, not published."
+        );
+        state.open_questions.insert("pin/3/default".into());
+        assert_eq!(
+            summary_line(&state, Outcome::Made),
+            "Made and published Exemplar EXR-6DBVR; 1 question open."
+        );
+        Ok(())
     }
 }

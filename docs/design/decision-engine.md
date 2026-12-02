@@ -654,7 +654,7 @@ The generator path costs a handful of typed requests: the parameters. The other 
 
 | | Decisions | Methods, in order | Verifier |
 |---|---|---|---|
-| Part number | The manufacturer's part number, as the datasheet prints it | Rule: the runs of words of the part's name that the ordering table (else the title page) prints, one with a digit first; person, on the card, always. The name is never split by guess: names and part numbers both have spaces | Printed on the cited page as words of their own (`EXR-6` is not printed in `EXR-6DBVR`) |
+| Part number | The manufacturer's part number, as the datasheet prints it | Rule: the runs of words of the part's name that the ordering table (else the title page) prints, page by page from its first through the three after it, since an ordering table may run on and the part's row may be on any of its pages, one with a digit first; person, on the card, always. The name is never split by guess: names and part numbers both have spaces | Printed on the cited page as words of their own (`EXR-6` is not printed in `EXR-6DBVR`) |
 | Manufacturer | Who makes it | Rule: the runs of the rest of the name that the pages read print, then the rest as typed; person, on the card, always | Printed on a page read; as typed it is unverified, low confidence |
 | The Part | — | `library.draft_part` on the made component, with that maker and number | — |
 | Checks | — | `component.check` of the Part's draft: `component.check_drafts` for its publish set, which names the drafts it is published with and any that cannot publish | A blocking finding ends the run unpublished, in the finding's words |

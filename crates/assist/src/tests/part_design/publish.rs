@@ -59,12 +59,20 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
     let End::Ended(ended) = &ran.outcome.end else {
         return Err("the run did not end".into());
     };
+    // The run's sentence, and the publishing in its stage's line.
+    assert_eq!(ended.summary, "Made and published Exemplar EXR-6DBVR.");
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert_eq!(publish["status"], "done", "{card}");
     assert!(
-        ended
-            .summary
-            .starts_with("Published as EXR-6DBVR by Exemplar"),
-        "{}",
-        ended.summary
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("Published as EXR-6DBVR by Exemplar")),
+        "{card}"
     );
     // The part number is the one the ordering table prints; the maker
     // is not printed on the pages read, so it is the person's, unverified.
@@ -273,5 +281,59 @@ fn a_person_who_keeps_the_drafts_publishes_nothing() -> Fallible {
     assert_eq!(outcome, Outcome::Partial, "{card}\n{}", ran.record);
     assert!(found(&mut session, "EXR-6DBVR").is_empty());
     assert!(!session.engine().drafts().items.is_empty());
+    Ok(())
+}
+
+/// The shape of a vendor's datasheet whose ordering table runs over two
+/// pages: the part's name is "<manufacturer> <part number>"; the title
+/// page prints the manufacturer; the ordering table's first page (3) lists
+/// other orderable numbers and its next page (4) the part's own. The part
+/// number is found on page 4 and the manufacturer on page 1, each as its
+/// page prints it; the name as typed is never taken whole.
+#[test]
+fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                "NORTHWIND MICRO EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "PACKAGING INFORMATION NWX7709A SOT-23-6 NWX7710A SOT-23-6 NWX7712A SOT-23-6",
+                "ORDERABLE PART NUMBERS ",
+            ),
+            &words(
+                "PACKAGING INFORMATION NWX7728A SOT-23-6 NWX7733A SOT-23-6 NWX7750A SOT-23-6",
+                "ORDERABLE PART NUMBERS ",
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let ran = made(
+        path.to_string_lossy().into_owned(),
+        "Northwind Micro NWX7733A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert_eq!(
+        answered(&ran, "part/number"),
+        Some(("NWX7733A".into(), "person".into(), true))
+    );
+    let number = ran.outcome.ledger.get("part/number").ok_or("no number")?;
+    assert_eq!(number.candidates[0].evidence[0].page, 4);
+    assert_eq!(
+        answered(&ran, "part/manufacturer"),
+        Some(("Northwind Micro".into(), "person".into(), true))
+    );
     Ok(())
 }

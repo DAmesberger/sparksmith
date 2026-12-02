@@ -345,7 +345,9 @@ fn takes(column: &Column) -> String {
         ValueKind::Number => "a number".into(),
         ValueKind::Choice => format!("one of {}", column.options.join(", ")),
         ValueKind::Toggle => "on or off".into(),
-        ValueKind::State | ValueKind::Evidence | ValueKind::Object => "not edited".into(),
+        ValueKind::State | ValueKind::Evidence | ValueKind::Object | ValueKind::Link => {
+            "not edited".into()
+        }
     }
 }
 

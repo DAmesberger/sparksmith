@@ -268,7 +268,7 @@ A layout (`items::ItemLayout`, `data/items/<name>.json`) is a tree of the app's 
 | `ledger` | Nothing: the host's ledger | — |
 | `button`, `separator` | One of the item's actions, placed in the layout; a line | The action |
 
-Column and field kinds: `text`, `number`, `choice` (with `options`), `toggle`, `state` (`ok`, `check`, `open`), `evidence` and `object` (the id of something in the design; choosing it selects it in the editor); only the first four may be `editable`. An evidence object is the wire's (`source`, `reference`, `page`, `location`, `quote`).
+Column and field kinds: `text`, `number`, `choice` (with `options`), `toggle`, `state` (`ok`, `check`, `open`), `evidence`, `object` (the id of something in the design; choosing it selects it in the editor) and `link` (an `http` or `https` address, shown as its host; the person's click opens it in their own browser, and the app never fetches it); only the first four may be `editable`. An evidence object is the wire's (`source`, `reference`, `page`, `location`, `quote`).
 
 **The answer** (`items::ItemAnswer`): `fields` (by field id, which is unique in the item), `cells` (`{part, row, column, value}`), `chosen` (part id → what is picked; inside an `each` the part id is followed by `/` and the element's index) and `pointer` (`{part, phase, at, hit, keys}`: the point in the design's nanometres, snapped as the editor snaps, and the objects under it). The app checks each changed value against its kind before the plugin sees it. For an item that waits `once`, the whole answer comes as the `values` of an `answer` event with the action's id. For one that stays `open`, each change comes by itself as an `input` event.
 
