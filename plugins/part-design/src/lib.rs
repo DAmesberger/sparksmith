@@ -479,6 +479,10 @@ pub struct State {
     /// The handle of the review report the host built from the ledger.
     #[serde(default)]
     pub report: String,
+    /// The page the part number is looked for on now: the ordering table's
+    /// first, then each after it.
+    #[serde(default)]
+    pub number_page: u32,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1481,6 +1485,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 blocked: Vec::new(),
                 publishing: String::new(),
                 report: String::new(),
+                number_page: 0,
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)

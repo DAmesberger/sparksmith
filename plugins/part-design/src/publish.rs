@@ -52,6 +52,29 @@ fn number_page(state: &State) -> u32 {
     }
 }
 
+/// Pages an ordering table may run on past its first: a datasheet lists
+/// its orderable numbers over several pages, and the part's row may be on
+/// any of them.
+const ORDERING_PAGES: u32 = 4;
+
+/// The last page the part number is looked for on: the ordering table's
+/// first page and the pages after it, within the document.
+fn last_number_page(state: &State) -> u32 {
+    let first = number_page(state);
+    if state.pages.ordering == 0 {
+        return first;
+    }
+    let pages = state
+        .sheets
+        .iter()
+        .find(|s| s.title == state.pages.document)
+        .map_or(first, |s| s.pages);
+    first
+        .saturating_add(ORDERING_PAGES - 1)
+        .min(pages)
+        .max(first)
+}
+
 /// The pages read for the names: the title page and the ordering table.
 fn name_pages(state: &State) -> String {
     let ordering = number_page(state);
@@ -137,9 +160,8 @@ fn on_page(state: &State, page: u32, location: &str, quote: &str) -> Evidence {
 
 /// The part number's decision: each run of the name the ordering table
 /// (else the title page) prints, one with a digit first.
-fn number_decision(state: &State, text: &str) -> Decision {
+fn number_decision(state: &State, text: &str, page: u32) -> Decision {
     let name: Vec<&str> = state.part.split_whitespace().collect();
-    let page = number_page(state);
     let pages = pages_of(text);
     let mut runs = printed_runs(&name, &pages, &[page]);
     // A part number has a digit; a maker's name seldom does.
@@ -225,7 +247,23 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     }
 }
 
-/// The publish card: what the publish set's check says one publish
+/// No page looked at prints a run of the part's name: the run ends
+/// unpublished, naming the pages.
+fn number_none(state: &mut State) -> Vec<Request> {
+    let first = number_page(state);
+    let pages = if state.number_page > first {
+        format!("pages {first} to {}", state.number_page)
+    } else {
+        format!("page {first}")
+    };
+    let why = format!(
+        "no word of \"{}\" is printed on {pages} as a part number; give the part number as the datasheet prints it",
+        state.part
+    );
+    unpublished(state, &why)
+}
+
+/// The publish card:what the publish set's check says one publish
 /// makes, and keeping the drafts.
 fn publish_decision(state: &State) -> Decision {
     let preview = Evidence {
@@ -291,6 +329,15 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             crate::text_map(&[
                 ("document", state.pages.document.clone()),
                 ("pages", name_pages(state)),
+            ]),
+            &["/text"],
+            false,
+        ),
+        "pub-more" => call(
+            "assist.document_text",
+            crate::text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", state.number_page.to_string()),
             ]),
             &["/text"],
             false,
@@ -556,6 +603,8 @@ pub fn replied(
     let limit = limits::EVENT_BYTES;
     if let Some(refusal) = refusal {
         let why = match what {
+            // A following page that cannot be read ends the search there.
+            "pub-more" => return number_none(state),
             "pub-read" | "pub-reread" => {
                 format!(
                     "the pages with its names could not be read ({})",
@@ -573,16 +622,22 @@ pub fn replied(
         return unpublished(state, &crate::pins::cut(why));
     }
     match what {
-        "pub-read" => {
-            state.name_text = handle;
+        "pub-read" | "pub-more" => {
+            if what == "pub-read" {
+                state.name_text = handle;
+                state.number_page = number_page(state);
+            }
             let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
-            let decision = number_decision(state, &text.text);
-            let none = format!(
-                "no word of \"{}\" is printed on page {} as a part number; give the part number as the datasheet prints it",
-                state.part,
-                number_page(state)
-            );
-            put(state, "pub-number", Phase::PartNumber, decision, &none)
+            let decision = number_decision(state, &text.text, state.number_page);
+            if !decision.candidates.is_empty() {
+                return put(state, "pub-number", Phase::PartNumber, decision, "");
+            }
+            // Not on this page: the ordering table may go on over the next.
+            if state.number_page < last_number_page(state) {
+                state.number_page += 1;
+                return ask(state, "pub-more", Phase::PartNumber);
+            }
+            number_none(state)
         }
         "pub-reread" => {
             let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
