@@ -98,7 +98,11 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
                 .iter()
                 .map(|c| {
                     let v = value_of(&draw.state.answer, row, c);
-                    if c.kind == ValueKind::State { sparksmith_items::state_word(&v) } else { shown(&v) }
+                    match c.kind {
+                        ValueKind::State => sparksmith_items::state_word(&v),
+                        ValueKind::Link => v.as_str().and_then(link_host).map_or_else(|| shown(&v), str::to_owned),
+                        _ => shown(&v),
+                    }
                 })
                 .collect()
         })
@@ -128,6 +132,10 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
                         Cell::Strong(text)
                     } else if column.kind == ValueKind::Number {
                         Cell::Number(text)
+                    } else if column.kind == ValueKind::Link
+                        && rows.get(r).and_then(|row| row.object[&column.id].as_str()).and_then(link_host).is_some()
+                    {
+                        Cell::Link(text)
                     } else if column.editable && live {
                         Cell::Text(text)
                     } else {
@@ -201,6 +209,25 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
         }
         response
     });
+    // A link cell is a link widget over its painted words: the person's
+    // click (or the AccessKit click) opens it through the host, in their
+    // own browser. Answered items keep their links.
+    let links: Vec<usize> = spec.columns.iter().enumerate().filter(|(_, c)| c.kind == ValueKind::Link).map(|(i, _)| i).collect();
+    for (key, rect) in &out.value_rects {
+        let Some(row) = index_of(*key).and_then(|r| rows.get(r)) else { continue };
+        for &c in &links {
+            let column = &spec.columns[c];
+            let Some(url) = row.object[&column.id].as_str() else { continue };
+            let (Some(host), Some(cell)) = (link_host(url), layout.cell(*rect, c, l.pad_x)) else { continue };
+            let name = format!("{}: {host}", column.title);
+            let response = ui.interact(cell, id.with(("link", &row.key, c)), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Link, true, &name));
+            let response = response.on_hover_text(url);
+            if response.clicked() {
+                draw.host.open_link(url);
+            }
+        }
+    }
     let editable: Vec<usize> = spec.columns.iter().enumerate().filter(|(_, c)| c.editable && edits(c.kind)).map(|(i, _)| i).collect();
     let open_edit = |r: usize, c: usize, tstate: &mut TableState, answer: &ItemAnswer| {
         if let Some(row) = rows.get(r) {
@@ -331,4 +358,15 @@ pub(super) fn show(ui: &mut Ui, draw: &mut Draw<'_, '_>, spec: &Spec<'_>, data: 
 /// Whether a cell of this kind is typed into.
 fn edits(kind: ValueKind) -> bool {
     matches!(kind, ValueKind::Text | ValueKind::Number | ValueKind::Choice | ValueKind::Toggle)
+}
+
+/// The host of an `http` or `https` address, as a link cell shows it;
+/// `None` for anything else, which shows as its text and opens nothing.
+pub(crate) fn link_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    let host = host.split(':').next()?;
+    let plain = url.chars().all(|c| c.is_ascii_graphic());
+    (plain && !host.is_empty()).then_some(host)
 }

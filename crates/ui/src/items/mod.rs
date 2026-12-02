@@ -123,6 +123,12 @@ pub trait Host {
     fn canvas(&self, _painter: &egui::Painter, _rect: egui::Rect, _handle: &str, _view: Option<CanvasView>) -> Option<CanvasScene> {
         None
     }
+    /// Open the `http(s)` address `url` in the person's own browser, as
+    /// they clicked a link cell; whether it was handed over. The app never
+    /// fetches it. `false` when the host opens nothing.
+    fn open_link(&self, _url: &str) -> bool {
+        false
+    }
 }
 
 /// Where a `canvas` looks: the design point at its centre, in nanometres,

@@ -50,13 +50,16 @@ pub enum Cell<'a> {
     Layer(Color32, &'a str),
     /// A net: its colour dot and name.
     Net(Color32, &'a str),
+    /// A link: its words in the accent, underlined. The caller places the
+    /// clickable widget over it.
+    Link(&'a str),
 }
 
 impl Cell<'_> {
     fn text(&self) -> &str {
         match self {
             Cell::Empty => "",
-            Cell::Text(t) | Cell::Strong(t) | Cell::Dim(t) | Cell::Number(t) | Cell::Layer(_, t) | Cell::Net(_, t) => t,
+            Cell::Text(t) | Cell::Strong(t) | Cell::Dim(t) | Cell::Number(t) | Cell::Layer(_, t) | Cell::Net(_, t) | Cell::Link(t) => t,
         }
     }
 }
@@ -232,6 +235,17 @@ pub fn row(
                 }
                 let x = if spec.numeric { at.right() - g.size().x } else { at.left() };
                 painter.galley(pos2(x, cy - g.size().y / 2.0), g, ink);
+            }
+            Cell::Link(t) => {
+                let g = line(t, font.clone(), l.sel_line, at.width());
+                if g.elided {
+                    cut.push(format!("{}: {t}", spec.caption));
+                }
+                let top = pos2(at.left(), cy - g.size().y / 2.0);
+                let under = top.y + g.size().y;
+                let right = at.left() + g.size().x;
+                painter.galley(top, g, l.sel_line);
+                painter.line_segment([pos2(at.left(), under), pos2(right, under)], egui::Stroke::new(1.0, l.sel_line));
             }
             Cell::Number(t) => {
                 let slots = layout.slots.get(i).copied().unwrap_or_default();
