@@ -41,6 +41,7 @@ mod marking;
 mod modes;
 mod pins;
 mod publish;
+mod rules;
 mod values;
 
 use alloc::collections::BTreeMap;
@@ -207,6 +208,7 @@ pub enum Phase {
     PinFix,
     PinApply,
     Modes,
+    Rules,
     Marking,
     PartNumber,
     Manufacturer,
@@ -434,6 +436,9 @@ pub struct State {
     /// The handle of the review report the host built from the ledger.
     #[serde(default)]
     pub report: String,
+    /// The pin-rule stage's own state.
+    #[serde(default)]
+    pub rules: rules::Rules,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -737,6 +742,10 @@ fn request_for(state: &State, entry: &Open) -> Request {
         }
         what if what.starts_with("mark-") => marking::request(state, what, entry.id, entry.sheet)
             .unwrap_or(Request::Close { id: entry.id }),
+        what if what == "rules" || what.starts_with("rule-") => {
+            rules::request(state, what, entry.id, entry.sheet)
+                .unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -826,12 +835,13 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     for stage in STAGES.iter().skip(from) {
         match stage {
             Stage::Modes => return modes::start(state),
+            Stage::Rules => return rules::start(state),
             Stage::Marking => return marking::start(state),
             // A part is published with its pins applied; else it ends
             // made and unpublished.
             Stage::Publish if state.pins == "applied" => return publish::start(state),
-            // Not built yet, or not for these pins: on to the one after.
-            Stage::Rules | Stage::Publish => {}
+            // Not for these pins: on to the one after.
+            Stage::Publish => {}
         }
     }
     done(state)
@@ -1492,6 +1502,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 blocked: Vec::new(),
                 publishing: String::new(),
                 report: String::new(),
+                rules: rules::Rules::new(
+                    attempts(rules::KIND_RULE),
+                    policies
+                        .decisions
+                        .get(rules::KIND_RULE)
+                        .is_some_and(|policy| policy.unverified == "ask"),
+                ),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1553,6 +1570,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 }
                 (what, refusal) if what.starts_with("pub-") => {
                     publish::replied(&mut state, what, handle, &view, refusal.as_ref())
+                }
+                (what, refusal) if what.starts_with("rule-") => {
+                    rules::replied(&mut state, what, entry.sheet, handle, &view, refusal)
                 }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
@@ -2467,6 +2487,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 what if what.starts_with("mark-") => {
                     marking::modelled(&mut state, what, &answers, said)
                 }
+                "rules" => rules::modelled(&mut state, &answers, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -2550,6 +2571,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             }
             if entry.what == "mode-ask" {
                 let requests = modes::answered(&mut state, &action, &values, limit);
+                return Ok((state, requests));
+            }
+            if entry.what == "rule-check" {
+                let requests = rules::answered(&mut state, &action, &values);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "pin-check" {

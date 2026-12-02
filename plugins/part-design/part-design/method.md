@@ -14,4 +14,6 @@ Open points: finding the marking page is its own model request when no heading n
 
 The pin table's first chunk asks for 40 rows: on a part with many functions a pin (ESP32 scale) the first answers are too large and are asked again in halves, each a whole model answer thrown away (three on the 48-pin test table: 40, 20 and 10 rows, before 5 fit). Sizing the first chunk from the pin page's text is a tuning point for the bench (T1) to measure.
 
+6. **The pin rules.** You list each restriction the datasheet states on the pins (a strapping pin, a debug or USB pin, a reserved pin, two functions that exclude each other, one that needs another) as a row of one of the plugin's templates, with the pins and functions exactly as the pin table names them, a message, and the words and page that state it; you write no script. Each is held to its page (its words name every pin it names), and the engine compiles it and checks it fires only when what it names is used and blocks nothing else; what it refuses comes back to you. A restriction no page states goes to the person, who decides whether it is written.
+
 Answer each question with `query assist.step_result` and the fields it names. Quote the datasheet as it is written; never guess a value it does not state.

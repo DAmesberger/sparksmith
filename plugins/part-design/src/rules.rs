@@ -1,0 +1,1292 @@
+//! The pin-mode rule script (`docs/design/decision-engine.md`, "Part
+//! design", step 2): the restrictions the datasheet states on the pins
+//! (strapping, debug, USB, reserved pins, functions that exclude or
+//! require each other), as pin rules of the made part.
+//!
+//! The model never writes script. It answers typed rows: which template,
+//! the pins and functions it names, the message, and the quote with its
+//! page. The plugin fills the template (`data/rules/templates.json`) and
+//! the engine holds every rule:
+//!
+//! 1. **On its page.** The quote is printed on the page it cites and names
+//!    every pin the rule names (and, for an exclusion or a requirement,
+//!    both functions): a rule across pins its source does not name is
+//!    refused before the engine is asked.
+//! 2. **It compiles.** The rules are written into the working pinout and
+//!    previewed onto the made part's draft: a rule that fails or names
+//!    anything undeclared is a `rule.*` finding.
+//! 3. **Its cases.** `library.explain_rules` with nothing selected gives
+//!    every rule `ok` (a warning that always fires is caught), and with
+//!    what the rule names made active gives the rule's own verdict.
+//! 4. **What it blocks.** `library.rule_sweep`: a rule that blocks a
+//!    function or a pair naming a pin outside its row is refused.
+//!
+//! What the engine refuses goes back to the model in its words while the
+//! policy allows; then the person sees every rule with its page and its
+//! cases. Rules without a source on a page are written only when the
+//! person accepts them. The accepted rules are applied to the made part.
+use crate::{
+    Phase, Request, Stage, State, answer, decision, json, open, text_map, verified, written,
+};
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use sparksmith_generator_sdk::abi::codec;
+use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
+use sparksmith_generator_sdk::step::wire::{
+    Confidence, Decision, Evidence, PLACE_CHAT, Refusal, Source, Status, Waits, limits,
+};
+
+/// The decision kind, as the manifest declares it.
+pub const KIND_RULE: &str = "pin.rule";
+/// The rule templates, data of the bundle.
+pub const TEMPLATES: &str = "data/rules/templates.json";
+/// The item that shows the rules to the person (`data/items/rules.json`).
+const LAYOUT: &str = "rules";
+const APPLY: &str = "apply";
+/// The person's choice per rule, a column of the item.
+const ACCEPT: &str = "accept";
+const REMOVE: &str = "remove";
+/// The longest message a rule carries (the engine's verdict message).
+const MAX_MESSAGE: usize = 512;
+/// The most rules one part's restrictions give (the item's rows).
+const MAX_RULES: usize = 64;
+
+/// One template: how many pins and functions it names, whether its
+/// positive case needs a trigger function, the verdict it gives, and its
+/// script with `{pin1}`, `{function1}`, … and `{message}` slots.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Template {
+    pub pins: u32,
+    pub functions: u32,
+    #[serde(default)]
+    pub trigger: bool,
+    pub verdict: String,
+    pub script: String,
+}
+
+/// One restriction as the model reads it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Row {
+    pub template: String,
+    pub pins: Vec<String>,
+    pub functions: Vec<String>,
+    /// For strapping, debug, usb and reserved: a function of the first
+    /// pin that sets the rule off.
+    #[serde(default)]
+    pub trigger: String,
+    pub message: String,
+    /// The words the page states it in, and the page; empty and 0 for a
+    /// restriction the text does not state.
+    #[serde(default)]
+    pub quote: String,
+    #[serde(default)]
+    pub page: u32,
+}
+
+/// One rule: its row, its filled script and what the engine said.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub label: String,
+    pub row: Row,
+    pub script: String,
+    /// The verdict with nothing selected, and with what it names active.
+    #[serde(default)]
+    pub negative: String,
+    #[serde(default)]
+    pub positive: String,
+    /// Functions and pairs it blocks (the sweep).
+    #[serde(default)]
+    pub blocks: u32,
+    /// Accepted by the person (rules without a source need it).
+    #[serde(default)]
+    pub accepted: bool,
+}
+
+impl Rule {
+    fn sourced(&self) -> bool {
+        self.row.page > 0 && !self.row.quote.trim().is_empty()
+    }
+}
+
+/// What the rules stage keeps.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct Rules {
+    pub attempts: u32,
+    pub attempt: u32,
+    /// Whether rules the engine refuses, and rules without a source, go
+    /// to the person (the policy's `unverified` is `ask`).
+    pub ask: bool,
+    pub note: String,
+    pub templates: BTreeMap<String, Template>,
+    pub rules: Vec<Rule>,
+    /// The labels written into the working pinout.
+    pub written: Vec<String>,
+    /// The handle of the cited pages' text.
+    pub pages: String,
+    /// The person decided which rules are written.
+    pub by_person: bool,
+    /// `applied`, `none` (the text states none), `left` (the person wrote
+    /// none), `refused` or `not reached`; empty before the stage ends.
+    pub status: String,
+    /// Why the stage ended as it did, in words; empty when applied.
+    #[serde(default)]
+    pub why: String,
+}
+
+impl Rules {
+    pub fn new(attempts: u32, ask: bool) -> Self {
+        Self {
+            attempts,
+            ask,
+            ..Self::default()
+        }
+    }
+}
+
+/// The rules stage, from [`crate::next`]: the pins must be in the
+/// working pinout and applied, since the rules name them.
+pub fn start(state: &mut State) -> Vec<Request> {
+    state.rules.attempt = 1;
+    state.rules.note.clear();
+    if state.pins != "applied" || state.pin_doc.is_empty() {
+        return finish(state, "not reached", "the pins were not applied.");
+    }
+    if state.rules.templates.is_empty() {
+        return crate::ask(state, "rule-templates", Phase::Rules);
+    }
+    crate::ask(state, "rules", Phase::Rules)
+}
+
+/// The request an open entry of this stage stands for.
+pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request> {
+    let rules = &state.rules;
+    let call = |entry: &str, params: String, want: &[&str]| Request::Call {
+        id,
+        entry: entry.into(),
+        params,
+        want: want.iter().map(|w| (*w).to_string()).collect(),
+        dry_run: false,
+    };
+    Some(match what {
+        "rule-templates" => Request::Data {
+            id,
+            file: TEMPLATES.into(),
+            want: vec!["/templates".into()],
+        },
+        "rules" => Request::Model {
+            id,
+            prompt: "pin-rules".into(),
+            values: text_map(&[
+                ("attempt", rules.attempt.to_string()),
+                ("note", rules.note.clone()),
+                ("part", state.part.clone()),
+                ("page", state.pages.pin_table.to_string()),
+                ("templates", template_list(&rules.templates)),
+            ]),
+            context: vec![state.pin_text.clone()],
+            schema: "pin-rules".into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "rule-cite" => call(
+            "assist.document_text",
+            text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", cited_pages(&rules.rules)),
+            ]),
+            &[],
+        ),
+        "rule-page" => Request::Data {
+            id,
+            file: rules.pages.clone(),
+            want: vec!["/text".into()],
+        },
+        "rule-edit" => call("assist.pinout_edit", edit_params(state), &["/handle"]),
+        "rule-preview" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Target {
+                target: &'static str,
+                id: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview<'a> {
+                handle: &'a str,
+                target: Target,
+            }
+            call(
+                "assist.pinout_preview",
+                json(&Preview {
+                    handle: &state.pin_doc,
+                    target: Target {
+                        target: "draft",
+                        id: state.component_draft,
+                    },
+                }),
+                &["/findings"],
+            )
+        }
+        // Sheet 0: nothing selected; sheet n: the n-th written rule's
+        // positive case.
+        "rule-explain" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Pick<'a> {
+                pin: &'a str,
+                function: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Explain<'a> {
+                handle: &'a str,
+                select: Vec<Pick<'a>>,
+            }
+            let select = sheet
+                .checked_sub(1)
+                .and_then(|at| written_rules(rules).nth(at as usize))
+                .map(|rule| {
+                    positive_case(rule)
+                        .into_iter()
+                        .map(|(pin, function)| Pick { pin, function })
+                        .collect()
+                })
+                .unwrap_or_default();
+            call(
+                "library.explain_rules",
+                json(&Explain {
+                    handle: &state.pin_doc,
+                    select,
+                }),
+                &["/rules"],
+            )
+        }
+        "rule-sweep" => call(
+            "library.rule_sweep",
+            text_map(&[("handle", state.pin_doc.clone())]),
+            &["/rules"],
+        ),
+        "rule-check" => Request::Item {
+            id,
+            layout: LAYOUT.into(),
+            data: check_data(state),
+            waits: Waits::Once,
+            place: PLACE_CHAT.into(),
+        },
+        "rule-apply" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Apply<'a> {
+                handle: &'a str,
+                expected_revision: u64,
+            }
+            call(
+                "assist.pinout_apply",
+                json(&Apply {
+                    handle: &state.pin_doc,
+                    expected_revision: state.revision,
+                }),
+                &[],
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// The templates by name, with what each names, for the prompt.
+fn template_list(templates: &BTreeMap<String, Template>) -> String {
+    templates
+        .iter()
+        .map(|(name, t)| {
+            format!(
+                "{name}: {} pin(s), {} function(s){}, gives {}",
+                t.pins,
+                t.functions,
+                if t.trigger { ", and a trigger" } else { "" },
+                t.verdict
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The pages the rules cite, as the document-text entry reads them.
+fn cited_pages(rules: &[Rule]) -> String {
+    let mut pages: Vec<u32> = rules
+        .iter()
+        .filter(|r| r.sourced())
+        .map(|r| r.row.page)
+        .collect();
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The rules to write: sourced ones until the person decides, then the
+/// ones the person accepted.
+fn written_rules(rules: &Rules) -> impl Iterator<Item = &Rule> {
+    let by_person = rules.by_person;
+    rules
+        .rules
+        .iter()
+        .filter(move |r| if by_person { r.accepted } else { r.sourced() })
+}
+
+/// The selections that set `rule` off: its trigger on its pin, or the
+/// functions it names (both, for an exclusion; the first, for a
+/// requirement).
+pub fn positive_case(rule: &Rule) -> Vec<(&str, &str)> {
+    let row = &rule.row;
+    let pin = |at: usize| row.pins.get(at).map_or("", String::as_str);
+    let function = |at: usize| row.functions.get(at).map_or("", String::as_str);
+    match row.template.as_str() {
+        "exclusion" => vec![(pin(0), function(0)), (pin(1), function(1))],
+        "requirement" => vec![(pin(0), function(0))],
+        _ => vec![(pin(0), row.trigger.as_str())],
+    }
+}
+
+/// Text for a Rhai string literal: quotes and backslashes escaped, line
+/// breaks as spaces.
+fn literal(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| match c {
+            '"' => vec!['\\', '"'],
+            '\\' => vec!['\\', '\\'],
+            '\n' | '\r' | '\t' => vec![' '],
+            c => vec![c],
+        })
+        .collect()
+}
+
+/// A name a rule may carry in a slot: no quote, backslash, brace or line
+/// break, so a slot never leaves its string.
+fn plain(name: &str) -> bool {
+    !name.trim().is_empty()
+        && !name
+            .chars()
+            .any(|c| matches!(c, '"' | '\\' | '{' | '}' | '\n' | '\r'))
+}
+
+/// The template filled with the row: `{pinN}`, `{functionN}` and
+/// `{message}`.
+pub fn fill(template: &Template, row: &Row) -> String {
+    let mut script = template.script.clone();
+    for (at, pin) in row.pins.iter().enumerate() {
+        script = script.replace(&format!("{{pin{}}}", at + 1), pin.trim());
+    }
+    for (at, function) in row.functions.iter().enumerate() {
+        script = script.replace(&format!("{{function{}}}", at + 1), function.trim());
+    }
+    script.replace("{message}", &literal(row.message.trim()))
+}
+
+/// What is wrong with the rows' shape, in words for the model; None when
+/// nothing.
+pub fn shape(templates: &BTreeMap<String, Template>, rows: &[Row]) -> Option<String> {
+    if rows.len() > MAX_RULES {
+        return Some(format!("Give at most {MAX_RULES} rules."));
+    }
+    for (at, row) in rows.iter().enumerate() {
+        let n = at + 1;
+        let Some(template) = templates.get(&row.template) else {
+            let names: Vec<&str> = templates.keys().map(String::as_str).collect();
+            return Some(format!(
+                "Rule {n}: \"{}\" is not a template; give one of {}.",
+                row.template,
+                names.join(", ")
+            ));
+        };
+        if row.pins.len() != template.pins as usize
+            || row.functions.len() != template.functions as usize
+        {
+            return Some(format!(
+                "Rule {n} ({}): give {} pin(s) and {} function(s).",
+                row.template, template.pins, template.functions
+            ));
+        }
+        if let Some(bad) = row
+            .pins
+            .iter()
+            .chain(&row.functions)
+            .find(|name| !plain(name))
+        {
+            return Some(format!(
+                "Rule {n}: \"{bad}\" is not a pin or function name as the pin table gives it."
+            ));
+        }
+        if template.trigger && !plain(&row.trigger) {
+            return Some(format!(
+                "Rule {n} ({}): give the trigger, a function of {} that sets it off.",
+                row.template,
+                row.pins.first().map_or("its pin", String::as_str)
+            ));
+        }
+        let message = row.message.trim();
+        if message.is_empty() || message.len() > MAX_MESSAGE {
+            return Some(format!(
+                "Rule {n}: give a message of 1 to {MAX_MESSAGE} bytes."
+            ));
+        }
+    }
+    None
+}
+
+/// Unique labels: the template and the pins it names.
+fn label(row: &Row, taken: &[Rule]) -> String {
+    let base: String = format!("{}_{}", row.template, row.pins.join("_"))
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mut label = base.clone();
+    let mut n = 2;
+    while taken.iter().any(|r| r.label == label) {
+        label = format!("{base}_{n}");
+        n += 1;
+    }
+    label
+}
+
+/// The page sections of `text` (`=== page N ===`), by page.
+fn sections(text: &str) -> BTreeMap<u32, String> {
+    let mut out: BTreeMap<u32, String> = BTreeMap::new();
+    let mut at = None;
+    for line in text.lines() {
+        let marked = line
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok());
+        match (marked, at) {
+            (Some(n), _) => {
+                at = Some(n);
+                out.entry(n).or_default();
+            }
+            (None, Some(n)) => {
+                let page = out.entry(n).or_default();
+                page.push_str(line);
+                page.push('\n');
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// Why `rule`'s source does not bear it out on `pages`; None when it does.
+pub fn unsourced(rule: &Rule, pages: &BTreeMap<u32, String>) -> Option<String> {
+    let row = &rule.row;
+    let Some(page) = pages.get(&row.page) else {
+        return Some(format!("{}: page {} was not read.", rule.label, row.page));
+    };
+    if !written(page, &row.quote) {
+        return Some(format!(
+            "{}: the quote is not printed on page {}.",
+            rule.label, row.page
+        ));
+    }
+    let named: Vec<&String> = match row.template.as_str() {
+        "exclusion" | "requirement" => row.pins.iter().chain(&row.functions).collect(),
+        _ => row.pins.iter().collect(),
+    };
+    let missing: Vec<&str> = named
+        .into_iter()
+        .filter(|name| !crate::pins::printed(&row.quote, name))
+        .map(String::as_str)
+        .collect();
+    (!missing.is_empty()).then(|| {
+        format!(
+            "{}: the quote does not name {}; a rule names only what its source states.",
+            rule.label,
+            missing.join(", ")
+        )
+    })
+}
+
+/// `assist.pinout_edit` writing the rules into the working pinout, upserted
+/// by label, and removing those written before that are not among them.
+fn edit_params(state: &State) -> String {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Span {
+        page: u32,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Written<'a> {
+        label: &'a str,
+        script: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        source: Option<Span>,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Edit<'a> {
+        handle: &'a str,
+        rules: Vec<Written<'a>>,
+        remove_rules: Vec<&'a str>,
+    }
+    let rules: Vec<Written<'_>> = written_rules(&state.rules)
+        .map(|r| Written {
+            label: &r.label,
+            script: &r.script,
+            source: r.sourced().then_some(Span { page: r.row.page }),
+        })
+        .collect();
+    let remove_rules = state
+        .rules
+        .written
+        .iter()
+        .filter(|label| !rules.iter().any(|r| r.label == label.as_str()))
+        .map(String::as_str)
+        .collect();
+    json(&Edit {
+        handle: &state.pin_doc,
+        rules,
+        remove_rules,
+    })
+}
+
+/// The model's rows, read: filled into rules, then held to their pages.
+pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Read {
+        rules: Vec<Row>,
+    }
+    let Some(read) = answers
+        .first()
+        .and_then(|text| codec::read::<Read>(text.as_bytes(), limits::EVENT_BYTES).ok())
+    else {
+        return refused(state, said);
+    };
+    if let Some(why) = shape(&state.rules.templates, &read.rules) {
+        return refused(state, why);
+    }
+    let mut rules: Vec<Rule> = Vec::new();
+    for row in read.rules {
+        let Some(template) = state.rules.templates.get(&row.template) else {
+            continue;
+        };
+        let script = fill(template, &row);
+        let label = label(&row, &rules);
+        rules.push(Rule {
+            label,
+            row,
+            script,
+            ..Rule::default()
+        });
+    }
+    state.rules.rules = rules;
+    state.rules.by_person = false;
+    if state.rules.rules.is_empty() {
+        return finish(
+            state,
+            "none",
+            "the datasheet states no restriction on the pins.",
+        );
+    }
+    if state.rules.rules.iter().any(Rule::sourced) {
+        crate::ask(state, "rule-cite", Phase::Rules)
+    } else {
+        to_person(state)
+    }
+}
+
+/// A call's reply for an entry of this stage.
+pub fn replied(
+    state: &mut State,
+    what: &str,
+    sheet: u32,
+    handle: String,
+    view: &str,
+    refusal: Option<Refusal>,
+) -> Vec<Request> {
+    let limit = limits::EVENT_BYTES;
+    match (what, refusal) {
+        ("rule-templates", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Read {
+                #[serde(rename = "/templates", default)]
+                templates: BTreeMap<String, Template>,
+            }
+            if refusal.is_none() {
+                let read: Read = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                state.rules.templates = read.templates;
+            }
+            if state.rules.templates.is_empty() {
+                return finish(state, "refused", "the bundle's rule templates do not read.");
+            }
+            crate::ask(state, "rules", Phase::Rules)
+        }
+        ("rule-cite", None) => {
+            state.rules.pages = handle;
+            crate::ask(state, "rule-page", Phase::Rules)
+        }
+        ("rule-cite", Some(refusal)) => refused(
+            state,
+            format!("The cited pages could not be read: {}", refusal.message),
+        ),
+        ("rule-page", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Page {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let page: Page = match refusal {
+                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                Some(_) => Page::default(),
+            };
+            let pages = sections(&page.text);
+            let why: Vec<String> = state
+                .rules
+                .rules
+                .iter()
+                .filter(|r| r.sourced())
+                .filter_map(|r| unsourced(r, &pages))
+                .collect();
+            if why.is_empty() {
+                crate::ask(state, "rule-edit", Phase::Rules)
+            } else {
+                refused(state, why.join(" "))
+            }
+        }
+        ("rule-edit", None) => {
+            state.rules.written = written_rules(&state.rules)
+                .map(|r| r.label.clone())
+                .collect();
+            crate::ask(state, "rule-preview", Phase::Rules)
+        }
+        ("rule-edit", Some(refusal)) => refused(
+            state,
+            format!("The rules do not go into the pinout: {}", refusal.message),
+        ),
+        ("rule-preview", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Finding {
+                #[serde(default)]
+                code: String,
+                #[serde(default)]
+                message: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Found {
+                #[serde(rename = "/findings", default)]
+                findings: Vec<Finding>,
+            }
+            if let Some(refusal) = refusal {
+                return refused(
+                    state,
+                    format!(
+                        "The pinout with the rules does not preview: {}",
+                        refusal.message
+                    ),
+                );
+            }
+            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let failed: Vec<String> = found
+                .findings
+                .into_iter()
+                .filter(|f| f.code.starts_with("rule."))
+                .map(|f| f.message)
+                .collect();
+            if !failed.is_empty() {
+                return refused(state, failed.join(" "));
+            }
+            explain(state)
+        }
+        ("rule-explain", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Verdict {
+                #[serde(default)]
+                verdict: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Explained {
+                #[serde(default)]
+                label: String,
+                #[serde(default)]
+                verdict: Option<Verdict>,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Read {
+                #[serde(rename = "/rules", default)]
+                rules: Vec<Explained>,
+            }
+            let read: Read = match &refusal {
+                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                Some(_) => Read::default(),
+            };
+            let said = |label: &str| {
+                read.rules
+                    .iter()
+                    .find(|e| e.label == label)
+                    .map_or("failed".to_string(), |e| {
+                        e.verdict
+                            .as_ref()
+                            .map_or("failed".to_string(), |v| v.verdict.clone())
+                    })
+            };
+            let positive = (sheet > 0)
+                .then(|| written_rules(&state.rules).nth(sheet as usize - 1))
+                .flatten()
+                .map(|r| r.label.clone());
+            if sheet == 0 {
+                for rule in &mut state.rules.rules {
+                    rule.negative = said(&rule.label);
+                }
+            } else if let Some(label) = positive {
+                let verdict = match &refusal {
+                    Some(refusal) => format!("refused: {}", refusal.message),
+                    None => said(&label),
+                };
+                if let Some(rule) = state.rules.rules.iter_mut().find(|r| r.label == label) {
+                    rule.positive = verdict;
+                }
+            }
+            if state.open.iter().any(|o| o.what == "rule-explain") {
+                return Vec::new();
+            }
+            let wrong: Vec<String> = written_rules(&state.rules)
+                .filter_map(|rule| cases_wrong(state, rule))
+                .collect();
+            if wrong.is_empty() {
+                crate::ask(state, "rule-sweep", Phase::Rules)
+            } else {
+                refused(state, wrong.join(" "))
+            }
+        }
+        ("rule-sweep", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Blocks {
+                #[serde(default)]
+                label: String,
+                #[serde(default)]
+                sourced: bool,
+                #[serde(default)]
+                alone: u32,
+                #[serde(default)]
+                pairs: u32,
+                #[serde(default)]
+                listed: Vec<String>,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Read {
+                #[serde(rename = "/rules", default)]
+                rules: Vec<Blocks>,
+            }
+            if let Some(refusal) = refusal {
+                return refused(
+                    state,
+                    format!("The rules could not be swept: {}", refusal.message),
+                );
+            }
+            let read: Read = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let mut wrong = Vec::new();
+            for blocks in &read.rules {
+                let Some(rule) = state
+                    .rules
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.label == blocks.label)
+                else {
+                    continue;
+                };
+                rule.blocks = blocks.alone.saturating_add(blocks.pairs);
+                let outside: Vec<&String> = blocks
+                    .listed
+                    .iter()
+                    .filter(|item| {
+                        item.split(" + ").any(|one| {
+                            let pin = one.split('.').next().unwrap_or_default();
+                            !rule.row.pins.iter().any(|p| p == pin)
+                        })
+                    })
+                    .collect();
+                if !outside.is_empty() {
+                    wrong.push(format!(
+                        "{} blocks what it does not name: {}.",
+                        rule.label,
+                        outside
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                } else if !blocks.sourced && !rule.accepted {
+                    wrong.push(format!(
+                        "{} blocks {} without a source.",
+                        rule.label, rule.blocks
+                    ));
+                }
+            }
+            if !wrong.is_empty() {
+                return refused(state, wrong.join(" "));
+            }
+            // Rules without a source wait for the person.
+            if !state.rules.by_person
+                && state.rules.ask
+                && state.rules.rules.iter().any(|r| !r.sourced())
+            {
+                return to_person(state);
+            }
+            let mut requests = crate::pins::records(decisions(state));
+            requests.extend(crate::ask(state, "rule-apply", Phase::Rules));
+            requests
+        }
+        ("rule-apply", None) => finish(state, "applied", ""),
+        ("rule-apply", Some(refusal)) => finish(
+            state,
+            "refused",
+            &format!("the rules were not applied: {}", refusal.message),
+        ),
+        _ => Vec::new(),
+    }
+}
+
+/// The verdict cases of every written rule: nothing selected, then each
+/// rule's positive case, a parallel group.
+fn explain(state: &mut State) -> Vec<Request> {
+    state.phase = Phase::Rules;
+    let count = written_rules(&state.rules).count();
+    let mut requests = Vec::new();
+    for sheet in 0..=count {
+        let entry = open(state, "rule-explain", u32::try_from(sheet).unwrap_or(0));
+        if let Some(request) = request(state, &entry.what, entry.id, entry.sheet) {
+            requests.push(request);
+        }
+    }
+    requests
+}
+
+/// Why `rule`'s cases are not its own; None when they are: `ok` with
+/// nothing selected, the template's verdict with what it names active.
+fn cases_wrong(state: &State, rule: &Rule) -> Option<String> {
+    let verdict = state
+        .rules
+        .templates
+        .get(&rule.row.template)
+        .map_or("", |t| t.verdict.as_str());
+    if rule.negative != "ok" {
+        return Some(format!(
+            "{} gives {} with nothing selected, so it fires on every design: it may fire only when what it names is used.",
+            rule.label, rule.negative
+        ));
+    }
+    if rule.positive != verdict {
+        return Some(format!(
+            "{} gives {} when {} is active, not {verdict}.",
+            rule.label,
+            rule.positive,
+            positive_case(rule)
+                .iter()
+                .map(|(pin, function)| format!("{pin}.{function}"))
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ));
+    }
+    None
+}
+
+/// The rules the engine refused: asked again with its words while the
+/// policy allows, then the person where the policy asks, else none is
+/// written.
+fn refused(state: &mut State, why: String) -> Vec<Request> {
+    let rules = &mut state.rules;
+    rules.note = crate::pins::cut(why.clone());
+    if rules.by_person {
+        return finish(
+            state,
+            "refused",
+            &format!("the person's rules were refused: {why}"),
+        );
+    }
+    if rules.attempt < rules.attempts {
+        rules.attempt += 1;
+        return crate::ask(state, "rules", Phase::Rules);
+    }
+    if rules.ask && !rules.rules.is_empty() {
+        return to_person(state);
+    }
+    let mut requests = crate::pins::records(decisions(state));
+    requests.extend(finish(state, "refused", &why));
+    requests
+}
+
+/// Show the person every rule: its page, its cases, and a choice.
+fn to_person(state: &mut State) -> Vec<Request> {
+    if !state.rules.ask {
+        // Rules without a source are not written without the person.
+        let mut requests = crate::pins::records(decisions(state));
+        requests.extend(finish(
+            state,
+            "left",
+            "no rule had a source to write it by.",
+        ));
+        return requests;
+    }
+    crate::ask(state, "rule-check", Phase::Rules)
+}
+
+/// The person's answer in the rules item: per rule `accept` or `remove`
+/// and an edited message; `apply` writes the accepted rules.
+pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Cell {
+        #[serde(default)]
+        row: String,
+        #[serde(default)]
+        column: String,
+        #[serde(default)]
+        value: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Answered {
+        #[serde(default)]
+        cells: Vec<Cell>,
+    }
+    if action != APPLY {
+        let mut requests = crate::pins::records(decisions(state));
+        requests.extend(finish(state, "left", "the person wrote no rule."));
+        return requests;
+    }
+    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    // A sourced rule stands unless removed; one without a source only
+    // when accepted.
+    for rule in &mut state.rules.rules {
+        rule.accepted = rule.sourced();
+    }
+    for cell in &answer.cells {
+        let Some(at) = state.rules.rules.iter().position(|r| r.label == cell.row) else {
+            continue;
+        };
+        let template = state
+            .rules
+            .templates
+            .get(&state.rules.rules[at].row.template)
+            .cloned()
+            .unwrap_or_default();
+        let rule = &mut state.rules.rules[at];
+        match (cell.column.as_str(), cell.value.trim()) {
+            ("choice", ACCEPT) => rule.accepted = true,
+            ("choice", REMOVE) => rule.accepted = false,
+            ("message", message) if !message.is_empty() && message.len() <= MAX_MESSAGE => {
+                rule.row.message = message.to_string();
+                rule.script = fill(&template, &rule.row);
+            }
+            _ => {}
+        }
+    }
+    state.rules.by_person = true;
+    if !state.rules.rules.iter().any(|r| r.accepted) {
+        let mut requests = crate::pins::records(decisions(state));
+        requests.extend(finish(state, "left", "the person accepted no rule."));
+        return requests;
+    }
+    crate::ask(state, "rule-edit", Phase::Rules)
+}
+
+/// The item's data: each rule with its page, its cases and the choice.
+fn check_data(state: &State) -> String {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Row<'a> {
+        rule: &'a str,
+        names: String,
+        source: String,
+        cases: String,
+        message: &'a str,
+        choice: &'static str,
+        state: &'static str,
+    }
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Check<'a> {
+        rows: Vec<Row<'a>>,
+        source: Evidence,
+        summary: &'a str,
+        title: &'a str,
+    }
+    let rules = &state.rules;
+    let first = rules.rules.iter().find(|r| r.sourced());
+    json(&Check {
+        rows: rules
+            .rules
+            .iter()
+            .map(|r| Row {
+                rule: &r.label,
+                names: format!("{} · {}", r.row.pins.join(", "), r.row.functions.join(", ")),
+                source: if r.sourced() {
+                    format!("page {}", r.row.page)
+                } else {
+                    "person, no source".into()
+                },
+                cases: if r.negative.is_empty() {
+                    String::new()
+                } else {
+                    format!("nothing selected: {}; used: {}", r.negative, r.positive)
+                },
+                message: &r.row.message,
+                choice: if r.sourced() { ACCEPT } else { "" },
+                state: if r.sourced() && cases_wrong(state, r).is_none() {
+                    "ok"
+                } else {
+                    "check"
+                },
+            })
+            .collect(),
+        source: Evidence {
+            source: Source::Document,
+            reference: state.pages.document.clone(),
+            page: first.map_or(0, |r| r.row.page),
+            location: "Pin restrictions".into(),
+            quote: first.map_or(String::new(), |r| r.row.quote.clone()),
+        },
+        summary: &rules.note,
+        title: "The pin rules",
+    })
+}
+
+/// One decision per rule, as answered.
+fn decisions(state: &State) -> Vec<Decision> {
+    state
+        .rules
+        .rules
+        .iter()
+        .map(|rule| {
+            let written = written_rules(&state.rules).any(|r| r.label == rule.label);
+            let ok = written && cases_wrong(state, rule).is_none();
+            let by = if state.rules.by_person {
+                "person"
+            } else {
+                "model"
+            };
+            let mut checks = Vec::new();
+            if rule.sourced() {
+                checks.push(verified("on-page", true, ""));
+            }
+            if !rule.negative.is_empty() {
+                checks.push(verified("cases", cases_wrong(state, rule).is_none(), ""));
+            }
+            decision(
+                &format!("rules/{}", rule.label),
+                KIND_RULE,
+                format!("Which restriction does {} state?", rule.row.pins.join(", ")),
+                answer(
+                    &if written {
+                        rule.script.clone()
+                    } else {
+                        "none".into()
+                    },
+                    by,
+                    if rule.sourced() {
+                        format!("Read off page {}: {}", rule.row.page, rule.row.quote)
+                    } else {
+                        "No page states it.".into()
+                    },
+                    checks,
+                    if ok {
+                        Confidence::Medium
+                    } else {
+                        Confidence::Low
+                    },
+                ),
+                if ok {
+                    Status::Settled
+                } else {
+                    Status::Unverified
+                },
+            )
+        })
+        .collect()
+}
+
+/// The stage's end: its sentence on the run's summary, then the next
+/// stage.
+fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
+    state.rules.status = status.into();
+    state.rules.why = crate::pins::cut(why.to_string());
+    state.open.clear();
+    let mut requests = Vec::new();
+    if status == "not reached" {
+        // Open, with no answer: the stage did not run.
+        requests.push(Request::Record {
+            decisions: vec![Decision {
+                id: "rules".into(),
+                kind: KIND_RULE.into(),
+                question: crate::pins::cut(format!(
+                    "Which restrictions does the datasheet state on the pins of {}? Not reached: {}",
+                    state.part, state.rules.why
+                )),
+                candidates: Vec::new(),
+                answer: None,
+                status: Status::Open,
+            }],
+        });
+    }
+    requests.extend(crate::next(state, Some(Stage::Rules)));
+    requests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn templates() -> BTreeMap<String, Template> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "strapping".into(),
+            Template {
+                pins: 1,
+                functions: 1,
+                trigger: true,
+                verdict: "warn".into(),
+                script: "let f = function(\"{pin1}\"); if f != \"\" && f != \"{function1}\" { warn(\"{message}\", [\"{pin1}\"]) } else { ok() }".into(),
+            },
+        );
+        map.insert(
+            "exclusion".into(),
+            Template {
+                pins: 2,
+                functions: 2,
+                trigger: false,
+                verdict: "forbid".into(),
+                script: "excludes(\"{pin1}.{function1}\", \"{pin2}.{function2}\")".into(),
+            },
+        );
+        map
+    }
+
+    fn strapping() -> Row {
+        Row {
+            template: "strapping".into(),
+            pins: vec!["EN".into()],
+            functions: vec!["EN".into()],
+            trigger: "GPIO3".into(),
+            message: "EN selects the \"boot\" mode".into(),
+            quote: "EN SELECTS THE BOOT MODE".into(),
+            page: 1,
+        }
+    }
+
+    #[test]
+    fn a_template_is_filled_and_its_message_stays_a_string() {
+        let t = templates();
+        let script = fill(&t["strapping"], &strapping());
+        assert_eq!(
+            script,
+            "let f = function(\"EN\"); if f != \"\" && f != \"EN\" { warn(\"EN selects the \\\"boot\\\" mode\", [\"EN\"]) } else { ok() }"
+        );
+    }
+
+    #[test]
+    fn rows_are_held_to_their_template() {
+        let t = templates();
+        assert_eq!(shape(&t, &[strapping()]), None);
+        let mut row = strapping();
+        row.trigger.clear();
+        assert!(shape(&t, &[row]).is_some_and(|w| w.contains("trigger")));
+        let mut row = strapping();
+        row.template = "always".into();
+        assert!(shape(&t, &[row]).is_some_and(|w| w.contains("not a template")));
+        let mut row = strapping();
+        row.pins.push("FB".into());
+        assert!(shape(&t, &[row]).is_some());
+        let mut row = strapping();
+        row.pins = vec!["EN\"); forbid(\"x".into()];
+        assert!(shape(&t, &[row]).is_some_and(|w| w.contains("not a pin")));
+    }
+
+    #[test]
+    fn a_quote_names_what_its_rule_names() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "PIN NOTES\nEMAC AND LCD SHARE PINS.\nEN SELECTS THE BOOT MODE AT RESET.\n".into(),
+        );
+        let rule = |row: Row| Rule {
+            label: "r".into(),
+            row,
+            ..Rule::default()
+        };
+        assert_eq!(unsourced(&rule(strapping()), &pages), None);
+        let across = Row {
+            template: "exclusion".into(),
+            pins: vec!["IO5".into(), "IO6".into()],
+            functions: vec!["EMAC_TXD0".into(), "LCD_D0".into()],
+            trigger: String::new(),
+            message: "EMAC and LCD share pins".into(),
+            quote: "EMAC AND LCD SHARE PINS".into(),
+            page: 1,
+        };
+        assert!(unsourced(&rule(across), &pages).is_some_and(|w| w.contains("IO5")));
+        let mut elsewhere = strapping();
+        elsewhere.quote = "EN IS A STRAPPING PIN".into();
+        assert!(unsourced(&rule(elsewhere), &pages).is_some_and(|w| w.contains("not printed")));
+    }
+
+    #[test]
+    fn names_are_matched_as_printed_words_whatever_the_case() {
+        let mut pages = BTreeMap::new();
+        pages.insert(
+            1,
+            "Note: u0txd (on io3) and u0rxd (on io6) cannot be used together.\n".into(),
+        );
+        let row = Row {
+            template: "exclusion".into(),
+            pins: vec!["IO3".into(), "IO6".into()],
+            functions: vec!["U0TXD".into(), "U0RXD".into()],
+            trigger: String::new(),
+            message: "m".into(),
+            quote: "u0txd (on io3) and u0rxd (on io6) cannot be used together".into(),
+            page: 1,
+        };
+        let rule = Rule {
+            label: "r".into(),
+            row,
+            ..Rule::default()
+        };
+        assert_eq!(unsourced(&rule, &pages), None);
+        // A name inside another word is not printed: IO3 is not in IO36.
+        let mut inside = rule.clone();
+        inside.row.quote = "u0txd (on io36) and u0rxd (on io6) cannot be used together".into();
+        pages.insert(1, inside.row.quote.clone());
+        assert!(unsourced(&inside, &pages).is_some_and(|w| w.contains("IO3")));
+    }
+
+    #[test]
+    fn the_page_sections_are_by_page() {
+        let pages = sections("=== page 1 ===\nA\n=== page 4 ===\nB\nC\n");
+        assert_eq!(pages.get(&4).map(String::as_str), Some("B\nC\n"));
+        assert_eq!(pages.get(&1).map(String::as_str), Some("A\n"));
+    }
+}

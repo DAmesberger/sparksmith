@@ -104,6 +104,12 @@
     }
   },
   {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
+  },
+  {
     "step": "marking-page",
     "result": {
       "page": 0

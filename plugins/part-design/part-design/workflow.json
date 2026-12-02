@@ -48,7 +48,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "3c967c7799903a716a96600b05782f2f4d70957a498f87c4d0bae1650c0797d7"
+    "sha256": "877b9c8298f2d48c4d60d5f6a034e956d47dde312756121948ac1dcb539852d3"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -60,6 +60,7 @@
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
     {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},
     {"kind": "pin.default", "title": "Which function each pin takes by default", "verifiers": ["on-page", "is-a-function", "rules-hold"]},
+    {"kind": "pin.rule", "title": "The restrictions the datasheet states on the pins", "verifiers": ["compiles", "on-page", "cases", "sweep"]},
     {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
     {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
     {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
