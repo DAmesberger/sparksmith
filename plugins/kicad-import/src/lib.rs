@@ -41,8 +41,8 @@ use sparksmith_generator_sdk::export_plugin;
 use sparksmith_generator_sdk::step::Plugin;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Answer, Confidence, Decision, Event, Outcome, PLACE_CHAT, Request, Status, Usage, Verified,
-    Waits, limits,
+    Answer, Candidate, Confidence, Decision, Event, Evidence, Outcome, PLACE_CHAT, Request, Source,
+    Status, Usage, Verified, Waits, limits,
 };
 
 /// The state format this module writes.
@@ -69,6 +69,8 @@ pub const MAX_PARTS: usize = 96;
 const MAX_FITS: usize = 4;
 /// Most findings kept from the read.
 const MAX_FINDINGS: usize = 16;
+/// Most documents read for the open parts' numbers.
+const MAX_SHEETS: usize = 32;
 /// The longest text kept of a value, part number or code.
 const MAX_TEXT: usize = 64;
 /// Search rows looked at for a part number, and the pointers that read each
@@ -102,6 +104,18 @@ const PASSIVES: &[&str] = &["R", "C", "L", "FB"];
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct Inputs {
     project: Project,
+    /// The PDFs given, and those in the project's folder, as the host gives
+    /// a `files` input.
+    #[serde(default)]
+    datasheets: Vec<Sheet>,
+}
+
+/// One attached document.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Sheet {
+    pub title: String,
+    pub pages: u32,
 }
 
 /// The dropped project, as the host gives a `project` input.
@@ -131,6 +145,8 @@ struct Policy {
 pub enum Phase {
     Reading,
     Deciding,
+    /// Reading the first pages of the documents given, for part numbers.
+    Matching,
     Showing,
     Building,
     Rereading,
@@ -196,6 +212,19 @@ pub struct Part {
     pub code: String,
     /// After the build: `identical`, `differs` or empty.
     pub copper: String,
+    /// The file its `Datasheet` field names inside the project folder (its
+    /// name), and whether the field is a web link, which is listed for
+    /// the person and never fetched.
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub link: bool,
+    /// The document that prints its part number on its first pages, and
+    /// the page; empty while none does.
+    #[serde(default)]
+    pub sheet: String,
+    #[serde(default)]
+    pub sheet_page: u32,
 }
 
 /// A request the plugin waits on: what it is, for which part.
@@ -245,6 +274,12 @@ pub struct State {
     pub built: Vec<(u32, u64, u64)>,
     pub after: Vec<Finding>,
     pub summary: String,
+    /// The documents the run was given, and whether their first pages were
+    /// read for the open parts' numbers.
+    #[serde(default)]
+    pub sheets: Vec<Sheet>,
+    #[serde(default)]
+    pub matched: bool,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -303,6 +338,27 @@ fn request_for(state: &State, entry: &Open) -> Request {
     };
     let this = part(state, entry.part);
     match entry.what.as_str() {
+        "sheet" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Text<'a> {
+                document: &'a str,
+                pages: &'a str,
+            }
+            let sheet = state.sheets.get(entry.part as usize);
+            let document = sheet.map_or("", |s| s.title.as_str());
+            // Its first two pages, or its one.
+            let pages = if sheet.is_some_and(|s| s.pages >= 2) {
+                SHEET_PAGES
+            } else {
+                "1"
+            };
+            call(
+                "assist.document_text",
+                json(&Text { document, pages }),
+                &["/text"],
+            )
+        }
         "read" | "reread" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -322,6 +378,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
                         "/parts/*/value",
                         "/parts/*/part_number",
                         "/parts/*/uses",
+                        "/parts/*/datasheet_url",
+                        "/parts/*/datasheet_file",
                         "/not_understood/*/code",
                         "/not_understood/*/title",
                         "/not_understood/*/count",
@@ -677,29 +735,46 @@ fn needs_datasheet(p: &Part) -> bool {
 fn datasheets_data(state: &State) -> String {
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Row {
+    struct Row<'a> {
         part: String,
         number: String,
+        /// The document that prints its number, with the page.
+        sheet: String,
+        /// Its `Datasheet` link, from the read's tables by handle: for the
+        /// person to open and attach. The app never fetches it.
+        link: Option<Held<'a>>,
     }
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Data {
+    struct Data<'a> {
         title: String,
         summary: String,
-        rows: Vec<Row>,
+        rows: Vec<Row<'a>>,
     }
-    let rows: Vec<Row> = state
+    let rows: Vec<Row<'_>> = state
         .parts
         .iter()
         .filter(|p| needs_datasheet(p))
         .map(|p| Row {
             part: format!("{} {}", p.first, p.value),
             number: p.mpn.clone(),
+            sheet: if p.sheet.is_empty() {
+                String::new()
+            } else {
+                format!("{}, page {}", p.sheet, p.sheet_page)
+            },
+            link: p.link.then(|| Held {
+                handle: &state.tables,
+                at: format!("/parts/{}/datasheet_url", p.index),
+            }),
         })
         .collect();
+    let matched = rows.iter().filter(|r| !r.sheet.is_empty()).count();
     json(&Data {
         title: format!("Datasheets ─ {} parts", rows.len()),
-        summary: "These parts have no generator yet. They are built from the file's lands, typed but unverified, and publishing them waits for their datasheets.".into(),
+        summary: format!(
+            "These parts have no generator. {matched} of them have a datasheet that prints their part number. The others are built from the file's lands, typed but unverified, and publishing them waits for a datasheet: a link from the file is listed for you to open and attach; the app does not fetch it."
+        ),
         rows,
     })
 }
@@ -850,7 +925,7 @@ fn ask(state: &mut State, what: &str, part: u32, phase: Phase) -> Vec<Request> {
 /// none left: the items.
 fn next_part(state: &mut State, from: usize) -> Vec<Request> {
     let Some(p) = state.parts.get(from).cloned() else {
-        return items(state);
+        return sheets_or_items(state);
     };
     state.attempt = 1;
     if p.mpn.is_empty() {
@@ -866,6 +941,104 @@ fn position(state: &State, index: u32) -> usize {
         .iter()
         .position(|p| p.index == index)
         .unwrap_or(state.parts.len())
+}
+
+/// The pages of a document read for part numbers: its first ones, where a
+/// datasheet names the parts it covers.
+const SHEET_PAGES: &str = "1-2";
+/// The decision kind of a part's datasheet, as the manifest declares it.
+pub const KIND_DATASHEET: &str = "part.datasheet";
+
+/// Before the items: each document the run was given is read once, its
+/// first pages, for the part numbers of the parts no generator makes.
+fn sheets_or_items(state: &mut State) -> Vec<Request> {
+    if state.matched || state.sheets.is_empty() || !state.parts.iter().any(needs_datasheet) {
+        return items(state);
+    }
+    state.matched = true;
+    state.phase = Phase::Matching;
+    let mut requests = Vec::new();
+    for k in 0..state.sheets.len() {
+        let entry = open(state, "sheet", k as u32);
+        requests.push(request_for(state, &entry));
+    }
+    requests
+}
+
+/// A word as a page or a part number has it, for comparing: no
+/// punctuation at its ends, any case.
+fn word(token: &str) -> String {
+    token
+        .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+        .to_lowercase()
+}
+
+/// The first page of `text` (as the document-text entry marks its pages,
+/// `=== page N ===`) that prints `number`, its words one after another.
+fn printed_page(text: &str, number: &str) -> Option<u32> {
+    let number: Vec<String> = number.split_whitespace().map(word).collect();
+    if number.is_empty() {
+        return None;
+    }
+    let mut page = 0;
+    let mut words: Vec<String> = Vec::new();
+    let mut found = None;
+    let mut close = |page: u32, words: &mut Vec<String>| {
+        if found.is_none() && words.windows(number.len()).any(|w| w == number.as_slice()) {
+            found = Some(page);
+        }
+        words.clear();
+    };
+    for line in text.lines() {
+        if let Some(n) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            close(page, &mut words);
+            page = n;
+            continue;
+        }
+        words.extend(line.split_whitespace().map(word).filter(|w| !w.is_empty()));
+    }
+    close(page, &mut words);
+    found.filter(|page| *page > 0)
+}
+
+/// `p`'s datasheet: the document that prints its part number, by a rule.
+fn datasheet_decision(p: &Part) -> Decision {
+    let evidence = Evidence {
+        source: Source::Document,
+        reference: p.sheet.clone(),
+        page: p.sheet_page,
+        location: "first pages".into(),
+        quote: p.mpn.clone(),
+    };
+    Decision {
+        id: format!("part/{}/datasheet", p.index),
+        kind: KIND_DATASHEET.into(),
+        question: format!("Which datasheet is {}'s?", p.mpn),
+        candidates: vec![Candidate {
+            value: p.sheet.clone(),
+            title: format!("{}, page {}", p.sheet, p.sheet_page),
+            evidence: vec![evidence],
+        }],
+        answer: Some(Answer {
+            value: p.sheet.clone(),
+            by: "rule:printed-part-number".into(),
+            why: format!("Page {} prints {}.", p.sheet_page, p.mpn),
+            verified: vec![Verified {
+                by: "printed-part-number".into(),
+                ok: true,
+                note: String::new(),
+            }],
+            confidence: Confidence::High,
+            usage: Usage::default(),
+            revision: 0,
+        }),
+        status: Status::Settled,
+    }
 }
 
 /// The items before the build, in order: the parts, the datasheets the
@@ -1073,6 +1246,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 built: Vec::new(),
                 after: Vec::new(),
                 summary: String::new(),
+                sheets: inputs.datasheets.into_iter().take(MAX_SHEETS).collect(),
+                matched: false,
             };
             let requests = ask(&mut state, "read", 0, Phase::Reading);
             (state, requests)
@@ -1121,6 +1296,46 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             };
             let entry = state.open.remove(at);
             let requests = match (entry.what.as_str(), refusal) {
+                // A document's first pages: each open part whose number they
+                // print takes it as its datasheet. One that cannot be read
+                // gives none.
+                ("sheet", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Text {
+                        #[serde(rename = "/text", default)]
+                        text: String,
+                    }
+                    let text: Text = match refusal {
+                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        Some(_) => Text::default(),
+                    };
+                    let title = state
+                        .sheets
+                        .get(entry.part as usize)
+                        .map(|s| s.title.clone())
+                        .unwrap_or_default();
+                    let mut decisions = Vec::new();
+                    for p in state.parts.iter_mut() {
+                        if !needs_datasheet(p) || !p.sheet.is_empty() {
+                            continue;
+                        }
+                        if let Some(page) = printed_page(&text.text, &p.mpn) {
+                            p.sheet = title.clone();
+                            p.sheet_page = page;
+                            decisions.push(datasheet_decision(p));
+                        }
+                    }
+                    let mut requests = Vec::new();
+                    if !decisions.is_empty() {
+                        decisions.truncate(limits::DECISIONS);
+                        requests.push(Request::Record { decisions });
+                    }
+                    if !state.open.iter().any(|o| o.what == "sheet") {
+                        requests.extend(items(&mut state));
+                    }
+                    requests
+                }
                 ("read", Some(refusal)) => {
                     let summary =
                         format!("The KiCad project could not be read: {}", refusal.message);
@@ -1142,6 +1357,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         mpn: Vec<Option<String>>,
                         #[serde(rename = "/parts/*/uses", default)]
                         uses: Vec<Vec<String>>,
+                        #[serde(rename = "/parts/*/datasheet_url", default)]
+                        url: Vec<Option<String>>,
+                        #[serde(rename = "/parts/*/datasheet_file", default)]
+                        file: Vec<Option<String>>,
                         #[serde(rename = "/not_understood/*/code", default)]
                         codes: Vec<String>,
                         #[serde(rename = "/not_understood/*/title", default)]
@@ -1183,6 +1402,15 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                                 fits: Vec::new(),
                                 code: String::new(),
                                 copper: String::new(),
+                                file: read
+                                    .file
+                                    .get(k)
+                                    .and_then(Option::as_deref)
+                                    .map(|f| clip(f.rsplit('/').next().unwrap_or(f)))
+                                    .unwrap_or_default(),
+                                link: read.url.get(k).is_some_and(Option::is_some),
+                                sheet: String::new(),
+                                sheet_page: 0,
                             }
                         })
                         .collect();
@@ -1642,6 +1870,10 @@ mod tests {
             fits: Vec::new(),
             code: String::new(),
             copper: String::new(),
+            file: String::new(),
+            link: false,
+            sheet: String::new(),
+            sheet_page: 0,
         };
         assert!(passive(&part));
         let open = Part {

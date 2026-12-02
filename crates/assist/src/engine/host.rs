@@ -1040,6 +1040,9 @@ fn go(
         window: run.window,
     };
     let label = host.label.clone();
+    // The PDFs already in a project's folder are attached with the
+    // documents the person gave.
+    add_project_documents(&host.bundle.loaded.workflow, &mut inputs);
     let attached =
         attach(&mut host, &mut inputs).and_then(|()| attach_projects(&mut host, &mut inputs));
     let mut state = match &kept {
@@ -1141,6 +1144,116 @@ fn write_measure(folder: &Path, log: Option<&Path>) -> std::io::Result<()> {
             .write_all(line.as_bytes())?;
     }
     Ok(())
+}
+
+/// Most PDFs a project's folder lends a run.
+pub const MAX_PROJECT_PDFS: usize = 32;
+/// How deep below a project's folder its PDFs are looked for.
+const PROJECT_DEPTH: usize = 3;
+
+/// The PDFs inside the folder of the run's project input, added to its
+/// first `files` input (after what the person gave) for a plugin that has
+/// both: only files whose real path stays inside the folder (a link out of
+/// it is not followed), hidden folders left out, at most
+/// [`MAX_PROJECT_PDFS`], in path order. Nothing is fetched; nothing is
+/// written.
+fn add_project_documents(workflow: &crate::workflow::Workflow, inputs: &mut Map<String, Value>) {
+    let Some(files) = workflow
+        .inputs
+        .iter()
+        .find(|(_, input)| input.ty == InputType::Files)
+        .map(|(name, _)| name.clone())
+    else {
+        return;
+    };
+    let Some(path) = workflow
+        .inputs
+        .iter()
+        .filter(|(_, input)| input.ty == InputType::Project)
+        .find_map(|(name, _)| {
+            let given = inputs.get(name)?;
+            given
+                .as_array()
+                .and_then(|list| list.first())
+                .or(Some(given))
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+        })
+    else {
+        return;
+    };
+    let folder = if path.is_dir() {
+        path
+    } else {
+        match path.parent() {
+            Some(parent) => parent.to_path_buf(),
+            None => return,
+        }
+    };
+    let found = project_pdfs(&folder);
+    if found.is_empty() {
+        return;
+    }
+    let list = inputs
+        .entry(files)
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(list) = list {
+        for pdf in found {
+            let pdf = Value::String(pdf.to_string_lossy().into_owned());
+            if !list.contains(&pdf) && list.len() < MAX_PROJECT_PDFS {
+                list.push(pdf);
+            }
+        }
+    }
+}
+
+/// The PDFs inside `folder`, by their real paths, each checked to stay
+/// inside it.
+pub fn project_pdfs(folder: &Path) -> Vec<PathBuf> {
+    let Ok(root) = folder.canonicalize() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let mut walk = vec![(root.clone(), 0usize)];
+    while let Some((dir, depth)) = walk.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for entry in entries {
+            let hidden = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|n| n.starts_with('.'));
+            // Its real path: a link that leads out of the folder is not
+            // taken, wherever it points.
+            let Ok(real) = entry.canonicalize() else {
+                continue;
+            };
+            if hidden || !real.starts_with(&root) {
+                continue;
+            }
+            if real.is_dir() {
+                if depth + 1 < PROJECT_DEPTH {
+                    walk.push((real, depth + 1));
+                }
+            } else if real
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+                && !found.contains(&real)
+            {
+                found.push(real);
+            }
+            if found.len() >= MAX_PROJECT_PDFS {
+                found.sort();
+                return found;
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// Projects a run was given, by title, and where each is: what

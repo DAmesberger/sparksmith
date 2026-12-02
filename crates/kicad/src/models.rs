@@ -66,16 +66,21 @@ impl Reference {
 /// The manufacturer part number and manufacturer a part's properties
 /// name, by the conventional property names (any letter case, spaces,
 /// `_` and `-` ignored): `MPN`, `Manufacturer Part Number`, `MFR PN`,
-/// `Part Number` …; `Manufacturer`, `MFR`, `Manf`. Empty values and KiCad's
-/// `~` name nothing.
+/// `Part Number` …; `Manufacturer`, `MFR`, `Manf`; and the `Datasheet`. Empty
+/// values and KiCad's `~` name nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartNumber {
     pub mpn: Option<String>,
     pub manufacturer: Option<String>,
+    /// The `Datasheet` property as written: a link or a file's name. The
+    /// import never opens it; the app says what may be done with it.
+    pub datasheet: Option<String>,
 }
 
 /// Longest part number or manufacturer kept, bytes.
 const MAX_PART_TEXT: usize = 256;
+/// Longest `Datasheet` kept, bytes: a link may be long.
+const MAX_DATASHEET_TEXT: usize = 1024;
 
 impl PartNumber {
     /// Take `name`'s `value` when it is a part number or manufacturer
@@ -87,9 +92,14 @@ impl PartNumber {
             .map(|c| c.to_ascii_uppercase())
             .collect();
         let value = value.trim();
+        let limit = if key == "DATASHEET" {
+            MAX_DATASHEET_TEXT
+        } else {
+            MAX_PART_TEXT
+        };
         if value.is_empty()
             || value == "~"
-            || value.len() > MAX_PART_TEXT
+            || value.len() > limit
             || value.contains(char::is_control)
         {
             return;
@@ -106,6 +116,7 @@ impl PartNumber {
             | "MANFPN"
             | "PARTNUMBER" => &mut self.mpn,
             "MANUFACTURER" | "MANUFACTURERNAME" | "MFR" | "MFG" | "MANF" => &mut self.manufacturer,
+            "DATASHEET" => &mut self.datasheet,
             _ => return,
         };
         if slot.is_none() {

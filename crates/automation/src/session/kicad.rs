@@ -137,6 +137,14 @@ struct PartRow {
     value: Option<String>,
     /// Null when it has none, as `value`.
     part_number: Option<String>,
+    /// Its `Datasheet` field when it is a web link: listed for the person
+    /// to open, never fetched by the app. Null otherwise, as `value`.
+    datasheet_url: Option<String>,
+    /// Its `Datasheet` field when it names a PDF inside the project
+    /// folder: the path relative to it, `/`-separated. Null otherwise,
+    /// and for a name that leaves the folder (`..`, an absolute path, any
+    /// variable but the project's own).
+    datasheet_file: Option<String>,
     prefix: String,
     /// Its lands in the footprint's frame, as `library.match_generators`
     /// and `kicad.compare_copper` take them.
@@ -305,6 +313,40 @@ struct BuiltPart {
     generator: Option<String>,
 }
 
+/// A `Datasheet` field that is a web link (`http` or `https`), as written.
+fn datasheet_url(field: &str) -> Option<String> {
+    let field = field.trim();
+    let lower = field.to_ascii_lowercase();
+    ((lower.starts_with("https://") || lower.starts_with("http://"))
+        && !field.contains(char::is_whitespace))
+    .then(|| field.to_owned())
+}
+
+/// A `Datasheet` field that names a PDF inside the project folder: the
+/// path relative to it, `/`-separated. KiCad's `${KIPRJMOD}` is the
+/// folder; an absolute path, another variable, a drive, `.` or `..` leave
+/// it, and are not taken.
+fn datasheet_file(field: &str) -> Option<String> {
+    let field = field.trim().replace('\\', "/");
+    if datasheet_url(&field).is_some() {
+        return None;
+    }
+    let relative = field
+        .strip_prefix("${KIPRJMOD}/")
+        .or_else(|| field.strip_prefix("$(KIPRJMOD)/"))
+        .unwrap_or(&field);
+    let parts: Vec<&str> = relative.split('/').collect();
+    let inside = !relative.is_empty()
+        && !relative.starts_with('/')
+        && !relative.contains('$')
+        && !relative.contains(':')
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != "..");
+    let pdf = relative.to_ascii_lowercase().ends_with(".pdf");
+    (inside && pdf).then(|| relative.to_owned())
+}
+
 fn cases(report: &sparksmith_kicad::Report) -> Vec<CaseRow> {
     report
         .rows()
@@ -436,6 +478,8 @@ impl Session {
                     lib_id: p.lib_id,
                     value: p.value,
                     part_number: p.mpn,
+                    datasheet_url: p.datasheet.as_deref().and_then(datasheet_url),
+                    datasheet_file: p.datasheet.as_deref().and_then(datasheet_file),
                     prefix: p.prefix,
                     lands: p.lands,
                     symbol: p.symbol,

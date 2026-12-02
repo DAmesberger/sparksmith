@@ -637,3 +637,132 @@ fn a_library_part_whose_copper_differs_from_the_file_is_listed() -> Fallible {
     assert!(open.iter().any(|o| o.ends_with("Regulator")), "{open:?}");
     Ok(())
 }
+
+/// [`sixty`] whose sensors' `Datasheet` field is `datasheet`.
+fn sixty_with_datasheet(datasheet: &str) -> String {
+    sixty().replace(
+        r#"(property "MPN" "EXQ-3")"#,
+        &format!(r#"(property "MPN" "EXQ-3") (property "Datasheet" "{datasheet}")"#),
+    )
+}
+
+/// A one-page PDF whose page reads `text`, then enough other words to be
+/// read as text (a page with few reads as a drawing).
+fn pdf(path: &Path, text: &str) -> Fallible {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let page = format!(
+        "{text} {}",
+        "ELECTRICAL CHARACTERISTICS AND ORDERING ".repeat(14)
+    );
+    std::fs::write(path, crate::fixtures::text_pdf(&[&page]))?;
+    Ok(())
+}
+
+/// The PDFs in the project's folder are read for the open parts' numbers:
+/// the one whose first page prints the sensor's number is its datasheet.
+/// A PDF that only a link inside the folder leads to, from outside it, is
+/// never read.
+#[test]
+fn a_pdf_in_the_project_folder_that_prints_a_part_number_is_its_datasheet() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let outside = tempfile::tempdir()?;
+    let project = project_of(
+        dir.path(),
+        &sixty_with_datasheet("${KIPRJMOD}/sheets/exq3.pdf"),
+    )?;
+    pdf(
+        &dir.path().join("sheets/exq3.pdf"),
+        "EXQ-3 THREE TERMINAL SENSOR DATASHEET PIN 1 OUT PIN 2 GND PIN 3 VDD",
+    )?;
+    pdf(
+        &dir.path().join("other.pdf"),
+        "A DIFFERENT PART EXS-9 SWITCH DATASHEET",
+    )?;
+    #[cfg(unix)]
+    {
+        pdf(
+            &outside.path().join("stray.pdf"),
+            "EXQ-3 FROM OUTSIDE THE PROJECT",
+        )?;
+        std::os::unix::fs::symlink(
+            outside.path().join("stray.pdf"),
+            dir.path().join("linked.pdf"),
+        )?;
+    }
+    let mut session = profiled_session();
+    let ran = run(
+        &project,
+        vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
+        &mut session,
+    )?;
+    let sensor = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .find(|d| d.kind == "part.datasheet")
+        .cloned()
+        .ok_or_else(|| format!("no datasheet decision\n{}", ran.record))?;
+    let answer = sensor.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        (answer.value.as_str(), answer.by.as_str()),
+        ("exq3.pdf", "rule:printed-part-number"),
+        "{}",
+        ran.record
+    );
+    assert_eq!(sensor.candidates[0].evidence[0].page, 1);
+    assert!(!ran.record.contains("linked.pdf"), "{}", ran.record);
+    assert!(!ran.record.contains("stray.pdf"), "{}", ran.record);
+    let (_, datasheets) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "datasheets")
+        .ok_or("no datasheets item")?;
+    assert_eq!(
+        datasheets["rows"][0]["sheet"], "exq3.pdf, page 1",
+        "{datasheets}"
+    );
+    Ok(())
+}
+
+/// A `Datasheet` field that is a web link is listed on the datasheets item
+/// for the person to open, and the app makes no request for it: no call
+/// names it and no model request holds it.
+#[test]
+fn a_datasheet_link_is_listed_and_never_fetched() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let link = "https://example.com/exq3.pdf";
+    let project = project_of(dir.path(), &sixty_with_datasheet(link))?;
+    let mut session = profiled_session();
+    let ran = run(
+        &project,
+        vec![says("a1", "package", json!({"code": "SOT-23-3"}))],
+        &mut session,
+    )?;
+    let (_, datasheets) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "datasheets")
+        .ok_or("no datasheets item")?;
+    let row = datasheets["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["number"] == "EXQ-3")
+        .ok_or(format!("{datasheets}"))?;
+    assert_eq!(row["link"], link, "{datasheets}");
+    assert_eq!(row["sheet"], "", "{datasheets}");
+    assert!(ran.sent.iter().all(|s| !s.contains("example.com")));
+    for line in ran.record.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        for request in row["requests"].as_array().into_iter().flatten() {
+            let params = request["call"]["params"].as_str().unwrap_or_default();
+            assert!(!params.contains("example.com"), "{request}");
+        }
+    }
+    Ok(())
+}

@@ -584,3 +584,47 @@ fn a_library_part_is_placed_only_when_its_pads_pair_by_number() -> Fallible {
     );
     Ok(())
 }
+
+/// A chip with a `Datasheet` property of `datasheet`.
+fn chip_with_datasheet(name: &str, x: f64, value: &str, datasheet: &str) -> String {
+    format!(
+        r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (property "Datasheet" "{datasheet}")
+        (pad "1" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "2" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#
+    )
+}
+
+/// A part's `Datasheet` field: a web link is reported to be listed, a PDF
+/// inside the project folder by its path relative to the folder, and a name
+/// that leaves the folder as neither.
+#[test]
+fn a_read_reports_a_datasheet_link_or_a_pdf_inside_the_project() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let text = board(
+        &[
+            chip_with_datasheet("R1", 10.0, "1k", "https://example.com/r.pdf"),
+            chip_with_datasheet("R2", 20.0, "2k", "${KIPRJMOD}/sheets/r2.pdf"),
+            chip_with_datasheet("R3", 30.0, "3k", "../elsewhere/r3.pdf"),
+            chip_with_datasheet("R4", 40.0, "4k", "/opt/sheets/r4.pdf"),
+            chip_with_datasheet("R5", 50.0, "5k", "~"),
+        ]
+        .concat(),
+    );
+    let (mut session, _) = attached(dir.path(), "sheets", &text)?;
+    let reply = read(&mut session, "sheets")?;
+    let field = |reference: &str, key: &str| -> Fallible<Value> {
+        let part = part_of(&reply, reference)?;
+        Ok(reply["parts"][part][key].clone())
+    };
+    assert_eq!(field("R1", "datasheet_url")?, "https://example.com/r.pdf");
+    assert_eq!(field("R1", "datasheet_file")?, Value::Null);
+    assert_eq!(field("R2", "datasheet_file")?, "sheets/r2.pdf");
+    assert_eq!(field("R2", "datasheet_url")?, Value::Null);
+    for outside in ["R3", "R4", "R5"] {
+        assert_eq!(field(outside, "datasheet_file")?, Value::Null, "{outside}");
+        assert_eq!(field(outside, "datasheet_url")?, Value::Null, "{outside}");
+    }
+    Ok(())
+}

@@ -795,6 +795,9 @@ pub(crate) fn footprint_facts(
             if part.manufacturer.is_none() {
                 part.manufacturer = fp.part.manufacturer.clone();
             }
+            if part.datasheet.is_none() {
+                part.datasheet = fp.part.datasheet.clone();
+            }
             part
         })
         .collect();

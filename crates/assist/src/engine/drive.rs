@@ -367,7 +367,10 @@ impl Drive<'_> {
                 waits,
                 place,
             } => {
+                // What the run holds is named by handle in the data, as in a
+                // call's parameters: the host puts it in.
                 let data = view::parse(&data, limits::TEXT_BYTES)?;
+                let data = self.run.blobs.resolve(&data)?;
                 self.host.show(&Shown::Item {
                     id,
                     layout: &layout,

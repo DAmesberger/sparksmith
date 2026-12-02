@@ -345,9 +345,9 @@
   {"name":"view.open","class":"show","schema":"f138f09bd022744a","reply":"a23bb56d058c381d","fields":[["definition","6fcbdbe3a9c678cf"],["sheet","3b67158582ea34e4"],["view","c6274c58684e265b"],["workspace","145314089e5b05c0"]],"required":["workspace"]},
   {"name":"view.select","class":"show","schema":"5cda9cf6fa83864e","reply":"361e4f1a4e54ae59","fields":[["designators","4becd9a3f6ae1227"],["ids","6d2acba515ad7076"],["objects","2a47a4b6dfe11e5f"]],"required":[]}
  ]},
- {"id": "kicad", "version": "1.1", "digest": "sha256:340fa606713cf87bb278799d8b670f6cecf78b1279cd44a6f592b4d2f3f28f3a", "entries": [
+ {"id": "kicad", "version": "1.2", "digest": "sha256:bdb9e104efb97f823e7d0f25901b4cd62703b9538d409a0efb6635eda076a2d5", "entries": [
   {"name":"kicad.build","class":"ask","schema":"6fbb72b40b223923","reply":"909166b6b3949c24","fields":[["expected_revision","9295ea67127970c6"],["parts","a532e57df3820cb6"],["profile","a1dafdeba672b0c9"],["source","f186891b5656c9ae"]],"required":["expected_revision","source"]},
   {"name":"kicad.compare_copper","class":"read","schema":"3965c42c89e6f54d","reply":"7740959a5ca18339","fields":[["part","22aa48fd0ddcd4f9"],["source","f186891b5656c9ae"],["source_part","2edcfeee1addbd20"]],"required":["part","source","source_part"]},
-  {"name":"kicad.read","class":"read","schema":"30c1ffa43d51c1c1","reply":"7696d5feb4a3b7ca","fields":[["source","f186891b5656c9ae"]],"required":["source"]}
+  {"name":"kicad.read","class":"read","schema":"30c1ffa43d51c1c1","reply":"6adfb9b715a03053","fields":[["source","f186891b5656c9ae"]],"required":["source"]}
  ]}
 ]}

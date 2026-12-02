@@ -50,6 +50,8 @@ pub struct Part {
     pub lib_id: String,
     pub value: Option<String>,
     pub mpn: Option<String>,
+    /// The `Datasheet` property of its first footprint, as written.
+    pub datasheet: Option<String>,
     /// The designator prefix of its first reference.
     pub prefix: String,
     /// Its lands in the footprint's frame, as the part's pads would be.
@@ -183,6 +185,11 @@ pub fn inventory(
             lib_id: first.map(|fp| fp.lib_id.clone()).unwrap_or_default(),
             value: definition.value,
             mpn: definition.mpn,
+            datasheet: uses
+                .iter()
+                .position(|u| *u == k)
+                .and_then(|n| part_numbers.get(n))
+                .and_then(|p| p.datasheet.clone()),
             prefix: first.map_or_else(
                 || "U".to_owned(),
                 |fp| crate::import::prefix_of(&fp.reference),
