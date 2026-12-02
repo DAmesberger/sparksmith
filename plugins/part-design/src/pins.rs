@@ -121,6 +121,10 @@ impl Number {
 struct Function {
     label: String,
     direction: String,
+    /// The type the function table prints for this function (`I1/O/T`);
+    /// empty when it gives none.
+    #[serde(default, rename = "type")]
+    code: String,
     #[serde(default)]
     peripheral: String,
     #[serde(default)]
@@ -315,6 +319,10 @@ pub struct Seen {
     /// The labels of its functions, in order.
     #[serde(default)]
     pub labels: Vec<String>,
+    /// The type each function's own table prints for it; empty for one
+    /// without.
+    #[serde(default)]
+    pub codes: Vec<String>,
     /// The directions of its functions as written, in order.
     pub directions: Vec<String>,
     /// Its functions whole, kept only for a row whose type the map does not
@@ -461,7 +469,20 @@ pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
 
 /// Whether the printed type settles the row's directions, and why not.
 pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
-    let note = if state.type_map.contains_key(&row.code) {
+    // A function with its own printed type is settled by it; the others
+    // by the row's.
+    if let Some(code) = row
+        .codes
+        .iter()
+        .find(|c| !c.is_empty() && !state.fn_map.contains_key(c.as_str()))
+    {
+        return (
+            false,
+            format!("the function type {code} is not in the type-code map"),
+        );
+    }
+    let own = row.codes.len() == row.directions.len() && row.codes.iter().all(|c| !c.is_empty());
+    let note = if own || state.type_map.contains_key(&row.code) {
         String::new()
     } else if no_type(&row.code) && row.directions.is_empty() {
         // A pin with no function needs no type.
@@ -532,7 +553,9 @@ pub fn direction_decisions(
     row.labels
         .iter()
         .zip(&row.directions)
-        .map(|(label, direction)| {
+        .enumerate()
+        .map(|(n, (label, direction))| {
+            let own = row.codes.get(n).filter(|c| !c.is_empty());
             let mut made = decision(
                 &format!("pin/{}/function/{}/direction", row.number, segment(label)),
                 KIND_DIRECTION,
@@ -562,10 +585,22 @@ pub fn direction_decisions(
                     Status::Unverified
                 },
             );
+            // The function's own printed type, on the function table's page,
+            // else the row's on the pin table's.
+            let evidence = match own {
+                Some(code) => Evidence {
+                    source: Source::Document,
+                    reference: state.pages.function_source().into(),
+                    page: state.pages.function_table,
+                    location: "function table, type".into(),
+                    quote: code.clone(),
+                },
+                None => printed_evidence(state, row),
+            };
             made.candidates = vec![Candidate {
                 value: direction.clone(),
                 title: cut(format!("{label}: {direction}")),
-                evidence: vec![printed_evidence(state, row)],
+                evidence: vec![evidence],
             }];
             made
         })
@@ -608,6 +643,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             ));
         }
         let mut functions = Vec::new();
+        let mut codes: Vec<&str> = Vec::new();
         for function in &row.functions {
             let direction = function.direction.trim();
             if !DIRECTIONS.contains(&direction) {
@@ -617,7 +653,34 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                     DIRECTIONS.join(", ")
                 ));
             }
-            // The direction the printed type allows (the bundle's map).
+            // The direction the function's own printed type allows, read
+            // strictly (a type that reads both ways is bidirectional).
+            let own = function.code.trim();
+            if !own.is_empty() {
+                if let Some(allowed) = state.fn_map.get(own)
+                    && !allowed.iter().any(|a| a == direction)
+                {
+                    return Err(format!(
+                        "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}.",
+                        row.name.trim(),
+                        function.label.trim(),
+                        allowed.join(" or ")
+                    ));
+                }
+                let (signal, drive) = signal_and_drive(direction);
+                functions.push(EditFunction {
+                    label: function.label.trim(),
+                    direction,
+                    signal,
+                    drive,
+                    peripheral: function.peripheral.trim(),
+                    role: function.role.trim(),
+                    mux: function.mux.trim(),
+                });
+                codes.push(own);
+                continue;
+            }
+            // The direction the row's printed type allows (the bundle's map).
             let code = row.code.trim();
             if let Some(allowed) = state.type_map.get(code)
                 && !allowed.iter().any(|a| a == direction)
@@ -643,6 +706,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                 role: function.role.trim(),
                 mux: function.mux.trim(),
             });
+            codes.push("");
         }
         let default = (functions.len() > 1).then(|| functions[0].label);
         seen.push(Seen {
@@ -650,8 +714,22 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             name: row.name.trim().to_string(),
             code: row.code.trim().to_string(),
             labels: functions.iter().map(|f| f.label.to_string()).collect(),
+            codes: codes.iter().map(|c| (*c).to_string()).collect(),
             directions: functions.iter().map(|f| f.direction.to_string()).collect(),
-            functions: if state.type_map.contains_key(row.code.trim()) {
+            functions: if type_check(
+                state,
+                &Seen {
+                    number: String::new(),
+                    name: String::new(),
+                    code: row.code.trim().to_string(),
+                    labels: Vec::new(),
+                    codes: codes.iter().map(|c| (*c).to_string()).collect(),
+                    directions: functions.iter().map(|f| f.direction.to_string()).collect(),
+                    functions: Vec::new(),
+                },
+            )
+            .0
+            {
                 Vec::new()
             } else {
                 functions
@@ -726,6 +804,19 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             ]),
             &[],
         ),
+        "pin-fread" => call(
+            "assist.document_text",
+            crate::text_map(&[
+                ("document", state.pages.function_source().to_string()),
+                ("pages", state.pages.function_table.to_string()),
+            ]),
+            &[],
+        ),
+        "pin-fcite" => Request::Data {
+            id,
+            file: state.fn_text.clone(),
+            want: vec!["/text".into()],
+        },
         "pins" => {
             let (from, to) = rows_span(state);
             Request::Model {
@@ -740,7 +831,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                     ("terminals", state.terminals.to_string()),
                     ("to", to.to_string()),
                 ]),
-                context: vec![state.pin_text.clone()],
+                context: pin_context(state),
                 schema: "pin-table".into(),
                 tools: Vec::new(),
                 samples: 1,
@@ -805,7 +896,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 ("package", state.code.clone()),
                 ("part", state.part.clone()),
             ]),
-            context: vec![state.pin_text.clone()],
+            context: pin_context(state),
             schema: "pin-table".into(),
             tools: Vec::new(),
             samples: state.vote_samples,
@@ -813,7 +904,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         "pin-map" => Request::Data {
             id,
             file: TYPE_MAP.into(),
-            want: vec!["/codes".into()],
+            want: vec!["/codes".into(), "/functions".into()],
         },
         "pin-roles" => Request::Data {
             id,
@@ -1447,5 +1538,52 @@ pub fn large_answered(state: &mut State) -> Vec<Request> {
         decisions: vec![pins_decision(state, false, &why)],
     }];
     requests.extend(finish(state, "unread", &why));
+    requests
+}
+
+/// What a pin-table request reads: the pin table's page, and the function
+/// table's when the pages name one.
+fn pin_context(state: &State) -> Vec<String> {
+    let mut context = vec![state.pin_text.clone()];
+    if !state.fn_text.is_empty() {
+        context.push(state.fn_text.clone());
+    }
+    context
+}
+
+/// Why the functions' own types are not as the function table's page
+/// prints them: each type not found on it. None when every one is, or
+/// when no function gives one.
+pub fn types_not_on_page(state: &State, text: &str) -> Option<String> {
+    let mut missing = Vec::new();
+    for row in &state.chunk_rows {
+        for (label, code) in row.labels.iter().zip(&row.codes) {
+            if !code.is_empty() && !crate::written(text, code) {
+                missing.push(format!("{label}'s type {code}"));
+            }
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        cut(format!(
+            "Not printed on page {} of {} as given: {}. Give each function's type exactly as the function table prints it.",
+            state.pages.function_table,
+            state.pages.function_source(),
+            missing.join(", ")
+        ))
+    })
+}
+
+/// The chunk's rows are as their pages print them: each recorded, the
+/// ones the rules leave open kept for the vote, and the chunk written.
+pub fn cited(state: &mut State) -> Vec<Request> {
+    let decisions = row_decisions(state);
+    for row in state.chunk_rows.clone() {
+        if !type_check(state, &row).0 {
+            state.doubt.push(row);
+        }
+    }
+    let mut requests = records(decisions);
+    state.chunk_rows.clear();
+    requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests
 }

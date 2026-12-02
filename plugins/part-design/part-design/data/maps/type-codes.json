@@ -1,19 +1,123 @@
 {
   "codes": {
-    "I": ["input", "passive"],
-    "AI": ["input", "passive"],
-    "O": ["output", "power_output"],
-    "AO": ["output", "passive"],
-    "OD": ["output", "bidirectional"],
-    "I/O": ["input", "output", "bidirectional", "passive"],
-    "IO": ["input", "output", "bidirectional", "passive"],
-    "I/O/T": ["input", "output", "bidirectional", "passive"],
-    "B": ["input", "output", "bidirectional", "passive"],
-    "A": ["input", "output", "passive"],
-    "P": ["power_input", "power_output"],
-    "PWR": ["power_input", "power_output"],
-    "G": ["power_input"],
-    "GND": ["power_input"],
+    "I": [
+      "input",
+      "passive"
+    ],
+    "AI": [
+      "input",
+      "passive"
+    ],
+    "O": [
+      "output",
+      "power_output"
+    ],
+    "AO": [
+      "output",
+      "passive"
+    ],
+    "OD": [
+      "output",
+      "bidirectional"
+    ],
+    "I/O": [
+      "input",
+      "output",
+      "bidirectional",
+      "passive"
+    ],
+    "IO": [
+      "input",
+      "output",
+      "bidirectional",
+      "passive"
+    ],
+    "I/O/T": [
+      "input",
+      "output",
+      "bidirectional",
+      "passive"
+    ],
+    "B": [
+      "input",
+      "output",
+      "bidirectional",
+      "passive"
+    ],
+    "A": [
+      "input",
+      "output",
+      "passive"
+    ],
+    "P": [
+      "power_input",
+      "power_output"
+    ],
+    "PWR": [
+      "power_input",
+      "power_output"
+    ],
+    "G": [
+      "power_input"
+    ],
+    "GND": [
+      "power_input"
+    ],
     "NC": []
+  },
+  "functions": {
+    "I": [
+      "input",
+      "passive"
+    ],
+    "I0": [
+      "input"
+    ],
+    "I1": [
+      "input"
+    ],
+    "AI": [
+      "input",
+      "passive"
+    ],
+    "O": [
+      "output",
+      "power_output"
+    ],
+    "O/T": [
+      "output"
+    ],
+    "AO": [
+      "output",
+      "passive"
+    ],
+    "OD": [
+      "output",
+      "bidirectional"
+    ],
+    "I/O": [
+      "bidirectional"
+    ],
+    "IO": [
+      "bidirectional"
+    ],
+    "I/O/T": [
+      "bidirectional"
+    ],
+    "I0/O/T": [
+      "bidirectional"
+    ],
+    "I1/O/T": [
+      "bidirectional"
+    ],
+    "A": [
+      "passive",
+      "input",
+      "output"
+    ],
+    "P": [
+      "power_input",
+      "power_output"
+    ]
   }
 }

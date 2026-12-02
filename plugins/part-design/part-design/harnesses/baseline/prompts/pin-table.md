@@ -5,7 +5,7 @@ Give rows {{from}} to {{to}} of the pin table: one object per pin, in the table'
 - `number`: the pin's number exactly as the table prints it (1, 01, A3).
 - `name`: the pin's name exactly as the table prints it.
 - `type`: the pin's type exactly as the table prints it (I, O, I/O, P, —); leave it empty when the table gives none.
-- `functions`: what the pin does, each with its `label` and its `direction`: `input`, `output`, `bidirectional`, `passive` (neither only reads nor drives: a crystal, an analog switch), `power_input` (a supply or ground pin) or `power_output`. When the table gives them, also `peripheral` and `role` (for example UART1 and TX) and `mux` (the code that selects the function, as printed). A pin that is not connected inside the part has no functions.
+- `functions`: what the pin does, each with its `label` and its `direction`: `input`, `output`, `bidirectional`, `passive` (neither only reads nor drives: a crystal, an analog switch), `power_input` (a supply or ground pin) or `power_output`. When the table gives them, also `peripheral` and `role` (for example UART1 and TX) and `mux` (the code that selects the function, as printed). Where a function table (an IO MUX table) prints a type for each function, give it as the function's `type` exactly as printed (I1/O/T, I0, O): it may differ from the pin's own type, and it decides the function's direction. A pin that is not connected inside the part has no functions.
 
 In `peripherals`, list each peripheral the functions name with its `label`, its `kind` and its `roles`, each role with its `label` and `capacity`: how many pins may take that role at once (1 for a single signal such as a UART's TX or an SPI's clock).
 

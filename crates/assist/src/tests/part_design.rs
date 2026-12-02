@@ -930,6 +930,12 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     assert_eq!(
         told,
         [
+            // The 24 November mistake in its own shape: the module's pin list
+            // prints I/O/T for each IO pin, the IO MUX table I1/O/T for SPI2;
+            // the function's own type catches SPI2 read as inputs.
+            "exm6-io-mux-spi-read-as-inputs: partial generator requests=7 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
             "exr6-body-width-read-as-pitch: partial generator requests=6 right=false missing=[] \
@@ -986,6 +992,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             "role SCK of SPI0 (a SPI SCK) has capacity 2",
         ),
         ("exs6-two-pins-one-role", "The preview of the rows finds"),
+        (
+            "exm6-io-mux-spi-read-as-inputs",
+            "Pin 3 (IO0): its function SPI2_CK is printed as type I1/O/T, which allows bidirectional: it cannot be input.",
+        ),
     ] {
         let record = std::fs::read_to_string(out.join(case).join(crate::engine::RECORD_FILE))?;
         assert!(record.contains(caught), "{case}: {caught}\n{record}");
@@ -994,7 +1004,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // for each made-up case, whose first table is refused; and two for
     // its marking: the page, which no heading names, and the lines (one,
     // the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 60);
+    assert_eq!(backend.wire.posts.len(), 67);
     Ok(())
 }
 
