@@ -1119,3 +1119,36 @@ fn a_project_field_picks_a_file_or_folder_of_its_extensions() -> Fallible {
     );
     Ok(())
 }
+
+/// An optional file input given nothing is left out, whatever count it
+/// asks for when given (the part plugin's marking artwork, at most one
+/// SVG): Accept and continue answers without it.
+#[test]
+fn an_optional_file_input_left_empty_is_left_out() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("artwork", "Marking artwork", true),
+            accept: vec!["image/svg+xml".into()],
+            min: 1,
+            max: 1,
+            files: Vec::new(),
+        },
+    );
+    chat.settle();
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?} {:?}", chat.actions, chat.names()).into());
+    };
+    assert!(values.get("artwork").is_none(), "{values:?}");
+    Ok(())
+}

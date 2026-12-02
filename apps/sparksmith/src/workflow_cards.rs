@@ -1631,7 +1631,9 @@ impl FieldEdit {
                 field, min, max, ..
             } => {
                 if self.documents.is_empty() {
-                    return if field.optional && *min == 0 {
+                    // An optional input given nothing is left out, whatever
+                    // its count when it is given.
+                    return if field.optional {
                         Ok(None)
                     } else {
                         Err(format!("give {min} to {max} documents"))
