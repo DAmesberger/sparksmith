@@ -528,7 +528,7 @@ impl App {
     /// work on the chat's session and its end.
     pub(super) fn serve_run(&mut self, ctx: &egui::Context) {
         for _ in 0..PER_FRAME {
-            if self.assistant.held.is_some() {
+            if self.assistant.held.is_some() || self.assistant.new_held.is_some() {
                 return;
             }
             let Some(job) = &self.assistant.run else {
@@ -678,6 +678,10 @@ mod plugin_tests;
 #[cfg(test)]
 #[path = "part_design_tests.rs"]
 mod part_design_tests;
+
+#[cfg(test)]
+#[path = "kicad_import_tests.rs"]
+mod kicad_import_tests;
 
 #[cfg(test)]
 #[path = "items_run_tests.rs"]

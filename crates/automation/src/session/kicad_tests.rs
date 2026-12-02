@@ -628,3 +628,104 @@ fn a_read_reports_a_datasheet_link_or_a_pdf_inside_the_project() -> Fallible {
     }
     Ok(())
 }
+
+/// A KiCad build fills the project this session started while nothing
+/// but its library (what the run's own parts published) changed since. On
+/// a project holding any other unsaved work it is refused and changes
+/// nothing, the one this session started included: an import never
+/// discards the person's work.
+#[test]
+fn a_build_fills_only_the_project_this_session_started() -> Fallible {
+    use crate::session::HostFile;
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "board", &three_parts())?;
+    let mut engine = Engine::default();
+    engine.set_generators(crate::session::generators::fixture_runtime());
+    // The host's file holds revision `kept` (`None`: work no file has).
+    let host = |kept: Option<u64>| HostFile {
+        path: None,
+        identity: None,
+        unsaved: None,
+        kept,
+        busy: false,
+    };
+    let refusal = |reply: Fallible<Value>| match reply {
+        Ok(reply) => format!("built: {reply}"),
+        Err(error) => error.to_string(),
+    };
+    let rename = |s: &mut Session| {
+        let operation = serde_json::to_value(sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "The person's".into(),
+            },
+        ))
+        .unwrap_or_default();
+        s.dispatch(serde_json::json!({"command": "project.apply", "params": {
+            "expected_revision": s.engine().revision(), "operation": operation}}))
+    };
+    let new = |s: &mut Session| {
+        s.dispatch(serde_json::json!({"command": "project.new", "params": {
+            "expected_revision": s.engine().revision()}}))
+    };
+
+    // The person's own unsaved project: refused, nothing changed.
+    let before = engine.document().clone();
+    let (why, changes) = session.lend_file(&mut engine, &host(None), |s| {
+        let reply = read(s, "board")?;
+        Fallible::Ok(refusal(build(s, &handle(&reply)?, Vec::new())))
+    });
+    let why = why?;
+    assert!(why.contains("unsaved changes"), "{why}");
+    assert!(changes.is_empty());
+    assert_eq!(*engine.document(), before, "the person's project is kept");
+
+    // Started by this session, then edited beyond its library: refused.
+    let (started, changes) = session.lend_file(&mut engine, &host(Some(0)), |s| {
+        // Saved: the host's file holds this revision.
+        new(s)
+    });
+    assert_eq!(started["ok"], true, "{started}");
+    let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
+        return Err(format!("a new project: {changes:?}").into());
+    };
+    let (why, _) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
+        assert_eq!(rename(s)["ok"], true);
+        let reply = read(s, "board")?;
+        Fallible::Ok(refusal(build(s, &handle(&reply)?, Vec::new())))
+    });
+    let why = why?;
+    assert!(why.contains("unsaved changes"), "{why}");
+    assert_eq!(engine.project().name, "The person's", "the edit is kept");
+
+    // Started by this session, its library the only change: filled, and
+    // what the library gained is in the built project.
+    let saved = host(Some(engine.revision()));
+    let (_, changes) = session.lend_file(&mut engine, &saved, new);
+    let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
+        return Err(format!("a new project: {changes:?}").into());
+    };
+    let (built, _) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
+        let made = s.dispatch(
+            serde_json::json!({"command": "library.generate_part", "params": {
+            "generator": "chip", "scope": "component", "preset": "resistor-0603",
+            "params": {}, "expected_revision": s.engine().revision()}}),
+        );
+        assert_eq!(made["ok"], true, "{made}");
+        let published = s.engine().project().library.components.last().cloned();
+        let reply = read(s, "board")?;
+        Fallible::Ok((
+            published.ok_or("a published part")?,
+            build(s, &handle(&reply)?, Vec::new())?,
+        ))
+    });
+    let (published, built) = built?;
+    assert!(built["revision"].is_u64(), "{built}");
+    let project = engine.project();
+    assert!(project.instance_by_designator("U1").is_some());
+    let kept = sparksmith_core::ComponentRef::new(published.id, published.revision);
+    assert!(
+        project.library.component(kept).is_some(),
+        "the part published before the build is in the built project"
+    );
+    Ok(())
+}

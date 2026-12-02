@@ -46,7 +46,7 @@ use sparksmith_generator_sdk::step::wire::{
 };
 
 /// The state format this module writes.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// The decision kinds, as the manifest declares them.
 pub const KIND_KNOWN: &str = "part.known";
@@ -145,6 +145,9 @@ struct Policy {
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    /// Starting the new project the import fills: it never replaces the
+    /// open one.
+    Starting,
     Reading,
     Deciding,
     /// Reading the first pages of the documents given, for part numbers.
@@ -400,6 +403,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 &["/text"],
             )
         }
+        "new" => call("project.new", "{}".into(), &["/revision"]),
         "read" | "reread" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1458,7 +1462,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             }
             let mut state = State {
                 v: STATE_VERSION,
-                phase: Phase::Reading,
+                phase: Phase::Starting,
                 title: inputs.project.title.trim().to_string(),
                 source: String::new(),
                 tables: String::new(),
@@ -1481,7 +1485,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 children: false,
                 progress: 0,
             };
-            let requests = ask(&mut state, "read", 0, Phase::Reading);
+            // The new project first: the parts this run makes are published
+            // into it, and the build fills it.
+            let requests = ask(&mut state, "new", 0, Phase::Starting);
             (state, requests)
         }
         (None, _) => return Err("the run has no state: it starts with a start event".into()),
@@ -1568,6 +1574,14 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     }
                     requests
                 }
+                ("new", Some(refusal)) => {
+                    let summary = format!(
+                        "No new project was started, so nothing was imported: {}",
+                        refusal.message
+                    );
+                    end(&mut state, Phase::Cancelled, Outcome::Cancelled, summary)
+                }
+                ("new", None) => ask(&mut state, "read", 0, Phase::Reading),
                 ("read", Some(refusal)) => {
                     let summary =
                         format!("The KiCad project could not be read: {}", refusal.message);
@@ -2166,9 +2180,9 @@ mod tests {
         assert!(!passive(&open));
     }
 
-    use sparksmith_generator_sdk::step::wire::Host;
+    use sparksmith_generator_sdk::step::wire::{Host, Refusal};
 
-    fn start() -> Result<(State, Vec<Request>), String> {
+    fn started() -> Result<(State, Vec<Request>), String> {
         step(
             None,
             Event::Start {
@@ -2181,6 +2195,54 @@ mod tests {
                 via: String::new(),
             },
         )
+    }
+
+    /// A run started and its new project made: the read is asked next.
+    fn start() -> Result<(State, Vec<Request>), String> {
+        let (state, requests) = started()?;
+        let (id, entry, _) = called(&requests).ok_or("a new project")?;
+        if entry != "project.new" {
+            return Err(format!("first {entry}, not project.new"));
+        }
+        reply(state, id, r#"{"/revision":2}"#)
+    }
+
+    /// The import starts by making its new project, and reads nothing
+    /// before it is made: when the person keeps their open project (the
+    /// new one is refused), the run ends having changed nothing.
+    #[test]
+    fn the_import_makes_its_new_project_first_or_does_nothing() -> Result<(), String> {
+        let (state, requests) = started()?;
+        assert_eq!(requests.len(), 1);
+        let (id, entry, _) = called(&requests).ok_or("a new project")?;
+        assert_eq!(entry, "project.new");
+        let (state, requests) = step(
+            Some(state),
+            Event::Reply {
+                id,
+                handle: String::new(),
+                view: String::new(),
+                cut: false,
+                revision: None,
+                refusal: Some(Refusal {
+                    code: "file.kept".into(),
+                    message: "The person kept their open project.".into(),
+                }),
+            },
+        )?;
+        assert_eq!(state.phase, Phase::Cancelled);
+        assert!(called(&requests).is_none(), "nothing read or built");
+        assert!(
+            requests
+                .iter()
+                .any(|r| matches!(r, Request::Done { summary, .. }
+                if summary.contains("nothing was imported"))),
+            "{requests:?}"
+        );
+        let (_, requests) = start()?;
+        let (_, entry, _) = called(&requests).ok_or("a read")?;
+        assert_eq!(entry, "kicad.read");
+        Ok(())
     }
 
     fn reply(state: State, id: u32, view: &str) -> Result<(State, Vec<Request>), String> {

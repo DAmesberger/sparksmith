@@ -283,6 +283,9 @@ pub enum Effect {
         /// A recovery's saved file: the recovered document is one undo
         /// step over it.
         saved: Option<Box<EditorFile>>,
+        /// A new project made for a run ([`FileUi::ask_new_for_run`]): the
+        /// run carries on in it.
+        for_run: bool,
     },
     /// A save gave the project its name or identity
     /// (`sparksmith_core::first_save`): the engine takes them
@@ -641,6 +644,19 @@ pub struct FileUi {
     /// Export to SolidCraft: its window and the export running on its own
     /// thread, which saving and recovery do not wait for.
     model_export: crate::model_export::ModelExport,
+    /// A New asked for a run (an import that makes a new project): the
+    /// unsaved-changes question is open for it, then how it ended.
+    run_new: RunNew,
+}
+/// A New asked for a run, through the person's own unsaved-changes
+/// question ([`FileUi::ask_new_for_run`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RunNew {
+    #[default]
+    None,
+    Asking,
+    /// The new project was made (`Ok`), or the person kept theirs open.
+    Ended(Result<(), String>),
 }
 impl FileUi {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Self {
@@ -694,6 +710,7 @@ impl FileUi {
             recovery_retry_at: 0.0,
             now: 0.0,
             close_pending: false,
+            run_new: RunNew::None,
             writing: None,
 
             access: (0.0, PathBuf::new()),
@@ -761,6 +778,36 @@ impl FileUi {
     }
     pub fn busy(&self) -> bool {
         self.controller.flight.is_some() || self.recovery_choice_pending
+    }
+    /// A run asks for a new project while the open one holds unsaved
+    /// work: the person's own question (save, don't save or cancel) is
+    /// opened, as File › New opens it. `false` when it could not be asked
+    /// (a file operation or question is open, or nothing is unsaved).
+    pub fn ask_new_for_run(&mut self) -> bool {
+        if self.busy() || self.prompting() || self.run_new == RunNew::Asking {
+            return false;
+        }
+        match self.controller.request(Transition::New) {
+            None if self.controller.prompt.is_some() => {
+                self.run_new = RunNew::Asking;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// How the run's New ended, once: made, or the person kept the open
+    /// project (they cancelled the question or the save it led to).
+    pub fn take_run_new(&mut self) -> Option<Result<(), String>> {
+        if self.run_new == RunNew::Asking && !self.busy() && !self.prompting() {
+            self.run_new = RunNew::Ended(Err(KEPT.to_owned()));
+        }
+        match std::mem::take(&mut self.run_new) {
+            RunNew::Ended(ended) => Some(ended),
+            other => {
+                self.run_new = other;
+                None
+            }
+        }
     }
     /// A save is writing its file: from the request (or the save panel's
     /// answer) until the write ends, however long the system holds it.
@@ -984,6 +1031,10 @@ impl FileUi {
         match transition {
             Transition::New => match new_project() {
                 Ok((engine, said)) => {
+                    let for_run = self.run_new == RunNew::Asking;
+                    if for_run {
+                        self.run_new = RunNew::Ended(Ok(()));
+                    }
                     if let Some(said) = said {
                         self.status = Some((Level::Warning, said));
                     }
@@ -993,9 +1044,15 @@ impl FileUi {
                         identity: None,
                         recovered: false,
                         saved: None,
+                        for_run,
                     });
                 }
-                Err(error) => self.status = Some((Level::Error, error)),
+                Err(error) => {
+                    if self.run_new == RunNew::Asking {
+                        self.run_new = RunNew::Ended(Err(error.clone()));
+                    }
+                    self.status = Some((Level::Error, error));
+                }
             },
             Transition::Open(path) => {
                 if let Some(ticket) = self.begin(Kind::Open, None) {
@@ -1504,6 +1561,7 @@ impl FileUi {
                         identity: Some(identity),
                         recovered: false,
                         saved: None,
+                        for_run: false,
                     }),
                     Err(error) => {
                         self.status = Some((Level::Error, format!("Open failed: {error}")))
@@ -1602,6 +1660,7 @@ impl FileUi {
                             identity: None,
                             recovered: true,
                             saved: saved.map(Box::new),
+                            for_run: false,
                         });
                     }
                     Err(error) => {
@@ -1797,6 +1856,8 @@ impl FileUi {
 /// recovery copy either: the session's snapshot is removed before the
 /// window closes, as in Solidcraft.
 const DONT_SAVE: &str = "Don't Save";
+/// Why a run's new project was not made: the person kept theirs open.
+const KEPT: &str = "The person kept their open project: they cancelled the question about its unsaved changes, so no new project was started and nothing changed.";
 
 /// The recovery question's button that discards the sessions past the
 /// listing's read limit.

@@ -604,7 +604,10 @@ impl Session {
     /// `kicad.build`: the project read under `source`, built as the new
     /// project of this session; the read is released.
     pub(super) fn kicad_build(&mut self, params: BuildParams) -> Result<Value> {
-        self.host_allows(true)?;
+        // The project this session started is filled while nothing but its
+        // library (what this run's parts published) changed since; any
+        // other unsaved work is refused, never discarded.
+        self.host_allows(!self.started_untouched())?;
         if params.parts.len() > MAX_CHOICES {
             return Err(refused(
                 "kicad.build",
@@ -734,6 +737,7 @@ impl Session {
             .collect();
         self.engine.replace_document(built.engine.to_file())?;
         self.path = None;
+        self.started = None;
         self.disk = None;
         self.unsaved = None;
         self.kicad.held.retain(|(h, _)| *h != params.source);
