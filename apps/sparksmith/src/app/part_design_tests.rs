@@ -1,5 +1,5 @@
 //! Milestone 1 in the whole app: the part-design plugin
-//! (`plugins/part-design`, its committed module and bundle as they are)
+//! (`plugins/part-design`, its bundle as the library ships it)
 //! run in the window's chat on a datasheet, with a scripted model. Several
 //! presets carry the package's code, so the generator choice waits as the
 //! options item; the model reads a wrong pitch off the land pattern, so the
@@ -96,7 +96,7 @@ fn started_with(
     replies: Vec<sparksmith_assist::model::ModelReply>,
 ) -> Fallible<Ax> {
     let mut ax = app(LARGE, replies)?;
-    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/part-design");
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     let listed: Vec<_> = load::list(Some(&plugins), None, &HostCatalog)
         .into_iter()
         .filter(|l| l.id == "part-design")
@@ -604,7 +604,7 @@ fn m2_started() -> Fallible<Ax> {
             text("The part is made and published."),
         ],
     )?;
-    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/part-design");
+    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     let listed: Vec<_> = load::list(Some(&plugins), None, &HostCatalog)
         .into_iter()
         .filter(|l| l.id == "part-design")

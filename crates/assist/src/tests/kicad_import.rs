@@ -1,4 +1,4 @@
-//! The KiCad-import plugin (`plugins/kicad-import`) on a real session with
+//! The KiCad-import plugin (`plugins/kicad-import`, its bundle in the library) on a real session with
 //! a scripted model: its committed module and its bundle as they are, on
 //! an original 60-footprint board built here (no KiCad file is read but
 //! the one this test writes).
@@ -20,9 +20,14 @@ fn plugin_folder() -> PathBuf {
         .join("../../plugins/kicad-import")
 }
 
+/// The shipped library's workflows, where the plugins' bundles are.
+fn workflows_folder() -> PathBuf {
+    plugin_folder().join("../../library/assist/workflows")
+}
+
 fn bundle() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(&plugin_folder().join("kicad-import"), Source::Shipped)?,
+        load::load_folder(&workflows_folder().join("kicad-import"), Source::Shipped)?,
         None,
     )?)
 }
@@ -601,10 +606,7 @@ fn a_datasheet_link_is_listed_and_never_fetched() -> Fallible {
 /// The part-design plugin, which an import starts as a child.
 fn part_design() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(
-            &plugin_folder().join("../part-design/part-design"),
-            Source::Shipped,
-        )?,
+        load::load_folder(&workflows_folder().join("part-design"), Source::Shipped)?,
         None,
     )?)
 }

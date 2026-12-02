@@ -67,15 +67,15 @@ const HARNESS_PLUGINS: &[HarnessPlugin] = &[
     HarnessPlugin {
         package: "sparksmith-gen-part-design",
         name: "part-design",
-        module: "plugins/part-design/part-design/part-design.wasm",
-        manifest: Some("plugins/part-design/part-design/workflow.json"),
+        module: "library/assist/workflows/part-design/part-design.wasm",
+        manifest: Some("library/assist/workflows/part-design/workflow.json"),
     },
     // KiCad import, in its bundle.
     HarnessPlugin {
         package: "sparksmith-gen-kicad-import",
         name: "kicad-import",
-        module: "plugins/kicad-import/kicad-import/kicad-import.wasm",
-        manifest: Some("plugins/kicad-import/kicad-import/workflow.json"),
+        module: "library/assist/workflows/kicad-import/kicad-import.wasm",
+        manifest: Some("library/assist/workflows/kicad-import/workflow.json"),
     },
 ];
 

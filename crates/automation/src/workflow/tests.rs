@@ -976,3 +976,32 @@ fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallib
     );
     Ok(())
 }
+
+/// The library ships the plugins' bundles beside its workflows: the part
+/// plugin and the KiCad import list from it, available here, each module
+/// the one its manifest names.
+#[test]
+fn the_library_ships_the_part_and_kicad_plugins() -> Fallible {
+    use sha2::Digest as _;
+    let listed = load::list(Some(&shipped_folder()), None, &HostCatalog);
+    for id in ["part-design", "kicad-import"] {
+        let one = listed
+            .iter()
+            .find(|l| l.id == id)
+            .ok_or(format!("{id} is not in the library"))?;
+        assert_eq!(one.source, Source::Shipped);
+        assert!(one.available(), "{id}: {:?}", one.why_not);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(one.folder.join(WORKFLOW_FILE))?)?;
+        let module = std::fs::read(
+            one.folder
+                .join(manifest["module"]["file"].as_str().unwrap_or_default()),
+        )?;
+        let sha: String = sha2::Sha256::digest(&module)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(manifest["module"]["sha256"], sha.as_str(), "{id}");
+    }
+    Ok(())
+}
