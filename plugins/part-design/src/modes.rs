@@ -20,9 +20,13 @@
 //!   between them and no rule they break.
 //!
 //! A refusal goes back to the model in the checker's words while the
-//! policy allows. Then no default is written: the decisions stay open,
-//! with why, for the review to list.
+//! policy allows. Then no default is written; where the policy says `ask`,
+//! the person chooses each pin's default among its functions, beside the
+//! page (`data/items/defaults.json`), and their choices go through the same
+//! engine checks. What stays unwritten stays open, with why, for the
+//! review to list.
 use crate::{Phase, Request, Stage, State, ask, decision, json, verified};
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
@@ -39,6 +43,13 @@ pub const KIND_DEFAULT: &str = "pin.default";
 pub const RESET_MAP: &str = "data/maps/reset-states.json";
 /// The prompt and schema of the model's reading.
 pub const PROMPT: &str = "pin-defaults";
+/// The layout of the item that asks the person for the defaults left open
+/// (`data/items/defaults.json`).
+pub const LAYOUT: &str = "defaults";
+/// The item's answering part, once per pin (`default/0`, `default/1`, …).
+const CHOICE: &str = "default";
+/// The option for no default: a state at reset.
+const NO_DEFAULT: &str = "";
 /// The preview's findings that mean the defaults do not hold together:
 /// two defaults on one single-signal role, a default that is not the
 /// pin's, a rule the defaults break, a combination the part forbids.
@@ -75,6 +86,23 @@ pub struct Work {
     /// Why the last answer was refused, for the next request.
     #[serde(default)]
     pub note: String,
+    /// The policy sends what stays open to the person (`unverified` is
+    /// `ask` and `person` is a method), and whether they were asked.
+    #[serde(default)]
+    pub ask: bool,
+    #[serde(default)]
+    pub asked: bool,
+    /// The rows in hand are the person's choices: a refusal of them is
+    /// not the model's to answer.
+    #[serde(default)]
+    pub by_person: bool,
+    /// Each pin's function labels as the pins were written, by number:
+    /// what the person chooses a default among.
+    #[serde(default)]
+    pub functions: BTreeMap<String, Vec<String>>,
+    /// Rows the person left without a choice: open at the end.
+    #[serde(default)]
+    pub left: Vec<Stated>,
 }
 
 /// One pin's default as read and judged.
@@ -86,8 +114,13 @@ pub struct Stated {
     pub printed: String,
     /// The function label, empty for none.
     pub default: String,
-    /// The method: `rule:reset-state-map`, `rule:printed-label` or `model`.
+    /// The method: `rule:reset-state-map`, `rule:printed-label`, `model`
+    /// or `person`.
     pub by: String,
+    /// For the person's choice, what was read before it (`none` for no
+    /// default): the correction shows as a changed value.
+    #[serde(default)]
+    pub read: String,
 }
 
 /// One pin as the model reads it.
@@ -234,6 +267,13 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 &["/handle"],
             )
         }
+        "mode-ask" => Request::Item {
+            id,
+            layout: LAYOUT.into(),
+            data: ask_data(state),
+            waits: sparksmith_generator_sdk::step::wire::Waits::Once,
+            place: crate::PLACE_CHAT.into(),
+        },
         "mode-preview" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -371,7 +411,7 @@ pub fn replied(
         ("mode-apply", None) => settled(state),
         ("mode-clear", _) => {
             state.modes.written.clear();
-            handed_on(state)
+            unsettled(state)
         }
         _ => Vec::new(),
     }
@@ -467,6 +507,7 @@ fn judge(
             printed: printed.to_string(),
             default,
             by: by.to_string(),
+            read: String::new(),
         });
     }
     if missing.is_empty() {
@@ -524,18 +565,20 @@ fn evidence(state: &State, quote: &str) -> Evidence {
 }
 
 /// `pin/<n>/default` for each pin, as it stands after `verified` checks.
-fn decisions(state: &State, held: bool, note: &str) -> Vec<crate::Decision> {
-    state
-        .modes
-        .rows
-        .iter()
+fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crate::Decision> {
+    rows.iter()
         .map(|row| {
             let value = if row.default.is_empty() {
                 "none".to_string()
             } else {
                 row.default.clone()
             };
-            let why = if row.default.is_empty() {
+            let why = if row.by == "person" {
+                format!(
+                    "Chosen by the person; read {} (page {} prints {}).",
+                    row.read, state.pages.pin_table, row.printed
+                )
+            } else if row.default.is_empty() {
                 format!(
                     "Page {} prints {} for it: a state at reset, no function.",
                     state.pages.pin_table, row.printed
@@ -546,11 +589,14 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<crate::Decision> {
                     state.pages.pin_table, row.printed
                 )
             };
-            let checks = vec![
-                verified("on-page", true, ""),
+            // The person's choice is held to the engine, not to the page.
+            let mut checks = vec![
                 verified("is-a-function", true, ""),
                 verified("rules-hold", true, ""),
             ];
+            if row.by != "person" {
+                checks.insert(0, verified("on-page", true, ""));
+            }
             let mut made = decision(
                 &format!("pin/{}/default", row.number),
                 KIND_DEFAULT,
@@ -581,13 +627,22 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<crate::Decision> {
                     usage: Usage::default(),
                     revision: state.revision,
                 },
+                // The person's answer is settled too (`Person` is waiting for
+                // them); its method says whose it is.
                 if held { Status::Settled } else { Status::Open },
             );
             if !held {
                 made.answer = None;
             }
+            // What was read stands as the candidate; the person's choice,
+            // where it differs, is the answer.
+            let read = if row.by == "person" {
+                row.read.clone()
+            } else {
+                value
+            };
             made.candidates = vec![Candidate {
-                value,
+                value: read,
                 title: crate::pins::cut(format!("{} (printed {})", row.number, row.printed)),
                 evidence: vec![evidence(state, &row.printed)],
             }];
@@ -598,7 +653,14 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<crate::Decision> {
 
 /// The defaults are written and applied: record them and hand on.
 fn settled(state: &mut State) -> Vec<Request> {
-    let mut requests = crate::pins::records(decisions(state, true, ""));
+    let mut made = decisions(state, &state.modes.rows, true, "");
+    made.extend(decisions(
+        state,
+        &state.modes.left,
+        false,
+        "the person left it without a choice.",
+    ));
+    let mut requests = crate::pins::records(made);
     let set = state
         .modes
         .rows
@@ -618,7 +680,7 @@ fn settled(state: &mut State) -> Vec<Request> {
 /// nothing is written.
 fn again(state: &mut State, why: String) -> Vec<Request> {
     state.modes.note = why.clone();
-    if state.modes.attempt < state.modes.attempts {
+    if !state.modes.by_person && state.modes.attempt < state.modes.attempts {
         state.modes.attempt += 1;
         ask(state, "mode-read", Phase::Modes)
     } else {
@@ -626,12 +688,28 @@ fn again(state: &mut State, why: String) -> Vec<Request> {
     }
 }
 
-/// No default is written: the decisions stay open with why, and what an
-/// earlier answer wrote into the working document is taken back first.
+/// No default is written: what an earlier answer wrote into the working
+/// document is taken back first; then the person is asked, where the
+/// policy says so, else the decisions stay open with why.
 fn give_up(state: &mut State, why: &str) -> Vec<Request> {
     state.modes.note = why.to_string();
-    let mut requests = Vec::new();
-    let open = if state.modes.rows.is_empty() {
+    if state.modes.written.is_empty() {
+        unsettled(state)
+    } else {
+        ask(state, "mode-clear", Phase::Modes)
+    }
+}
+
+/// Nothing written and the model done: to the person once, where the
+/// policy says so; else the decisions are recorded open and the run goes
+/// on.
+fn unsettled(state: &mut State) -> Vec<Request> {
+    if state.modes.ask && !state.modes.asked && !state.modes.rows.is_empty() {
+        state.modes.asked = true;
+        return ask(state, "mode-ask", Phase::Modes);
+    }
+    let why = state.modes.note.clone();
+    let mut open = if state.modes.rows.is_empty() && state.modes.left.is_empty() {
         vec![crate::Decision {
             id: "pin/defaults".into(),
             kind: KIND_DEFAULT.into(),
@@ -641,15 +719,178 @@ fn give_up(state: &mut State, why: &str) -> Vec<Request> {
             status: Status::Open,
         }]
     } else {
-        decisions(state, false, why)
+        decisions(state, &state.modes.rows, false, &why)
     };
-    requests.extend(crate::pins::records(open));
-    if state.modes.written.is_empty() {
-        requests.extend(handed_on(state));
-    } else {
-        requests.extend(ask(state, "mode-clear", Phase::Modes));
-    }
+    open.extend(decisions(
+        state,
+        &state.modes.left,
+        false,
+        "the person left it without a choice.",
+    ));
+    let mut requests = crate::pins::records(open);
+    requests.extend(handed_on(state));
     requests
+}
+
+/// Keep each pin's function labels as the pins are written (the chunk in
+/// hand), for the person to choose a default among.
+pub fn keep(state: &mut State) {
+    for row in &state.chunk_rows {
+        state
+            .modes
+            .functions
+            .insert(row.number.clone(), row.labels.clone());
+    }
+}
+
+/// One pin in the defaults item.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct AskPin {
+    heading: String,
+    options: Vec<AskOption>,
+}
+
+/// One choice of a pin's default: one of its functions, or none.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct AskOption {
+    value: String,
+    title: String,
+    evidence: Vec<Evidence>,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Ask {
+    title: String,
+    summary: String,
+    pins: Vec<AskPin>,
+    /// The pin table's page, beside the choices.
+    source: Evidence,
+}
+
+/// The defaults item's data: each pin left open with the functions to
+/// choose from (the one read first, with what the table prints), why it
+/// is open, and the pin table's page beside them.
+fn ask_data(state: &State) -> String {
+    let why = crate::pins::cut(state.modes.note.clone());
+    let pins = state
+        .modes
+        .rows
+        .iter()
+        .map(|row| {
+            let mut labels = state
+                .modes
+                .functions
+                .get(&row.number)
+                .cloned()
+                .unwrap_or_default();
+            if !row.default.is_empty() && !labels.contains(&row.default) {
+                labels.insert(0, row.default.clone());
+            }
+            let mut options: Vec<AskOption> = labels
+                .into_iter()
+                .map(|label| {
+                    let read = label == row.default;
+                    AskOption {
+                        title: if read {
+                            format!("{label} (read)")
+                        } else {
+                            label.clone()
+                        },
+                        evidence: if read {
+                            vec![evidence(state, &row.printed)]
+                        } else {
+                            Vec::new()
+                        },
+                        value: label,
+                    }
+                })
+                .collect();
+            options.push(AskOption {
+                value: NO_DEFAULT.into(),
+                title: if row.default.is_empty() {
+                    "None: a state at reset (read)".into()
+                } else {
+                    "None: a state at reset".into()
+                },
+                evidence: if row.default.is_empty() {
+                    vec![evidence(state, &row.printed)]
+                } else {
+                    Vec::new()
+                },
+            });
+            AskPin {
+                heading: crate::pins::cut(format!(
+                    "Pin {}: the table prints {}",
+                    row.number, row.printed
+                )),
+                options,
+            }
+        })
+        .collect();
+    json(&Ask {
+        title: crate::pins::cut(format!("Default functions of {}", state.part)),
+        summary: crate::pins::cut(format!(
+            "These defaults are not written: {why} Choose each pin's default as page {} gives it, or leave them open.",
+            state.pages.pin_table
+        )),
+        pins,
+        source: evidence(
+            state,
+            state.modes.rows.first().map_or("", |r| r.printed.as_str()),
+        ),
+    })
+}
+
+/// The item's answer, as the host gives it.
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Chosen {
+    #[serde(default)]
+    chosen: BTreeMap<String, Vec<String>>,
+}
+
+/// The person's answer to the defaults item: `apply` writes each pin they
+/// chose a default for, as theirs, through the same engine checks; a pin
+/// without a choice stays open. Any other action leaves them all open.
+pub fn answered(state: &mut State, action: &str, values: &str, limit: usize) -> Vec<Request> {
+    if action != "apply" {
+        state.modes.note = "the person left them open.".into();
+        return unsettled(state);
+    }
+    let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut left = Vec::new();
+    for (at, row) in state.modes.rows.iter().enumerate() {
+        match chosen
+            .chosen
+            .get(&format!("{CHOICE}/{at}"))
+            .and_then(|values| values.first())
+        {
+            Some(value) => rows.push(Stated {
+                number: row.number.clone(),
+                printed: row.printed.clone(),
+                default: value.clone(),
+                by: "person".into(),
+                read: if row.default.is_empty() {
+                    "none".into()
+                } else {
+                    row.default.clone()
+                },
+            }),
+            None => left.push(row.clone()),
+        }
+    }
+    state.modes.rows = rows;
+    state.modes.left = left;
+    state.modes.by_person = true;
+    if state.modes.rows.is_empty() {
+        state.modes.note = "the person chose none.".into();
+        return unsettled(state);
+    }
+    ask(state, "mode-edit", Phase::Modes)
 }
 
 /// Past the defaults without writing any: say why and hand on.
