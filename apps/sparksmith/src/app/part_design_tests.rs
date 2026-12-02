@@ -97,6 +97,8 @@ fn started_with(
 ) -> Fallible<Ax> {
     let mut ax = app(LARGE, replies)?;
     let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
+    // The app's listing (load::host) without the person's folder: its config
+    // folder is set only by SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
     let listed: Vec<_> = load::list(Some(&plugins), None, &HostCatalog)
         .into_iter()
         .filter(|l| l.id == "part-design")
@@ -605,6 +607,8 @@ fn m2_started() -> Fallible<Ax> {
         ],
     )?;
     let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
+    // The app's listing (load::host) without the person's folder: its config
+    // folder is set only by SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
     let listed: Vec<_> = load::list(Some(&plugins), None, &HostCatalog)
         .into_iter()
         .filter(|l| l.id == "part-design")

@@ -19,6 +19,8 @@ const COLUMN: f32 = 360.0;
 
 /// The shipped workflows, checked against this program's catalog.
 pub(crate) fn shipped() -> Vec<Listed> {
+    // load::host without the person's folder: its config folder is set only by
+    // SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     load::list(Some(&folder), None, &HostCatalog)
 }
