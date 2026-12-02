@@ -807,6 +807,11 @@ fn part_design() -> Fallible<Bundle> {
 /// `number` on it), the SOT-23-6 drawing, the ordering table printing
 /// `number`. Each page has words enough to be read as text.
 fn part_sheet(path: &Path, number: &str) -> Fallible {
+    part_sheet_with(path, number, "4 NC -")
+}
+
+/// [`part_sheet`] whose pin table prints pin 4 as `pin4`.
+fn part_sheet_with(path: &Path, number: &str, pin4: &str) -> Fallible {
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -816,7 +821,7 @@ fn part_sheet(path: &Path, number: &str) -> Fallible {
         crate::fixtures::text_pdf(&[
             &words(
                 &format!(
-                    "{number} PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I"
+                    "{number} PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I {pin4} 5 OUT O 6 FB I"
                 ),
                 "PIN 1 IN PIN 2 GND PIN 3 EN ",
             ),
@@ -1002,4 +1007,120 @@ fn two_children_one_failing_leave_the_import_partial_with_both_ledgers() -> Fall
         "the sensor is not made again"
     );
     Ok(())
+}
+
+/// The pads of the SOT-23-6 the tabbed generator makes with a lead span of
+/// 3.3 mm instead of its preset's 2.8 mm: lands no shipped preset fits.
+fn wide_pads() -> Fallible<Vec<sparksmith_core::library::Pad>> {
+    let mut session = profiled_session();
+    let made = session.dispatch(json!({"command": "library.generate_part", "params": {
+        "generator": "tabbed", "scope": "component", "preset": "tabbed-sot-23-6",
+        "params": {"span": 3_300_000},
+        "expected_revision": session.engine().revision()}}));
+    assert_eq!(made["ok"], true, "{made}");
+    let library = &session.engine().project().library;
+    let footprint = library
+        .generated
+        .last()
+        .ok_or("the part")?
+        .refs()?
+        .footprint;
+    Ok(library
+        .footprint(footprint)
+        .ok_or("its footprint")?
+        .definition
+        .pads
+        .clone())
+}
+
+/// K2's claim, whole: a part no preset makes, whose datasheet is in the
+/// project folder, is made by part design as a child from that datasheet;
+/// the made part pairs with the file's lands by number, is placed from the
+/// library as that part, and its copper compares identical with the file's.
+#[test]
+fn a_part_made_by_a_child_is_placed_from_the_library_with_the_file_s_copper() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let pads = wide_pads()?;
+    // The six regulators are drawn with the wide part's lands, as its maker
+    // publishes them, under their own part number.
+    let text = sixty_with(&|name, at| {
+        drawn(name, at, &pads, 0.0).replace(
+            r#"(property "Value" "Regulator") (property "MPN" "EXR-6DBVR")"#,
+            r#"(property "Value" "Wide") (property "MPN" "EXW-6") (property "Manufacturer" "Exemplar")"#,
+        )
+    });
+    let project = project_of(dir.path(), &text)?;
+    // Its pin 4 is wired on the board, so its datasheet gives it a function.
+    part_sheet_with(&dir.path().join("sheets/exw6.pdf"), "EXW-6", "4 SW O")?;
+    let mut session = profiled_session();
+    let mut replies = vec![
+        // The import asks for the codes of the two parts no preset fits.
+        says("a1", "package", json!({"code": "SOT-23-6"})),
+        says("a2", "package", json!({"code": "SOT-23-3"})),
+    ];
+    // Part design reads the wide part's datasheet: its values carry the
+    // drawing's lead span.
+    let mut answers = sensor_answers();
+    answers[0] = says(
+        "w1",
+        "find-pages",
+        json!({"document": "exw6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+    );
+    answers[3] = wide_pins();
+    answers[2] = says(
+        "w3",
+        "package-values",
+        json!({"params": {"span": 3_300_000},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    );
+    replies.extend(answers);
+    let ran = run_with(&project, replies, &mut session, &[part_design()?])?;
+    assert_eq!(ran.children.len(), 1, "{}", ran.record);
+    let made = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .find(|d| d.kind == "part.design")
+        .and_then(|d| d.answer.as_ref())
+        .map(|a| a.value.clone());
+    assert_eq!(made.as_deref(), Some("made"), "{}", ran.children[0]);
+    // Placed as the library's part: its instances pin the copy an origin
+    // names, and its copper is the file's.
+    let project_now = session.engine().project();
+    let u1 = project_now
+        .instance_by_designator("U1")
+        .ok_or_else(|| format!("U1 placed: {:?}\n{}", ran.outcome.end, ran.record))?;
+    assert!(
+        project_now
+            .library
+            .origins
+            .iter()
+            .any(|o| o.local.id == u1.component.id),
+        "U1 pins the part its child made\n{}",
+        ran.record
+    );
+    assert!(regulator_copper(&ran)?, "identical copper\n{}", ran.record);
+    Ok(())
+}
+
+/// The wide part's pin table as part design's model reads it: pin 4 is a
+/// switch output.
+fn wide_pins() -> Value {
+    let row = |number: &str, name: &str, kind: &str, direction: &str| {
+        json!({"number": number, "name": name, "type": kind,
+            "functions": [{"label": name, "direction": direction}]})
+    };
+    says(
+        "w4",
+        "pin-table",
+        json!({"pins": [
+            row("1", "IN", "P", "power_input"),
+            row("2", "GND", "P", "power_input"),
+            row("3", "EN", "I", "input"),
+            row("4", "SW", "O", "output"),
+            row("5", "OUT", "O", "power_output"),
+            row("6", "FB", "I", "input"),
+        ], "peripherals": []}),
+    )
 }
