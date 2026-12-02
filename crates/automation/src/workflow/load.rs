@@ -76,6 +76,9 @@ pub struct Loaded {
     /// (`<config>/assist/workflows/<id>/harnesses/`), when they keep some
     /// without a copy of the whole workflow.
     pub own_harnesses: Option<PathBuf>,
+    /// A person's copy that runs in place of the shipped one: the shipped
+    /// one's version ([`Listed::replaces`]), for the run to say so.
+    pub replaces: Option<String>,
 }
 
 /// A workflow as listed: available, or why not.
@@ -161,6 +164,7 @@ pub fn load_folder(folder: &Path, source: Source) -> Result<Loaded, String> {
         folder: folder.to_owned(),
         source,
         own_harnesses: None,
+        replaces: None,
     })
 }
 
@@ -220,6 +224,10 @@ pub fn list(shipped: Option<&Path>, user: Option<&Path>, catalog: &dyn Catalog) 
                     .zip(super::parse_version(&theirs))
                     .is_some_and(|(mine, theirs)| mine > theirs);
                 if newer {
+                    let mut copy = copy;
+                    if let Some(loaded) = copy.loaded.as_mut() {
+                        loaded.replaces = Some(theirs.clone());
+                    }
                     listed[at] = Listed {
                         replaces: Some(theirs),
                         ..copy
