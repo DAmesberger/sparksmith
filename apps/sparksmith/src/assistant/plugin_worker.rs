@@ -179,13 +179,18 @@ pub fn start_plugin_run(
                 sent: 0,
             };
             let outcome = stop.scope(|| {
-                let bundle = Bundle::load(start.loaded, None)?;
+                // The person's own harnesses for a shipped plugin go with it.
+                let own = start.loaded.own_harnesses.clone();
+                let bundle = Bundle::load(start.loaded, own.as_deref())?;
                 // A child that cannot load is not offered; its parent's `sub`
                 // of it is refused by name.
                 let children: Vec<Bundle> = start
                     .children
                     .into_iter()
-                    .filter_map(|loaded| Bundle::load(loaded, None).ok())
+                    .filter_map(|loaded| {
+                        let own = loaded.own_harnesses.clone();
+                        Bundle::load(loaded, own.as_deref()).ok()
+                    })
                     .collect();
                 let layouts = layouts(&bundle);
                 let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
