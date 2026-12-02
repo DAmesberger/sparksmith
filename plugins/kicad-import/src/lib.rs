@@ -595,6 +595,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 &[
                     "/parts/*/part",
                     "/parts/*/footprint",
+                    "/parts/*/library",
+                    "/parts/*/refused",
                     "/report/*/code",
                     "/report/*/title",
                     "/report/*/count",
@@ -1909,6 +1911,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         part: Vec<u32>,
                         #[serde(rename = "/parts/*/footprint", default)]
                         footprints: Vec<Option<Footprint>>,
+                        #[serde(rename = "/parts/*/library", default)]
+                        library: Vec<bool>,
+                        #[serde(rename = "/parts/*/refused", default)]
+                        refused: Vec<Option<String>>,
                         #[serde(rename = "/report/*/code", default)]
                         codes: Vec<String>,
                         #[serde(rename = "/report/*/title", default)]
@@ -1939,6 +1945,31 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         })
                         .collect();
                     state.summary = clip(&built.summary);
+                    // A library part the build could not place is made of the
+                    // file's lands: open, and a finding in the build's words.
+                    for ((index, placed), refused) in
+                        built.part.iter().zip(&built.library).zip(&built.refused)
+                    {
+                        let at = position(&state, *index);
+                        let Some(p) = state.parts.get_mut(at) else {
+                            continue;
+                        };
+                        if p.standing != Standing::Library || *placed {
+                            continue;
+                        }
+                        let why = refused
+                            .clone()
+                            .unwrap_or_else(|| "the library part could not be placed".into());
+                        p.standing = Standing::Open;
+                        p.fetch_note = clip_to(&why, MAX_NOTE);
+                        if state.after.len() < MAX_FINDINGS {
+                            state.after.push(Finding {
+                                code: "library-not-placed".into(),
+                                title: clip_to(&format!("{} {}: {why}", p.first, p.mpn), MAX_NOTE),
+                                count: u64::from(p.uses),
+                            });
+                        }
+                    }
                     // The build released the read: compare against a new one.
                     ask(&mut state, "reread", 0, Phase::Rereading)
                 }

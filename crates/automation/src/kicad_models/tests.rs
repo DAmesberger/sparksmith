@@ -667,6 +667,7 @@ fn library_references_stay_unresolved_and_a_cancelled_import_refuses() -> Fallib
             models: &refs,
             facts: &facts,
             nets: &[],
+            net_names: &[],
             mpn: None,
         },
     )?;
@@ -685,6 +686,7 @@ fn library_references_stay_unresolved_and_a_cancelled_import_refuses() -> Fallib
             models: &refs,
             facts: &facts,
             nets: &[],
+            net_names: &[],
             mpn: None,
         }
     };

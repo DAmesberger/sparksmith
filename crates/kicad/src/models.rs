@@ -206,6 +206,9 @@ pub struct PartRequest<'a> {
     /// placed copy of the footprint: a generator terminal may never join
     /// pads a copy keeps on different nets.
     pub nets: &'a [Vec<Option<u32>>],
+    /// The board net's name of each pad of its first copy (by index into
+    /// `pads`), for saying which net a pad is wired to.
+    pub net_names: &'a [Option<String>],
     /// The manufacturer part number the source names, when it names one.
     pub mpn: Option<&'a str>,
 }

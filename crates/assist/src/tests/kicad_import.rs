@@ -1124,3 +1124,84 @@ fn wide_pins() -> Value {
         ], "peripherals": []}),
     )
 }
+
+/// A child-made part that disagrees with the board: its datasheet calls
+/// pin 4 not connected, and the board wires pad 4. The library part is not
+/// placed; the part is made of the file's own lands, the import ends
+/// partial rather than failing the build, and a finding names the pad, the
+/// pin and the net.
+#[test]
+fn a_library_part_whose_nc_pin_the_board_wires_is_not_placed() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let pads = wide_pads()?;
+    let text = sixty_with(&|name, at| {
+        drawn(name, at, &pads, 0.0).replace(
+            r#"(property "Value" "Regulator") (property "MPN" "EXR-6DBVR")"#,
+            r#"(property "Value" "Wide") (property "MPN" "EXW-6") (property "Manufacturer" "Exemplar")"#,
+        )
+    });
+    let project = project_of(dir.path(), &text)?;
+    // The datasheet calls pin 4 NC.
+    part_sheet(&dir.path().join("sheets/exw6.pdf"), "EXW-6")?;
+    let mut session = profiled_session();
+    let mut replies = vec![
+        says("a1", "package", json!({"code": "SOT-23-6"})),
+        says("a2", "package", json!({"code": "SOT-23-3"})),
+    ];
+    let mut answers = sensor_answers();
+    answers[0] = says(
+        "w1",
+        "find-pages",
+        json!({"document": "exw6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+    );
+    answers[2] = says(
+        "w3",
+        "package-values",
+        json!({"params": {"span": 3_300_000},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    );
+    replies.extend(answers);
+    let ran = run_with(&project, replies, &mut session, &[part_design()?])?;
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err(format!("{:?}\n{}", ran.outcome.end, ran.record).into());
+    };
+    assert_eq!(
+        ended.outcome,
+        Outcome::Partial,
+        "{}\n{}",
+        ended.summary,
+        ran.record
+    );
+    // Made of the file's lands, not the library's copy.
+    let project_now = session.engine().project();
+    let u1 = project_now
+        .instance_by_designator("U1")
+        .ok_or("U1 placed")?;
+    assert!(
+        !project_now
+            .library
+            .origins
+            .iter()
+            .any(|o| o.local.id == u1.component.id),
+        "U1 is made of the file's lands"
+    );
+    // The finding names the pad, the pin and the net.
+    let (_, built) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "built")
+        .ok_or("no built item")?;
+    let finding = built["rows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| r["code"] == "library-not-placed")
+        .ok_or(format!("{built}"))?;
+    let title = finding["title"].as_str().unwrap_or_default();
+    assert!(
+        title.contains("pad 4") && title.contains("pin NC") && title.contains(" D,"),
+        "{title}"
+    );
+    Ok(())
+}

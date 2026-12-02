@@ -63,6 +63,17 @@ pub(super) fn place(
             fit.pairing.join(", ")
         ));
     }
+    // A pad the board wires may not land on a terminal the part declares
+    // not connected: placing it would refuse the whole board's wiring.
+    if let Some(why) = wired_to_nc(
+        &published.definition,
+        &binding.definition,
+        &footprint.definition.pads,
+        request,
+        &fit.pads,
+    ) {
+        return refuse(why);
+    }
     if fit.error_nm > fit.tolerance_nm {
         return refuse(format!(
             "the library part's land centres lie up to {:.3} mm from the file's",
@@ -136,4 +147,51 @@ pub(super) fn place(
         ),
         generator: "library".into(),
     }))
+}
+
+/// Why the library part cannot take the file's wiring: a pad the board
+/// wires (on any copy) pairs with a pad whose terminal the part declares not
+/// connected. Named by the pad, the part's pin and the board's net.
+fn wired_to_nc(
+    component: &sparksmith_core::library::ComponentDefinition,
+    binding: &sparksmith_core::library::BindingDefinition,
+    pads: &[sparksmith_core::library::Pad],
+    request: &PartRequest<'_>,
+    pairs: &[(usize, usize)],
+) -> Option<String> {
+    use sparksmith_core::library::TerminalClass;
+    for &(theirs, ours) in pairs {
+        let wired = request
+            .nets
+            .iter()
+            .any(|copy| copy.get(theirs).copied().flatten().is_some());
+        if !wired {
+            continue;
+        }
+        let Some(pad) = pads.get(ours) else {
+            continue;
+        };
+        let Some(terminal) = pad.terminal.and_then(|package_terminal| {
+            binding
+                .mappings
+                .iter()
+                .find(|m| m.package_terminal == package_terminal)
+                .and_then(|m| component.terminals.iter().find(|t| t.id == m.terminal))
+        }) else {
+            continue;
+        };
+        if matches!(terminal.class, TerminalClass::DeviceNc) {
+            let net = request
+                .net_names
+                .get(theirs)
+                .cloned()
+                .flatten()
+                .unwrap_or_else(|| "a net".into());
+            return Some(format!(
+                "the board wires pad {} to {net}, but the library part's pin {} there is not connected",
+                pad.number, terminal.name
+            ));
+        }
+    }
+    None
 }

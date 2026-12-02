@@ -307,6 +307,12 @@ pub(super) struct BuildReply {
 #[derive(Serialize, JsonSchema)]
 struct BuiltPart {
     part: usize,
+    /// Placed as the library part it was chosen as (a copy an origin names).
+    library: bool,
+    /// Why a library part chosen for it was not placed, so it was made of
+    /// the file's lands; null otherwise, so `/parts/*/refused` stays
+    /// aligned.
+    refused: Option<String>,
     /// The footprint its first use placed; null when it has none, so
     /// `/parts/*/footprint` stays aligned with the parts.
     footprint: Option<sparksmith_core::FootprintRef>,
@@ -698,8 +704,29 @@ impl Session {
                             None => g.from.generator.clone(),
                         })
                 });
+                let library = instance.is_some_and(|i| {
+                    project
+                        .library
+                        .origins
+                        .iter()
+                        .any(|o| o.local.id == i.component.id)
+                });
+                let chosen = matches!(choices.get(&part), Some(Choice::Library(_)));
+                let refused = (chosen && !library)
+                    .then(|| {
+                        let first = row.uses.first()?;
+                        built
+                            .report
+                            .details()
+                            .iter()
+                            .find(|d| &d.footprint == first && d.path.contains("library part"))
+                            .map(|d| d.path.clone())
+                    })
+                    .flatten();
                 BuiltPart {
                     part,
+                    library,
+                    refused,
                     footprint,
                     generator,
                 }

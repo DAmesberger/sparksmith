@@ -278,6 +278,14 @@ pub fn import_with_models(
             .filter(|(_, u)| **u == k)
             .map(|(fp, _)| fp.reference.as_str())
             .collect();
+        let net_names: Vec<Option<String>> = first
+            .map(|fp| {
+                fp.pads
+                    .iter()
+                    .map(|p| p.net.as_ref().map(|(_, name)| name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let nets: Vec<Vec<Option<u32>>> = pad_nets
             .iter()
             .zip(&uses)
@@ -306,6 +314,7 @@ pub fn import_with_models(
                             models: &fp.models,
                             facts: &crate::models::Facts::of(fp),
                             nets: &nets,
+                            net_names: &net_names,
                             mpn: mpn.as_deref(),
                         },
                     )
