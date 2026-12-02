@@ -82,12 +82,12 @@ impl App {
             self.offer_datasheet_workflows();
         }
         self.workflow_cards.frame();
-        if let Some((card, receiver)) = &self.workflow_pick
+        if let Some((card, input, receiver)) = &self.workflow_pick
             && let Ok(paths) = receiver.try_recv()
         {
-            let card = card.clone();
+            let (card, input) = (card.clone(), input.clone());
             self.workflow_pick = None;
-            self.workflow_cards.picked(&card, paths);
+            self.workflow_cards.picked(&card, &input, paths);
         }
         if let Some((card, receiver)) = &self.project_pick
             && let Ok(path) = receiver.try_recv()
@@ -146,8 +146,12 @@ impl App {
                     );
                 }
             }
-            CardAction::PickFiles { card } => {
-                self.workflow_pick = Some((card, self.files.pick_pdfs()));
+            CardAction::PickFiles {
+                card,
+                input,
+                accept,
+            } => {
+                self.workflow_pick = Some((card, input, self.files.pick_files(&accept)));
             }
             CardAction::PickProject { card, picker } => {
                 self.project_pick = Some((card, self.files.pick_project(&picker)));

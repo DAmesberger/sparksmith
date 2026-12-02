@@ -1233,16 +1233,28 @@ impl FileUi {
         }));
         receiver
     }
-    /// Pick PDF documents for a workflow's datasheet field, with the same
-    /// parented native picker; the paths (none when cancelled) arrive on
-    /// the returned channel.
-    pub fn pick_pdfs(&self) -> Receiver<Vec<PathBuf>> {
-        let dialog = self
-            .picker
-            .clone()
-            .set_directory(&self.folder)
-            .set_title("Choose datasheets")
-            .add_filter("PDF document", &["pdf", "PDF"]);
+    /// Pick files for a workflow's file input of the media types it
+    /// `accept`s (PDF datasheets, SVG artwork), with the same parented native
+    /// picker; the paths (none when cancelled) arrive on the returned
+    /// channel.
+    pub fn pick_files(&self, accept: &[String]) -> Receiver<Vec<PathBuf>> {
+        let svg = accept.iter().any(|a| a == "image/svg+xml");
+        let pdf = accept.is_empty() || accept.iter().any(|a| a == "application/pdf");
+        let mut dialog =
+            self.picker
+                .clone()
+                .set_directory(&self.folder)
+                .set_title(if svg && !pdf {
+                    "Choose artwork"
+                } else {
+                    "Choose datasheets"
+                });
+        if pdf {
+            dialog = dialog.add_filter("PDF document", &["pdf", "PDF"]);
+        }
+        if svg {
+            dialog = dialog.add_filter("SVG image", &["svg", "SVG"]);
+        }
         let future = dialog.pick_files();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(sparksmith_core::library::standards::carried(move || {

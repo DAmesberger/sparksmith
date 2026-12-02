@@ -358,7 +358,7 @@ fn a_file_read_before_is_ready_when_chosen_again() -> Fallible {
     chat.read()?;
     let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
     // The attached file filled it already; a pick of the same file keeps it.
-    chat.cards.picked(&card, vec![pdf]);
+    chat.cards.picked(&card, "datasheets", vec![pdf]);
     chat.settle();
     assert!(
         chat.has("tlv757p.pdf · 1 page · 1 KB ⌄"),
@@ -521,13 +521,14 @@ fn a_datasheet_field_takes_dropped_and_picked_files() -> Fallible {
     );
     chat.settle();
     chat.click(Role::Button, "Choose…")?;
-    let [CardAction::PickFiles { card }] = chat.actions.as_slice() else {
+    let [CardAction::PickFiles { card, input, .. }] = chat.actions.as_slice() else {
         return Err(format!("{:?}", chat.actions).into());
     };
-    let card = card.clone();
+    let (card, input) = (card.clone(), input.clone());
+    assert_eq!(input, "datasheets");
     chat.actions.clear();
     let (a, b) = (chat.pdf("a.pdf")?, chat.pdf("b.pdf")?);
-    chat.cards.picked(&card, vec![a]);
+    chat.cards.picked(&card, &input, vec![a]);
     assert!(chat.cards.drop_files(vec![b]).is_empty());
     chat.read()?;
     assert!(chat.has("a.pdf, b.pdf ⌄"), "{:?}", chat.names());
@@ -1149,6 +1150,89 @@ fn an_optional_file_input_left_empty_is_left_out() -> Fallible {
     else {
         return Err(format!("{:?} {:?}", chat.actions, chat.names()).into());
     };
+    assert!(values.get("artwork").is_none(), "{values:?}");
+    Ok(())
+}
+
+/// A card with two file inputs (the part plugin's datasheets and its
+/// optional SVG artwork): a file picked for one goes to that one, and a
+/// file of a kind it does not take is not taken there.
+#[test]
+fn a_file_picked_goes_to_the_input_it_was_picked_for() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    // Two cards of one step join into one item of two file inputs.
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("artwork", "Marking artwork", true),
+            accept: vec!["image/svg+xml".into()],
+            min: 1,
+            max: 1,
+            files: Vec::new(),
+        },
+    );
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("datasheets", "Datasheets", false),
+            accept: vec!["application/pdf".into()],
+            min: 1,
+            max: 4,
+            files: Vec::new(),
+        },
+    );
+    chat.settle();
+    // The optional artwork, empty, is folded away: Choose… is the
+    // datasheets', and the picker asks for PDFs.
+    chat.click(Role::Button, "Choose…")?;
+    let [
+        CardAction::PickFiles {
+            card,
+            input,
+            accept,
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        (input.as_str(), accept.as_slice()),
+        ("datasheets", ["application/pdf".to_owned()].as_slice())
+    );
+    let card = card.clone();
+    chat.actions.clear();
+    let pdf = chat.pdf("tlv757p.pdf")?;
+    // The datasheet, picked for the datasheets: it is theirs.
+    chat.cards.picked(&card, "datasheets", vec![pdf.clone()]);
+    // The same PDF picked for the artwork: not taken there (folded, it says
+    // why once shown).
+    chat.cards.picked(&card, "artwork", vec![pdf]);
+    chat.read()?;
+    chat.settle();
+    assert!(
+        chat.has("tlv757p.pdf · 1 page · 1 KB ⌄"),
+        "{:?}",
+        chat.names()
+    );
+    // Accept and continue answers the datasheets with the PDF and no artwork.
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?} {:?}", chat.actions, chat.names()).into());
+    };
+    assert_eq!(
+        values["datasheets"].as_array().map(Vec::len),
+        Some(1),
+        "{values:?}"
+    );
     assert!(values.get("artwork").is_none(), "{values:?}");
     Ok(())
 }
