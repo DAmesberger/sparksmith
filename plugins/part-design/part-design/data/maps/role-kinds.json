@@ -1,28 +1,101 @@
 {
   "kinds": {
     "uart": {
-      "names": ["UART", "USART", "LPUART", "SCI"],
-      "single": ["TX", "RX", "TXD", "RXD", "RTS", "CTS", "DE"]
+      "names": [
+        "UART",
+        "USART",
+        "LPUART",
+        "SCI"
+      ],
+      "single": [
+        "TX",
+        "RX",
+        "TXD",
+        "RXD",
+        "RTS",
+        "CTS",
+        "DE"
+      ]
     },
     "spi": {
-      "names": ["SPI", "SSP", "LPSPI"],
-      "single": ["CLK", "SCK", "SCLK", "MOSI", "MISO", "SDO", "SDI", "COPI", "CIPO"]
+      "names": [
+        "SPI",
+        "SSP",
+        "LPSPI"
+      ],
+      "single": [
+        "CLK",
+        "SCK",
+        "SCLK",
+        "MOSI",
+        "MISO",
+        "SDO",
+        "SDI",
+        "COPI",
+        "CIPO",
+        "CK",
+        "D",
+        "Q",
+        "CS",
+        "HOLD",
+        "WP",
+        "IO4",
+        "IO5",
+        "IO6",
+        "IO7",
+        "DQS"
+      ]
     },
     "i2c": {
-      "names": ["I2C", "TWI", "LPI2C"],
-      "single": ["SDA", "SCL", "SMBA"]
+      "names": [
+        "I2C",
+        "TWI",
+        "LPI2C"
+      ],
+      "single": [
+        "SDA",
+        "SCL",
+        "SMBA"
+      ]
     },
     "can": {
-      "names": ["CAN", "FDCAN"],
-      "single": ["TX", "RX"]
+      "names": [
+        "CAN",
+        "FDCAN"
+      ],
+      "single": [
+        "TX",
+        "RX"
+      ]
     },
     "i2s": {
-      "names": ["I2S", "SAI"],
-      "single": ["SCK", "WS", "SD", "MCLK", "LRCK", "BCLK"]
+      "names": [
+        "I2S",
+        "SAI"
+      ],
+      "single": [
+        "SCK",
+        "WS",
+        "SD",
+        "MCLK",
+        "LRCK",
+        "BCLK"
+      ]
     },
     "usb": {
-      "names": ["USB", "OTG"],
-      "single": ["DP", "DM", "D+", "D-", "VBUS", "ID", "SOF"]
+      "names": [
+        "USB",
+        "OTG"
+      ],
+      "single": [
+        "DP",
+        "DM",
+        "D+",
+        "D-",
+        "VBUS",
+        "ID",
+        "SOF"
+      ]
     }
   }
 }

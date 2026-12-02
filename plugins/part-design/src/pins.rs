@@ -313,11 +313,17 @@ fn wide_role(state: &State, peripherals: &[Peripheral]) -> Option<String> {
         let Some((kind, of)) = kind_of(state, peripheral) else {
             continue;
         };
+        let prefix = format!("{}_", peripheral.label.trim());
         for role in &peripheral.roles {
             let label = role.label.trim();
-            if role.capacity > 1 && of.single.iter().any(|s| s.eq_ignore_ascii_case(label)) {
+            // A role may carry its peripheral's name (`SPI2_CK` of `SPI2`).
+            let bare = match label.get(..prefix.len()) {
+                Some(head) if head.eq_ignore_ascii_case(&prefix) => &label[prefix.len()..],
+                _ => label,
+            };
+            if role.capacity > 1 && of.single.iter().any(|s| s.eq_ignore_ascii_case(bare)) {
                 wide.push(format!(
-                    "role {label} of {} (a {} {label}) has capacity {}",
+                    "role {label} of {} (a {} {bare}) has capacity {}",
                     peripheral.label.trim(),
                     kind.to_ascii_uppercase(),
                     role.capacity

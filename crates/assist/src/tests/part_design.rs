@@ -2026,3 +2026,36 @@ fn a_direction_the_person_changes_in_the_pins_item_is_measured_as_changed() -> F
     assert_eq!((kind.changed, kind.confirmed), (1, 0), "{kind:?}");
     Ok(())
 }
+
+/// The 24 November capacity mistake as the ESP32 runs wrote it: SPI2's
+/// roles named with the peripheral's prefix (`SPI2_CK`), given the three
+/// pads that can carry each. The prefix is read off, and the role is held
+/// to one pin.
+#[test]
+fn a_prefixed_spi_role_wider_than_one_goes_back_too() -> Fallible {
+    let wide = says(
+        "p1",
+        "pin-table",
+        json!({
+            "pins": [
+                row("1", "IN", "P", Some("power_input")),
+                row("2", "GND", "P", Some("power_input")),
+                {"number": "3", "name": "EN", "type": "I/O", "functions": [
+                    {"label": "EN", "direction": "input"},
+                    {"label": "SPI2_CK", "direction": "bidirectional", "peripheral": "SPI2", "role": "SPI2_CK"}]},
+                row("4", "NC", "-", None),
+                row("5", "OUT", "O", Some("power_output")),
+                row("6", "FB", "I/O", Some("input")),
+            ],
+            "peripherals": [{"label": "SPI2", "roles": [{"label": "SPI2_CK", "capacity": 3}]}],
+        }),
+    );
+    let ran = pins_run_on(IO_TABLE, vec![wide, io_rows("p2")])?;
+    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
+    assert!(
+        ran.pins_sent[1].contains("role SPI2_CK of SPI2 (a SPI CK) has capacity 3"),
+        "{}",
+        ran.pins_sent[1]
+    );
+    Ok(())
+}
