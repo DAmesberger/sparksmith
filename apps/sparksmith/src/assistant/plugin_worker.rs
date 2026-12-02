@@ -53,6 +53,16 @@ pub enum FromPlugin {
     Waiting(Vec<u32>),
     /// Something the person should know about the run (a warning).
     Note(String),
+    /// An item's data as shown, with what the run holds by handle put in
+    /// (the record keeps the data as the plugin wrote it).
+    ItemData { id: u32, data: serde_json::Value },
+    /// Child run `n` (from 1) started: its item layouts by name.
+    ChildStarted {
+        n: u32,
+        layouts: BTreeMap<String, String>,
+    },
+    /// Child run `n`'s record rows since the last, its ids its own.
+    ChildRows { n: u32, rows: Vec<StepRow> },
     /// The run ended, or was refused before anything ran.
     Done(Box<Result<PluginOutcome, String>>),
 }
@@ -89,8 +99,9 @@ struct ChatPerson<'a> {
     waited: &'a Receiver<Waited>,
     cancel: &'a AtomicBool,
     wake: &'a (dyn Fn() + Send + Sync),
-    /// Rows of the run already sent.
+    /// Rows of the run already sent, and of each child run.
     sent: usize,
+    child_sent: BTreeMap<u32, usize>,
 }
 
 impl ChatPerson<'_> {
@@ -101,8 +112,16 @@ impl ChatPerson<'_> {
 }
 
 impl Person for ChatPerson<'_> {
-    // The rows carry what is shown and closed.
-    fn show(&mut self, _shown: &Shown<'_>) {}
+    // The rows carry what is shown and closed; an item's data, resolved,
+    // follows them.
+    fn show(&mut self, shown: &Shown<'_>) {
+        if let Shown::Item { id, data, .. } = shown {
+            self.send(FromPlugin::ItemData {
+                id: *id,
+                data: (*data).clone(),
+            });
+        }
+    }
 
     fn close(&mut self, _id: u32) {}
 
@@ -136,6 +155,24 @@ impl Person for ChatPerson<'_> {
     fn model_event(&mut self, event: &sparksmith_assist::Event) {
         if let sparksmith_assist::Event::Warning(text) = event {
             self.send(FromPlugin::Note(text.clone()));
+        }
+    }
+
+    fn child_started(&mut self, n: u32, bundle: &Bundle) {
+        self.child_sent.insert(n, 0);
+        self.send(FromPlugin::ChildStarted {
+            n,
+            layouts: layouts(bundle),
+        });
+    }
+
+    fn child_stepped(&mut self, n: u32, run: &Run) {
+        let rows = run.rows();
+        let sent = self.child_sent.entry(n).or_insert(0);
+        if rows.len() > *sent {
+            let new = rows[*sent..].to_vec();
+            *sent = rows.len();
+            self.send(FromPlugin::ChildRows { n, rows: new });
         }
     }
 }
@@ -177,6 +214,7 @@ pub fn start_plugin_run(
                 cancel: &flag,
                 wake: wake.as_ref(),
                 sent: 0,
+                child_sent: BTreeMap::new(),
             };
             let outcome = stop.scope(|| {
                 let bundle = Bundle::load(start.loaded, None)?;

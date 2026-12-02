@@ -335,6 +335,22 @@ impl App {
                 self.plugin_usage(key);
                 self.assistant.conversation.state = State::Running;
             }
+            FromPlugin::ItemData { id, data } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.set_item_data(id, data);
+                }
+            }
+            FromPlugin::ChildStarted { n, layouts } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.child_layouts(n, &layouts);
+                }
+            }
+            FromPlugin::ChildRows { n, rows } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.apply_child(n, &rows);
+                }
+                self.plugin_usage(key);
+            }
             FromPlugin::Waiting(ids) => {
                 if let Some(block) = self.assistant.blocks.get_mut(key) {
                     block.set_waiting(&ids);

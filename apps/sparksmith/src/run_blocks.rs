@@ -20,7 +20,7 @@
 use crate::assistant::{detail, disclosure};
 use serde_json::{Value, json};
 use sparksmith_assist::documents::PagePixels;
-use sparksmith_assist::engine::{RECORD_FILE, RUN_FILE, StepRow, Waited};
+use sparksmith_assist::engine::{CHILD_IDS, RECORD_FILE, RUN_FILE, StepRow, Waited};
 use sparksmith_core::Engine;
 use sparksmith_generator_abi::step::{Decision, Event, Outcome, Request, Usage, Waits};
 use sparksmith_ui::chat_cards;
@@ -464,9 +464,61 @@ impl RunBlock {
         }
     }
 
-    /// The items and decisions the run waits on now.
+    /// The items and decisions the run waits on now: its own, and each
+    /// child run's under the ids from `n * CHILD_IDS` (child `n` is the
+    /// block of the run's `n`th child, from 1).
     pub fn set_waiting(&mut self, ids: &[u32]) {
-        self.waiting = ids.iter().copied().collect();
+        let child = |id: u32| (id / CHILD_IDS) as usize;
+        self.waiting = ids.iter().copied().filter(|id| child(*id) == 0).collect();
+        for (k, block) in self.children.iter_mut().enumerate() {
+            block.waiting = ids
+                .iter()
+                .copied()
+                .filter(|id| child(*id) == k + 1)
+                .collect();
+        }
+    }
+
+    /// Item `id`'s data as the run showed it, what it held by handle put in:
+    /// the run's own item, or a child run's.
+    pub fn set_item_data(&mut self, id: u32, data: Value) {
+        if let Some(item) = self.items.get_mut(&id) {
+            item.data = data;
+            return;
+        }
+        for child in &mut self.children {
+            if child.items.contains_key(&id) {
+                child.set_item_data(id, data);
+                return;
+            }
+        }
+    }
+
+    /// Child run `n`'s item layouts.
+    pub fn child_layouts(&mut self, n: u32, layouts: &BTreeMap<String, String>) {
+        if let Some(block) = n
+            .checked_sub(1)
+            .and_then(|k| self.children.get_mut(k as usize))
+        {
+            block.set_layouts(layouts);
+        }
+    }
+
+    /// Child run `n`'s record rows, each id moved to the child's own range
+    /// so its items are answered under the ids the run waits on.
+    pub fn apply_child(&mut self, n: u32, rows: &[StepRow]) {
+        let Some(block) = n
+            .checked_sub(1)
+            .and_then(|k| self.children.get_mut(k as usize))
+        else {
+            return;
+        };
+        let offset = n.saturating_mul(CHILD_IDS);
+        for row in rows {
+            if let Some(row) = shifted(row, offset) {
+                block.apply(&row);
+            }
+        }
     }
 
     /// The run behind the block is over: how it ended when the record does
@@ -1426,6 +1478,28 @@ fn draw_item(
     actions.push(Did::Run(RunAction::Waited { key, waited }));
 }
 
+/// `row` with the id of each request and of its event moved by `offset`:
+/// a child run's row, as its parent's block keeps it.
+fn shifted(row: &StepRow, offset: u32) -> Option<StepRow> {
+    let mut value = serde_json::to_value(row).ok()?;
+    let shift = |tagged: &mut Value| {
+        if let Some(inner) = tagged.as_object_mut().and_then(|o| o.values_mut().next())
+            && let Some(id) = inner.get_mut("id")
+            && let Some(n) = id.as_u64()
+        {
+            *id = json!(n.saturating_add(u64::from(offset)));
+        }
+    };
+    if let Some(event) = value.get_mut("event") {
+        shift(event);
+    }
+    if let Some(requests) = value.get_mut("requests").and_then(Value::as_array_mut) {
+        for request in requests {
+            shift(request);
+        }
+    }
+    serde_json::from_value(value).ok()
+}
 #[cfg(test)]
 #[path = "run_blocks_tests.rs"]
 mod tests;
