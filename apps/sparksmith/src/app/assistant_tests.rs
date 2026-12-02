@@ -705,6 +705,7 @@ fn hosted_call(
                 grant,
                 turn: None,
                 entry: true,
+                dry_run: false,
             }),
         },
         true,

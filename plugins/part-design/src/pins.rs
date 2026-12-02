@@ -175,7 +175,7 @@ fn per(state: &State) -> u32 {
 }
 
 /// The rows the next chunk reads, 1-based and inclusive (`1 to 40`).
-pub fn span(state: &State) -> (u32, u32) {
+pub fn rows_span(state: &State) -> (u32, u32) {
     let from = state.chunk + 1;
     (from, (from + per(state) - 1).min(state.terminals.max(from)))
 }
@@ -194,7 +194,7 @@ pub fn measured(state: &mut State, answer_bytes: usize, edit_bytes: usize, rows:
 /// A chunk too large for the wire (`what`): asked again in halves, down
 /// to one row. A row that alone does not fit goes to the person with why.
 pub fn too_large(state: &mut State, what: &str) -> Vec<Request> {
-    let (from, to) = span(state);
+    let (from, to) = rows_span(state);
     let rows = to.saturating_sub(from) + 1;
     if rows > 1 {
         state.rows_per = (rows / 2).max(1);
@@ -251,6 +251,23 @@ struct EditPin<'a> {
     functions: Vec<EditFunction<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     default: Option<&'a str>,
+    /// The pin table's page, which every function of the row is read off:
+    /// the review holds each imported function to it.
+    source: Span,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Span {
+    page: u32,
+    table: &'static str,
+}
+
+fn span(state: &State) -> Span {
+    Span {
+        page: state.pages.pin_table,
+        table: "pin table",
+    }
 }
 
 #[derive(Serialize)]
@@ -570,7 +587,7 @@ pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
 pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), String> {
     let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The answer does not read as rows: {e}."))?;
-    let (from, to) = span(state);
+    let (from, to) = rows_span(state);
     if chunk.pins.is_empty() {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
     }
@@ -660,6 +677,7 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             },
             functions,
             default,
+            source: span(state),
         });
     }
     let rows = pins.len();
@@ -709,7 +727,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             &[],
         ),
         "pins" => {
-            let (from, to) = span(state);
+            let (from, to) = rows_span(state);
             Request::Model {
                 id,
                 prompt: "pin-table".into(),
@@ -925,7 +943,7 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
 /// A chunk was written: the next chunk, filled as the last one measured,
 /// or the count once every row is in.
 pub fn written(state: &mut State) -> Vec<Request> {
-    let (_, to) = span(state);
+    let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
     if state.chunk < state.terminals {
@@ -1405,6 +1423,7 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
                 },
                 default: (functions.len() > 1).then(|| functions[0].label),
                 functions,
+                source: span(state),
             }
         })
         .collect();

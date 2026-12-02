@@ -1017,6 +1017,11 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
         format!("It is not marked: {why}")
     };
     let summary = crate::pins::cut(format!("{} {said}", state.marking.summary));
+    // A part whose pins are applied goes on to be published.
+    if state.pins == "applied" {
+        state.made_summary = summary;
+        return crate::publish::start(state);
+    }
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)

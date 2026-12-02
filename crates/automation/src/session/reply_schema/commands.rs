@@ -158,6 +158,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             ],
             &[],
         ),
+        ReviewReport => cx.typed::<crate::review::ReviewReportReply>(),
         ReviewCheck => {
             let draft = object(
                 &[

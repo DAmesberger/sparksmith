@@ -252,6 +252,20 @@
     }
   },
   {
+    "id": "entry/assist.review_report",
+    "title": "Review report from a run's ledger",
+    "summary": "Build the review report of a plugin run from its ledger, for library.review_check.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "c7122b0bf7029f56",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/assist.step_result",
     "title": "Answer a workflow step",
     "summary": "Answer the workflow step you are working on; the answer is checked against the step's output.",

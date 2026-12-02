@@ -1,7 +1,7 @@
 //! The part-design plugin (`plugins/part-design`) on a real session with a
 //! scripted model: its committed module and its bundle as they are. The
 //! first steps of the flow: already made?, the pages, the package's code,
-//! the generator.
+//! the generator; then the pins, and publishing (`part_design/publish.rs`).
 use super::*;
 use crate::engine::{
     Bundle, End, Open, Person, PluginOutcome, PluginRun, Shown, Waited, run_plugin,
@@ -80,12 +80,12 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let first = self
+                let picked = self
                     .picks
                     .iter()
                     .find(|(id, _)| *id == decision.id)
-                    .map(|(_, value)| (*value).to_owned())
-                    .or_else(|| decision.candidates.first().map(|c| c.value.clone()));
+                    .map(|(_, value)| (*value).to_owned());
+                let first = picked.or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
                     "choose".into(),
@@ -143,6 +143,16 @@ fn datasheet(dir: &tempfile::TempDir, code: &str) -> Fallible<String> {
 
 /// [`datasheet`] with its pin table's heading row as `pin_table`.
 fn datasheet_with(dir: &tempfile::TempDir, code: &str, pin_table: &str) -> Fallible<String> {
+    datasheet_ordering(dir, code, pin_table, "EXR-6DBVR")
+}
+
+/// [`datasheet_with`] whose ordering table lists `orderable`.
+fn datasheet_ordering(
+    dir: &tempfile::TempDir,
+    code: &str,
+    pin_table: &str,
+    orderable: &str,
+) -> Fallible<String> {
     let path = dir.path().join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     std::fs::write(
@@ -156,7 +166,7 @@ fn datasheet_with(dir: &tempfile::TempDir, code: &str, pin_table: &str) -> Falli
                 "ALL DIMENSIONS IN MILLIMETRES ",
             ),
             &words(
-                &format!("ORDERING INFORMATION EXR-6DBVR {code} TAPE AND REEL"),
+                &format!("ORDERING INFORMATION {orderable} {code} TAPE AND REEL"),
                 "ORDERABLE PART NUMBERS ",
             ),
         ]),
@@ -199,7 +209,10 @@ fn run_as(
     replies: Vec<Value>,
     session: &mut Session,
 ) -> Fallible<Ran> {
-    let config = local_config(131_072)?;
+    // A plugin run reaches what the app's plugin-run profile allows, held
+    // to the plugin's own reach.
+    let mut config = local_config(131_072)?;
+    config.reach = crate::chat::ChatLibrary::locate()?.plugin_reach;
     // Every run that makes the package goes on to the pins: the model
     // reads them right, last, unless a test scripts them itself.
     let mut replies = replies;
@@ -230,7 +243,10 @@ fn run_as(
             log: Some(&keep.path().join(crate::engine::measure::LOG_FILE)),
         },
         &mut backend,
-        session,
+        &mut AsTheApp {
+            session: &mut *session,
+            unasked: config.reach.unasked.clone(),
+        },
         &mut person,
         &AtomicBool::new(false),
     )?;
@@ -349,9 +365,8 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    // The package is made; the pins are the flow's next steps, so the run
-    // ends partial.
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    // The package is made, its pins applied and the part published.
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(result["path"], "generator", "{result}");
     assert_eq!(result["generator"], "tabbed", "{result}");
     assert_eq!(result["preset"], "tabbed-sot-23-6", "{result}");
@@ -450,13 +465,23 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
     // The part is in the project's library, made in one undo step that
     // carries the run's name.
     let engine = session.engine();
-    assert_eq!(engine.project().library.components.len(), 1);
+    // One part: the generator's revision, then the one published with its
+    // pins.
+    let revisions: Vec<_> = engine
+        .project()
+        .library
+        .components
+        .iter()
+        .map(|c| (c.id, c.revision))
+        .collect();
+    assert_eq!(revisions.len(), 2, "{revisions:?}");
+    assert_eq!(revisions[0].0, revisions[1].0, "{revisions:?}");
     // The made part is drafted, and the pins were previewed onto its
     // component draft, so they can be applied there.
     let component = engine.project().library.components[0].id;
     assert!(
-        engine.drafts().get(component).is_some(),
-        "the made component is drafted"
+        engine.drafts().get(component).is_none(),
+        "the made component was drafted for its pins and is published since"
     );
     assert!(
         table
@@ -474,9 +499,11 @@ fn the_part_plugin_finds_the_pages_the_code_and_the_generator() -> Fallible {
         "the preview targets the component draft: {}",
         ran.record
     );
+    // Made in the run's named undo step; published in one of its own.
+    assert_eq!(ran.outcome.label, "Part design: Exemplar EXR-6DBVR");
     assert_eq!(
         engine.undo_step().and_then(|step| step.label),
-        Some("Part design: Exemplar EXR-6DBVR".into())
+        Some("Publish EXR-6DBVR".into())
     );
     Ok(())
 }
@@ -500,7 +527,7 @@ fn an_answer_the_datasheet_does_not_bear_out_goes_back_with_the_reason() -> Fall
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(result["generator"], "tabbed", "{result}");
     assert_eq!(ran.sent.len(), 5);
     assert!(
@@ -535,7 +562,7 @@ fn with_one_datasheet_the_pages_are_on_it_whatever_title_the_model_gives() -> Fa
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(result["pages"]["document"], "exr6.pdf", "{result}");
     assert_eq!(result["path"], "generator", "{result}");
     assert_eq!(
@@ -560,7 +587,7 @@ fn an_unnamed_code_on_a_known_shape_finds_its_generator_by_the_shape() -> Fallib
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(result["path"], "generator", "{result}");
     assert_eq!(result["generator"], "tabbed", "{result}");
     assert_eq!(result["lands"], "match", "{result}");
@@ -663,7 +690,7 @@ fn a_stated_value_the_page_does_not_print_goes_back_to_the_model() -> Fallible {
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(ran.sent.len(), 4, "{}", ran.record);
     assert!(
         ran.sent[3].contains("is not printed on page 2"),
@@ -672,7 +699,18 @@ fn a_stated_value_the_page_does_not_print_goes_back_to_the_model() -> Fallible {
     );
     // Nothing was made from the wrong reading, and nobody was asked.
     assert!(ran.person.items.is_empty(), "{}", ran.record);
-    assert_eq!(session.engine().project().library.components.len(), 1);
+    // One part: the generator's revision, then the one published with its
+    // pins.
+    let revisions: Vec<_> = session
+        .engine()
+        .project()
+        .library
+        .components
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(revisions.len(), 2, "{}", ran.record);
+    assert_eq!(revisions[0], revisions[1], "{}", ran.record);
     assert_eq!(result["lands"], "match", "{result}\n{}", ran.record);
     let made = ran
         .outcome
@@ -711,7 +749,7 @@ fn lands_that_are_not_what_the_drawing_states_go_back_and_the_part_is_made_again
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(ran.sent.len(), 4, "{}", ran.record);
     // The engine's words about what differs reached the model.
     assert!(
@@ -764,7 +802,7 @@ fn a_pitch_no_preset_of_that_code_has_leaves_no_generator() -> Fallible {
         &mut session,
     )?;
     let (outcome, told) = result(&again.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{told}\n{}", again.record);
+    assert_eq!(outcome, Outcome::Made, "{told}\n{}", again.record);
     assert_eq!(told["generator"], "tabbed", "{told}\n{}", again.record);
     assert!(
         again.sent[2].contains("The package as given does not read"),
@@ -812,7 +850,8 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         folders.push(to);
     }
     let bundle = bundle()?;
-    let config = local_config(131_072)?;
+    let mut config = local_config(131_072)?;
+    config.reach = crate::chat::ChatLibrary::locate()?.plugin_reach;
     let mut backend = openai(replies, &config);
     let out = work.path().join("runs");
     let scores = run_corpus(
@@ -987,7 +1026,7 @@ fn a_pad_size_the_made_lands_do_not_have_is_named_and_the_values_stay_unverified
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     // As many tries as the harness's policy gives, then the run goes on
     // with the difference named.
     assert_eq!(ran.sent.len(), 5, "{}", ran.record);
@@ -1039,7 +1078,7 @@ fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() 
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     // One item, in the bundle's layout, with the data its parts read.
     assert_eq!(ran.person.items.len(), 1, "{}", ran.record);
     let (layout, data) = &ran.person.items[0];
@@ -1137,7 +1176,7 @@ fn the_person_keeps_the_generated_lands_and_the_values_stay_unverified() -> Fall
         &mut session,
     )?;
     let (outcome, told) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{told}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{told}\n{}", ran.record);
     assert_eq!(told["lands"], "kept", "{told}\n{}", ran.record);
     assert_eq!(ran.sent.len(), 3, "{}", ran.record);
     let ledger = &ran.outcome.ledger;
@@ -1194,7 +1233,7 @@ fn pin_rows_that_miss_a_terminal_go_back_with_the_engine_s_words() -> Fallible {
         &mut session,
     )?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
     let told = &ran.pins_sent[1];
     assert!(told.contains("do not number the package"), "{told}");
@@ -1708,8 +1747,9 @@ fn the_person_settles_a_split_row_in_the_pins_item_and_the_pins_are_applied() ->
     let End::Ended(ended) = &ran.outcome.end else {
         return Err("the run did not end".into());
     };
+    // Applied to its draft (above), then published (step 3).
     assert!(
-        ended.summary.contains("applied to its draft"),
+        ended.summary.starts_with("Published as "),
         "{}",
         ended.summary
     );
@@ -1888,7 +1928,16 @@ fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() ->
     );
     // Made from the preset alone, then the pins as usual.
     assert!(ran.record.contains(r#"\"params\":{}"#), "{}", ran.record);
-    assert_eq!(session.engine().project().library.components.len(), 1);
+    let mut lineages: Vec<_> = session
+        .engine()
+        .project()
+        .library
+        .components
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    lineages.dedup();
+    assert_eq!(lineages.len(), 1, "one part, published with its pins");
     assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
@@ -1997,7 +2046,10 @@ fn the_person_gives_the_values_the_generator_refused_and_the_package_is_made() -
         .ok_or("no values decision")?;
     let answer = values.answer.as_ref().ok_or("unanswered")?;
     assert_eq!(answer.by, "person", "{}", ran.record);
-    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(
+        session.engine().project().library.latest_components().len(),
+        1
+    );
     assert_eq!(result["pins"], "applied", "{result}");
     Ok(())
 }
@@ -2282,3 +2334,71 @@ fn a_row_too_large_alone_goes_to_the_person() -> Fallible {
 
 #[path = "part_design_marking.rs"]
 mod marking;
+mod publish;
+
+/// The app's gate on a run's call: what the reach profile runs unasked
+/// (publishing into the open project) is allowed; anything else would wait
+/// for the person's card in the chat, which no test shows.
+struct Unasked(Vec<String>);
+
+impl sparksmith_automation::front::Asker for Unasked {
+    fn ask(
+        &mut self,
+        question: &sparksmith_automation::Question,
+    ) -> sparksmith_automation::front::Answer {
+        let unasked = question
+            .command
+            .split(", ")
+            .all(|entry| self.0.iter().any(|u| u == entry));
+        if unasked {
+            sparksmith_automation::front::Answer::Allow
+        } else {
+            sparksmith_automation::front::Answer::Unavailable
+        }
+    }
+}
+
+/// A session as the window's desk for a plugin run.
+struct AsTheApp<'a> {
+    session: &'a mut Session,
+    unasked: Vec<String>,
+}
+
+impl crate::desk::Desk for AsTheApp<'_> {
+    fn verb(
+        &mut self,
+        grant: &sparksmith_automation::Grant,
+        turn: Option<&str>,
+        verb: &str,
+        input: Value,
+    ) -> crate::desk::Called {
+        let mut asker = Unasked(self.unasked.clone());
+        crate::desk::verb_on(self.session, grant, turn, None, &mut asker, verb, input)
+    }
+
+    fn call(
+        &mut self,
+        grant: &sparksmith_automation::Grant,
+        turn: Option<&str>,
+        entry: &str,
+        params: Value,
+    ) -> Value {
+        let mut asker = Unasked(self.unasked.clone());
+        crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params)
+    }
+
+    fn rehearse(
+        &mut self,
+        grant: &sparksmith_automation::Grant,
+        turn: Option<&str>,
+        entry: &str,
+        params: Value,
+    ) -> Value {
+        let mut asker = Unasked(self.unasked.clone());
+        crate::desk::rehearse_on(self.session, grant, turn, None, &mut asker, entry, params)
+    }
+
+    fn session(&mut self, work: crate::desk::Work) {
+        work(self.session);
+    }
+}

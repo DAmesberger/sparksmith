@@ -66,11 +66,21 @@ fn marking_run(person: Chooser, answers: Vec<Value>) -> Fallible<(Ran, Session)>
     Ok((ran, session))
 }
 
-/// The made component draft's marking template, if it has one.
+/// The made component's marking template, if it has one: its draft's, or
+/// once the part is published, its latest revision's.
 fn drafted_template(session: &Session) -> Option<String> {
     let engine = session.engine();
-    let component = engine.project().library.components.first()?.id;
-    match &engine.drafts().get(component)?.definition {
+    let library = &engine.project().library;
+    let component = library.components.first()?.id;
+    let drafted = engine.drafts().get(component).map(|d| d.definition.clone());
+    let latest = || {
+        library
+            .latest_components()
+            .into_iter()
+            .find(|p| p.id == component)
+            .map(|p| Definition::Component(p.definition.clone()))
+    };
+    match drafted.or_else(latest)? {
         Definition::Component(c) => c.marking.as_ref().and_then(|m| {
             m.items.iter().find_map(|item| match item {
                 MarkingItem::Text { template, .. } => Some(template.0.clone()),
@@ -87,7 +97,8 @@ const TEMPLATE: &str = "{mpn}\nX6 {var:date}";
 fn the_marking_page_found_by_its_heading_is_read_and_put_on_the_model() -> Fallible {
     let (ran, session) = marking_run(Chooser::default(), vec![lines("m1", "X6")])?;
     let (outcome, result) = result(&ran.outcome)?;
-    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    // Marked, the part goes on to be published.
+    assert_eq!(outcome, Outcome::Made, "{result}\n{}", ran.record);
     assert_eq!(result["marking"], "marked", "{result}\n{}", ran.record);
     // The heading named the page: one model request, for the lines, with
     // the marking page's text.
@@ -111,16 +122,24 @@ fn the_marking_page_found_by_its_heading_is_read_and_put_on_the_model() -> Falli
     // On the made part's component draft: the part number and the date
     // filled in per placed part.
     assert_eq!(drafted_template(&session).as_deref(), Some(TEMPLATE));
+    // Then published: the run's line says so first; the marking as read
+    // stays in the ledger (the line is cut to its bound).
     match &ran.outcome.end {
         End::Ended(ended) => assert!(
-            ended
-                .summary
-                .contains("Its marking reads EXR-6DBVR / X6 YYWW (page 4"),
+            ended.summary.starts_with("Published as EXR-6DBVR"),
             "{}",
             ended.summary
         ),
         other => return Err(format!("{other:?}").into()),
     }
+    let read = ran
+        .outcome
+        .ledger
+        .get("marking/text")
+        .and_then(|d| d.answer.as_ref())
+        .map(|a| a.value.clone())
+        .unwrap_or_default();
+    assert!(read.contains("X6"), "{read}");
     Ok(())
 }
 

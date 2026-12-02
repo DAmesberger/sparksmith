@@ -50,6 +50,8 @@ pub struct RunCall {
     pub grant: Grant,
     pub turn: Option<String>,
     pub entry: bool,
+    /// An entry rehearsed on a fork, with nothing kept (`dry_run`).
+    pub dry_run: bool,
 }
 
 /// What the turn's thread tells the window.
@@ -225,6 +227,7 @@ impl Desk for WindowDesk<'_> {
             grant: grant.clone(),
             turn: turn.map(str::to_owned),
             entry: false,
+            dry_run: false,
         };
         self.ask(run, verb, input)
     }
@@ -234,6 +237,17 @@ impl Desk for WindowDesk<'_> {
             grant: grant.clone(),
             turn: turn.map(str::to_owned),
             entry: true,
+            dry_run: false,
+        };
+        self.ask(run, entry, params).envelope
+    }
+
+    fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        let run = RunCall {
+            grant: grant.clone(),
+            turn: turn.map(str::to_owned),
+            entry: true,
+            dry_run: true,
         };
         self.ask(run, entry, params).envelope
     }

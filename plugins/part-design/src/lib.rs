@@ -26,8 +26,9 @@
 //!    to the model with the values that differ, and the part is made again
 //!    in place; one that stays is recorded, unverified, with its words.
 //!
-//! The pins, their functions and modes, the rule script and the marking
-//! are the flow's next steps.
+//! Then the pins and their functions (`pins.rs`), and, once they are
+//! applied, the checks, the review and publishing (`publish.rs`). The pin
+//! modes, the rule script and the marking are the flow's next steps.
 //!
 //! The module is one pure function ([`step`]). Every effect is the
 //! host's; the state keeps what is open and a few values, the ledger and
@@ -38,6 +39,7 @@ extern crate alloc;
 
 mod marking;
 mod pins;
+mod publish;
 mod values;
 
 use alloc::collections::BTreeMap;
@@ -204,6 +206,12 @@ pub enum Phase {
     PinFix,
     PinApply,
     Marking,
+    PartNumber,
+    Manufacturer,
+    PartDraft,
+    Checks,
+    Review,
+    Publish,
     Done,
     Cancelled,
     Failed,
@@ -395,6 +403,32 @@ pub struct State {
     /// The marking step's own state.
     #[serde(default)]
     pub marking: marking::Marking,
+    /// The handle of the title and ordering pages' text, which the part
+    /// number and the manufacturer are read off.
+    #[serde(default)]
+    pub name_text: String,
+    /// The decision on the card that is open, while it is.
+    #[serde(default)]
+    pub asking: Option<Decision>,
+    /// The part number and the manufacturer, as the person confirmed them.
+    #[serde(default)]
+    pub mpn: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    /// The Part's draft, the drafts it is published with and those of
+    /// them that cannot publish.
+    #[serde(default)]
+    pub part_draft: u64,
+    #[serde(default)]
+    pub publish_with: Vec<u64>,
+    #[serde(default)]
+    pub blocked: Vec<u64>,
+    /// What one publish makes: each lineage with the revision it gets.
+    #[serde(default)]
+    pub publishing: String,
+    /// The handle of the review report the host built from the ledger.
+    #[serde(default)]
+    pub report: String,
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -704,6 +738,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
             want: vec!["/params".into()],
         },
         "values-edit" => values::item(state, entry.id),
+        what if what.starts_with("pub-") => {
+            publish::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         "values-ask" => Request::Decide {
             id: entry.id,
             decision: values_decision(state, None, Status::Person),
@@ -800,11 +837,16 @@ fn decision(id: &str, kind: &str, question: String, answer: Answer, status: Stat
 /// Whether `number` stands in `text` as a word of its own, whatever the
 /// case: `TPS22990DMLR` in `Texas Instruments TPS22990DMLR`.
 fn names(text: &str, number: &str) -> bool {
-    let number = number.trim();
-    !number.is_empty()
-        && text
-            .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
-            .any(|word| word.eq_ignore_ascii_case(number))
+    let split = |text: &str| -> Vec<String> {
+        text.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    // A part number may have spaces of its own (`NWX 7731A`): its words
+    // stand in the text one after another.
+    let (words, number) = (split(text), split(number));
+    !number.is_empty() && words.windows(number.len()).any(|w| w == number.as_slice())
 }
 
 /// Whether `code` is written in `text`, whatever the case and the white
@@ -1376,6 +1418,15 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         .is_some_and(|policy| policy.unverified == "ask"),
                 )
                 .with_artwork(artwork),
+                name_text: String::new(),
+                asking: None,
+                mpn: String::new(),
+                manufacturer: String::new(),
+                part_draft: 0,
+                publish_with: Vec::new(),
+                blocked: Vec::new(),
+                publishing: String::new(),
+                report: String::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -1434,6 +1485,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             let requests = match (entry.what.as_str(), refusal) {
                 (what, refusal) if what.starts_with("mark-") => {
                     marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
+                }
+                (what, refusal) if what.starts_with("pub-") => {
+                    publish::replied(&mut state, what, handle, &view, refusal.as_ref())
                 }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
@@ -1584,6 +1638,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         refusal.message
                     )),
                 ),
+                // The pins are applied: on to step 3. (The stage chain,
+                // `next`, takes this line when the modes and rules arrive.)
+                // The pins applied: the marking, then the publish (P6).
                 ("pin-apply", None) => pins::finish(&mut state, "applied", ""),
                 ("pin-apply", Some(refusal)) => pins::finish(
                     &mut state,
@@ -1955,7 +2012,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         } else {
                             Status::Unverified
                         };
-                        let settled = decision(
+                        let mut settled = decision(
                             "package/code",
                             KIND_CODE,
                             format!("Which package has {}?", state.part),
@@ -1984,6 +2041,18 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             ),
                             status,
                         );
+                        // Its page, for the review: the drawing it was read off.
+                        settled.candidates = vec![Candidate {
+                            value: state.code.clone(),
+                            title: state.code.clone(),
+                            evidence: vec![Evidence {
+                                source: Source::Document,
+                                reference: state.pages.document.clone(),
+                                page: state.pages.drawing,
+                                location: "package drawing".into(),
+                                quote: state.code.clone(),
+                            }],
+                        }];
                         let mut requests = vec![Request::Record {
                             decisions: vec![settled],
                         }];
@@ -2372,6 +2441,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
             let entry = state.open.remove(at);
             if entry.what == "mark-check" {
                 let requests = marking::answered(&mut state, &action);
+                return Ok((state, requests));
+            }
+            if entry.what.starts_with("pub-") {
+                let requests = publish::answered(&mut state, &entry.what, &values);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what == "values-ask" {
