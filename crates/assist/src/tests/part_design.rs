@@ -1437,7 +1437,9 @@ fn a_direction_against_the_printed_type_goes_back_with_the_type() -> Fallible {
     assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
     let told = &ran.pins_sent[1];
     assert!(
-        told.contains("Pin 3 (EN) is printed as type I, which allows input or power_input or passive"),
+        told.contains(
+            "Pin 3 (EN) is printed as type I, which allows input or power_input or passive"
+        ),
         "{told}"
     );
     assert_eq!(result["pins"], "applied", "{result}");
@@ -1582,7 +1584,9 @@ const LDO_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN I 2 GND P 3 EN I 4 N
 /// settled by the map, with no second pin-table request.
 #[test]
 fn a_supply_pin_printed_i_is_a_power_input() -> Fallible {
-    let ldo = pins_with("p1", |rows| rows[0] = row("1", "IN", "I", Some("power_input")));
+    let ldo = pins_with("p1", |rows| {
+        rows[0] = row("1", "IN", "I", Some("power_input"))
+    });
     let ran = pins_run_on(LDO_TABLE, vec![ldo])?;
     let (_, result) = result(&ran.outcome)?;
     assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
