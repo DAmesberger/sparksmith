@@ -14,6 +14,7 @@ mod licences;
 mod no_builtin_data;
 mod package;
 mod raw_keys;
+mod test_frames;
 mod ui_containers;
 mod ui_forms;
 mod windows_check;
@@ -152,6 +153,7 @@ fn run() -> Result<()> {
             ui_containers::check()?;
             ui_forms::check()?;
             raw_keys::check()?;
+            test_frames::check()?;
             cargo(&[
                 "clippy",
                 "--locked",
@@ -201,9 +203,10 @@ fn run() -> Result<()> {
         "ui-containers" => ui_containers::check(),
         "ui-forms" => ui_forms::check(),
         "raw-keys" => raw_keys::check(),
+        "test-frames" => test_frames::check(),
         _ => Err(
             "usage: cargo xtask agent-bench ARGS | package [--out DIR] | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
-             | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | generators build [--ship] | check | reproduce | measure \
+             | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
              | surface --check | --update | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
                 .into(),
         ),

@@ -435,7 +435,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 600.0))),
             ..Default::default()
         };
-        ctx.run_ui(input, add).textures_delta.clear();
+        crate::test_frame::run(ctx, input, add);
     }
 
     fn inspector(subject: &str, footer: bool, issues: Option<IssueSlot>) -> Inspector {

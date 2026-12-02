@@ -1021,10 +1021,9 @@ mod tests {
         assert_eq!(editor.subject(), kit::card::Subject::Dialog);
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
-        let mut output = ctx.run_ui(Default::default(), |ui| {
+        crate::test_frame::run(&ctx, Default::default(), |ui| {
             let _ = editor.subject_slot(ui, &engine);
         });
-        output.textures_delta.clear();
         assert!(editor.net_classes_open());
         assert_eq!(
             editor.net_classes.as_ref().and_then(|c| c.selected),
@@ -1057,10 +1056,9 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let output = crate::test_frame::run(&ctx, input, |ui| {
             let _ = editor.subject_slot(ui, &engine);
         });
-        output.textures_delta.clear();
         let mut shown = Vec::new();
         for clipped in &output.shapes {
             texts(&clipped.shape, &mut shown);
@@ -1096,10 +1094,9 @@ mod tests {
             )),
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let output = crate::test_frame::run(&ctx, input, |ui| {
             let _ = editor.subject_slot(ui, &engine);
         });
-        output.textures_delta.clear();
         let mut painted = Vec::new();
         for clipped in &output.shapes {
             texts(&clipped.shape, &mut painted);

@@ -392,7 +392,8 @@ fn canvas_frame(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -402,7 +403,6 @@ fn canvas_frame(
             editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     texts(&output)
 }
 
@@ -412,7 +412,8 @@ fn inspector_frame(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
 ) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
             events,
@@ -422,7 +423,6 @@ fn inspector_frame(
             editor.inspector(ui, engine);
         },
     );
-    output.textures_delta.clear();
     texts(&output)
 }
 
@@ -434,7 +434,8 @@ fn open_section(
     caption: &str,
 ) -> Result<(), String> {
     let frame = |editor: &mut PartEditor, events: Vec<egui::Event>| {
-        let mut output = ctx.run_ui(
+        crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
                 events,
@@ -443,9 +444,7 @@ fn open_section(
             |ui| {
                 editor.inspector(ui, engine);
             },
-        );
-        output.textures_delta.clear();
-        output
+        )
     };
     fn find(shape: &egui::Shape, caption: &str) -> Option<Pos2> {
         match shape {
@@ -945,7 +944,8 @@ fn inspector_text_at(
             _ => None,
         }
     }
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 4000.0))),
             ..Default::default()
@@ -954,7 +954,6 @@ fn inspector_text_at(
             editor.inspector(ui, engine);
         },
     );
-    output.textures_delta.clear();
     output
         .shapes
         .iter()

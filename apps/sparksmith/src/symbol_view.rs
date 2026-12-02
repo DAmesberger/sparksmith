@@ -449,10 +449,8 @@ mod tests {
         }
         assert!(fonts::system_fonts_ready(), "the search finished");
         fonts::setup_fonts_without_waiting(&ctx, "en");
-        ctx.run_ui(Default::default(), |_| {})
-            .textures_delta
-            .clear();
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_frame::run(&ctx, Default::default(), |_| {});
+        crate::test_frame::run(&ctx, Default::default(), |ui| {
             for (text, size) in [("基板テスト", 40.0), ("Resistor", 40.0)] {
                 let galley = ui.painter().layout_no_wrap(
                     text.to_owned(),
@@ -466,9 +464,7 @@ mod tests {
                 );
                 assert_eq!(lowered > 0.0, text != "Resistor", "{text}: {lowered}");
             }
-        })
-        .textures_delta
-        .clear();
+        });
     }
 
     #[test]
@@ -547,10 +543,9 @@ mod tests {
             )?;
             assert_eq!(placed.pins.len(), count, "{kind:?}");
             assert!(!placed.texts.is_empty(), "{kind:?} texts");
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 paint(ui.painter(), view, &placed, ink);
             });
-            output.textures_delta.clear();
             let painted = output.shapes.len();
             assert!(
                 painted >= placed.shapes.len() + placed.pins.len(),
@@ -598,7 +593,7 @@ mod tests {
         let mut times = Vec::new();
         for _ in 0..3 {
             let start = std::time::Instant::now();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 // Sixteen occurrences of one symbol share one cached ring.
                 for _ in 0..16 {
                     paint_shape(
@@ -612,7 +607,6 @@ mod tests {
                 rings.push(flat(ui.ctx(), &shape, view.scale));
             });
             times.push(start.elapsed());
-            output.textures_delta.clear();
         }
         let first = &rings[0];
         assert!(first.points.len() > sparksmith_core::library::graphics::MAX_SHAPE_POINTS);
@@ -622,10 +616,9 @@ mod tests {
         // Another zoom step flattens again; the old one is dropped once a
         // frame passes without it.
         let mut zoomed = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             zoomed = Some(flat(ui.ctx(), &shape, view.scale * 4.0));
         });
-        output.textures_delta.clear();
         assert!(zoomed.is_some_and(|z| !Arc::ptr_eq(first, &z)));
         eprintln!(
             "comb of {} flattened points, 16 copies: cold frame {:?}, warm frames {:?} and {:?}",

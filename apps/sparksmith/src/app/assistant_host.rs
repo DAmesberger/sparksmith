@@ -744,9 +744,26 @@ impl App {
         let _ = self.generators.take_met();
         let (mut window, engine, assistant) = self.window_for_assistant(busy);
         let entry = request.run.as_ref().is_some_and(|run| run.entry);
+        let rehearsed = request.run.as_ref().is_some_and(|run| run.dry_run);
         let (reply, changes) = assistant.session.lend_file(engine, &host, |session| {
             let input = request.input.clone();
-            if entry {
+            if entry && rehearsed {
+                let before = session.engine().revision();
+                let envelope = desk::rehearse_on(
+                    session,
+                    &grant,
+                    turn.as_deref(),
+                    Some(&mut window),
+                    &mut asker,
+                    &request.verb,
+                    input,
+                );
+                Called {
+                    envelope,
+                    before,
+                    after: session.engine().revision(),
+                }
+            } else if entry {
                 let before = session.engine().revision();
                 let envelope = desk::call_on(
                     session,

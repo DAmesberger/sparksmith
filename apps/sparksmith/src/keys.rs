@@ -232,17 +232,13 @@ mod tests {
         registry.rebind("route.width-next", Some(Chord::key(K::Q)))?;
         publish(&ctx, &Arc::new(registry));
         let mut seen = (false, false, false);
-        ctx.run_ui(press(K::W, egui::Modifiers::NONE), |ui| {
+        crate::test_frame::run(&ctx, press(K::W, egui::Modifiers::NONE), |ui| {
             seen.0 = pressed(ui.ctx(), "route.width-next");
-        })
-        .textures_delta
-        .clear();
-        ctx.run_ui(press(K::Q, egui::Modifiers::NONE), |ui| {
+        });
+        crate::test_frame::run(&ctx, press(K::Q, egui::Modifiers::NONE), |ui| {
             seen.1 = pressed(ui.ctx(), "route.width-next");
             seen.2 = pressed(ui.ctx(), "route.width-next");
-        })
-        .textures_delta
-        .clear();
+        });
         assert_eq!(seen, (false, true, false), "W is free; Q taken once");
         assert_eq!(
             shown(&ctx, "route.width-next").as_deref(),
@@ -256,14 +252,12 @@ mod tests {
     fn modifiers_must_match() {
         let ctx = egui::Context::default();
         let mut seen = (true, false);
-        ctx.run_ui(press(K::W, egui::Modifiers::SHIFT), |ui| {
+        crate::test_frame::run(&ctx, press(K::W, egui::Modifiers::SHIFT), |ui| {
             seen = (
                 pressed(ui.ctx(), "route.width-next"),
                 pressed(ui.ctx(), "route.width-previous"),
             );
-        })
-        .textures_delta
-        .clear();
+        });
         assert_eq!(seen, (false, true));
     }
 }

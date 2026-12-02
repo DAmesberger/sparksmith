@@ -1,0 +1,297 @@
+[
+  {
+    "step": "find-pages",
+    "result": {
+      "document": "exr6.pdf",
+      "pin_table": 1,
+      "drawing": 2,
+      "ordering": 3,
+      "function_tables": [
+        {
+          "page": 4
+        },
+        {
+          "page": 5
+        }
+      ]
+    }
+  },
+  {
+    "step": "package",
+    "result": {
+      "code": "SOT-23-6",
+      "terminals": 6,
+      "pitch": "0.95mm"
+    }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 0.95
+        }
+      }
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "peripherals": [],
+      "pins": [
+        {
+          "number": "1",
+          "name": "VDD",
+          "type": "P",
+          "functions": [
+            {
+              "label": "VDD",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "IO0",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO0",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "SPI2_CK",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 4
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "IO1",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO1",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "SPI2_D",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 4
+            }
+          ]
+        },
+        {
+          "number": "5",
+          "name": "IO2",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO2",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "LP_GPIO2",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 5
+            },
+            {
+              "label": "LP_I2C_SCL",
+              "direction": "input",
+              "type": "I1/O/T",
+              "page": 5
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "IO3",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO3",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "LP_GPIO3",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 5
+            },
+            {
+              "label": "LP_I2C_SDA",
+              "direction": "input",
+              "type": "I1/O/T",
+              "page": 5
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "peripherals": [],
+      "pins": [
+        {
+          "number": "1",
+          "name": "VDD",
+          "type": "P",
+          "functions": [
+            {
+              "label": "VDD",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "IO0",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO0",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "SPI2_CK",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 4
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "IO1",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO1",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "SPI2_D",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 4
+            }
+          ]
+        },
+        {
+          "number": "5",
+          "name": "IO2",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO2",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "LP_GPIO2",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 5
+            },
+            {
+              "label": "LP_I2C_SCL",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 5
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "IO3",
+          "type": "I/O/T",
+          "functions": [
+            {
+              "label": "GPIO3",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 4
+            },
+            {
+              "label": "LP_GPIO3",
+              "direction": "bidirectional",
+              "type": "I/O/T",
+              "page": 5
+            },
+            {
+              "label": "LP_I2C_SDA",
+              "direction": "bidirectional",
+              "type": "I1/O/T",
+              "page": 5
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "step": "marking-page",
+    "result": {
+      "document": "exr6.pdf",
+      "page": 3
+    }
+  },
+  {
+    "step": "marking",
+    "result": {
+      "lines": [
+        {
+          "parts": [
+            {
+              "text": "EX6",
+              "kind": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

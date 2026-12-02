@@ -1209,7 +1209,8 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, engine: &Engine, events: Vec<egui::Event>) -> Vec<String> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1231,7 +1232,6 @@ mod tests {
                 });
             },
         );
-        output.textures_delta.clear();
         labels(&output)
     }
 
@@ -1312,10 +1312,9 @@ mod tests {
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let mut pick = None;
-        let mut output = ctx.run_ui(Default::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, Default::default(), |ui| {
             kit::form(ui, |ui| pick = show_sources(ui, &sources));
         });
-        output.textures_delta.clear();
         let shown = labels(&output);
         for text in [
             "Library sources",
@@ -1382,7 +1381,8 @@ mod tests {
         let mut menu = State::default();
         let run = |events: Vec<egui::Event>, menu: &mut State<MenuTarget>| {
             let mut pick = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1397,7 +1397,6 @@ mod tests {
                     });
                 },
             );
-            output.textures_delta.clear();
             (crate::kit::text::tests::painted(&output), pick)
         };
         let (painted, _) = run(vec![], &mut menu);
@@ -1564,7 +1563,8 @@ mod tests {
         let mut time = 0.0;
         let mut row = |events: Vec<egui::Event>, picks: &mut Vec<Option<Pick>>| {
             time += 0.05;
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -1587,7 +1587,6 @@ mod tests {
                     picks.push(component_pick(&response, id));
                 },
             );
-            output.textures_delta.clear();
         };
         let button = |pressed| egui::Event::PointerButton {
             pos: at,

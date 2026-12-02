@@ -534,7 +534,8 @@ fn canvas(
 ) -> (egui::FullOutput, Option<Operation>, egui::Rect) {
     let mut out = None;
     let mut rect = egui::Rect::NOTHING;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, SCREEN)),
             events,
@@ -545,7 +546,6 @@ fn canvas(
             out = editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     (output, out, rect)
 }
 
@@ -556,7 +556,8 @@ fn slot(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut out = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -570,7 +571,6 @@ fn slot(
             let _ = refusal::take_mark(ui.ctx());
         },
     );
-    output.textures_delta.clear();
     (output, out)
 }
 
@@ -944,7 +944,8 @@ fn the_shape_mode_leaves_command_s_for_the_dispatcher() -> Fallible {
     };
     let mut left = None;
     for (round, events) in [vec![], vec![save]].into_iter().enumerate() {
-        let mut output = ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -978,7 +979,6 @@ fn the_shape_mode_leaves_command_s_for_the_dispatcher() -> Fallible {
                 left = Some((typing, kept));
             },
         );
-        output.textures_delta.clear();
     }
     assert_eq!(left, Some((true, true)), "(typing, ⌘S still there)");
     Ok(())

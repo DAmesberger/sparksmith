@@ -260,8 +260,14 @@ impl Drive<'_> {
                 want,
                 dry_run,
             } => {
+                // The ledger is copied out only for a call that names it.
+                let ledger = if params.contains(LEDGER) {
+                    self.run.ledger.value()
+                } else {
+                    Value::Null
+                };
                 let called = match view::parse(&params, limits::TEXT_BYTES)
-                    .and_then(|params| self.run.blobs.resolve(&params))
+                    .and_then(|params| self.run.blobs.resolve(&params, &ledger))
                 {
                     Ok(params) => self.host.call(&entry, params, dry_run),
                     Err(why) => Called {
@@ -370,7 +376,7 @@ impl Drive<'_> {
                 // What the run holds is named by handle in the data, as in a
                 // call's parameters: the host puts it in.
                 let data = view::parse(&data, limits::TEXT_BYTES)?;
-                let data = self.run.blobs.resolve(&data)?;
+                let data = self.run.blobs.resolve(&data, &Value::Null)?;
                 self.host.show(&Shown::Item {
                     id,
                     layout: &layout,

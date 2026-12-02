@@ -228,7 +228,7 @@ mod tool_width_tests {
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let variant = |id, label| Tool::new(id, "line", label);
         let mut widths = (0.0, 0.0, 0.0);
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_frame::run(&ctx, Default::default(), |ui| {
             let long = "Hierarchical sheet label";
             let named = Tool::family(
                 Tool::new("label", "line", "Label"),
@@ -243,9 +243,7 @@ mod tool_width_tests {
                 tool_width(ui, &shown),
                 tool_width(ui, &Tool::new("plain", "line", long)),
             );
-        })
-        .textures_delta
-        .clear();
+        });
         let (named, shown, plain) = widths;
         assert_eq!(
             named, BUTTON_MIN_WIDTH,

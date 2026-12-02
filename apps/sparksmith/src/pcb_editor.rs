@@ -4578,7 +4578,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Option<Operation>) {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -4598,8 +4599,6 @@ mod tests {
                 });
             },
         );
-        // No renderer in tests: drop font-atlas uploads instead of applying them.
-        output.textures_delta.clear();
         (output, command)
     }
 
@@ -5183,7 +5182,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Option<Operation>) {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -5196,7 +5196,6 @@ mod tests {
                 command = editor.canvas(ui, engine);
             },
         );
-        output.textures_delta.clear();
         (output, command)
     }
 
@@ -5787,13 +5786,11 @@ mod tests {
         assert_eq!(engine.project(), &before);
         // The app hands it back during the frame that applied it.
         let mut refused = Some(refusal::Refused { origin, error });
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             if let Some(refused) = refused.take() {
                 refusal::hand_back(ui.ctx(), refused, false);
             }
-        })
-        .textures_delta
-        .clear();
+        });
         let (output, again) = frame(&mut editor, &engine, &ctx, vec![]);
         assert!(again.is_none(), "a refused value is not resent");
         let shown = texts(&output);
@@ -6252,16 +6249,15 @@ mod tests {
         fonts::setup_bundled_fonts(&ctx);
         let mut editor = PcbEditor::default();
         let run = |editor: &mut PcbEditor, events| {
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0))),
                     events,
                     ..Default::default()
                 },
                 |ui| editor.view_menu(ui),
-            );
-            output.textures_delta.clear();
-            output
+            )
         };
         let output = run(&mut editor, vec![]);
         let at = output

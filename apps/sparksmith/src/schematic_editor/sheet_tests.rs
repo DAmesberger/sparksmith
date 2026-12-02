@@ -18,7 +18,8 @@ fn canvas_frame(
     events: Vec<egui::Event>,
 ) -> (Vec<egui::Shape>, Option<Operation>) {
     let mut operation = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -30,7 +31,6 @@ fn canvas_frame(
             });
         },
     );
-    output.textures_delta.clear();
     let mut shapes = Vec::new();
     fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
         match shape {
@@ -454,7 +454,8 @@ fn card_click(
 ) -> Result<Option<Operation>, Box<dyn std::error::Error>> {
     let frame = |editor: &mut SchematicEditor, events| {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 1400.0))),
                 events,
@@ -462,7 +463,6 @@ fn card_click(
             },
             |ui| command = kit::form(ui, |ui| editor.inspector(ui, engine)),
         );
-        output.textures_delta.clear();
         (output, command)
     };
     fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {

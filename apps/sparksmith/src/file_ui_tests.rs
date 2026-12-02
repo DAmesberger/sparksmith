@@ -67,12 +67,11 @@ impl Harness {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let output = crate::test_frame::run(ctx, input, |ui| {
             effects.extend(files.tick(ui.ctx()));
             files.observe(engine, *now);
             files.dialogs(ui.ctx());
         });
-        output.textures_delta.clear();
         let mut painted = Vec::new();
         for shape in &output.shapes {
             texts(&shape.shape, &mut painted);

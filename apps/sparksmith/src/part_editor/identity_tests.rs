@@ -11,7 +11,8 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 /// Texts one 900 × 600 canvas frame drew, the identity bar first.
 fn frame(editor: &mut PartEditor, engine: &Engine, ctx: &egui::Context) -> Vec<String> {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),
             ..Default::default()
@@ -21,7 +22,6 @@ fn frame(editor: &mut PartEditor, engine: &Engine, ctx: &egui::Context) -> Vec<S
             editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
@@ -140,11 +140,10 @@ fn the_revision_row_agrees_with_the_bar_after_publish() -> TestResult {
     engine.apply(engine.revision(), publish)?;
     editor.commit(&ctx, &engine);
     let revision_row = |editor: &mut PartEditor, engine: &Engine| {
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let unpublished = editor.unpublished(engine);
             editor.definition_section(ui, engine, unpublished);
         });
-        output.textures_delta.clear();
         output
             .shapes
             .iter()
@@ -405,7 +404,8 @@ fn the_open_page_finds_presets_and_opens_the_form() -> TestResult {
 
     let run = |editor: &mut PartEditor, engine: &Engine, events: Vec<egui::Event>| {
         let mut sent = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
                 events,
@@ -413,7 +413,6 @@ fn the_open_page_finds_presets_and_opens_the_form() -> TestResult {
             },
             |ui| sent = editor.canvas(ui, engine),
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((
@@ -569,7 +568,8 @@ fn the_open_page_lists_each_component_once() -> TestResult {
     let mut editor = PartEditor::default();
     editor.show_start();
     frame(&mut editor, &engine, &ctx);
-    ctx.run_ui(
+    crate::test_frame::run(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 600.0))),
             events: vec![egui::Event::Text("APT1608".to_owned())],
@@ -579,9 +579,7 @@ fn the_open_page_lists_each_component_once() -> TestResult {
             editor.identity_strip(ui, &engine);
             editor.canvas(ui, &engine);
         },
-    )
-    .textures_delta
-    .clear();
+    );
     let shown = frame(&mut editor, &engine, &ctx);
     let rows = shown.iter().filter(|t| *t == "APT1608SGC").count();
     assert_eq!(rows, 1, "{shown:?}");
@@ -602,7 +600,8 @@ fn the_open_page_bounds_results_as_the_cards_do() -> TestResult {
     let mut editor = PartEditor::default();
     editor.show_start();
     let run = |editor: &mut PartEditor, events: Vec<egui::Event>| {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1400.0, 900.0))),
                 events,
@@ -612,7 +611,6 @@ fn the_open_page_bounds_results_as_the_cards_do() -> TestResult {
                 editor.canvas(ui, &engine);
             },
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((

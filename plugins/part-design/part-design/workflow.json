@@ -13,9 +13,9 @@
     {"module": "project", "major": 11, "minor": 0},
     {"module": "library", "major": 6, "minor": 1},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 2, "minor": 0}
+    {"module": "assist", "major": 2, "minor": 1}
   ],
-  "reach": {"project": "read", "library": "edit", "generators": "edit", "assist": "read"},
+  "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
     "datasheets": {
       "type": "files",
@@ -29,11 +29,26 @@
       "title": "Part name",
       "help": "The manufacturer and the complete part number, e.g. Texas Instruments TPS22990DMLR",
       "max": 64
+    },
+    "artwork": {
+      "type": "files",
+      "title": "Marking artwork",
+      "help": "Your own SVG for the marking, in place of the datasheet's text. Never a logo you have no right to.",
+      "optional": true,
+      "accept": ["image/svg+xml"],
+      "max": 1
+    },
+    "artwork_licence": {
+      "type": "text",
+      "title": "Artwork licence",
+      "help": "The artwork's licence: an SPDX id or your own terms",
+      "optional": true,
+      "max": 256
     }
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "5aa70a10382266f88e807239cedf554471d59a65c0d9f6a593952e8b73fe38d8"
+    "sha256": "fcdea4567410d1f1ca5cce24cb107f42e3db67f8c0254f2014586f93e6676eae"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -43,7 +58,11 @@
     {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing"]},
     {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
-    {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]}
+    {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},
+    {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
+    {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
+    {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
+    {"kind": "part.publish", "title": "Whether the part is published to the library"}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

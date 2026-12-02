@@ -1942,7 +1942,8 @@ mod tests {
                 events: Vec<egui::Event>,
             ) -> (Vec<(String, Pos2)>, Option<Operation>) {
                 let mut operation = None;
-                let mut output = self.ctx.run_ui(
+                let output = crate::test_frame::run(
+                    &self.ctx,
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(
                             Pos2::ZERO,
@@ -1953,7 +1954,6 @@ mod tests {
                     },
                     |ui| operation = self.editor.inspector(ui, &self.engine),
                 );
-                output.textures_delta.clear();
                 fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
                     match shape {
                         egui::Shape::Text(text) => out.push((
@@ -2051,14 +2051,14 @@ mod tests {
             let package = h.package()?;
             h.editor.model_chooser.open_for(package);
             let mut sent = None;
-            let mut output = h.ctx.run_ui(
+            crate::test_frame::run(
+                &h.ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
                     ..Default::default()
                 },
                 |ui| sent = h.editor.model_chooser.show(ui.ctx(), &h.engine),
             );
-            output.textures_delta.clear();
             assert!(sent.is_none());
             assert_eq!(
                 h.editor.model_chooser.open,
@@ -2066,7 +2066,8 @@ mod tests {
                 "the sheet stays open"
             );
             // Esc closes it without a change.
-            let mut output = h.ctx.run_ui(
+            crate::test_frame::run(
+                &h.ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 800.0))),
                     events: vec![egui::Event::Key {
@@ -2080,7 +2081,6 @@ mod tests {
                 },
                 |ui| sent = h.editor.model_chooser.show(ui.ctx(), &h.engine),
             );
-            output.textures_delta.clear();
             assert!(sent.is_none());
             assert_eq!(h.editor.model_chooser.open, None);
             Ok(())
@@ -2315,7 +2315,7 @@ mod tests {
                 .ok_or("the engine accepted a mismatched size")?;
             // As App::apply does: hand the refusal back during a frame.
             let mut error = Some(error);
-            let mut output = h.ctx.run_ui(egui::RawInput::default(), |ui| {
+            crate::test_frame::run(&h.ctx, egui::RawInput::default(), |ui| {
                 if let Some(error) = error.take() {
                     crate::refusal::hand_back(
                         ui.ctx(),
@@ -2327,7 +2327,6 @@ mod tests {
                     );
                 }
             });
-            output.textures_delta.clear();
             let (_, operation) = h.card(vec![]);
             assert!(operation.is_none());
             assert_eq!(h.step(), Some(Step::Review));

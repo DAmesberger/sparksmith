@@ -187,7 +187,8 @@ pub(crate) fn picture_of(
     let mut textures = Textures::default();
     let mut output = None;
     for _ in 0..3 {
-        let mut frame = ctx.run_ui(
+        let frame = crate::test_frame::run_keeping(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
                     Pos2::ZERO,
@@ -196,9 +197,8 @@ pub(crate) fn picture_of(
                 ..Default::default()
             },
             |ui| draw(ui),
+            |uploads| textures.apply(uploads),
         );
-        textures.apply(&frame.textures_delta);
-        frame.textures_delta.clear();
         output = Some(frame);
     }
     match output {

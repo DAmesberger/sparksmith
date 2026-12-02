@@ -2374,9 +2374,7 @@ mod font_tests {
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let frame = |ctx: &egui::Context| {
-            ctx.run_ui(Default::default(), |_| {})
-                .textures_delta
-                .clear();
+            crate::test_frame::run(&ctx, Default::default(), |_| {});
         };
         frame(&ctx);
         let draws = |ctx: &egui::Context, font: &egui::FontId| {
@@ -2399,9 +2397,7 @@ mod font_tests {
     fn the_shift_glyph_stays_the_size_of_a_capital_with_the_system_fonts() {
         let ctx = egui::Context::default();
         install_system_fonts(&ctx);
-        ctx.run_ui(Default::default(), |_| {})
-            .textures_delta
-            .clear();
+        crate::test_frame::run(&ctx, Default::default(), |_| {});
         for font in [
             egui::FontId::proportional(13.0),
             egui::FontId::proportional(11.0),
@@ -2522,16 +2518,14 @@ mod quit_tests {
             }),
         )?;
         files.observe(&engine, 0.0);
-        let mut output = ctx.run_ui(input(vec![], true), |ui| {
+        let output = crate::test_frame::run(&ctx, input(vec![], true), |ui| {
             guard_close(ui.ctx(), &mut files, false);
         });
-        output.textures_delta.clear();
         assert!(commands(&output).contains(&egui::ViewportCommand::CancelClose));
         assert!(files.prompting(), "no unsaved-changes question");
-        let mut output = ctx.run_ui(input(vec![], true), |ui| {
+        let output = crate::test_frame::run(&ctx, input(vec![], true), |ui| {
             guard_close(ui.ctx(), &mut files, true);
         });
-        output.textures_delta.clear();
         assert!(!commands(&output).contains(&egui::ViewportCommand::CancelClose));
         Ok(())
     }
@@ -2559,16 +2553,14 @@ mod quit_tests {
             modifiers: egui::Modifiers::COMMAND,
         };
         let plain = egui::Context::default();
-        let mut output = plain.run_ui(input(vec![press.clone()], false), |_| {});
-        output.textures_delta.clear();
+        let output = crate::test_frame::run(&plain, input(vec![press.clone()], false), |_| {});
         assert!(
             commands(&output).contains(&egui::ViewportCommand::Close),
             "egui's default quit key closes directly"
         );
         let ctx = egui::Context::default();
         quit_through_registry(&ctx);
-        let mut output = ctx.run_ui(input(vec![press], false), |_| {});
-        output.textures_delta.clear();
+        let output = crate::test_frame::run(&ctx, input(vec![press], false), |_| {});
         assert!(!commands(&output).contains(&egui::ViewportCommand::Close));
         Ok(())
     }
@@ -2585,14 +2577,14 @@ mod theme_tests {
         let ctx = egui::Context::default();
         super::follow_system_theme(&ctx, true);
         for _ in 0..3 {
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     system_theme: Some(egui::Theme::Dark),
                     ..Default::default()
                 },
                 |ui| super::follow_system_theme(ui.ctx(), false),
             );
-            output.textures_delta.clear();
             let told: Vec<_> = output
                 .viewport_output
                 .values()

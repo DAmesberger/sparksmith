@@ -5,6 +5,7 @@
     "pin_table": {"type": "integer", "help": "The page of the pin table"},
     "drawing": {"type": "integer", "help": "The page of the package's mechanical drawing"},
     "land_pattern": {"type": "integer", "help": "The page of the recommended land pattern", "optional": true},
-    "ordering": {"type": "integer", "help": "The page of the ordering table", "optional": true}
+    "ordering": {"type": "integer", "help": "The page of the ordering table", "optional": true},
+    "function_tables": {"type": "list", "help": "Each function table that prints a type for each function of a pin (an IO MUX table, a low-power IO MUX table), when the pin table prints one type per pin: page, and document when it is another datasheet than document", "optional": true}
   }
 }

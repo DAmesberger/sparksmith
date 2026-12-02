@@ -22,7 +22,8 @@ fn frame(
     let mut command = None;
     let mut all = vec![egui::Event::ModifiersChanged(modifiers)];
     all.extend(events);
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
             events: all,
@@ -30,7 +31,6 @@ fn frame(
         },
         |ui| command = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     command
 }
 

@@ -191,10 +191,18 @@ impl Ax {
             ..Default::default()
         };
         let Self {
-            app, ctx, frame, ..
+            app,
+            ctx,
+            frame,
+            atlas,
+            ..
         } = self;
-        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
-        self.atlas.take(&mut out);
+        let mut out = crate::test_frame::run_keeping(
+            ctx,
+            input,
+            |ui| eframe::App::ui(app, ui, frame),
+            |uploads| atlas.take(uploads),
+        );
         let painted = crate::kit::text::tests::painted(&out);
         self.seen = painted
             .iter()
@@ -348,6 +356,26 @@ impl Ax {
         }
         // What the click opened (a menu, a review) is laid out and shown.
         self.frame(vec![]);
+        self.frame(vec![]);
+    }
+
+    /// A primary-button drag from `from` to `to`: press, ten moves, release,
+    /// each in its own frame.
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.hover(from);
+        self.frame(vec![primary(from, true)]);
+        for step in 1..=10u8 {
+            self.frame(vec![egui::Event::PointerMoved(
+                from.lerp(to, f32::from(step) / 10.0),
+            )]);
+        }
+        self.frame(vec![primary(to, false)]);
         self.frame(vec![]);
     }
 

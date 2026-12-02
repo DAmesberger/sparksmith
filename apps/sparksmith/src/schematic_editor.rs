@@ -3700,7 +3700,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Option<Operation>) {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 1400.0))),
                 events,
@@ -3708,8 +3709,6 @@ mod tests {
             },
             |ui| command = kit::form(ui, |ui| editor.inspector(ui, engine)),
         );
-        // Tests have no renderer to apply texture deltas.
-        output.textures_delta.clear();
         (output, command)
     }
 
@@ -3870,7 +3869,8 @@ mod tests {
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut editor = SchematicEditor::default();
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(230.0, 1400.0))),
                 ..Default::default()
@@ -3879,7 +3879,6 @@ mod tests {
                 kit::form(ui, |ui| editor.inspector(ui, &engine));
             },
         );
-        output.textures_delta.clear();
         let shown = shown(&output);
         assert!(shown.iter().any(|(t, _)| t == "Delete sheet"), "{shown:?}");
         fn elided(shape: &egui::Shape, out: &mut Vec<String>) {
@@ -4133,7 +4132,8 @@ mod tests {
         type_into(&mut editor, &engine, &ctx, "R1", "R2")?;
         // As the app does: the operation and the origin marked with it.
         let (mut sent, mut origin) = (None, None);
-        let mut output = ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 1400.0))),
                 events: vec![press(egui::Key::Enter, egui::Modifiers::NONE)],
@@ -4144,7 +4144,6 @@ mod tests {
                 origin = crate::refusal::take_mark(ui.ctx());
             },
         );
-        output.textures_delta.clear();
         let operation = sent.ok_or("Enter sent nothing")?;
         assert!(matches!(
             &operation,
@@ -4161,7 +4160,7 @@ mod tests {
         let message = crate::refusal::shown_error(&error);
         // The app hands it back during the frame that applied it.
         let mut error = Some(error);
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             if let Some(error) = error.take() {
                 crate::refusal::hand_back(
                     ui.ctx(),
@@ -4170,7 +4169,6 @@ mod tests {
                 );
             }
         });
-        output.textures_delta.clear();
         let (output, again) = frame(&mut editor, &engine, &ctx, vec![]);
         assert!(
             again.is_none(),
@@ -4435,7 +4433,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (egui::FullOutput, Vec<Operation>) {
         let mut operations = Vec::new();
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0))),
                 events,
@@ -4452,7 +4451,6 @@ mod tests {
                 });
             },
         );
-        output.textures_delta.clear();
         (output, operations)
     }
 
@@ -5112,7 +5110,8 @@ mod tests {
         palette.open();
         let run = |palette: &mut PlacePalette, events: Vec<egui::Event>| {
             let mut action = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
                     events,
@@ -5123,7 +5122,6 @@ mod tests {
                     action = palette.show(ui, area, &engine, &|_| false);
                 },
             );
-            output.textures_delta.clear();
             (output, action)
         };
         run(&mut palette, vec![]);
@@ -5276,7 +5274,8 @@ mod tests {
         let instance = engine.project().instances[0].id;
         let canvas = |editor: &mut SchematicEditor, events: Vec<egui::Event>| {
             let mut out = None;
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, 700.0))),
                     events,
@@ -5284,7 +5283,6 @@ mod tests {
                 },
                 |ui| out = editor.canvas(ui, &engine),
             );
-            output.textures_delta.clear();
             out
         };
         for key in [egui::Key::Delete, egui::Key::Backspace] {

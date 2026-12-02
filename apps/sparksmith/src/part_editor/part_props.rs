@@ -2027,7 +2027,8 @@ mod tests {
                 vec![press(true)],
                 vec![press(false)],
             ] {
-                let mut output = ctx.run_ui(
+                crate::test_frame::run(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -2038,7 +2039,6 @@ mod tests {
                     },
                     |ui| sent = sent.take().or(editor.inspector(ui, engine)),
                 );
-                output.textures_delta.clear();
             }
             Ok(sent)
         };
@@ -2088,7 +2088,8 @@ mod tests {
             vec![press(true)],
             vec![press(false)],
         ] {
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                     events,
@@ -2096,7 +2097,6 @@ mod tests {
                 },
                 |ui| sent = sent.take().or(editor.inspector(ui, engine)),
             );
-            output.textures_delta.clear();
         }
         Ok(sent)
     }
@@ -2222,10 +2222,9 @@ mod tests {
         )]);
         editor.part_return_to(Some(PartReturn::default()));
         let mut sent = None;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             sent = editor.inspector(ui, &engine);
         });
-        output.textures_delta.clear();
         assert!(matches!(
             &sent,
             Some(Operation::Library(LibraryCommand::NewDraft { definition: Definition::Part(p), .. }))
@@ -2358,7 +2357,8 @@ mod tests {
         events: Vec<egui::Event>,
         size: egui::Vec2,
     ) -> Vec<(String, egui::Pos2)> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
@@ -2368,7 +2368,6 @@ mod tests {
                 editor.inspector(ui, engine);
             },
         );
-        output.textures_delta.clear();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
             match shape {
                 egui::Shape::Text(text) => out.push((

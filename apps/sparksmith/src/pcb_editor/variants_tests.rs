@@ -185,7 +185,8 @@ fn canvas(
     events: Vec<Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut sent = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(SCREEN),
             events,
@@ -193,7 +194,6 @@ fn canvas(
         },
         |ui| sent = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     (output, sent)
 }
 
@@ -407,7 +407,8 @@ fn the_card_lists_the_variants_and_the_chosen_variants_parts() -> TestResult {
         card.selected = Some(lite);
     }
     let ctx = context();
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 1400.0))),
             ..Default::default()
@@ -416,7 +417,6 @@ fn the_card_lists_the_variants_and_the_chosen_variants_parts() -> TestResult {
             let _ = editor.subject_slot(ui, &b.engine);
         },
     );
-    output.textures_delta.clear();
     let painted: Vec<String> = crate::kit::text::tests::painted(&output)
         .into_iter()
         .map(|(t, ..)| t)
@@ -436,7 +436,8 @@ fn the_card_lists_the_variants_and_the_chosen_variants_parts() -> TestResult {
     }
     // A cut text (a long MPN, a narrow column) shows whole on hover.
     let (_, missing) = crate::kit::text::tests::cuts_without_hover(&ctx, |events| {
-        let mut output = ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(320.0, 1400.0))),
                 events,
@@ -445,9 +446,7 @@ fn the_card_lists_the_variants_and_the_chosen_variants_parts() -> TestResult {
             |ui| {
                 let _ = editor.subject_slot(ui, &b.engine);
             },
-        );
-        output.textures_delta.clear();
-        output
+        )
     });
     assert!(missing.is_empty(), "cut without hover: {missing:?}");
     Ok(())

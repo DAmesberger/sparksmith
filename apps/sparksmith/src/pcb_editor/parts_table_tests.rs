@@ -50,7 +50,8 @@ impl Frames {
         self.time += 0.25;
         let band = self.band();
         let canvas = Rect::from_min_size(Pos2::ZERO, vec2(self.width, CANVAS_H));
-        let mut out = self.ctx.run_ui(
+        crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, HEIGHT))),
                 time: Some(self.time),
@@ -68,9 +69,7 @@ impl Frames {
                     editor.parts_panel(ui, engine);
                 });
             },
-        );
-        out.textures_delta.clear();
-        out
+        )
     }
 
     fn settle(&mut self, editor: &mut PcbEditor, engine: &Engine) -> FullOutput {

@@ -1,0 +1,786 @@
+//! Step 3 of the flow: checks, review, publish
+//! (`docs/design/decision-engine.md` §7.1). The part is published once,
+//! with its manufacturer part number, so step 0 finds it from then on.
+//!
+//! 1. **The part number and the manufacturer**, decisions with evidence
+//!    like every other value: the runs of words of the part's name that the
+//!    ordering table (else the title page) prints are the part number's
+//!    candidates; the runs of the rest that the pages print are the
+//!    manufacturer's. A name is never split by guess: the person confirms
+//!    each on the decision card, the printed ones offered first.
+//! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
+//!    the made component, with the confirmed part number.
+//! 3. **Checks**: `component.check` of the Part's draft, which is
+//!    `component.check_drafts` for its whole publish set: what it must be
+//!    published with, and whether any of that cannot publish.
+//! 4. **Review**: the report is built by the host from the ledger
+//!    (`assist.review_report`), never by the model, and
+//!    `library.review_check` holds it against the drafts.
+//! 5. **Publish**, the person's: the publish set's check (step 3) is the
+//!    preview of what it makes (an ask-class entry has no dry run); the
+//!    person publishes on the card, and the publish is one atomic undo step
+//!    through the app's own command.
+use crate::{Phase, State, answer, ask, decision, end, json, result, verified};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use sparksmith_generator_sdk::abi::codec;
+use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
+use sparksmith_generator_sdk::step::wire::{
+    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status, limits,
+};
+
+/// The decision kinds of this step, as the manifest declares them.
+pub const KIND_NUMBER: &str = "part.number";
+pub const KIND_MAKER: &str = "part.manufacturer";
+pub const KIND_PUBLISH: &str = "part.publish";
+
+/// The card's value that publishes, and the one that keeps the drafts.
+pub const PUBLISH: &str = "publish";
+pub const KEEP: &str = "keep";
+
+/// Most candidates one card offers.
+const MAX_CANDIDATES: usize = 6;
+
+/// Where the part number is read: the ordering table, else the title page.
+fn number_page(state: &State) -> u32 {
+    if state.pages.ordering > 0 {
+        state.pages.ordering
+    } else {
+        1
+    }
+}
+
+/// The pages read for the names: the title page and the ordering table.
+fn name_pages(state: &State) -> String {
+    let ordering = number_page(state);
+    if ordering == 1 {
+        "1".into()
+    } else {
+        format!("1, {ordering}")
+    }
+}
+
+/// A word as a page or a name has it, for comparing: no punctuation at
+/// its ends, any case.
+fn word(token: &str) -> String {
+    token
+        .trim_matches(|c: char| {
+            matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '®' | '™')
+        })
+        .to_lowercase()
+}
+
+/// The words of each page of `text`, as the document-text entry marks
+/// pages (`=== page N ===`).
+fn pages_of(text: &str) -> Vec<(u32, Vec<String>)> {
+    let mut pages: Vec<(u32, Vec<String>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            pages.push((number, Vec::new()));
+            continue;
+        }
+        if let Some((_, words)) = pages.last_mut() {
+            words.extend(line.split_whitespace().map(word).filter(|w| !w.is_empty()));
+        }
+    }
+    pages
+}
+
+/// Whether `words` stand on the page one after another.
+fn printed_on(page: &[String], words: &[String]) -> bool {
+    !words.is_empty() && page.windows(words.len()).any(|w| w == words)
+}
+
+/// The runs of `name`'s words that a page prints, longest first and none
+/// inside another, each with the first page that prints it. Only pages
+/// `on` are searched, all when it is empty.
+fn printed_runs(name: &[&str], pages: &[(u32, Vec<String>)], on: &[u32]) -> Vec<(String, u32)> {
+    let words: Vec<String> = name.iter().map(|w| word(w)).collect();
+    let mut runs: Vec<(usize, usize, u32)> = Vec::new();
+    for length in (1..=words.len()).rev() {
+        for from in 0..=words.len() - length {
+            let to = from + length;
+            if runs.iter().any(|(a, b, _)| *a <= from && to <= *b) {
+                continue;
+            }
+            let found = pages
+                .iter()
+                .filter(|(page, _)| on.is_empty() || on.contains(page))
+                .find(|(_, page)| printed_on(page, &words[from..to]));
+            if let Some((page, _)) = found {
+                runs.push((from, to, *page));
+            }
+        }
+    }
+    runs.sort_by_key(|(from, _, _)| *from);
+    runs.into_iter()
+        .map(|(from, to, page)| (name[from..to].join(" "), page))
+        .collect()
+}
+
+fn on_page(state: &State, page: u32, location: &str, quote: &str) -> Evidence {
+    Evidence {
+        source: Source::Document,
+        reference: state.pages.document.clone(),
+        page,
+        location: location.into(),
+        quote: quote.into(),
+    }
+}
+
+/// The part number's decision: each run of the name the ordering table
+/// (else the title page) prints, one with a digit first.
+fn number_decision(state: &State, text: &str) -> Decision {
+    let name: Vec<&str> = state.part.split_whitespace().collect();
+    let page = number_page(state);
+    let pages = pages_of(text);
+    let mut runs = printed_runs(&name, &pages, &[page]);
+    // A part number has a digit; a maker's name seldom does.
+    runs.sort_by_key(|(run, _)| !run.chars().any(|c| c.is_ascii_digit()));
+    runs.truncate(MAX_CANDIDATES);
+    let location = if state.pages.ordering > 0 {
+        "ordering table"
+    } else {
+        "title page"
+    };
+    Decision {
+        id: "part/number".into(),
+        kind: KIND_NUMBER.into(),
+        question: crate::pins::cut(format!(
+            "Which words of \"{}\" are the manufacturer's part number?",
+            state.part
+        )),
+        candidates: runs
+            .into_iter()
+            .map(|(run, page)| Candidate {
+                title: crate::pins::cut(format!("{run}, as page {page} prints it")),
+                evidence: vec![on_page(state, page, location, &run)],
+                value: run,
+            })
+            .collect(),
+        answer: None,
+        status: Status::Person,
+    }
+}
+
+/// The manufacturer's decision: each run of the rest of the name that the
+/// pages read print; the rest as typed when they print none of it.
+fn maker_decision(state: &State, text: &str) -> Decision {
+    let rest = rest_of(&state.part, &state.mpn);
+    let pages = pages_of(text);
+    let mut candidates: Vec<Candidate> = printed_runs(&rest, &pages, &[])
+        .into_iter()
+        .take(MAX_CANDIDATES)
+        .map(|(run, page)| Candidate {
+            title: crate::pins::cut(format!("{run}, as page {page} prints it")),
+            evidence: vec![on_page(state, page, "page text", &run)],
+            value: run,
+        })
+        .collect();
+    let typed = rest.join(" ");
+    if !typed.is_empty() && !candidates.iter().any(|c| c.value == typed) {
+        candidates.push(Candidate {
+            title: crate::pins::cut(format!("{typed}, as you typed it")),
+            evidence: vec![Evidence {
+                source: Source::Person,
+                reference: "part".into(),
+                page: 0,
+                location: "the part's name".into(),
+                quote: state.part.clone(),
+            }],
+            value: typed,
+        });
+    }
+    Decision {
+        id: "part/manufacturer".into(),
+        kind: KIND_MAKER.into(),
+        question: crate::pins::cut(format!("Who makes {}?", state.mpn)),
+        candidates,
+        answer: None,
+        status: Status::Person,
+    }
+}
+
+/// The words of `part` around the part number `mpn`, in order.
+fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
+    let words: Vec<&str> = part.split_whitespace().collect();
+    let number: Vec<String> = mpn.split_whitespace().map(word).collect();
+    let lower: Vec<String> = words.iter().map(|w| word(w)).collect();
+    match (0..words.len().saturating_sub(number.len()) + 1)
+        .find(|from| lower.get(*from..from + number.len()) == Some(&number[..]))
+    {
+        Some(from) => words[..from]
+            .iter()
+            .chain(&words[from + number.len()..])
+            .copied()
+            .collect(),
+        None => words,
+    }
+}
+
+/// The publish card: what the publish set's check says one publish
+/// makes, and keeping the drafts.
+fn publish_decision(state: &State) -> Decision {
+    let preview = Evidence {
+        source: Source::Check,
+        reference: "component.check".into(),
+        page: 0,
+        location: "the publish set".into(),
+        // What publishing makes, whole: each lineage with its revision.
+        quote: state.note.clone(),
+    };
+    Decision {
+        id: "part/publish".into(),
+        kind: KIND_PUBLISH.into(),
+        question: crate::pins::cut(format!(
+            "Publish {} by {} to the project's library?",
+            state.mpn, state.manufacturer
+        )),
+        candidates: vec![
+            Candidate {
+                value: PUBLISH.into(),
+                title: crate::pins::cut(format!("Publish, the review accepted; {}", state.note)),
+                evidence: vec![
+                    preview.clone(),
+                    Evidence {
+                        source: Source::Check,
+                        reference: "library.review_check".into(),
+                        page: 0,
+                        location: String::new(),
+                        quote: "accepted".into(),
+                    },
+                ],
+            },
+            Candidate {
+                value: KEEP.into(),
+                title: "Keep it as drafts, unpublished".into(),
+                evidence: vec![preview],
+            },
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
+/// The drafts one publish lists: the Part's and those it needs.
+fn publish_set(state: &State) -> Vec<u64> {
+    let mut set = state.publish_with.clone();
+    set.push(state.part_draft);
+    set
+}
+
+/// The request for an open entry of this step.
+pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
+    let call = |entry: &str, params: String, want: &[&str], dry_run: bool| Request::Call {
+        id,
+        entry: entry.into(),
+        params,
+        want: want.iter().map(|w| (*w).to_string()).collect(),
+        dry_run,
+    };
+    Some(match what {
+        "pub-read" => call(
+            "assist.document_text",
+            crate::text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", name_pages(state)),
+            ]),
+            &["/text"],
+            false,
+        ),
+        "pub-reread" => Request::Data {
+            id,
+            file: state.name_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "pub-number" | "pub-maker" | "pub-ask" => Request::Decide {
+            id,
+            decision: state.asking.clone()?,
+            recommended: state
+                .asking
+                .as_ref()
+                .and_then(|d| d.candidates.first())
+                .map(|c| c.value.clone())
+                .unwrap_or_default(),
+        },
+        "pub-part" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct DraftPart<'a> {
+                component: u64,
+                manufacturer: &'a str,
+                mpn: &'a str,
+            }
+            call(
+                "library.draft_part",
+                json(&DraftPart {
+                    component: state.root_id,
+                    manufacturer: &state.manufacturer,
+                    mpn: &state.mpn,
+                }),
+                &["/outcome/id"],
+                false,
+            )
+        }
+        "pub-check" | "pub-blocked" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Target {
+                target: &'static str,
+                id: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Check {
+                target: Target,
+            }
+            let draft = if what == "pub-check" {
+                state.part_draft
+            } else {
+                state.blocked.first().copied().unwrap_or(state.part_draft)
+            };
+            call(
+                "component.check",
+                json(&Check {
+                    target: Target {
+                        target: "draft",
+                        id: draft,
+                    },
+                }),
+                &[
+                    "/result/publishable",
+                    "/result/publish_with/*/id",
+                    "/result/publish_with/*/kind",
+                    "/result/publish_with/*/revision",
+                    "/result/revision/kind",
+                    "/result/revision/id",
+                    "/result/revision/revision",
+                    "/result/blocked_by/*/id",
+                    "/result/findings/*/message",
+                    "/result/findings/*/blocks",
+                ],
+                false,
+            )
+        }
+        "pub-report" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Ledger {
+                #[serde(rename = "$ref")]
+                handle: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Report<'a> {
+                ledger: Ledger,
+                part: &'a str,
+                summary: &'a str,
+            }
+            call(
+                "assist.review_report",
+                json(&Report {
+                    ledger: Ledger { handle: LEDGER },
+                    part: &state.mpn,
+                    summary: &state.made_summary,
+                }),
+                &[],
+                false,
+            )
+        }
+        "pub-review" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Held<'a> {
+                #[serde(rename = "$ref")]
+                handle: &'a str,
+                at: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Review<'a> {
+                component: u64,
+                report: Held<'a>,
+            }
+            call(
+                "library.review_check",
+                json(&Review {
+                    component: state.root_id,
+                    report: Held {
+                        handle: &state.report,
+                        at: "/report",
+                    },
+                }),
+                &["/accepted", "/problems"],
+                false,
+            )
+        }
+        "pub-publish" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Publish {
+                drafts: Vec<u64>,
+            }
+            call(
+                "library.publish",
+                json(&Publish {
+                    drafts: publish_set(state),
+                }),
+                &["/outcome/revisions/*/id"],
+                false,
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// The host's name of the run's own ledger.
+const LEDGER: &str = "ledger:";
+
+/// The part is made and its pins applied: on to its names.
+pub fn start(state: &mut State) -> Vec<Request> {
+    state.note.clear();
+    ask(state, "pub-read", Phase::PartNumber)
+}
+
+/// End with the part made and not published, saying why.
+fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
+    let summary = crate::pins::cut(format!(
+        "Not published: {}. {}",
+        why.trim_end_matches('.'),
+        state.made_summary
+    ));
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Partial, summary, result)
+}
+
+/// Ask the person `decision` under `what`; a decision with nothing to
+/// offer ends the step with `none`.
+fn put(
+    state: &mut State,
+    what: &str,
+    phase: Phase,
+    decision: Decision,
+    none: &str,
+) -> Vec<Request> {
+    if decision.candidates.is_empty() {
+        return unpublished(state, none);
+    }
+    state.asking = Some(decision);
+    ask(state, what, phase)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Text {
+    #[serde(rename = "/text", default)]
+    text: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Checked {
+    #[serde(rename = "/result/publishable", default)]
+    publishable: bool,
+    #[serde(rename = "/result/publish_with/*/id", default)]
+    with: Vec<u64>,
+    #[serde(rename = "/result/publish_with/*/kind", default)]
+    with_kinds: Vec<String>,
+    #[serde(rename = "/result/publish_with/*/revision", default)]
+    with_revisions: Vec<u64>,
+    /// The Part draft's own pending revision.
+    #[serde(rename = "/result/revision/kind", default)]
+    kind: String,
+    #[serde(rename = "/result/revision/id", default)]
+    id: u64,
+    #[serde(rename = "/result/revision/revision", default)]
+    revision: u64,
+    #[serde(rename = "/result/blocked_by/*/id", default)]
+    blocked: Vec<u64>,
+    #[serde(rename = "/result/findings/*/message", default)]
+    messages: Vec<String>,
+    #[serde(rename = "/result/findings/*/blocks", default)]
+    blocks: Vec<Option<String>>,
+}
+
+impl Checked {
+    /// What one publish makes: each lineage with the revision it gets,
+    /// those it needs first, the Part last.
+    fn makes(&self) -> String {
+        let mut made: Vec<String> = self
+            .with
+            .iter()
+            .zip(&self.with_kinds)
+            .zip(&self.with_revisions)
+            .map(|((id, kind), revision)| {
+                format!("{} {id} at revision {revision}", kind.replace('_', " "))
+            })
+            .collect();
+        made.push(format!(
+            "{} {} at revision {}",
+            self.kind.replace('_', " "),
+            self.id,
+            self.revision
+        ));
+        made.join("; ")
+    }
+
+    /// The messages of the findings that block.
+    fn blocking(&self) -> String {
+        let said: Vec<&str> = self
+            .messages
+            .iter()
+            .zip(&self.blocks)
+            .filter(|(_, blocks)| blocks.is_some())
+            .map(|(message, _)| message.as_str())
+            .collect();
+        said.join(" ")
+    }
+}
+
+/// A reply to one of this step's calls or reads.
+pub fn replied(
+    state: &mut State,
+    what: &str,
+    handle: String,
+    view: &str,
+    refusal: Option<&Refusal>,
+) -> Vec<Request> {
+    let limit = limits::EVENT_BYTES;
+    if let Some(refusal) = refusal {
+        let why = match what {
+            "pub-read" | "pub-reread" => {
+                format!(
+                    "the pages with its names could not be read ({})",
+                    refusal.message
+                )
+            }
+            "pub-part" => format!("its Part could not be drafted ({})", refusal.message),
+            "pub-check" | "pub-blocked" => {
+                format!("its drafts could not be checked ({})", refusal.message)
+            }
+            "pub-report" => format!("no review report was built ({})", refusal.message),
+            "pub-review" => format!("the review could not be checked ({})", refusal.message),
+            _ => format!("publishing was refused: {}", refusal.message),
+        };
+        return unpublished(state, &crate::pins::cut(why));
+    }
+    match what {
+        "pub-read" => {
+            state.name_text = handle;
+            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let decision = number_decision(state, &text.text);
+            let none = format!(
+                "no word of \"{}\" is printed on page {} as a part number; give the part number as the datasheet prints it",
+                state.part,
+                number_page(state)
+            );
+            put(state, "pub-number", Phase::PartNumber, decision, &none)
+        }
+        "pub-reread" => {
+            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let decision = maker_decision(state, &text.text);
+            let none = format!(
+                "the part's name gives no manufacturer besides {}; name the manufacturer in it",
+                state.mpn
+            );
+            put(state, "pub-maker", Phase::Manufacturer, decision, &none)
+        }
+        "pub-part" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Drafted {
+                #[serde(rename = "/outcome/id", default)]
+                id: u64,
+            }
+            let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            state.part_draft = drafted.id;
+            ask(state, "pub-check", Phase::Checks)
+        }
+        "pub-check" => {
+            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            state.publish_with = checked.with.clone();
+            state.publishing = checked.makes();
+            state.blocked = checked.blocked.clone();
+            if !state.blocked.is_empty() {
+                ask(state, "pub-blocked", Phase::Checks)
+            } else if !checked.publishable {
+                let why = crate::pins::cut(format!("its checks block it: {}", checked.blocking()));
+                unpublished(state, &why)
+            } else {
+                ask(state, "pub-report", Phase::Review)
+            }
+        }
+        "pub-blocked" => {
+            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let why = crate::pins::cut(format!(
+                "a draft it is published with cannot publish: {}",
+                checked.blocking()
+            ));
+            unpublished(state, &why)
+        }
+        "pub-report" => {
+            state.report = handle;
+            ask(state, "pub-review", Phase::Review)
+        }
+        "pub-review" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Reviewed {
+                #[serde(rename = "/accepted", default)]
+                accepted: bool,
+                #[serde(rename = "/problems", default)]
+                problems: Vec<String>,
+            }
+            let reviewed: Reviewed = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            if reviewed.accepted {
+                // The preview is the publish set's check: what one publish
+                // makes, and that it passes the rules the publish applies.
+                // (An ask-class entry has no dry run.)
+                state.note = format!(
+                    "publishable: {} new revisions: {}",
+                    publish_set(state).len(),
+                    state.publishing
+                );
+                let decision = publish_decision(state);
+                put(state, "pub-ask", Phase::Publish, decision, "")
+            } else {
+                let why = crate::pins::cut(format!(
+                    "the review report is not accepted: {}",
+                    reviewed.problems.join("; ")
+                ));
+                unpublished(state, &why)
+            }
+        }
+        "pub-publish" => {
+            let summary = crate::pins::cut(format!(
+                "Published as {} by {}; a later run finds it. {}",
+                state.mpn, state.manufacturer, state.made_summary
+            ));
+            let (generator, preset) = (state.generator.clone(), state.preset.clone());
+            let result = result(state, "generator", &generator, &preset);
+            end(state, Phase::Done, Outcome::Made, summary, result)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The person's choice on one of this step's cards.
+pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Chosen {
+        #[serde(default)]
+        value: String,
+    }
+    let chosen: Chosen = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let Some(asked) = state.asking.clone() else {
+        return Vec::new();
+    };
+    // Not one of the candidates: the card is shown again.
+    let Some(taken) = asked.candidates.iter().find(|c| c.value == chosen.value) else {
+        let phase = match what {
+            "pub-number" => Phase::PartNumber,
+            "pub-maker" => Phase::Manufacturer,
+            _ => Phase::Publish,
+        };
+        return ask(state, what, phase);
+    };
+    let printed = taken
+        .evidence
+        .iter()
+        .any(|e| e.source == Source::Document && e.page > 0);
+    let mut settled = decision(
+        &asked.id,
+        &asked.kind,
+        asked.question.clone(),
+        answer(
+            &taken.value,
+            "person",
+            "Chosen by the person.".into(),
+            if what == "pub-ask" {
+                Vec::new()
+            } else {
+                vec![verified("printed-on-page", printed, "")]
+            },
+            if printed || what == "pub-ask" {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+        ),
+        Status::Settled,
+    );
+    settled.candidates = asked.candidates.clone();
+    state.asking = None;
+    let mut requests = vec![Request::Record {
+        decisions: vec![settled],
+    }];
+    requests.extend(match what {
+        "pub-number" => {
+            state.mpn = taken.value.clone();
+            ask(state, "pub-reread", Phase::Manufacturer)
+        }
+        "pub-maker" => {
+            state.manufacturer = taken.value.clone();
+            ask(state, "pub-part", Phase::PartDraft)
+        }
+        _ if taken.value == PUBLISH => {
+            let label = crate::pins::cut(format!("Publish {}", state.mpn));
+            let mut publish = vec![Request::Checkpoint { label }];
+            publish.extend(ask(state, "pub-publish", Phase::Publish));
+            publish
+        }
+        _ => unpublished(state, "the person kept it as drafts"),
+    });
+    requests
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(number: u32, text: &str) -> String {
+        format!("=== page {number} ===\n{text}\n")
+    }
+
+    #[test]
+    fn a_part_number_with_a_space_is_the_run_the_ordering_table_prints() {
+        let text = format!(
+            "{}{}",
+            page(1, "Northwind Micro NWX 7731A precision switch"),
+            page(4, "ORDERING INFORMATION NWX 7731A QFN-16 TAPE AND REEL")
+        );
+        let pages = pages_of(&text);
+        let name = ["Northwind", "Micro", "NWX", "7731A"];
+        assert_eq!(
+            printed_runs(&name, &pages, &[4]),
+            [("NWX 7731A".to_string(), 4)]
+        );
+        assert_eq!(
+            printed_runs(&name, &pages, &[]),
+            [("Northwind Micro NWX 7731A".to_string(), 1)]
+        );
+        assert_eq!(
+            rest_of("Northwind Micro NWX 7731A", "NWX 7731A"),
+            ["Northwind", "Micro"]
+        );
+    }
+
+    #[test]
+    fn a_word_inside_a_longer_one_is_not_printed() {
+        let pages = pages_of(&page(3, "EXR-6DBVR SOT-23-6"));
+        assert!(printed_runs(&["EXR-6"], &pages, &[]).is_empty());
+        assert_eq!(
+            printed_runs(&["exr-6dbvr."], &pages, &[]),
+            [("exr-6dbvr.".to_string(), 3)]
+        );
+    }
+}

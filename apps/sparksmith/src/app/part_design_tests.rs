@@ -80,6 +80,8 @@ fn started() -> Fallible<Ax> {
                     {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
                     "peripherals": []}),
             ),
+            // No page of this datasheet shows the marking.
+            answer("marking-page", json!({"page": 0})),
             text("The package is made."),
         ],
     )
@@ -193,9 +195,7 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
     // Apply: the model is asked again, the part made again in place, and
     // the run folds to its summary with Undo run.
     ax.chat_button("Apply the drawing's values")?;
-    wait(&mut ax, "the run's end", |ax| {
-        ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
-    })?;
+    to_the_end(&mut ax)?;
     ax.settle();
     let summary = block(&ax)
         .and_then(|b| b.summary())
@@ -236,8 +236,7 @@ fn fb_vote(direction: &str) -> sparksmith_assist::model::ModelReply {
     )
 }
 
-/// The direction of the function `label` of the made part's component
-/// draft.
+/// The direction of the function `label` of the made component.
 fn drafted_direction(ax: &Ax, label: &str) -> Option<String> {
     use sparksmith_core::library::{Definition, TerminalClass};
     let library = &ax.app.engine.project().library;
@@ -246,8 +245,16 @@ fn drafted_direction(ax: &Ax, label: &str) -> Option<String> {
         .iter()
         .find(|c| c.meta.name == "EXR-6DBVR")?
         .id;
-    let drafts = ax.app.engine.drafts();
-    let Definition::Component(component) = &drafts.get(id)?.definition else {
+    // Its draft, or once published its latest revision.
+    let drafted = ax.app.engine.drafts().get(id).map(|d| d.definition.clone());
+    let latest = || {
+        library
+            .latest_components()
+            .into_iter()
+            .find(|p| p.id == id)
+            .map(|p| Definition::Component(p.definition.clone()))
+    };
+    let Definition::Component(component) = drafted.or_else(latest)? else {
         return None;
     };
     component.terminals.iter().find_map(|t| match &t.class {
@@ -284,9 +291,7 @@ fn the_person_sets_a_split_pin_in_the_pins_item_and_the_draft_has_it() -> Fallib
     );
     // Then down to Apply, above the composer.
     ax.chat_button("Apply the pins")?;
-    wait(&mut ax, "the run's end", |ax| {
-        ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
-    })?;
+    to_the_end(&mut ax)?;
     ax.settle();
     let summary = block(&ax)
         .and_then(|b| b.summary())
@@ -435,4 +440,72 @@ fn the_pins_items_table_is_in_view_when_the_item_starts_to_wait() -> Fallible {
     ax.theme = None;
     ax.settle();
     in_view(&ax)
+}
+
+/// After the pins, the run goes on to the marking and the publish: each
+/// card that waits is taken as recommended (Choose), until the run ends.
+fn to_the_end(ax: &mut Ax) -> Fallible {
+    for _ in 0..40 {
+        wait(ax, "the run's end or a card", |ax| {
+            (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
+                || ax.has(Role::Button, "Choose")
+        })?;
+        if ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live) {
+            return Ok(());
+        }
+        ax.chat_button("Choose")?;
+        ax.settle();
+    }
+    Err(format!("the run did not end: {}", ax.dump()).into())
+}
+
+/// Whether the chat follows its end is read from the scroll itself, not
+/// from keys or the wheel: dragging the scrollbar away from the end stops
+/// it, and stays stopped through a re-layout (a theme change); the wheel
+/// back down onto the end starts it again.
+#[test]
+fn dragging_the_chats_scrollbar_away_from_its_end_stops_it_following() -> Fallible {
+    let mut ax = pins_waiting()?;
+    let wheel_to_end = |ax: &mut Ax| -> Fallible {
+        for _ in 0..80 {
+            if ax.app.assistant.follow {
+                return Ok(());
+            }
+            let shown = ax.app.assistant.transcript_rect;
+            ax.hover(shown.center());
+            ax.frame(vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            }]);
+            ax.settle();
+        }
+        Err("the wheel down to the end does not make the chat follow it".into())
+    };
+    // The waiting item came into view at its top: not following.
+    if ax.app.assistant.follow {
+        return Err("the chat follows its end while an item waits at its top".into());
+    }
+    wheel_to_end(&mut ax)?;
+    // The scrollbar, from the bottom of the transcript to its top.
+    let shown = ax.app.assistant.transcript_rect;
+    let x = shown.right() - 3.0;
+    ax.drag(
+        egui::pos2(x, shown.bottom() - 6.0),
+        egui::pos2(x, shown.top() + 6.0),
+    );
+    ax.settle();
+    if ax.app.assistant.follow {
+        return Err("the chat still follows its end after the scrollbar was dragged up".into());
+    }
+    ax.theme = Some(egui::Theme::Light);
+    ax.settle();
+    if ax.app.assistant.follow {
+        return Err("a theme change made the chat follow its end again".into());
+    }
+    ax.theme = None;
+    ax.settle();
+    wheel_to_end(&mut ax)
 }

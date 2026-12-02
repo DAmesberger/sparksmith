@@ -11,7 +11,8 @@ type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 /// One canvas frame in an 800 × 800 canvas, whose centre is the sheet's
 /// origin.
 fn frame(editor: &mut SchematicEditor, engine: &Engine, ctx: &egui::Context, events: Vec<Event>) {
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 800.0))),
             events,
@@ -21,7 +22,6 @@ fn frame(editor: &mut SchematicEditor, engine: &Engine, ctx: &egui::Context, eve
             let _ = editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
 }
 
 fn editor_on_demo()

@@ -877,7 +877,8 @@ mod tests {
         let mut frame = |text: &mut String, invalid: bool, events: Vec<egui::Event>| {
             time += 0.4;
             let mut rect = egui::Rect::NOTHING;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -889,7 +890,6 @@ mod tests {
                 },
                 |ui| rect = text_field(ui, "value", text, "", invalid).rect,
             );
-            output.textures_delta.clear();
             fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
                 match shape {
                     egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
@@ -942,7 +942,8 @@ mod tests {
         let t = Tokens::get();
         let run = |width: f32| {
             let mut rows: Vec<(String, egui::Rect)> = Vec::new();
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -974,7 +975,6 @@ mod tests {
                     });
                 },
             );
-            output.textures_delta.clear();
             (output, rows)
         };
         let width = 264.0 - 2.0 * t.space_10;

@@ -157,15 +157,14 @@ mod tests {
             key(egui::Key::ArrowDown, egui::Modifiers::NONE),
             egui::Event::Text("r1".into()),
         ];
-        ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 events,
                 ..Default::default()
             },
             |ui| got = inputs(ui.ctx(), 1.0),
-        )
-        .textures_delta
-        .clear();
+        );
         assert_eq!(
             got,
             vec![

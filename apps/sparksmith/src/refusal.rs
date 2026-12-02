@@ -483,9 +483,7 @@ mod tests {
     }
 
     fn frame(ctx: &egui::Context, mut add: impl FnMut(&egui::Context)) {
-        ctx.run_ui(Default::default(), |ui| add(ui.ctx()))
-            .textures_delta
-            .clear();
+        crate::test_frame::run(ctx, Default::default(), |ui| add(ui.ctx()));
     }
 
     /// A field refusal reaches its field on the next frame and nowhere

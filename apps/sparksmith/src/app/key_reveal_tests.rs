@@ -233,7 +233,8 @@ fn text_focus_suppresses_key_tips() {
     let mut text = String::new();
     let mut frame = |focus: bool, modifiers: egui::Modifiers| {
         let mut out = (reveal::Sample::default(), false);
-        ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 events: vec![egui::Event::ModifiersChanged(modifiers)],
                 ..Default::default()
@@ -250,9 +251,7 @@ fn text_focus_suppresses_key_tips() {
                     ui.ctx().egui_wants_keyboard_input(),
                 );
             },
-        )
-        .textures_delta
-        .clear();
+        );
         out
     };
     let settings = RevealSettings::default();
@@ -298,7 +297,8 @@ fn a_command_chord_hides_the_badges_and_still_runs() {
     let mut frame = |time: f64, mut events: Vec<egui::Event>| {
         let mut out = (false, 0);
         events.insert(0, egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
-        ctx.run_ui(
+        crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 time: Some(time),
                 events,
@@ -315,9 +315,7 @@ fn a_command_chord_hides_the_badges_and_still_runs() {
                 });
                 out = (reveal.badges(), keys);
             },
-        )
-        .textures_delta
-        .clear();
+        );
         out
     };
     assert_eq!(frame(1.0, vec![]), (false, 0));

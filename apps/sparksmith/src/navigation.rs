@@ -468,7 +468,8 @@ pub(crate) mod tests {
         shift_orbits: bool,
     ) -> Wheel {
         let mut wheel = Wheel::NONE;
-        let mut output = ctx.run_ui(
+        crate::test_frame::run(
+            ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
                 time: Some(time),
@@ -477,7 +478,6 @@ pub(crate) mod tests {
             },
             |ui| wheel = trackpad.read(ui, shift_orbits),
         );
-        output.textures_delta.clear();
         wheel
     }
 
