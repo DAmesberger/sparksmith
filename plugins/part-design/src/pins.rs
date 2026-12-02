@@ -218,7 +218,7 @@ fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
 }
 
 /// A row key the working document keeps (`r12`, `rA3`).
-fn row_key(number: &str) -> String {
+pub(crate) fn row_key(number: &str) -> String {
     let kept: String = number
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -1040,7 +1040,9 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
     } else {
         format!("{} The pins were not read: {why}", state.made_summary)
     });
-    crate::marking::start(state, summary)
+    // The later stages extend the summary and end the run (`crate::next`).
+    state.made_summary = summary;
+    crate::next(state, None)
 }
 
 #[derive(Serialize)]

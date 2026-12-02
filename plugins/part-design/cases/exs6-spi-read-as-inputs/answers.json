@@ -227,6 +227,12 @@
     }
   },
   {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
+  },
+  {
     "step": "marking-page",
     "result": {
       "document": "exr6.pdf",

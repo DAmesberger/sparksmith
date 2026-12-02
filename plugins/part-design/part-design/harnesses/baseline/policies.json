@@ -30,6 +30,15 @@
       "pass": ["pin-count"],
       "attempts": 3
     },
+    "pin.default": {
+      "methods": [
+        {"rule": "reset-state-map"},
+        {"model": {"prompt": "pin-defaults", "schema": "pin-defaults"}},
+        "person"
+      ],
+      "pass": ["on-page", "is-a-function", "rules-hold"],
+      "attempts": 3
+    },
     "marking.text": {
       "methods": [
         {"rule": "marking-heading"},

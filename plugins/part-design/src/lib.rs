@@ -38,6 +38,7 @@
 extern crate alloc;
 
 mod marking;
+mod modes;
 mod pins;
 mod publish;
 mod values;
@@ -205,6 +206,7 @@ pub enum Phase {
     PinCheck,
     PinFix,
     PinApply,
+    Modes,
     Marking,
     PartNumber,
     Manufacturer,
@@ -400,6 +402,9 @@ pub struct State {
     /// The document's revision after the last call.
     #[serde(default)]
     pub revision: u64,
+    /// The pin modes' own state (`modes`).
+    #[serde(default)]
+    pub modes: modes::Work,
     /// The marking step's own state.
     #[serde(default)]
     pub marking: marking::Marking,
@@ -727,6 +732,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        what if what.starts_with("mode-") => {
+            modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("mark-") => marking::request(state, what, entry.id, entry.sheet)
             .unwrap_or(Request::Close { id: entry.id }),
         what if what.starts_with("pin") => {
@@ -791,6 +799,52 @@ fn end(
         summary,
         result,
     }]
+}
+
+/// The stages after the pins, in their order (`docs/design/decision-engine.md`
+/// §7.1 steps 2 and 3): the pin modes, the pin-mode rule script, the
+/// marking, publishing. Each starts from [`next`] and hands on to it when
+/// it is done; whether a stage runs on pins that were not applied is its
+/// own call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Modes,
+    Rules,
+    Marking,
+    Publish,
+}
+
+/// The stages in their order.
+const STAGES: [Stage; 4] = [Stage::Modes, Stage::Rules, Stage::Marking, Stage::Publish];
+
+/// After the pins (`after` is `None`) or after the stage `after`: start
+/// the next stage this plugin has, else end the run ([`done`]).
+pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
+    let from = after
+        .and_then(|done| STAGES.iter().position(|s| *s == done))
+        .map_or(0, |at| at + 1);
+    for stage in STAGES.iter().skip(from) {
+        match stage {
+            Stage::Modes => return modes::start(state),
+            Stage::Marking => return marking::start(state),
+            // A part is published with its pins applied; else it ends
+            // made and unpublished.
+            Stage::Publish if state.pins == "applied" => return publish::start(state),
+            // Not built yet, or not for these pins: on to the one after.
+            Stage::Rules | Stage::Publish => {}
+        }
+    }
+    done(state)
+}
+
+/// End the run with what it says of the part (`made_summary`, which the
+/// pins and every later stage extend) and its result: partial, since a
+/// part that is published ends through publishing.
+pub fn done(state: &mut State) -> Vec<Request> {
+    let summary = pins::cut(state.made_summary.clone());
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Partial, summary, result)
 }
 
 fn finished(state: &State) -> bool {
@@ -1410,6 +1464,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 split: Vec::new(),
                 said: Vec::new(),
                 revision: 0,
+                modes: modes::Work {
+                    attempts: attempts(modes::KIND_DEFAULT),
+                    ..modes::Work::default()
+                },
                 marking: marking::Marking::new(
                     attempts(marking::KIND_MARKING),
                     policies
@@ -1950,6 +2008,11 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 ("values-check", refusal) => {
                     values::checked(&mut state, refusal.as_ref().map(|r| r.message.as_str()))
                 }
+                // The pin modes take their own refusals: the engine's words
+                // go back to the model.
+                (what, refusal) if what.starts_with("mode-") => {
+                    modes::replied(&mut state, what, &view, refusal.map(|r| r.message), limit)
+                }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
                     end(
@@ -2429,6 +2492,9 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         }
                         None => values_refused(&mut state, said),
                     }
+                }
+                what if what.starts_with("mode-") => {
+                    modes::modeled(&mut state, &answers, said, limit)
                 }
                 _ => Vec::new(),
             };
