@@ -63,6 +63,9 @@ struct Chooser {
     /// The values each act answers with, in the same order; `{}` past
     /// the end.
     values: Vec<Value>,
+    /// The value to choose on a decision's card, by its id; the first
+    /// candidate otherwise.
+    picks: Vec<(&'static str, &'static str)>,
     asked: Vec<(u32, String, Value)>,
     shown: Vec<String>,
     /// Each item shown: its layout and its data.
@@ -74,7 +77,12 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let first = decision.candidates.first().map(|c| c.value.clone());
+                let first = self
+                    .picks
+                    .iter()
+                    .find(|(id, _)| *id == decision.id)
+                    .map(|(_, value)| (*value).to_owned())
+                    .or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
                     "choose".into(),
@@ -107,24 +115,6 @@ impl Person for Chooser {
         let (id, action, values) = self.asked.remove(0);
         Waited::Did { id, action, values }
     }
-}
-
-/// A session on the test profile whose project library holds the made-up
-/// maker ExampleCo's parts, each with its part number.
-fn stocked_session() -> Fallible<Session> {
-    use sparksmith_core::format::{EditorFile, FILE_VERSION};
-    let mut project = sparksmith_core::catalog::synthetic::project_with_parts(
-        4,
-        &sparksmith_core::NewBoard::fixture(),
-    )?;
-    project.rules = sparksmith_core::rules::fixtures::rules()?;
-    Ok(Session::fixture(sparksmith_core::Engine::from_file(
-        EditorFile {
-            version: FILE_VERSION,
-            project,
-            drafts: sparksmith_core::library::Drafts::default(),
-        },
-    )?))
 }
 
 /// The model's answer to one of the plugin's questions.
@@ -181,6 +171,9 @@ struct Ran {
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
+    /// Its measurement (`measure.json`) and the measurements log it wrote.
+    measure: String,
+    log: String,
 }
 
 fn run(sheet: String, part: &str, replies: Vec<Value>, session: &mut Session) -> Fallible<Ran> {
@@ -230,6 +223,7 @@ fn run_as(
             window: false,
             keep: Some(keep.path()),
             cache: None,
+            log: Some(&keep.path().join(crate::engine::measure::LOG_FILE)),
         },
         &mut backend,
         session,
@@ -250,6 +244,10 @@ fn run_as(
     });
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
+    let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))
+        .unwrap_or_default();
+    let log = std::fs::read_to_string(keep.path().join(crate::engine::measure::LOG_FILE))
+        .unwrap_or_default();
     Ok(Ran {
         outcome,
         sent,
@@ -257,6 +255,8 @@ fn run_as(
         marking_sent,
         person,
         record,
+        measure,
+        log,
     })
 }
 
@@ -819,20 +819,29 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             grant: config.reach.grant(),
             cases: &folders,
             out: Some(&out),
+            log: None,
         },
         &mut backend,
-        &mut || stocked_session().map_err(|e| crate::Error::Config(e.to_string())),
+        // A fresh session for every case, as the bench command gives: a case
+        // that expects a part in the library states it in its setup.
+        &mut || Ok(profiled_session()),
         None,
         &AtomicBool::new(false),
     )?;
+    // Every case reaches its end; none is left waiting for a person.
+    for score in &scores {
+        assert_ne!(score.ended, "waiting", "{}", score.case);
+    }
     // Per case: how it ended, its path, its model requests, whether it is
-    // right as a whole, and per decision kind right/wrong/person/unverified.
+    // right as a whole, and per decision kind judged against a truth
+    // right/wrong/person/unverified (every kind also carries its tokens).
     let told: Vec<String> = scores
         .iter()
         .map(|score| {
             let kinds: Vec<String> = score
                 .kinds
                 .iter()
+                .filter(|(_, k)| k.right + k.wrong + k.person + k.unverified > 0)
                 .map(|(kind, k)| {
                     format!(
                         "{kind} {}/{}/{}/{}",
@@ -852,6 +861,22 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             )
         })
         .collect();
+    // What a host could carry out at once, per case (review/t1-report.md).
+    for score in &scores {
+        let text = std::fs::read_to_string(out.join(&score.case).join(crate::engine::RECORD_FILE))?;
+        let measured =
+            crate::engine::measure::measure(&crate::engine::measure::read_record(&text)?);
+        eprintln!(
+            "groups {}: steps {} requests {} largest {} sampled {} samples {} of {} model requests",
+            score.case,
+            measured.groups.steps,
+            measured.groups.requests,
+            measured.groups.largest,
+            measured.groups.sampled,
+            measured.groups.samples,
+            measured.requests.len()
+        );
+    }
     let records: String = scores
         .iter()
         .map(|score| {
@@ -878,20 +903,55 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // more model request, and nothing for the person.
             "exr6-pitch-not-printed: partial generator requests=7 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
+            // The 24 November mistakes, made up: each first pin table is
+            // refused for what is wrong with it (below), the second is right.
+            "exr6-row-off-page: partial generator requests=7 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.table 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
             "exr6-several-presets-fit: partial generator requests=6 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
+            "exs6-role-capacity-pad-count: partial generator requests=7 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
+            "exs6-spi-read-as-inputs: partial generator requests=7 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
+            "exs6-two-pins-one-role: partial generator requests=7 right=false missing=[] \
+             | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
+             pin.direction 4/0/0/0",
             // Found at step 0: made, with no model request.
             "r0603-in-the-library: made reused requests=0 right=true missing=[] \
              | part.known 1/0/0/0",
         ],
         "{records}"
     );
-    // On the generator path, one more request a case for its pin table,
-    // and two for its marking: the page, which no heading names, and the
-    // lines (one, the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 32);
+    // Each made-up 24 November case was caught by its own check: the words
+    // the second pin-table request carried back to the model.
+    for (case, caught) in [
+        (
+            "exr6-row-off-page",
+            "Not printed on page 1 as given: pin 5's name VOUT",
+        ),
+        (
+            "exs6-spi-read-as-inputs",
+            "Pin 5 (SDO) is printed as type O, which allows output or power_output",
+        ),
+        (
+            "exs6-role-capacity-pad-count",
+            "role SCK of SPI0 (a SPI SCK) has capacity 2",
+        ),
+        ("exs6-two-pins-one-role", "The preview of the rows finds"),
+    ] {
+        let record = std::fs::read_to_string(out.join(case).join(crate::engine::RECORD_FILE))?;
+        assert!(record.contains(caught), "{case}: {caught}\n{record}");
+    }
+    // One more request a case on the generator path: its pin table; two
+    // for each made-up case, whose first table is refused; and two for
+    // its marking: the page, which no heading names, and the lines (one,
+    // the page, where the datasheet shows no marking).
+    assert_eq!(backend.wire.posts.len(), 60);
     Ok(())
 }
 
@@ -1307,7 +1367,7 @@ fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
         (1, "pin table, type", "O")
     );
     assert_eq!(evidence.reference, "exr6.pdf");
-    let fb = ledger.get("pin/6").ok_or("no decision for pin 6")?;
+    let fb = ledger.get(FB).ok_or("no decision for FB")?;
     assert_eq!(fb.status, Status::Unverified);
     assert!(
         fb.answer.as_ref().is_some_and(|a| a
@@ -1437,7 +1497,7 @@ fn two_samples_that_agree_settle_a_row_the_rules_left_open() -> Fallible {
         "{}",
         asked[0]
     );
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Settled, "{}", ran.record);
     let answer = fb.answer.as_ref().ok_or("unanswered")?;
     assert_eq!(answer.by, "vote");
@@ -1479,7 +1539,7 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
         S_TABLE,
         vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
     )?;
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Unverified, "{}", ran.record);
     assert!(
         fb.answer
@@ -1497,6 +1557,81 @@ fn samples_that_split_leave_the_row_for_the_person() -> Fallible {
     assert_eq!(tally["rows"][0]["samples"], json!([["input"], ["output"]]));
     let vote = ran.outcome.ledger.get("pins/vote").ok_or("no vote")?;
     assert_eq!(vote.status, Status::Unverified);
+    Ok(())
+}
+
+/// Every run is a measurement, derived from its record alone: the written
+/// `measure.json` is what the record recomputes to; the tokens given to
+/// decisions and the shared ones sum to the run's totals; the vote's
+/// samples are each counted, and the tally's own figure is never summed;
+/// the log line holds hashes and figures, never a prompt's text.
+#[test]
+fn a_run_s_measurement_is_its_record_s_and_its_tokens_add_up() -> Fallible {
+    use crate::engine::measure::{Measure, Spent, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let ran = pins_run_on(
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "input")],
+    )?;
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    let again = measure(&read_record(&ran.record)?);
+    assert_eq!(written, again);
+    // The arm names what ran.
+    assert_eq!(written.run.plugin, "part-design");
+    assert!(!written.run.module_sha256.is_empty() && !written.run.harness_digest.is_empty());
+    // Every request counted; the totals are the facts the run reports.
+    assert!(written.totals.requests >= 4, "{:?}", written.totals);
+    assert_eq!(
+        u64::from(written.totals.requests),
+        u64::from(ran.outcome.facts.requests),
+        "{:?}",
+        written.totals
+    );
+    assert_eq!(written.totals.input_tokens, ran.outcome.facts.input_tokens);
+    assert_eq!(
+        written.totals.output_tokens,
+        ran.outcome.facts.output_tokens
+    );
+    // Attribution adds up, exactly.
+    let mut summed = written.shared;
+    for decision in &written.decisions {
+        summed.requests += decision.spent.requests;
+        summed.input_tokens += decision.spent.input_tokens;
+        summed.output_tokens += decision.spent.output_tokens;
+    }
+    assert_eq!(summed, written.totals);
+    // The vote asked two samples: each one's cost is there.
+    let vote = written
+        .requests
+        .iter()
+        .find(|r| r.prompt == "pin-vote")
+        .ok_or("the vote's request")?;
+    assert_eq!(vote.sample_spent.len(), 2, "{vote:?}");
+    let sampled = vote
+        .sample_spent
+        .iter()
+        .fold(Spent::default(), |a, s| Spent {
+            requests: a.requests + s.requests,
+            input_tokens: a.input_tokens + s.input_tokens,
+            output_tokens: a.output_tokens + s.output_tokens,
+        });
+    assert_eq!(sampled, vote.spent);
+    // What a host could carry out at once: the vote's two samples.
+    assert_eq!((written.groups.sampled, written.groups.samples), (1, 2));
+    // The tally states its own figure; it is kept, never summed.
+    let tally = written
+        .decisions
+        .iter()
+        .find(|d| d.id == "pins/vote")
+        .ok_or("the tally")?;
+    assert_ne!(tally.stated, Spent::default(), "{tally:?}");
+    // One log line of hashes and figures: no prompt text, no values.
+    let lines: Vec<&str> = ran.log.lines().collect();
+    assert_eq!(lines.len(), 1, "{}", ran.log);
+    assert!(lines[0].contains(&written.run.harness_digest));
+    for text in ["Give the rows of pins", "EXR-6", "PIN TABLE"] {
+        assert!(!lines[0].contains(text), "{text} in the log: {}", lines[0]);
+    }
     Ok(())
 }
 
@@ -1538,11 +1673,29 @@ fn the_person_settles_a_split_row_in_the_pins_item_and_the_pins_are_applied() ->
     assert_eq!(data["rows"][0]["direction"], "input");
     assert_eq!(data["source"]["page"], 1);
     // The person's direction is recorded as theirs and written again.
-    let fb = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let fb = ran.outcome.ledger.get(FB).ok_or("no FB direction")?;
     assert_eq!(fb.status, Status::Settled);
     let answer = fb.answer.as_ref().ok_or("unanswered")?;
-    assert_eq!(answer.by, "person");
-    assert!(answer.why.contains("output"), "{}", answer.why);
+    assert_eq!(
+        (answer.by.as_str(), answer.value.as_str()),
+        ("person", "output")
+    );
+    // The model's answer before it is in the run's record: a different
+    // value, by another hand, which the bench can tell apart.
+    assert_eq!(
+        recorded(&ran, FB)?,
+        vec![
+            ("model".to_owned(), "input".to_owned()),
+            ("model".to_owned(), "input".to_owned()),
+            ("person".to_owned(), "output".to_owned()),
+        ],
+        "written, split by the vote, set by the person"
+    );
+    // The pin itself, its name and printed type, stays the model's.
+    let pin = ran.outcome.ledger.get("pin/6").ok_or("no pin 6")?;
+    let read = pin.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!((read.by.as_str(), read.value.as_str()), ("model", "FB"));
+    assert_eq!(pin.candidates[0].evidence[0].quote, "S");
     assert!(
         ran.record.contains(r#"\"direction\":\"output\""#),
         "the row is written again with the person's direction"
@@ -1587,6 +1740,304 @@ fn pins_the_person_leaves_are_read_and_not_applied() -> Fallible {
         "{}",
         ended.summary
     );
+    Ok(())
+}
+
+/// Write the corpus's cases as the bench command reads them (each case's
+/// `case.json` with its datasheets made from `pages.json`) into the folder
+/// `SPARKSMITH_BENCH_CORPUS_OUT` names, for a live bench run of the
+/// command. Run with `cargo test -p sparksmith-assist
+/// write_the_corpus_for_the_bench_command -- --ignored`.
+#[test]
+#[ignore = "writes a corpus for a live bench run"]
+fn write_the_corpus_for_the_bench_command() -> Fallible {
+    use std::collections::BTreeMap;
+    let out = PathBuf::from(
+        std::env::var_os("SPARKSMITH_BENCH_CORPUS_OUT").ok_or("set SPARKSMITH_BENCH_CORPUS_OUT")?,
+    );
+    let cases = plugin_folder().join("cases");
+    for entry in std::fs::read_dir(&cases)? {
+        let from = entry?.path();
+        let Some(name) = from.file_name() else {
+            continue;
+        };
+        let to = out.join(name);
+        std::fs::create_dir_all(&to)?;
+        std::fs::copy(from.join("case.json"), to.join("case.json"))?;
+        let sheets: BTreeMap<String, Vec<String>> =
+            serde_json::from_slice(&std::fs::read(from.join("pages.json"))?)?;
+        for (file, pages) in &sheets {
+            let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+            std::fs::write(to.join(file), crate::fixtures::text_pdf(&pages))?;
+        }
+    }
+    Ok(())
+}
+
+/// The decision id of FB's one function's direction.
+const FB: &str = "pin/6/function/FB/direction";
+
+/// Each answer the run recorded for decision `id`, in order: who gave it
+/// and its value.
+fn recorded(ran: &Ran, id: &str) -> Fallible<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for line in ran.record.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        for request in row["requests"].as_array().into_iter().flatten() {
+            for decision in request["record"]["decisions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if decision["id"] == id {
+                    out.push((
+                        decision["answer"]["by"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        decision["answer"]["value"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Values the generator refuses (its leads thicker than the span leaves
+/// outside the body), as the several-presets-fit run read them.
+fn refused_values(id: &str) -> Value {
+    says(
+        id,
+        "package-values",
+        json!({"params": {"body_height": 1_450_000, "body_length": 2_900_000,
+            "body_width": 1_600_000, "foot_length": 450_000, "lead_thickness": 300_000,
+            "pitch": 950_000, "standoff": 100_000},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    )
+}
+
+/// The generator refuses the values read off the drawing on every
+/// attempt. package.values asks when unverified, so once the attempts are
+/// spent the person decides, with the refusal and the drawing's page;
+/// the run does not fail. The person takes the preset's own values: the
+/// package is made from them, held to the drawing, by the person.
+#[test]
+fn values_the_generator_keeps_refusing_go_to_the_person_not_to_a_failed_run() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            refused_values("a3"),
+            refused_values("a4"),
+            refused_values("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_ne!(outcome, Outcome::Failed, "{result}\n{}", ran.record);
+    // The card: the generator's refusal and the drawing's page as evidence.
+    assert!(
+        ran.person.shown.iter().any(|id| id == "package/values"),
+        "{:?}",
+        ran.person.shown
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    let answer = values.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person", "{}", ran.record);
+    assert!(
+        answer.why.contains("The generator refused these values"),
+        "{}",
+        answer.why
+    );
+    // The card the person saw, in the record: both choices, the
+    // generator's refusal quoted beside the drawing's page.
+    let card = decided(&ran, "package/values")?;
+    let choices: Vec<&str> = card["candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["value"].as_str())
+        .collect();
+    assert_eq!(choices, ["preset", "edit", "unmade"]);
+    assert!(
+        card["candidates"][0]["evidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| e["reference"] == "library.generate_part"
+                && e["quote"]
+                    .as_str()
+                    .is_some_and(|q| q.contains("lead thickness"))),
+        "{card}"
+    );
+    // Made from the preset alone, then the pins as usual.
+    assert!(ran.record.contains(r#"\"params\":{}"#), "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// The decision of the first card the run asked the person about with id
+/// `id`, as its record has it.
+fn decided(ran: &Ran, id: &str) -> Fallible<Value> {
+    for line in ran.record.lines() {
+        let row: Value = serde_json::from_str(line)?;
+        for request in row["requests"].as_array().into_iter().flatten() {
+            if request["decide"]["decision"]["id"] == id {
+                return Ok(request["decide"]["decision"].clone());
+            }
+        }
+    }
+    Err(format!("no card for {id}").into())
+}
+
+/// The person gives the values: from the card, the values item shows the
+/// model's last values with the generator's refusal beside them. A value
+/// changed in the table is checked against the generator at once (its
+/// words come back into the same item); Make makes the package with the
+/// person's values, recorded as theirs.
+#[test]
+fn the_person_gives_the_values_the_generator_refused_and_the_package_is_made() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        picks: vec![("package/values", "edit")],
+        // A value the generator still refuses, then the right one, then
+        // Make.
+        acts: vec!["values", "values", "make"],
+        values: vec![
+            json!({"cells": [{"part": "values", "row": "lead_thickness", "column": "value", "value": "0.4"}]}),
+            json!({"cells": [{"part": "values", "row": "lead_thickness", "column": "value", "value": "0.1"}]}),
+        ],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            refused_values("a3"),
+            refused_values("a4"),
+            refused_values("a5"),
+        ],
+        &mut session,
+    )?;
+    let (outcome, result) = result(&ran.outcome).map_err(|e| format!("{e}\n{}", ran.record))?;
+    assert_ne!(outcome, Outcome::Failed, "{result}\n{}", ran.record);
+    // The item, first with the model's values and the refusal, then with
+    // the generator's words on the person's 0.4, then taking 0.1.
+    let shown: Vec<&Value> = ran
+        .person
+        .items
+        .iter()
+        .filter(|(layout, _)| layout == "values")
+        .map(|(_, data)| data)
+        .collect();
+    assert_eq!(shown.len(), 3, "{:?}", ran.person.items);
+    let thickness = |data: &Value| {
+        data["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["param"] == "lead_thickness"))
+            .map(|r| r["value"].clone())
+    };
+    assert_eq!(thickness(shown[0]), Some(json!("0.3")));
+    assert!(
+        shown[0]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("lead thickness")),
+        "{}",
+        shown[0]
+    );
+    assert_eq!(thickness(shown[1]), Some(json!("0.4")));
+    assert!(
+        shown[1]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("refuses")),
+        "{}",
+        shown[1]
+    );
+    assert_eq!(thickness(shown[2]), Some(json!("0.1")));
+    assert!(
+        shown[2]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("accepts")),
+        "{}",
+        shown[2]
+    );
+    assert_eq!(shown[0]["source"]["page"], 2);
+    // Made with the person's values, by the person.
+    assert!(
+        ran.record.contains(r#"\"lead_thickness\":100000"#),
+        "{}",
+        ran.record
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    let answer = values.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person", "{}", ran.record);
+    assert_eq!(session.engine().project().library.components.len(), 1);
+    assert_eq!(result["pins"], "applied", "{result}");
+    Ok(())
+}
+
+/// The whole path, measured: the vote splits on FB, the person sets the
+/// other direction in the pins item and the pins are applied; the run's
+/// measurement counts pin 6 as changed by the person, not confirmed.
+#[test]
+fn a_direction_the_person_changes_in_the_pins_item_is_measured_as_changed() -> Fallible {
+    use crate::engine::measure::{Measure, measure, read_record};
+    let odd = pins_with("p1", |rows| rows[5] = row("6", "FB", "S", Some("input")));
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"part": "pins", "row": "6", "column": "direction", "value": "output"}]})],
+        ..Chooser::default()
+    };
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        S_TABLE,
+        vec![odd, fb_vote("v1", "input"), fb_vote("v2", "output")],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}");
+    let written: Measure = serde_json::from_str(&ran.measure)?;
+    assert_eq!(written, measure(&read_record(&ran.record)?));
+    let fb = written
+        .decisions
+        .iter()
+        .find(|d| d.id == FB)
+        .ok_or("FB's direction measured")?;
+    assert!(
+        fb.person && fb.changed && !fb.confirmed,
+        "{fb:?}\n{}",
+        ran.record
+    );
+    assert_eq!(
+        (fb.kind.as_str(), fb.by.as_str()),
+        ("pin.direction", "person")
+    );
+    let kind = written.kinds.get(&fb.kind).ok_or("its kind")?;
+    assert_eq!((kind.changed, kind.confirmed), (1, 0), "{kind:?}");
     Ok(())
 }
 

@@ -137,6 +137,8 @@ pub struct RunBlock {
     /// "Not tuned for your model; …": shown under the block's line, open
     /// or folded.
     pub warning: Option<String>,
+    /// The waiting item the chat last brought into view at its top.
+    revealed: Option<u32>,
 }
 
 impl RunBlock {
@@ -163,6 +165,7 @@ impl RunBlock {
             warning: None,
             used: Usage::default(),
             started: None,
+            revealed: None,
         }
     }
 
@@ -833,6 +836,9 @@ pub struct RunBlocks {
     /// The item open larger: its block's key and its id.
     pub larger: Option<(u64, u32)>,
     pub outbox: Vec<RunAction>,
+    /// A newly waiting item was brought into view this frame
+    /// ([`Self::take_revealed`]).
+    revealed: bool,
 }
 
 impl RunBlocks {
@@ -892,6 +898,12 @@ impl RunBlocks {
         Ok(())
     }
 
+    /// Whether a newly waiting item was brought into view since the last
+    /// call: the chat then stops following its end.
+    pub fn take_revealed(&mut self) -> bool {
+        std::mem::take(&mut self.revealed)
+    }
+
     /// The title of the item open larger.
     pub fn larger_title(&self) -> Option<String> {
         let (key, id) = self.larger?;
@@ -920,6 +932,7 @@ impl RunBlocks {
                 Did::Run(action) => self.outbox.push(action),
                 Did::Larger(id) => self.larger = Some((key, id)),
                 Did::Back => self.larger = None,
+                Did::Revealed => self.revealed = true,
             }
         }
     }
@@ -974,6 +987,7 @@ impl RunBlocks {
                 Did::Run(action) => self.outbox.push(action),
                 Did::Larger(_) => {}
                 Did::Back => self.larger = None,
+                Did::Revealed => {}
             }
         }
         true
@@ -992,6 +1006,9 @@ enum Did {
     Run(RunAction),
     Larger(u32),
     Back,
+    /// A newly waiting item was scrolled to its top: the chat stops
+    /// following its end.
+    Revealed,
 }
 
 /// Draw `block` (the child at `path` of block `key`), its steps when open.
@@ -1070,7 +1087,10 @@ fn show_block(
                         let id = *id;
                         if larger == Some((key, id)) && path.is_empty() {
                             let title = block.item_title(id);
-                            ui.horizontal(|ui| {
+                            // Wrapped, as every line of the column: a row
+                            // that cannot wrap widens the column under it
+                            // (and the dock cuts its other edge).
+                            ui.horizontal_wrapped(|ui| {
                                 chat_cards::note(ui, &format!("{title} is open larger"));
                                 if sparksmith_ui::ui_kit::button(
                                     ui,
@@ -1083,15 +1103,33 @@ fn show_block(
                                 }
                             });
                         } else {
-                            draw_item(
-                                ui,
-                                Where { engine, key },
-                                block,
-                                id,
-                                false,
-                                active && focus == Some(id),
-                                actions,
-                            );
+                            let holds = active && focus == Some(id);
+                            let drawn = ui
+                                .scope(|ui| {
+                                    draw_item(
+                                        ui,
+                                        Where { engine, key },
+                                        block,
+                                        id,
+                                        false,
+                                        holds,
+                                        actions,
+                                    );
+                                })
+                                .response
+                                .rect;
+                            // A newly waiting item comes into view at its
+                            // top, once: a tall one showed only its bottom
+                            // while the chat followed its end.
+                            if holds && block.revealed != Some(id) {
+                                block.revealed = Some(id);
+                                let top = egui::Rect::from_min_size(
+                                    drawn.min,
+                                    egui::vec2(drawn.width(), 1.0),
+                                );
+                                ui.scroll_to_rect(top, Some(egui::Align::TOP));
+                                actions.push(Did::Revealed);
+                            }
                         }
                     }
                     Step::Model {

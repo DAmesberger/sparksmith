@@ -178,12 +178,11 @@ mod tests {
     fn glyphs_are_drawn_shapes_not_text() {
         let ctx = egui::Context::default();
         for level in Level::ALL {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 severity_glyph(ui.painter(), egui::pos2(20.0, 20.0), 14.0, level);
                 // A degenerate size draws nothing rather than a broken mark.
                 severity_glyph(ui.painter(), egui::pos2(60.0, 20.0), f32::NAN, level);
             });
-            output.textures_delta.clear();
             let shapes: Vec<_> = output.shapes.iter().filter(|s| !matches!(s.shape, egui::Shape::Noop)).collect();
             assert!(!shapes.is_empty(), "{level:?} drew nothing");
             assert!(shapes.iter().all(|s| !matches!(s.shape, egui::Shape::Text(_)) && s.shape.visual_bounding_rect().max.x < 40.0), "{level:?}");

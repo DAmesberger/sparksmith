@@ -219,6 +219,7 @@ fn run(
             window: true,
             keep,
             cache: None,
+            log: None,
         },
         &mut backend,
         &mut session,
@@ -307,10 +308,9 @@ fn a_plugin_runs_on_the_session_through_the_front_door_and_is_kept() -> Fallible
     );
 
     // What was kept replays with no model and no session.
-    let rows: Vec<StepRow> = std::fs::read_to_string(keep.join(RECORD_FILE))?
-        .lines()
-        .map(serde_json::from_str)
-        .collect::<std::result::Result<_, _>>()?;
+    let rows: Vec<StepRow> =
+        crate::engine::measure::read_record(&std::fs::read_to_string(keep.join(RECORD_FILE))?)?
+            .steps;
     assert_eq!(rows.len() as u64, ran.chat.steps);
     assert!(rows.iter().all(|row| row.record == "step" && row.fuel > 0));
     let runtime = WasmiRuntime::new(Limits::DEFAULT);
@@ -435,6 +435,7 @@ fn a_kept_run_goes_on_in_another_process_on_the_plugin_it_started_with() -> Fall
                 window: true,
                 keep: Some(&keep),
                 cache: None,
+                log: None,
             },
             backend,
             session,
@@ -501,6 +502,7 @@ fn a_model_without_a_tuned_harness_runs_with_the_warning() -> Fallible {
             window: true,
             keep: None,
             cache: None,
+            log: None,
         },
         &mut backend,
         &mut session,
@@ -628,12 +630,14 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
     let pass = |bundle: &Bundle,
                 replies: Vec<Value>,
                 cache: &mut FolderCache|
-     -> Fallible<(Vec<_>, usize)> {
+     -> Fallible<(Vec<_>, usize, Vec<crate::engine::measure::Measure>)> {
         let mut backend = openai(replies, &config);
         let mut scores = Vec::new();
+        let mut measures = Vec::new();
         for folder in &folders {
             let case = Case::load(folder, &["datasheets"])?;
             let mut session = profiled_session();
+            let kept = tempfile::tempdir()?;
             let outcome = run_plugin(
                 PluginRun {
                     bundle,
@@ -643,20 +647,25 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
                     named: None,
                     via: String::new(),
                     window: false,
-                    keep: None,
+                    keep: Some(kept.path()),
                     cache: Some(&mut *cache),
+                    log: None,
                 },
                 &mut backend,
                 &mut session,
                 &mut Oracle::new(&case),
                 &AtomicBool::new(false),
             )?;
-            scores.push(score(&case, &outcome));
+            let record = std::fs::read_to_string(kept.path().join(RECORD_FILE))?;
+            let measured =
+                crate::engine::measure::measure(&crate::engine::measure::read_record(&record)?);
+            scores.push(score(&case, &outcome, &measured));
+            measures.push(measured);
         }
-        Ok((scores, backend.wire.posts.len()))
+        Ok((scores, backend.wire.posts.len(), measures))
     };
     let answers = || -> Vec<Value> { (1..=4).map(|n| count(&format!("a{n}"), json!(5))).collect() };
-    let (scores, asked) = pass(&bundle, answers(), &mut cache)?;
+    let (scores, asked, sent) = pass(&bundle, answers(), &mut cache)?;
     assert_eq!(asked, 4);
     assert_eq!((cache.hits, cache.misses), (0, 4));
 
@@ -699,6 +708,11 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
         (2, 1)
     );
     assert_eq!(measured.kinds["package.generator"].person, 3);
+    // Each kind carries what its decisions spent, from the runs' measurements:
+    // the pin table's one request a case, over the dev and held cases.
+    assert_eq!(measured.kinds["pin.table"].requests, 3);
+    assert!(measured.kinds["pin.table"].input_tokens > 0);
+    assert_eq!(measured.kinds["package.generator"].requests, 0);
     assert_eq!(measured.medians.requests, 1);
     let folder = bundle.loaded.folder.join("harnesses/small");
     write_results(&folder, &measured)?;
@@ -731,13 +745,34 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
 
     // Run again with nothing changed: every answer comes from the cache
     // and the model is not asked. The scores are the same.
-    let (cached, asked) = pass(&again, Vec::new(), &mut cache)?;
+    let (cached, asked, reused) = pass(&again, Vec::new(), &mut cache)?;
     assert_eq!(asked, 0);
     assert_eq!(cache.hits, 4);
+    // Nothing was sent, so nothing was spent: each case's tokens are
+    // what the first pass spent, reused, with no model time.
+    for (first, again) in sent.iter().zip(&reused) {
+        assert_eq!(again.totals, crate::engine::measure::Spent::default());
+        assert_eq!(again.reused, first.totals);
+        assert_eq!(again.model_ms, 0.0);
+        assert!(again.requests.iter().all(|r| r.cached));
+    }
+    assert!(
+        cached
+            .iter()
+            .all(|c| c.requests == 0 && c.input_tokens == 0)
+    );
     let same = |a: &[crate::engine::bench::CaseScore], b: &[crate::engine::bench::CaseScore]| {
-        a.iter()
-            .zip(b)
-            .all(|(a, b)| (a.right, &a.kinds, &a.ended) == (b.right, &b.kinds, &b.ended))
+        a.iter().zip(b).all(|(a, b)| {
+            // How each decision came out; what it spent differs when an
+            // answer is reused from the cache.
+            let judged = |s: &crate::engine::bench::CaseScore| {
+                s.kinds
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.right, v.wrong, v.person, v.unverified))
+                    .collect::<Vec<_>>()
+            };
+            (a.right, judged(a), &a.ended) == (b.right, judged(b), &b.ended)
+        })
     };
     assert!(same(&scores, &cached));
 
@@ -762,6 +797,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
             grant: caller(&config),
             cases: &folders,
             out: Some(&out),
+            log: None,
         },
         &mut backend,
         &mut || Ok(profiled_session()),

@@ -37,6 +37,8 @@ mod kit;
 pub mod list;
 mod proj;
 pub mod severity;
+#[cfg(test)]
+mod test_frame;
 mod tokens;
 mod triad;
 

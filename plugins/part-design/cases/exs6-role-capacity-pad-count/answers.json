@@ -1,0 +1,251 @@
+[
+  {
+    "step": "find-pages",
+    "result": {
+      "document": "exr6.pdf",
+      "pin_table": 1,
+      "drawing": 2,
+      "ordering": 3
+    }
+  },
+  {
+    "step": "package",
+    "result": {
+      "code": "SOT-23-6",
+      "terminals": 6,
+      "pitch": "0.95mm"
+    }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 0.95
+        }
+      }
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "pins": [
+        {
+          "number": "1",
+          "name": "VDD",
+          "type": "P",
+          "functions": [
+            {
+              "label": "VDD",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "SCK",
+          "type": "I",
+          "functions": [
+            {
+              "label": "SCK",
+              "direction": "input",
+              "peripheral": "SPI0",
+              "role": "SCK"
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "SDI",
+          "type": "I",
+          "functions": [
+            {
+              "label": "SDI",
+              "direction": "input",
+              "peripheral": "SPI0",
+              "role": "SDI"
+            }
+          ]
+        },
+        {
+          "number": "5",
+          "name": "SDO",
+          "type": "O",
+          "functions": [
+            {
+              "label": "SDO",
+              "direction": "output",
+              "peripheral": "SPI0",
+              "role": "SDO"
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "CS",
+          "type": "I",
+          "functions": [
+            {
+              "label": "CS",
+              "direction": "input"
+            }
+          ]
+        }
+      ],
+      "peripherals": [
+        {
+          "label": "SPI0",
+          "kind": "spi",
+          "roles": [
+            {
+              "label": "SCK",
+              "capacity": 2
+            },
+            {
+              "label": "SDI",
+              "capacity": 1
+            },
+            {
+              "label": "SDO",
+              "capacity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "pins": [
+        {
+          "number": "1",
+          "name": "VDD",
+          "type": "P",
+          "functions": [
+            {
+              "label": "VDD",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "SCK",
+          "type": "I",
+          "functions": [
+            {
+              "label": "SCK",
+              "direction": "input",
+              "peripheral": "SPI0",
+              "role": "SCK"
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "SDI",
+          "type": "I",
+          "functions": [
+            {
+              "label": "SDI",
+              "direction": "input",
+              "peripheral": "SPI0",
+              "role": "SDI"
+            }
+          ]
+        },
+        {
+          "number": "5",
+          "name": "SDO",
+          "type": "O",
+          "functions": [
+            {
+              "label": "SDO",
+              "direction": "output",
+              "peripheral": "SPI0",
+              "role": "SDO"
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "CS",
+          "type": "I",
+          "functions": [
+            {
+              "label": "CS",
+              "direction": "input"
+            }
+          ]
+        }
+      ],
+      "peripherals": [
+        {
+          "label": "SPI0",
+          "kind": "spi",
+          "roles": [
+            {
+              "label": "SCK",
+              "capacity": 1
+            },
+            {
+              "label": "SDI",
+              "capacity": 1
+            },
+            {
+              "label": "SDO",
+              "capacity": 1
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "step": "marking-page",
+    "result": {
+      "document": "exr6.pdf",
+      "page": 3
+    }
+  },
+  {
+    "step": "marking",
+    "result": {
+      "lines": [
+        {
+          "parts": [
+            {
+              "text": "EX6",
+              "kind": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]
