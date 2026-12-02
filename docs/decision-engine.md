@@ -7,7 +7,7 @@ The contract of the [design](design/decision-engine.md) (slice E0), with the hos
 | Word | Meaning |
 |---|---|
 | Plugin | A workflow folder: a full harness for one task. Every workflow is one |
-| Module | The plugin's WebAssembly file: its logic. One capability, `step`, effect `none`, no imports. A workflow without one runs on the shipped `steps` module (slice E2) |
+| Module | The plugin's WebAssembly file: its logic. One capability, `step`, effect `none`, no imports, at most 4 MiB. A workflow without one runs its manifest's `steps` on the app's step runner |
 | Harness | A folder of data under `harnesses/`, tuned for the models its `harness.json` lists: prompts, policies, schemas, examples, tool selection, loop settings, and the measured results |
 | Step | One call of the module: `step(state, event) → (state, requests)` |
 | State | The plugin's own canonical JSON text, opaque to the host, at most 24 KiB. It holds what is open, never content or settled decisions |
@@ -61,7 +61,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 
 | Event | Carries |
 |---|---|
-| `start` | `inputs` (text: the run's inputs by name; a `files` input is its attached documents, never a path), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
+| `start` | `inputs` (text: the run's inputs by name; a `files` input is a list, never a path: each PDF an attached document `{title, pages}`, any other file one the run holds `{title, handle, media_type, bytes}`, its type read off its content and bounded by it, an SVG at most 1 MiB and a PNG 16 MiB), `policies` (text: the selected harness's `policies.json`), `host {window, vision}`, `via` (what started the run: empty for the chat, else a contribution's id) |
 | `reply` | To `call` or `data`: `handle`, `view` (text: an object from each `want` pointer to what it reads; a `*` segment of a pointer reads every element of a list, so `/rows/*/name` is the list of the rows' names), `cut`, `revision?`, `refusal? {code, message}` |
 | `model` | To `model`: `answers` (one text per sample that fits the schema; the empty text for an answer too large for the event, which the plugin reads through its handle), `handles`, `refusals` (samples that did not fit, with where they broke), `usage`, and `samples`: each sample's usage in the order asked, so a vote's cost is known per sample |
 | `answer` | To `decide`, or to an item that waits `once`: `action`, `values` (text: `{"value": …}` for a decision; an `ItemAnswer` for an item) |
@@ -87,7 +87,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 | `checkpoint {label}` | Closes the run's undo step and opens the next under this label |
 | `done {outcome, summary, result}` | Ends the run |
 
-**Limits** (`step::limits`; the host's own, `sparksmith_generators::Limits::DEFAULT`, are unchanged):
+**Limits** (`step::limits`, and the host's `sparksmith_generators::Limits::DEFAULT`):
 
 | Bound | Value | Why |
 |---|---|---|
@@ -99,6 +99,7 @@ The host calls `sparksmith_invoke` with the ABI's own `Invoke`: `capability: "st
 | Names | 256 bytes; lists of names 64 | |
 | Samples of one model request | 9 | |
 | Fuel, memory | 500 M and 32 MiB a step | The host's, as for generators |
+| Module | 4 MiB (a generator's: 1 MiB) | A step plugin is a whole harness; chosen by the module's declared `step`, never its name (`Limits::step_module_bytes`) |
 
 The host checks every output with `Output::check` before it acts on any request of it. An output that fails ends the run as failed, naming the bound.
 
@@ -122,7 +123,7 @@ A signal is told once per window frame at most, with the latest values. `changed
 ```
 <id>/
   workflow.json            the manifest (below)
-  <id>.wasm                the module; absent: the shipped steps module runs the manifest's steps
+  <id>.wasm                the module; absent: the app's step runner runs the manifest's steps
   method.md                the text an external agent gets as the MCP prompt
   harnesses/<name>/
     harness.json           the models it is for; the read entries a model request may use; the loop's settings
@@ -320,14 +321,16 @@ Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
 
 **The cache** (`bench::ModelCache`, `FolderCache`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
 
-## What each slice after this one owns
+## Who owns what
 
 | Slice | Owns | Does not touch |
 |---|---|---|
-| E1 host loop (built) | `crates/assist/src/engine/`; `crates/generators` (`invoke_raw`, `Loaded::step`, `describe_harness`); `crates/generator-sdk/src/step.rs`; `crates/step-fixture/`; `crates/assist/src/desk.rs` (`Desk::rehearse` for `dry_run`) | The wire types; the item layouts |
+| E1 host loop | `crates/assist/src/engine/`; `crates/generators` (`invoke_raw`, `Loaded::step`, `describe_harness`); `crates/generator-sdk/src/step.rs`; `crates/step-fixture/`; `crates/assist/src/desk.rs` (`Desk::rehearse` for `dry_run`) | The wire types; the item layouts |
 | E2 `steps` module | `generators/steps/` or a like folder for the module's source; the shipped bundle; `crates/assist/src/workflow/runner.rs` (deleted when the tests pass on the module) | `step.rs` |
-| E3, E4 items | `crates/ui/src/chat_cards.rs` and files beside it for the components; `apps/sparksmith/src/workflow_cards.rs`; the run block, the window, the redraw from the record; the text forms | The layout types, except to add a component with its check |
+| E3–E5 items | `crates/ui/src/chat_cards.rs` and `crates/ui/src/items/` for the components and the views; `apps/sparksmith/src/workflow_cards.rs`, `run_blocks.rs` and `items_host.rs`: the run block, the larger pane, the redraw from the record; the text forms | The layout types, except to add a component with its check |
 | K0 translator as entries | `crates/kicad`, `crates/automation/src/kicad_import.rs`, `kicad_models/`, the catalog | Everything above |
+| P1–P6 part design | `plugins/part-design/`: the plugin's crate, its bundle and its corpus cases, one module per stage (`pins.rs`, `modes.rs`, `rules.rs`, `marking.rs`, `publish.rs`) handing on through `next`; the engine entries its verifiers call, each in its own module of the catalog | The wire; another stage's module |
+| K1, K2 KiCad import | `plugins/kicad-import/` | The translator's entries (K0); part design |
 | T1, T3 | `crates/assist/src/engine/bench.rs`, the bench's command, the card's tuned line | The wire |
 | X1 to X6 | The places, the signals, the contributions' registration in the app | The wire, except to add a signal's name here |
 

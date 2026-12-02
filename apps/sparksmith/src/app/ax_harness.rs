@@ -21,9 +21,16 @@ pub(crate) const WINDOW: egui::Vec2 = egui::vec2(1380.0, 900.0);
 /// egui's click time, and separate clicks are never a double-click.
 const FRAME_SECONDS: f64 = 0.25;
 
-/// How long [`Ax::until`] waits, in real time, for work off the UI thread:
-/// generous, as a loaded CI machine runs many such tests at once.
-pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+/// The outer bound of [`Ax::until`], in real time. A wait ends on its
+/// condition, or as soon as the run it waits on has ended without it; this
+/// bound only stops a test that hangs. A plugin run's steps each take a
+/// frame of the whole app (its engine calls are lent to the UI thread), so
+/// on a loaded machine a run takes minutes: the bound is far above that.
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// Frames [`Ax::until`] still draws after the run it waited on ended, so
+/// what the run sent last is drawn before the wait gives up on it.
+const AFTER_THE_RUN: usize = 120;
 
 /// Frames [`Ax::click`] follows a widget that is still moving.
 const MOVES: usize = 8;
@@ -481,20 +488,48 @@ impl Ax {
         self.frame(vec![egui::Event::Text(text.into())]);
     }
 
-    /// Frames until `done`, or an error naming `what` after [`PATIENCE`]
-    /// of real time: background work (a model thread, a reader) runs at the
-    /// machine's pace, not the frames'.
+    /// Frames until `done`. Background work (a run's steps, a model
+    /// thread, a reader) goes at the machine's pace, so the wait is for the
+    /// condition, not a time: it gives up early only when a run it saw
+    /// going has ended without it (after [`AFTER_THE_RUN`] frames to draw
+    /// what the run sent), and otherwise only at [`PATIENCE`], the bound
+    /// for a hung test. Either error names `what` and the chat's state.
     pub(crate) fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) -> Fallible {
-        let deadline = std::time::Instant::now() + PATIENCE;
+        let started = std::time::Instant::now();
+        let mut saw_run = false;
+        let mut after_run = 0;
         loop {
             self.frame(vec![]);
             if done(self) {
                 return Ok(());
             }
-            if std::time::Instant::now() > deadline {
-                return Err(format!("{what} did not happen").into());
+            if self.app.assistant.run.is_some() {
+                saw_run = true;
+                after_run = 0;
+            } else if saw_run {
+                after_run += 1;
+                if after_run > AFTER_THE_RUN {
+                    return Err(format!(
+                        "{what} did not happen: the run ended without it; the chat is {:?}",
+                        self.app.assistant.conversation.state
+                    )
+                    .into());
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if started.elapsed() > PATIENCE {
+                return Err(format!(
+                    "{what} did not happen in {} minutes, the bound for a hung test; the chat is {:?}, {}",
+                    PATIENCE.as_secs() / 60,
+                    self.app.assistant.conversation.state,
+                    if self.app.assistant.run.is_some() {
+                        "its run still going"
+                    } else {
+                        "no run going"
+                    }
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 }
