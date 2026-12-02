@@ -263,6 +263,8 @@ impl App {
         let log = data
             .as_ref()
             .map(|data| data.join(sparksmith_assist::engine::measure::LOG_FILE));
+        // The other plugins it may start as children.
+        let children = self.child_plugins(&loaded.workflow.id);
         let mut job = plugin_worker::start_plugin_run(
             PluginStart {
                 loaded,
@@ -271,6 +273,7 @@ impl App {
                 config,
                 folder,
                 log,
+                children,
             },
             connect,
             wake,
@@ -281,6 +284,19 @@ impl App {
             .items
             .push(crate::assistant::Item::Run(key));
         Ok(job)
+    }
+
+    /// The plugins (workflows with a module of their own) available here
+    /// besides `id`: what a run of `id` may start as children. Its grant
+    /// holds each to the parent's reach.
+    fn child_plugins(&mut self, id: &str) -> Vec<sparksmith_assist::workflow::Loaded> {
+        self.workflow_cards
+            .listed()
+            .iter()
+            .filter(|l| l.id != id && l.available())
+            .filter_map(|l| l.loaded.clone())
+            .filter(|l| l.workflow.module.is_some())
+            .collect()
     }
 
     /// What a plugin run sent.
