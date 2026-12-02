@@ -80,6 +80,44 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
         answered(&ran, "part/publish").map(|(value, by, _)| (value, by)),
         Some(("publish".into(), "person".into()))
     );
+    // The card said what publishing makes: each lineage with the revision
+    // it gets, the made component's second and the Part's first, and that
+    // the set is publishable.
+    let card = ran
+        .outcome
+        .ledger
+        .get("part/publish")
+        .ok_or("no publish decision")?;
+    let makes = card
+        .candidates
+        .iter()
+        .find(|c| c.value == "publish")
+        .and_then(|c| c.evidence.iter().find(|e| e.reference == "component.check"))
+        .map(|e| e.quote.clone())
+        .ok_or("the card shows no publish set")?;
+    let (count, set) = makes
+        .strip_prefix("publishable: ")
+        .and_then(|rest| rest.split_once(" new revisions: "))
+        .ok_or_else(|| format!("not a publish set: {makes}"))?;
+    let lineages: Vec<&str> = set.split("; ").collect();
+    assert_eq!(
+        count.parse::<usize>()?,
+        lineages.len(),
+        "{makes}\n{}",
+        ran.record
+    );
+    assert!(
+        lineages
+            .iter()
+            .any(|l| l.starts_with("component ") && l.ends_with(" at revision 2")),
+        "{makes}"
+    );
+    assert!(
+        lineages
+            .last()
+            .is_some_and(|l| l.starts_with("part ") && l.ends_with(" at revision 1")),
+        "{makes}"
+    );
     let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
     assert_eq!(
         cards,

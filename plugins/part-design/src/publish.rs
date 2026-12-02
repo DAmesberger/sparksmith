@@ -233,7 +233,8 @@ fn publish_decision(state: &State) -> Decision {
         reference: "component.check".into(),
         page: 0,
         location: "the publish set".into(),
-        quote: crate::pins::cut(state.note.clone()),
+        // What publishing makes, whole: each lineage with its revision.
+        quote: state.note.clone(),
     };
     Decision {
         id: "part/publish".into(),
@@ -245,10 +246,7 @@ fn publish_decision(state: &State) -> Decision {
         candidates: vec![
             Candidate {
                 value: PUBLISH.into(),
-                title: crate::pins::cut(format!(
-                    "Publish: {}; the review report is accepted",
-                    state.note
-                )),
+                title: crate::pins::cut(format!("Publish, the review accepted; {}", state.note)),
                 evidence: vec![
                     preview.clone(),
                     Evidence {
@@ -359,6 +357,11 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 &[
                     "/result/publishable",
                     "/result/publish_with/*/id",
+                    "/result/publish_with/*/kind",
+                    "/result/publish_with/*/revision",
+                    "/result/revision/kind",
+                    "/result/revision/id",
+                    "/result/revision/revision",
                     "/result/blocked_by/*/id",
                     "/result/findings/*/message",
                     "/result/findings/*/blocks",
@@ -488,6 +491,17 @@ struct Checked {
     publishable: bool,
     #[serde(rename = "/result/publish_with/*/id", default)]
     with: Vec<u64>,
+    #[serde(rename = "/result/publish_with/*/kind", default)]
+    with_kinds: Vec<String>,
+    #[serde(rename = "/result/publish_with/*/revision", default)]
+    with_revisions: Vec<u64>,
+    /// The Part draft's own pending revision.
+    #[serde(rename = "/result/revision/kind", default)]
+    kind: String,
+    #[serde(rename = "/result/revision/id", default)]
+    id: u64,
+    #[serde(rename = "/result/revision/revision", default)]
+    revision: u64,
     #[serde(rename = "/result/blocked_by/*/id", default)]
     blocked: Vec<u64>,
     #[serde(rename = "/result/findings/*/message", default)]
@@ -497,6 +511,27 @@ struct Checked {
 }
 
 impl Checked {
+    /// What one publish makes: each lineage with the revision it gets,
+    /// those it needs first, the Part last.
+    fn makes(&self) -> String {
+        let mut made: Vec<String> = self
+            .with
+            .iter()
+            .zip(&self.with_kinds)
+            .zip(&self.with_revisions)
+            .map(|((id, kind), revision)| {
+                format!("{} {id} at revision {revision}", kind.replace('_', " "))
+            })
+            .collect();
+        made.push(format!(
+            "{} {} at revision {}",
+            self.kind.replace('_', " "),
+            self.id,
+            self.revision
+        ));
+        made.join("; ")
+    }
+
     /// The messages of the findings that block.
     fn blocking(&self) -> String {
         let said: Vec<&str> = self
@@ -572,6 +607,7 @@ pub fn replied(
         "pub-check" => {
             let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
             state.publish_with = checked.with.clone();
+            state.publishing = checked.makes();
             state.blocked = checked.blocked.clone();
             if !state.blocked.is_empty() {
                 ask(state, "pub-blocked", Phase::Checks)
@@ -609,10 +645,9 @@ pub fn replied(
                 // makes, and that it passes the rules the publish applies.
                 // (An ask-class entry has no dry run.)
                 state.note = format!(
-                    "{} new revisions, the Part {} by {} among them; their checks pass",
+                    "publishable: {} new revisions: {}",
                     publish_set(state).len(),
-                    state.mpn,
-                    state.manufacturer
+                    state.publishing
                 );
                 let decision = publish_decision(state);
                 put(state, "pub-ask", Phase::Publish, decision, "")

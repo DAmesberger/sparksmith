@@ -394,6 +394,9 @@ pub struct State {
     pub publish_with: Vec<u64>,
     #[serde(default)]
     pub blocked: Vec<u64>,
+    /// What one publish makes: each lineage with the revision it gets.
+    #[serde(default)]
+    pub publishing: String,
     /// The handle of the review report the host built from the ledger.
     #[serde(default)]
     pub report: String,
@@ -1379,6 +1382,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 part_draft: 0,
                 publish_with: Vec::new(),
                 blocked: Vec::new(),
+                publishing: String::new(),
                 report: String::new(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
