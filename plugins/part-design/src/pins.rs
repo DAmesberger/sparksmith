@@ -1,6 +1,8 @@
 //! Step 2 of the flow, the pins and their functions
 //! (`docs/design/decision-engine.md` §7.1): the model reads the pin table
-//! in chunks of at most [`CHUNK`] rows as typed rows; the plugin writes
+//! in chunks of at most [`CHUNK`] rows as typed rows, each chunk as many
+//! rows as fit the wire (measured on the last, halved when one did not);
+//! the plugin writes
 //! them into a working pinout document (`assist.pinout_edit`) and holds it
 //! to the package the generator made (`library.compare_pins`): every
 //! terminal numbered once, and no other number. A refusal goes back to
@@ -158,15 +160,51 @@ struct Chunk {
     peripherals: Vec<Peripheral>,
 }
 
-/// How many chunks the table is read in.
-pub fn chunks(terminals: u32) -> u32 {
-    terminals.max(1).div_ceil(CHUNK)
+/// The most bytes one chunk's edit may take: it is kept in the state while
+/// it is out, beside the rest of the state, within the step's bound.
+pub const EDIT_BYTES: usize = limits::TEXT_BYTES / 2;
+
+/// Rows a chunk asks for now: [`CHUNK`] at first, then as many as the
+/// last chunk's encoded size says fit, halved when one did not.
+fn per(state: &State) -> u32 {
+    if state.rows_per == 0 {
+        CHUNK
+    } else {
+        state.rows_per.min(CHUNK)
+    }
 }
 
-/// The rows chunk `at` reads, 1-based and inclusive (`1 to 40`).
-pub fn rows_of(terminals: u32, at: u32) -> (u32, u32) {
-    let from = at * CHUNK + 1;
-    (from, (from + CHUNK - 1).min(terminals.max(from)))
+/// The rows the next chunk reads, 1-based and inclusive (`1 to 40`).
+pub fn span(state: &State) -> (u32, u32) {
+    let from = state.chunk + 1;
+    (from, (from + per(state) - 1).min(state.terminals.max(from)))
+}
+
+/// A chunk read and written: how many rows the next may ask for, so that
+/// its answer fits the event and its edit a request, each with a quarter
+/// to spare, measured on this chunk's encoded bytes.
+pub fn measured(state: &mut State, answer_bytes: usize, edit_bytes: usize, rows: usize) {
+    let rows = rows.max(1);
+    let by_event = (limits::EVENT_BYTES * 3 / 4) / (answer_bytes / rows).max(1);
+    let by_edit = (EDIT_BYTES * 3 / 4) / (edit_bytes / rows).max(1);
+    let fit = by_event.min(by_edit).max(1);
+    state.next_per = u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK);
+}
+
+/// A chunk too large for the wire (`what`): asked again in halves, down
+/// to one row. A row that alone does not fit goes to the person with why.
+pub fn too_large(state: &mut State, what: &str) -> Vec<Request> {
+    let (from, to) = span(state);
+    let rows = to.saturating_sub(from) + 1;
+    if rows > 1 {
+        state.rows_per = (rows / 2).max(1);
+        ask(state, "pins", Phase::Pins)
+    } else {
+        state.note = cut(format!(
+            "Row {from} of the pin table alone {what}: it cannot be read in one answer."
+        ));
+        ask(state, "pin-large", Phase::Asking)
+    }
 }
 
 /// A function's signal and drive for its direction: the one combination
@@ -532,7 +570,7 @@ pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
 pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), String> {
     let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The answer does not read as rows: {e}."))?;
-    let (from, to) = rows_of(state.terminals, state.chunk);
+    let (from, to) = span(state);
     if chunk.pins.is_empty() {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
     }
@@ -671,7 +709,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             &[],
         ),
         "pins" => {
-            let (from, to) = rows_of(state.terminals, state.chunk);
+            let (from, to) = span(state);
             Request::Model {
                 id,
                 prompt: "pin-table".into(),
@@ -690,6 +728,25 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 samples: 1,
             }
         }
+        "pin-large" => Request::Decide {
+            id,
+            decision: crate::Decision {
+                id: "pins/table".into(),
+                kind: KIND_PINS.into(),
+                question: cut(format!(
+                    "{} How do the pins of {} go on?",
+                    state.note, state.part
+                )),
+                candidates: vec![Candidate {
+                    value: "unread".into(),
+                    title: "Leave the pins unread: enter them in the part editor".into(),
+                    evidence: vec![page(state, &state.part)],
+                }],
+                answer: None,
+                status: Status::Person,
+            },
+            recommended: "unread".into(),
+        },
         "pin-check" => Request::Item {
             id,
             layout: PINS_LAYOUT.into(),
@@ -865,10 +922,13 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     }
 }
 
-/// A chunk was written: the next chunk, or the count once every row is in.
+/// A chunk was written: the next chunk, filled as the last one measured,
+/// or the count once every row is in.
 pub fn written(state: &mut State) -> Vec<Request> {
-    state.chunk += 1;
-    if state.chunk < chunks(state.terminals) {
+    let (_, to) = span(state);
+    state.chunk = to;
+    state.rows_per = state.next_per;
+    if state.chunk < state.terminals {
         ask(state, "pins", Phase::Pins)
     } else {
         ask(state, "pin-count", Phase::PinCount)
@@ -1360,4 +1420,15 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
         handle: &state.pin_doc,
         pins,
     })
+}
+
+/// The person's answer on a row too large to read: the pins stay unread,
+/// with why.
+pub fn large_answered(state: &mut State) -> Vec<Request> {
+    let why = state.note.clone();
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    requests.extend(finish(state, "unread", &why));
+    requests
 }

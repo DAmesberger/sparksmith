@@ -336,9 +336,16 @@ pub struct State {
     /// The parameters of the next `assist.pinout_edit`, while it is out.
     #[serde(default)]
     pub pin_edit: String,
-    /// The chunk of the pin table being read, from 0.
+    /// The pin table's rows read and written so far: the next chunk
+    /// starts after this row.
     #[serde(default)]
     pub chunk: u32,
+    /// Rows the next chunk asks for; 0: [`pins::CHUNK`].
+    #[serde(default)]
+    pub rows_per: u32,
+    /// Rows the chunk after a written one may ask for, as measured.
+    #[serde(default)]
+    pub next_per: u32,
     /// The made package's revision, which the pins are held to; 0 until made.
     #[serde(default)]
     pub package_id: u64,
@@ -1329,6 +1336,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 pin_doc: String::new(),
                 pin_edit: String::new(),
                 chunk: 0,
+                rows_per: 0,
+                next_per: 0,
                 package_id: 0,
                 package_revision: 0,
                 pins: String::new(),
@@ -2289,19 +2298,25 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
+                        // The rows make an edit the wire cannot carry: fewer
+                        // rows a chunk.
+                        Ok((params, _)) if params.len() > pins::EDIT_BYTES => pins::too_large(
+                            &mut state,
+                            "makes an edit larger than a request carries",
+                        ),
                         Ok((params, seen)) => {
+                            pins::measured(&mut state, text.len(), params.len(), seen.len());
                             state.pin_edit = params;
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }
                         Err(why) => pins::refused(&mut state, why),
                     },
-                    // An answer too long to read here: fewer rows a chunk
-                    // is the harness's to set; the model is told.
-                    None if !handles.is_empty() => pins::refused(
-                        &mut state,
-                        "The answer is too long to read; give the rows in fewer words.".into(),
-                    ),
+                    // An answer too large for the event: the same rows in
+                    // halves, down to one.
+                    None if !handles.is_empty() => {
+                        pins::too_large(&mut state, "is larger than an answer the run can read")
+                    }
                     None => pins::refused(&mut state, said),
                 },
                 "values" => {
@@ -2343,6 +2358,10 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                     _ => ask(&mut state, "values-ask", Phase::Asking),
                 };
                 state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "pin-large" {
+                let requests = pins::large_answered(&mut state);
                 return Ok((state, requests));
             }
             if entry.what == "pin-check" {

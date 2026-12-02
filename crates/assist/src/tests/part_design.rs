@@ -66,6 +66,9 @@ struct Chooser {
     /// The value to choose on a decision's card, by its id; the first
     /// candidate otherwise.
     picks: Vec<(&'static str, &'static str)>,
+    /// The model's answer made from what was asked, before any scripted
+    /// reply (not a person's part: the run's script rides along here).
+    respond: Option<crate::model::wire::Responder>,
     asked: Vec<(u32, String, Value)>,
     shown: Vec<String>,
     /// Each item shown: its layout and its data.
@@ -202,6 +205,7 @@ fn run_as(
         replies.push(pin_rows("ap"));
     }
     let mut backend = openai(replies, &config);
+    backend.wire.respond = person.respond.take();
     let keep = tempfile::tempdir()?;
     let mut inputs = serde_json::Map::new();
     inputs.insert("datasheets".into(), json!([sheet]));
@@ -2056,6 +2060,208 @@ fn a_prefixed_spi_role_wider_than_one_goes_back_too() -> Fallible {
         ran.pins_sent[1].contains("role SPI2_CK of SPI2 (a SPI CK) has capacity 3"),
         "{}",
         ran.pins_sent[1]
+    );
+    Ok(())
+}
+
+/// EXQ-48, made up at ESP32 scale: 48 IO pins and the exposed pad, each IO
+/// pin with seven functions with long names, as a module with many
+/// peripherals prints them.
+fn exq_row(n: u32) -> Value {
+    if n == 49 {
+        return json!({"number": "EP", "name": "EPAD", "type": "P",
+            "functions": [{"label": "EPAD", "direction": "power_input"}]});
+    }
+    let k = n - 1;
+    json!({"number": n.to_string(), "name": format!("IO{k}"), "type": "I/O",
+        "functions": [
+            {"label": format!("GPIO{k}"), "direction": "bidirectional"},
+            {"label": format!("LP_GPIO{k}_RETENTION_DOMAIN"), "direction": "bidirectional"},
+            {"label": format!("LCD_DATA{k}_OUT_PARALLEL_BUS"), "direction": "output"},
+            {"label": format!("CAM_DATA{k}_IN_PARALLEL_BUS"), "direction": "input"},
+            {"label": format!("ADC1_CHANNEL{k}_DIFFERENTIAL_N"), "direction": "passive"},
+            {"label": format!("TOUCH_SENSOR_CHANNEL{k}_PAD"), "direction": "passive"},
+            {"label": format!("DEBUG_PROBE_TOP_OUT{k}_SIGNAL"), "direction": "output"}]})
+}
+
+/// The pin-table answer for rows `from` to `to`.
+fn exq_rows(id: &str, from: u32, to: u32) -> Value {
+    says(
+        id,
+        "pin-table",
+        json!({"pins": (from..=to).map(exq_row).collect::<Vec<_>>(), "peripherals": []}),
+    )
+}
+
+/// The EXQ-48's datasheet: the pin table, the drawing, the ordering table.
+fn exq_datasheet(dir: &tempfile::TempDir) -> Fallible<String> {
+    let path = dir.path().join("exr6.pdf");
+    let mut table = String::from("EXQ-48 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=48 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    table.push_str("EP EPAD P");
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &table,
+            &format!(
+                "PACKAGE OUTLINE VQFN-48 48 LEADS 0.5 MM PITCH BODY 7 MM BY 7 MM EXPOSED PAD 5.3 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION EXQ-48RGZR VQFN-48 TAPE AND REEL {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The rows a pin-table request asks for: `Give rows A to B`.
+fn rows_asked(body: &Value) -> Option<(u32, u32)> {
+    let text = body["messages"].to_string();
+    let at = text.rfind("Give rows ")?;
+    let rest = &text[at + 10..];
+    let (from, rest) = rest.split_once(" to ")?;
+    let to = rest.split_whitespace().next()?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+/// An ESP32-scale pin table: forty rows of seven functions do not fit one
+/// answer, and the rows that do may still make an edit too large to keep.
+/// The plugin asks again in halves until a chunk fits, then fills each next
+/// chunk by the size it measured; no answer is refused for its length, and
+/// every row is read, each chunk within the wire's bounds.
+#[test]
+fn a_function_rich_pin_table_is_read_in_chunks_that_fit_the_wire() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let replies = vec![
+        pages("a1", 2),
+        package_shape("a2", "VQFN-48", 49, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 48, "pitch": {"value": 0.5}}}),
+        ),
+        // Marks the run as scripting its own pin table.
+        says("unused", "pin-table", json!({})),
+    ];
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let (from, to) = rows_asked(body)?;
+        n += 1;
+        Some(exq_rows(&format!("p{n}"), from, to))
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        exq_datasheet(&dir)?,
+        "Exemplar EXQ-48RGZR",
+        replies,
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    let asked: Vec<(u32, u32)> = ran
+        .pins_sent
+        .iter()
+        .filter_map(|s| {
+            let at = s.rfind("Give rows ")?;
+            let rest = &s[at + 10..];
+            let (from, rest) = rest.split_once(" to ")?;
+            Some((
+                from.parse().ok()?,
+                rest.split_whitespace().next()?.parse().ok()?,
+            ))
+        })
+        .collect();
+    // The first forty do not fit; halved until a chunk does.
+    assert_eq!(asked.first(), Some(&(1, 40)), "{asked:?}");
+    assert_eq!(asked.get(1), Some(&(1, 20)), "{asked:?}");
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    // Every row read once, in order, from the chunk that fit on.
+    let fit = asked
+        .iter()
+        .position(|(from, to)| *from == 1 && *to < 20 && asked.iter().any(|(f, _)| *f == to + 1))
+        .ok_or("no chunk fit")?;
+    let mut next = 1;
+    for (from, to) in &asked[fit..] {
+        assert_eq!(*from, next, "{asked:?}");
+        next = to + 1;
+    }
+    assert_eq!(next, 50, "every row is read: {asked:?}");
+    assert!(
+        !ran.pins_sent.iter().any(|s| s.contains("fewer words")),
+        "no answer is refused for its length"
+    );
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    Ok(())
+}
+
+/// A single row too large to read on its own goes to the person with why,
+/// and the pins stay unread; the package stays made.
+#[test]
+fn a_row_too_large_alone_goes_to_the_person() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let replies = vec![
+        pages("a1", 2),
+        package_shape("a2", "VQFN-48", 49, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 48, "pitch": {"value": 0.5}}}),
+        ),
+        says("unused", "pin-table", json!({})),
+    ];
+    // Every answer is far larger than an event carries.
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let (from, to) = rows_asked(body)?;
+        n += 1;
+        let mut rows: Vec<Value> = (from..=to).map(exq_row).collect();
+        for row in &mut rows {
+            row["note"] = json!("A ".repeat(20_000));
+        }
+        Some(says(
+            &format!("p{n}"),
+            "pin-table",
+            json!({"pins": rows, "peripherals": []}),
+        ))
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        exq_datasheet(&dir)?,
+        "Exemplar EXQ-48RGZR",
+        replies,
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "unread", "{result}\n{}", ran.record);
+    assert!(
+        ran.person.shown.iter().any(|id| id == "pins/table"),
+        "{:?}",
+        ran.person.shown
+    );
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err("the run did not end".into());
+    };
+    assert!(
+        ended
+            .summary
+            .contains("Row 1 of the pin table alone is larger than an answer the run can read"),
+        "{}",
+        ended.summary
     );
     Ok(())
 }

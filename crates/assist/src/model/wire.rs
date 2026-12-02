@@ -430,10 +430,16 @@ fn error_message(value: Option<&Value>, text: &str) -> String {
 #[cfg(test)]
 pub type Post = (String, Vec<(String, String)>, Value, Option<Duration>);
 
+/// A test's answer to one POST body, when it answers from what was asked.
+#[cfg(test)]
+pub type Responder = Box<dyn FnMut(&Value) -> Option<Value>>;
+
 /// Canned wire replies for tests of the backends, with each request kept.
 #[cfg(test)]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ScriptedWire {
+    /// Asked first: a reply made from the request, when it gives one.
+    pub respond: Option<Responder>,
     pub replies: std::collections::VecDeque<Result<Value>>,
     /// (path, headers, body, timeout) of each POST.
     pub posts: Vec<Post>,
@@ -479,6 +485,9 @@ impl Wire for ScriptedWire {
             body.clone(),
             timeout,
         ));
+        if let Some(reply) = self.respond.as_mut().and_then(|respond| respond(body)) {
+            return Ok(reply);
+        }
         self.replies
             .pop_front()
             .unwrap_or_else(|| Err(Error::Http("the recording has no more responses".into())))
