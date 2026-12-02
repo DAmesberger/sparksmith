@@ -233,7 +233,9 @@ pub struct Assistant {
     /// The transcript follows its end: until the person scrolls away from
     /// it, or a newly waiting item is brought into view at its top; again
     /// once the person scrolls back to the end or sends a message.
-    follow: bool,
+    pub(crate) follow: bool,
+    /// The transcript's scroll offset at the end of the last frame.
+    transcript_offset: Option<f32>,
     /// Where the transcript shows, last frame (tests reach its buttons).
     pub(crate) transcript_rect: egui::Rect,
     /// The app's data folder plugin runs are kept in: this one (tests),
@@ -286,6 +288,7 @@ impl Default for Assistant {
             run: None,
             blocks: crate::run_blocks::RunBlocks::default(),
             follow: true,
+            transcript_offset: None,
             transcript_rect: egui::Rect::NOTHING,
             data_dir: None,
             runs: Vec::new(),
@@ -413,24 +416,6 @@ impl Assistant {
             + self.slash_height()
             + self.mention_height();
         let transcript = (ui.available_height() - composer).max(t.control_height * 2.0);
-        // The person's own scroll this frame: the wheel or a drag over the
-        // transcript, or a key that scrolls it.
-        let scrolled = ui.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
-                || i.smooth_scroll_delta != egui::Vec2::ZERO
-                || i.pointer.primary_down()
-                || [
-                    egui::Key::PageUp,
-                    egui::Key::PageDown,
-                    egui::Key::Home,
-                    egui::Key::End,
-                ]
-                .iter()
-                .any(|k| i.key_pressed(*k))
-        });
         // egui's own stick re-sticks whenever a frame ends at the end,
         // as one does after a re-layout (a theme change) shortened the
         // content: the chat then followed its end while the person read an
@@ -452,12 +437,27 @@ impl Assistant {
                 self.transcript(ui, now, cards, engine, &mut actions);
             });
         self.transcript_rect = shown.inner_rect;
-        let hovered = ui.rect_contains_pointer(shown.inner_rect);
-        if hovered && scrolled {
-            let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
-            self.follow = shown.state.clamped_offset().y >= end - 1.0;
+        // Whether the person scrolled is read from the scroll itself, so
+        // the wheel, a drag, the scrollbar and the keys all count: the
+        // offset moved this frame and nothing of ours moved it. Away from
+        // the end stops following; down onto the end starts it again. A
+        // re-layout that shortens the content clamps the offset up onto
+        // the end, which is not the person coming back to it.
+        let offset = shown.state.clamped_offset().y;
+        let end = (shown.content_size.y - shown.inner_rect.height()).max(0.0);
+        let revealed = self.blocks.take_revealed();
+        if let Some(before) = self.transcript_offset
+            && (offset - before).abs() > 0.5
+            && !revealed
+        {
+            if offset < end - 1.0 {
+                self.follow = false;
+            } else if offset > before {
+                self.follow = true;
+            }
         }
-        if self.blocks.take_revealed() {
+        self.transcript_offset = Some(offset);
+        if revealed {
             self.follow = false;
         }
         if actions.iter().any(|a| matches!(a, Action::Send)) {
