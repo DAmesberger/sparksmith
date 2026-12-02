@@ -351,6 +351,26 @@ impl Ax {
         self.frame(vec![]);
     }
 
+    /// A primary-button drag from `from` to `to`: press, ten moves, release,
+    /// each in its own frame.
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.hover(from);
+        self.frame(vec![primary(from, true)]);
+        for step in 1..=10u8 {
+            self.frame(vec![egui::Event::PointerMoved(
+                from.lerp(to, f32::from(step) / 10.0),
+            )]);
+        }
+        self.frame(vec![primary(to, false)]);
+        self.frame(vec![]);
+    }
+
     pub(crate) fn click_at(&mut self, at: egui::Pos2) {
         self.click_at_with(at, egui::PointerButton::Primary, egui::Modifiers::NONE);
     }
