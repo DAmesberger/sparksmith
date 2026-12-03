@@ -520,6 +520,12 @@ pub fn not_printed(text: &str, lines: &[Line]) -> Vec<String> {
         .collect()
 }
 
+/// Whether `text` names the marking: the word the heading rule finds a
+/// marking page by, which a marking heading or table prints.
+pub fn names_marking(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("marking")
+}
+
 /// The pages whose outline heading names the marking, in `outline`'s
 /// `N: heading | …` lines.
 pub fn headings(outline: &str) -> Vec<u32> {
@@ -528,9 +534,7 @@ pub fn headings(outline: &str) -> Vec<u32> {
         .filter_map(|line| {
             let (number, head) = line.split_once(':')?;
             let page = number.trim().parse::<u32>().ok()?;
-            head.to_ascii_lowercase()
-                .contains("marking")
-                .then_some(page)
+            names_marking(head).then_some(page)
         })
         .collect()
 }
@@ -713,6 +717,19 @@ pub fn replied(
                 None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
                 Some(_) => Page::default(),
             };
+            // The words being on the page is not enough: the page must be
+            // a marking page, with a marking heading or table. A page of
+            // ordering nomenclature prints the part number too.
+            if !page.text.is_empty() && !names_marking(&page.text) {
+                state.marking.lines.clear();
+                return page_refused(
+                    state,
+                    format!(
+                        "page {} of {} has no marking heading or table, so what it prints is not the marking on the package. Give the page that shows the marking, or page 0 when the datasheets show none.",
+                        state.marking.page, state.marking.document
+                    ),
+                );
+            }
             let missing = not_printed(&page.text, &state.marking.lines);
             state.marking.missing = missing.clone();
             if missing.is_empty() {

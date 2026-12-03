@@ -30,6 +30,7 @@ use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sparksmith_core::functions::MAX_FUNCTIONS;
 use sparksmith_core::library::pinout::{
     MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS, PinoutAccept,
     PinoutTarget,
@@ -190,10 +191,22 @@ pub struct PinoutEditParams {
     /// Rule labels to remove.
     #[serde(default)]
     pub remove_rules: Vec<Value>,
+    /// Take functions out of rows already in the document, after the pins
+    /// above: what an earlier edit added and a later answer no longer
+    /// names. A row that is not there, a label it does not have, or the
+    /// row's default refuses the whole edit.
+    #[serde(default)]
+    pub remove_functions: Vec<FunctionRef>,
+    /// Add a function to rows already in the document, after the removals
+    /// above: a pin tied off in one mode takes the tied state as a second
+    /// function. A row that is not there, a label the row has already, or
+    /// a row at its most functions refuses the whole edit.
+    #[serde(default)]
+    pub functions: Vec<FunctionPatch>,
     /// Set (or, without `default`, clear) the default function of rows
-    /// already in the document, after the pins above. A row that is not
-    /// there, or a default that is not one of that row's function labels,
-    /// refuses the whole edit.
+    /// already in the document, after the pins and functions above. A row
+    /// that is not there, or a default that is not one of that row's
+    /// function labels, refuses the whole edit.
     #[serde(default)]
     pub defaults: Vec<DefaultPatch>,
 }
@@ -207,6 +220,27 @@ pub struct DefaultPatch {
     /// One of the row's function labels; left out, the row has no default.
     #[serde(default)]
     pub default: Option<String>,
+}
+
+/// One function added to a row, by the row's key.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionPatch {
+    /// The row's key.
+    pub row: String,
+    /// The function as a row lists it, with a text `label` the row does
+    /// not have yet.
+    pub function: Map<String, Value>,
+}
+
+/// One function of a row, by the row's key and the function's label.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionRef {
+    /// The row's key.
+    pub row: String,
+    /// The function's label.
+    pub label: String,
 }
 
 /// `assist.pinout_preview`.
@@ -845,9 +879,108 @@ fn edit(
         "rules removed",
         remove(doc, "rules", "label", &params.remove_rules),
     );
+    changes.insert(
+        "functions removed",
+        remove_functions(doc, &params.remove_functions)?,
+    );
+    changes.insert("functions added", add_functions(doc, params.functions)?);
     changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
+}
+
+/// Take each function out of its row: the row must be in the document,
+/// have the label, and not have it as its default. How many were taken.
+fn remove_functions(
+    doc: &mut Map<String, Value>,
+    taken: &[FunctionRef],
+) -> std::result::Result<usize, String> {
+    if taken.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} functions a call"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match taken.first() {
+            Some(one) => Err(format!("no row {} in the document", one.row)),
+            None => Ok(0),
+        };
+    };
+    for one in taken {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(one.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", one.row));
+        };
+        if row.get("default").and_then(Value::as_str) == Some(one.label.as_str()) {
+            return Err(format!(
+                "{} is the default of row {}; set another default first",
+                one.label, one.row
+            ));
+        }
+        let Some(Value::Array(functions)) = row.get_mut("functions") else {
+            return Err(format!("row {} has no function {}", one.row, one.label));
+        };
+        let before = functions.len();
+        functions.retain(|f| f["label"].as_str() != Some(one.label.as_str()));
+        if functions.len() == before {
+            return Err(format!("row {} has no function {}", one.row, one.label));
+        }
+    }
+    Ok(taken.len())
+}
+
+/// Add each patch's function to its row: the row must be in the document,
+/// the label new to it, and the row below [`MAX_FUNCTIONS`], the bound the
+/// document's validation holds every row to. How many were added.
+fn add_functions(
+    doc: &mut Map<String, Value>,
+    patches: Vec<FunctionPatch>,
+) -> std::result::Result<usize, String> {
+    if patches.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} functions a call"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match patches.first() {
+            Some(patch) => Err(format!("no row {} in the document", patch.row)),
+            None => Ok(0),
+        };
+    };
+    let mut added = 0;
+    for patch in patches {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(patch.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", patch.row));
+        };
+        let Some(label) = patch.function.get("label").and_then(Value::as_str) else {
+            return Err(format!(
+                "the function added to row {} needs a text label",
+                patch.row
+            ));
+        };
+        let functions = row
+            .entry("functions")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(functions) = functions else {
+            return Err(format!("the functions of row {} are not a list", patch.row));
+        };
+        if functions.iter().any(|f| f["label"].as_str() == Some(label)) {
+            return Err(format!(
+                "row {} has the function {label} already",
+                patch.row
+            ));
+        }
+        if functions.len() >= MAX_FUNCTIONS {
+            return Err(format!(
+                "row {} lists {MAX_FUNCTIONS} functions, the most a row may list",
+                patch.row
+            ));
+        }
+        functions.push(Value::Object(patch.function));
+        added += 1;
+    }
+    Ok(added)
 }
 
 /// Set each patch's default on its row: the row must be in the document

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.3",
+  "version": "0.4",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -13,7 +13,7 @@
     {"module": "project", "major": 11, "minor": 0},
     {"module": "library", "major": 6, "minor": 1},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 2, "minor": 2}
+    {"module": "assist", "major": 2, "minor": 3}
   ],
   "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
@@ -48,7 +48,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "65601a1438ca4eb8a72e31456d7c6b0d8e4504d1dfde1bd0f55b26f32c7db926"
+    "sha256": "15ea72745850fb04305a1b320001cfe7c624f55737cd0c99229d86b58f107dd9"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -60,6 +60,7 @@
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
     {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},
     {"kind": "pin.default", "title": "Which function each pin takes by default", "verifiers": ["on-page", "is-a-function", "rules-hold"]},
+    {"kind": "pin.mode", "title": "What each pin takes in each mode the datasheet describes", "verifiers": ["on-page", "is-a-pin", "rules-hold"]},
     {"kind": "pin.rule", "title": "The restrictions the datasheet states on the pins", "verifiers": ["compiles", "on-page", "cases", "sweep"]},
     {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
     {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},

@@ -1,14 +1,15 @@
 //! The part plugin's pin-rule stage (P4) on a real session with a scripted
 //! model: typed rows filled into the bundle's templates, each held to its
 //! page and by the engine (preview, explain_rules cases, rule_sweep),
-//! then applied to the made part. The datasheet and its restrictions are
-//! made up for these tests.
+//! then applied to the made part. The strapping rule comes from the device
+//! modes (P3b). The datasheet and its restrictions are made up for these
+//! tests.
 use super::*;
 use sparksmith_core::library::Definition;
 
 /// The pin table's page states the restrictions under the table.
 const RULES_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 IO3 I/O U0TXD 4 NC - 5 OUT O 6 IO6 I/O U0RXD \
-     PIN NOTES IO3 IS A STRAPPING PIN KEEP IO3 AS IO3 AT RESET. \
+     PIN NOTES IO3 IS A STRAPPING PIN: IO3 LOW AT RESET SELECTS DOWNLOAD BOOT. \
      U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER. \
      EMAC AND LCD SHARE PINS.";
 
@@ -30,16 +31,25 @@ fn rules(id: &str, rows: Value) -> Value {
     says(id, "pin-rules", json!({ "rules": rows }))
 }
 
-/// IO3 strapping: safe as IO3, set off by U0TXD.
-fn strapping() -> Value {
-    json!({"template": "strapping", "pins": ["IO3"], "functions": ["IO3"], "trigger": "U0TXD",
-           "message": "IO3 selects the boot mode at reset: keep it IO3 during reset.",
-           "quote": "IO3 IS A STRAPPING PIN KEEP IO3 AS IO3 AT RESET", "page": 1})
+/// The device modes as read: IO3 low at reset selects Download Boot, which
+/// gives the strapping rule `strapping_IO3`.
+fn strapped(id: &str) -> Value {
+    says(
+        id,
+        "device-modes",
+        json!({"modes": [{"mode": "Download Boot", "kind": "strapping", "pin": "IO3",
+            "state": "low", "quote": "IO3 LOW AT RESET SELECTS DOWNLOAD BOOT", "page": 1}]}),
+    )
 }
 
 fn exclusion(quote: &str, page: u32) -> Value {
     json!({"template": "exclusion", "pins": ["IO3", "IO6"], "functions": ["U0TXD", "U0RXD"],
            "message": "U0TXD and U0RXD cannot be used together.", "quote": quote, "page": page})
+}
+
+/// The exclusion the page states.
+fn stated() -> Value {
+    exclusion("U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", 1)
 }
 
 fn rules_run(person: Chooser, answers: Vec<Value>) -> Fallible<(Ran, Session)> {
@@ -77,34 +87,32 @@ fn rules_sent(ran: &Ran) -> Vec<&String> {
 }
 
 /// The 24 November mistake, rebuilt: a warning that fires on every design.
-/// A debug rule naming a function that is not the pin's default warns
-/// with nothing selected; explain_rules' negative case catches it, the
-/// words go back, and the strapping rule the page states is applied.
+/// A USB rule naming functions that are not the pins' defaults warns with
+/// nothing selected; explain_rules' negative case catches it, the words
+/// go back, and the exclusion the page states is applied.
 #[test]
 fn a_warning_that_always_fires_goes_back_and_the_stated_rule_is_applied() -> Fallible {
-    let always = json!({"template": "debug", "pins": ["IO3"], "functions": ["U0TXD"], "trigger": "IO3",
-        "message": "IO3 carries U0TXD for debugging.", "quote": "IO3 IS A STRAPPING PIN KEEP IO3 AS IO3 AT RESET", "page": 1});
+    let always = json!({"template": "usb", "pins": ["IO3", "IO6"], "functions": ["U0TXD", "U0RXD"],
+        "trigger": "IO3", "message": "IO3 and IO6 carry USB.",
+        "quote": "U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", "page": 1});
     let (ran, session) = rules_run(
         Chooser::default(),
-        vec![
-            rules("r1", json!([always])),
-            rules("r2", json!([strapping()])),
-        ],
+        vec![rules("r1", json!([always])), rules("r2", json!([stated()]))],
     )?;
     let (_, result) = result(&ran.outcome)?;
     assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
     let sent = rules_sent(&ran);
     assert_eq!(sent.len(), 2, "{}", ran.record);
     assert!(
-        sent[1].contains("debug_IO3 gives warn with nothing selected"),
+        sent[1].contains("usb_IO3_IO6 gives warn with nothing selected"),
         "{}",
         sent[1]
     );
-    assert_eq!(written_rules(&session), ["strapping_IO3"]);
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
     let rule = ran
         .outcome
         .ledger
-        .get("rules/strapping_IO3")
+        .get("rules/exclusion_IO3_IO6")
         .ok_or("no rule decision")?;
     assert_eq!(rule.status, Status::Settled, "{}", ran.record);
     Ok(())
@@ -152,7 +160,7 @@ fn a_rule_without_a_source_is_written_only_when_the_person_accepts_it() -> Falli
     };
     let (ran, session) = rules_run(
         person,
-        vec![rules("r1", json!([strapping(), exclusion("", 0)]))],
+        vec![strapped("m1"), rules("r1", json!([exclusion("", 0)]))],
     )?;
     let shown = ran
         .person
@@ -189,7 +197,7 @@ fn an_unanswered_rule_without_a_source_is_not_written() -> Fallible {
     };
     let (_, session) = rules_run(
         person,
-        vec![rules("r1", json!([strapping(), exclusion("", 0)]))],
+        vec![strapped("m1"), rules("r1", json!([exclusion("", 0)]))],
     )?;
     assert_eq!(written_rules(&session), ["strapping_IO3"]);
     Ok(())
@@ -278,14 +286,16 @@ fn only_the_rules_the_person_changed_are_the_persons() -> Fallible {
     };
     let (ran, session) = rules_run(
         person,
-        vec![rules(
-            "r1",
-            json!([
-                strapping(),
-                exclusion("U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", 1),
-                reserved
-            ]),
-        )],
+        vec![
+            strapped("m1"),
+            rules(
+                "r1",
+                json!([
+                    exclusion("U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", 1),
+                    reserved
+                ]),
+            ),
+        ],
     )?;
     let mut written = written_rules(&session);
     written.sort();
