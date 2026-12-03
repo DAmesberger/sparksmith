@@ -522,6 +522,16 @@ pub struct State {
     /// The made component's revision its publish made; 0 until published.
     #[serde(default)]
     pub published_revision: u64,
+    /// The Part its publish made (id and revision; 0 until published): the
+    /// root a library folder is given.
+    #[serde(default)]
+    pub published_part: [u64; 2],
+    /// The writable library folder the part is offered to: its library id
+    /// and name, and what publishing there would write.
+    #[serde(default)]
+    pub folder: [String; 2],
+    #[serde(default)]
+    pub folder_preview: String,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -1877,6 +1887,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 publishing: String::new(),
                 report: String::new(),
                 published_revision: 0,
+                published_part: [0, 0],
+                folder: Default::default(),
+                folder_preview: String::new(),
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies

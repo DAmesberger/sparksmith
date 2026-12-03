@@ -464,6 +464,50 @@
             "description": "Draft a component, symbol, package, footprint, binding and 3D model from manufacturer datasheets, every value cited, for you to review and publish.",
             "name": "datasheet_to_component",
             "title": "Datasheet → component"
+          },
+          {
+            "arguments": [
+              {
+                "description": "Datasheets: PDFs of the parts no generator makes; those in the project's folder are read too. File paths or URLs (application/pdf), one per line. You read them with your own tools; Sparksmith does not.",
+                "name": "datasheets",
+                "required": false
+              },
+              {
+                "description": "KiCad project: The project file (.kicad_pro) or the folder that holds it. The path of a project file (.kicad_pro) or of a folder holding one.",
+                "name": "project",
+                "required": true
+              }
+            ],
+            "description": "Bring a KiCad project in as real parts and a board: each part made by a generator and held to the file's copper, the open ones listed.",
+            "name": "kicad_import",
+            "title": "KiCad import"
+          },
+          {
+            "arguments": [
+              {
+                "description": "Marking artwork: Your own SVG for the marking, in place of the datasheet's text. Never a logo you have no right to.. File paths or URLs (image/svg+xml), one per line. You read them with your own tools; Sparksmith does not.",
+                "name": "artwork",
+                "required": false
+              },
+              {
+                "description": "Artwork licence: The artwork's licence: an SPDX id or your own terms",
+                "name": "artwork_licence",
+                "required": false
+              },
+              {
+                "description": "Datasheets. File paths or URLs (application/pdf), one per line. You read them with your own tools; Sparksmith does not.",
+                "name": "datasheets",
+                "required": true
+              },
+              {
+                "description": "Part name: The manufacturer and the complete part number, e.g. Texas Instruments TPS22990DMLR",
+                "name": "part",
+                "required": true
+              }
+            ],
+            "description": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
+            "name": "part_design",
+            "title": "Part design"
           }
         ],
         "resultType": "complete",

@@ -1,6 +1,7 @@
 //! Step 3 of the part plugin (P6): checks, review and publishing, once,
 //! with the part number the datasheet prints, so the next run finds it.
 use super::*;
+use std::path::Path;
 
 /// The made part's run up to its publishing card, on `sheet`.
 fn made(sheet: String, part: &str, person: Chooser, session: &mut Session) -> Fallible<Ran> {
@@ -72,6 +73,14 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
         publish["reason"]
             .as_str()
             .is_some_and(|r| r.starts_with("Published as EXR-6DBVR by Exemplar")),
+        "{card}"
+    );
+    // The person has no library folder: the card says so, and nothing more
+    // is asked.
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no library folder that takes writes")),
         "{card}"
     );
     // The part number is the one the ordering table prints; the maker
@@ -335,5 +344,135 @@ fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible 
         answered(&ran, "part/manufacturer"),
         Some(("Northwind Micro".into(), "person".into(), true))
     );
+    Ok(())
+}
+
+/// A session whose person has one library folder, `My parts`, that takes
+/// writes, in `dir`: the folder.
+fn with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf)> {
+    let mut engine = sparksmith_core::Engine::profiled()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.join("config"),
+        cache: dir.join("cache"),
+    };
+    let mut session = Session::with_sources(
+        engine,
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?,
+    );
+    let folder = dir.join("my-parts");
+    let created = session.dispatch(json!({"command": "library.source.create", "params": {
+        "path": folder.display().to_string(), "name": "My parts"}}));
+    assert_eq!(created["ok"], true, "{created}");
+    Ok((session, folder))
+}
+
+/// Published once, never made again: the published part goes to the
+/// person's library folder too, after the folder's impact preview and on
+/// the person's word, with what the write did in the ledger. A run in a
+/// new project, whose own library is empty, finds it there and makes
+/// nothing.
+#[test]
+fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, folder) = with_a_folder(&dir.path().join("person"))?;
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        // The person allows the write when the app asks, after the card.
+        Chooser {
+            allows: vec!["library.publish_to_folder"],
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
+    assert_eq!(
+        cards,
+        [
+            "part/number",
+            "part/manufacturer",
+            "part/publish",
+            "part/folder"
+        ],
+        "{}",
+        ran.record
+    );
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("in your library folder My parts")),
+        "{card}"
+    );
+    // The folder card showed the preview; the person's answer and what
+    // the write did are in the ledger.
+    let decided = ran
+        .outcome
+        .ledger
+        .get("part/folder")
+        .ok_or("no folder decision")?;
+    let preview = decided
+        .candidates
+        .iter()
+        .find(|c| c.value == "folder")
+        .and_then(|c| {
+            c.evidence
+                .iter()
+                .find(|e| e.reference == "library.promote_preview")
+        })
+        .map(|e| e.quote.clone())
+        .ok_or("the card shows no preview")?;
+    assert!(preview.contains("new to the folder"), "{preview}");
+    let answer = decided.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        (answer.value.as_str(), answer.by.as_str()),
+        ("folder", "person")
+    );
+    let written = answer
+        .verified
+        .iter()
+        .find(|v| v.by == "folder-written")
+        .ok_or("no write in the ledger")?;
+    assert!(
+        written.ok && written.note.contains("records written"),
+        "{written:?}"
+    );
+    // The folder holds the part's lineages.
+    assert!(
+        std::fs::read_dir(folder.join("lineages"))?.count() > 0,
+        "nothing was written to the folder"
+    );
+
+    // A new project: its own library is empty, the folder still has it.
+    let revision = session.engine().revision();
+    let started = session.dispatch(json!({"command": "project.new", "params": {
+        "expected_revision": revision}}));
+    assert_eq!(started["ok"], true, "{started}");
+    assert!(session.engine().project().library.components.is_empty());
+    let again = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    assert!(again.sent.is_empty() && again.pins_sent.is_empty());
     Ok(())
 }

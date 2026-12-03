@@ -71,6 +71,9 @@ struct Chooser {
     /// The value to choose on a decision's card, by its id; the first
     /// candidate otherwise.
     picks: Vec<(&'static str, &'static str)>,
+    /// The entries the person allows when the app asks (Allow once on
+    /// its card); any other ask goes unanswered, as when no one is there.
+    allows: Vec<&'static str>,
     /// The model's answer made from what was asked, before any scripted
     /// reply (not a person's part: the run's script rides along here).
     respond: Option<crate::model::wire::Responder>,
@@ -290,7 +293,13 @@ fn run_as(
         &mut backend,
         &mut AsTheApp {
             session: &mut *session,
-            unasked: config.reach.unasked.clone(),
+            unasked: config
+                .reach
+                .unasked
+                .iter()
+                .cloned()
+                .chain(person.allows.iter().map(|a| (*a).to_owned()))
+                .collect(),
         },
         &mut person,
         &AtomicBool::new(false),
