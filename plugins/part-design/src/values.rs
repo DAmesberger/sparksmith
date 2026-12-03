@@ -152,7 +152,21 @@ pub fn read(state: &mut State, view: &str) -> Vec<Request> {
         params: BTreeMap<String, i64>,
     }
     let read: Params = codec::read(view.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
-    state.person_params = read.params;
+    // The values the plugin converted from the model's, in nanometres;
+    // else whatever whole numbers the answer holds.
+    let converted: BTreeMap<String, i64> = state
+        .read_params
+        .iter()
+        .filter_map(|(key, value)| match value {
+            crate::lengths::Param::Whole(n) => Some((key.clone(), *n)),
+            _ => None,
+        })
+        .collect();
+    state.person_params = if converted.is_empty() {
+        read.params
+    } else {
+        converted
+    };
     // The refusal that brought the person here, beside the values.
     state.values_check = state.note.clone();
     let requests = ask(state, "values-edit", Phase::Asking);

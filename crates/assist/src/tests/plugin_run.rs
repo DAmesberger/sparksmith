@@ -326,8 +326,9 @@ fn an_answer_that_does_not_fit_the_schema_goes_back_to_the_plugin_with_where_it_
 {
     let dir = tempfile::tempdir()?;
     let bundle = plugin(&dir.path().join("plugin"), |_| {})?;
-    // "five" is not an integer: the request has no second try of its own,
-    // so the plugin's loop asks again with the refusal.
+    // "five" is not an integer: the refusal says what to change, and the
+    // request gets one more turn of its own to send the answer corrected,
+    // before the plugin's loop would ask again.
     let ran = run(
         &bundle,
         given(&dir, "project.rename")?,
@@ -337,13 +338,30 @@ fn an_answer_that_does_not_fit_the_schema_goes_back_to_the_plugin_with_where_it_
     )?;
     assert!(made(&ran.outcome), "{:?}", ran.outcome.end);
     assert_eq!(ran.sent.len(), 2);
-    assert!(ran.sent[1].contains("Attempt 2."), "{}", ran.sent[1]);
-    assert!(
-        ran.sent[1].contains("no answer that fits. Its last call was answered"),
-        "{}",
-        ran.sent[1]
-    );
+    assert!(!ran.sent[1].contains("Attempt 2."), "{}", ran.sent[1]);
+    assert!(ran.sent[1].contains("give `count` as"), "{}", ran.sent[1]);
     assert!(ran.sent[1].contains("/count"), "{}", ran.sent[1]);
+    // Three refused answers in a row: the request's one more turn, then the
+    // plugin's loop with where it broke.
+    let ran = run(
+        &bundle,
+        given(&dir, "project.rename")?,
+        vec![
+            count("b1", json!("five")),
+            count("b2", json!("five")),
+            count("b3", json!(5)),
+        ],
+        None,
+        Chat::default(),
+    )?;
+    assert!(made(&ran.outcome), "{:?}", ran.outcome.end);
+    assert_eq!(ran.sent.len(), 3);
+    assert!(ran.sent[2].contains("Attempt 2."), "{}", ran.sent[2]);
+    assert!(
+        ran.sent[2].contains("no answer that fits. Its last call was answered"),
+        "{}",
+        ran.sent[2]
+    );
     Ok(())
 }
 

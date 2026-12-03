@@ -3,7 +3,7 @@
   "fields": {
     "pins": {
       "type": "list",
-      "help": "One object per row: number (as printed), name (as printed), type (the pin's type exactly as the table prints it, for example I, O, I/O, P), functions (a list: label, direction (one bidirectional function for a signal that goes both ways, never an input and an output under two labels), and when the tables give them peripheral, role, mux, type (the type the function table prints for that function, for example I1/O/T) and page (the page of that function table))"
+      "help": "One object per row: number (as printed), name (as printed), type (the pin's type exactly as the table prints it, for example I, O, I/O, P), functions (a list: label (the function's name as printed, such as EN or GPIO5, never the description's words), direction (one bidirectional function for a signal that goes both ways, never an input and an output under two labels), and when the tables give them peripheral, role, mux, type (the type the function table prints for that function, for example I1/O/T) and page (the page of that function table))"
     },
     "peripherals": {
       "type": "list",
