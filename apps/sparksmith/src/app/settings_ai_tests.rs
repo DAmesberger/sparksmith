@@ -848,3 +848,57 @@ fn a_server_on_the_local_network_over_plain_http_takes_no_key_and_says_it_is_une
     );
     Ok(())
 }
+
+/// The shipped datasheet workflow in `shipped`, and the person's copy of
+/// it at `version` in `user`.
+fn shipped_and_copy(
+    shipped: &std::path::Path,
+    user: &std::path::Path,
+    version: &str,
+) -> Fallible<std::path::PathBuf> {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../library/assist/workflows/datasheet-to-component");
+    for (root, edit) in [(shipped, None), (user, Some(version))] {
+        let to = root.join("datasheet-to-component");
+        std::fs::create_dir_all(&to)?;
+        for name in ["workflow.json", "method.md"] {
+            let text = std::fs::read_to_string(from.join(name))?;
+            let text = match edit {
+                Some(v) if name == "workflow.json" => text.replace("\"1.2\"", &format!("\"{v}\"")),
+                _ => text,
+            };
+            std::fs::write(to.join(name), text)?;
+        }
+    }
+    Ok(user.join("datasheet-to-component"))
+}
+
+/// Settings › AI names the person's copy of a shipped workflow either
+/// way: one not newer as not used, beside the shipped one that runs; a
+/// newer one as theirs, in place of the shipped version.
+#[test]
+fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
+    let temp = tempfile::tempdir()?;
+    let (shipped, user) = (temp.path().join("shipped"), temp.path().join("user"));
+    let copy = shipped_and_copy(&shipped, &user, "1.1")?;
+    let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
+    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    assert!(title.ends_with(" v1.2"), "{title}");
+    assert!(
+        status.starts_with("Shipped · ")
+            && status.contains(&format!(
+                "Your copy in {} is version 1.1, not newer than the shipped 1.2: the shipped one runs.",
+                copy.display()
+            )),
+        "{status}"
+    );
+    shipped_and_copy(&shipped, &user, "1.3")?;
+    let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
+    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    assert!(title.ends_with(" v1.3"), "{title}");
+    assert!(
+        status.starts_with("Yours, in place of the shipped 1.2 · "),
+        "{status}"
+    );
+    Ok(())
+}

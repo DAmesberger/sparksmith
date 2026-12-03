@@ -1,4 +1,4 @@
-//! The KiCad-import plugin (`plugins/kicad-import`) on a real session with
+//! The KiCad-import plugin (`plugins/kicad-import`, its bundle in the library) on a real session with
 //! a scripted model: its committed module and its bundle as they are, on
 //! an original 60-footprint board built here (no KiCad file is read but
 //! the one this test writes).
@@ -20,9 +20,14 @@ fn plugin_folder() -> PathBuf {
         .join("../../plugins/kicad-import")
 }
 
+/// The shipped library's workflows, where the plugins' bundles are.
+fn workflows_folder() -> PathBuf {
+    plugin_folder().join("../../library/assist/workflows")
+}
+
 fn bundle() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(&plugin_folder().join("kicad-import"), Source::Shipped)?,
+        load::load_folder(&workflows_folder().join("kicad-import"), Source::Shipped)?,
         None,
     )?)
 }
@@ -517,6 +522,9 @@ fn a_library_part_whose_copper_differs_from_the_file_is_listed() -> Fallible {
 #[test]
 fn a_pdf_in_the_project_folder_that_prints_a_part_number_is_its_datasheet() -> Fallible {
     let dir = tempfile::tempdir()?;
+    // Where links can be made (Unix): a PDF outside the project folder that a
+    // link inside it leads to. It must outlive the run, so it is kept here.
+    #[cfg(unix)]
     let outside = tempfile::tempdir()?;
     let project = project_of(
         dir.path(),
@@ -563,8 +571,13 @@ fn a_pdf_in_the_project_folder_that_prints_a_part_number_is_its_datasheet() -> F
         ran.record
     );
     assert_eq!(sensor.candidates[0].evidence[0].page, 1);
-    assert!(!ran.record.contains("linked.pdf"), "{}", ran.record);
-    assert!(!ran.record.contains("stray.pdf"), "{}", ran.record);
+    // The link out of the folder was not followed: neither it nor what it
+    // leads to is among the run's documents.
+    #[cfg(unix)]
+    {
+        assert!(!ran.record.contains("linked.pdf"), "{}", ran.record);
+        assert!(!ran.record.contains("stray.pdf"), "{}", ran.record);
+    }
     let (_, datasheets) = ran
         .person
         .items
@@ -620,10 +633,7 @@ fn a_datasheet_link_is_listed_and_never_fetched() -> Fallible {
 /// The part-design plugin, which an import starts as a child.
 fn part_design() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(
-            &plugin_folder().join("../part-design/part-design"),
-            Source::Shipped,
-        )?,
+        load::load_folder(&workflows_folder().join("part-design"), Source::Shipped)?,
         None,
     )?)
 }

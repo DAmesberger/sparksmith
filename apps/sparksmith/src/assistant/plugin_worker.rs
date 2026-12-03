@@ -70,6 +70,24 @@ pub enum FromPlugin {
 /// What the run block and the chat say when `bundle` has no harness made
 /// for `model` and runs on its fallback (or the generic one); `None` when
 /// a harness lists the model or the person named one.
+/// What the run says of where its plugin comes from: a person's copy is
+/// named with its version and folder, and the shipped version it runs in
+/// place of. `None` for the shipped one.
+pub fn own_copy(loaded: &Loaded) -> Option<String> {
+    (loaded.source == sparksmith_assist::workflow::load::Source::User).then(|| {
+        let instead = loaded
+            .replaces
+            .as_ref()
+            .map(|v| format!(" in place of the shipped {v}"))
+            .unwrap_or_default();
+        format!(
+            "Your copy, version {}{instead}, from {}",
+            loaded.workflow.version,
+            loaded.folder.display()
+        )
+    })
+}
+
 pub fn not_tuned(bundle: &Bundle, model: &str) -> Option<String> {
     let chosen = bundle.choose(model, None).ok()?;
     chosen.warns().then(|| {
@@ -217,17 +235,31 @@ pub fn start_plugin_run(
                 child_sent: BTreeMap::new(),
             };
             let outcome = stop.scope(|| {
-                let bundle = Bundle::load(start.loaded, None)?;
+                // The person's own harnesses for a shipped plugin go with it.
+                let own = start.loaded.own_harnesses.clone();
+                let bundle = Bundle::load(start.loaded, own.as_deref())?;
                 // A child that cannot load is not offered; its parent's `sub`
                 // of it is refused by name.
                 let children: Vec<Bundle> = start
                     .children
                     .into_iter()
-                    .filter_map(|loaded| Bundle::load(loaded, None).ok())
+                    .filter_map(|loaded| {
+                        let own = loaded.own_harnesses.clone();
+                        Bundle::load(loaded, own.as_deref()).ok()
+                    })
                     .collect();
                 let layouts = layouts(&bundle);
                 let documents = crate::run_blocks::Pages::from_inputs(&start.inputs);
-                let warning = not_tuned(&bundle, &start.config.profile.model);
+                // Where the plugin comes from, when it is the person's copy,
+                // then whether it is tuned for the model.
+                let notes: Vec<String> = [
+                    own_copy(&bundle.loaded),
+                    not_tuned(&bundle, &start.config.profile.model),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                let warning = (!notes.is_empty()).then(|| notes.join(". "));
                 if let Some(folder) = &start.folder {
                     std::fs::create_dir_all(folder)
                         .and_then(|()| {
@@ -283,4 +315,54 @@ pub fn start_plugin_run(
         result_step: String::new(),
         waited: Some(waits),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_assist::workflow::load::{self, HostCatalog, Source};
+
+    /// A run of the person's copy says so, with its version, the shipped
+    /// version it runs in place of, and its folder; a shipped one says
+    /// nothing of where it comes from.
+    #[test]
+    fn a_run_of_the_persons_copy_names_it() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../library/assist/workflows/datasheet-to-component");
+        for (root, version) in [("shipped", "1.2"), ("user", "1.3")] {
+            let to = temp.path().join(root).join("datasheet-to-component");
+            std::fs::create_dir_all(&to)?;
+            let manifest = std::fs::read_to_string(from.join("workflow.json"))?
+                .replace("\"1.2\"", &format!("\"{version}\""));
+            std::fs::write(to.join("workflow.json"), manifest)?;
+            std::fs::copy(from.join("method.md"), to.join("method.md"))?;
+        }
+        let shipped = temp.path().join("shipped");
+        let listed = load::list(
+            Some(&shipped),
+            Some(&temp.path().join("user")),
+            &HostCatalog,
+        );
+        let loaded = listed
+            .first()
+            .and_then(|l| l.loaded.clone())
+            .ok_or("not loaded")?;
+        assert_eq!(loaded.source, Source::User);
+        let note = own_copy(&loaded).unwrap_or_default();
+        assert_eq!(
+            note,
+            format!(
+                "Your copy, version 1.3 in place of the shipped 1.2, from {}",
+                loaded.folder.display()
+            )
+        );
+        let alone = load::list(Some(&shipped), None, &HostCatalog);
+        let shipped_one = alone
+            .first()
+            .and_then(|l| l.loaded.clone())
+            .ok_or("not loaded")?;
+        assert_eq!(own_copy(&shipped_one), None);
+        Ok(())
+    }
 }

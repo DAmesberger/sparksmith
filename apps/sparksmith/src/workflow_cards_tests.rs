@@ -19,6 +19,8 @@ const COLUMN: f32 = 360.0;
 
 /// The shipped workflows, checked against this program's catalog.
 pub(crate) fn shipped() -> Vec<Listed> {
+    // load::host without the person's folder: its config folder is set only by
+    // SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     load::list(Some(&folder), None, &HostCatalog)
 }
@@ -839,10 +841,12 @@ fn numbers_read_as_the_command_wire_does() -> Fallible {
 #[test]
 fn palette_and_slash_rows_come_from_the_workflows() {
     let listed = shipped();
+    // The two datasheet workflows, and the part plugin the library ships.
+    let ids = |rows: Vec<MenuRow>| -> Vec<String> { rows.into_iter().map(|r| r.id).collect() };
     assert_eq!(
-        palette_rows(&listed, "datasheet").len(),
-        2,
-        "both workflows"
+        ids(palette_rows(&listed, "datasheet")),
+        ["datasheet-to-body", "datasheet-to-component", "part-design"]
+            .map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     let rows = palette_rows(&listed, "component");
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -852,10 +856,10 @@ fn palette_and_slash_rows_come_from_the_workflows() {
         format!("{PALETTE_PREFIX}datasheet-to-component")
     );
     assert!(rows[0].enabled);
+    // An intent's words: the datasheet workflow's and the part plugin's.
     assert_eq!(
-        palette_rows(&listed, "assistant: chip").len(),
-        1,
-        "an intent's words"
+        ids(palette_rows(&listed, "assistant: chip")),
+        ["datasheet-to-component", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     assert!(palette_rows(&listed, "route the usb pair").is_empty());
     assert_eq!(menu_rows(&listed, "").len(), listed.len());
@@ -1033,7 +1037,7 @@ fn a_dropped_kicad_project_offers_the_import_plugin() -> Fallible {
     let dir = tempfile::tempdir()?;
     let folder = dir.path().join("workflows");
     copy(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/kicad-import/kicad-import"),
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows/kicad-import"),
         &folder.join("kicad-import"),
     )?;
     let project = dir.path().join("board");
