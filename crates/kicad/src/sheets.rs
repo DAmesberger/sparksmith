@@ -344,6 +344,72 @@ fn added_pins(
     Ok(())
 }
 
+/// The engine's own reason for a refusal, for the report's detail.
+pub(crate) fn reason(error: &ImportError) -> String {
+    match error {
+        ImportError::Refused { reason, .. } => reason.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Mark `terminal` of `instance` no-connect, as the file flags it. A
+/// refusal is counted and its reason listed, never dropped: an unflagged
+/// pin changes what the checks say.
+pub(crate) fn no_connect(
+    session: &mut Session<'_>,
+    instance: Id,
+    terminal: TerminalId,
+    report: &mut Report,
+) {
+    if let Err(error) = session.apply(
+        "instance.set_no_connect",
+        Operation::Instance(InstanceCommand::SetNoConnect {
+            instance,
+            terminals: vec![terminal],
+            no_connect: true,
+        }),
+    ) {
+        let designator = session
+            .engine
+            .project()
+            .instance(instance)
+            .map(|i| i.designator.clone())
+            .unwrap_or_default();
+        report.add_detail(
+            Case::NoConnectRefused,
+            &designator,
+            &terminal.to_string(),
+            &reason(&error),
+        );
+    }
+}
+
+/// Place the file's junction at `position` on sheet `sheet`. A refusal is
+/// counted and its reason listed, never dropped: the wires there would
+/// not join.
+pub(crate) fn junction(
+    session: &mut Session<'_>,
+    sheet: SheetId,
+    position: OurPoint,
+    report: &mut Report,
+) {
+    if let Err(error) = session.apply(
+        "junction.place",
+        Operation::Schematic(SchematicCommand::PlaceJunction {
+            sheet: Some(sheet),
+            position,
+        }),
+    ) {
+        let [x, y] = position.to_mm_f64();
+        report.add_detail(
+            Case::JunctionRefused,
+            "",
+            "",
+            &format!("junction at ({x}, {y}) mm: {}", reason(&error)),
+        );
+    }
+}
+
 fn refused(step: &'static str, e: impl std::fmt::Display) -> ImportError {
     ImportError::Refused {
         step,
@@ -428,14 +494,21 @@ pub(crate) fn sheets(
         } else {
             PaperOrientation::Landscape
         };
-        let _ = session.apply(
+        if let Err(error) = session.apply(
             "sheet.set_page",
             Operation::Schematic(SchematicCommand::SetPage {
                 sheet: id,
                 paper,
                 orientation: page,
             }),
-        );
+        ) {
+            report.add_detail(
+                Case::PageRefused,
+                "",
+                "",
+                &format!("page {}: {}", file.paper, reason(&error)),
+            );
+        }
         plan.sheets.push(id);
         for symbol in &file.symbols {
             let (reference, unit) = schematic.reference(sheet, symbol);
@@ -1018,14 +1091,7 @@ pub(crate) fn wire(
         // No-connect flags.
         for anchors in at.values().filter(|a| a.no_connect) {
             for pin in &anchors.pins {
-                let _ = session.apply(
-                    "instance.set_no_connect",
-                    Operation::Instance(InstanceCommand::SetNoConnect {
-                        instance: pin.instance,
-                        terminals: vec![pin.terminal],
-                        no_connect: true,
-                    }),
-                );
+                no_connect(session, pin.instance, pin.terminal, report);
             }
         }
         // Wires, as strokes between anchored points.
@@ -1107,13 +1173,7 @@ pub(crate) fn wire(
                 && wired(*p)
                 && matches!(on_sheet(session, sid, *p), Some(WireTarget::OnWire(_)))
             {
-                let _ = session.apply(
-                    "junction.place",
-                    Operation::Schematic(SchematicCommand::PlaceJunction {
-                        sheet: Some(sid),
-                        position: nm_point(ours(*p))?,
-                    }),
-                );
+                junction(session, sid, nm_point(ours(*p))?, report);
             }
         }
         let mut alone: BTreeMap<PointNm, Endpoint> = BTreeMap::new();
@@ -1163,14 +1223,7 @@ pub(crate) fn wire(
                 continue;
             }
             if file.no_connects.contains(&p) {
-                let _ = session.apply(
-                    "instance.set_no_connect",
-                    Operation::Instance(InstanceCommand::SetNoConnect {
-                        instance: end.instance,
-                        terminals: vec![end.terminal],
-                        no_connect: true,
-                    }),
-                );
+                no_connect(session, end.instance, end.terminal, report);
                 continue;
             }
             let target = at
@@ -1555,5 +1608,70 @@ fn draw(
             _ => "other",
         };
         report.add_detail(Case::SchematicWireRefused, "", "", kind);
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+    use sparksmith_core::Engine;
+
+    type Fallible = Result<(), Box<dyn std::error::Error>>;
+
+    fn session() -> Session<'static> {
+        Session {
+            engine: Engine::default(),
+            evaluators: Default::default(),
+        }
+    }
+
+    /// The report's one detail of `case`, and the case is a refusal row.
+    fn refused(report: &Report, case: Case) -> Option<String> {
+        let row = report.rows().into_iter().find(|r| r.case == case)?;
+        assert_eq!(row.fidelity, crate::report::Fidelity::Refused);
+        assert_eq!(row.count, 1);
+        report
+            .details()
+            .iter()
+            .find(|d| d.case == case)
+            .map(|d| d.path.clone())
+    }
+
+    /// A junction the engine refuses (no wire passes its place) is counted
+    /// as refused and listed with the engine's own reason, never dropped:
+    /// the wires there would not join.
+    #[test]
+    fn a_refused_junction_is_reported_with_the_engine_s_reason() -> Fallible {
+        let mut session = session();
+        let sheet = session.engine.project().sheets.first();
+        let mut report = Report::default();
+        let before = session.engine.revision();
+        junction(
+            &mut session,
+            sheet,
+            OurPoint::from_mm_f64_rounded([10.0, 10.0])?,
+            &mut report,
+        );
+        let why = refused(&report, Case::JunctionRefused).ok_or("not reported")?;
+        assert!(
+            why.starts_with("junction at (10, 10) mm: ") && why.contains("goes on a wire"),
+            "{why}"
+        );
+        assert_eq!(session.engine.revision(), before, "nothing changed");
+        Ok(())
+    }
+
+    /// A no-connect flag the engine refuses (an instance it does not hold)
+    /// is counted as refused and listed with the engine's reason.
+    #[test]
+    fn a_refused_no_connect_is_reported_with_the_engine_s_reason() -> Fallible {
+        let mut session = session();
+        let mut report = Report::default();
+        let before = session.engine.revision();
+        no_connect(&mut session, 424_242, TerminalId(1), &mut report);
+        let why = refused(&report, Case::NoConnectRefused).ok_or("not reported")?;
+        assert!(why.contains("Unknown component instance"), "{why}");
+        assert_eq!(session.engine.revision(), before, "nothing changed");
+        Ok(())
     }
 }

@@ -289,6 +289,10 @@ pub struct State {
     /// The built parts' footprints, by part index: `(index, id, revision)`.
     pub built: Vec<(u32, u64, u64)>,
     pub after: Vec<Finding>,
+    /// What the build could not import (the report's refused rows),
+    /// counted whole: any makes the import partial.
+    #[serde(default)]
+    pub refused: u64,
     pub summary: String,
     /// The documents the run was given, and whether their first pages were
     /// read for the open parts' numbers.
@@ -604,6 +608,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     "/report/*/code",
                     "/report/*/title",
                     "/report/*/count",
+                    "/report/*/refused",
                     "/summary",
                 ],
             )
@@ -1422,7 +1427,7 @@ fn next_compare(state: &mut State, from: usize) -> Vec<Request> {
             matches!(p.standing, Standing::Open | Standing::Disagrees) || p.copper == "differs"
         })
         .count();
-    let summary = if open_parts == 0 && state.more == 0 {
+    let mut summary = if open_parts == 0 && state.more == 0 {
         format!(
             "The project is built: {} parts, each made by a generator with the file's copper.",
             state.parts.len()
@@ -1433,7 +1438,15 @@ fn next_compare(state: &mut State, from: usize) -> Vec<Request> {
             state.parts.len()
         )
     };
-    let outcome = if open_parts == 0 && state.more == 0 {
+    // What the file holds and the build could not import (a junction, a
+    // no-connect flag, a track the engine refused) leaves it partial.
+    if state.refused > 0 {
+        summary.push_str(&format!(
+            " {} things in the file were not imported; the report lists them.",
+            state.refused
+        ));
+    }
+    let outcome = if open_parts == 0 && state.more == 0 && state.refused == 0 {
         Outcome::Made
     } else {
         Outcome::Partial
@@ -1479,6 +1492,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                 items: 0,
                 built: Vec::new(),
                 after: Vec::new(),
+                refused: 0,
                 summary: String::new(),
                 sheets: inputs.datasheets.into_iter().take(MAX_SHEETS).collect(),
                 matched: false,
@@ -1935,6 +1949,8 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         titles: Vec<String>,
                         #[serde(rename = "/report/*/count", default)]
                         counts: Vec<u64>,
+                        #[serde(rename = "/report/*/refused", default)]
+                        refusals: Vec<bool>,
                         #[serde(rename = "/summary", default)]
                         summary: String,
                     }
@@ -1959,6 +1975,13 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         })
                         .collect();
                     state.summary = clip(&built.summary);
+                    state.refused = built
+                        .counts
+                        .iter()
+                        .zip(&built.refusals)
+                        .filter(|(_, refused)| **refused)
+                        .map(|(count, _)| *count)
+                        .sum();
                     // A library part the build could not place is made of the
                     // file's lands: open, and a finding in the build's words.
                     for ((index, placed), refused) in

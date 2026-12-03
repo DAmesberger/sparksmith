@@ -100,7 +100,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "kicad",
-        (1, 2),
+        (1, 3),
         "KiCad",
         "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
     ),

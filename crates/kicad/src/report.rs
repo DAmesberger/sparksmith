@@ -125,6 +125,9 @@ pub enum Case {
     PartWithoutManufacturer,
     /// Manufacturer parts the library refused.
     PartRefused,
+    /// Manufacturer parts the engine refused to assign to an instance (the
+    /// reason in details): the instance has no part.
+    PartAssignRefused,
     /// Footprint instances that are no part to draw (a jumper, a contact
     /// pad, a fiducial, a logo): no body, as in the source.
     NoBody,
@@ -248,6 +251,14 @@ pub enum Case {
     SchematicWireStraightened,
     /// Wires the engine refused.
     SchematicWireRefused,
+    /// Junctions the engine refused (the reason in details): the wires
+    /// there do not join.
+    JunctionRefused,
+    /// No-connect flags the engine refused (the reason in details).
+    NoConnectRefused,
+    /// Sheet page sizes the engine refused (the reason in details): the
+    /// sheet keeps its default page.
+    PageRefused,
     /// Arc tracks, imported as chords.
     ArcTrack,
     /// Tracks on no net with pads (or on no copper layer).
@@ -465,6 +476,11 @@ impl Case {
                 "part numbers without a manufacturer (no manufacturer part made)",
             ),
             Self::PartRefused => ("P6", Refused, "manufacturer parts the library refused"),
+            Self::PartAssignRefused => (
+                "P6",
+                Refused,
+                "manufacturer parts the engine refused to assign (the instance has none)",
+            ),
             Self::NoBody => (
                 "G12B",
                 Exact,
@@ -693,6 +709,17 @@ impl Case {
                 "wires drawn straight (their corners refused)",
             ),
             Self::SchematicWireRefused => ("K5", Refused, "wires the engine refused"),
+            Self::JunctionRefused => (
+                "K5",
+                Refused,
+                "junctions the engine refused (the wires there do not join)",
+            ),
+            Self::NoConnectRefused => ("K5", Refused, "no-connect flags the engine refused"),
+            Self::PageRefused => (
+                "K5",
+                Refused,
+                "sheet page sizes the engine refused (the default page kept)",
+            ),
             Self::ArcTrack => (
                 "R1",
                 Approximate,
