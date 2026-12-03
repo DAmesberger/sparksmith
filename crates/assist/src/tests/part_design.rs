@@ -1641,32 +1641,30 @@ fn a_supply_pin_printed_i_is_a_power_input() -> Fallible {
     Ok(())
 }
 
-/// The M2 demo's pins were labelled with the description column's words
-/// ("Enable", "Regulated output voltage"). Such a label goes back with
-/// the reason, and the printed names are applied.
+/// A function the table names with a word ("Ground" in a function column,
+/// as the ESP32-S31's table and the 24 November reference have it) is a
+/// right label: no rule refuses a label for its wording, nor for its page,
+/// since a function's name may be printed in a table the run does not
+/// read (the 24 November rows: 42 to 44 right labels a run, such as
+/// TOUCH_CH4, on neither the pin table nor the IO MUX tables). The prompt
+/// and the schema ask for the printed names.
 #[test]
-fn a_function_labelled_with_the_description_goes_back_for_its_printed_name() -> Fallible {
-    let described = pins_with("p1", |rows| {
-        rows[2] = json!({"number": "3", "name": "EN", "type": "I",
-            "functions": [{"label": "Enable", "direction": "input"}]});
-        rows[4] = json!({"number": "5", "name": "OUT", "type": "O",
-            "functions": [{"label": "Regulated output voltage", "direction": "power_output"}]});
+fn a_label_the_table_prints_as_a_word_is_kept() -> Fallible {
+    let ground = pins_with("p1", |rows| {
+        rows[1] = json!({"number": "2", "name": "GND", "type": "P",
+            "functions": [{"label": "Ground", "direction": "power_input"}]});
     });
-    let ran = pins_run(vec![described, pin_rows("p2")])?;
+    let ran = pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE FUNCTION 1 IN P 2 GND P Ground 3 EN I 4 NC - 5 OUT O 6 FB I",
+        vec![ground],
+    )?;
     let (_, result) = result(&ran.outcome)?;
-    assert_eq!(ran.pins_sent.len(), 2, "{}", ran.record);
-    let told = &ran.pins_sent[1];
-    assert!(
-        told.contains(
-            "Pin 3 (EN): the function label \\\"Enable\\\" reads as the table's description"
-        ),
-        "{told}"
-    );
+    assert_eq!(ran.pins_sent.len(), 1, "{}", ran.record);
     assert_eq!(result["pins"], "applied", "{result}");
     assert!(
         ran.outcome
             .ledger
-            .get("pin/3/function/EN/direction")
+            .get("pin/2/function/Ground/direction")
             .is_some()
     );
     Ok(())
