@@ -2380,6 +2380,46 @@ fn a_call_the_step_does_not_offer_gets_one_more_request() -> Fallible {
     Ok(())
 }
 
+/// The TLV757P rerun's pin defaults: the model wrote its (right) answer
+/// out as text instead of calling. In a step whose only call is its
+/// answer, that gets the one more request, told to make the call.
+#[test]
+fn an_answer_written_as_text_gets_one_more_request_to_call() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let text = json!({"id": "a2", "object": "chat.completion", "model": "local-27b",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant",
+            "content": "{\"step\": \"package\", \"result\": {\"code\": \"SOT-23-6\"}}"}}],
+        "usage": {"prompt_tokens": 2_000, "completion_tokens": 100}});
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            text,
+            package("a3", "SOT-23-6"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let told = ran
+        .sent
+        .iter()
+        .find(|t| t.contains("An answer written as text is not read"))
+        .ok_or_else(|| format!("no request carried the nudge\n{}", ran.record))?;
+    assert!(told.contains("query assist.step_result"), "{told}");
+    let row = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["record"] == "model" && row["prompt"] == "package")
+        .ok_or("no package row")?;
+    assert_eq!(row["usage"]["requests"], 2, "{row}");
+    assert_eq!(row["refusals"], json!([]), "{row}");
+    Ok(())
+}
+
 /// A reply that stops at the output limit while still reasoning: no call.
 fn cut_off(id: &str) -> Value {
     json!({"id": id, "object": "chat.completion", "model": "local-27b",
