@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(windows, test))]
+mod blocked;
 pub mod container;
 mod unsaved;
 #[cfg(windows)]
@@ -428,6 +430,31 @@ enum Found {
     Changed,
 }
 
+/// One try of the replacement on Windows: the file at `path` is looked at
+/// (and closed) right before `staged` is renamed over it.
+#[cfg(windows)]
+fn replace_once(
+    staged: &windows::Staged,
+    path: &Path,
+    expected: Option<DiskIdentity>,
+) -> Result<Found> {
+    if path.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
+    }
+    let mut current = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Absent),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(expected) = expected
+        && identity_of(&mut current)? != expected
+    {
+        return Ok(Found::Changed);
+    }
+    drop(current);
+    staged.rename_over(path).map(|()| Found::Replaced)
+}
+
 /// The same on Windows, where a file that is open cannot be replaced: the
 /// writers' lock is a file beside it ([`windows::SaveLock`]), and the file
 /// itself is closed before the replacement.
@@ -444,27 +471,7 @@ pub(crate) fn replace_checked(
     // program that created or moved the file meanwhile.
     for _ in 0..16 {
         let staged = windows::Staged::new(temporary)?;
-        let replaced = windows::retrying(|| {
-            if path.is_dir() {
-                return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
-            }
-            // Looked at again before each try of the replacement.
-            let mut current = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Found::Absent);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(expected) = expected
-                && identity_of(&mut current)? != expected
-            {
-                return Ok(Found::Changed);
-            }
-            drop(current);
-            staged.rename_over(path).map(|()| Found::Replaced)
-        });
-        match replaced {
+        match replace_once(&staged, path, expected) {
             Ok(Found::Replaced) => return Ok(identity),
             Ok(Found::Changed) => {
                 return Err(keep_beside(staged.into_temp_path(), path, identity));
@@ -825,7 +832,7 @@ fn replace_with(temporary: tempfile::TempPath, path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn replace_with(temporary: tempfile::TempPath, path: &Path) -> Result<()> {
     let staged = windows::Staged::new(temporary)?;
-    windows::retrying(|| staged.rename_over(path))
+    staged.rename_over(path)
 }
 
 /// The sibling temporary file for `path`, with the permissions `path` should
