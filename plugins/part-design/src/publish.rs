@@ -40,6 +40,15 @@ pub const KIND_PUBLISH: &str = "part.publish";
 pub const PUBLISH: &str = "publish";
 pub const KEEP: &str = "keep";
 
+/// The decision kind of offering the part to a library folder.
+pub const KIND_FOLDER: &str = "part.folder";
+/// The folder card's value that publishes there, and the one that keeps
+/// the part in this project only.
+pub const FOLDER: &str = "folder";
+pub const HERE: &str = "here";
+/// Lineage ids the folder preview is given: more than a Part's closure has.
+const PREVIEW_LINEAGES: usize = 64;
+
 /// Most candidates one card offers.
 const MAX_CANDIDATES: usize = 6;
 
@@ -314,6 +323,82 @@ fn publish_set(state: &State) -> Vec<u64> {
     set
 }
 
+/// A published project revision, as the library entries name one.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Root {
+    kind: &'static str,
+    id: u64,
+    revision: u64,
+}
+
+/// The published Part, whose closure brings its component and the rest.
+fn root(state: &State) -> Root {
+    Root {
+        kind: "part",
+        id: state.published_part[0],
+        revision: state.published_part[1],
+    }
+}
+
+/// Offering the published part to the person's library folder, with the
+/// preview of what that writes.
+fn folder_decision(state: &State) -> Decision {
+    let preview = Evidence {
+        source: Source::Check,
+        reference: "library.promote_preview".into(),
+        page: 0,
+        location: state.folder[1].clone(),
+        quote: state.folder_preview.clone(),
+    };
+    Decision {
+        id: "part/folder".into(),
+        kind: KIND_FOLDER.into(),
+        question: crate::pins::cut(format!(
+            "Also publish {} to your library folder {}, so later runs in any project find it?",
+            state.mpn, state.folder[1]
+        )),
+        candidates: vec![
+            Candidate {
+                value: FOLDER.into(),
+                title: crate::pins::cut(format!(
+                    "Publish it to {}: {}",
+                    state.folder[1], state.folder_preview
+                )),
+                evidence: vec![preview.clone()],
+            },
+            Candidate {
+                value: HERE.into(),
+                title: "Keep it in this project only; a run in another project makes it again"
+                    .into(),
+                evidence: vec![preview],
+            },
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
+/// End made: published in the project, and `folder` says where else.
+fn finished(state: &mut State, folder: &str) -> Vec<Request> {
+    let published = crate::pins::cut(format!(
+        "Published as {} by {} in this project; {}",
+        state.mpn,
+        state.manufacturer,
+        folder.trim_end_matches('.')
+    ));
+    crate::report(
+        state,
+        crate::Stage::Publish.name(),
+        crate::STATUS_DONE,
+        &format!("{published}."),
+    );
+    let summary = crate::summary_line(state, Outcome::Made);
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Made, summary, result)
+}
+
 /// The request for an open entry of this step.
 pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     let call = |entry: &str, params: String, want: &[&str], dry_run: bool| Request::Call {
@@ -347,7 +432,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
-        "pub-number" | "pub-maker" | "pub-ask" => Request::Decide {
+        "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
             id,
             decision: state.asking.clone()?,
             recommended: state
@@ -487,6 +572,63 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 false,
             )
         }
+        // The person's library folders, to offer the part to one that
+        // takes writes.
+        "pub-sources" => call("library.sources", "{}".into(), &["/sources"], false),
+        // What publishing the Part to that folder would write: the impact
+        // preview the app's Promote card shows. The core takes the ids of
+        // lineages new to the folder as given; the preview's are numbered
+        // placeholders, counted and never written (the publish draws its
+        // own).
+        "pub-preview" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Params<'a> {
+                root: Root,
+                library: &'a str,
+                name: &'a str,
+                fresh: Vec<String>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview<'a> {
+                query: &'static str,
+                params: Params<'a>,
+            }
+            call(
+                "project.query",
+                json(&Preview {
+                    query: "library.promote_preview",
+                    params: Params {
+                        root: root(state),
+                        library: &state.folder[0],
+                        name: &state.folder[1],
+                        fresh: (1..=PREVIEW_LINEAGES)
+                            .map(|n| alloc::format!("{n:032x}"))
+                            .collect(),
+                    },
+                }),
+                &["/result/used", "/result/origins/*/direction"],
+                false,
+            )
+        }
+        "pub-folder-write" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Write<'a> {
+                root: Root,
+                library: &'a str,
+            }
+            call(
+                "library.publish_to_folder",
+                json(&Write {
+                    root: root(state),
+                    library: &state.folder[0],
+                }),
+                &["/written/records", "/written/unchanged"],
+                false,
+            )
+        }
         _ => return None,
     })
 }
@@ -622,6 +764,16 @@ pub fn replied(
         let why = match what {
             // A following page that cannot be read ends the search there.
             "pub-more" => return number_none(state),
+            // Published in the project already: only the folder is not.
+            "pub-sources" | "pub-preview" | "pub-folder-write" => {
+                return finished(
+                    state,
+                    &format!(
+                        "no library folder was written ({}), so a run in another project makes it again",
+                        refusal.message
+                    ),
+                );
+            }
             "pub-read" | "pub-reread" => {
                 format!(
                     "the pages with its names could not be read ({})",
@@ -751,20 +903,108 @@ pub fn replied(
                 .zip(&published.revisions)
                 .find(|((kind, id), _)| *kind == "component" && **id == state.root_id)
                 .map_or(0, |(_, revision)| *revision);
-            let published = format!(
-                "Published as {} by {}; a later run finds it.",
-                state.mpn, state.manufacturer
+            // The Part it made: what a library folder is given.
+            state.published_part = published
+                .kinds
+                .iter()
+                .zip(&published.ids)
+                .zip(&published.revisions)
+                .find(|((kind, _), _)| *kind == "part")
+                .map_or([0, 0], |((_, id), revision)| [*id, *revision]);
+            if state.published_part[0] == 0 {
+                return finished(state, "no Part was published to give a library folder");
+            }
+            ask(state, "pub-sources", Phase::Publish)
+        }
+        "pub-sources" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Folder {
+                #[serde(default)]
+                writable: bool,
+                #[serde(default)]
+                state: String,
+                #[serde(default)]
+                library: String,
+                #[serde(default)]
+                name: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Sources {
+                #[serde(rename = "/sources", default)]
+                sources: Vec<Folder>,
+            }
+            let sources: Sources = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            // The first ready folder that takes writes, as the app's
+            // Promote card proposes.
+            match sources
+                .sources
+                .into_iter()
+                .find(|f| f.writable && f.state == "ready" && !f.library.is_empty())
+            {
+                Some(folder) => {
+                    state.folder = [folder.library, folder.name];
+                    ask(state, "pub-preview", Phase::Publish)
+                }
+                None => finished(
+                    state,
+                    "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
+                ),
+            }
+        }
+        "pub-preview" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview {
+                #[serde(rename = "/result/used", default)]
+                used: Vec<String>,
+                #[serde(rename = "/result/origins/*/direction", default)]
+                origins: Vec<String>,
+            }
+            let preview: Preview = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            state.folder_preview = format!(
+                "{} revisions, {} of them new to the folder",
+                preview.origins.len(),
+                preview.used.len()
             );
-            crate::report(
+            let decision = folder_decision(state);
+            state.asking = Some(decision);
+            ask(state, "pub-folder", Phase::Publish)
+        }
+        "pub-folder-write" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Written {
+                #[serde(rename = "/written/records", default)]
+                records: Vec<String>,
+                #[serde(rename = "/written/unchanged", default)]
+                unchanged: Vec<String>,
+            }
+            let written: Written = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let what = format!(
+                "{} records written, {} the folder held unchanged",
+                written.records.len(),
+                written.unchanged.len()
+            );
+            let mut decision = folder_decision(state);
+            decision.answer = Some(answer(
+                FOLDER,
+                "person",
+                "Chosen by the person.".into(),
+                vec![verified("folder-written", true, &what)],
+                Confidence::High,
+            ));
+            decision.status = Status::Settled;
+            let mut requests = vec![Request::Record {
+                decisions: vec![decision],
+            }];
+            let folder = state.folder[1].clone();
+            requests.extend(finished(
                 state,
-                crate::Stage::Publish.name(),
-                crate::STATUS_DONE,
-                &published,
-            );
-            let summary = crate::summary_line(state, Outcome::Made);
-            let (generator, preset) = (state.generator.clone(), state.preset.clone());
-            let result = result(state, "generator", &generator, &preset);
-            end(state, Phase::Done, Outcome::Made, summary, result)
+                &format!("and in your library folder {folder} ({what}), where a run in any project finds it"),
+            ));
+            requests
         }
         _ => Vec::new(),
     }
@@ -791,6 +1031,31 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         };
         return ask(state, what, phase);
     };
+    // The folder: recorded once the write answers, with what it wrote; or
+    // now, kept in this project.
+    if what == "pub-folder" {
+        state.asking = None;
+        if taken.value == FOLDER {
+            return ask(state, "pub-folder-write", Phase::Publish);
+        }
+        let mut kept = asked.clone();
+        kept.answer = Some(answer(
+            HERE,
+            "person",
+            "Chosen by the person.".into(),
+            Vec::new(),
+            Confidence::High,
+        ));
+        kept.status = Status::Settled;
+        let mut requests = vec![Request::Record {
+            decisions: vec![kept],
+        }];
+        requests.extend(finished(
+            state,
+            "you kept it out of your library folder, so a run in another project makes it again",
+        ));
+        return requests;
+    }
     let printed = taken
         .evidence
         .iter()

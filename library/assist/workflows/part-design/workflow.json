@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.2",
+  "version": "0.3",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -48,7 +48,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "29dc5fdcd5910c71e056c90b7f7e4a9d349213fc5c2cc9bb1b4880cfb5ad7da9"
+    "sha256": "56adac69f58aa567ad6d9084067edb4b8906b9e2e8ed59a092963b3a0b7f4765"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -64,7 +64,8 @@
     {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
     {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
     {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
-    {"kind": "part.publish", "title": "Whether the part is published to the library"}
+    {"kind": "part.publish", "title": "Whether the part is published to the library"},
+    {"kind": "part.folder", "title": "Whether the part also goes to a library folder", "verifiers": ["folder-written"]}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

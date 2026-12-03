@@ -719,14 +719,9 @@ fn two_children_one_failing_leave_the_import_partial_with_both_ledgers() -> Fall
 
 /// Published once, reused, never made again: a second import of the board
 /// finds the part the first one's child made and starts no child for it.
-///
-/// The open P6 gap: part design publishes into the project it runs in
-/// only, and every import starts a new project, so the second import does
-/// not find the part and makes it again. The claim stands; it passes once
-/// part design's publish also puts the part in the person's library
-/// folders.
+/// Every import starts a new project, so it finds it in the person's
+/// library folder, where the child published it too.
 #[test]
-#[ignore = "the open P6 gap: a published part reaches no library folder yet"]
 fn a_part_a_child_made_is_not_made_again_by_the_next_import() -> Fallible {
     let dir = tempfile::tempdir()?;
     let (project, mut session) = two_children_one_failing(dir.path())?;
@@ -748,11 +743,31 @@ fn a_part_a_child_made_is_not_made_again_by_the_next_import() -> Fallible {
     Ok(())
 }
 
-/// The first import of [`two_open_parts`] in `dir`, checked: one child
-/// made its part, the other failed. Its project file and the session.
+/// A session whose person has one library folder that takes writes,
+/// `My parts`, in `dir`.
+fn with_a_folder(dir: &Path) -> Fallible<Session> {
+    let mut engine = sparksmith_core::Engine::profiled()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.join("config"),
+        cache: dir.join("cache"),
+    };
+    let mut session = Session::with_sources(
+        engine,
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?,
+    );
+    let created = session.dispatch(json!({"command": "library.source.create", "params": {
+        "path": dir.join("my-parts").display().to_string(), "name": "My parts"}}));
+    assert_eq!(created["ok"], true, "{created}");
+    Ok(session)
+}
+
+/// The first import of [`two_open_parts`] in `dir`, with the person's
+/// library folder, checked: one child made its part, the other failed.
+/// Its project file and the session.
 fn two_children_one_failing(dir: &Path) -> Fallible<(PathBuf, Session)> {
     let project = two_open_parts(dir)?;
-    let mut session = profiled_session();
+    let mut session = with_a_folder(&dir.join("person"))?;
     let children = [part_design()?];
     let mut replies = vec![
         says("a1", "package", json!({"code": "SOT-23-3"})),
