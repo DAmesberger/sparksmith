@@ -41,6 +41,15 @@ pub fn text(value: &Value) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+/// The bytes `text` takes inside an event, where it is carried as a
+/// string, its quotes and backslashes escaped: a view or an answer is held
+/// to the event's bound by this, not by its own length.
+pub fn carried(text: &str) -> Result<usize, String> {
+    Ok(codec::encode(&Value::String(text.to_owned()))
+        .map_err(|e| e.to_string())?
+        .len())
+}
+
 /// Read canonical or plain JSON text a plugin sent (a command's
 /// parameters, an item's data, a result): integers and text only.
 pub fn parse(text: &str, limit: usize) -> Result<Value, String> {
@@ -163,7 +172,7 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
     let mut cut = false;
     loop {
         let written = text(&out)?;
-        if written.len() <= limit {
+        if carried(&written)? <= limit {
             return Ok((written, cut));
         }
         if !cut_once(&mut out) {
@@ -178,6 +187,21 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A view is held to the bound as an event carries it, a string with
+    /// its quotes escaped: JSON text full of quotes takes more than its own
+    /// length, and a view that fits only unescaped is cut.
+    #[test]
+    fn a_view_is_measured_as_the_event_carries_it() -> Result<(), String> {
+        let rows: Vec<Value> = (0..40).map(|n| json!({"a": n, "b": "x"})).collect();
+        let value = json!({ "rows": rows });
+        let plain = text(&canonical(&value))?;
+        assert!(carried(&plain)? > plain.len());
+        let (seen, cut) = view(&value, &["/rows".into()], plain.len() + 20)?;
+        assert!(cut, "fits unescaped only, so it is cut");
+        assert!(carried(&seen)? <= plain.len() + 20);
+        Ok(())
+    }
 
     #[test]
     fn a_number_that_is_not_an_integer_is_text_in_its_shortest_decimal_form() -> Result<(), String>
