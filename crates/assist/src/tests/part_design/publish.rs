@@ -347,6 +347,99 @@ fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible 
     Ok(())
 }
 
+/// A datasheet of a pin table, a package drawing and the ordering table
+/// on the pages `ordering`, then the pages `after`.
+fn long_ordering(dir: &Path, ordering: &[&str], after: &[&str]) -> Fallible<String> {
+    let path = dir.join("nwx.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    let mut pages = vec![
+        words(
+            "NORTHWIND MICRO EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+            "PIN 1 IN PIN 2 GND PIN 3 EN ",
+        ),
+        words(
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+            "ALL DIMENSIONS IN MILLIMETRES ",
+        ),
+    ];
+    pages.extend(ordering.iter().map(|rows| {
+        words(
+            &format!("PACKAGING INFORMATION {rows}"),
+            "ORDERABLE PART NUMBERS ",
+        )
+    }));
+    pages.extend(after.iter().map(|text| words(text, "SEE THE NOTES ")));
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    std::fs::write(&path, crate::fixtures::text_pdf(&pages))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// The ordering table is followed to its end, however many pages it runs
+/// over: here six, the part's row on the last (page 8). No count of pages
+/// stops the search; the table does.
+#[test]
+fn a_part_number_on_the_ordering_table_s_sixth_page_is_found_there() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let rows = [
+        "NWX7701A SOT-23-6 NWX7702A SOT-23-6",
+        "NWX7703A SOT-23-6 NWX7704A SOT-23-6",
+        "NWX7705A SOT-23-6 NWX7706A SOT-23-6",
+        "NWX7707A SOT-23-6 NWX7708A SOT-23-6",
+        "NWX7709A SOT-23-6 NWX7710A SOT-23-6",
+        "NWX7728A SOT-23-6 NWX7733A SOT-23-6",
+    ];
+    let sheet = long_ordering(dir.path(), &rows, &["REVISION HISTORY"])?;
+    let mut session = profiled_session();
+    let ran = made(
+        sheet,
+        "Northwind Micro NWX7733A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let number = ran.outcome.ledger.get("part/number").ok_or("no number")?;
+    assert_eq!(number.candidates[0].evidence[0].page, 8);
+    Ok(())
+}
+
+/// Where the ordering table ends (the next page prints none of the part's
+/// family), the search ends: a later page that names the number in
+/// passing (a note) is not the ordering table, and the part is not
+/// published on its word.
+#[test]
+fn the_search_for_the_part_number_ends_where_the_ordering_table_ends() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let sheet = long_ordering(
+        dir.path(),
+        &["NWX7709A SOT-23-6 NWX7710A SOT-23-6"],
+        &[
+            "REVISION HISTORY FIRST RELEASE",
+            "APPLICATION NOTE THE NWX7733A IN A BUCK CONVERTER",
+        ],
+    )?;
+    let mut session = profiled_session();
+    let ran = made(
+        sheet,
+        "Northwind Micro NWX7733A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    assert!(
+        ran.outcome.ledger.get("part/number").is_none(),
+        "{}",
+        ran.record
+    );
+    let (_, card) = result(&ran.outcome)?;
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert_eq!(publish["status"], "open", "{card}");
+    Ok(())
+}
 /// A session whose person has one library folder, `My parts`, that takes
 /// writes, in `dir`: the folder.
 fn with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf)> {

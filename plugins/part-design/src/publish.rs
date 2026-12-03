@@ -61,27 +61,48 @@ fn number_page(state: &State) -> u32 {
     }
 }
 
-/// Pages an ordering table may run on past its first: a datasheet lists
-/// its orderable numbers over several pages, and the part's row may be on
-/// any of them.
-const ORDERING_PAGES: u32 = 4;
-
-/// The last page the part number is looked for on: the ordering table's
-/// first page and the pages after it, within the document.
-fn last_number_page(state: &State) -> u32 {
+/// The last page of the document the part number is read from: the
+/// ordering table is followed to its end, bounded only by the document.
+/// Without an ordering table only the title page is read.
+fn last_page(state: &State) -> u32 {
     let first = number_page(state);
     if state.pages.ordering == 0 {
         return first;
     }
-    let pages = state
+    state
         .sheets
         .iter()
         .find(|s| s.title == state.pages.document)
-        .map_or(first, |s| s.pages);
-    first
-        .saturating_add(ORDERING_PAGES - 1)
-        .min(pages)
+        .map_or(first, |s| s.pages)
         .max(first)
+}
+
+/// What the part's variants share in an ordering table: each word of its
+/// name with a digit, up to and with its first digit (`EXR-6DBVR` is
+/// `EXR-6`, `NWX7733A` is `NWX7`: its variants `NWX7709A` and `NWX7750A`
+/// differ after it), as pages are compared ([`word`]).
+fn stems(state: &State) -> Vec<String> {
+    state
+        .part
+        .split_whitespace()
+        .map(word)
+        .filter_map(|w| {
+            let end = w.find(|c: char| c.is_ascii_digit())?;
+            Some(w[..=end].to_string())
+        })
+        .collect()
+}
+
+/// Whether `page` of `text` still prints the part's family: a word that
+/// begins with one of its stems. An ordering table lists the variants, so
+/// it goes on over the pages that print them and has ended at the first
+/// that prints none (the next section).
+fn prints_family(text: &str, page: u32, stems: &[String]) -> bool {
+    pages_of(text)
+        .iter()
+        .filter(|(p, _)| *p == page)
+        .flat_map(|(_, words)| words)
+        .any(|w| stems.iter().any(|s| w.starts_with(s.as_str())))
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -801,8 +822,12 @@ pub fn replied(
             if !decision.candidates.is_empty() {
                 return put(state, "pub-number", Phase::PartNumber, decision, "");
             }
-            // Not on this page: the ordering table may go on over the next.
-            if state.number_page < last_number_page(state) {
+            // Not on this page. The ordering table goes on over the next
+            // while its pages print the part's family; it is followed to its
+            // end, bounded only by the document.
+            let on_table = state.number_page == number_page(state)
+                || prints_family(&text.text, state.number_page, &stems(state));
+            if on_table && state.number_page < last_page(state) {
                 state.number_page += 1;
                 return ask(state, "pub-more", Phase::PartNumber);
             }
