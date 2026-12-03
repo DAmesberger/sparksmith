@@ -1,4 +1,5 @@
-//! The loop on streamed replies (L1): the EXR-22 script sent as the event
+//! The tool loop (`converse`, through a step as a workflow runs it) on
+//! streamed replies (L1): the EXR-22 script sent as the event
 //! streams of both wire formats grades exactly as the whole replies do; the
 //! chat's events come in order; Stop acts between chunks.
 use super::*;
@@ -12,22 +13,21 @@ fn without_time(mut facts: RunFacts) -> RunFacts {
     facts
 }
 
-/// The run on whole replies and on the same replies streamed.
+/// The loop on whole replies and on the same replies streamed.
 fn both(
     config: &RunConfig,
     whole: Vec<Value>,
     streams: Vec<Value>,
     openai_backend: bool,
-    sheet: &dyn Fn() -> Fallible<Datasheet>,
 ) -> Fallible<[(Outcome, Vec<Event>); 2]> {
     let mut out = Vec::new();
     for replies in [whole, streams] {
         let mut session = profiled_session();
         let result = if openai_backend {
-            run_with(config, &mut openai(replies, config), sheet()?, &mut session)?
+            converse_with(config, &mut openai(replies, config), &mut session)?
         } else {
             let mut backend = anthropic(replies)?;
-            run_with(config, &mut backend, sheet()?, &mut session)?
+            converse_with(config, &mut backend, &mut session)?
         };
         out.push(result);
     }
@@ -49,40 +49,29 @@ fn assert_same(whole: &Outcome, streamed: &Outcome) {
 
 #[test]
 fn a_streamed_run_grades_as_the_whole_one_on_both_wire_formats() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let messages = script()?;
+    let messages = step_script()?;
     let streams = messages.iter().map(fixtures::messages).collect();
-    let [(whole, _), (streamed, log)] =
-        both(&shipped_config()?, messages, streams, false, &|| {
-            datasheet(&dir)
-        })?;
-    assert_eq!(streamed.stop, Stop::Submitted, "{log:?}");
+    let [(whole, _), (streamed, log)] = both(&shipped_config()?, messages, streams, false)?;
+    assert_eq!(streamed.stop, Stop::Answered, "{log:?}");
     assert_same(&whole, &streamed);
 
     let config = local_config(131_072)?;
-    let chats = chat_script(&script()?);
+    let chats = chat_script(&step_script()?);
     let streams = chats.iter().map(fixtures::chat).collect();
-    let [(whole, _), (streamed, log)] =
-        both(&config, chats, streams, true, &|| text_datasheet(&dir))?;
-    assert_eq!(streamed.stop, Stop::Submitted, "{log:?}");
+    let [(whole, _), (streamed, log)] = both(&config, chats, streams, true)?;
+    assert_eq!(streamed.stop, Stop::Answered, "{log:?}");
     assert_same(&whole, &streamed);
     Ok(())
 }
 
 #[test]
 fn the_chat_gets_deltas_rows_and_the_meter_in_order() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let messages = script()?;
+    let messages = step_script()?;
     let n = messages.len();
     let streams = messages.iter().map(fixtures::messages).collect();
     let mut backend = anthropic(streams)?;
-    let (outcome, log) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
-    assert_eq!(outcome.stop, Stop::Submitted, "{log:?}");
+    let (outcome, log) = converse_with(&shipped_config()?, &mut backend, &mut profiled_session())?;
+    assert_eq!(outcome.stop, Stop::Answered, "{log:?}");
     // Request 1: the text arrives in pieces, then the reply's whole text
     // replaces them, and the call's row goes Writing, Running, Done.
     let first: Vec<&Event> = log
@@ -161,16 +150,14 @@ fn the_chat_gets_deltas_rows_and_the_meter_in_order() -> Fallible {
 
 #[test]
 fn stop_between_chunks_ends_the_run_with_nothing_run() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let streams: Vec<Value> = script()?.iter().map(fixtures::messages).collect();
+    let streams: Vec<Value> = step_script()?.iter().map(fixtures::messages).collect();
     let mut backend = anthropic(streams)?;
     let mut session = profiled_session();
     let before = session.engine().revision();
     let cancel = AtomicBool::new(false);
     let mut log = Vec::new();
     // The person presses Stop as the first piece of text shows.
-    let outcome = run(
-        &goal(datasheet(&dir)?),
+    let outcome = converse_on(
         &shipped_config()?,
         &mut backend,
         &mut session,

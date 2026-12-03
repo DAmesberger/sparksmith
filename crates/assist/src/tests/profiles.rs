@@ -1,10 +1,10 @@
-//! Run profiles in the loop: Claude's keeps the base prompt and the six verbs, and a
+//! Run profiles in the tool loop (`converse`, through a step as a workflow
+//! runs it): Claude's keeps the base prompt and the six verbs, and a
 //! call refused again and again is named to the model, then ends the run.
 use super::*;
 
 #[test]
 fn a_repeated_refused_call_is_named_then_ends_the_run() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let config = local_config(131_072)?;
     // Applying with nothing previewed is refused; the model sends it
     // unchanged, as a local model once did 54 times.
@@ -17,7 +17,7 @@ fn a_repeated_refused_call_is_named_then_ends_the_run() -> Fallible {
     };
     let mut backend = openai(vec![apply(), apply(), apply(), apply()], &config);
     let mut session = profiled_session();
-    let (outcome, log) = run_with(&config, &mut backend, text_datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     assert_eq!(
         outcome.stop,
         Stop::Repeated(
@@ -45,7 +45,6 @@ fn a_call_that_succeeds_between_refusals_starts_the_count_again() -> Fallible {
     // A tuning run was stopped wrongly: the same preview was refused, the
     // document fixed, the same preview refused for the next problem. A call
     // that succeeds in between means something may have changed.
-    let dir = tempfile::tempdir()?;
     let config = local_config(131_072)?;
     let apply = || {
         chat_call(
@@ -64,7 +63,7 @@ fn a_call_that_succeeds_between_refusals_starts_the_count_again() -> Fallible {
         &config,
     );
     let mut session = profiled_session();
-    let (outcome, log) = run_with(&config, &mut backend, text_datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     assert!(matches!(outcome.stop, Stop::Repeated(_)), "{log:?}");
     // Three refusals after the edit, not two after it plus one before.
     assert_eq!(outcome.facts.requests, 5);
@@ -73,12 +72,11 @@ fn a_call_that_succeeds_between_refusals_starts_the_count_again() -> Fallible {
 
 #[test]
 fn claude_runs_with_the_base_prompt_and_every_tool() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let config = shipped_config()?;
     assert_eq!(config.run_profile.name, "claude");
-    let mut backend = anthropic(script()?)?;
+    let mut backend = anthropic(step_script()?)?;
     let mut session = profiled_session();
-    let (outcome, _) = run_with(&config, &mut backend, datasheet(&dir)?, &mut session)?;
+    let (outcome, _) = converse_with(&config, &mut backend, &mut session)?;
     assert_eq!(outcome.facts.run_profile, "claude");
     let body = bodies(&backend)[0];
     assert_eq!(body["system"][0]["text"], config.base_prompt);

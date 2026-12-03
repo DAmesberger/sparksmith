@@ -220,6 +220,126 @@ fn bodies(backend: &AnthropicBackend<ScriptedWire>) -> Vec<&Value> {
     backend.wire.posts.iter().map(|(_, _, b, _)| b).collect()
 }
 
+/// The step a conversation answers in the loop's tests: the review report,
+/// as the step runner's fixture (`test-step-runner`) declares it.
+fn report_step() -> Fallible<sparksmith_automation::session::assist::OpenStep> {
+    let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
+    let loaded = crate::workflow::load::load_folder(&folder, crate::workflow::Source::Shipped)?;
+    let output = loaded
+        .workflow
+        .outputs
+        .get("review_report")
+        .cloned()
+        .ok_or("the fixture's review_report output")?;
+    Ok(sparksmith_automation::session::assist::OpenStep {
+        step: "report".into(),
+        output,
+    })
+}
+
+/// One conversation of the tool loop ([`crate::run::converse`]), the loop
+/// every workflow model step runs: the six verbs under the config's reach,
+/// with the step `report` open, so an accepted `assist.step_result` ends
+/// it. Its facts are finished as a run's are.
+fn converse_on(
+    config: &RunConfig,
+    backend: &mut dyn ModelBackend,
+    session: &mut Session,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Fallible<Outcome> {
+    use crate::run::{self, Conversation, Driver, Finish, ToolContext};
+    config.profile.check()?;
+    let harness = config.harness_for(None, None)?;
+    let system = run::system_prompt(config)?;
+    let specs = run::tool_specs(&config.run_profile);
+    let brief = "You are doing one step: answer the step \"report\" with assist.step_result.";
+    let estimate = run::first_estimate(&system, &specs, 0);
+    session.ensure_generators();
+    let opened = session.open_step(Some(report_step()?));
+    let mut context = ToolContext {
+        desk: &mut *session,
+        grant: config.reach.grant(),
+        turn: None,
+        legacy: backend.legacy_tools(),
+        facts: Vec::new(),
+        finish: Finish::StepResult,
+        pages: None,
+    };
+    let mut tally = crate::usage::Tally::default();
+    let mut facts = run::run_facts(config, backend);
+    let started = std::time::Instant::now();
+    let (stop, _) = run::converse(
+        &mut Driver {
+            config,
+            backend,
+            context: &mut context,
+            tally: &mut tally,
+            facts: &mut facts,
+            started,
+            events,
+            cancel,
+        },
+        Conversation {
+            harness: &harness,
+            system: &system,
+            specs: &specs,
+            messages: vec![crate::model::Message {
+                role: crate::model::Role::User,
+                content: vec![crate::model::Part::text(brief)],
+            }],
+            first_estimate: estimate,
+            document_tokens: 0,
+            max_requests: config.budget.max_requests,
+            retry_refused_answer: 0,
+        },
+    );
+    facts.elapsed_seconds = started.elapsed().as_secs_f64();
+    drop(context);
+    session.open_step(opened);
+    report::finish_facts(&mut facts, &tally, &stop, session);
+    Ok(Outcome {
+        report: None,
+        stop,
+        facts,
+    })
+}
+
+/// [`converse_on`], its events kept.
+fn converse_with(
+    config: &RunConfig,
+    backend: &mut dyn ModelBackend,
+    session: &mut Session,
+) -> Fallible<(Outcome, Vec<Event>)> {
+    let mut log = Vec::new();
+    let outcome = converse_on(
+        config,
+        backend,
+        session,
+        &mut |e| log.push(e),
+        &AtomicBool::new(false),
+    )?;
+    Ok((outcome, log))
+}
+
+/// [`script`] answering the step instead of submitting to the review
+/// check: the loop ends on the accepted answer.
+fn step_script() -> Fallible<Vec<Value>> {
+    let mut out = script()?;
+    let last = out.pop().ok_or("a script")?;
+    let report = last["content"][1]["input"]["params"].clone();
+    out.push(tool_turn(
+        "t9",
+        "query",
+        query(
+            "assist.step_result",
+            json!({"step": "report", "result": report}),
+        ),
+    ));
+    Ok(out)
+}
+
 fn run_with(
     config: &RunConfig,
     backend: &mut dyn ModelBackend,
@@ -389,10 +509,8 @@ fn a_recorded_run_authors_the_module_through_the_verbs_and_submits_its_review() 
 
 #[test]
 fn a_cancelled_run_sends_nothing_and_a_refusal_stops() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut backend = anthropic(vec![])?;
-    let outcome = run(
-        &goal(datasheet(&dir)?),
+    let outcome = converse_on(
         &shipped_config()?,
         &mut backend,
         &mut profiled_session(),
@@ -406,19 +524,13 @@ fn a_cancelled_run_sends_nothing_and_a_refusal_stops() -> Fallible {
         "content": [], "stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "cyber"},
         "usage": {"input_tokens": 10, "output_tokens": 0}});
     let mut backend = anthropic(vec![refusal])?;
-    let (outcome, _) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, _) = converse_with(&shipped_config()?, &mut backend, &mut profiled_session())?;
     assert_eq!(outcome.stop, Stop::Refused("cyber".into()));
     Ok(())
 }
 
 #[test]
 fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut cut = tool_turn(
         "t1",
         "apply",
@@ -428,12 +540,7 @@ fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
     let mut backend = anthropic(vec![cut])?;
     let mut session = profiled_session();
     let before = session.engine().revision();
-    let (outcome, _) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut session,
-    )?;
+    let (outcome, _) = converse_with(&shipped_config()?, &mut backend, &mut session)?;
     // The recording ends after the cut-off turn.
     assert!(matches!(outcome.stop, Stop::Failed(_)));
     assert_eq!(session.engine().revision(), before);
@@ -633,7 +740,6 @@ fn agent_reaches(
 fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallible {
     // Under a profile that only reads the library, applying the pinout is
     // beyond it; the gate refuses, and the model reads why.
-    let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     let revision = session.engine().revision();
     // The whole document in one call: 23 rows, under the 40-row limit.
@@ -670,7 +776,7 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         .reach
         .modules
         .insert("library".into(), sparksmith_core::Class::Read);
-    let (outcome, log) = run_with(&config, &mut backend, datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     // The run went on to its report, which the review check refuses: with
     // nothing applied there is no component draft. The script ends there.
     assert_eq!(
@@ -682,9 +788,11 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         outcome.facts.request_log[2].tools,
         vec!["apply assist.pinout_apply!"]
     );
+    // In a step the review check is an ordinary query: it answers, and its
+    // answer says why the report is not accepted.
     assert_eq!(
         outcome.facts.request_log[3].tools,
-        vec!["query library.review_check!"]
+        vec!["query library.review_check"]
     );
     assert!(
         session.engine().drafts().items.is_empty(),
@@ -700,7 +808,7 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         "{text}"
     );
     let report = &bodies[4]["messages"][8]["content"][0];
-    assert_eq!(report["is_error"], true);
+    assert_eq!(report["type"], "tool_result");
     let text = report["content"].as_str().unwrap_or_default();
     assert!(text.contains("no component draft"), "{text}");
     Ok(())
@@ -929,13 +1037,12 @@ fn cut_reply() -> Value {
 
 #[test]
 fn replies_cut_off_at_the_limit_are_reported_never_used() -> Fallible {
-    let dir = tempfile::tempdir()?;
     // A small context: 16 384 output tokens a request, 24 576 after a cut.
     let config = local_config(32_768)?;
     let mut backend = openai(vec![cut_reply(), cut_reply(), cut_reply()], &config);
     let mut session = profiled_session();
     let before = session.engine().revision();
-    let (outcome, log) = run_with(&config, &mut backend, text_datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     let Stop::CutOff(why) = &outcome.stop else {
         return Err(format!("{:?}", outcome.stop).into());
     };
@@ -996,17 +1103,11 @@ fn a_prompt_too_large_for_the_context_says_why_before_sending() -> Fallible {
 
 #[test]
 fn token_and_time_caps_bind_a_local_model() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut config = local_config(131_072)?;
     // The first request alone could take 32 000 output tokens.
     config.budget.max_total_tokens = Some(30_000);
-    let mut backend = openai(chat_script(&script()?), &config);
-    let (outcome, _) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let mut backend = openai(chat_script(&step_script()?), &config);
+    let (outcome, _) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(
         matches!(&outcome.stop, Stop::Budget(why) if why.contains("30000 tokens")),
         "{:?}",
@@ -1016,13 +1117,8 @@ fn token_and_time_caps_bind_a_local_model() -> Fallible {
 
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(std::time::Duration::ZERO);
-    let mut backend = openai(chat_script(&script()?), &config);
-    let (outcome, _) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let mut backend = openai(chat_script(&step_script()?), &config);
+    let (outcome, _) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(
         matches!(&outcome.stop, Stop::Budget(why) if why.contains("seconds")),
         "{:?}",
@@ -1031,13 +1127,8 @@ fn token_and_time_caps_bind_a_local_model() -> Fallible {
     // Each request waits no longer than the run has left.
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(std::time::Duration::from_secs(600));
-    let mut backend = openai(chat_script(&script()?), &config);
-    run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let mut backend = openai(chat_script(&step_script()?), &config);
+    converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(backend.wire.posts.iter().all(|p| {
         p.3.is_some_and(|t| t <= std::time::Duration::from_secs(600))
     }));
@@ -1065,18 +1156,12 @@ fn a_model_declared_without_tools_says_why() -> Fallible {
 
 #[test]
 fn a_shrinking_prompt_count_warns_of_truncation() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let config = local_config(131_072)?;
-    let mut replies = chat_script(&script()?);
+    let mut replies = chat_script(&step_script()?);
     // The server suddenly counts far fewer prompt tokens.
     replies[2]["usage"]["prompt_tokens"] = json!(2_000);
     let mut backend = openai(replies, &config);
-    let (outcome, log) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert_eq!(
         outcome.facts.warnings.len(),
         1,
@@ -1120,7 +1205,6 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
             Ok(self.0.clone())
         }
     }
-    let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     let revision = session.engine().revision();
     let before = session.engine().project().clone();
@@ -1151,8 +1235,7 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(Duration::from_secs(5));
     let mut log = Vec::new();
-    let outcome = run(
-        &goal(text_datasheet(&dir)?),
+    let outcome = converse_on(
         &config,
         &mut backend,
         &mut session,
