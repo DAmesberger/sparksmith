@@ -116,16 +116,47 @@ pub struct Work {
     /// The functions this step added to the working pinout.
     #[serde(default)]
     pub added: Vec<Added>,
-    /// The modes are held and applied: the pin rules take them.
+    /// The modes in hand are held and applied: their rules are made.
     #[serde(default)]
     pub held: bool,
+    /// Each pin's row of the pin table (1-based, in the table's order) by
+    /// its name: a mode row, and a rule, belongs to the chunk of its pin's
+    /// row.
+    #[serde(default)]
+    pub rows: BTreeMap<String, u32>,
+    /// The chunk of pin-table rows in hand (its first row and how many it
+    /// spans) and how many the next may span, measured on this one.
+    #[serde(default)]
+    pub from: u32,
+    #[serde(default)]
+    pub per: u32,
+    #[serde(default)]
+    pub next_per: u32,
+    /// Over the chunks so far: the pin states held, the tied states added,
+    /// and the chunks left open, with the last one's why.
+    #[serde(default)]
+    pub read: u32,
+    #[serde(default)]
+    pub tied: u32,
+    #[serde(default)]
+    pub open: u32,
+    #[serde(default)]
+    pub why: String,
 }
 
 /// The pins are written and their defaults decided: on to the modes, or
 /// past them with why when the pins were not applied.
 pub fn start(state: &mut State) -> Vec<Request> {
-    state.devices.attempt = 1;
-    state.devices.note.clear();
+    let work = &mut state.devices;
+    work.attempt = 1;
+    work.note.clear();
+    work.from = 1;
+    work.per = crate::pins::CHUNK;
+    work.next_per = work.per;
+    work.read = 0;
+    work.tied = 0;
+    work.open = 0;
+    work.why.clear();
     if state.pins != "applied" || state.pin_doc.is_empty() {
         let why = "the pins were not applied to the made part's draft";
         let requests = vec![Request::Record {
@@ -179,6 +210,16 @@ fn page_list(state: &State) -> String {
         .join(", ")
 }
 
+/// The rows of the chunk in hand, 1-based and inclusive.
+fn span(state: &State) -> (u32, u32) {
+    let from = state.devices.from.max(1);
+    let to = from
+        .saturating_add(state.devices.per.max(1))
+        .saturating_sub(1)
+        .min(state.terminals.max(from));
+    (from, to)
+}
+
 /// The request for `what`, a `dev-*` step.
 pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     let call = |entry: &str, params: String, want: &[&str]| Request::Call {
@@ -206,6 +247,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 ("note", work.note.clone()),
                 ("part", state.part.clone()),
                 ("pages", page_list(state)),
+                ("from", span(state).0.to_string()),
+                ("to", span(state).1.to_string()),
             ]),
             context: vec![work.text.clone()],
             schema: PROMPT.into(),
@@ -417,25 +460,118 @@ fn only_function<'s>(state: &'s State, number: &str) -> Option<&'s str> {
 }
 
 /// The model's rows, read: their shape first, then each held to its page.
-pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+pub fn modelled(
+    state: &mut State,
+    answers: &[String],
+    handles: &[String],
+    said: String,
+) -> Vec<Request> {
     #[derive(Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Read {
         modes: Vec<Mode>,
     }
-    let Some(read) = answers
-        .first()
-        .and_then(|text| codec::read::<Read>(text.as_bytes(), limits::EVENT_BYTES).ok())
+    let text = answers.first().filter(|text| !text.is_empty());
+    if text.is_none() && !handles.is_empty() {
+        // Larger than an answer the run can read: the chunk is halved.
+        return too_large(state, "is larger than an answer the run can read");
+    }
+    let Some(read) =
+        text.and_then(|text| codec::read::<Read>(text.as_bytes(), limits::EVENT_BYTES).ok())
     else {
         return again(state, said);
     };
     if let Some(why) = shape(&read.modes) {
         return again(state, why);
     }
+    let (from, to) = span(state);
+    if let Some(why) = outside(state, &read.modes, from, to) {
+        return again(state, why);
+    }
+    let held = json(&read.modes).len();
+    if held > crate::rules::HELD_BYTES {
+        return too_large(state, "holds more than the run can keep at once");
+    }
+    let rows = usize::try_from(to.saturating_sub(from) + 1).unwrap_or(1);
+    state.devices.next_per = crate::pins::fit(
+        rows,
+        &[
+            (text.map_or(0, String::len), limits::EVENT_BYTES),
+            (held, crate::rules::HELD_BYTES),
+        ],
+    );
     if read.modes.is_empty() {
+        // These rows take no mode: on to the next.
+        state.devices.modes.clear();
+        return advance(state);
+    }
+    state.devices.modes = read.modes;
+    crate::ask(state, "dev-cite", Phase::Devices)
+}
+
+/// Why the rows do not belong to the chunk of rows `from` to `to`; None
+/// when they all do. A pin the table does not give is held later, with
+/// the page.
+fn outside(state: &State, modes: &[Mode], from: u32, to: u32) -> Option<String> {
+    let wrong: Vec<String> = modes
+        .iter()
+        .filter_map(|mode| {
+            let pin = mode.pin.trim();
+            match state.devices.rows.get(pin) {
+                Some(row) if !(from..=to).contains(row) => {
+                    Some(format!("{pin} in {} is in row {row}", mode.mode))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    (!wrong.is_empty()).then(|| {
+        format!(
+            "Give only the pins in rows {from} to {to} of the pin table: {}.",
+            wrong.join("; ")
+        )
+    })
+}
+
+/// The chunk in hand is too large for the wire (`what`): asked again over
+/// half its rows. A single row that does not fit is left open, with why.
+fn too_large(state: &mut State, what: &str) -> Vec<Request> {
+    let (from, to) = span(state);
+    let rows = to.saturating_sub(from) + 1;
+    if rows > 1 {
+        let work = &mut state.devices;
+        work.per = (rows / 2).max(1);
+        work.next_per = work.per;
+        work.attempt = 1;
+        work.note.clear();
+        return crate::ask(state, "dev-read", Phase::Devices);
+    }
+    give_up(state, &format!("the modes of row {from} alone {what}."))
+}
+
+/// The chunk's mode rules are applied or recorded ([`rules::mode_rules`]):
+/// on to the next chunk.
+pub fn rules_done(state: &mut State) -> Vec<Request> {
+    advance(state)
+}
+
+/// On from the chunk in hand: the next chunk's rows, or the stage's end.
+fn advance(state: &mut State) -> Vec<Request> {
+    let (_, to) = span(state);
+    let work = &mut state.devices;
+    work.modes.clear();
+    work.added.clear();
+    work.held = false;
+    if to < state.terminals {
+        work.from = to + 1;
+        work.per = work.next_per.max(1);
+        work.attempt = 1;
+        work.note.clear();
+        return crate::ask(state, "dev-read", Phase::Devices);
+    }
+    if work.read == 0 && work.open == 0 {
         // The datasheet states no mode: nothing to write, which is the
         // model's word for it and no more.
-        state.devices.modes.clear();
         let none = decision(
             "pin/modes",
             KIND_MODE,
@@ -461,17 +597,30 @@ pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Requ
             "The datasheet states no device mode.",
         );
     }
-    state.devices.modes = read.modes;
-    crate::ask(state, "dev-cite", Phase::Devices)
+    let (read, tied, open) = (work.read, work.tied, work.open);
+    let why = crate::pins::cut(work.why.clone());
+    if open == 0 {
+        handed_on(
+            state,
+            Vec::new(),
+            crate::STATUS_DONE,
+            &format!("{read} pin state(s) read; {tied} tied state(s) added as functions."),
+        )
+    } else {
+        handed_on(
+            state,
+            Vec::new(),
+            crate::STATUS_OPEN,
+            &format!(
+                "{read} pin state(s) read; {tied} tied state(s) added as functions; not written: {why}"
+            ),
+        )
+    }
 }
 
 /// What is wrong with the rows' shape, in words for the model; None when
 /// nothing.
 pub fn shape(modes: &[Mode]) -> Option<String> {
-    let most = crate::rules::MAX_RULES;
-    if modes.len() > most {
-        return Some(format!("Give at most {most} rows."));
-    }
     for (at, mode) in modes.iter().enumerate() {
         let n = at + 1;
         if !KINDS.contains(&mode.kind.as_str()) {
@@ -689,13 +838,22 @@ fn unsettled(state: &mut State) -> Vec<Request> {
     } else {
         decisions(state, false, &why)
     };
-    let requests = crate::pins::records(open);
-    handed_on(
-        state,
-        requests,
-        crate::STATUS_OPEN,
-        &format!("Not written: {why}"),
-    )
+    let mut requests = crate::pins::records(open);
+    if state.devices.text.is_empty() {
+        // The pages were not read: no chunk can be.
+        requests.extend(handed_on(
+            state,
+            Vec::new(),
+            crate::STATUS_OPEN,
+            &format!("Not written: {why}"),
+        ));
+        return requests;
+    }
+    let work = &mut state.devices;
+    work.open = work.open.saturating_add(1);
+    work.why = why;
+    requests.extend(advance(state));
+    requests
 }
 
 /// The modes are held and the tied states applied: record them and hand
@@ -703,15 +861,17 @@ fn unsettled(state: &mut State) -> Vec<Request> {
 fn settled(state: &mut State) -> Vec<Request> {
     state.devices.held = true;
     let made = decisions(state, true, "");
-    let requests = crate::pins::records(made);
-    let rows = state.devices.modes.len();
-    let added = state.devices.added.len();
-    handed_on(
-        state,
-        requests,
-        crate::STATUS_DONE,
-        &format!("{rows} pin state(s) read; {added} tied state(s) added as functions."),
-    )
+    let mut requests = crate::pins::records(made);
+    let work = &mut state.devices;
+    work.read = work
+        .read
+        .saturating_add(u32::try_from(work.modes.len()).unwrap_or(u32::MAX));
+    work.tied = work
+        .tied
+        .saturating_add(u32::try_from(work.added.len()).unwrap_or(u32::MAX));
+    // The chunk's strapping and debug rules, made from these decisions.
+    requests.extend(crate::rules::mode_rules(state));
+    requests
 }
 
 /// Report the stage, then the next.
@@ -809,11 +969,12 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
 /// Keep each pin's number by its name as the pins are written (the chunk
 /// in hand): the modes name pins as the table prints them.
 pub fn keep(state: &mut State) {
-    for row in &state.chunk_rows {
-        state
-            .devices
-            .names
-            .insert(row.name.trim().to_string(), row.number.clone());
+    let (from, _) = crate::pins::rows_span(state);
+    for (at, row) in state.chunk_rows.iter().enumerate() {
+        let name = row.name.trim().to_string();
+        let index = from.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
+        state.devices.rows.insert(name.clone(), index);
+        state.devices.names.insert(name, row.number.clone());
     }
 }
 

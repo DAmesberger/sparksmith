@@ -57,8 +57,12 @@ const ACCEPT: &str = "accept";
 const REMOVE: &str = "remove";
 /// The longest message a rule carries (the engine's verdict message).
 const MAX_MESSAGE: usize = 512;
-/// The most rules one part's restrictions give (the item's rows).
-pub const MAX_RULES: usize = 64;
+/// The most bytes one chunk's rules may hold in the state, beside the
+/// rest of it: half the step's bound.
+pub const HELD_BYTES: usize = limits::STATE_BYTES / 2;
+/// The owner of a run of rules through the checks: the device modes
+/// make theirs per chunk; empty, the rules stage's own.
+const MODES: &str = "modes";
 
 /// One template: how many pins and functions it names, whether its
 /// positive case needs a trigger function, the verdict it gives, and its
@@ -155,6 +159,29 @@ pub struct Rules {
     /// Why the stage ended as it did, in words; empty when applied.
     #[serde(default)]
     pub why: String,
+    /// Whose rules are in hand: the device modes' (`modes`) or, empty,
+    /// this stage's.
+    #[serde(default)]
+    pub owner: String,
+    /// The chunk of pin-table rows in hand (its first row, 1-based, and
+    /// how many it spans; 0 before the first) and how many the next may
+    /// span, measured on this one.
+    #[serde(default)]
+    pub from: u32,
+    #[serde(default)]
+    pub per: u32,
+    #[serde(default)]
+    pub next_per: u32,
+    /// Over the chunks so far: the rules applied, and the chunks left
+    /// unwritten.
+    #[serde(default)]
+    pub applied: u32,
+    #[serde(default)]
+    pub left: u32,
+    /// How the chunk in hand ended, while what it wrote is taken out of
+    /// the working pinout (`rule-clear`).
+    #[serde(default)]
+    pub ended: String,
 }
 
 impl Rules {
@@ -170,8 +197,13 @@ impl Rules {
 /// The rules stage, from [`crate::next`]: the pins must be in the
 /// working pinout and applied, since the rules name them.
 pub fn start(state: &mut State) -> Vec<Request> {
-    state.rules.attempt = 1;
-    state.rules.note.clear();
+    let rules = &mut state.rules;
+    rules.owner.clear();
+    rules.from = 1;
+    rules.per = crate::pins::CHUNK;
+    rules.next_per = rules.per;
+    rules.applied = 0;
+    rules.left = 0;
     if state.pins != "applied" || state.pin_doc.is_empty() {
         return finish(state, "not reached", "the pins were not applied.");
     }
@@ -181,11 +213,55 @@ pub fn start(state: &mut State) -> Vec<Request> {
     read(state)
 }
 
-/// The rules the device modes give, then the model's request for the
-/// rest.
+/// The chunk in hand afresh: the model's request for the restrictions
+/// whose first pin is in its rows.
 fn read(state: &mut State) -> Vec<Request> {
-    state.rules.rules = from_modes(state);
+    let rules = &mut state.rules;
+    rules.attempt = 1;
+    rules.note.clear();
+    rules.rules.clear();
+    rules.written.clear();
+    rules.by_person = false;
+    rules.ended.clear();
     crate::ask(state, "rules", Phase::Rules)
+}
+
+/// The rows of the chunk in hand, 1-based and inclusive.
+fn span(state: &State) -> (u32, u32) {
+    let from = state.rules.from.max(1);
+    let to = from
+        .saturating_add(state.rules.per.max(1))
+        .saturating_sub(1)
+        .min(state.terminals.max(from));
+    (from, to)
+}
+
+/// The device modes' strapping and debug rules for the chunk of mode rows
+/// just held ([`devmodes`]), through this stage's checks: written,
+/// previewed, explained and swept, then applied. They are sourced (each
+/// quote was held to its page) and are the model's no more: what the
+/// engine refuses is recorded unwritten. The device modes go on from
+/// [`devmodes::rules_done`].
+pub fn mode_rules(state: &mut State) -> Vec<Request> {
+    state.rules.owner = MODES.into();
+    if state.rules.templates.is_empty() {
+        return crate::ask(state, "rule-templates", Phase::Devices);
+    }
+    begin_modes(state)
+}
+
+fn begin_modes(state: &mut State) -> Vec<Request> {
+    let made = from_modes(state);
+    let rules = &mut state.rules;
+    rules.rules = made;
+    rules.written.clear();
+    rules.by_person = false;
+    rules.ended.clear();
+    if rules.rules.is_empty() {
+        rules.owner.clear();
+        return crate::devmodes::rules_done(state);
+    }
+    crate::ask(state, "rule-edit", Phase::Devices)
 }
 
 /// The templates the model is offered: all but those the device modes
@@ -308,6 +384,8 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
                 ("part", state.part.clone()),
                 ("page", state.pages.pin_table.to_string()),
                 ("templates", template_list(&offered(&rules.templates))),
+                ("from", span(state).0.to_string()),
+                ("to", span(state).1.to_string()),
             ]),
             context: vec![state.pin_text.clone()],
             schema: "pin-rules".into(),
@@ -328,6 +406,23 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
             want: vec!["/text".into()],
         },
         "rule-edit" => call("assist.pinout_edit", edit_params(state), &["/handle"]),
+        // Take out what the chunk in hand wrote: it ended unwritten.
+        "rule-clear" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Clear<'a> {
+                handle: &'a str,
+                remove_rules: &'a [String],
+            }
+            call(
+                "assist.pinout_edit",
+                json(&Clear {
+                    handle: &state.pin_doc,
+                    remove_rules: &rules.written,
+                }),
+                &["/handle"],
+            )
+        }
         "rule-preview" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -514,9 +609,6 @@ pub fn fill(template: &Template, row: &Row) -> String {
 /// What is wrong with the rows' shape, in words for the model; None when
 /// nothing.
 pub fn shape(templates: &BTreeMap<String, Template>, rows: &[Row]) -> Option<String> {
-    if rows.len() > MAX_RULES {
-        return Some(format!("Give at most {MAX_RULES} rules."));
-    }
     for (at, row) in rows.iter().enumerate() {
         let n = at + 1;
         let Some(template) = templates.get(&row.template) else {
@@ -682,16 +774,26 @@ fn edit_params(state: &State) -> String {
     })
 }
 
-/// The model's rows, read: filled into rules, then held to their pages.
-pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+/// The model's rows for the chunk in hand, read: filled into rules, then
+/// held to their pages.
+pub fn modelled(
+    state: &mut State,
+    answers: &[String],
+    handles: &[String],
+    said: String,
+) -> Vec<Request> {
     #[derive(Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Read {
         rules: Vec<Row>,
     }
-    let Some(read) = answers
-        .first()
-        .and_then(|text| codec::read::<Read>(text.as_bytes(), limits::EVENT_BYTES).ok())
+    let text = answers.first().filter(|text| !text.is_empty());
+    if text.is_none() && !handles.is_empty() {
+        // Larger than an answer the run can read: the chunk is halved.
+        return too_large(state, "is larger than an answer the run can read");
+    }
+    let Some(read) =
+        text.and_then(|text| codec::read::<Read>(text.as_bytes(), limits::EVENT_BYTES).ok())
     else {
         return refused(state, said);
     };
@@ -699,21 +801,12 @@ pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Requ
     if let Some(why) = shape(&offered, &read.rules) {
         return refused(state, why);
     }
-    // The device modes' rules stand; the model's come after them.
-    let mut rules: Vec<Rule> = state
-        .rules
-        .rules
-        .iter()
-        .filter(|r| !r.mode.is_empty())
-        .cloned()
-        .collect();
-    let room = MAX_RULES.saturating_sub(rules.len());
-    if read.rules.len() > room {
-        return refused(
-            state,
-            format!("Give at most {room} rules; the device modes give the others."),
-        );
+    let (from, to) = span(state);
+    if let Some(why) = outside(state, &read.rules, from, to) {
+        return refused(state, why);
     }
+    let answer_bytes = text.map_or(0, String::len);
+    let mut rules: Vec<Rule> = Vec::new();
     for row in read.rules {
         let Some(template) = state.rules.templates.get(&row.template) else {
             continue;
@@ -727,20 +820,114 @@ pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Requ
             ..Rule::default()
         });
     }
+    let held = json(&rules).len();
+    if held > HELD_BYTES {
+        return too_large(state, "holds more than the run can keep at once");
+    }
+    let rows = usize::try_from(to.saturating_sub(from) + 1).unwrap_or(1);
+    state.rules.next_per = crate::pins::fit(
+        rows,
+        &[(answer_bytes, limits::EVENT_BYTES), (held, HELD_BYTES)],
+    );
     state.rules.rules = rules;
     state.rules.by_person = false;
     if state.rules.rules.is_empty() {
-        return finish(
-            state,
-            "none",
-            "the datasheet states no restriction on the pins.",
-        );
+        return chunk_done(state, "none", "");
     }
     if state.rules.rules.iter().any(Rule::sourced) {
         crate::ask(state, "rule-cite", Phase::Rules)
     } else {
         to_person(state)
     }
+}
+
+/// Why the rows do not belong to the chunk of rows `from` to `to`: a rule
+/// belongs to the chunk of its first pin, so each is read once. None when
+/// they all do.
+fn outside(state: &State, rows: &[Row], from: u32, to: u32) -> Option<String> {
+    let wrong: Vec<String> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(at, row)| {
+            let pin = row.pins.first().map_or("", |p| p.trim());
+            match state.devices.rows.get(pin) {
+                Some(r) if (from..=to).contains(r) => None,
+                Some(r) => Some(format!("rule {} names {pin} first, in row {r}", at + 1)),
+                None => Some(format!(
+                    "rule {} names {pin} first, which is not a pin name the pin table gives",
+                    at + 1
+                )),
+            }
+        })
+        .collect();
+    (!wrong.is_empty()).then(|| {
+        format!(
+            "Give only the restrictions whose first pin is in rows {from} to {to} of the pin table, naming it first: {}.",
+            wrong.join("; ")
+        )
+    })
+}
+
+/// The chunk in hand is too large for the wire (`what`): asked again over
+/// half its rows. A single row that does not fit leaves its restrictions
+/// unwritten, with why, and the next row goes on.
+fn too_large(state: &mut State, what: &str) -> Vec<Request> {
+    let (from, to) = span(state);
+    let rows = to.saturating_sub(from) + 1;
+    if rows > 1 {
+        state.rules.per = (rows / 2).max(1);
+        state.rules.next_per = state.rules.per;
+        return read(state);
+    }
+    let why = format!("the restrictions of row {from} alone {what}.");
+    state.rules.note = crate::pins::cut(why.clone());
+    chunk_done(state, "refused", &why)
+}
+
+/// The chunk in hand ended (`applied`, `none`, `left` or `refused`):
+/// what it wrote and left unapplied is taken out first; then the next
+/// chunk, or the stage's end. The device modes' rules go back to them.
+fn chunk_done(state: &mut State, ended: &str, why: &str) -> Vec<Request> {
+    let rules = &mut state.rules;
+    if ended == "applied" {
+        rules.applied = rules
+            .applied
+            .saturating_add(u32::try_from(written_rules(rules).count()).unwrap_or(u32::MAX));
+        rules.written.clear();
+    } else if ended != "none" {
+        rules.left = rules.left.saturating_add(1);
+        rules.why = crate::pins::cut(why.to_string());
+    }
+    if !rules.written.is_empty() {
+        rules.ended = ended.into();
+        return crate::ask(state, "rule-clear", Phase::Rules);
+    }
+    advance(state)
+}
+
+/// On from a chunk whose rules are applied or taken out.
+fn advance(state: &mut State) -> Vec<Request> {
+    if state.rules.owner == MODES {
+        state.rules.owner.clear();
+        state.rules.rules.clear();
+        return crate::devmodes::rules_done(state);
+    }
+    let (_, to) = span(state);
+    if to < state.terminals {
+        state.rules.from = to + 1;
+        state.rules.per = state.rules.next_per.max(1);
+        return read(state);
+    }
+    let rules = &state.rules;
+    let (status, why) = match (rules.applied, rules.left) {
+        (_, 0) if rules.applied > 0 => ("applied", String::new()),
+        (0, 0) => (
+            "none",
+            "the datasheet states no restriction on the pins.".to_string(),
+        ),
+        _ => ("left", rules.why.clone()),
+    };
+    finish(state, status, &why)
 }
 
 /// A call's reply for an entry of this stage.
@@ -765,7 +952,14 @@ pub fn replied(
                 state.rules.templates = read.templates;
             }
             if state.rules.templates.is_empty() {
+                if state.rules.owner == MODES {
+                    state.rules.owner.clear();
+                    return crate::devmodes::rules_done(state);
+                }
                 return finish(state, "refused", "the bundle's rule templates do not read.");
+            }
+            if state.rules.owner == MODES {
+                return begin_modes(state);
             }
             read(state)
         }
@@ -992,8 +1186,12 @@ pub fn replied(
             requests.extend(crate::ask(state, "rule-apply", Phase::Rules));
             requests
         }
-        ("rule-apply", None) => finish(state, "applied", ""),
-        ("rule-apply", Some(refusal)) => finish(
+        ("rule-apply", None) => chunk_done(state, "applied", ""),
+        ("rule-clear", _) => {
+            state.rules.written.clear();
+            advance(state)
+        }
+        ("rule-apply", Some(refusal)) => chunk_done(
             state,
             "refused",
             &format!("the rules were not applied: {}", refusal.message),
@@ -1052,8 +1250,15 @@ fn cases_wrong(state: &State, rule: &Rule) -> Option<String> {
 fn refused(state: &mut State, why: String) -> Vec<Request> {
     let rules = &mut state.rules;
     rules.note = crate::pins::cut(why.clone());
+    if rules.owner == MODES {
+        // Made from the device modes: no model to ask again, no person
+        // to choose; recorded unwritten.
+        let mut requests = crate::pins::records(decisions(state));
+        requests.extend(chunk_done(state, "refused", &why));
+        return requests;
+    }
     if rules.by_person {
-        return finish(
+        return chunk_done(
             state,
             "refused",
             &format!("the person's rules were refused: {why}"),
@@ -1067,7 +1272,7 @@ fn refused(state: &mut State, why: String) -> Vec<Request> {
         return to_person(state);
     }
     let mut requests = crate::pins::records(decisions(state));
-    requests.extend(finish(state, "refused", &why));
+    requests.extend(chunk_done(state, "refused", &why));
     requests
 }
 
@@ -1076,7 +1281,7 @@ fn to_person(state: &mut State) -> Vec<Request> {
     if !state.rules.ask {
         // Rules without a source are not written without the person.
         let mut requests = crate::pins::records(decisions(state));
-        requests.extend(finish(
+        requests.extend(chunk_done(
             state,
             "left",
             "no rule had a source to write it by.",
@@ -1111,7 +1316,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     }
     if action != APPLY {
         let mut requests = crate::pins::records(decisions(state));
-        requests.extend(finish(state, "left", "the person wrote no rule."));
+        requests.extend(chunk_done(state, "left", "the person wrote no rule."));
         return requests;
     }
     let answer: Answered = decode!(state, values, "the person's answer");
@@ -1156,7 +1361,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     state.rules.by_person = true;
     if !state.rules.rules.iter().any(|r| r.accepted) {
         let mut requests = crate::pins::records(decisions(state));
-        requests.extend(finish(state, "left", "the person accepted no rule."));
+        requests.extend(chunk_done(state, "left", "the person accepted no rule."));
         return requests;
     }
     crate::ask(state, "rule-edit", Phase::Rules)
@@ -1287,7 +1492,7 @@ fn decisions(state: &State) -> Vec<Decision> {
 fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     state.rules.status = status.into();
     state.rules.why = crate::pins::cut(why.to_string());
-    let count = written_rules(&state.rules).count();
+    let count = state.rules.applied;
     let (stage, reason) = match status {
         "applied" => (crate::STATUS_DONE, format!("{count} rule(s) applied.")),
         "none" => (
@@ -1295,6 +1500,10 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
             "The datasheet states no restriction on the pins.".to_string(),
         ),
         "not reached" => (crate::STATUS_NOT_REACHED, why.to_string()),
+        _ if count > 0 => (
+            crate::STATUS_OPEN,
+            format!("{count} rule(s) applied; not written: {why}"),
+        ),
         _ => (crate::STATUS_OPEN, format!("Not written: {why}")),
     };
     crate::report(state, Stage::Rules.name(), stage, &reason);

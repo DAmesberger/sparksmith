@@ -2,9 +2,14 @@
 //! the text the datasheet's marking table gives the part, put on the made
 //! part's 3D model, which shows it and never fabricates it.
 //!
-//! 1. **The page.** A rule first: an outline heading that names the
-//!    marking. Else the model finds it in the outlines, held to a document
-//!    that was given. A datasheet without one leaves the part unmarked.
+//! 1. **The page**, a decision with its evidence (`marking/page`). A rule
+//!    first: an outline heading that names the marking. Else the model
+//!    finds it in the outlines and quotes the words on it that name the
+//!    marking (a heading, a table's title, a column); the page stands only
+//!    if those words are printed on it. Words not printed there go back to
+//!    the model; a page without text, or a page never borne out, goes to
+//!    the person, who confirms it or says no page shows the marking. A
+//!    datasheet without one leaves the part unmarked.
 //! 2. **The text.** The model reads the marking's lines off the page, each
 //!    a row of parts: printed text, the part number, or a placeholder the
 //!    part carries per unit (a date or lot code, quoted as printed:
@@ -41,6 +46,10 @@ const APPLY: &str = "apply";
 const LEAVE: &str = "leave";
 /// The decision's id in the ledger.
 const DECISION: &str = "marking/text";
+/// The marking page's decision, and the person's answer that no page
+/// shows the marking.
+const PAGE_DECISION: &str = "marking/page";
+const NO_PAGE: &str = "none";
 
 /// One part of a marking line, as the model reads it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,11 +99,15 @@ pub struct Marking {
     pub note: String,
     /// The pages whose heading names the marking, as the outlines come.
     pub headings: Vec<Heading>,
-    /// The marking's page, and how it was found (`rule:heading` or
-    /// `model`).
+    /// The marking's page, and how it was found (`rule:heading`, `model`
+    /// or `person`).
     pub document: String,
     pub page: u32,
     pub found_by: String,
+    /// The model's evidence for its page: the words printed there that
+    /// name the marking (a heading, a table's title, a column).
+    #[serde(default)]
+    pub quote: String,
     /// The handle of the page's text.
     pub text: String,
     /// The lines as read, and those the page does not print.
@@ -310,6 +323,32 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
             tools: Vec::new(),
             samples: 1,
         },
+        "mark-held" => Request::Data {
+            id,
+            file: marking.text.clone(),
+            want: vec!["/text".into()],
+        },
+        "mark-confirm" => {
+            let mut asked = page_decision(state, Status::Person);
+            asked.answer = None;
+            let page = asked.candidates.first().map(|c| c.value.clone());
+            asked
+                .candidates
+                .push(sparksmith_generator_sdk::step::wire::Candidate {
+                    value: NO_PAGE.into(),
+                    title: "No page shows the marking".into(),
+                    evidence: Vec::new(),
+                });
+            asked.question = crate::pins::cut(format!(
+                "Does page {} of {} show the marking of {}? {}",
+                marking.page, marking.document, state.part, marking.note
+            ));
+            Request::Decide {
+                id,
+                decision: asked,
+                recommended: page.unwrap_or_default(),
+            }
+        }
         "mark-cite" => Request::Data {
             id,
             file: marking.text.clone(),
@@ -520,12 +559,6 @@ pub fn not_printed(text: &str, lines: &[Line]) -> Vec<String> {
         .collect()
 }
 
-/// Whether `text` names the marking: the word the heading rule finds a
-/// marking page by, which a marking heading or table prints.
-pub fn names_marking(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("marking")
-}
-
 /// The pages whose outline heading names the marking, in `outline`'s
 /// `N: heading | …` lines.
 pub fn headings(outline: &str) -> Vec<u32> {
@@ -534,7 +567,9 @@ pub fn headings(outline: &str) -> Vec<u32> {
         .filter_map(|line| {
             let (number, head) = line.split_once(':')?;
             let page = number.trim().parse::<u32>().ok()?;
-            names_marking(head).then_some(page)
+            head.to_ascii_lowercase()
+                .contains("marking")
+                .then_some(page)
         })
         .collect()
 }
@@ -633,6 +668,117 @@ fn page_found(state: &mut State, document: String, page: u32, by: &str) -> Vec<R
     ask(state, "mark-read", Phase::Marking)
 }
 
+/// The page stands on its evidence: recorded, then its lines are read.
+fn page_settled(state: &mut State) -> Vec<Request> {
+    let mut requests = vec![Request::Record {
+        decisions: vec![page_decision(state, Status::Settled)],
+    }];
+    requests.extend(ask(state, "mark-lines", Phase::Marking));
+    requests
+}
+
+/// `marking/page`: which page shows the marking, with its evidence (the
+/// outline heading, the model's quote held to the page, or the person).
+fn page_decision(state: &State, status: Status) -> Decision {
+    let marking = &state.marking;
+    let (why, checks) = match marking.found_by.as_str() {
+        "rule:heading" => (
+            format!(
+                "The outline heading of page {} names the marking.",
+                marking.page
+            ),
+            Vec::new(),
+        ),
+        "person" => (
+            format!("Confirmed by the person: {}", marking.note),
+            vec![verified("person", true, "")],
+        ),
+        _ => (
+            format!(
+                "Page {} prints \"{}\", which names the marking.",
+                marking.page, marking.quote
+            ),
+            vec![verified("on-page", status == Status::Settled, "")],
+        ),
+    };
+    let value = format!("page {} of {}", marking.page, marking.document);
+    let mut made = decision(
+        PAGE_DECISION,
+        KIND_MARKING,
+        crate::pins::cut(format!("Which page shows the marking of {}?", state.part)),
+        answer(
+            &value,
+            &marking.found_by,
+            crate::pins::cut(why),
+            checks,
+            if status == Status::Settled {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+        ),
+        status,
+    );
+    made.candidates = vec![sparksmith_generator_sdk::step::wire::Candidate {
+        value: value.clone(),
+        title: crate::pins::cut(format!("Page {} of {}", marking.page, marking.document)),
+        evidence: vec![Evidence {
+            source: Source::Document,
+            reference: marking.document.clone(),
+            page: marking.page,
+            location: "marking".into(),
+            quote: crate::pins::cut(marking.quote.clone()),
+        }],
+    }];
+    made
+}
+
+/// The model's page could not be held to its evidence: the person
+/// confirms it or says no page shows the marking, where the policy asks;
+/// else the part stays unmarked.
+fn to_confirm(state: &mut State, why: String) -> Vec<Request> {
+    state.marking.note = crate::pins::cut(why.clone());
+    if state.marking.ask && state.marking.page > 0 {
+        return ask(state, "mark-confirm", Phase::Marking);
+    }
+    let mut requests = vec![Request::Record {
+        decisions: vec![page_decision(state, Status::Unverified)],
+    }];
+    requests.extend(finish(
+        state,
+        "unmarked",
+        &format!("its page was not held: {why}"),
+    ));
+    requests
+}
+
+/// The person's answer on the marking page: the cited page, or none.
+pub fn confirmed(state: &mut State, value: &str) -> Vec<Request> {
+    let page = format!("page {} of {}", state.marking.page, state.marking.document);
+    if value != NO_PAGE && value != page {
+        // Not one of the choices: the card is shown again.
+        return ask(state, "mark-confirm", Phase::Marking);
+    }
+    if value == NO_PAGE {
+        let mut requests = vec![Request::Record {
+            decisions: vec![marking_decision(
+                state,
+                "person",
+                false,
+                "The person said no page shows the marking.".into(),
+            )],
+        }];
+        requests.extend(finish(
+            state,
+            "unmarked",
+            "the person said no page shows the marking.",
+        ));
+        return requests;
+    }
+    state.marking.found_by = "person".into();
+    page_settled(state)
+}
+
 /// A call's reply for an entry of this step.
 pub fn replied(
     state: &mut State,
@@ -695,7 +841,43 @@ pub fn replied(
         }
         ("mark-read", None) => {
             state.marking.text = handle;
-            ask(state, "mark-lines", Phase::Marking)
+            if state.marking.found_by == "model" {
+                // The model's page stands on its evidence: the words it
+                // quotes as naming the marking, printed on that page.
+                ask(state, "mark-held", Phase::Marking)
+            } else {
+                page_settled(state)
+            }
+        }
+        ("mark-held", refusal) => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Page {
+                #[serde(rename = "/text", default)]
+                text: String,
+            }
+            let page: Page = match refusal {
+                None => decode!(state, view, "the engine's reply"),
+                Some(_) => Page::default(),
+            };
+            let marking = &state.marking;
+            if page.text.trim().is_empty() {
+                // No text to hold the quote to: never passed silently.
+                let why = format!(
+                    "page {} of {} has no text to hold the words \"{}\" to.",
+                    marking.page, marking.document, marking.quote
+                );
+                return to_confirm(state, why);
+            }
+            if written(&page.text, &marking.quote) {
+                page_settled(state)
+            } else {
+                let why = format!(
+                    "the words \"{}\" are not printed on page {} of {}. Give the page that shows the marking printed on the package with the words there that name it, exactly as printed, or page 0 when the datasheets show none.",
+                    marking.quote, marking.page, marking.document
+                );
+                page_refused(state, why)
+            }
         }
         ("mark-read", Some(refusal)) => finish(
             state,
@@ -716,19 +898,6 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
-            // The words being on the page is not enough: the page must be
-            // a marking page, with a marking heading or table. A page of
-            // ordering nomenclature prints the part number too.
-            if !page.text.is_empty() && !names_marking(&page.text) {
-                state.marking.lines.clear();
-                return page_refused(
-                    state,
-                    format!(
-                        "page {} of {} has no marking heading or table, so what it prints is not the marking on the package. Give the page that shows the marking, or page 0 when the datasheets show none.",
-                        state.marking.page, state.marking.document
-                    ),
-                );
-            }
             let missing = not_printed(&page.text, &state.marking.lines);
             state.marking.missing = missing.clone();
             if missing.is_empty() {
@@ -835,6 +1004,8 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
                 #[serde(default)]
                 document: String,
                 page: u32,
+                #[serde(default)]
+                quote: String,
             }
             let Some(found) = answers
                 .first()
@@ -880,7 +1051,17 @@ pub fn modelled(state: &mut State, what: &str, answers: &[String], said: String)
                         found.page, sheet.title, sheet.pages
                     ),
                 ),
-                Some(sheet) => page_found(state, sheet.title, found.page, "model"),
+                Some(_) if found.quote.trim().is_empty() => page_refused(
+                    state,
+                    format!(
+                        "give the words on page {} that name the marking (its heading, its table's title or its column), exactly as printed.",
+                        found.page
+                    ),
+                ),
+                Some(sheet) => {
+                    state.marking.quote = found.quote.trim().to_string();
+                    page_found(state, sheet.title, found.page, "model")
+                }
             }
         }
         "mark-lines" => {
@@ -913,6 +1094,9 @@ fn page_refused(state: &mut State, why: String) -> Vec<Request> {
     if marking.attempt < marking.attempts {
         marking.attempt += 1;
         return ask(state, "mark-page", Phase::Marking);
+    }
+    if marking.page > 0 {
+        return to_confirm(state, why);
     }
     finish(state, "unmarked", &format!("its page was not found: {why}"))
 }
