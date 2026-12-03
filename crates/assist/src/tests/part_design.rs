@@ -326,7 +326,7 @@ fn run_as(
     // And the device modes'.
     let (devices_sent, sent): (Vec<String>, Vec<String>) = sent
         .into_iter()
-        .partition(|text| text.contains("For each pin in each mode the pages describe"));
+        .partition(|text| text.contains("in each mode the pages describe"));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))

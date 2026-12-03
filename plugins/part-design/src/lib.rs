@@ -3029,8 +3029,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 what if what.starts_with("mark-") => {
                     marking::modelled(&mut state, what, &answers, said)
                 }
-                "rules" => rules::modelled(&mut state, &answers, said),
-                "dev-read" => devmodes::modelled(&mut state, &answers, said),
+                "rules" => rules::modelled(&mut state, &answers, &handles, said),
+                "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
