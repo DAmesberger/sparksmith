@@ -52,10 +52,19 @@ pub(super) struct GeneratorWait {
 impl GeneratorWait {
     pub fn new(ctx: &egui::Context) -> Self {
         let (wake, answered) = (ctx.clone(), ctx.clone());
-        Self {
-            runtime: sparksmith_automation::session::generators::window_runtime(move || {
+        // Under test, the same runtime over an isolated pool: the whole-app
+        // tests take the window's own path, as people do.
+        #[cfg(not(test))]
+        let runtime = sparksmith_automation::session::generators::window_runtime(move || {
+            wake.request_repaint();
+        });
+        #[cfg(test)]
+        let runtime =
+            sparksmith_automation::session::generators::fixture_window_runtime(move || {
                 wake.request_repaint();
-            }),
+            });
+        Self {
+            runtime,
             online: OnlineCalls::new(move || answered.request_repaint()),
             waiting: Vec::new(),
         }

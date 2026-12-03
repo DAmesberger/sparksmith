@@ -13,6 +13,7 @@
 //! ended and its result with the person's next message; Just chat tells the
 //! model the card was declined.
 use super::App;
+use super::run_calls;
 use crate::assistant::plugin_worker::{self, FromPlugin, PluginStart};
 use crate::assistant::worker::{self, FromRun, RunStart};
 use crate::assistant::{RunDone, State};
@@ -515,6 +516,9 @@ impl App {
                 }
                 RunAction::Stop { key } => {
                     if self.plugin_key() == Some(key) {
+                        // A call being made ready is dropped: the run is
+                        // told it was stopped (its answer's sender is gone).
+                        self.preparing = None;
                         self.generators.stop_chat();
                         self.assistant.stop();
                     }
@@ -527,7 +531,13 @@ impl App {
     /// What the run sent since the last frame: its events, its calls, its
     /// work on the chat's session and its end.
     pub(super) fn serve_run(&mut self, ctx: &egui::Context) {
+        self.serve_preparing(ctx);
         for _ in 0..PER_FRAME {
+            // The run waits for the call being made ready: nothing else
+            // comes until it is answered.
+            if self.preparing.is_some() {
+                return;
+            }
             if self.assistant.held.is_some() || self.assistant.new_held.is_some() {
                 return;
             }
@@ -543,7 +553,7 @@ impl App {
             };
             match message {
                 FromRun::Workflow(event) => self.run_event(&event),
-                FromRun::Tool(request) => self.run_chat_call(ctx, request, false),
+                FromRun::Tool(request) => self.run_or_prepare(ctx, request, false, 1),
                 FromRun::Work(work, done) => {
                     let host = self.files.host_file();
                     let (_, engine, assistant) = self.window_for_assistant(None);
@@ -582,12 +592,71 @@ impl App {
         self.workflow_cards.event(event);
     }
 
+    /// Run a call of the run, or, for the one entry made ready off the
+    /// UI thread ([`run_calls::ROUTED`]), start making it ready on a fork;
+    /// the call then runs on this thread with it ([`Self::serve_preparing`]).
+    fn run_or_prepare(
+        &mut self,
+        ctx: &egui::Context,
+        request: crate::assistant::worker::ToolRequest,
+        allowed: bool,
+        attempts: u32,
+    ) {
+        if !run_calls::routed(&request) {
+            return self.run_chat_call(ctx, request, allowed);
+        }
+        #[cfg(test)]
+        let hold = self.hold_prepare.clone();
+        match run_calls::start(
+            ctx,
+            &self.engine,
+            request,
+            allowed,
+            attempts,
+            #[cfg(test)]
+            hold,
+        ) {
+            Ok(preparing) => self.preparing = Some(preparing),
+            Err(request) => self.run_chat_call(ctx, *request, allowed),
+        }
+    }
+
+    /// The call being made ready, once it is: run on this thread with its
+    /// request ready, at the revision it was made at. A document that moved
+    /// meanwhile has it made again on a new fork, [`run_calls::MAX_ATTEMPTS`]
+    /// times at most; then, or when it could not be made, the call runs as
+    /// before and says what it finds itself.
+    fn serve_preparing(&mut self, ctx: &egui::Context) {
+        let Some(done) = self.preparing.as_mut().and_then(run_calls::Preparing::poll) else {
+            return;
+        };
+        let Some(preparing) = self.preparing.take() else {
+            return;
+        };
+        match done {
+            Ok(prepared) if prepared.revision == self.engine.revision() => {
+                self.assistant.session.take_prepared(prepared);
+                self.run_chat_call(ctx, preparing.request, preparing.allowed);
+            }
+            Ok(_) if preparing.attempts < run_calls::MAX_ATTEMPTS => {
+                self.run_or_prepare(
+                    ctx,
+                    preparing.request,
+                    preparing.allowed,
+                    preparing.attempts + 1,
+                );
+            }
+            _ => self.run_chat_call(ctx, preparing.request, preparing.allowed),
+        }
+    }
+
     /// The run ended: its result card's Undo run is kept, and the model is
     /// told how it ended, with its result.
     fn finish_run(&mut self, result: Result<WorkflowOutcome, String>) {
         let Some(job) = self.assistant.run.take() else {
             return;
         };
+        self.preparing = None;
         self.assistant.held = None;
         let outcome = match result {
             Ok(outcome) => outcome,
