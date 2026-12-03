@@ -25,6 +25,10 @@ last line). Source: `tools/linux-desktop/` in the Sparksmith repository
 | Mac | `~/.local/bin/linux-desktop` → the checkout's `tools/linux-desktop/bin/` | `~/.claude/skills/linux-desktop` → the checkout's `tools/linux-desktop/skill` |
 | Linux host | `~/.local/bin/linux-desktop` → `~/.local/share/linux-desktop/bin/` (a copy) | `~/.claude/skills/linux-desktop` → the copy's `skill/` |
 
+On the Mac, `LINUX_DESKTOP_HOST` names the Linux host as ssh knows it (an
+entry in `~/.ssh/config`); the CLI refuses to run there without it. The
+examples below use it too.
+
 After changing `tools/linux-desktop/` on the Mac, run
 `linux-desktop install-remote` (copies the folder to the Linux host and installs
 it); after changing `image/`, run `linux-desktop image` and `down`/`up`.
