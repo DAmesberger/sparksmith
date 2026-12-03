@@ -537,7 +537,7 @@ fn opt_num(node: &Node, head: &str, path: &str) -> Result<Option<f64>> {
 }
 
 /// `(at x y [angle])`.
-fn at(node: &Node, path: &str) -> Result<(PointNm, f64)> {
+pub(crate) fn at(node: &Node, path: &str) -> Result<(PointNm, f64)> {
     let at = node
         .child("at")
         .ok_or_else(|| BoardError::Value(format!("{path}/at")))?;
