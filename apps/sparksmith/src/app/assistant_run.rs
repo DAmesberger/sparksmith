@@ -684,5 +684,9 @@ mod part_design_tests;
 mod kicad_import_tests;
 
 #[cfg(test)]
+#[path = "library_mirror_tests.rs"]
+mod library_mirror_tests;
+
+#[cfg(test)]
 #[path = "items_run_tests.rs"]
 mod items_run_tests;

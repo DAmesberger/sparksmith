@@ -216,8 +216,14 @@ pub struct SourceAddParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceCreateParams {
-    /// A new folder, or an empty existing one.
-    pub path: FilePath,
+    /// A new folder, or an empty existing one. Omitted with `personal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<FilePath>,
+    /// The person's own library instead of a path: created where the host
+    /// keeps it (`library.sources`' `personal`), or added back, taking
+    /// writes, when a library is there already. The caller names no path.
+    #[serde(default)]
+    pub personal: bool,
     /// The library's display name, stored in its manifest.
     pub name: String,
     /// The library id; drawn at random when omitted. A recorded session
@@ -1461,6 +1467,15 @@ impl Session {
     pub fn sources(&self) -> &sources::Sources {
         &self.sources
     }
+    /// The library sources, to take what a change in a mirror made
+    /// ([`sources::Sources::take_changed`]).
+    pub fn sources_mut(&mut self) -> &mut sources::Sources {
+        &mut self.sources
+    }
+    /// Replace the library sources: a host's mirror of the person's.
+    pub fn set_sources(&mut self, sources: sources::Sources) {
+        self.sources = sources;
+    }
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
@@ -1935,12 +1950,21 @@ impl Session {
                 return Ok(json!({"added": added, "sources": self.sources.list()}));
             }
             Request::SourceCreate(params) => {
-                let created = match params.library {
-                    Some(library) => {
+                let created = match (&params.path, params.personal, params.library) {
+                    (None, true, None) => self.sources.personal_library(&params.name)?,
+                    (Some(path), false, Some(library)) => {
                         self.sources
-                            .create_as(Path::new(&params.path), &params.name, library)?
+                            .create_as(Path::new(path), &params.name, library)?
                     }
-                    None => self.sources.create(Path::new(&params.path), &params.name)?,
+                    (Some(path), false, None) => {
+                        self.sources.create(Path::new(path), &params.name)?
+                    }
+                    _ => {
+                        return Err(sparksmith_core::Error::Invalid(
+                            "give a path, or personal: true without a path or library id".into(),
+                        )
+                        .into());
+                    }
                 };
                 return Ok(json!({"created": created, "sources": self.sources.list()}));
             }
@@ -2318,7 +2342,12 @@ impl Session {
     }
 
     fn list_sources(&self) -> Result<Value> {
-        Ok(json!({"sources": self.sources.list()}))
+        // `personal`: where the person's own library would be created
+        // when they have no folder that takes writes.
+        Ok(json!({
+            "sources": self.sources.list(),
+            "personal": self.sources.personal().map(|p| p.display().to_string()),
+        }))
     }
 
     /// `library.publish_to_folder`: the three promote steps. The revision is
@@ -2489,7 +2518,8 @@ pub fn publish_library(session: &mut Session, path: &str, name: &str) -> Result<
         }))
         .collect();
     let created = session.execute(Request::SourceCreate(SourceCreateParams {
-        path: path.into(),
+        path: Some(path.into()),
+        personal: false,
         name: name.into(),
         library: None,
     }))?;

@@ -14,7 +14,7 @@ use sparksmith_io::library_folder_index::{self, IndexState};
 use sparksmith_io::settings::{
     self, MAX_FAVOURITES, MAX_RECENT, MAX_SOURCES, SourceSetting, UserDirs, UserSettings,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// How a source's catalog was obtained.
@@ -90,7 +90,19 @@ pub struct Sources {
     /// Why the user's settings could not be read. While set, every change
     /// is refused rather than kept in memory and reported as saved.
     unavailable: Option<String>,
+    /// A copy of the settings another owner keeps (the app's library
+    /// browser, [`Self::mirror`]): a change is made here and handed back
+    /// ([`Self::take_changed`]), never written to the settings file.
+    mirror: bool,
+    /// The sources a change made in a mirror, for its owner to take.
+    changed: Option<Vec<SourceSetting>>,
+    /// Where the person's own library is created when they have no folder
+    /// that takes writes (`<data dir>/My library`); `None`: nowhere.
+    personal: Option<PathBuf>,
 }
+
+/// The folder name and library name of the person's own library.
+pub const PERSONAL_LIBRARY: &str = "My library";
 
 impl Sources {
     /// No user settings, because they could not be read (`reason`): the
@@ -110,6 +122,9 @@ impl Sources {
             settings,
             loaded: Vec::new(),
             unavailable: None,
+            mirror: false,
+            changed: None,
+            personal: None,
         };
         sources.rescan();
         Ok(sources)
@@ -118,7 +133,43 @@ impl Sources {
     /// [`Self::with_dirs`] of the user's directories (`SPARKSMITH_CONFIG_DIR`
     /// and `SPARKSMITH_CACHE_DIR` when set).
     pub fn from_env() -> Result<Self> {
-        Self::with_dirs(UserDirs::from_env()?)
+        Ok(Self::with_dirs(UserDirs::from_env()?)?.with_personal(
+            UserDirs::data_from_env()
+                .ok()
+                .map(|data| data.join(PERSONAL_LIBRARY)),
+        ))
+    }
+
+    /// The settings another owner keeps, loaded from its `dirs` (for the
+    /// folder index cache) and never written: a change is handed back
+    /// through [`Self::take_changed`].
+    pub fn mirror(dirs: Option<UserDirs>, settings: UserSettings) -> Self {
+        let mut sources = Self {
+            dirs,
+            settings,
+            mirror: true,
+            ..Self::default()
+        };
+        sources.rescan();
+        sources
+    }
+
+    /// These sources with the person's own library to be created at
+    /// `personal` when they have no folder that takes writes.
+    #[must_use]
+    pub fn with_personal(mut self, personal: Option<PathBuf>) -> Self {
+        self.personal = personal;
+        self
+    }
+
+    /// Where the person's own library is created, if anywhere.
+    pub fn personal(&self) -> Option<&Path> {
+        self.personal.as_deref()
+    }
+
+    /// The sources a change made in a mirror, once: its owner keeps them.
+    pub fn take_changed(&mut self) -> Option<Vec<SourceSetting>> {
+        self.changed.take()
     }
 
     pub fn settings(&self) -> &UserSettings {
@@ -203,6 +254,9 @@ impl Sources {
                 )),
             )));
         }
+        if self.mirror {
+            return Ok(());
+        }
         if let Some(dirs) = &self.dirs {
             settings::write_settings(&dirs.settings_path(), &self.settings)?;
         }
@@ -216,6 +270,9 @@ impl Sources {
         if let Err(error) = self.persist() {
             self.settings = previous;
             return Err(error);
+        }
+        if self.mirror {
+            self.changed = Some(self.settings.sources.clone());
         }
         self.rescan();
         Ok(())
@@ -449,6 +506,22 @@ impl Sources {
     pub fn create(&mut self, path: &Path, name: &str) -> Result<SourceInfo> {
         library_folder::create_folder(path, name)?;
         self.add(path, true)
+    }
+
+    /// The person's own library, `name`, at [`Self::personal`]: created
+    /// there, or added back taking writes when a library is there already
+    /// (one they had before and removed from their sources).
+    pub fn personal_library(&mut self, name: &str) -> Result<SourceInfo> {
+        let Some(path) = self.personal.clone() else {
+            return Err(core(sparksmith_core::Error::Invalid(
+                "this host keeps no personal library; give a path".into(),
+            )));
+        };
+        if library_folder::inspect_folder(&path).is_ok() {
+            return self.add(&path, true);
+        }
+        std::fs::create_dir_all(&path).map_err(sparksmith_io::Error::from)?;
+        self.create(&path, name)
     }
 
     /// [`Self::create`] under a library id the caller supplies.

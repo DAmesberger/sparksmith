@@ -1486,7 +1486,7 @@
  "library.set_symbol_conventions": {"additionalProperties":false,"properties":{"conventions":{"$ref":"#/$defs/SymbolConventions"}},"required":["conventions"],"type":"object"},
  "library.sign_out": {"additionalProperties":false,"type":"object"},
  "library.source.add": {"additionalProperties":false,"properties":{"path":{"type":"string"},"writable":{"default":false,"type":"boolean"}},"required":["path"],"type":"object"},
- "library.source.create": {"additionalProperties":false,"properties":{"library":{"anyOf":[{"$ref":"#/$defs/LibraryId"},{"type":"null"}],"default":null},"name":{"type":"string"},"path":{"type":"string"}},"required":["path","name"],"type":"object"},
+ "library.source.create": {"additionalProperties":false,"properties":{"library":{"anyOf":[{"$ref":"#/$defs/LibraryId"},{"type":"null"}],"default":null},"name":{"type":"string"},"path":{"type":["string","null"]},"personal":{"default":false,"type":"boolean"}},"required":["name"],"type":"object"},
  "library.source.enable": {"additionalProperties":false,"properties":{"enabled":{"type":"boolean"},"path":{"type":"string"}},"required":["path","enabled"],"type":"object"},
  "library.source.remove": {"additionalProperties":false,"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"},
  "library.sources": {"additionalProperties":false,"type":"object"},
