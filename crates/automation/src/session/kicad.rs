@@ -726,7 +726,11 @@ impl Session {
                             .report
                             .details()
                             .iter()
-                            .find(|d| &d.footprint == first && d.path.contains("library part"))
+                            .find(|d| {
+                                &d.footprint == first
+                                    && d.placeholder
+                                        == Some(sparksmith_kicad::report::Placeholder::LibraryPartRefused)
+                            })
                             .map(|d| d.path.clone())
                     })
                     .flatten();

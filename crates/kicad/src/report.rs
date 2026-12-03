@@ -824,6 +824,9 @@ pub enum Placeholder {
     GeneratorRefused,
     /// The build's caller chose the source's own lands (`kicad.build`).
     ChosenSourceLands,
+    /// The build's caller chose a library part that could not be placed on
+    /// these lands (the reason in details): made of the source's lands.
+    LibraryPartRefused,
 }
 
 impl Placeholder {
@@ -845,6 +848,9 @@ impl Placeholder {
                 "needs recreation (the package's generator cannot take these lands)"
             }
             Self::ChosenSourceLands => "needs recreation (its own lands, as chosen)",
+            Self::LibraryPartRefused => {
+                "needs recreation (the chosen library part could not be placed)"
+            }
         }
     }
 }
