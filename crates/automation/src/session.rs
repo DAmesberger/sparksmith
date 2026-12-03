@@ -216,18 +216,16 @@ pub struct SourceAddParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceCreateParams {
-    /// A new folder, or an empty existing one. Omitted with `personal`.
+    /// A new folder, or an empty existing one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FilePath")]
     pub path: Option<FilePath>,
-    /// The person's own library instead of a path: created where the host
-    /// keeps it (`library.sources`' `personal`), or added back, taking
-    /// writes, when a library is there already. The caller names no path.
+    /// Instead of `path`: the person's own library (library.sources).
     #[serde(default)]
     pub personal: bool,
-    /// The library's display name, stored in its manifest.
+    /// Its display name.
     pub name: String,
-    /// The library id; drawn at random when omitted. A recorded session
-    /// passes the one it recorded, so its replay reproduces the folder.
+    /// Drawn at random when omitted.
     #[serde(default)]
     pub library: Option<LibraryId>,
 }
@@ -933,7 +931,7 @@ impl Request {
             entry!(
                 SourceCreate,
                 "Create an empty library folder and add it as a writable source.",
-                "Create an empty library folder and add it as a writable source. Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
+                "Create an empty library folder and add it as a writable source, at path, or with personal the person's own library where the host keeps it (library.sources' personal; added back if a library is there). Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
             ),
             entry!(
                 SourceRemove,
@@ -2342,12 +2340,14 @@ impl Session {
     }
 
     fn list_sources(&self) -> Result<Value> {
-        // `personal`: where the person's own library would be created
-        // when they have no folder that takes writes.
-        Ok(json!({
-            "sources": self.sources.list(),
-            "personal": self.sources.personal().map(|p| p.display().to_string()),
-        }))
+        let mut reply = json!({"sources": self.sources.list()});
+        // `personal`: where the person's own library would be created when
+        // they have no folder that takes writes; left out where the host
+        // keeps none, so the reply grows no field.
+        if let Some(personal) = self.sources.personal() {
+            reply["personal"] = json!(personal.display().to_string());
+        }
+        Ok(reply)
     }
 
     /// `library.publish_to_folder`: the three promote steps. The revision is
