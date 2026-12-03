@@ -113,8 +113,11 @@ const KEEP: &str = "keep";
 /// The value of the generator decision when no generator makes the
 /// package: it is worked out from the drawing.
 pub const FROM_SCRATCH: &str = "none";
-/// Most generators offered to the person at once.
-const MAX_CHOICES: usize = 12;
+/// The fitting generators a card shows at once; the card says how many
+/// more fit and offers the next ones. None is ever dropped.
+const CHOICES_SHOWN: usize = 12;
+/// The candidate that shows the next page of fitting generators.
+const MORE_CHOICES: &str = "more";
 /// The longest text of a length the model may give (`0.95mm`).
 const MAX_LENGTH_TEXT: usize = 16;
 
@@ -347,6 +350,9 @@ pub struct State {
     pub pitch: String,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
+    /// Which page of [`CHOICES_SHOWN`] choices the card shows.
+    #[serde(default)]
+    pub choice_page: u32,
     /// The generator that makes the package and its preset, once decided.
     pub generator: String,
     pub preset: String,
@@ -678,9 +684,13 @@ fn pages_to_read(pages: &Pages) -> String {
 }
 
 fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
+    let from = (state.choice_page as usize).saturating_mul(CHOICES_SHOWN);
+    let left = state.choices.len().saturating_sub(from + CHOICES_SHOWN);
     let mut candidates: Vec<Candidate> = state
         .choices
         .iter()
+        .skip(from)
+        .take(CHOICES_SHOWN)
         .map(|choice| Candidate {
             value: choice.value(),
             title: format!("{} · preset {}", choice.generator, choice.preset),
@@ -693,6 +703,16 @@ fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> 
             }],
         })
         .collect();
+    if left > 0 {
+        candidates.push(Candidate {
+            value: MORE_CHOICES.into(),
+            title: format!(
+                "{left} more presets fit: show the next {}",
+                left.min(CHOICES_SHOWN)
+            ),
+            evidence: Vec::new(),
+        });
+    }
     candidates.push(Candidate {
         value: FROM_SCRATCH.into(),
         title: "None: work the package out from the drawing".into(),
@@ -1842,6 +1862,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 terminals: 0,
                 pitch: String::new(),
                 choices: Vec::new(),
+                choice_page: 0,
                 generator: String::new(),
                 preset: String::new(),
                 described: String::new(),
@@ -2672,6 +2693,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     let whole = !cut
                         && matched.fits.len() == matched.generators.len()
                         && matched.fits.len() == matched.presets.len();
+                    // Every fitting preset, in the engine's order: the card
+                    // pages through them all, none dropped.
+                    state.choice_page = 0;
                     state.choices = if whole {
                         matched
                             .fits
@@ -2679,7 +2703,6 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             .zip(matched.generators.into_iter().zip(matched.presets))
                             .filter(|(fits, _)| **fits)
                             .map(|(_, (generator, preset))| Choice { generator, preset })
-                            .take(MAX_CHOICES)
                             .collect()
                     } else {
                         Vec::new()
@@ -3206,7 +3229,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 .unwrap_or_default();
             let offered =
                 choice == FROM_SCRATCH || state.choices.iter().any(|c| c.value() == choice);
-            let requests = if offered {
+            let requests = if choice == MORE_CHOICES {
+                // The next page of fitting presets.
+                state.choice_page = state.choice_page.saturating_add(1);
+                ask(&mut state, "choose", Phase::Choosing)
+            } else if offered {
                 decided(
                     &mut state,
                     &choice,

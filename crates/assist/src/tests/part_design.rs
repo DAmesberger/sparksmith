@@ -88,11 +88,21 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let picked = self
-                    .picks
-                    .iter()
-                    .find(|(id, _)| *id == decision.id)
-                    .map(|(_, value)| (*value).to_owned());
+                // A decision's picks in order: each but the last is taken
+                // once (a card shown again takes the next).
+                let at = self.picks.iter().position(|(id, _)| *id == decision.id);
+                let picked = at.map(|at| {
+                    let value = self.picks[at].1.to_owned();
+                    if self
+                        .picks
+                        .iter()
+                        .skip(at + 1)
+                        .any(|(id, _)| *id == decision.id)
+                    {
+                        self.picks.remove(at);
+                    }
+                    value
+                });
                 let first = picked.or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
@@ -2528,6 +2538,65 @@ fn a_count_whose_name_says_nothing_is_shown_and_taken_as_a_count() -> Fallible {
         !ran.record.contains(r#"\"leads_s\":3000000"#),
         "{}",
         ran.record
+    );
+    Ok(())
+}
+
+/// Audit finding 9: the generator card offered at most twelve fitting
+/// presets and dropped the rest unsaid. Every fitting preset is kept: the
+/// card shows twelve, says how many more fit, and shows the next ones.
+#[test]
+fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // A code no preset declares, with no count or pitch: every preset
+    // fits, far more than one card shows.
+    let unnamed = says("a2", "package", json!({"code": "XQZ-77", "terminals": 0}));
+    let person = Chooser {
+        picks: vec![("package/generator", "more"), ("package/generator", "none")],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "XQZ-77")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), unnamed],
+        &mut session,
+    )?;
+    let cards: Vec<Value> = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|row| row["requests"].as_array().cloned().unwrap_or_default())
+        .filter(|r| r["decide"]["decision"]["id"] == "package/generator")
+        .map(|r| r["decide"]["decision"].clone())
+        .collect();
+    assert!(cards.len() >= 2, "{}", ran.record);
+    let values = |card: &Value| -> Vec<String> {
+        card["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["value"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (first, second) = (values(&cards[0]), values(&cards[1]));
+    // Twelve presets, the next page, and none.
+    assert_eq!(first.len(), 14, "{first:?}");
+    assert_eq!(first[12], "more");
+    let more = &cards[0]["candidates"][12]["title"];
+    assert!(
+        more.as_str()
+            .is_some_and(|t| t.contains("more presets fit: show the next")),
+        "{more}"
+    );
+    // The second card shows other presets than the first.
+    assert!(
+        second
+            .iter()
+            .all(|v| v == "more" || v == "none" || !first.contains(v)),
+        "{second:?}"
     );
     Ok(())
 }
