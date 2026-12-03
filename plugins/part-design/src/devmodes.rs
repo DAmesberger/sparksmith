@@ -567,7 +567,6 @@ pub fn replied(
     view: &str,
     refusal: Option<Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     match (what, refusal) {
         ("dev-text", None) => {
             state.devices.text = handle;
@@ -585,7 +584,7 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
             let pages = crate::rules::sections(&page.text);
@@ -628,7 +627,7 @@ pub fn replied(
                 #[serde(rename = "/findings", default)]
                 findings: Vec<Finding>,
             }
-            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let found: Found = decode!(state, view, "the engine's reply");
             let broken: Vec<String> = found
                 .findings
                 .into_iter()

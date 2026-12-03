@@ -327,13 +327,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
 
 /// A call or a data read answered: `view` is its reply as the `want`
 /// paths select it, `refusal` the host's or engine's words when refused.
-pub fn replied(
-    state: &mut State,
-    what: &str,
-    view: &str,
-    refusal: Option<String>,
-    limit: usize,
-) -> Vec<Request> {
+pub fn replied(state: &mut State, what: &str, view: &str, refusal: Option<String>) -> Vec<Request> {
     match (what, refusal) {
         ("mode-map", refusal) => {
             #[derive(Default, Deserialize)]
@@ -343,7 +337,7 @@ pub fn replied(
                 reset: Vec<String>,
             }
             let map: Map = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Map::default(),
             };
             state.modes.reset = map.reset;
@@ -357,7 +351,7 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
             state.modes.page = page.text;
@@ -395,7 +389,7 @@ pub fn replied(
                 #[serde(rename = "/findings", default)]
                 findings: Vec<Finding>,
             }
-            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let found: Found = decode!(state, view, "the engine's reply");
             let broken: Vec<String> = found
                 .findings
                 .into_iter()
@@ -968,8 +962,8 @@ const LEAVE: &str = "leave";
 /// `apply` writes each pin they chose a default for, as theirs, through
 /// the same engine checks (refused, the item shows again with why); a pin
 /// without a choice stays open. `leave` leaves them all open.
-pub fn input(state: &mut State, action: &str, values: &str, limit: usize) -> Vec<Request> {
-    let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    let chosen: Chosen = decode!(state, values, "the person's answer");
     for (part, values) in chosen.chosen {
         if let Some(value) = values.into_iter().next()
             && part.starts_with(CHOICE)

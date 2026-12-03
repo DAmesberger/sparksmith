@@ -642,7 +642,6 @@ pub fn replied(
     view: &str,
     refusal: Option<Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     match (what, refusal) {
         ("mark-draft", None) => {
             #[derive(Default, Deserialize)]
@@ -651,7 +650,7 @@ pub fn replied(
                 #[serde(rename = "/outcome/ids", default)]
                 ids: Vec<u64>,
             }
-            let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let drafted: Drafted = decode!(state, view, "the engine's reply");
             state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
             after_draft(state)
         }
@@ -668,7 +667,7 @@ pub fn replied(
                 outline: String,
             }
             if refusal.is_none() {
-                let read: Outline = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                let read: Outline = decode!(state, view, "the engine's reply");
                 for page in headings(&read.outline) {
                     state.marking.headings.push(Heading { sheet, page });
                 }
@@ -714,7 +713,7 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
             // The words being on the page is not enough: the page must be
@@ -766,7 +765,7 @@ pub fn replied(
                 #[serde(rename = "/surfaces/*/on", default)]
                 on: Vec<On>,
             }
-            let read: Surfaces = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let read: Surfaces = decode!(state, view, "the engine's reply");
             // The top face of the package's outermost body: where the
             // model's marking area is. Its size stays with the host (a
             // plugin does no arithmetic in floating point): the call

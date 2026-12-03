@@ -1466,7 +1466,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         state.said.clear();
         return finish(state, "read", "the person left them unapplied.");
     }
-    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let answer: Answered = decode!(state, values, "the person's answer");
     let mut split = core::mem::take(&mut state.split);
     state.said.clear();
     for cell in answer.cells.iter().filter(|c| c.column == "direction") {

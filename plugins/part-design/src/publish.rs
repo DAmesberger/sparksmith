@@ -25,10 +25,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status, limits,
+    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status,
 };
 
 /// The decision kinds of this step, as the manifest declares them.
@@ -759,7 +758,6 @@ pub fn replied(
     view: &str,
     refusal: Option<&Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     if let Some(refusal) = refusal {
         let why = match what {
             // A following page that cannot be read ends the search there.
@@ -796,7 +794,7 @@ pub fn replied(
                 state.name_text = handle;
                 state.number_page = number_page(state);
             }
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let text: Text = decode!(state, view, "the engine's reply");
             let decision = number_decision(state, &text.text, state.number_page);
             if !decision.candidates.is_empty() {
                 return put(state, "pub-number", Phase::PartNumber, decision, "");
@@ -809,7 +807,7 @@ pub fn replied(
             number_none(state)
         }
         "pub-reread" => {
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
             let none = format!(
                 "the part's name gives no manufacturer besides {}; name the manufacturer in it",
@@ -824,12 +822,12 @@ pub fn replied(
                 #[serde(rename = "/outcome/id", default)]
                 id: u64,
             }
-            let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let drafted: Drafted = decode!(state, view, "the engine's reply");
             state.part_draft = drafted.id;
             ask(state, "pub-check", Phase::Checks)
         }
         "pub-check" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             state.publish_with = checked.with.clone();
             state.publishing = checked.makes();
             state.blocked = checked.blocked.clone();
@@ -843,7 +841,7 @@ pub fn replied(
             }
         }
         "pub-blocked" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             let why = crate::pins::cut(format!(
                 "a draft it is published with cannot publish: {}",
                 checked.blocking()
@@ -863,7 +861,7 @@ pub fn replied(
                 #[serde(rename = "/problems", default)]
                 problems: Vec<String>,
             }
-            let reviewed: Reviewed = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let reviewed: Reviewed = decode!(state, view, "the engine's reply");
             if reviewed.accepted {
                 // The preview is the publish set's check: what one publish
                 // makes, and that it passes the rules the publish applies.
@@ -894,7 +892,7 @@ pub fn replied(
                 #[serde(rename = "/outcome/revisions/*/revision", default)]
                 revisions: Vec<u64>,
             }
-            let published: Published = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let published: Published = decode!(state, view, "the engine's reply");
             // The made component's new revision: what a parent run places.
             state.published_revision = published
                 .kinds
@@ -935,7 +933,7 @@ pub fn replied(
                 #[serde(rename = "/sources", default)]
                 sources: Vec<Folder>,
             }
-            let sources: Sources = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let sources: Sources = decode!(state, view, "the engine's reply");
             // The first ready folder that takes writes, as the app's
             // Promote card proposes.
             match sources
@@ -962,7 +960,7 @@ pub fn replied(
                 #[serde(rename = "/result/origins/*/direction", default)]
                 origins: Vec<String>,
             }
-            let preview: Preview = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let preview: Preview = decode!(state, view, "the engine's reply");
             state.folder_preview = format!(
                 "{} revisions, {} of them new to the folder",
                 preview.origins.len(),
@@ -981,7 +979,7 @@ pub fn replied(
                 #[serde(rename = "/written/unchanged", default)]
                 unchanged: Vec<String>,
             }
-            let written: Written = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let written: Written = decode!(state, view, "the engine's reply");
             let what = format!(
                 "{} records written, {} the folder held unchanged",
                 written.records.len(),
@@ -1018,7 +1016,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         #[serde(default)]
         value: String,
     }
-    let chosen: Chosen = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let chosen: Chosen = decode!(state, values, "the person's answer");
     let Some(asked) = state.asking.clone() else {
         return Vec::new();
     };

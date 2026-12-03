@@ -2883,6 +2883,38 @@ impl sparksmith_automation::front::Asker for Unasked {
     }
 }
 
+thread_local! {
+    /// The entry whose replies [`AsTheApp`] garbles on this thread.
+    static GARBLED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Audit finding 2: a reply the plugin cannot decode was read as its
+/// type's default, and an empty preview reads as "no findings": the check
+/// passed open. Garbled preview replies now end the run, naming the
+/// codec's error; never as nothing found.
+#[test]
+fn a_preview_reply_that_does_not_read_fails_the_run_not_the_check() -> Fallible {
+    GARBLED.with(|g| g.set(Some("assist.pinout_preview")));
+    let ran = pins_run(vec![pin_rows("p1")]);
+    GARBLED.with(|g| g.set(None));
+    let ran = ran?;
+    // The step refuses (the run fails with its words), or a stage ends the
+    // run as failed: either way, saying the reply does not read.
+    let why = match &ran.outcome.end {
+        End::Failed(why) => why.clone(),
+        End::Ended(ended) if ended.outcome == Outcome::Failed => ended.summary.clone(),
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    assert!(why.contains("the engine's reply does not read as"), "{why}");
+    assert!(
+        ran.outcome
+            .ledger
+            .get("pins/table")
+            .is_none_or(|d| d.status != Status::Settled)
+    );
+    Ok(())
+}
+
 /// A session as the window's desk for a plugin run.
 struct AsTheApp<'a> {
     session: &'a mut Session,
@@ -2909,7 +2941,14 @@ impl crate::desk::Desk for AsTheApp<'_> {
         params: Value,
     ) -> Value {
         let mut asker = Unasked(self.unasked.clone());
-        crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params)
+        let mut reply =
+            crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params);
+        // A test may garble one entry's replies: what the plugin reads of
+        // them then does not decode.
+        if GARBLED.with(|g| g.get() == Some(entry)) && reply["ok"] == true {
+            reply["result"]["findings"] = json!("garbled");
+        }
+        reply
     }
 
     fn rehearse(

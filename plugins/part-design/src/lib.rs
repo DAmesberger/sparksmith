@@ -37,6 +37,18 @@
 
 extern crate alloc;
 
+/// What a handler reads, decoded; or the run ended as failed with the
+/// codec's words ([`decoded`], [`unreadable`]). For the handlers that
+/// return their requests; [`steps`] itself uses `?`, refusing the step.
+macro_rules! decode {
+    ($state:expr, $text:expr, $what:expr) => {
+        match crate::decoded(&$text, $what) {
+            Ok(value) => value,
+            Err(why) => return crate::unreadable($state, why),
+        }
+    };
+}
+
 mod devmodes;
 mod lengths;
 mod marking;
@@ -541,6 +553,29 @@ pub struct State {
     pub number_page: u32,
 }
 
+/// A reply, an answer or a child's result the plugin reads, decoded; or
+/// the step refused with the codec's words. A reply that does not read
+/// is never taken as an empty one: an empty preview would read as "no
+/// findings" and pass a check it did not make.
+pub(crate) fn decoded<T: sparksmith_generator_sdk::step::serde::de::DeserializeOwned>(
+    text: &str,
+    what: &str,
+) -> Result<T, String> {
+    codec::read(
+        text.as_bytes(),
+        sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+    )
+    .map_err(|e| {
+        format!(
+            "{what} does not read as {}: {e}",
+            core::any::type_name::<T>()
+                .rsplit("::")
+                .next()
+                .unwrap_or("its shape")
+        )
+    })
+}
+
 fn json<T: Serialize>(value: &T) -> String {
     codec::encode(value)
         .ok()
@@ -581,7 +616,7 @@ const DESCRIBED: [&str; 8] = [
 
 /// The generator's parameters a drawing states, listed for the values
 /// request, and which are lengths: from the view of [`DESCRIBED`].
-fn described(view: &str) -> (String, Vec<String>) {
+fn described(view: &str) -> Result<(String, Vec<String>), String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct View {
@@ -602,7 +637,7 @@ fn described(view: &str) -> (String, Vec<String>) {
         #[serde(rename = "/embedded/0/description/presets/*/params", default)]
         embedded_presets: Vec<BTreeMap<String, lengths::Shown>>,
     }
-    let view: View = codec::read(view.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let view: View = crate::decoded(view, "the engine's reply")?;
     let (keys, labels, kinds, presets) = if view.keys.is_empty() {
         (
             view.embedded_keys,
@@ -615,7 +650,7 @@ fn described(view: &str) -> (String, Vec<String>) {
     };
     // The preset asked for is the one with its values.
     let preset = presets.into_iter().next().unwrap_or_default();
-    lengths::listed(&keys, &labels, &kinds, &preset)
+    Ok(lengths::listed(&keys, &labels, &kinds, &preset))
 }
 
 /// The drawing's and the land pattern's pages, as `assist.document_text`
@@ -932,11 +967,6 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("pin") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
-        "values-read" => Request::Data {
-            id: entry.id,
-            file: state.values.clone(),
-            want: vec!["/params".into()],
-        },
         "values-edit" => values::item(state, entry.id),
         what if what.starts_with("pub-") => {
             publish::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
@@ -1579,6 +1609,19 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
 
 /// The model's answer was refused: ask again with the reason while the
 /// policy allows, else end with what is decided so far.
+/// A reply that does not read ends the run as failed, naming the codec's
+/// words: never taken as an empty reply.
+pub(crate) fn unreadable(state: &mut State, why: String) -> Vec<Request> {
+    let result = result(state, "", "", "");
+    end(
+        state,
+        Phase::Failed,
+        Outcome::Failed,
+        format!("{}: {why}", state.part),
+        result,
+    )
+}
+
 fn refused(state: &mut State, what: &str, phase: Phase, limit: u32, why: String) -> Vec<Request> {
     state.note = why.clone();
     if state.attempt < limit {
@@ -1975,7 +2018,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         mpns: Vec<Option<String>>,
                     }
                     let hits: Hits = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Hits::default(),
                     };
                     let known = hits
@@ -2081,7 +2124,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         functions: BTreeMap<String, Vec<String>>,
                     }
                     if refusal.is_none() {
-                        let read: Codes = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        let read: Codes = crate::decoded(&view, "the engine's reply")?;
                         state.type_map = read.codes;
                         state.fn_map = read.functions;
                     }
@@ -2096,7 +2139,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         kinds: BTreeMap<String, pins::RoleKind>,
                     }
                     if refusal.is_none() {
-                        let read: Kinds = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                        let read: Kinds = crate::decoded(&view, "the engine's reply")?;
                         state.role_kinds = read.kinds;
                     }
                     ask(&mut state, "pins", Phase::Pins)
@@ -2111,7 +2154,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/outcome/ids", default)]
                         ids: Vec<u64>,
                     }
-                    let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let drafted: Drafted = crate::decoded(&view, "the engine's reply")?;
                     state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
                     ask(&mut state, "pin-preview", Phase::PinPreview)
                 }
@@ -2164,7 +2207,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/findings", default)]
                         findings: Vec<Finding>,
                     }
-                    let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let found: Found = crate::decoded(&view, "the engine's reply")?;
                     let findings: Vec<(String, String)> = found
                         .findings
                         .into_iter()
@@ -2187,7 +2230,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         text: String,
                     }
                     let page: Page = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Page::default(),
                     };
                     match pins::not_on_page(&state, &page.text) {
@@ -2216,7 +2259,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         text: String,
                     }
                     let page: Page = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Page::default(),
                     };
                     pins::fcited(&mut state, &page.text)
@@ -2232,7 +2275,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/handle", default)]
                         handle: String,
                     }
-                    let edited: Edited = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let edited: Edited = crate::decoded(&view, "the engine's reply")?;
                     if !edited.handle.is_empty() {
                         state.pin_doc = edited.handle;
                     }
@@ -2251,7 +2294,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/words", default)]
                         words: Vec<String>,
                     }
-                    let counted: Counted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let counted: Counted = crate::decoded(&view, "the engine's reply")?;
                     if counted.ok {
                         // The package's own count, where the model gave none.
                         if state.terminals == 0 {
@@ -2303,7 +2346,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         params: BTreeMap<String, lengths::Given>,
                     }
                     let given: View = match refusal {
-                        None if !cut => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None if !cut => crate::decoded(&view, "the engine's reply")?,
                         _ => View::default(),
                     };
                     match lengths::convert(&given.params, &state.lengths) {
@@ -2363,8 +2406,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         stated: Option<Stated>,
                     }
                     let stated = match refusal {
-                        None => codec::read::<View>(view.as_bytes(), limit)
-                            .unwrap_or_default()
+                        None => crate::decoded::<View>(&view, "the engine's reply")?
                             .stated
                             .unwrap_or_default(),
                         Some(_) => Stated::default(),
@@ -2440,8 +2482,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.unchecked.push(format!("{name}: {}", refusal.message))
                         }
                         None => {
-                            let on: OnPage =
-                                codec::read(view.as_bytes(), limit).unwrap_or_default();
+                            let on: OnPage = crate::decoded(&view, "the engine's reply")?;
                             // The drawing's page counts too where the land
                             // pattern has a page of its own.
                             let other = on.elsewhere.contains(&state.pages.drawing);
@@ -2496,17 +2537,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         make_or_compare(&mut state)
                     }
                 }
-                ("values-read", refusal) => {
-                    let view = if refusal.is_none() { view.as_str() } else { "" };
-                    values::read(&mut state, view)
-                }
                 ("values-check", refusal) => {
                     values::checked(&mut state, refusal.as_ref().map(|r| r.message.as_str()))
                 }
                 // The pin modes take their own refusals: the engine's words
                 // go back to the model.
                 (what, refusal) if what.starts_with("mode-") => {
-                    modes::replied(&mut state, what, &view, refusal.map(|r| r.message), limit)
+                    modes::replied(&mut state, what, &view, refusal.map(|r| r.message))
                 }
                 (what, Some(refusal)) => {
                     let result = result(&state, "", "", "");
@@ -2548,7 +2585,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/text", default)]
                         text: String,
                     }
-                    let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let text: Text = crate::decoded(&view, "the engine's reply")?;
                     let found = written(&text.text, &state.code);
                     // Text too long for one look, or pages that are
                     // drawings without text, cannot bear the code out.
@@ -2629,7 +2666,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/presets/*/preset", default)]
                         presets: Vec<String>,
                     }
-                    let matched: Matched = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let matched: Matched = crate::decoded(&view, "the engine's reply")?;
                     // A list that was cut, or columns that do not pair up,
                     // decide nothing.
                     let whole = !cut
@@ -2678,7 +2715,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("describe", None) => {
                     state.described = handle;
-                    let (list, lengths) = described(&view);
+                    let (list, lengths) = described(&view)?;
                     state.param_list = list;
                     state.lengths = lengths;
                     ask(&mut state, "values-pages", Phase::Describing)
@@ -2717,7 +2754,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/outcome/report/revisions", default)]
                         revisions: Vec<Made>,
                     }
-                    let report: Report = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let report: Report = crate::decoded(&view, "the engine's reply")?;
                     state.root_id = report.root.id;
                     state.root_revision = report.root.revision;
                     if let Some(package) =
@@ -2777,7 +2814,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/rows/*/stated", default)]
                         stateds: Vec<String>,
                     }
-                    let compared: Reply = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let compared: Reply = crate::decoded(&view, "the engine's reply")?;
                     let differing: Vec<&str> = compared
                         .oks
                         .iter()
@@ -3097,14 +3134,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     #[serde(default)]
                     value: String,
                 }
-                let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
                 let requests = match chosen.value.as_str() {
                     PRESET_VALUES => {
                         state.preset_only = true;
                         ask(&mut state, "make", Phase::Making)
                     }
                     UNMADE => unmade(&mut state),
-                    EDIT_VALUES => ask(&mut state, "values-read", Phase::Asking),
+                    EDIT_VALUES => values::read(&mut state),
                     // Not one of the choices: the card is shown again.
                     _ => ask(&mut state, "values-ask", Phase::Asking),
                 };
@@ -3192,7 +3229,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
         (Some(mut state), Event::Input { id, action, values })
             if id != 0 && id == state.modes.item =>
         {
-            let requests = modes::input(&mut state, &action, &values, limit);
+            let requests = modes::input(&mut state, &action, &values);
             (state, requests)
         }
         (
