@@ -61,6 +61,9 @@ pub(super) struct Candidate {
     pub(super) name: String,
     /// The preset's key and aliases, as letters and digits in upper case.
     names: Vec<String>,
+    /// The same names as declared, in upper case with each run of
+    /// separators one `-` ([`spell`]): where a name's parts begin.
+    spelled: Vec<String>,
     /// The choices the preset makes away from its generator's defaults
     /// (`socket` of a header's style, `black` of a shroud's colour), in
     /// lower case: a variant whose lands are another preset's too.
@@ -100,6 +103,8 @@ pub(crate) struct Indexed {
     scope: v1::Scope,
     params: v1::Params,
     names: Vec<String>,
+    #[serde(default)]
+    spelled: Vec<String>,
     departures: Vec<String>,
     shape: Shape,
 }
@@ -120,7 +125,7 @@ pub(crate) struct Index {
 /// The preset index's file in a generator's bundle folder.
 pub(crate) const INDEX_FILE: &str = "presets.json";
 /// The index format this program writes and reads.
-pub(crate) const INDEX_FORMAT: u32 = 1;
+pub(crate) const INDEX_FORMAT: u32 = 2;
 /// Largest index read.
 const INDEX_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Default)]
@@ -211,11 +216,28 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
-/// The names a package code the caller gave is printed as, plain
-/// ([`plain`]): the code as a whole, the code without what is in brackets,
-/// and each bracketed vendor code (`SOT-23 (DBV)` is `SOT23DBV`, `SOT23`
-/// and `DBV`). Nothing is made up: no pin-count suffix is run on. Names
-/// shorter than three characters are left out.
+/// `text` in upper case with each run of other characters than letters
+/// and digits one `-`, none at either end: `SOT-23 (DBV)` is `SOT-23-DBV`.
+fn spell(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_uppercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// The names a package code the caller gave is printed as, spelled
+/// ([`spell`]): the code as a whole, the code without what is in brackets,
+/// and each bracketed vendor code (`SOT-23 (DBV)` is `SOT-23-DBV`,
+/// `SOT-23` and `DBV`). Nothing is made up: no pin-count suffix is run on.
+/// Names shorter than three letters and digits are left out.
 fn code_names(package: &str) -> Vec<String> {
     let mut outer = String::new();
     let mut inner: Vec<String> = Vec::new();
@@ -238,8 +260,8 @@ fn code_names(package: &str) -> Vec<String> {
     let mut names: Vec<String> = std::iter::once(package.to_owned())
         .chain(std::iter::once(outer))
         .chain(inner)
-        .map(|n| plain(&n))
-        .filter(|n| n.len() >= 3)
+        .map(|n| spell(&n))
+        .filter(|n| plain(n).len() >= 3)
         .collect();
     names.sort();
     names.dedup();
@@ -338,16 +360,26 @@ fn indexed(
             _ => None,
         })
         .collect();
+    let kept = |n: &&String| {
+        let n = plain(n);
+        n.len() >= MIN_NAME_CHARS && n.bytes().any(|b| b.is_ascii_digit())
+    };
     let names = std::iter::once(&preset.key)
         .chain(&preset.aliases)
+        .filter(kept)
         .map(|n| plain(n))
-        .filter(|n| n.len() >= MIN_NAME_CHARS && n.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    let spelled = std::iter::once(&preset.key)
+        .chain(&preset.aliases)
+        .filter(kept)
+        .map(|n| spell(n))
         .collect();
     Ok(Indexed {
         key: preset.key.clone(),
         scope,
         params: preset.params.clone(),
         names,
+        spelled,
         departures,
         shape: Shape {
             pads,
@@ -384,6 +416,7 @@ fn candidate(name: &str, bundle: &Arc<GeneratorBundle>, indexed: Indexed) -> Can
         scope,
         params,
         names,
+        spelled,
         departures,
         shape,
     } = indexed;
@@ -399,6 +432,7 @@ fn candidate(name: &str, bundle: &Arc<GeneratorBundle>, indexed: Indexed) -> Can
         lands,
         tolerance_nm,
         names,
+        spelled,
         departures,
         shape,
     }
@@ -774,16 +808,19 @@ impl Presets {
         };
         let imported = ask.pads.map(|p| Lands::new(p, Polarity::of));
         // A code names a preset when one of its printed names is the
-        // preset's name, key or one of its aliases, whole: the names the
-        // generators declare, never a part of one (`SOT23` does not name
-        // `SOT-23-5`). A code that names no preset at all decides nothing:
-        // the terminals, the pitch and the lands then do.
+        // preset's key or one of its declared aliases, whole, or leads one,
+        // ending where a part of it ends: `SOT-23` names `SOT-23` and the
+        // family's `SOT-23-5` and `SOT-23-6`, never by a guessed suffix. A
+        // code that names no preset that fits decides nothing: the
+        // terminals, the pitch and the lands then do.
         let asked = ask.package.map(code_names);
         let named = |candidate: &Candidate| {
             asked.as_ref().is_some_and(|asked| {
-                asked
-                    .iter()
-                    .any(|a| plain(&candidate.name) == *a || candidate.names.iter().any(|n| n == a))
+                asked.iter().any(|a| {
+                    candidate.spelled.iter().any(|n| {
+                        n == a || (n.starts_with(a.as_str()) && n[a.len()..].starts_with('-'))
+                    })
+                })
             })
         };
         // First what the geometry says of each preset; then the code, which
@@ -855,6 +892,10 @@ impl Presets {
                 why,
             ));
         }
+        // Without a terminal count the geometry has not told a family's
+        // variants apart, and a family name one of them declares ("SOT-23"
+        // on the 3-lead preset, also the 5- and 6-lead parts' family) would
+        // pick it silently: then the name decides nothing.
         let code_decides = candidates
             .iter()
             .zip(&out)
@@ -2405,9 +2446,9 @@ mod code_name_tests {
     #[test]
     fn a_code_stands_for_its_printed_parts_and_nothing_made_up() {
         let names = code_names("SOT-23 (DBV)");
-        assert_eq!(names, ["DBV", "SOT23", "SOT23DBV"]);
+        assert_eq!(names, ["DBV", "SOT-23", "SOT-23-DBV"]);
         // No pin-count suffix is run on; short names are left out.
-        assert_eq!(code_names("SOT-23-5"), ["SOT235"]);
+        assert_eq!(code_names("SOT-23-5"), ["SOT-23-5"]);
         assert!(code_names("(A)").is_empty());
     }
 }
