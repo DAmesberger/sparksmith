@@ -66,9 +66,12 @@ pub fn nm(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// A parameter that counts rather than measures: shown as it is.
-fn counted(name: &str) -> bool {
-    name.ends_with("count") || name.ends_with("pins") || name.ends_with("rows")
+/// A parameter that is not a length (a count): shown and taken as it is.
+/// The generator's description declares which parameters are lengths
+/// (`ParamType::Length`, read into the state's `lengths` when the
+/// generator is described); a name says nothing.
+fn counted(state: &State, name: &str) -> bool {
+    !state.lengths.iter().any(|length| length == name)
 }
 
 #[derive(Serialize)]
@@ -111,12 +114,12 @@ fn data(state: &State) -> String {
             .iter()
             .map(|(name, value)| Row {
                 param: name,
-                value: if counted(name) {
+                value: if counted(state, name) {
                     value.to_string()
                 } else {
                     mm(*value)
                 },
-                unit: if counted(name) { "" } else { "mm" },
+                unit: if counted(state, name) { "" } else { "mm" },
                 state: if refused { "check" } else { "ok" },
             })
             .collect(),
@@ -213,7 +216,7 @@ pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         _ => {
             let changed: Changed = decode!(state, values, "the person's answer");
             for cell in changed.cells.iter().filter(|c| c.column == "value") {
-                let value = if counted(&cell.row) {
+                let value = if counted(state, &cell.row) {
                     cell.value.0.trim().parse().ok()
                 } else {
                     nm(&cell.value.0)

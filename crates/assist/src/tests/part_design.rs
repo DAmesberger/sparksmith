@@ -2464,6 +2464,74 @@ fn an_answer_cut_off_at_the_output_limit_is_told_so_on_the_next_attempt() -> Fal
     Ok(())
 }
 
+/// Audit finding 5: the values item told counts from lengths by the
+/// parameter's name (…count, …pins, …rows), so `leads_s`, a count, was
+/// shown in mm and a typed 3 became 3 mm. The generator declares each
+/// parameter's type: a count is shown and taken as it is.
+#[test]
+fn a_count_whose_name_says_nothing_is_shown_and_taken_as_a_count() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let with_leads = |id: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {"leads_s": 3, "leads_n": 3, "lead_thickness": "0.3 mm",
+                    "body_width": "1.6 mm", "span": "2.8 mm", "foot_length": "0.45 mm"},
+                "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+        )
+    };
+    let person = Chooser {
+        picks: vec![("package/values", "edit")],
+        acts: vec!["values", "make"],
+        values: vec![json!({"cells": [
+            {"part": "values", "row": "leads_s", "column": "value", "value": "3"},
+            {"part": "values", "row": "lead_thickness", "column": "value", "value": "0.1"}]})],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            with_leads("a3"),
+            with_leads("a4"),
+            with_leads("a5"),
+        ],
+        &mut session,
+    )?;
+    let first = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "values")
+        .map(|(_, data)| data.clone())
+        .ok_or_else(|| format!("no values item\n{}", ran.record))?;
+    let row = |param: &str| {
+        first["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["param"] == param))
+            .map(|r| (r["value"].clone(), r["unit"].clone()))
+    };
+    assert_eq!(row("leads_s"), Some((json!("3"), json!(""))), "{first}");
+    assert_eq!(
+        row("lead_thickness"),
+        Some((json!("0.3"), json!("mm"))),
+        "{first}"
+    );
+    // Made with three leads, not 3 mm of them.
+    assert!(ran.record.contains(r#"\"leads_s\":3,"#), "{}", ran.record);
+    assert!(
+        !ran.record.contains(r#"\"leads_s\":3000000"#),
+        "{}",
+        ran.record
+    );
+    Ok(())
+}
+
 /// The decision of the first card the run asked the person about with id
 /// `id`, as its record has it.
 fn decided(ran: &Ran, id: &str) -> Fallible<Value> {
