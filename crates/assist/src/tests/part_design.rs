@@ -2936,3 +2936,167 @@ mod rules;
 
 #[path = "part_design_devmodes.rs"]
 mod devmodes;
+
+/// EXL-144, made up at the scale of a large MCU: 144 IO pins in an
+/// LQFP-144, each with the EXQ-48's seven long-named functions.
+fn exl_row(n: u32) -> Value {
+    let mut row = exq_row(n.min(48));
+    let k = n - 1;
+    row["number"] = json!(n.to_string());
+    row["name"] = json!(format!("IO{k}"));
+    if let Some(functions) = row["functions"].as_array_mut() {
+        for (at, function) in functions.iter_mut().enumerate() {
+            function["label"] = json!(format!("F{at}_PIN{k}_WITH_A_LONG_FUNCTION_NAME"));
+        }
+    }
+    row
+}
+
+/// The rows `A to B` a request of the later stages asks for, by its text.
+fn later_rows(body: &Value) -> Option<(u32, u32)> {
+    let text = body["messages"].to_string();
+    let at = text.rfind("rows ")?;
+    let rest = &text[at + 5..];
+    let (from, rest) = rest.split_once(" to ")?;
+    let to = rest.split_whitespace().next()?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+/// The state must not grow with the pin count. EXL-144's function labels
+/// alone are past the step's 24 KiB, so a stage that kept each pin's
+/// labels (as the defaults and the device modes did) could not run on it.
+/// Every stage now reads the pins of the chunk of rows it is on from the
+/// working pinout (`assist.pinout_rows`) and keeps only those: the run goes
+/// through the pins, their defaults, the device modes and the rules to the
+/// marking and its end, every stage reported.
+#[test]
+fn a_part_whose_pins_pass_the_state_bound_goes_through_every_stage() -> Fallible {
+    let labels: usize = (1..=144)
+        .map(|n| {
+            exl_row(n)["functions"].as_array().map_or(0, |fs| {
+                fs.iter().map(|f| f["label"].to_string().len()).sum()
+            })
+        })
+        .sum();
+    assert!(
+        labels > sparksmith_generator_abi::step::limits::STATE_BYTES,
+        "the fixture's labels ({labels} bytes) must pass the state bound"
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exl144.pdf");
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=144 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &table,
+            &format!(
+                "PACKAGE OUTLINE LQFP-144 144 LEADS 0.5 MM PITCH BODY 20 MM BY 20 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION EXL-144PGEQ LQFP-144 TRAY {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let replies = vec![
+        says(
+            "a1",
+            "find-pages",
+            json!({"document": "exl144.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+        ),
+        package_shape("a2", "LQFP-144", 144, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 144, "pitch": {"value": 0.5}}}),
+        ),
+        // Marks the run as scripting its own later stages.
+        says("unused", "pin-table", json!({})),
+        says("unused", "pin-defaults", json!({})),
+        says("unused", "device-modes", json!({})),
+        says("unused", "pin-rules", json!({})),
+        says("unused", "marking-page", json!({})),
+    ];
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        n += 1;
+        let id = format!("r{n}");
+        if let Some((from, to)) = rows_asked(body) {
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": (from..=to).map(exl_row).collect::<Vec<_>>(), "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            // No page of this datasheet shows the marking.
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXL-144PGEQ",
+        replies,
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    let stages: Vec<(String, String)> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["stage"].as_str().unwrap_or_default().to_owned(),
+                s["status"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for stage in ["defaults", "modes", "rules", "marking"] {
+        assert!(
+            stages
+                .iter()
+                .any(|(s, status)| s == stage && status != "failed"),
+            "{stage}: {stages:?}\n{}",
+            ran.record
+        );
+    }
+    // Each later stage went through the pin table a chunk of rows at a
+    // time, each chunk's pins within the state's share for them, to the
+    // last row.
+    for sent in [&ran.modes_sent, &ran.devices_sent, &ran.rules_sent] {
+        assert!(sent.len() >= 4, "{}", ran.record);
+        assert!(
+            sent.iter()
+                .any(|s| s.contains("rows 1 to ") && !s.contains("rows 1 to 144 ")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|s| s.contains(" to 144 of the pin table")),
+            "{sent:?}"
+        );
+    }
+    Ok(())
+}
