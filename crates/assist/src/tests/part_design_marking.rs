@@ -509,3 +509,77 @@ fn a_page_without_a_marking_heading_or_table_is_not_the_marking_page() -> Fallib
     );
     Ok(())
 }
+
+/// The TI shape: no page is headed by the marking; the ordering page's
+/// table has a "Part marking" column. The rule takes that page, with no
+/// model request to find it, and the lines read off it pass P5's check
+/// that the page names the marking.
+#[test]
+fn a_part_marking_column_on_the_ordering_page_is_the_marking_page_by_rule() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            // The column comes after the outline's first lines, as on
+            // TI's ordering addendum: no heading names the marking.
+            &format!(
+                "PACKAGE OPTION ADDENDUM PACKAGING INFORMATION {} ORDERABLE PART NUMBER STATUS PACKAGE PINS PART MARKING EXR-6DBVR ACTIVE SOT-23-6 6 1H8F",
+                "MATERIAL TYPE PACKAGE QTY CARRIER ROHS LEAD FINISH MSL RATING ".repeat(8)
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let ran = run_as(
+        &bundle()?,
+        Chooser::default(),
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("a4"),
+            says(
+                "m1",
+                "marking",
+                json!({"lines": [{"parts": [{"text": "1H8F", "kind": "text"}]}]}),
+            ),
+        ],
+        &mut session,
+    )?;
+    // One model request for the marking: its lines, read off the ordering
+    // page; none to find the page.
+    assert_eq!(ran.marking_sent.len(), 1, "{:?}", ran.marking_sent);
+    assert!(ran.marking_sent[0].contains("Give the marking of"));
+    assert!(ran.marking_sent[0].contains("PART MARKING"));
+    let marking = ran
+        .outcome
+        .ledger
+        .get("marking/text")
+        .ok_or("no marking decision")?;
+    assert_eq!(marking.status, Status::Settled, "{}", ran.record);
+    let answer = marking.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.value, "1H8F");
+    assert!(
+        answer.why.contains("rule:ordering-marking"),
+        "{}",
+        answer.why
+    );
+    assert!(
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "on-cited-page" && v.ok)
+    );
+    Ok(())
+}

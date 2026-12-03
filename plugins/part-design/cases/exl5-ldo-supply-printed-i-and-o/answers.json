@@ -141,13 +141,6 @@
     }
   },
   {
-    "step": "marking-page",
-    "result": {
-      "document": "exl5.pdf",
-      "page": 3
-    }
-  },
-  {
     "step": "marking",
     "result": {
       "lines": [

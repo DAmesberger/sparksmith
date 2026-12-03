@@ -1022,56 +1022,56 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // A regulator's supply printed I and output printed O: the
             // first pin table is accepted as it is (one pin-table request);
             // the two more are the vote on GND, printed with no type.
-            "exl5-ldo-supply-printed-i-and-o: partial generator requests=11 right=false missing=[] \
+            "exl5-ldo-supply-printed-i-and-o: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exm6-gpio-split-in-two: partial generator requests=10 right=false missing=[] \
+            "exm6-gpio-split-in-two: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 2/0/0/0",
-            "exm6-io-mux-spi-read-as-inputs: partial generator requests=10 right=false missing=[] \
+            "exm6-io-mux-spi-read-as-inputs: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Two function tables: the LP IO MUX's I1/O/T catches LP I2C
             // read as inputs.
-            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=10 right=false missing=[] \
+            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 3/0/0/0",
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
-            "exr6-body-width-read-as-pitch: partial generator requests=9 right=false missing=[] \
+            "exr6-body-width-read-as-pitch: partial generator requests=8 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
             // The drawing's text has lost its dimension labels: the model
             // gives the printed ranges, and the plugin their middles.
-            "exr6-drawing-labels-lost: partial generator requests=9 right=false missing=[] \
+            "exr6-drawing-labels-lost: partial generator requests=8 right=false missing=[] \
              | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-drawing-without-text: partial generator requests=8 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=9 right=false missing=[] \
+            "exr6-generator: partial generator requests=8 right=false missing=[] \
              | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
-            "exr6-pitch-not-printed: partial generator requests=10 right=false missing=[] \
+            "exr6-pitch-not-printed: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // The 24 November mistakes, made up: each first pin table is
             // refused for what is wrong with it (below), the second is right.
-            "exr6-row-off-page: partial generator requests=10 right=false missing=[] \
+            "exr6-row-off-page: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.table 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=9 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=8 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            "exs6-role-capacity-pad-count: partial generator requests=10 right=false missing=[] \
+            "exs6-role-capacity-pad-count: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-spi-read-as-inputs: partial generator requests=10 right=false missing=[] \
+            "exs6-spi-read-as-inputs: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-two-pins-one-role: partial generator requests=10 right=false missing=[] \
+            "exs6-two-pins-one-role: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Found at step 0: made, with no model request.
@@ -1120,9 +1120,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // for each made-up case, whose first table is refused; one each for the
     // pins' defaults (P3), the device modes (P3b, none stated) and the pin
     // rules (P4, none stated) in each of the fourteen cases whose pins are
-    // applied; and two for its marking: the page, which no heading names,
-    // and the lines (one, the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 137);
+    // applied; and one for its marking, the lines: the page is the
+    // ordering page by rule, as it prints a marking (one, to find the page,
+    // where the datasheet shows no marking).
+    assert_eq!(backend.wire.posts.len(), 124);
     Ok(())
 }
 

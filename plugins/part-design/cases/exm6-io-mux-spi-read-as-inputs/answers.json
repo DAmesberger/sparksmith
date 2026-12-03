@@ -248,13 +248,6 @@
     }
   },
   {
-    "step": "marking-page",
-    "result": {
-      "document": "exr6.pdf",
-      "page": 3
-    }
-  },
-  {
     "step": "marking",
     "result": {
       "lines": [
