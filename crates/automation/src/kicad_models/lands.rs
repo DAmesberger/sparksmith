@@ -63,7 +63,7 @@ impl Key {
 }
 
 /// A two-terminal part's polarity: positive (`+`, anode) or negative.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Polarity {
     Positive,
     Negative,

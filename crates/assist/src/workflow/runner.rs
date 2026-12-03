@@ -972,6 +972,7 @@ impl Runner<'_, '_> {
             first_estimate: estimate,
             document_tokens: 0,
             max_requests,
+            retry_refused_answer: 0,
         };
         let mut events = |event: Event| person.model_event(&event);
         let (stop, finished) = run::converse(

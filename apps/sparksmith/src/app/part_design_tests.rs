@@ -459,17 +459,24 @@ fn the_pins_items_table_is_in_view_when_the_item_starts_to_wait() -> Fallible {
 }
 
 /// After the pins, the run goes on to the marking and the publish: each
-/// card that waits is taken as recommended (Choose), until the run ends.
+/// card that waits is taken as recommended (Choose), until the run ends. What the app asks
+/// before a call (creating the person's library, writing to it) the person
+/// allows once.
 fn to_the_end(ax: &mut Ax) -> Fallible {
     for _ in 0..40 {
         wait(ax, "the run's end or a card", |ax| {
             (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
                 || ax.has(Role::Button, "Choose")
+                || ax.has(Role::Button, "Allow once")
         })?;
         if ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live) {
             return Ok(());
         }
-        ax.chat_button("Choose")?;
+        if ax.has(Role::Button, "Allow once") {
+            ax.chat_button("Allow once")?;
+        } else {
+            ax.chat_button("Choose")?;
+        }
         ax.settle();
     }
     Err(format!("the run did not end: {}", ax.dump()).into())
@@ -652,16 +659,22 @@ fn m2_started() -> Fallible<Ax> {
 fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
     let mut ax = m2_started()?;
     let mut answered = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..16 {
         wait(&mut ax, "the run's end or a card", |ax| {
             (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
                 || ax.has(Role::Button, "Choose")
                 || ax.has(Role::Button, "Write the accepted rules")
+                || ax.has(Role::Button, "Allow once")
         })?;
         if ax.app.assistant.run.is_none() && block(&ax).is_some_and(|b| !b.live) {
             break;
         }
-        if ax.has(Role::Button, "Write the accepted rules") {
+        if ax.has(Role::Button, "Allow once") {
+            // Creating the person's library and writing to it: allowed
+            // once, as the person does.
+            ax.chat_button("Allow once")?;
+            answered.push("allow");
+        } else if ax.has(Role::Button, "Write the accepted rules") {
             // The rules item: the stated exclusion kept with its page, the
             // rule no page states waiting for the person.
             ax.settle();
@@ -748,6 +761,25 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
             done("publish")
         ],
         "{result}"
+    );
+    // The person had no library folder: their yes on the folder card (and
+    // Allow once) created their own library, and the part is in it.
+    assert!(answered.contains(&"allow"), "{answered:?}");
+    let mine = ax.dir.path().join("data").join("My library");
+    assert!(
+        std::fs::read_dir(mine.join("lineages"))?.count() > 0,
+        "nothing in {}",
+        mine.display()
+    );
+    assert!(
+        ax.app
+            .sources
+            .mirrored()
+            .1
+            .sources
+            .iter()
+            .any(|s| s.path.ends_with("My library") && s.writable),
+        "the library browser lists it"
     );
     // The ledger: the defaults the table prints; both rules settled, the
     // unstated one the person's.

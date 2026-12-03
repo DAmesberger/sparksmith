@@ -38,6 +38,7 @@
 extern crate alloc;
 
 mod devmodes;
+mod lengths;
 mod marking;
 mod modes;
 mod pins;
@@ -341,6 +342,20 @@ pub struct State {
     /// off the drawing.
     pub described: String,
     pub values: String,
+    /// The handle of the drawing's and the land pattern's text: what the
+    /// values are read off.
+    #[serde(default)]
+    pub values_text: String,
+    /// The generator's parameters a drawing states, one line each with the
+    /// preset's value, for the values request; and which are lengths.
+    #[serde(default)]
+    pub param_list: String,
+    #[serde(default)]
+    pub lengths: Vec<String>,
+    /// The model's values in the generator's units, converted by the
+    /// plugin from what it read as printed.
+    #[serde(default)]
+    pub read_params: BTreeMap<String, lengths::Param>,
     /// The made part's root and its footprint, as the generator reported
     /// them; 0 until it is made.
     pub root_id: u64,
@@ -558,6 +573,71 @@ fn open(state: &mut State, what: &str, sheet: u32) -> Open {
 
 /// The pages of the drawing and the ordering table, as the document-text
 /// entry reads them (`31, 40`).
+/// What the values request is given of the generator: its parameters'
+/// keys, labels and types, and the preset's values (shipped or embedded).
+const DESCRIBED: [&str; 8] = [
+    "/shipped/0/description/params/*/key",
+    "/shipped/0/description/params/*/label",
+    "/shipped/0/description/params/*/type",
+    "/shipped/0/description/presets/*/params",
+    "/embedded/0/description/params/*/key",
+    "/embedded/0/description/params/*/label",
+    "/embedded/0/description/params/*/type",
+    "/embedded/0/description/presets/*/params",
+];
+
+/// The generator's parameters a drawing states, listed for the values
+/// request, and which are lengths: from the view of [`DESCRIBED`].
+fn described(view: &str) -> (String, Vec<String>) {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct View {
+        #[serde(rename = "/shipped/0/description/params/*/key", default)]
+        keys: Vec<String>,
+        #[serde(rename = "/shipped/0/description/params/*/label", default)]
+        labels: Vec<String>,
+        #[serde(rename = "/shipped/0/description/params/*/type", default)]
+        kinds: Vec<lengths::Kind>,
+        #[serde(rename = "/shipped/0/description/presets/*/params", default)]
+        presets: Vec<BTreeMap<String, lengths::Shown>>,
+        #[serde(rename = "/embedded/0/description/params/*/key", default)]
+        embedded_keys: Vec<String>,
+        #[serde(rename = "/embedded/0/description/params/*/label", default)]
+        embedded_labels: Vec<String>,
+        #[serde(rename = "/embedded/0/description/params/*/type", default)]
+        embedded_kinds: Vec<lengths::Kind>,
+        #[serde(rename = "/embedded/0/description/presets/*/params", default)]
+        embedded_presets: Vec<BTreeMap<String, lengths::Shown>>,
+    }
+    let view: View = codec::read(view.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let (keys, labels, kinds, presets) = if view.keys.is_empty() {
+        (
+            view.embedded_keys,
+            view.embedded_labels,
+            view.embedded_kinds,
+            view.embedded_presets,
+        )
+    } else {
+        (view.keys, view.labels, view.kinds, view.presets)
+    };
+    // The preset asked for is the one with its values.
+    let preset = presets.into_iter().next().unwrap_or_default();
+    lengths::listed(&keys, &labels, &kinds, &preset)
+}
+
+/// The drawing's and the land pattern's pages, as `assist.document_text`
+/// takes them.
+fn drawing_pages(pages: &Pages) -> String {
+    let mut list: Vec<u32> = [pages.drawing, pages.land_pattern]
+        .into_iter()
+        .filter(|page| *page > 0)
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    let list: Vec<String> = list.iter().map(u32::to_string).collect();
+    list.join(", ")
+}
+
 fn pages_to_read(pages: &Pages) -> String {
     let mut list: Vec<u32> = [pages.drawing, pages.ordering, pages.land_pattern]
         .into_iter()
@@ -713,6 +793,16 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     ("preset", state.preset.clone()),
                 ])
             },
+            &DESCRIBED,
+        ),
+        // The drawing's and the land pattern's pages only: the values are
+        // read off them, not the ordering table.
+        "values-pages" => call(
+            "assist.document_text",
+            text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", drawing_pages(&state.pages)),
+            ]),
             &[],
         ),
         "values" => Request::Model {
@@ -723,10 +813,15 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ("code", state.code.clone()),
                 ("generator", state.generator.clone()),
                 ("note", state.note.clone()),
+                ("params", state.param_list.clone()),
                 ("part", state.part.clone()),
                 ("preset", state.preset.clone()),
             ]),
-            context: vec![state.text.clone(), state.described.clone()],
+            context: vec![if state.values_text.is_empty() {
+                state.text.clone()
+            } else {
+                state.values_text.clone()
+            }],
             schema: "package-values".into(),
             tools: Vec::new(),
             samples: 1,
@@ -1395,6 +1490,7 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     // What the page says of the stated lengths: a page without text
     // leaves them unverified, which is not the same as wrong.
     let (printed, on_page) = match state.on_page.as_str() {
+        _ if state.values.is_empty() => (false, "no values were read off the page".into()),
         "found" => (true, String::new()),
         "none" | "" => (true, "the answer states no length".into()),
         "missing" => (false, state.not_printed.join("; ")),
@@ -1418,13 +1514,16 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
             },
             if !state.person_params.is_empty() {
                 pins::cut(format!(
-                    "The person gave the values after the generator refused those read off the drawing: {}",
+                    "The person gave the values. {} {}",
+                    values_trouble(state),
                     state.note
                 ))
             } else if state.preset_only {
                 pins::cut(format!(
-                    "The person chose the preset {}'s own values after the generator refused those read off the drawing: {}",
-                    state.preset, state.note
+                    "The person chose the preset {}'s own values. {} {}",
+                    state.preset,
+                    values_trouble(state),
+                    state.note
                 ))
             } else {
                 format!(
@@ -1711,6 +1810,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 preset: String::new(),
                 described: String::new(),
                 values: String::new(),
+                values_text: String::new(),
+                param_list: String::new(),
+                lengths: Vec::new(),
+                read_params: BTreeMap::new(),
                 root_id: 0,
                 root_revision: 0,
                 footprint_id: 0,
@@ -2199,25 +2302,49 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 // unverified, with the engine's words.
                 ("lands", Some(refusal)) => made(&mut state, "unchecked", false, &refusal.message),
                 ("params", refusal) => {
-                    // The generator makes a part once per set of parameters:
-                    // when only what the land pattern states has changed,
-                    // the made lands are compared again.
-                    state.asked_params = match refusal {
-                        None if !cut => codec::hex(&codec::sha256(view.as_bytes())),
-                        _ => String::new(),
+                    // The values as printed, in the generator's units: the
+                    // plugin converts each length and takes each range's
+                    // middle. What does not read goes back to the model.
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct View {
+                        #[serde(rename = "/params", default)]
+                        params: BTreeMap<String, lengths::Given>,
+                    }
+                    let given: View = match refusal {
+                        None if !cut => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        _ => View::default(),
                     };
-                    ask(&mut state, "stated", Phase::Checking)
+                    match lengths::convert(&given.params, &state.lengths) {
+                        Err(why) => {
+                            state.values_by_generator = false;
+                            values_refused(&mut state, why)
+                        }
+                        Ok(params) => {
+                            // The generator makes a part once per set of
+                            // parameters: when only what the land pattern
+                            // states has changed, the made lands are
+                            // compared again.
+                            state.asked_params = match refusal {
+                                None if !cut => codec::hex(&codec::sha256(
+                                    json(&lengths::Bare(&params)).as_bytes(),
+                                )),
+                                _ => String::new(),
+                            };
+                            state.read_params = params;
+                            ask(&mut state, "stated", Phase::Checking)
+                        }
+                    }
                 }
                 ("stated", refusal) => {
                     // Which lengths the answer states: each is held to
                     // the page it was read off, a group of calls at once.
                     use sparksmith_generator_sdk::step::serde::de::IgnoredAny;
-                    #[derive(Default, Deserialize)]
-                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-                    struct One {
-                        #[serde(default)]
-                        value: Option<IgnoredAny>,
-                    }
+                    let one =
+                        |one: &Option<lengths::One>| one.as_ref().is_some_and(|one| one.value);
+                    let bare =
+                        |one: &Option<lengths::One>| one.as_ref().is_some_and(|one| one.bare);
+                    type One = lengths::One;
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Size {
@@ -2256,8 +2383,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             (size.width.is_some(), size.length.is_some())
                         })
                     };
-                    let one =
-                        |one: &Option<One>| one.as_ref().is_some_and(|one| one.value.is_some());
+                    // `stated` in its shape, or back to the model with what
+                    // to change: a bare number where {"value": …} is asked
+                    // for is never compared silently.
+                    let shapeless = bare(&stated.pitch) || bare(&stated.row_span);
                     let (pad, exposed) = (size(&stated.pad), size(&stated.exposed_pad));
                     // In the order of [`STATED`].
                     let given = [
@@ -2274,6 +2403,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     state.printed.clear();
                     state.phase = Phase::Checking;
                     let mut requests = Vec::new();
+                    if shapeless {
+                        state.values_by_generator = false;
+                        let requests = values_refused(
+                            &mut state,
+                            "In `stated`, give pitch and row_span each as an object with the number under value, such as \"pitch\": {\"value\": 0.95}, not as a bare number.".into(),
+                        );
+                        return Ok((state, requests));
+                    }
                     for (at, given) in given.iter().enumerate() {
                         if *given {
                             let entry = open(&mut state, "printed", u32::try_from(at).unwrap_or(0));
@@ -2317,7 +2454,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             // The drawing's page counts too where the land
                             // pattern has a page of its own.
                             let other = on.elsewhere.contains(&state.pages.drawing);
-                            if on.found || other {
+                            // A drawing prints its numbers bare, under a note
+                            // that its dimensions are in millimetres: the
+                            // number printed on the page, without its unit
+                            // beside it, counts as printed.
+                            let bare = !on.around.is_empty();
+                            if on.found || other || bare {
                                 if let Some(words) = on.around.first() {
                                     let mut words = words.clone();
                                     if words.len() > MAX_QUOTE {
@@ -2545,6 +2687,18 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("describe", None) => {
                     state.described = handle;
+                    let (list, lengths) = described(&view);
+                    state.param_list = list;
+                    state.lengths = lengths;
+                    ask(&mut state, "values-pages", Phase::Describing)
+                }
+                ("values-pages", refusal) => {
+                    // Without them, the pages the package was read off.
+                    state.values_text = if refusal.is_none() {
+                        handle
+                    } else {
+                        String::new()
+                    };
                     state.attempt = 1;
                     state.note.clear();
                     ask(&mut state, "values", Phase::Values)
@@ -2589,7 +2743,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         Some(footprint) => {
                             state.footprint_id = footprint.id;
                             state.footprint_revision = footprint.revision;
-                            ask(&mut state, "lands", Phase::Comparing)
+                            if state.values.is_empty() {
+                                // The preset's or the person's values: no
+                                // answer states what the land pattern
+                                // says, so there is nothing to hold the
+                                // lands to.
+                                made(
+                                    &mut state,
+                                    "unchecked",
+                                    false,
+                                    "no values were read off the land pattern to hold the lands to",
+                                )
+                            } else {
+                                ask(&mut state, "lands", Phase::Comparing)
+                            }
                         }
                         None => made(
                             &mut state,
@@ -3070,15 +3237,8 @@ export_plugin!(PartDesign);
 /// the person's, or none (the preset's own). A dry run only checks them
 /// against the generator's rules.
 fn make_call(state: &State, id: u32, dry_run: bool) -> Request {
-    // The values stay with the host: the call names them by their
-    // handle.
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Held<'a> {
-        #[serde(rename = "$ref")]
-        handle: &'a str,
-        at: &'a str,
-    }
+    // The values in the generator's units, as the plugin converted them
+    // from what the model read as printed.
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Made<'a> {
@@ -3087,13 +3247,12 @@ fn make_call(state: &State, id: u32, dry_run: bool) -> Request {
         revision: u64,
     }
     /// The values read off the drawing; the person's; or none: the
-    /// preset's own, which the person chose after the generator
-    /// refused them.
+    /// preset's own, which the person chose.
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     #[serde(untagged)]
     enum Params<'a> {
-        Held(Held<'a>),
+        Read(lengths::Bare<'a>),
         Person(&'a BTreeMap<String, i64>),
         Preset {},
     }
@@ -3122,10 +3281,7 @@ fn make_call(state: &State, id: u32, dry_run: bool) -> Request {
             } else if state.preset_only {
                 Params::Preset {}
             } else {
-                Params::Held(Held {
-                    handle: &state.values,
-                    at: "/params",
-                })
+                Params::Read(lengths::Bare(&state.read_params))
             },
             preset: (!state.preset.is_empty()).then_some(state.preset.as_str()),
             replaces: (state.root_id > 0).then_some(Made {

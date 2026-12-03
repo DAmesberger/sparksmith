@@ -62,6 +62,7 @@ fn child(sheet: &str, params: serde_json::Value, pin4: serde_json::Value) -> Vec
             ], "peripherals": []}),
         ),
         answer("pin-defaults", json!({"defaults": []})),
+        answer("device-modes", json!({"modes": []})),
         answer("pin-rules", json!({"rules": []})),
         answer("marking-page", json!({"page": 0})),
     ]
@@ -80,7 +81,7 @@ fn script() -> Vec<ModelReply> {
     ];
     replies.extend(child(
         "exw6.pdf",
-        json!({"span": 3_300_000}),
+        json!({"span": "3.3 mm"}),
         json!({"number": "4", "name": "SW", "type": "O",
             "functions": [{"label": "SW", "direction": "output"}]}),
     ));
