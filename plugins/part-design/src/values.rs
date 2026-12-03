@@ -5,13 +5,11 @@
 //! `library.generate_part`), and its words come back into the same item;
 //! Make makes the package with the person's values.
 use crate::{Phase, Request, State, ask, json, stated_page};
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
-use sparksmith_generator_sdk::step::wire::{Evidence, Source, Waits, limits};
+use sparksmith_generator_sdk::step::wire::{Evidence, Source, Waits};
 
 /// The layout of the values item (`data/items/values.json`).
 pub const VALUES_LAYOUT: &str = "values";
@@ -68,9 +66,12 @@ pub fn nm(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// A parameter that counts rather than measures: shown as it is.
-fn counted(name: &str) -> bool {
-    name.ends_with("count") || name.ends_with("pins") || name.ends_with("rows")
+/// A parameter that is not a length (a count): shown and taken as it is.
+/// The generator's description declares which parameters are lengths
+/// (`ParamType::Length`, read into the state's `lengths` when the
+/// generator is described); a name says nothing.
+fn counted(state: &State, name: &str) -> bool {
+    !state.lengths.iter().any(|length| length == name)
 }
 
 #[derive(Serialize)]
@@ -113,12 +114,12 @@ fn data(state: &State) -> String {
             .iter()
             .map(|(name, value)| Row {
                 param: name,
-                value: if counted(name) {
+                value: if counted(state, name) {
                     value.to_string()
                 } else {
                     mm(*value)
                 },
-                unit: if counted(name) { "" } else { "mm" },
+                unit: if counted(state, name) { "" } else { "mm" },
                 state: if refused { "check" } else { "ok" },
             })
             .collect(),
@@ -144,17 +145,10 @@ pub fn item(state: &State, id: u32) -> Request {
 }
 
 /// The model's last values, read from its answer: shown to the person.
-pub fn read(state: &mut State, view: &str) -> Vec<Request> {
-    #[derive(Default, Deserialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Params {
-        #[serde(rename = "/params", default)]
-        params: BTreeMap<String, i64>,
-    }
-    let read: Params = codec::read(view.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
-    // The values the plugin converted from the model's, in nanometres;
-    // else whatever whole numbers the answer holds.
-    let converted: BTreeMap<String, i64> = state
+pub fn read(state: &mut State) -> Vec<Request> {
+    // The values the plugin converted from the model's, lengths in
+    // nanometres, counts as they are.
+    state.person_params = state
         .read_params
         .iter()
         .filter_map(|(key, value)| match value {
@@ -162,11 +156,6 @@ pub fn read(state: &mut State, view: &str) -> Vec<Request> {
             _ => None,
         })
         .collect();
-    state.person_params = if converted.is_empty() {
-        read.params
-    } else {
-        converted
-    };
     // The refusal that brought the person here, beside the values.
     state.values_check = state.note.clone();
     let requests = ask(state, "values-edit", Phase::Asking);
@@ -225,10 +214,9 @@ pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         MAKE => ask(state, "make", Phase::Making),
         LEAVE => crate::unmade(state),
         _ => {
-            let changed: Changed =
-                codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+            let changed: Changed = decode!(state, values, "the person's answer");
             for cell in changed.cells.iter().filter(|c| c.column == "value") {
-                let value = if counted(&cell.row) {
+                let value = if counted(state, &cell.row) {
                     cell.value.0.trim().parse().ok()
                 } else {
                     nm(&cell.value.0)
