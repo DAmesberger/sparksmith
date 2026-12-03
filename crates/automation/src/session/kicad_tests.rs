@@ -459,9 +459,12 @@ fn the_model_tests_boards_build_through_the_entries_as_imported() -> Fallible {
 }
 
 /// The live demo's input (TLV757P): the model gave the package as
-/// "SOT-23 (DBV)" with five terminals on 0.95 mm. The vendor code in
-/// brackets and the family name without its pin-count suffix still name
-/// the SOT-23-5 preset, which is the one that fits.
+/// "SOT-23 (DBV)" with five terminals on 0.95 mm. Its part "SOT-23" names
+/// the 3-lead SOT-23 preset whole, which does not fit five terminals, so
+/// the code decides nothing (audit finding 6: no pin-count suffix is made
+/// up, no part of a name names a preset, and a named preset that does not
+/// fit rules out none of the others); the terminals and the pitch find the
+/// SOT-23-5 preset.
 #[test]
 fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible {
     let mut session = Session::fixture(Engine::default());
@@ -478,6 +481,16 @@ fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible
         .filter_map(|r| r["preset"].as_str())
         .collect();
     assert!(fitting.contains(&"tabbed-sot-23-5"), "{matched}");
+    let sot = rows
+        .iter()
+        .find(|r| r["preset"] == "tabbed-sot-23-5")
+        .ok_or("the SOT-23-5 row")?;
+    assert!(
+        sot["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("decides nothing")),
+        "{sot}"
+    );
     match fitting.as_slice() {
         [one] => assert_eq!(
             matched["chosen"].as_str().map(|c| c.ends_with(one)),
@@ -726,6 +739,48 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
     assert!(
         project.library.component(kept).is_some(),
         "the part published before the build is in the built project"
+    );
+    Ok(())
+}
+
+/// Audit finding 6: a code names a preset only by a name the generator
+/// declares, whole. "SOT-23-5", an alias of the SOT-23-5 preset, names it.
+/// "SOT-23", a part of that alias, does not name it; it names the 3-lead
+/// preset, which five terminals rule out, so it rules no preset out by
+/// name.
+#[test]
+fn a_code_names_a_preset_by_a_declared_name_whole_not_by_a_part_of_one() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let mut row = |package: &str| -> Fallible<serde_json::Value> {
+        let matched = session.execute(Request::MatchGenerators(MatchParams {
+            package: Some(package.into()),
+            terminals: Some(5),
+            pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+            ..MatchParams::default()
+        }))?;
+        Ok(matched["presets"]
+            .as_array()
+            .ok_or("presets")?
+            .iter()
+            .find(|r| r["preset"] == "tabbed-sot-23-5")
+            .cloned()
+            .ok_or("the SOT-23-5 row")?)
+    };
+    let alias = row("SOT-23-5")?;
+    assert_eq!(alias["fits"], true, "{alias}");
+    assert!(
+        alias["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("named SOT-23-5")),
+        "{alias}"
+    );
+    let part = row("SOT-23")?;
+    assert_eq!(part["fits"], true, "{part}");
+    assert!(
+        part["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("decides nothing")),
+        "{part}"
     );
     Ok(())
 }
