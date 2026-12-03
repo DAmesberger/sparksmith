@@ -65,6 +65,12 @@ pub trait Person {
     fn stepped(&mut self, _run: &Run) {}
     /// What the model loop reports (requests, tool calls, text).
     fn model_event(&mut self, _event: &Event) {}
+    /// Child run `n` (the run's `n`th `sub`, from 1) of `bundle` starts;
+    /// its items and decisions reach [`Person::show`] and [`Person::wait`]
+    /// under ids from `n * 2^20`.
+    fn child_started(&mut self, _n: u32, _bundle: &Bundle) {}
+    /// Child run `n` took a step: its record so far, its own ids.
+    fn child_stepped(&mut self, _n: u32, _run: &Run) {}
 }
 
 /// A plugin run to start, or to go on with.
@@ -404,6 +410,9 @@ impl AppHost<'_> {
                     first_estimate: estimate,
                     document_tokens: 0,
                     max_requests,
+                    // Without tools a step has one request; a refused
+                    // answer gets one more, to send it corrected.
+                    retry_refused_answer: u32::from(ask.tools.is_empty()),
                 },
             );
             self.document_facts = std::mem::take(&mut context.facts);
@@ -424,7 +433,20 @@ impl AppHost<'_> {
                         Some(reply) => format!(
                             "The model gave no answer that fits. Its last call was answered: {reply}"
                         ),
-                        None => format!("The model gave no answer that fits ({stop})."),
+                        // Stopped at the output limit: that, not the
+                        // request count it then reached, is the cause.
+                        None => match self.facts.request_log.last() {
+                            Some(last)
+                                if self.tally.requests > before.0
+                                    && last.stop_reason == "cut_off" =>
+                            {
+                                format!(
+                                "The answer was cut off at the output limit ({} tokens) before it called assist.step_result, while still deliberating: decide sooner, and leave out what would need long deliberation.",
+                                last.output_tokens
+                            )
+                            }
+                            _ => format!("The model gave no answer that fits ({stop})."),
+                        },
                     },
                 )),
             }
@@ -729,8 +751,10 @@ impl Host for AppHost<'_> {
             log: None,
             children: &[],
         };
+        self.person.child_started(n, bundle);
         let mut person = ChildPerson {
             inner: &mut *self.person,
+            n,
             offset: n.saturating_mul(CHILD_IDS),
         };
         match go(
@@ -778,12 +802,14 @@ pub const CHILDREN_FOLDER: &str = "children";
 const CHILD_OF: &str = "child of ";
 /// The ids of child `n`'s items and decisions start at `n * CHILD_IDS`, so
 /// they never meet the parent's or another child's.
-const CHILD_IDS: u32 = 1 << 20;
+pub const CHILD_IDS: u32 = 1 << 20;
 
 /// The person as a child run reaches them: its items inside the parent's
 /// block, under ids of their own.
 struct ChildPerson<'a> {
     inner: &'a mut dyn Person,
+    /// Which child it is, from 1, and where its ids start.
+    n: u32,
     offset: u32,
 }
 
@@ -849,6 +875,10 @@ impl Person for ChildPerson<'_> {
 
     fn model_event(&mut self, event: &Event) {
         self.inner.model_event(event);
+    }
+
+    fn stepped(&mut self, run: &Run) {
+        self.inner.child_stepped(self.n, run);
     }
 }
 

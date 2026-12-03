@@ -1366,6 +1366,10 @@ pub struct Session {
     unsaved: Option<sparksmith_io::UnsavedCopy>,
     /// Set while a host lends its engine: who owns the file lifecycle.
     hosting: Option<Hosting>,
+    /// The project this session started (`project.new`, or the host's New
+    /// made for it, [`Session::started_new`]) as it was then: a KiCad build
+    /// may fill it while nothing but its library changed since.
+    started: Option<sparksmith_core::Document>,
     sources: sources::Sources,
     /// Set while [`Session::respond`] runs a request: mutations answer
     /// without building the snapshot.
@@ -1432,6 +1436,7 @@ impl Session {
             disk: None,
             unsaved: None,
             hosting: None,
+            started: None,
             sources,
             compact: false,
             on_page: false,
@@ -1548,6 +1553,26 @@ impl Session {
             );
         }
         Ok(())
+    }
+
+    /// The host started a new project for this session's caller (the
+    /// person answered the host's own New, asked on the caller's behalf):
+    /// `document` is that project as it was made.
+    pub fn started_new(&mut self, document: sparksmith_core::Document) {
+        self.started = Some(document);
+    }
+
+    /// Whether the open project is the one this session started, changed
+    /// in nothing but its library (and the ids its publishes took) since.
+    fn started_untouched(&self) -> bool {
+        let Some(started) = &self.started else {
+            return false;
+        };
+        let now = self.engine.document();
+        let mut project = (*now.project).clone();
+        project.library = started.project.library.clone();
+        project.next_id = started.project.next_id;
+        project == *started.project && now.drafts == started.drafts
     }
 
     fn host_changed(&mut self, change: FileChange) {
@@ -1741,6 +1766,7 @@ impl Session {
                 let board = &sparksmith_io::new_project::shipped()?.board;
                 self.engine
                     .replace_document(Engine::new_on(board, profile)?.to_file())?;
+                self.started = Some(self.engine.document().clone());
                 self.path = None;
                 self.disk = None;
                 self.unsaved = None;
@@ -1750,6 +1776,7 @@ impl Session {
             }
             Request::Open(params) => {
                 self.host_allows(true)?;
+                self.started = None;
                 let path = PathBuf::from(params.path);
                 let (file, identity) = sparksmith_io::open_project(&path)?;
                 // Stage host data before replacing the document: a missing

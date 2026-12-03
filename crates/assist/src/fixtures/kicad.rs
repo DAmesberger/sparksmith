@@ -282,3 +282,34 @@ pub fn kicad_demo(dir: &Path, wide: &[Pad]) -> Result<PathBuf> {
     pdf(&dir.join("sheets/exp2.pdf"), "EXP-2 PADS ONE PAGE NOTE")?;
     Ok(project)
 }
+
+/// The pads of the SOT-23-6 the tabbed generator makes, on `session`, with
+/// a lead span of 3.3 mm instead of its preset's 2.8 mm: lands no shipped
+/// preset fits, which part design makes from a datasheet stating that span.
+pub fn wide_pads(
+    session: &mut sparksmith_automation::Session,
+) -> std::result::Result<Vec<Pad>, String> {
+    let made = session.dispatch(
+        serde_json::json!({"command": "library.generate_part", "params": {
+        "generator": "tabbed", "scope": "component", "preset": "tabbed-sot-23-6",
+        "params": {"span": 3_300_000},
+        "expected_revision": session.engine().revision()}}),
+    );
+    if made["ok"] != true {
+        return Err(format!("the wide part was not made: {made}"));
+    }
+    let library = &session.engine().project().library;
+    let footprint = library
+        .generated
+        .last()
+        .ok_or("the generator made no part")?
+        .refs()
+        .map_err(|e| e.to_string())?
+        .footprint;
+    Ok(library
+        .footprint(footprint)
+        .ok_or("the made part has no footprint")?
+        .definition
+        .pads
+        .clone())
+}

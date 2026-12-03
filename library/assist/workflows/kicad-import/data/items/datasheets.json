@@ -5,5 +5,5 @@
     {"id": "part", "title": "Part", "kind": "text"},
     {"id": "number", "title": "Part number", "kind": "text"},
     {"id": "sheet", "title": "Datasheet", "kind": "text"},
-    {"id": "link", "title": "Link in the file", "kind": "text"}]}],
+    {"id": "link", "title": "Link in the file", "kind": "link"}]}],
  "actions": [{"id": "continue", "title": "Continue", "primary": true}]}

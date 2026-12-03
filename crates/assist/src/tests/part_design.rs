@@ -930,10 +930,6 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         None,
         &AtomicBool::new(false),
     )?;
-    // Every case reaches its end; none is left waiting for a person.
-    for score in &scores {
-        assert_ne!(score.ended, "waiting", "{}", score.case);
-    }
     // Per case: how it ended, its path, its model requests, whether it is
     // right as a whole, and per decision kind judged against a truth
     // right/wrong/person/unverified (every kind also carries its tokens).
@@ -963,6 +959,32 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             )
         })
         .collect();
+    // Every case reaches its end; none is left waiting for a person. The
+    // cases share one queue of answers: a case that takes one more or one
+    // fewer leaves the next waiting, so every case's line is shown.
+    // DEBUG-LABELS-LOST
+    if let Ok(text) = std::fs::read_to_string(
+        out.join("exr6-drawing-labels-lost")
+            .join(crate::engine::RECORD_FILE),
+    ) {
+        for line in text.lines().filter(|l| {
+            l.contains("package-values")
+                || l.contains("library.generate_part")
+                || l.contains("compare_lands")
+                || l.contains("value_on_page")
+        }) {
+            eprintln!("DEBUG {}", &line[..line.len().min(1500)]);
+        }
+    }
+    for score in &scores {
+        assert_ne!(
+            score.ended,
+            "waiting",
+            "{}\n{}",
+            score.case,
+            told.join("\n")
+        );
+    }
     // What a host could carry out at once, per case (review/t1-report.md).
     for score in &scores {
         let text = std::fs::read_to_string(out.join(&score.case).join(crate::engine::RECORD_FILE))?;
@@ -1020,6 +1042,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
+            // The drawing's text has lost its dimension labels: the model
+            // gives the printed ranges, and the plugin their middles.
+            "exr6-drawing-labels-lost: partial generator requests=9 right=false missing=[] \
+             | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-drawing-without-text: partial generator requests=8 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
             "exr6-generator: partial generator requests=9 right=false missing=[] \
@@ -1079,6 +1105,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             "Pin 5 (IO2): its function LP_I2C_SCL is printed as type I1/O/T, which allows bidirectional: it cannot be input.",
         ),
         (
+            "exr6-drawing-labels-lost",
+            r#"\"body_length\":2900000,\"body_width\":1600000"#,
+        ),
+        (
             "exm6-io-mux-spi-read-as-inputs",
             "Pin 3 (IO0): its function SPI2_CK is printed as type I1/O/T, which allows bidirectional: it cannot be input.",
         ),
@@ -1089,10 +1119,10 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
     // One more request a case on the generator path: its pin table; two
     // for each made-up case, whose first table is refused; one each for the
     // pins' defaults (P3), the device modes (P3b, none stated) and the pin
-    // rules (P4, none stated) in each of the thirteen cases whose pins are
+    // rules (P4, none stated) in each of the fourteen cases whose pins are
     // applied; and two for its marking: the page, which no heading names,
     // and the lines (one, the page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 128);
+    assert_eq!(backend.wire.posts.len(), 137);
     Ok(())
 }
 
@@ -1631,6 +1661,35 @@ fn a_supply_pin_printed_i_is_a_power_input() -> Fallible {
     Ok(())
 }
 
+/// A function the table names with a word ("Ground" in a function column,
+/// as the ESP32-S31's table and the 24 November reference have it) is a
+/// right label: no rule refuses a label for its wording, nor for its page,
+/// since a function's name may be printed in a table the run does not
+/// read (the 24 November rows: 42 to 44 right labels a run, such as
+/// TOUCH_CH4, on neither the pin table nor the IO MUX tables). The prompt
+/// and the schema ask for the printed names.
+#[test]
+fn a_label_the_table_prints_as_a_word_is_kept() -> Fallible {
+    let ground = pins_with("p1", |rows| {
+        rows[1] = json!({"number": "2", "name": "GND", "type": "P",
+            "functions": [{"label": "Ground", "direction": "power_input"}]});
+    });
+    let ran = pins_run_on(
+        "EXR-6 PIN TABLE PIN NAME TYPE FUNCTION 1 IN P 2 GND P Ground 3 EN I 4 NC - 5 OUT O 6 FB I",
+        vec![ground],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 1, "{}", ran.record);
+    assert_eq!(result["pins"], "applied", "{result}");
+    assert!(
+        ran.outcome
+            .ledger
+            .get("pin/2/function/Ground/direction")
+            .is_some()
+    );
+    Ok(())
+}
+
 /// The table prints S for FB, a type the map does not know: the rules
 /// leave pin 6 open, and the vote asks for it again.
 const S_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB S";
@@ -1990,9 +2049,9 @@ fn refused_values(id: &str) -> Value {
     says(
         id,
         "package-values",
-        json!({"params": {"body_height": 1_450_000, "body_length": 2_900_000,
-            "body_width": 1_600_000, "foot_length": 450_000, "lead_thickness": 300_000,
-            "pitch": 950_000, "standoff": 100_000},
+        json!({"params": {"body_height": "1.45 mm", "body_length": "2.9 mm",
+            "body_width": "1.6 mm", "foot_length": "0.45 mm", "lead_thickness": "0.3 mm",
+            "pitch": "0.95 mm", "standoff": "0.1 mm"},
             "stated": {"count": 6, "pitch": {"value": 0.95}}}),
     )
 }
@@ -2090,9 +2149,9 @@ fn off_form_values(id: &str) -> Value {
     )
 }
 
-/// The live TLV757P run: the generator refused once, then the model's
-/// answers no longer fit the request. The card says what last went wrong,
-/// the model's answers, and not that the generator refuses.
+/// The live TLV757P runs: the model's answers never fit the request. The
+/// card says what went wrong, the model's answers, and not that the
+/// generator refuses.
 #[test]
 fn values_the_model_never_gives_in_form_are_not_called_the_generators_refusal() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -2103,7 +2162,7 @@ fn values_the_model_never_gives_in_form_are_not_called_the_generators_refusal() 
         vec![
             pages("a1", 2),
             package("a2", "SOT-23-6"),
-            refused_values("a3"),
+            off_form_values("a3"),
             off_form_values("a4"),
             off_form_values("a5"),
         ],
@@ -2123,6 +2182,236 @@ fn values_the_model_never_gives_in_form_are_not_called_the_generators_refusal() 
     assert!(!question.contains("refuses"), "{question}");
     let evidence = &card["candidates"][0]["evidence"][0];
     assert_eq!(evidence["reference"], "package-values", "{card}");
+    // The M2 demo: with the preset's values and no answer read, the lands
+    // were compared against an empty handle ("The handle  is not one this
+    // run holds"). Nothing states the lands, so they stay unchecked, and
+    // the person's answer says what happened.
+    assert!(!ran.record.contains("The handle  is"), "{}", ran.record);
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values")?;
+    let answer = values.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.by, "person");
+    assert!(
+        answer.why.starts_with(
+            "The person chose the preset tabbed-sot-23-6's own values. The model gave no values"
+        ),
+        "{}",
+        answer.why
+    );
+    let lands = answer
+        .verified
+        .iter()
+        .find(|v| v.by == "lands-match-drawing")
+        .ok_or("no lands check")?;
+    assert!(!lands.ok);
+    assert_eq!(
+        lands.note,
+        "no values were read off the land pattern to hold the lands to"
+    );
+    Ok(())
+}
+
+/// The ESP32-S31 live run: every package answer carried a `note` the
+/// schema does not have, and each attempt ended at its one request. The
+/// refusal now says which field to remove, and a refused answer gets one
+/// more request in the same conversation: the corrected call is the
+/// answer, within the same attempt.
+#[test]
+fn an_answer_with_a_field_it_does_not_have_is_corrected_in_one_more_request() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let noted = says(
+        "a2",
+        "package",
+        json!({"code": "SOT-23-6", "terminals": 6, "pitch": "0.95mm", "note": "from page 2"}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            noted,
+            package("a3", "SOT-23-6"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    // The second package request is the same conversation, with the
+    // refusal's words for the model.
+    let corrected = ran
+        .sent
+        .iter()
+        .find(|text| text.contains("remove the field `note`"))
+        .ok_or_else(|| format!("no request carried the refusal\n{}", ran.record))?;
+    assert!(
+        corrected.contains("this answer has only the fields code, pitch, terminals"),
+        "{corrected}"
+    );
+    // One attempt, two requests: the package step's model row.
+    let row = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["record"] == "model" && row["prompt"] == "package")
+        .ok_or("no package row")?;
+    assert_eq!(row["usage"]["requests"], 2, "{row}");
+    assert_eq!(row["refusals"], json!([]), "{row}");
+    let code = ran.outcome.ledger.get("package/code").ok_or("no code")?;
+    assert_eq!(code.answer.as_ref().ok_or("unanswered")?.value, "SOT-23-6");
+    Ok(())
+}
+
+/// The model reads values as printed, with their units, and a printed
+/// range as its least and greatest; the plugin converts them and takes
+/// the middle, so the model does no arithmetic. A length without its unit
+/// goes back with what to give; so does a `stated` pitch given bare.
+#[test]
+fn values_as_printed_are_converted_and_a_range_is_its_middle() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let unitless = says(
+        "a3",
+        "package-values",
+        json!({"params": {"body_length": {"min": "2.75 mm", "max": "3.05 mm"}, "span": 2_800_000},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    );
+    let bare = says(
+        "a4",
+        "package-values",
+        json!({"params": {"body_length": {"min": "2.75 mm", "max": "3.05 mm"}, "span": "2.8 mm"},
+            "stated": {"count": 6, "pitch": 0.95}}),
+    );
+    let right = says(
+        "a5",
+        "package-values",
+        json!({"params": {"body_length": {"min": "2.75 mm", "max": "3.05 mm"}, "span": "2.8 mm",
+                "lead_width": {"min": "0.3 mm", "max": "0.5 mm"}},
+            "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            unitless,
+            bare,
+            right,
+        ],
+        &mut session,
+    )?;
+    let asked: Vec<&String> = ran
+        .sent
+        .iter()
+        .filter(|text| text.contains("The generator's parameters a drawing can state"))
+        .collect();
+    assert_eq!(asked.len(), 3, "{}", ran.record);
+    // The parameter list, with the preset's values, not the whole
+    // description; and no request for nanometres.
+    assert!(
+        asked[0].contains("- span: Lead span, tip to tip, a length; the preset's: 2.8 mm"),
+        "{}",
+        asked[0]
+    );
+    assert!(!asked[0].contains("pin_table"), "{}", asked[0]);
+    assert!(!asked[0].contains("nanometre"), "{}", asked[0]);
+    assert!(
+        asked[1].contains("span: 2800000 has no unit"),
+        "{}",
+        asked[1]
+    );
+    assert!(
+        asked[2].contains("give pitch and row_span each as an object with the number under value"),
+        "{}",
+        asked[2]
+    );
+    // The generator is given the converted values: 2.75 to 3.05 mm is
+    // 2.9 mm, 0.3 to 0.5 mm is 0.4 mm.
+    assert!(
+        ran.record.contains(r#"\"body_length\":2900000"#)
+            && ran.record.contains(r#"\"lead_width\":400000"#)
+            && ran.record.contains(r#"\"span\":2800000"#),
+        "{}",
+        ran.record
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values")?;
+    assert_eq!(values.answer.as_ref().ok_or("unanswered")?.by, "model");
+    Ok(())
+}
+
+/// The ESP32-S31 rerun's third package attempt called an entry the step
+/// does not offer (`{"assist": "step_result", …}` as the tool). That is a
+/// botched answer too: the refusal gets the one more request.
+#[test]
+fn a_call_the_step_does_not_offer_gets_one_more_request() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let wrong = chat_call(
+        "a2",
+        "assist",
+        &json!({"step": "package", "result": {"code": "SOT-23-6"}}).to_string(),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            wrong,
+            package("a3", "SOT-23-6"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let row = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["record"] == "model" && row["prompt"] == "package")
+        .ok_or("no package row")?;
+    assert_eq!(row["usage"]["requests"], 2, "{row}");
+    assert_eq!(row["refusals"], json!([]), "{row}");
+    Ok(())
+}
+
+/// A reply that stops at the output limit while still reasoning: no call.
+fn cut_off(id: &str) -> Value {
+    json!({"id": id, "object": "chat.completion", "model": "local-27b",
+        "choices": [{"index": 0, "finish_reason": "length", "message": {
+            "role": "assistant", "content": "", "reasoning": "Which dimension is 3.05? Perhaps"}}],
+        "usage": {"prompt_tokens": 9_000, "completion_tokens": 16_384}})
+}
+
+/// The live runs' first values answers stopped at the output limit. The
+/// next attempt is told that, not "cap reached: N requests", which named
+/// the run's request count instead of the cause.
+#[test]
+fn an_answer_cut_off_at_the_output_limit_is_told_so_on_the_next_attempt() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            cut_off("a3"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let again = ran
+        .sent
+        .iter()
+        .find(|text| text.contains("cut off at the output limit (16384 tokens)"))
+        .ok_or_else(|| format!("no request told the cause\n{}", ran.record))?;
+    assert!(!again.contains("cap reached"), "{again}");
     Ok(())
 }
 
