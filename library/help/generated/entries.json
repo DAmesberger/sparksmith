@@ -233,7 +233,7 @@
       "module": "assist",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "9055746799a6d818",
+      "schema_digest": "091eb7d7cf1cea34",
       "examples": []
     }
   },

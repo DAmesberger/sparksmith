@@ -249,6 +249,9 @@ struct EditFunction<'a> {
     mux: &'a str,
 }
 
+/// A row as written. It carries no default: a row's default is what the
+/// pin table prints for it, which only the pins' defaults write
+/// ([`crate::modes`]); a row the table prints none for has none.
 #[derive(Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct EditPin<'a> {
@@ -257,8 +260,6 @@ struct EditPin<'a> {
     name: &'a str,
     class: &'static str,
     functions: Vec<EditFunction<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    default: Option<&'a str>,
     /// The pin table's page, which every function of the row is read off:
     /// the review holds each imported function to it.
     source: Span,
@@ -725,7 +726,6 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
             codes.push("");
             cited.push(0);
         }
-        let default = (functions.len() > 1).then(|| functions[0].label);
         seen.push(Seen {
             number: number.clone(),
             name: row.name.trim().to_string(),
@@ -773,7 +773,6 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
                 "electrical"
             },
             functions,
-            default,
             source: span(state),
         });
     }
@@ -1547,7 +1546,6 @@ fn fix_params(state: &State, rows: &[Seen]) -> String {
                 } else {
                     "electrical"
                 },
-                default: (functions.len() > 1).then(|| functions[0].label),
                 functions,
                 source: span(state),
             }
@@ -1648,6 +1646,7 @@ pub fn cited(state: &mut State) -> Vec<Request> {
     let mut requests = records(decisions);
     // Each pin's functions, which its default is chosen among (P3).
     crate::modes::keep(state);
+    crate::devmodes::keep(state);
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests

@@ -40,6 +40,12 @@
       "unverified": "ask",
       "attempts": 3
     },
+    "pin.mode": {
+      "methods": [{"model": {"prompt": "device-modes", "schema": "device-modes"}}],
+      "pass": ["on-page", "is-a-pin", "rules-hold"],
+      "unverified": "mark",
+      "attempts": 3
+    },
     "pin.rule": {
       "methods": [{"model": {"prompt": "pin-rules", "schema": "pin-rules"}}, "person"],
       "pass": ["compiles", "on-page", "cases", "sweep"],

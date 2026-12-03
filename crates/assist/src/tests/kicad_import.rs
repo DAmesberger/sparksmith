@@ -503,6 +503,9 @@ fn a_library_part_whose_copper_differs_from_the_file_is_listed() -> Fallible {
 #[test]
 fn a_pdf_in_the_project_folder_that_prints_a_part_number_is_its_datasheet() -> Fallible {
     let dir = tempfile::tempdir()?;
+    // Where links can be made (Unix): a PDF outside the project folder that a
+    // link inside it leads to. It must outlive the run, so it is kept here.
+    #[cfg(unix)]
     let outside = tempfile::tempdir()?;
     let project = project_of(
         dir.path(),
@@ -549,8 +552,13 @@ fn a_pdf_in_the_project_folder_that_prints_a_part_number_is_its_datasheet() -> F
         ran.record
     );
     assert_eq!(sensor.candidates[0].evidence[0].page, 1);
-    assert!(!ran.record.contains("linked.pdf"), "{}", ran.record);
-    assert!(!ran.record.contains("stray.pdf"), "{}", ran.record);
+    // The link out of the folder was not followed: neither it nor what it
+    // leads to is among the run's documents.
+    #[cfg(unix)]
+    {
+        assert!(!ran.record.contains("linked.pdf"), "{}", ran.record);
+        assert!(!ran.record.contains("stray.pdf"), "{}", ran.record);
+    }
     let (_, datasheets) = ran
         .person
         .items

@@ -1289,3 +1289,117 @@ fn pinout_defaults_are_set_by_label_and_refused_off_the_row() {
     );
     assert_eq!(cleared["result"]["changed"]["defaults set"], 1, "{cleared}");
 }
+
+/// `assist.pinout_edit`'s `functions` add a function to a row already in
+/// the document (part design P3: a pin tied off in one mode takes the
+/// tied state as a second function), which a default in the same edit may
+/// name; `remove_functions` take one out again, before any are added. A
+/// row that is not there, a label the row has already (or, to remove, does
+/// not have), a function without a label, a row at the core's bound of
+/// functions, or taking out the row's default refuses the whole edit and
+/// leaves the working document as it was.
+#[test]
+fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
+    let mut session = Session::default();
+    let edit = |session: &mut Session, params: Value| {
+        session.dispatch(json!({"command": "assist.pinout_edit", "params": params}))
+    };
+    let most = sparksmith_core::functions::MAX_FUNCTIONS;
+    let full: Vec<Value> = (0..most)
+        .map(|n| json!({"label": format!("f{n}")}))
+        .collect();
+    let made = edit(
+        &mut session,
+        json!({"new": true, "pins": [
+            {"row": "r1", "name": "IO0", "functions": [{"label": "IO0"}]},
+            {"row": "r2", "name": "IO2", "functions": full}]}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let handle = made["result"]["handle"].clone();
+    let tied = json!({"label": "low", "direction": "input", "signal": "digital"});
+    let added = edit(
+        &mut session,
+        json!({"handle": handle, "functions": [
+                   {"row": "r1", "function": tied}, {"row": "r1", "function": {"label": "high"}}],
+               "defaults": [{"row": "r1", "default": "low"}]}),
+    );
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["result"]["changed"]["functions added"], 2, "{added}");
+    assert_eq!(added["result"]["changed"]["defaults set"], 1, "{added}");
+    let before = edit(&mut session, json!({"handle": handle}));
+    let refused = |session: &mut Session, params: Value, says: &str| {
+        let mut params = params;
+        params["handle"] = handle.clone();
+        let reply = edit(session, params);
+        assert_eq!(reply["error"]["code"], "assist.pinout_edit", "{reply}");
+        assert!(reply.to_string().contains(says), "{says}: {reply}");
+    };
+    // A row the document does not have, after one that would be added.
+    refused(
+        &mut session,
+        json!({"functions": [{"row": "r1", "function": {"label": "mid"}},
+                             {"row": "r9", "function": {"label": "low"}}]}),
+        "no row r9 in the document",
+    );
+    refused(
+        &mut session,
+        json!({"functions": [{"row": "r1", "function": {"label": "low"}}]}),
+        "row r1 has the function low already",
+    );
+    refused(
+        &mut session,
+        json!({"functions": [{"row": "r1", "function": {"direction": "input"}}]}),
+        "the function added to row r1 needs a text label",
+    );
+    refused(
+        &mut session,
+        json!({"functions": [{"row": "r2", "function": {"label": "low"}}]}),
+        &format!("row r2 lists {most} functions, the most a row may list"),
+    );
+    // Taking out: a row that is not there, a label it does not have, and
+    // its default, each after a removal that would hold.
+    refused(
+        &mut session,
+        json!({"remove_functions": [{"row": "r1", "label": "high"}, {"row": "r9", "label": "low"}]}),
+        "no row r9 in the document",
+    );
+    refused(
+        &mut session,
+        json!({"remove_functions": [{"row": "r1", "label": "high"}, {"row": "r1", "label": "mid"}]}),
+        "row r1 has no function mid",
+    );
+    refused(
+        &mut session,
+        json!({"remove_functions": [{"row": "r1", "label": "high"}, {"row": "r1", "label": "low"}]}),
+        "low is the default of row r1; set another default first",
+    );
+    // Every refusal left the document as it was: mid is not on r1 and high
+    // still is, so adding the one and taking out the other are changes,
+    // and a full row has room once one of its functions is out.
+    let after = edit(&mut session, json!({"handle": handle}));
+    assert_eq!(after["result"]["document"], before["result"]["document"]);
+    let changed = edit(
+        &mut session,
+        json!({"handle": handle,
+               "remove_functions": [{"row": "r1", "label": "high"}, {"row": "r2", "label": "f0"}],
+               "functions": [{"row": "r1", "function": {"label": "mid"}},
+                             {"row": "r2", "function": {"label": "low"}}]}),
+    );
+    assert_eq!(
+        changed["result"]["changed"]["functions removed"], 2,
+        "{changed}"
+    );
+    assert_eq!(
+        changed["result"]["changed"]["functions added"], 2,
+        "{changed}"
+    );
+    let gone = edit(
+        &mut session,
+        json!({"handle": handle, "defaults": [{"row": "r1", "default": "high"}]}),
+    );
+    assert!(
+        gone.to_string()
+            .contains("high is not a function of row r1; its functions are IO0, low, mid"),
+        "{gone}"
+    );
+}
