@@ -3,6 +3,11 @@
 //! (strapping, debug, USB, reserved pins, functions that exclude or
 //! require each other), as pin rules of the made part.
 //!
+//! The strapping and debug rules come from the device modes
+//! ([`crate::devmodes`]): one per `pin.mode` decision, citing its page,
+//! so the same fact is never read twice. The model is offered the other
+//! templates.
+//!
 //! The model never writes script. It answers typed rows: which template,
 //! the pins and functions it names, the message, and the quote with its
 //! page. The plugin fills the template (`data/rules/templates.json`) and
@@ -26,7 +31,8 @@
 //! cases. Rules without a source on a page are written only when the
 //! person accepts them. The accepted rules are applied to the made part.
 use crate::{
-    Phase, Request, Stage, State, answer, decision, json, open, text_map, verified, written,
+    Phase, Request, Stage, State, answer, decision, devmodes, json, open, text_map, verified,
+    written,
 };
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -52,7 +58,7 @@ const REMOVE: &str = "remove";
 /// The longest message a rule carries (the engine's verdict message).
 const MAX_MESSAGE: usize = 512;
 /// The most rules one part's restrictions give (the item's rows).
-const MAX_RULES: usize = 64;
+pub const MAX_RULES: usize = 64;
 
 /// One template: how many pins and functions it names, whether its
 /// positive case needs a trigger function, the verdict it gives, and its
@@ -112,6 +118,10 @@ pub struct Rule {
     /// person's; a rule the person left as it was stays the model's.
     #[serde(default)]
     pub touched: bool,
+    /// The `pin.mode` decision a strapping or debug rule is made from;
+    /// empty for a rule the model read here.
+    #[serde(default)]
+    pub mode: String,
 }
 
 impl Rule {
@@ -168,7 +178,109 @@ pub fn start(state: &mut State) -> Vec<Request> {
     if state.rules.templates.is_empty() {
         return crate::ask(state, "rule-templates", Phase::Rules);
     }
+    read(state)
+}
+
+/// The rules the device modes give, then the model's request for the
+/// rest.
+fn read(state: &mut State) -> Vec<Request> {
+    state.rules.rules = from_modes(state);
     crate::ask(state, "rules", Phase::Rules)
+}
+
+/// The templates the model is offered: all but those the device modes
+/// fill ([`devmodes::KINDS`]), so one fact is read once.
+fn offered(templates: &BTreeMap<String, Template>) -> BTreeMap<String, Template> {
+    templates
+        .iter()
+        .filter(|(name, _)| !devmodes::KINDS.contains(&name.as_str()))
+        .map(|(name, t)| (name.clone(), t.clone()))
+        .collect()
+}
+
+/// The strapping and debug rules, one per `pin.mode` decision the device
+/// modes held, citing its page. With nothing selected a pin takes its
+/// default ([`devmodes::default_of`]), so a rule names the default where
+/// the pin has one, or it would warn on every design: a strapping rule
+/// keeps the pin at its default (else at the mode's tied state), set off
+/// by another of its functions; a debug rule is made only where the debug
+/// function is the pin's default.
+fn from_modes(state: &State) -> Vec<Rule> {
+    let devices = &state.devices;
+    if !devices.held {
+        return Vec::new();
+    }
+    let mut rules: Vec<Rule> = Vec::new();
+    for mode in &devices.modes {
+        let pin = mode.pin.trim();
+        let tied = mode.state.trim();
+        let Some(number) = devices.names.get(pin) else {
+            continue;
+        };
+        let row = crate::pins::row_key(number);
+        let default = devmodes::default_of(state, number);
+        let mut labels: Vec<&str> = state
+            .modes
+            .functions
+            .get(number)
+            .map(|l| l.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        labels.extend(
+            devices
+                .added
+                .iter()
+                .filter(|a| a.row == row)
+                .map(|a| a.label.as_str()),
+        );
+        let (function, message) = match mode.kind.as_str() {
+            devmodes::STRAPPING => (
+                default.unwrap_or(tied),
+                format!(
+                    "{pin} is read at reset: the {} mode takes it {tied}.",
+                    mode.mode
+                ),
+            ),
+            devmodes::DEBUG if default == Some(tied) => (
+                tied,
+                format!(
+                    "{pin} is {tied} in the {} mode: another function takes it away.",
+                    mode.mode
+                ),
+            ),
+            _ => continue,
+        };
+        // What sets it off: the tied state when the rule keeps the
+        // default, else another of the pin's functions.
+        let trigger = if function != tied {
+            Some(tied)
+        } else {
+            labels.iter().copied().find(|l| *l != function)
+        };
+        let (Some(trigger), Some(template)) =
+            (trigger, state.rules.templates.get(mode.kind.as_str()))
+        else {
+            continue;
+        };
+        let row = Row {
+            template: mode.kind.clone(),
+            pins: vec![pin.to_string()],
+            functions: vec![function.to_string()],
+            trigger: trigger.to_string(),
+            message,
+            quote: mode.quote.clone(),
+            page: mode.page,
+        };
+        let script = fill(template, &row);
+        let label = label(&row, &rules);
+        rules.push(Rule {
+            label,
+            row,
+            script,
+            mode: mode.id(),
+            ..Rule::default()
+        });
+    }
+    rules
 }
 
 /// The request an open entry of this stage stands for.
@@ -195,7 +307,7 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
                 ("note", rules.note.clone()),
                 ("part", state.part.clone()),
                 ("page", state.pages.pin_table.to_string()),
-                ("templates", template_list(&rules.templates)),
+                ("templates", template_list(&offered(&rules.templates))),
             ]),
             context: vec![state.pin_text.clone()],
             schema: "pin-rules".into(),
@@ -379,7 +491,7 @@ fn literal(text: &str) -> String {
 
 /// A name a rule may carry in a slot: no quote, backslash, brace or line
 /// break, so a slot never leaves its string.
-fn plain(name: &str) -> bool {
+pub fn plain(name: &str) -> bool {
     !name.trim().is_empty()
         && !name
             .chars()
@@ -472,7 +584,7 @@ fn label(row: &Row, taken: &[Rule]) -> String {
 }
 
 /// The page sections of `text` (`=== page N ===`), by page.
-fn sections(text: &str) -> BTreeMap<u32, String> {
+pub fn sections(text: &str) -> BTreeMap<u32, String> {
     let mut out: BTreeMap<u32, String> = BTreeMap::new();
     let mut at = None;
     for line in text.lines() {
@@ -583,10 +695,25 @@ pub fn modelled(state: &mut State, answers: &[String], said: String) -> Vec<Requ
     else {
         return refused(state, said);
     };
-    if let Some(why) = shape(&state.rules.templates, &read.rules) {
+    let offered = offered(&state.rules.templates);
+    if let Some(why) = shape(&offered, &read.rules) {
         return refused(state, why);
     }
-    let mut rules: Vec<Rule> = Vec::new();
+    // The device modes' rules stand; the model's come after them.
+    let mut rules: Vec<Rule> = state
+        .rules
+        .rules
+        .iter()
+        .filter(|r| !r.mode.is_empty())
+        .cloned()
+        .collect();
+    let room = MAX_RULES.saturating_sub(rules.len());
+    if read.rules.len() > room {
+        return refused(
+            state,
+            format!("Give at most {room} rules; the device modes give the others."),
+        );
+    }
     for row in read.rules {
         let Some(template) = state.rules.templates.get(&row.template) else {
             continue;
@@ -641,7 +768,7 @@ pub fn replied(
             if state.rules.templates.is_empty() {
                 return finish(state, "refused", "the bundle's rule templates do not read.");
             }
-            crate::ask(state, "rules", Phase::Rules)
+            read(state)
         }
         ("rule-cite", None) => {
             state.rules.pages = handle;
@@ -1129,7 +1256,12 @@ fn decisions(state: &State) -> Vec<Decision> {
                         "none".into()
                     },
                     by,
-                    if rule.sourced() {
+                    if !rule.mode.is_empty() {
+                        crate::pins::cut(format!(
+                            "From {}, page {}: {}",
+                            rule.mode, rule.row.page, rule.row.quote
+                        ))
+                    } else if rule.sourced() {
                         format!("Read off page {}: {}", rule.row.page, rule.row.quote)
                     } else {
                         "No page states it.".into()

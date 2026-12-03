@@ -80,7 +80,8 @@ fn started() -> Fallible<Ax> {
                     {"number": "6", "name": "FB", "type": "I", "functions": [{"label": "FB", "direction": "input"}]}],
                     "peripherals": []}),
             ),
-            // The pin rules: this datasheet states none.
+            // The device modes and the pin rules: this datasheet states none.
+            answer("device-modes", json!({"modes": []})),
             answer("pin-rules", json!({"rules": []})),
             // No page of this datasheet shows the marking.
             answer("marking-page", json!({"page": 0})),
@@ -362,7 +363,8 @@ fn pins_waiting() -> Fallible<Ax> {
             ),
             fb_vote("input"),
             fb_vote("output"),
-            // The pin rules: this datasheet states none.
+            // The device modes and the pin rules: this datasheet states none.
+            answer("device-modes", json!({"modes": []})),
             answer("pin-rules", json!({"rules": []})),
             text("The pins are applied."),
         ],
@@ -588,13 +590,15 @@ fn m2_started() -> Fallible<Ax> {
                     {"number": "5", "printed": "SDO", "default": "SDO"},
                     {"number": "6", "printed": "CS", "default": "CS"}]}),
             ),
+            // The datasheet describes no device mode.
+            answer("device-modes", json!({"modes": []})),
             answer(
                 "pin-rules",
                 json!({"rules": [
                     {"template": "exclusion", "pins": ["SDO", "CS"], "functions": ["INT", "ALERT"],
                      "message": "INT and ALERT cannot be used together.",
                      "quote": "INT ON SDO AND ALERT ON CS CANNOT BE USED TOGETHER", "page": 1},
-                    {"template": "strapping", "pins": ["CS"], "functions": ["CS"], "trigger": "ALERT",
+                    {"template": "reserved", "pins": ["CS"], "functions": ["CS"], "trigger": "ALERT",
                      "message": "Keep CS as CS while the part starts.", "quote": "", "page": 0}]}),
             ),
             answer(
@@ -664,12 +668,12 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
             assert!(
                 !ax.all_prefix(Role::Row, "Rule: exclusion_SDO_CS")
                     .is_empty()
-                    && !ax.all_prefix(Role::Row, "Rule: strapping_CS").is_empty(),
+                    && !ax.all_prefix(Role::Row, "Rule: reserved_CS").is_empty(),
                 "{}",
                 ax.dump()
             );
             assert!(
-                ax.find_prefix(Role::Row, "Rule: strapping_CS")?
+                ax.find_prefix(Role::Row, "Rule: reserved_CS")?
                     .name
                     .contains("Source: person, no source"),
                 "{}",
@@ -679,14 +683,14 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
             // The person keeps it. A click on its row edits the row from
             // its first editable cell, the message; Tab goes on to Keep,
             // where they type accept.
-            let row = ax.find_prefix(Role::Row, "Rule: strapping_CS")?.rect;
+            let row = ax.find_prefix(Role::Row, "Rule: reserved_CS")?.rect;
             ax.click_at(row.center());
             wait(&mut ax, "the message field", |ax| {
-                ax.has(Role::TextInput, "Message of strapping_CS")
+                ax.has(Role::TextInput, "Message of reserved_CS")
             })?;
             ax.key(egui::Key::Tab);
             wait(&mut ax, "the keep field", |ax| {
-                ax.has(Role::TextInput, "Keep of strapping_CS")
+                ax.has(Role::TextInput, "Keep of reserved_CS")
             })?;
             ax.type_text("accept");
             ax.key(egui::Key::Enter);
@@ -738,6 +742,7 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
             done("package"),
             done("pins"),
             done("defaults"),
+            done("modes"),
             done("rules"),
             done("marking"),
             done("publish")
@@ -771,7 +776,7 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
         Some(json!("settled"))
     );
     assert_eq!(
-        answer("rules/strapping_CS").map(|(status, by, _)| (status, by)),
+        answer("rules/reserved_CS").map(|(status, by, _)| (status, by)),
         Some((json!("settled"), json!("person")))
     );
     // Published: the library has it, and the run undoes as one step.

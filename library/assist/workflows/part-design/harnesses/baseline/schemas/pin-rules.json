@@ -3,7 +3,7 @@
   "fields": {
     "rules": {
       "type": "list",
-      "help": "One object per restriction: template, pins (a list), functions (a list), trigger (for strapping, debug, usb and reserved), message, quote (as printed) and page"
+      "help": "One object per restriction: template, pins (a list), functions (a list), trigger (for usb and reserved), message, quote (as printed) and page"
     }
   }
 }

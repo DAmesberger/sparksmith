@@ -53,7 +53,7 @@ const NO_DEFAULT: &str = "";
 /// The preview's findings that mean the defaults do not hold together:
 /// two defaults on one single-signal role, a default that is not the
 /// pin's, a rule the defaults break, a combination the part forbids.
-const BROKEN: [&str; 4] = [
+pub const BROKEN: [&str; 4] = [
     "function.default_conflict",
     "function.design_default",
     "rule.default_conflict",
