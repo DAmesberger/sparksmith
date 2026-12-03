@@ -256,6 +256,42 @@ pub struct WorkingPreviewParams {
     pub document: Option<Map<String, Value>>,
 }
 
+/// `assist.pinout_rows`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutRowsParams {
+    /// The working document; may be left out while there is one.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// The first row to give, 1-based, in the document's order.
+    pub from: usize,
+    /// How many rows to give, at most 40 a call.
+    pub count: usize,
+}
+
+/// `assist.pinout_rows`' answer: the rows asked for, as far as the
+/// document has them.
+#[derive(Serialize, JsonSchema)]
+pub(super) struct PinoutRowsReply {
+    handle: String,
+    /// How many rows the document has.
+    total: usize,
+    rows: Vec<PinoutRowView>,
+}
+
+/// One row: where it stands, its key and name, its function labels and its
+/// default.
+#[derive(Serialize, JsonSchema)]
+pub(super) struct PinoutRowView {
+    /// Its place in the document, 1-based.
+    at: usize,
+    row: String,
+    name: String,
+    functions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
+}
+
 /// `assist.pinout_apply`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -634,6 +670,50 @@ impl Session {
             handle,
             changed: changes,
             document: summary,
+        })?)
+    }
+
+    /// `assist.pinout_rows`: a run of the working document's rows, so a
+    /// caller reading a long pin table keeps only the rows in hand.
+    pub(super) fn pinout_rows(&mut self, params: PinoutRowsParams) -> Result<Value> {
+        if params.from == 0 || params.count == 0 || params.count > MAX_EDIT_PINS {
+            return Err(refused(
+                "assist.pinout_rows",
+                format!(
+                    "give from (the first row, 1-based) and count (1 to {MAX_EDIT_PINS} rows a call)"
+                ),
+            ));
+        }
+        let handle = self.working_handle(params.handle.as_deref(), false, false)?;
+        let empty = Vec::new();
+        let pins = self
+            .assist
+            .working
+            .get(&handle)
+            .and_then(|w| w.pinout.get("pins"))
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let rows = pins
+            .iter()
+            .enumerate()
+            .skip(params.from - 1)
+            .take(params.count)
+            .map(|(at, pin)| PinoutRowView {
+                at: at + 1,
+                row: text(&pin["row"]),
+                name: text(&pin["name"]),
+                functions: pin["functions"]
+                    .as_array()
+                    .map(|fs| fs.iter().map(|f| text(&f["label"])).collect())
+                    .unwrap_or_default(),
+                default: pin["default"].as_str().map(str::to_owned),
+            })
+            .collect();
+        Ok(serde_json::to_value(PinoutRowsReply {
+            handle,
+            total: pins.len(),
+            rows,
         })?)
     }
 

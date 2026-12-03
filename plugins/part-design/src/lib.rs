@@ -200,6 +200,9 @@ fn vote_samples(policies: &Policies) -> u32 {
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
+    /// The run has ended and its summary waits for the ledger's count
+    /// of the questions left open.
+    Ending,
     Lookup,
     Outlines,
     Pages,
@@ -458,10 +461,12 @@ pub struct State {
     /// ([`report`]); the result's `stages`.
     #[serde(default)]
     pub stages: Vec<StageReport>,
-    /// The decisions the run has recorded open and not answered since, by
-    /// id: the summary counts them.
+    /// The run's end while the ledger is read for the questions left open.
     #[serde(default)]
-    pub open_questions: alloc::collections::BTreeSet<String>,
+    pub ending: Option<Ending>,
+    /// The open questions are counted: the end that follows is the run's.
+    #[serde(default)]
+    pub counted: bool,
     /// The bundle's type-code map (`data/maps/type-codes.json`), once read.
     #[serde(default)]
     pub type_map: BTreeMap<String, Vec<String>>,
@@ -975,6 +980,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("mode-") => {
             modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
+        ENDING => Request::Data {
+            id: entry.id,
+            file: "ledger:".into(),
+            want: vec!["/decisions/*/status".into()],
+        },
         what if what.starts_with("dev-") => {
             devmodes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -1137,36 +1147,60 @@ fn cut_to(text: &str, max: usize) -> String {
 }
 
 /// The run's one-sentence summary at its end: what became of the part,
-/// and how many questions it left open. Each stage's own outcome is in
-/// the result's `stages`.
-pub fn summary_line(state: &State, outcome: Outcome) -> String {
+/// and how many questions it left open (`open`, as the ledger holds them;
+/// `more` when the ledger's view was cut, so there are at least that
+/// many). Each stage's own outcome is in the result's `stages`.
+pub fn summary_line(state: &State, outcome: Outcome, open: usize, more: bool) -> String {
     let part = cut_to(&state.part, SUMMARY_PART_BYTES);
     let made = match outcome {
         Outcome::Made => format!("Made and published {part}"),
         _ => format!("Made {part}, not published"),
     };
-    let line = match state.open_questions.len() {
-        0 => format!("{made}."),
-        1 => format!("{made}; 1 question open."),
-        n => format!("{made}; {n} questions open."),
+    let line = match (open, more) {
+        (0, false) => format!("{made}."),
+        (1, false) => format!("{made}; 1 question open."),
+        (n, false) => format!("{made}; {n} questions open."),
+        (n, true) => format!("{made}; at least {n} questions open."),
     };
     cut_to(&line, limits::NAME_BYTES)
 }
 
-/// Follow the decisions `requests` record: an open one is a question
-/// open until it is recorded answered.
-fn track_open(state: &mut State, requests: &[Request]) {
-    for request in requests {
-        if let Request::Record { decisions } = request {
-            for decision in decisions {
-                if decision.status == Status::Open {
-                    state.open_questions.insert(decision.id.clone());
-                } else {
-                    state.open_questions.remove(&decision.id);
-                }
-            }
-        }
+/// The run's end as a stage gave it, held while the ledger is read for
+/// the questions left open ([`ENDING`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Ending {
+    pub made: bool,
+    pub result: String,
+}
+
+/// The ledger read before a run that made the part ends: the questions
+/// open are counted from the decisions it holds, so the state keeps none
+/// of them.
+const ENDING: &str = "run-open";
+
+/// The open-question count from the ledger's statuses, then the end.
+fn ended(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Statuses {
+        #[serde(rename = "/decisions/*/status", default)]
+        status: Vec<Status>,
     }
+    // A ledger that does not read is not "no questions open".
+    let read: Statuses = decode!(state, view, "the ledger");
+    let open = read.status.iter().filter(|s| **s == Status::Open).count();
+    let Some(ending) = state.ending.take() else {
+        return Vec::new();
+    };
+    let outcome = if ending.made {
+        Outcome::Made
+    } else {
+        Outcome::Partial
+    };
+    state.counted = true;
+    let summary = summary_line(state, outcome, open, cut);
+    end(state, Phase::Done, outcome, summary, ending.result)
 }
 
 /// After the pins (`after` is `None`) or after the stage `after`: start
@@ -1195,7 +1229,7 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
 /// until publishing exists, which decides whether the part is made; the
 /// summary sentence is written in one place, as the run ends ([`step`]).
 pub fn done(state: &mut State) -> Vec<Request> {
-    let summary = summary_line(state, Outcome::Partial);
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
@@ -1792,28 +1826,35 @@ const EDIT_VALUES: &str = "edit";
 const UNMADE: &str = "unmade";
 
 /// The whole plugin: the next state and the requests, from the state and
-/// one event. The open questions are counted from what it records, and a
-/// run that made the part ends with the one summary sentence that counts
-/// them ([`summary_line`]), whichever stage ends it.
+/// one event. A run that made the part ends with the one summary sentence
+/// that counts the questions it left open, read from the ledger as it
+/// ends ([`summary_line`]), whichever stage ends it.
 pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), String> {
     let (mut state, mut requests) = steps(state, event)?;
-    track_open(&mut state, &requests);
-    if !state.stages.is_empty() {
-        let line = |outcome| summary_line(&state, outcome);
-        let lines: Vec<Option<String>> = requests
-            .iter()
-            .map(|r| match r {
+    if !state.stages.is_empty() && !state.counted {
+        // A made part's end waits for the ledger's count of the questions
+        // left open; the requests before it run first, so it counts them.
+        let at = requests.iter().position(|r| {
+            matches!(
+                r,
                 Request::Done {
-                    outcome: outcome @ (Outcome::Made | Outcome::Partial),
+                    outcome: Outcome::Made | Outcome::Partial,
                     ..
-                } => Some(line(*outcome)),
-                _ => None,
-            })
-            .collect();
-        for (request, made) in requests.iter_mut().zip(lines) {
-            if let (Request::Done { summary, .. }, Some(made)) = (request, made) {
-                *summary = made;
-            }
+                }
+            )
+        });
+        if let Some(at) = at
+            && let Request::Done {
+                outcome, result, ..
+            } = requests.remove(at)
+        {
+            state.ending = Some(Ending {
+                made: matches!(outcome, Outcome::Made),
+                result,
+            });
+            state.phase = Phase::Ending;
+            let entry = open(&mut state, ENDING, 0);
+            requests.insert(at, request_for(&state, &entry));
         }
     }
     Ok((state, requests))
@@ -1904,7 +1945,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 package_revision: 0,
                 pins: String::new(),
                 stages: Vec::new(),
-                open_questions: alloc::collections::BTreeSet::new(),
+                ending: None,
+                counted: false,
                 type_map: BTreeMap::new(),
                 fn_map: BTreeMap::new(),
                 fn_texts: Vec::new(),
@@ -2018,6 +2060,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 state.revision = revision;
             }
             let requests = match (entry.what.as_str(), refusal) {
+                (ENDING, _) => ended(&mut state, &view, cut),
                 (what, refusal) if what.starts_with("mark-") => {
                     marking::replied(&mut state, what, entry.sheet, handle, &view, refusal)
                 }
@@ -3130,7 +3173,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     }
                 }
                 what if what.starts_with("mode-") => {
-                    modes::modeled(&mut state, &answers, said, limit)
+                    modes::modeled(&mut state, &answers, &handles, said, limit)
                 }
                 _ => Vec::new(),
             };
@@ -3460,11 +3503,8 @@ mod tests {
             STATUS_DONE,
             "Its 6 pins are applied.",
         );
-        for n in 0..300 {
-            state.open_questions.insert(format!("pin/{n}/default"));
-        }
         for outcome in [Outcome::Made, Outcome::Partial] {
-            let line = summary_line(&state, outcome);
+            let line = summary_line(&state, outcome, 300, false);
             assert!(
                 line.len() <= limits::NAME_BYTES,
                 "{} bytes: {line}",
@@ -3501,13 +3541,17 @@ mod tests {
         let mut state = started("Exemplar EXR-6DBVR")?;
         report(&mut state, STAGE_PACKAGE, STATUS_DONE, "Made.");
         assert_eq!(
-            summary_line(&state, Outcome::Partial),
+            summary_line(&state, Outcome::Partial, 0, false),
             "Made Exemplar EXR-6DBVR, not published."
         );
-        state.open_questions.insert("pin/3/default".into());
         assert_eq!(
-            summary_line(&state, Outcome::Made),
+            summary_line(&state, Outcome::Made, 1, false),
             "Made and published Exemplar EXR-6DBVR; 1 question open."
+        );
+        // A ledger too long to read whole in one view: at least that many.
+        assert_eq!(
+            summary_line(&state, Outcome::Made, 5, true),
+            "Made and published Exemplar EXR-6DBVR; at least 5 questions open."
         );
         Ok(())
     }

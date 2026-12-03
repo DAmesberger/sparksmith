@@ -337,8 +337,8 @@ fn catalog_matches_the_request_type() -> TestResult {
     // kicad.read, kicad.compare_copper, kicad.build, library.match_generators;
     // then library.compare_lands and library.value_on_page.
     // then library.compare_pins; then library.explain_rules and library.rule_sweep;
-    // then assist.review_report.
-    assert_eq!(catalog.len(), 81);
+    // then assist.review_report; then assist.pinout_rows.
+    assert_eq!(catalog.len(), 82);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -1402,4 +1402,51 @@ fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
             .contains("high is not a function of row r1; its functions are IO0, low, mid"),
         "{gone}"
     );
+}
+
+/// `assist.pinout_rows` gives a run of the working document's rows in its
+/// order, each with its key, name, function labels and default, and the
+/// document's row count: a caller reading a long pin table keeps only the
+/// rows in hand. A run past the end is short; from 0, no count or more
+/// than 40 rows a call are refused.
+#[test]
+fn pinout_rows_give_a_run_of_the_working_document_in_order() {
+    let mut session = Session::default();
+    let call = |session: &mut Session, command: &str, params: Value| {
+        session.dispatch(json!({"command": command, "params": params}))
+    };
+    let made = call(
+        &mut session,
+        "assist.pinout_edit",
+        json!({"new": true, "pins": [
+            {"row": "r1", "name": "IN", "functions": [{"label": "IN"}]},
+            {"row": "r5", "name": "IO5", "functions": [{"label": "gpio5"}, {"label": "spi_sck"}],
+             "default": "spi_sck"},
+            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}, {"label": "uart_tx"}]}]}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let handle = made["result"]["handle"].clone();
+    let read = call(
+        &mut session,
+        "assist.pinout_rows",
+        json!({"handle": handle, "from": 2, "count": 5}),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["result"]["total"], 3, "{read}");
+    assert_eq!(
+        read["result"]["rows"],
+        json!([
+            {"at": 2, "row": "r5", "name": "IO5", "functions": ["gpio5", "spi_sck"],
+             "default": "spi_sck"},
+            {"at": 3, "row": "r6", "name": "IO6", "functions": ["gpio6", "uart_tx"]}
+        ])
+    );
+    for (from, count) in [(0, 1), (1, 0), (1, 41)] {
+        let refused = call(
+            &mut session,
+            "assist.pinout_rows",
+            json!({"handle": handle, "from": from, "count": count}),
+        );
+        assert_eq!(refused["error"]["code"], "assist.pinout_rows", "{refused}");
+    }
 }

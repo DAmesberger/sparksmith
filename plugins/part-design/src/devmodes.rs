@@ -104,9 +104,10 @@ pub struct Work {
     /// Why the last answer was refused, for the next request.
     #[serde(default)]
     pub note: String,
-    /// Each pin's number by its name, as the pins were written.
+    /// The pins of the chunk in hand, read from the working pinout
+    /// (`assist.pinout_rows`): a mode row names one of them.
     #[serde(default)]
-    pub names: BTreeMap<String, String>,
+    pub pins: Vec<crate::pins::Pin>,
     /// The handle of the read pages' text.
     #[serde(default)]
     pub text: String,
@@ -119,11 +120,6 @@ pub struct Work {
     /// The modes in hand are held and applied: their rules are made.
     #[serde(default)]
     pub held: bool,
-    /// Each pin's row of the pin table (1-based, in the table's order) by
-    /// its name: a mode row, and a rule, belongs to the chunk of its pin's
-    /// row.
-    #[serde(default)]
-    pub rows: BTreeMap<String, u32>,
     /// The chunk of pin-table rows in hand (its first row and how many it
     /// spans) and how many the next may span, measured on this one.
     #[serde(default)]
@@ -212,12 +208,19 @@ fn page_list(state: &State) -> String {
 
 /// The rows of the chunk in hand, 1-based and inclusive.
 fn span(state: &State) -> (u32, u32) {
-    let from = state.devices.from.max(1);
-    let to = from
-        .saturating_add(state.devices.per.max(1))
-        .saturating_sub(1)
-        .min(state.terminals.max(from));
-    (from, to)
+    crate::pins::span_of(state.devices.from, state.devices.per, state.terminals)
+}
+
+/// The pin of the chunk in hand named `name`.
+fn pin<'s>(state: &'s State, name: &str) -> Option<&'s crate::pins::Pin> {
+    state.devices.pins.iter().find(|p| p.name == name.trim())
+}
+
+/// The function pin `name` of the chunk in hand takes with nothing
+/// selected: its default (which only the pins' defaults write), or its
+/// only function.
+pub fn default_of<'s>(state: &'s State, name: &str) -> Option<&'s str> {
+    pin(state, name).and_then(crate::pins::Pin::implicit)
 }
 
 /// The request for `what`, a `dev-*` step.
@@ -231,6 +234,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     };
     let work = &state.devices;
     Some(match what {
+        "dev-pins" => {
+            let (from, to) = span(state);
+            crate::pins::rows_call(state, id, from, to)
+        }
         "dev-text" => call(
             "assist.document_text",
             text_map(&[
@@ -318,16 +325,12 @@ fn tied(state: &State) -> Vec<Added> {
         if mode.kind != STRAPPING {
             continue;
         }
-        let Some(number) = state.devices.names.get(mode.pin.trim()) else {
+        let Some(pin) = pin(state, &mode.pin) else {
             continue;
         };
         let label = mode.state.trim();
-        let listed = state
-            .modes
-            .functions
-            .get(number)
-            .is_some_and(|labels| labels.iter().any(|l| l == label));
-        let row = crate::pins::row_key(number);
+        let listed = pin.functions.iter().any(|l| l == label);
+        let row = pin.row.clone();
         if !listed && !out.iter().any(|a| a.row == row && a.label == label) {
             out.push(Added {
                 row,
@@ -404,11 +407,11 @@ fn edit_params(state: &State, clear: bool) -> String {
     // the tied state again, the default goes with it.
     let only = |row: &str| -> Option<&str> {
         state
-            .modes
-            .functions
+            .devices
+            .pins
             .iter()
-            .find(|(number, _)| crate::pins::row_key(number) == row)
-            .and_then(|(_, labels)| match labels.as_slice() {
+            .find(|p| p.row == row)
+            .and_then(|p| match p.functions.as_slice() {
                 [only] => Some(only.as_str()),
                 _ => None,
             })
@@ -434,26 +437,9 @@ fn edit_params(state: &State, clear: bool) -> String {
     })
 }
 
-/// The function pin `number` takes with nothing selected: the default the
-/// pins' defaults wrote (none for a state at reset, or where the table
-/// prints none), else the pin's only function (which stays its default
-/// once a tied state is added beside it).
-pub fn default_of<'s>(state: &'s State, number: &str) -> Option<&'s str> {
-    let row = crate::pins::row_key(number);
-    if state.modes.written.contains(&row) {
-        return state
-            .modes
-            .rows
-            .iter()
-            .find(|r| r.number == number && !r.default.is_empty())
-            .map(|r| r.default.as_str());
-    }
-    only_function(state, number)
-}
-
-/// The function of a pin that the pin table gives one.
-fn only_function<'s>(state: &'s State, number: &str) -> Option<&'s str> {
-    match state.modes.functions.get(number).map(Vec::as_slice) {
+/// The function of a pin of the chunk that the pin table gives one.
+fn only_function<'s>(state: &'s State, name: &str) -> Option<&'s str> {
+    match pin(state, name).map(|p| p.functions.as_slice()) {
         Some([only]) => Some(only.as_str()),
         _ => None,
     }
@@ -498,6 +484,7 @@ pub fn modelled(
         &[
             (text.map_or(0, String::len), limits::EVENT_BYTES),
             (held, crate::rules::HELD_BYTES),
+            (json(&state.devices.pins).len(), crate::pins::PINS_BYTES),
         ],
     );
     if read.modes.is_empty() {
@@ -509,25 +496,18 @@ pub fn modelled(
     crate::ask(state, "dev-cite", Phase::Devices)
 }
 
-/// Why the rows do not belong to the chunk of rows `from` to `to`; None
-/// when they all do. A pin the table does not give is held later, with
-/// the page.
+/// Why the rows do not belong to the chunk of rows `from` to `to` (their
+/// pins are not among its pins, as the working pinout gives them); None
+/// when they all do.
 fn outside(state: &State, modes: &[Mode], from: u32, to: u32) -> Option<String> {
     let wrong: Vec<String> = modes
         .iter()
-        .filter_map(|mode| {
-            let pin = mode.pin.trim();
-            match state.devices.rows.get(pin) {
-                Some(row) if !(from..=to).contains(row) => {
-                    Some(format!("{pin} in {} is in row {row}", mode.mode))
-                }
-                _ => None,
-            }
-        })
+        .filter(|mode| pin(state, &mode.pin).is_none())
+        .map(|mode| format!("{} in {}", mode.pin.trim(), mode.mode))
         .collect();
     (!wrong.is_empty()).then(|| {
         format!(
-            "Give only the pins in rows {from} to {to} of the pin table: {}.",
+            "Give only the pins in rows {from} to {to} of the pin table, named as it names them: {} is not one of them.",
             wrong.join("; ")
         )
     })
@@ -544,7 +524,7 @@ fn too_large(state: &mut State, what: &str) -> Vec<Request> {
         work.next_per = work.per;
         work.attempt = 1;
         work.note.clear();
-        return crate::ask(state, "dev-read", Phase::Devices);
+        return crate::ask(state, "dev-pins", Phase::Devices);
     }
     give_up(state, &format!("the modes of row {from} alone {what}."))
 }
@@ -567,7 +547,7 @@ fn advance(state: &mut State) -> Vec<Request> {
         work.per = work.next_per.max(1);
         work.attempt = 1;
         work.note.clear();
-        return crate::ask(state, "dev-read", Phase::Devices);
+        return crate::ask(state, "dev-pins", Phase::Devices);
     }
     if work.read == 0 && work.open == 0 {
         // The datasheet states no mode: nothing to write, which is the
@@ -664,7 +644,7 @@ pub fn unheld(state: &State, pages: &BTreeMap<u32, String>) -> Option<String> {
     let mut why = Vec::new();
     for mode in &state.devices.modes {
         let pin = mode.pin.trim();
-        let Some(number) = state.devices.names.get(pin) else {
+        let Some(held) = crate::devmodes::pin(state, pin) else {
             why.push(format!("{pin} is not a pin name the pin table gives."));
             continue;
         };
@@ -693,15 +673,12 @@ pub fn unheld(state: &State, pages: &BTreeMap<u32, String>) -> Option<String> {
                 mode.mode, mode.page
             ));
         }
-        let labels = state.modes.functions.get(number);
-        if mode.kind == DEBUG
-            && !labels.is_some_and(|labels| labels.iter().any(|l| l == mode.state.trim()))
-        {
+        if mode.kind == DEBUG && !held.functions.iter().any(|l| l == mode.state.trim()) {
             why.push(format!(
                 "{pin} in {}: {} is not one of its functions ({}); a debug row names the function the pin carries.",
                 mode.mode,
                 mode.state,
-                labels.map_or(String::new(), |l| l.join(", "))
+                held.functions.join(", ")
             ));
         }
     }
@@ -719,8 +696,23 @@ pub fn replied(
     match (what, refusal) {
         ("dev-text", None) => {
             state.devices.text = handle;
+            crate::ask(state, "dev-pins", Phase::Devices)
+        }
+        ("dev-pins", None) => {
+            let pins = crate::pins::rows_read(view);
+            if let Some(per) = crate::pins::pins_fit(&pins) {
+                // More than the state keeps at once: fewer rows a chunk.
+                state.devices.per = per;
+                state.devices.next_per = per;
+                return crate::ask(state, "dev-pins", Phase::Devices);
+            }
+            state.devices.pins = pins;
             crate::ask(state, "dev-read", Phase::Devices)
         }
+        ("dev-pins", Some(refusal)) => give_up(
+            state,
+            &format!("the pins could not be read: {}", refusal.message),
+        ),
         ("dev-text", Some(refusal)) => give_up(
             state,
             &format!("the pages could not be read: {}", refusal.message),
@@ -894,18 +886,14 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
         .modes
         .iter()
         .map(|mode| {
-            let number = state.devices.names.get(mode.pin.trim());
-            let added = number.is_some_and(|n| {
-                let row = crate::pins::row_key(n);
+            let added = pin(state, &mode.pin).is_some_and(|p| {
                 state
                     .devices
                     .added
                     .iter()
-                    .any(|a| a.label == mode.state.trim() && a.row == row)
+                    .any(|a| a.label == mode.state.trim() && a.row == p.row)
             });
-            let kept = number
-                .and_then(|n| only_function(state, n))
-                .filter(|_| added);
+            let kept = only_function(state, &mode.pin).filter(|_| added);
             let why = if let Some(kept) = kept {
                 format!(
                     "Page {} states it: {}. The pin table does not list {}: added as a function of {}, which keeps {kept}, its only function before, as its default.",
@@ -964,18 +952,6 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
             made
         })
         .collect()
-}
-
-/// Keep each pin's number by its name as the pins are written (the chunk
-/// in hand): the modes name pins as the table prints them.
-pub fn keep(state: &mut State) {
-    let (from, _) = crate::pins::rows_span(state);
-    for (at, row) in state.chunk_rows.iter().enumerate() {
-        let name = row.name.trim().to_string();
-        let index = from.saturating_add(u32::try_from(at).unwrap_or(u32::MAX));
-        state.devices.rows.insert(name.clone(), index);
-        state.devices.names.insert(name, row.number.clone());
-    }
 }
 
 #[cfg(test)]

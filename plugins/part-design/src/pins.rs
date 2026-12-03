@@ -1661,9 +1661,6 @@ pub fn cited(state: &mut State) -> Vec<Request> {
         }
     }
     let mut requests = records(decisions);
-    // Each pin's functions, which its default is chosen among (P3).
-    crate::modes::keep(state);
-    crate::devmodes::keep(state);
     state.chunk_rows.clear();
     requests.extend(ask(state, "pin-edit", Phase::PinEdit));
     requests
@@ -1707,4 +1704,91 @@ fn split_function(state: &State, row: &Row) -> Option<String> {
         }
     }
     None
+}
+
+/// A row of the made part's working pinout, as `assist.pinout_rows` gives
+/// it: what a later stage needs of the pins in the chunk of rows it is on,
+/// read when it needs them, so the state holds only that chunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Pin {
+    /// Its place in the pin table, 1-based.
+    pub at: u32,
+    /// Its row key (`r12`).
+    pub row: String,
+    pub name: String,
+    /// Its function labels, in order.
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// Its default function, when it has one.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+impl Pin {
+    /// The function it takes with nothing selected: its default, or its
+    /// only function.
+    pub fn implicit(&self) -> Option<&str> {
+        self.default.as_deref().or(match self.functions.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// `assist.pinout_rows` for rows `from` to `to` of the working pinout.
+pub fn rows_call(state: &State, id: u32, from: u32, to: u32) -> Request {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Rows<'a> {
+        handle: &'a str,
+        from: u32,
+        count: u32,
+    }
+    Request::Call {
+        id,
+        entry: "assist.pinout_rows".into(),
+        params: crate::json(&Rows {
+            handle: &state.pin_doc,
+            from,
+            count: to.saturating_sub(from) + 1,
+        }),
+        want: vec!["/rows".into()],
+        dry_run: false,
+    }
+}
+
+/// The rows `assist.pinout_rows` answered with.
+pub fn rows_read(view: &str) -> Vec<Pin> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Rows {
+        #[serde(rename = "/rows", default)]
+        rows: Vec<Pin>,
+    }
+    codec::read::<Rows>(view.as_bytes(), limits::EVENT_BYTES)
+        .unwrap_or_default()
+        .rows
+}
+
+/// The rows `from` to `to` (1-based, inclusive) of a table of `terminals`
+/// rows, chunks of `per`: the chunk starting at `from`.
+pub fn span_of(from: u32, per: u32, terminals: u32) -> (u32, u32) {
+    let from = from.max(1);
+    let to = from
+        .saturating_add(per.clamp(1, CHUNK))
+        .saturating_sub(1)
+        .min(terminals.max(from));
+    (from, to)
+}
+
+/// The most bytes the pins of one chunk may take in the state, beside
+/// the rest of it: a quarter of the step's bound.
+pub const PINS_BYTES: usize = limits::STATE_BYTES / 4;
+
+/// How many rows a chunk may span when its pins, as read, take more than
+/// [`PINS_BYTES`] (with a quarter to spare); None when they fit.
+pub fn pins_fit(pins: &[Pin]) -> Option<u32> {
+    let bytes = json(&pins).len();
+    (bytes > PINS_BYTES && pins.len() > 1).then(|| fit(pins.len(), &[(bytes, PINS_BYTES)]))
 }

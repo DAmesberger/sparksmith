@@ -58,8 +58,8 @@ const REMOVE: &str = "remove";
 /// The longest message a rule carries (the engine's verdict message).
 const MAX_MESSAGE: usize = 512;
 /// The most bytes one chunk's rules may hold in the state, beside the
-/// rest of it: half the step's bound.
-pub const HELD_BYTES: usize = limits::STATE_BYTES / 2;
+/// rest of it: a quarter of the step's bound.
+pub const HELD_BYTES: usize = limits::STATE_BYTES / 4;
 /// The owner of a run of rules through the checks: the device modes
 /// make theirs per chunk; empty, the rules stage's own.
 const MODES: &str = "modes";
@@ -182,6 +182,9 @@ pub struct Rules {
     /// the working pinout (`rule-clear`).
     #[serde(default)]
     pub ended: String,
+    /// The pins of the chunk in hand, as the working pinout gives them.
+    #[serde(default)]
+    pub pins: Vec<crate::pins::Pin>,
 }
 
 impl Rules {
@@ -223,17 +226,13 @@ fn read(state: &mut State) -> Vec<Request> {
     rules.written.clear();
     rules.by_person = false;
     rules.ended.clear();
-    crate::ask(state, "rules", Phase::Rules)
+    // The chunk's pins first, as the working pinout gives them.
+    crate::ask(state, "rule-pins", Phase::Rules)
 }
 
 /// The rows of the chunk in hand, 1-based and inclusive.
 fn span(state: &State) -> (u32, u32) {
-    let from = state.rules.from.max(1);
-    let to = from
-        .saturating_add(state.rules.per.max(1))
-        .saturating_sub(1)
-        .min(state.terminals.max(from));
-    (from, to)
+    crate::pins::span_of(state.rules.from, state.rules.per, state.terminals)
 }
 
 /// The device modes' strapping and debug rules for the chunk of mode rows
@@ -290,17 +289,12 @@ fn from_modes(state: &State) -> Vec<Rule> {
     for mode in &devices.modes {
         let pin = mode.pin.trim();
         let tied = mode.state.trim();
-        let Some(number) = devices.names.get(pin) else {
+        let Some(held) = devices.pins.iter().find(|p| p.name == pin) else {
             continue;
         };
-        let row = crate::pins::row_key(number);
-        let default = devmodes::default_of(state, number);
-        let mut labels: Vec<&str> = state
-            .modes
-            .functions
-            .get(number)
-            .map(|l| l.iter().map(String::as_str).collect())
-            .unwrap_or_default();
+        let row = held.row.as_str();
+        let default = devmodes::default_of(state, pin);
+        let mut labels: Vec<&str> = held.functions.iter().map(String::as_str).collect();
         labels.extend(
             devices
                 .added
@@ -370,6 +364,10 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
         dry_run: false,
     };
     Some(match what {
+        "rule-pins" => {
+            let (from, to) = span(state);
+            crate::pins::rows_call(state, id, from, to)
+        }
         "rule-templates" => Request::Data {
             id,
             file: TEMPLATES.into(),
@@ -827,7 +825,11 @@ pub fn modelled(
     let rows = usize::try_from(to.saturating_sub(from) + 1).unwrap_or(1);
     state.rules.next_per = crate::pins::fit(
         rows,
-        &[(answer_bytes, limits::EVENT_BYTES), (held, HELD_BYTES)],
+        &[
+            (answer_bytes, limits::EVENT_BYTES),
+            (held, HELD_BYTES),
+            (json(&state.rules.pins).len(), crate::pins::PINS_BYTES),
+        ],
     );
     state.rules.rules = rules;
     state.rules.by_person = false;
@@ -850,14 +852,12 @@ fn outside(state: &State, rows: &[Row], from: u32, to: u32) -> Option<String> {
         .enumerate()
         .filter_map(|(at, row)| {
             let pin = row.pins.first().map_or("", |p| p.trim());
-            match state.devices.rows.get(pin) {
-                Some(r) if (from..=to).contains(r) => None,
-                Some(r) => Some(format!("rule {} names {pin} first, in row {r}", at + 1)),
-                None => Some(format!(
-                    "rule {} names {pin} first, which is not a pin name the pin table gives",
+            (!state.rules.pins.iter().any(|p| p.name == pin)).then(|| {
+                format!(
+                    "rule {} names {pin} first, which is not one of the pins in those rows",
                     at + 1
-                )),
-            }
+                )
+            })
         })
         .collect();
     (!wrong.is_empty()).then(|| {
@@ -963,6 +963,22 @@ pub fn replied(
             }
             read(state)
         }
+        ("rule-pins", None) => {
+            let pins = crate::pins::rows_read(view);
+            if let Some(per) = crate::pins::pins_fit(&pins) {
+                // More than the state keeps at once: fewer rows a chunk.
+                state.rules.per = per;
+                state.rules.next_per = per;
+                return crate::ask(state, "rule-pins", Phase::Rules);
+            }
+            state.rules.pins = pins;
+            crate::ask(state, "rules", Phase::Rules)
+        }
+        ("rule-pins", Some(refusal)) => finish(
+            state,
+            "left",
+            &format!("the pins could not be read: {}", refusal.message),
+        ),
         ("rule-cite", None) => {
             state.rules.pages = handle;
             crate::ask(state, "rule-page", Phase::Rules)

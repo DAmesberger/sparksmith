@@ -554,6 +554,9 @@ pub enum Request {
     /// Build a working pinout document in chunks behind a handle.
     #[serde(rename = "assist.pinout_edit")]
     PinoutEdit(Box<assist::PinoutEditParams>),
+    /// Read a run of a working pinout document's rows.
+    #[serde(rename = "assist.pinout_rows")]
+    PinoutRows(assist::PinoutRowsParams),
     /// Preview a working pinout document's import (`library.pinout_preview`).
     #[serde(rename = "assist.pinout_preview")]
     WorkingPreview(assist::WorkingPreviewParams),
@@ -684,6 +687,7 @@ declare_requests! {
     ReviewReport "assist.review_report" Read "Review report from a run's ledger" [in assist, effect(Pure), since(2, 1)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World), since(1, 0)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World), since(1, 0)],
+    PinoutRows "assist.pinout_rows" Read "Read rows of a working pinout document" [in assist, effect(World), since(2, 4)],
     WorkingPreview "assist.pinout_preview" Read "Preview a working pinout document" [in assist, long, link, effect(World), since(1, 0)],
     WorkingApply "assist.pinout_apply" Edit "Apply a working pinout document" [in library, review, since(3, 2), returns(pinout_applied)],
     HelpSearch "help.search" Read "Search offline help" [in help, effect(Pure), since(1, 0)],
@@ -1192,6 +1196,11 @@ impl Request {
                 PinoutEdit,
                 "Build a working pinout document in chunks behind a handle; the project does not change.",
                 "Set the working pinout document's header fields (format, device, variants), upsert peripherals and rules by label and pin rows by row key (at most 40 rows a call), remove rows or rules; clear starts over, new starts another document. All or nothing. Answers with the handle, the counts and per variant the pin numbers still missing. The handle lasts as long as the session.",
+            ),
+            entry!(
+                PinoutRows,
+                "Read a run of the working pinout document's rows: key, name, function labels and default.",
+                "From row `from` (1-based, in the document's order), `count` rows (at most 40 a call) of the working pinout document: each row's place, key, name, function labels and default, and how many rows the document has. Changes nothing.",
             ),
             entry!(
                 WorkingPreview,
@@ -2058,6 +2067,7 @@ impl Session {
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
             Request::PinoutEdit(params) => return self.pinout_edit(*params),
+            Request::PinoutRows(params) => return self.pinout_rows(params),
             Request::WorkingPreview(params) => return self.working_preview(params),
             Request::WorkingApply(params) => return self.working_apply(params),
             Request::HelpSearch(params) => return self.search_help(&params),
