@@ -90,8 +90,7 @@ pub struct Marking {
     pub note: String,
     /// The pages whose heading names the marking, as the outlines come.
     pub headings: Vec<Heading>,
-    /// The marking's page, and how it was found (`rule:heading`,
-    /// `rule:ordering-marking` or
+    /// The marking's page, and how it was found (`rule:heading` or
     /// `model`).
     pub document: String,
     pub page: u32,
@@ -289,14 +288,6 @@ fn request_for(state: &State, what: &str, id: u32, sheet: u32) -> Request {
             tools: Vec::new(),
             samples: 1,
         },
-        "mark-ordering" => call(
-            "assist.document_text",
-            text_map(&[
-                ("document", state.pages.document.clone()),
-                ("pages", state.pages.ordering.to_string()),
-            ]),
-            &["/text"],
-        ),
         "mark-read" => call(
             "assist.document_text",
             text_map(&[
@@ -700,34 +691,7 @@ pub fn replied(
                     .map(|sheet| (sheet.title.clone(), h.page))
             }) {
                 Some((document, page)) => page_found(state, document, page, "rule:heading"),
-                // No heading names it: the ordering page may still print
-                // it, as a column (TI's "Part marking"), before the model
-                // looks through the outlines.
-                None if state.pages.ordering > 0 => ask(state, "mark-ordering", Phase::Marking),
                 None => ask(state, "mark-page", Phase::Marking),
-            }
-        }
-        ("mark-ordering", refusal) => {
-            #[derive(Default, Deserialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Page {
-                #[serde(rename = "/text", default)]
-                text: String,
-            }
-            let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
-                Some(_) => Page::default(),
-            };
-            if names_marking(&page.text) {
-                // The page is read already: on to its lines.
-                let marking = &mut state.marking;
-                marking.document = state.pages.document.clone();
-                marking.page = state.pages.ordering;
-                marking.found_by = "rule:ordering-marking".into();
-                marking.text = handle;
-                ask(state, "mark-lines", Phase::Marking)
-            } else {
-                ask(state, "mark-page", Phase::Marking)
             }
         }
         ("mark-read", None) => {
@@ -770,8 +734,8 @@ pub fn replied(
             state.marking.missing = missing.clone();
             if missing.is_empty() {
                 let why = format!(
-                    "Read off page {} of {} (found by {}); every part is printed there.",
-                    state.marking.page, state.marking.document, state.marking.found_by
+                    "Read off page {} of {}; every part is printed there.",
+                    state.marking.page, state.marking.document
                 );
                 let mut requests = vec![Request::Record {
                     decisions: vec![marking_decision(state, "model", true, why)],
