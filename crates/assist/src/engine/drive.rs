@@ -371,7 +371,7 @@ impl Drive<'_> {
                 let mut handles = Vec::new();
                 for answer in answered.answers {
                     let written = view::text(&answer)?;
-                    answers.push(if written.len() <= room {
+                    answers.push(if view::carried(&written)? <= room {
                         written
                     } else {
                         String::new()

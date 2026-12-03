@@ -328,6 +328,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         DocumentText => assistant::document_text(cx),
         DocumentPage => assistant::document_page(cx),
         PinoutEdit => assistant::pinout_edit(cx),
+        PinoutRows => cx.typed::<super::super::assist::PinoutRowsReply>(),
         WorkingPreview => assistant::working_preview(cx),
         WorkingApply => assistant::working_apply(cx),
         HelpSearch => cx.typed::<crate::session::help::SearchReply>(),
