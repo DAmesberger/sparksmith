@@ -25,6 +25,24 @@ pub(crate) fn shipped() -> Vec<Listed> {
     load::list(Some(&folder), None, &HostCatalog)
 }
 
+/// The shipped workflows and the retired datasheet workflow, kept as the
+/// step runner's fixture (`crates/automation/tests/workflows`), listed as
+/// shipped: the window's tests run the step cards with it.
+pub(crate) fn with_fixture() -> Vec<Listed> {
+    let mut listed = shipped();
+    listed.extend(fixture());
+    listed.sort_by(|a, b| a.id.cmp(&b.id));
+    listed
+}
+
+/// The retired datasheet workflow alone, listed as shipped: a dropped PDF
+/// offers its card only.
+pub(crate) fn fixture() -> Vec<Listed> {
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/automation/tests/workflows");
+    load::list(Some(&folder), None, &HostCatalog)
+}
+
 #[derive(Clone, Debug)]
 struct Node {
     role: Role,
@@ -48,7 +66,7 @@ impl Chat {
         let dir = tempfile::tempdir()?;
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
-        let cards = WorkflowCards::with(shipped(), Some(dir.path().join("conversation")));
+        let cards = WorkflowCards::with(fixture(), Some(dir.path().join("conversation")));
         Ok(Self {
             ctx,
             size,
@@ -839,37 +857,37 @@ fn numbers_read_as_the_command_wire_does() -> Fallible {
 /// The palette and the `/` menu list workflows from their data, by words
 /// of the title, summary or intents.
 #[test]
-fn palette_and_slash_rows_come_from_the_workflows() {
+fn palette_and_slash_rows_come_from_the_workflows() -> Fallible {
     let listed = shipped();
-    // The two datasheet workflows, and the part plugin the library ships.
+    // The body workflow and the part plugin; the retired datasheet
+    // workflow no longer ships.
     let ids = |rows: Vec<MenuRow>| -> Vec<String> { rows.into_iter().map(|r| r.id).collect() };
     assert_eq!(
         ids(palette_rows(&listed, "datasheet")),
-        ["datasheet-to-body", "datasheet-to-component", "part-design"]
-            .map(|id| format!("{PALETTE_PREFIX}{id}"))
+        ["datasheet-to-body", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
-    let rows = palette_rows(&listed, "component");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].title, "Assistant: Datasheet → component");
-    assert_eq!(
-        rows[0].id,
-        format!("{PALETTE_PREFIX}datasheet-to-component")
-    );
-    assert!(rows[0].enabled);
-    // An intent's words: the datasheet workflow's and the part plugin's.
+    let rows = palette_rows(&listed, "part design");
+    let row = rows
+        .iter()
+        .find(|r| r.title == "Assistant: Part design")
+        .ok_or(format!("{rows:?}"))?;
+    assert_eq!(row.id, format!("{PALETTE_PREFIX}part-design"));
+    assert!(row.enabled);
+    // An intent's words: the part plugin's.
     assert_eq!(
         ids(palette_rows(&listed, "assistant: chip")),
-        ["datasheet-to-component", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
+        ["part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     assert!(palette_rows(&listed, "route the usb pair").is_empty());
     assert_eq!(menu_rows(&listed, "").len(), listed.len());
+    Ok(())
 }
 
 /// The `/` menu: Enter on the highlighted workflow shows its card.
 #[test]
 fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
     let ctx = egui::Context::default();
-    let mut cards = WorkflowCards::with(shipped(), None);
+    let mut cards = WorkflowCards::with(with_fixture(), None);
     let mut chosen = None;
     for pressed in [true, false] {
         let input = egui::RawInput {
@@ -904,7 +922,7 @@ fn a_workspace_signal_offers_what_names_it() -> Fallible {
     let ours = folder.join("datasheet-to-component");
     std::fs::create_dir_all(&ours)?;
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../library/assist/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/workflows/datasheet-to-component");
     let text = std::fs::read_to_string(shipped.join("workflow.json"))?.replace(
         r#""offer_when": [{"attachment": "application/pdf"}]"#,
         r#""offer_when": [{"attachment": "application/pdf"}, {"workspace": "component"}]"#,

@@ -9,11 +9,6 @@ The recordings hold the model's replies only. The `sparksmith-assist` tests (`te
 
 Replay one without the model (a recording that names no workflow replays as the conversation it holds; any PDF stands in; the recorded page views then answer with errors):
 
-```sh
-sparksmith design-part --replay examples/qwen3.8-flash-next/tlv757.recording.jsonl \
-  --provider openai --base-url http://localhost:8000/v1 --model RadixArk/Qwen3.8-Flash-Next-NVFP4 \
-  --context-tokens 262144 --vision yes --datasheet tlv757p.pdf \
-  --name TLV75733PDBVR --out new.sparksmith
-```
+`sparksmith design-part`, which replayed them from the command line, is retired (3 December 2026; part design replaces the datasheet workflow). The tests in `crates/assist/src/tests/flash_next.rs` still replay them: `cargo test -p sparksmith-assist flash_next`.
 
 [docs/datasheet-assistant.md](../../docs/datasheet-assistant.md#tuning-qwen38-flash-next) has the tuning steps and the comparison with Opus 5.5.

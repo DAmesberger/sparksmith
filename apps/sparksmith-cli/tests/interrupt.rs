@@ -1,11 +1,13 @@
-//! Ctrl-C during `design-part`: the first ends the run like the app's Stop
-//! and saves what it made with its recording; a second quits at once.
-//! The model is a local server that answers the package step, then streams
-//! without end (or says nothing at all).
+//! Ctrl-C during a headless workflow run (`design-body`): the first ends
+//! the run like the app's Stop and saves what it made with its recording;
+//! a second quits at once. The model is a local server that answers the
+//! package step, then streams without end (or says nothing at all).
 #![cfg(unix)]
 use serde_json::{Value, json};
 use sparksmith_assist::fixtures;
 use sparksmith_assist::model::record::Replay;
+use sparksmith_automation::Session;
+use sparksmith_automation::session::body::fixture_engine;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -51,9 +53,10 @@ fn serve(listener: TcpListener, begun: mpsc::Sender<u32>, talk: bool) {
                     "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
                 )?;
                 if n == 1 {
-                    let (step, result) = &fixtures::exr22_answers()[0];
                     let arguments = json!({"name": "assist.step_result",
-                        "params": {"step": step, "result": result}});
+                        "params": {"step": "plan", "result": {"generator": "chip",
+                            "preset": "resistor-2512", "pages": "r.pdf: drawing 2",
+                            "why": "2512 chip resistor"}}});
                     chunk(
                         &mut stream,
                         &json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "a1",
@@ -87,20 +90,27 @@ fn serve(listener: TcpListener, begun: mpsc::Sender<u32>, talk: bool) {
     });
 }
 
-fn design_part(dir: &Path, base: &str) -> Fallible<Child> {
-    let sheet = dir.join("exr22.pdf");
+/// `design-body` on a board with R1, its model at `base`.
+fn design_body(dir: &Path, base: &str) -> Fallible<Child> {
+    let mut session = Session::fixture(fixture_engine()?);
+    let saved = session.dispatch(json!({"command": "project.save",
+        "params": {"path": dir.join("board.sparksmith").to_string_lossy()}}));
+    assert_eq!(saved["ok"], true, "{saved}");
+    let sheet = dir.join("r.pdf");
     fixtures::exr22_datasheet(&sheet)?;
     let config = dir.join("config");
     std::fs::create_dir_all(&config)?;
     Ok(Command::new(env!("CARGO_BIN_EXE_sparksmith"))
         .env("SPARKSMITH_CONFIG_DIR", &config)
         .env("SPARKSMITH_CACHE_DIR", dir.join("cache"))
-        .args(["design-part", "--provider", "openai", "--base-url", base])
+        .args(["design-body", "--provider", "openai", "--base-url", base])
         .args(["--model", "scripted", "--context-tokens", "131072"])
-        .args(["--name", "EXR-22", "--datasheet"])
+        .args(["--designator", "R1", "--project"])
+        .arg(dir.join("board.sparksmith"))
+        .arg("--datasheet")
         .arg(&sheet)
         .arg("--out")
-        .arg(dir.join("exr22.sparksmith"))
+        .arg(dir.join("out.sparksmith"))
         .arg("--record")
         .arg(dir.join("run.jsonl"))
         .stderr(Stdio::piped())
@@ -144,7 +154,7 @@ fn started(talk: bool, dir: &Path) -> Fallible<(Child, mpsc::Receiver<String>)> 
     let base = format!("http://{}/v1", listener.local_addr()?);
     let (tx, begun) = mpsc::channel();
     serve(listener, tx, talk);
-    let mut child = design_part(dir, &base)?;
+    let mut child = design_body(dir, &base)?;
     let said = lines(&mut child)?;
     if begun.recv_timeout(PATIENCE).is_err() {
         child.kill()?;
@@ -164,19 +174,17 @@ fn ctrl_c_stops_the_run_and_saves_what_it_made() -> Fallible {
     let said = said.iter().collect::<Vec<_>>().join("\n");
     assert!(!status.success(), "{said}");
     assert!(said.contains("stopping: the run ends"), "{said}");
-    assert!(said.contains("drafts saved to"), "{said}");
+    assert!(said.contains("saved to"), "{said}");
     assert!(said.contains("recording: "), "{said}");
-    assert!(dir.path().join("exr22.sparksmith").exists());
+    assert!(dir.path().join("out.sparksmith").exists());
     let review: Value = serde_json::from_str(&std::fs::read_to_string(
-        dir.path().join("exr22.review.json"),
+        dir.path().join("out.review.json"),
     )?)?;
     assert_eq!(review["run"]["stop"], "cancelled", "{review:#}");
-    // The drafts of the answered package step, and the answer itself.
-    let drafts = review["run"]["drafts"].as_array().map_or(0, Vec::len);
-    assert!(drafts >= 4, "{review:#}");
+    // The answered package step.
     assert_eq!(
-        review["run"]["unfinished"]["answers"]["plan"]["generator"],
-        "module"
+        review["run"]["unfinished"]["answers"]["plan"]["preset"], "resistor-2512",
+        "{review:#}"
     );
     // The recording holds both replies, the second as it was stopped.
     let recorded = std::fs::read_to_string(dir.path().join("run.jsonl"))?;
@@ -200,6 +208,6 @@ fn a_second_ctrl_c_quits_at_once() -> Fallible {
     }
     interrupt(&child)?;
     assert_eq!(ended(&mut child)?.code(), Some(130));
-    assert!(!dir.path().join("exr22.sparksmith").exists());
+    assert!(!dir.path().join("out.sparksmith").exists());
     Ok(())
 }

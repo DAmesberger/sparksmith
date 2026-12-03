@@ -2,11 +2,11 @@
 //! thin transport over `sparksmith_automation::Session`.
 mod check_bodies;
 mod design_body;
-mod design_part;
 mod fab;
 mod fab_profile;
 mod firmware;
 mod interrupt;
+mod models;
 mod part;
 mod pinout;
 mod plugin;
@@ -93,7 +93,7 @@ fn usage() -> String {
         firmware::USAGE,
         fab_profile::USAGE,
         stackup::USAGE,
-        design_part::USAGE,
+        models::USAGE,
         design_body::USAGE,
         fab::USAGE,
         review_diff::USAGE,
@@ -432,10 +432,9 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "firmware" => firmware::run(rest),
         [command, rest @ ..] if command == "fab-profile" => fab_profile::run(rest),
         [command, rest @ ..] if command == "stackup" => stackup::run(rest),
-        [command, rest @ ..] if command == "design-part" => design_part::run(rest),
         [command, rest @ ..] if command == "design-body" => design_body::run(rest),
-        [command, rest @ ..] if command == "llm-key" => design_part::key(rest),
-        [command, rest @ ..] if command == "llm-profile" => design_part::profile(rest),
+        [command, rest @ ..] if command == "llm-key" => models::key(rest),
+        [command, rest @ ..] if command == "llm-profile" => models::profile(rest),
         [command, rest @ ..] if command == "review-diff" => review_diff::run(rest),
         [command, rest @ ..] if command == "part" => part::run(rest),
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),

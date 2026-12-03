@@ -1,4 +1,5 @@
-//! The datasheet-to-component workflow as an external agent runs it: the
+//! The retired datasheet-to-component workflow, kept as the step runner's
+//! fixture, as an external agent runs it: the
 //! `datasheet_to_component` prompt, then only MCP verb calls, scripted here
 //! in place of a model (no network, no model). The agent's steps end at
 //! `library.review_check`; publishing stays behind the import review gate
@@ -11,21 +12,31 @@ use crate::workflow::{HostCatalog, Loaded, METHOD_FILE, load};
 use crate::{Grant, Mode};
 use serde_json::{Value, json};
 
-/// The prompt of the shipped datasheet workflow.
+/// The prompt of the retired datasheet workflow.
 const DATASHEET_PART: &str = "datasheet_to_component";
 
-/// The shipped library's workflows that can run here.
+/// The shipped library's workflows that can run here, and the retired
+/// datasheet workflow kept as the fixture
+/// (`crates/automation/tests/workflows`).
 pub(super) fn shipped() -> Vec<Loaded> {
-    let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
-    load::available(&load::list(Some(&folder), None, &HostCatalog))
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut all = Vec::new();
+    for folder in ["../../library/assist/workflows", "tests/workflows"] {
+        all.extend(load::available(&load::list(
+            Some(&root.join(folder)),
+            None,
+            &HostCatalog,
+        )));
+    }
+    all.sort_by(|a, b| a.workflow.id.cmp(&b.workflow.id));
+    all
 }
 
-/// The shipped datasheet workflow's method, as on disk.
+/// The retired datasheet workflow's method, as on disk.
 fn method() -> Fallible<String> {
     Ok(std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../library/assist/workflows/datasheet-to-component")
+            .join("../../crates/automation/tests/workflows/datasheet-to-component")
             .join(METHOD_FILE),
     )?)
 }
@@ -217,18 +228,12 @@ fn the_prompt_is_listed_and_returns_the_workflow() -> Fallible<()> {
     Ok(())
 }
 
-/// One file is the source of both: the prompt serves the workflow's
-/// method.md, read when the server starts, and the skill points there.
+/// One file is the source: the prompt serves the workflow's method.md,
+/// read when the server starts.
 #[test]
 fn the_method_file_and_the_prompt_are_one_source() -> Fallible<()> {
     let on_disk = method()?;
     assert!(on_disk.starts_with("# Create a component from datasheets"));
-    let skill = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../skills/sparksmith-datasheet-part/SKILL.md"
-    ))?;
-    assert!(skill.starts_with("---\nname: sparksmith-datasheet-part\ndescription: "));
-    assert!(skill.contains("library/assist/workflows/datasheet-to-component/method.md"));
     let mut arguments = rmcp::model::JsonObject::new();
     arguments.insert("part".into(), json!("P"));
     arguments.insert("datasheets".into(), json!("a.pdf"));

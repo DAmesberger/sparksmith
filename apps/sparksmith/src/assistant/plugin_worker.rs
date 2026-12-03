@@ -329,7 +329,7 @@ mod tests {
     fn a_run_of_the_persons_copy_names_it() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../library/assist/workflows/datasheet-to-component");
+            .join("../../crates/automation/tests/workflows/datasheet-to-component");
         for (root, version) in [("shipped", "1.2"), ("user", "1.3")] {
             let to = temp.path().join(root).join("datasheet-to-component");
             std::fs::create_dir_all(&to)?;

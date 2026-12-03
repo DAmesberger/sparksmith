@@ -171,7 +171,7 @@ Not yet: the `review` person step does not ask (it comes with plans, `dry_run` a
 - **Live**, sent to the window as the same envelope (the live channel's `surface.call`); the window decides with its own grant (`live::grant`: every module but `files`, so opening, saving and starting a project stay the person's, refused with `gate.module`) and asks the person in the window.
 - **`show`** steers the window: `view.select` and `view.open` ([the window](#the-window-s5a)). Headless it answers `host.unavailable`.
 
-The prompts are the host's workflows, generated from their data (W1, [workflow format](workflow-format.md#mcp-prompts)); `datasheet_to_component` serves the datasheet workflow's `method.md`. [MCP surface, as built: S3](mcp-surface.md#as-built-s3-the-cut-over-14-november-2026) has the detail.
+The prompts are the host's workflows, generated from their data (W1, [workflow format](workflow-format.md#mcp-prompts)); `datasheet_to_body` serves the body workflow's `method.md` (`datasheet_to_component` was retired with its workflow on 3 December 2026). [MCP surface, as built: S3](mcp-surface.md#as-built-s3-the-cut-over-14-november-2026) has the detail.
 
 ## What S3 deleted
 

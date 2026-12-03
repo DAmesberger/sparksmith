@@ -41,7 +41,7 @@ pub const PROMPT_FILE: &str = "system-prompt.md";
 pub const PROFILES_FOLDER: &str = "profiles";
 /// The shipped reach profiles' folder inside `assist/`.
 pub const REACH_FOLDER: &str = "reach";
-/// The reach profile of the datasheet-to-component run.
+/// The reach profile of a datasheet run.
 pub const DATASHEET_REACH: &str = "datasheet-part";
 /// What the base prompt writes for the program's name.
 const PRODUCT_PLACEHOLDER: &str = "{product}";

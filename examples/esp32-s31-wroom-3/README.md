@@ -8,13 +8,7 @@ The first library part made with the datasheet assistant ([docs/datasheet-assist
 - **3D body.** The package's model is the built-in part file `library/parts/esp32-s31-wroom-3.solidcraft` ([part files](../../docs/part-files.md)): an ordinary parametric SolidCraft design, built at the values the replay's step 06b gives from the drawing (`width`, `length`, `board_thickness`, `can_width`, `can_length`, `can_height`). Its marking surfaces (`can_top`, `pcb_top`, …) are the file's `marking-*` construction planes. It builds exactly what the module builder built before (110 bodies, bounding boxes and volumes equal). After the replay regenerates the file, the switch is applied with `SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-automation write_the_example_part_file -- --ignored`, before the marking.
 - `wroom3.replay.jsonl`: the tool calls, replayable without network:
 
-```sh
-sparksmith design-part --replay examples/esp32-s31-wroom-3/wroom3.replay.jsonl \
-  --datasheet esp32-s31-wroom-3_wroom-3u_datasheet_en.pdf \
-  --datasheet esp32-s31_datasheet_en.pdf \
-  --datasheet esp-hardware-design-guidelines-en-master-esp32s31.pdf \
-  --name ESP32-S31-WROOM-3 --out new.sparksmith
-```
+  `sparksmith design-part`, which replayed it from the command line, is retired (3 December 2026; part design replaces the datasheet workflow). The tests in `crates/assist/src/tests/run1.rs` still replay it.
 
 - `run1/`: the first live Claude API run (`claude-opus-5-5`): its recorded responses (`run1.recording.jsonl`, in the neutral recording format since 5 November 2026, replayed by the `sparksmith-assist` tests) and the project it produced. Its pinout rows carry no source pages, so the review check (`library.review_check`, which the in-app runner's `submit_review` now runs) refuses its report and the replay ends refused. [docs/datasheet-assistant-run1.md](../../docs/datasheet-assistant-run1.md) compares it with the reference above; `sparksmith review-diff run1/esp32-s31-wroom-3.sparksmith esp32-s31-wroom-3.sparksmith run1 reference` lists the differences.
 

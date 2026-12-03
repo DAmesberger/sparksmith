@@ -218,9 +218,9 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
         assert_eq!(saved.limits.map(|l| l.minutes), Some(45));
         unfold(&mut ax, "Workflows")?;
         assert!(
-            ax.texts.iter().any(|t| {
-                t.starts_with("Datasheet → component v") || t == "datasheet-to-component"
-            }),
+            ax.texts
+                .iter()
+                .any(|t| { t.starts_with("Part design v") || t == "part-design" }),
             "{:?}",
             ax.texts
         );
@@ -857,7 +857,7 @@ fn shipped_and_copy(
     version: &str,
 ) -> Fallible<std::path::PathBuf> {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../library/assist/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/workflows/datasheet-to-component");
     for (root, edit) in [(shipped, None), (user, Some(version))] {
         let to = root.join("datasheet-to-component");
         std::fs::create_dir_all(&to)?;

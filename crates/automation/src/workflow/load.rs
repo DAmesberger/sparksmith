@@ -12,7 +12,9 @@
 //! reason and never runs ([`list`]). A workflow whose `needs` this host
 //! cannot meet, or whose steps call an entry it lacks or cannot reach, is
 //! listed as unavailable too, naming both versions or the entry
-//! ([`Workflow::availability`]).
+//! ([`Workflow::availability`]). A person's copy of a workflow that no
+//! longer ships ([`RETIRED`]) never runs: it is listed as unavailable,
+//! naming what replaced it.
 use super::{METHOD_FILE, StepKind, WORKFLOW_FILE, Workflow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -28,6 +30,15 @@ pub const FOLDER: &str = "workflows";
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 /// The most workflows read from one folder.
 pub const MAX_WORKFLOWS: usize = 64;
+
+/// Workflows that no longer ship, by id, with what took their place. A
+/// person's copy of one is no newer version of anything shipped, so it
+/// would otherwise run as their own workflow: it is listed as unavailable
+/// with this reason instead.
+pub const RETIRED: &[(&str, &str)] = &[(
+    "datasheet-to-component",
+    "Part design makes a part from its datasheets now",
+)];
 
 /// Where a workflow came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -191,6 +202,7 @@ pub fn list(shipped: Option<&Path>, user: Option<&Path>, catalog: &dyn Catalog) 
     let mut listed: Vec<Listed> = shipped
         .map(|folder| read_folders(folder, Source::Shipped))
         .unwrap_or_default();
+    let shipped_ids: Vec<String> = listed.iter().map(|l| l.id.clone()).collect();
     for copy in user
         .map(|folder| read_folders(folder, Source::User))
         .unwrap_or_default()
@@ -246,6 +258,20 @@ pub fn list(shipped: Option<&Path>, user: Option<&Path>, catalog: &dyn Catalog) 
     for entry in &mut listed {
         if let Some(loaded) = &entry.loaded {
             entry.why_not = loaded.workflow.availability(catalog);
+        }
+        // Retired here: nothing shipped has its id, so the copy is no
+        // newer version of a shipped one.
+        let retired = RETIRED
+            .iter()
+            .find(|(id, _)| *id == entry.id && !shipped_ids.contains(&entry.id));
+        if let (Source::User, Some((_, instead))) = (entry.source, retired) {
+            entry.why_not.insert(
+                0,
+                format!(
+                    "This workflow was retired. {instead}. Your copy in {} does not run.",
+                    entry.folder.display()
+                ),
+            );
         }
     }
     listed.sort_by(|a, b| a.id.cmp(&b.id));

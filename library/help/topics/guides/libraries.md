@@ -22,7 +22,7 @@
   "related": [
     "panel/libraries",
     "panel/component",
-    "workflow/datasheet-to-component"
+    "workflow/part-design"
   ],
   "since": "0.1.0",
   "summary": "Choose a component and its physical implementation, and keep the design tied to the revision you reviewed.",
@@ -34,7 +34,7 @@ A [[term/component-definition]] describes electrical terminals. A symbol draws t
 
 - In Schematic, choose Place. Type a package and a type, then a value, for example “resistor 0603 10k”. A value alone finds only placed parts that have it. Parts marked “not yet created” are made by a generator: press Enter to make and place one. Read the symbol, package and footprint beside the list. A component that is still a draft needs to be published before placement.
 - For an existing generic component, use the physical choice and field values in the search result. A single component can serve many values. To change a placed resistor's value, edit its instance property.
-- For a part that is not there, make your own: see [[guide/own-part]]. For a specific IC, use its manufacturer datasheet with [[workflow/datasheet-to-component]]. Verify the pin numbers, footprint and explicit mapping before publishing.
+- For a part that is not there, make your own: see [[guide/own-part]]. For a specific IC, use its manufacturer datasheet with [[workflow/part-design]]. Verify the pin numbers, footprint and explicit mapping before publishing.
 - To use a folder of parts, choose [[command/library.sources]] and add it. [[panel/libraries]] says what it must hold. When you place a published revision, the project keeps the definitions and assets needed to reopen it offline.
 - When a newer revision appears, read the affected instances, terminals and copper in the update preview. Apply the update only after the changes match the intended design.
 

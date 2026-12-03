@@ -90,7 +90,7 @@
     {"set": "held", "for": "person", "ask": "set up the assistant with my api key", "right": ["guide/ai-setup"]},
     {"set": "tune", "for": "person", "ask": "use claude with sparksmith", "right": ["guide/ai-setup", "command/app.connect-assistants"]},
     {"set": "held", "for": "person", "ask": "run a local model", "right": ["guide/ai-setup"]},
-    {"set": "tune", "for": "person", "ask": "make a part from a datasheet", "right": ["guide/own-part", "workflow/datasheet-to-component"]},
+    {"set": "tune", "for": "person", "ask": "make a part from a datasheet", "right": ["guide/own-part", "workflow/part-design"]},
     {"set": "held", "for": "person", "ask": "draw a footprint", "right": ["guide/own-part", "panel/component"]},
     {"set": "tune", "for": "person", "ask": "filled and capped via", "right": ["guide/via-types", "finding/board.via_*"]},
     {"set": "held", "for": "person", "ask": "via in pad", "right": ["guide/via-types", "finding/board.via_in_pad_open"]},

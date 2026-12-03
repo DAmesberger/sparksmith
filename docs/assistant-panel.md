@@ -14,7 +14,7 @@ In one line: **one chat; refined processes ("workflows") are data the chat finds
 |---|---|
 | Surface: one catalog, `Surface::call`, principals, grants with module ceilings, `Asker`, one error (ABI S0–S2b) | Built |
 | MCP on `2026-07-28`: six verbs (`find`, `describe`, `query`, `apply`, `act`, `show`), headless and live (ABI S3) | Built. `show` serves `view.select` and `view.open` (S5a) |
-| MCP prompt `datasheet_to_component` | Built. Generated from the workflow's data since W1: serves its `method.md`; title, description and arguments from `workflow.json` (`crates/automation/src/mcp/prompts.rs`) |
+| MCP prompt `datasheet_to_component` | Retired 3 December 2026 with its workflow (part design replaces it). Was built. Generated from the workflow's data since W1: serves its `method.md`; title, description and arguments from `workflow.json` (`crates/automation/src/mcp/prompts.rs`) |
 | Three Claude Code runs of that prompt | Done: footprints 0 nm against the sources, every pin right, about 17.5 USD ([run notes](datasheet-assistant-run-mcp-1.md)). Tooling defects T1–T11 found |
 | In-app datasheet runner (`crates/assist`): model layer, Anthropic and OpenAI-compatible backends, keychain keys, limits, recording and replay, profiles, PDF text and page images | Built. Since S6 its tools are the six verbs, called through `Surface::call` as the local agent under a reach profile; it still runs in a headless session of its own, not on the open project |
 | Workflow contract (W0): `workflow.json` format 1 with its load check, the ten controls, the `assist.*` signatures, the run's events; the datasheet workflow's `workflow.json` | Built ([workflow format](workflow-format.md)) |

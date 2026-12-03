@@ -1,7 +1,7 @@
 //! MCP prompts: the workflows ([`crate::workflow`]) any client can start,
 //! generated from their data (`docs/assistant-panel.md` §2.5). A
-//! workflow's prompt is named after its id (`datasheet-to-component` is
-//! `datasheet_to_component`), titled and described by its `title` and
+//! workflow's prompt is named after its id (`datasheet-to-body` is
+//! `datasheet_to_body`), titled and described by its `title` and
 //! `summary`, and takes its inputs as arguments, in the order its input
 //! steps ask for them. `prompts/get` serves its `method.md` as written, then
 //! the task built from the arguments. Nothing about a workflow is written

@@ -81,12 +81,7 @@ cargo run --locked --profile ci -p sparksmith-cli -- stdio --operator [FILE.spar
 cargo run --locked --profile ci -p sparksmith-cli -- mcp [--permission-mode MODE] [--allow-folder DIR]... [--wire-log NEW_FILE] [FILE.sparksmith]
 cargo run --locked --profile ci -p sparksmith-cli -- mcp --live [--port PORT] [--wire-log NEW_FILE]   # the project open in the desktop window
 cargo run --locked --profile ci -p sparksmith-cli -- mcp-replay WIRE.jsonl NEW_REPLAY.jsonl [--root DIR] [--session N]   # a recorded MCP run as a stdio replay
-ANTHROPIC_API_KEY=… cargo run --locked --profile ci -p sparksmith-cli -- design-part \
-  --datasheet PART.pdf --name PART --out part.sparksmith   # drafts + PART.review.md; publishes nothing
-cargo run --locked --profile ci -p sparksmith-cli -- design-part --provider openai \
-  --base-url http://localhost:11434/v1 --model MODEL --context-tokens N --vision yes \
-  --datasheet PART.pdf --name PART --out part.sparksmith   # the same on a local model
-cargo run --locked --profile ci -p sparksmith-cli -- design-body --project BOARD.sparksmith \
+ANTHROPIC_API_KEY=… cargo run --locked --profile ci -p sparksmith-cli -- design-body --project BOARD.sparksmith \
   --designator J16 --datasheet PART.pdf [--photo URL]... --out board-2.sparksmith   # a placed part's 3D body from its datasheet, footprint kept
 ```
 
