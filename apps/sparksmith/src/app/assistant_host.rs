@@ -797,6 +797,19 @@ impl App {
             self.generators.hold(Waiting::Chat { request, allowed });
             return;
         }
+        // A run's new project, refused over the person's unsaved work: the
+        // person's own question (save, don't save or cancel) is asked, as
+        // File › New asks it, and the call is answered once that ends
+        // ([`Self::serve_run_new`]), never run a second time.
+        if entry
+            && request.verb == "project.new"
+            && reply.envelope["ok"] != true
+            && asker.question.is_none()
+            && self.files.ask_new_for_run()
+        {
+            self.assistant.new_held = Some(request);
+            return;
+        }
         // The chat's own call: what it changed is the turn's.
         if request.run.is_none()
             && let Some(turn) = self.assistant.turn.as_mut()
@@ -820,6 +833,34 @@ impl App {
                 let _ = request.reply.send(reply);
             }
         }
+    }
+
+    /// The run's held `project.new`, answered once the person's question
+    /// ends: the new project the File › New path made, which the session
+    /// then counts as the one it started, or the person kept theirs open.
+    pub(super) fn serve_run_new(&mut self) {
+        let Some(ended) = self.files.take_run_new() else {
+            return;
+        };
+        let Some(request) = self.assistant.new_held.take() else {
+            return;
+        };
+        let called = match ended {
+            Ok(()) => {
+                self.assistant
+                    .session
+                    .started_new(self.engine.document().clone());
+                let revision = self.engine.revision();
+                Called {
+                    envelope: json!({"ok": true, "result": {"revision": revision}}),
+                    before: revision,
+                    after: revision,
+                }
+            }
+            Err(why) => Called::refused(json!({"ok": false, "error": {
+                "code": "file.kept", "message": why}})),
+        };
+        let _ = request.reply.send(called);
     }
 
     /// Hold `request` as an Ask card about `question`.

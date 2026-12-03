@@ -252,6 +252,9 @@ pub struct Assistant {
     pub notes: Vec<String>,
     pub turn: Option<OpenTurn>,
     pub held: Option<Held>,
+    /// A run's `project.new` waiting on the person's answer to the
+    /// unsaved-changes question, answered once that ends.
+    pub new_held: Option<crate::assistant::worker::ToolRequest>,
     /// A question card the turn waits on.
     pub asking: Option<Asking>,
     /// The session the chat's calls run in, over the window's engine; it
@@ -300,6 +303,7 @@ impl Default for Assistant {
             notes: Vec::new(),
             turn: None,
             held: None,
+            new_held: None,
             asking: None,
             session: Session::lending(),
             model: None,

@@ -1406,6 +1406,7 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         document: EditorFile,
@@ -1413,6 +1414,20 @@ impl App {
         identity: Option<sparksmith_io::DiskIdentity>,
         recovered: bool,
         saved: Option<EditorFile>,
+    ) {
+        self.replace_for(document, path, identity, recovered, saved, false);
+    }
+
+    /// [`Self::replace`]; `for_run`: the new project a run asked for
+    /// ([`crate::file_ui::FileUi::ask_new_for_run`]), which the run goes on in.
+    fn replace_for(
+        &mut self,
+        document: EditorFile,
+        path: Option<PathBuf>,
+        identity: Option<sparksmith_io::DiskIdentity>,
+        recovered: bool,
+        saved: Option<EditorFile>,
+        for_run: bool,
     ) {
         let name = path
             .as_ref()
@@ -1426,8 +1441,15 @@ impl App {
             self.say(Level::Error, format!("Open failed: {error}"));
             return;
         }
-        self.document_replaced();
+        if for_run {
+            // A run's new project, made after the person's answer: the run
+            // carries on in it, so the conversation is kept.
+            self.editors_replaced();
+        } else {
+            self.document_replaced();
+        }
         match self.files.adopt(&self.engine, path, identity, recovered) {
+            Ok(()) if for_run => self.say(Level::Info, "AI assistant opened a new project"),
             Ok(()) if recovered => {
                 self.say(Level::Info, format!("Recovered {name}; save it to keep it"));
             }
@@ -1588,7 +1610,15 @@ impl App {
                     identity,
                     recovered,
                     saved,
-                } => self.replace(*document, path, identity, recovered, saved.map(|s| *s)),
+                    for_run,
+                } => self.replace_for(
+                    *document,
+                    path,
+                    identity,
+                    recovered,
+                    saved.map(|s| *s),
+                    for_run,
+                ),
 
                 Effect::FirstSave { given, saved } => {
                     self.engine.adopt_first_save(&given);
@@ -2101,6 +2131,7 @@ impl eframe::App for App {
         self.poll_sheet(&ctx);
         self.refill_fills(&ctx);
         self.file_effects(&ctx);
+        self.serve_run_new();
         self.recent_projects(&ctx);
         // What a generator's answer lets run.
         self.serve_generator_wait(&ctx);
