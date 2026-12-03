@@ -115,18 +115,15 @@ fn ended(ax: &Ax) -> bool {
     ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
 }
 
-/// The app with both plugins listed, as the app lists them from their
-/// folder, and the original demonstration project written in a folder:
+/// The app with both plugins listed, as the app lists them from the shipped
+/// library's workflows, and the original demonstration project written in
+/// a folder:
 /// its project file's path.
 fn with_the_demo(ax: &mut Ax) -> Fallible<std::path::PathBuf> {
-    let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
-    let listed: Vec<_> = ["kicad-import", "part-design"]
+    let workflows = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
+    let listed: Vec<_> = load::list(Some(&workflows), None, &HostCatalog)
         .into_iter()
-        .flat_map(|id| {
-            load::list(Some(&plugins.join(id)), None, &HostCatalog)
-                .into_iter()
-                .filter(move |l| l.id == id)
-        })
+        .filter(|l| l.id == "kicad-import" || l.id == "part-design")
         .collect();
     assert_eq!(listed.len(), 2, "both plugins are listed");
     ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
