@@ -108,7 +108,7 @@ Every command has a permission class: read, edit, ask or never, shown by `find` 
 
 `mcp-replay WIRE.jsonl NEW_REPLAY.jsonl [--root DIR] [--session N]` turns a wire log into an engine replay: the JSON-lines requests that rebuild the project through `stdio --operator`, with no model. Run it with the build that served the run, because it maps each call with that build's own verbs.
 
-- **Kept:** every accepted call that changes something. That is each `apply`, each `act` (saves, exports, publishing, `project.new`, `project.open`) and the reads that hold session state a later call builds on (`assist.pinout_edit` and `assist.pinout_preview`, which `assist.pinout_apply` imports from).
+- **Kept:** every accepted call that changes something. That is each `apply`, each `act` (saves, exports, publishing, `project.new`, `project.open`) and the reads that hold session state a later call builds on (`assist.pinout_edit`, `assist.pinout_rows` and `assist.pinout_preview`, which `assist.pinout_apply` imports from).
 - **Dropped:** refused and failed calls, dry runs, every other read, and `find`, `describe` and `show`.
 - **Paths** inside the run's folder come out relative to it. The folder is `--root`, or the one folder the wire log's first row names.
 - **Stops, naming the call,** on anything it cannot map: an accepted call this build does not read, a kept call without an answer, a revision the kept calls do not explain (something outside the record changed the project), a path outside the folder, or a call that builds on what a refused call left behind. It writes nothing then, and never replaces a file.

@@ -393,7 +393,8 @@ fn finished(state: &mut State, folder: &str) -> Vec<Request> {
         crate::STATUS_DONE,
         &format!("{published}."),
     );
-    let summary = crate::summary_line(state, Outcome::Made);
+    // The summary is written as the run ends, with the open count.
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Made, summary, result)
@@ -661,7 +662,7 @@ fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
         crate::STATUS_OPEN,
         &format!("Not published: {}.", why.trim_end_matches('.')),
     );
-    let summary = crate::summary_line(state, Outcome::Partial);
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)

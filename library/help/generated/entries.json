@@ -252,6 +252,20 @@
     }
   },
   {
+    "id": "entry/assist.pinout_rows",
+    "title": "Read rows of a working pinout document",
+    "summary": "Read a run of the working pinout document's rows: key, name, function labels and default.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "368e942410b0ba4a",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/assist.review_report",
     "title": "Review report from a run's ledger",
     "summary": "Build the review report of a plugin run from its ledger, for library.review_check.",
