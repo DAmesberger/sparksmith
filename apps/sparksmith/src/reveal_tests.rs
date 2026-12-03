@@ -77,7 +77,7 @@ fn the_rect_registry_does_not_grow_per_frame() {
     let mut copy = Vec::new();
     let mut capacities = Vec::new();
     for _ in 0..200 {
-        ctx.run_ui(egui::RawInput::default(), |ui| {
+        crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             begin_frame(ui.ctx());
             for (i, id) in ["route", "via", "tune", "fill"].into_iter().enumerate() {
                 let rect = Rect::from_min_size(pos2(i as f32 * 60.0, 0.0), vec2(56.0, 60.0));
@@ -89,9 +89,7 @@ fn the_rect_registry_does_not_grow_per_frame() {
                 .ctx()
                 .data_mut(|d| d.get_temp_mut_or_default::<Targets>(slot()).capacity());
             capacities.push((capacity, copy.capacity()));
-        })
-        .textures_delta
-        .clear();
+        });
         assert_eq!(copy.len(), 5);
     }
     assert!(

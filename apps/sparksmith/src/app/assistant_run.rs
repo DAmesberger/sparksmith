@@ -13,15 +13,19 @@
 //! ended and its result with the person's next message; Just chat tells the
 //! model the card was declined.
 use super::App;
+use crate::assistant::plugin_worker::{self, FromPlugin, PluginStart};
 use crate::assistant::worker::{self, FromRun, RunStart};
 use crate::assistant::{RunDone, State};
 use crate::kit::severity::Level;
+use crate::run_blocks::{RunAction, RunBlock};
 use crate::workflow_cards::CardAction;
+use sparksmith_assist::engine::{End, PluginOutcome};
 use sparksmith_assist::model::{Budget, ModelProfile};
 use sparksmith_assist::workflow::control::{ControlAnswer, ControlCard};
 use sparksmith_assist::workflow::event::{OfferedBy, RunEnd, WorkflowEvent};
 use sparksmith_assist::workflow::runner::WorkflowOutcome;
 use sparksmith_assist::{AssistLibrary, RunConfig};
+use sparksmith_generator_abi::step::Outcome;
 use std::sync::Arc;
 use std::sync::mpsc::TryRecvError;
 
@@ -30,6 +34,14 @@ const PER_FRAME: usize = 64;
 /// Characters of a run's result the model is told; it reads more with the
 /// verbs.
 const RESULT_CHARS: usize = 4_000;
+/// How a plugin run's id starts: its block's key follows.
+const PLUGIN_RUN: &str = "plugin:";
+/// Where plugin runs are kept, in the app's data folder.
+const RUNS_FOLDER: &str = "runs";
+
+fn plugin_run_id(key: u64) -> String {
+    format!("{PLUGIN_RUN}{key}")
+}
 
 /// The run's model configuration: the run profile Settings › AI's model
 /// selects (shipped or the person's own), the person's limits as `budget`
@@ -96,6 +108,9 @@ impl App {
                     }
                 }
                 CardAction::JustChat { card } => {
+                    // The card is gone: the keyboard goes back to the composer,
+                    // never on to the canvas.
+                    ctx.memory_mut(|m| m.request_focus(crate::assistant::Assistant::composer_id()));
                     if let Some(WorkflowEvent::Offered { title, .. }) =
                         self.workflow_cards.offered_event(&card, OfferedBy::Person)
                     {
@@ -129,7 +144,9 @@ impl App {
                     }
                 }
                 // The window carries these out when they are chosen.
-                CardAction::Show { .. } | CardAction::PickFiles { .. } => {}
+                CardAction::Show { .. }
+                | CardAction::PickFiles { .. }
+                | CardAction::PickProject { .. } => {}
             }
         }
         self.workflow_cards.outbox.extend(waiting);
@@ -167,8 +184,14 @@ impl App {
             }
         };
         self.assistant.permissions = Some(permissions);
-        let started = self
-            .chat_grant()
+        // A plugin run reaches what the app's plugin-run profile allows (held
+        // to the plugin's own reach); a prompt workflow, what the chat does.
+        let grant = if loaded.workflow.module.is_some() {
+            self.plugin_grant()
+        } else {
+            self.chat_grant()
+        };
+        let started = grant
             .and_then(|(grant, _)| {
                 Ok((
                     grant,
@@ -181,6 +204,10 @@ impl App {
             })
             .and_then(|(grant, config)| {
                 let wake = ctx.clone();
+                let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || wake.request_repaint());
+                if loaded.workflow.module.is_some() {
+                    return self.start_plugin(loaded, inputs, grant, config, model.connect, wake);
+                }
                 worker::start_run(
                     RunStart {
                         loaded,
@@ -189,7 +216,7 @@ impl App {
                         config,
                     },
                     model.connect,
-                    Arc::new(move || wake.request_repaint()),
+                    wake,
                 )
             });
         match started {
@@ -201,11 +228,307 @@ impl App {
         }
     }
 
+    /// Start the plugin of `loaded` (a workflow with a module of its own) on
+    /// the engine's host loop: one block in the chat, kept in a folder of
+    /// the app's data folder ([`RUNS_FOLDER`]).
+    fn start_plugin(
+        &mut self,
+        loaded: sparksmith_assist::workflow::Loaded,
+        inputs: serde_json::Map<String, serde_json::Value>,
+        grant: sparksmith_automation::Grant,
+        config: RunConfig,
+        connect: worker::Connect,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<worker::RunJob, String> {
+        let title = loaded.workflow.title.clone();
+        let mut block = RunBlock::new(&title);
+        block.started = Some(std::time::Instant::now());
+        let key = self.assistant.blocks.add(block);
+        // The chat's meter counts this run's model use from here.
+        self.assistant.conversation.usage = sparksmith_assist::chat::Use::default();
+        // In the app's own folder, never the project's: a record holds
+        // the model's replies.
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let data = self
+            .assistant
+            .data_dir
+            .clone()
+            .or_else(|| sparksmith_io::settings::UserDirs::data_from_env().ok());
+        let folder = data
+            .as_ref()
+            .map(|data| data.join(RUNS_FOLDER).join(format!("run-{started}-{key}")));
+        // Every run is a measurement: its log line goes beside `runs/`.
+        let log = data
+            .as_ref()
+            .map(|data| data.join(sparksmith_assist::engine::measure::LOG_FILE));
+        // The other plugins it may start as children.
+        let children = self.child_plugins(&loaded.workflow.id);
+        let mut job = plugin_worker::start_plugin_run(
+            PluginStart {
+                loaded,
+                inputs,
+                grant,
+                config,
+                folder,
+                log,
+                children,
+            },
+            connect,
+            wake,
+        )?;
+        job.run = Some(plugin_run_id(key));
+        self.assistant
+            .conversation
+            .items
+            .push(crate::assistant::Item::Run(key));
+        Ok(job)
+    }
+
+    /// The plugins (workflows with a module of their own) available here
+    /// besides `id`: what a run of `id` may start as children. Its grant
+    /// holds each to the parent's reach.
+    fn child_plugins(&mut self, id: &str) -> Vec<sparksmith_assist::workflow::Loaded> {
+        self.workflow_cards
+            .listed()
+            .iter()
+            .filter(|l| l.id != id && l.available())
+            .filter_map(|l| l.loaded.clone())
+            .filter(|l| l.workflow.module.is_some())
+            .collect()
+    }
+
+    /// What a plugin run sent.
+    fn plugin_news(&mut self, news: FromPlugin) {
+        let Some(key) = self.plugin_key() else {
+            return;
+        };
+        match news {
+            FromPlugin::Started {
+                title,
+                layouts,
+                documents,
+                warning,
+                folder,
+            } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.title = title;
+                    block.set_layouts(&layouts);
+                    block.pages.set_documents(documents);
+                    block.warning = warning;
+                    block.pages.set_folder(folder.clone());
+                    block.folder = folder;
+                }
+                let title = self
+                    .assistant
+                    .blocks
+                    .get(key)
+                    .map(|b| b.title.clone())
+                    .unwrap_or_default();
+                self.assistant.notes.push(format!(
+                    "The plugin run \"{title}\" started; the person follows it in its block."
+                ));
+            }
+            FromPlugin::Rows(rows) => {
+                self.assistant.blocks.apply(key, &rows);
+                self.plugin_usage(key);
+                self.assistant.conversation.state = State::Running;
+            }
+            FromPlugin::ItemData { id, data } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.set_item_data(id, data);
+                }
+            }
+            FromPlugin::ChildStarted { n, layouts } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.child_layouts(n, &layouts);
+                }
+            }
+            FromPlugin::ChildRows { n, rows } => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.apply_child(n, &rows);
+                }
+                self.plugin_usage(key);
+            }
+            FromPlugin::Waiting(ids) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.set_waiting(&ids);
+                }
+                self.assistant.conversation.state = State::Waiting;
+            }
+            FromPlugin::Note(text) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.note(&text);
+                }
+            }
+            FromPlugin::Done(result) => self.finish_plugin(key, *result),
+        }
+    }
+
+    /// The chat's meter: what the run of block `key` used so far, its
+    /// model requests and tokens from the record and the time since it
+    /// started.
+    fn plugin_usage(&mut self, key: u64) {
+        let Some(block) = self.assistant.blocks.get(key) else {
+            return;
+        };
+        let used = block.used;
+        self.assistant.conversation.usage = sparksmith_assist::chat::Use {
+            requests: used.requests,
+            output_tokens: used.output_tokens,
+            tokens: used.input_tokens.saturating_add(used.output_tokens),
+            seconds: block.started.map_or(0.0, |s| s.elapsed().as_secs_f64()),
+            usage_estimated: false,
+            reported: sparksmith_assist::usage::Usage {
+                input_tokens: used.input_tokens,
+                output_tokens: used.output_tokens,
+                ..Default::default()
+            },
+        };
+    }
+
+    /// The block key of the plugin run going on.
+    fn plugin_key(&self) -> Option<u64> {
+        self.assistant
+            .run
+            .as_ref()
+            .and_then(|job| job.run.as_deref())
+            .and_then(|run| run.strip_prefix(PLUGIN_RUN))
+            .and_then(|key| key.parse().ok())
+    }
+
+    /// The plugin run of block `key` ended: the block folds to its summary
+    /// with Undo run, and the model is told the summary and the result.
+    fn finish_plugin(&mut self, key: u64, result: Result<PluginOutcome, String>) {
+        self.assistant.run = None;
+        self.assistant.held = None;
+        if self.assistant.blocks.larger.is_some_and(|(k, _)| k == key) {
+            self.assistant.blocks.larger = None;
+        }
+        let outcome = match result {
+            Ok(outcome) => outcome,
+            Err(why) => {
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.finish(Some(why.clone()), false);
+                }
+                self.assistant
+                    .notes
+                    .push(format!("The plugin run could not start: {why}"));
+                self.assistant.conversation.state = State::Error(why);
+                return;
+            }
+        };
+        let (failed, stopped, result) = match &outcome.end {
+            End::Ended(ended) => (
+                None,
+                ended.outcome == Outcome::Cancelled,
+                cut(ended.result.clone()),
+            ),
+            End::Waiting => (
+                Some("nobody was left to answer it".to_owned()),
+                false,
+                String::new(),
+            ),
+            End::Failed(why) => (Some(why.clone()), false, String::new()),
+        };
+        // The run's undo steps: its first turn's and one per checkpoint.
+        let mut labels = vec![outcome.label.clone()];
+        if let Some(block) = self.assistant.blocks.get(key) {
+            labels.extend(block.labels.iter().cloned());
+        }
+        let top = self.engine.undo_step().map(|s| s.line());
+        let changed = top.is_some_and(|top| labels.contains(&top));
+        if changed {
+            let after = self.engine.revision();
+            for label in labels {
+                self.assistant.runs.push(RunDone {
+                    run: plugin_run_id(key),
+                    label,
+                    after,
+                });
+            }
+        }
+        let summary = match self.assistant.blocks.get_mut(key) {
+            Some(block) => {
+                block.finish(failed.clone(), changed);
+                block.summary().unwrap_or_default().to_owned()
+            }
+            None => String::new(),
+        };
+        // The run's model use counts in the conversation's.
+        self.plugin_usage(key);
+        let spent = self.assistant.conversation.usage.reported;
+        self.assistant.conversation.spent.add(&spent);
+        // From now on the block is what its record says.
+        if let Err(why) = self.assistant.blocks.reread(key)
+            && let Some(block) = self.assistant.blocks.get_mut(key)
+        {
+            block.note(&format!("The run's record could not be read back: {why}"));
+        }
+        self.assistant.conversation.state = if stopped { State::Stopped } else { State::Idle };
+        let mut note = format!("The plugin run \"{}\" ended", outcome.label);
+        match failed {
+            Some(why) => note.push_str(&format!(": {why}.")),
+            None => note.push_str(&format!(": {summary}.")),
+        }
+        if let Some(warning) = self
+            .assistant
+            .blocks
+            .get(key)
+            .and_then(|b| b.warning.clone())
+        {
+            note.push_str(&format!(" {warning}."));
+        }
+        if !result.is_empty() {
+            note.push_str(&format!(" Its result: {result}"));
+        }
+        self.assistant.notes.push(note);
+    }
+
+    /// Esc puts an item open larger back in the chat, as it closes a
+    /// dialog (`kit::dialog::keyboard`); a field being typed in keeps its
+    /// own Esc. Taken before any canvas sees it.
+    pub(super) fn larger_keys(&mut self, ctx: &egui::Context) {
+        if self.assistant.blocks.larger.is_some()
+            && !ctx.text_edit_focused()
+            && crate::kit::dialog::keyboard(ctx, false)
+                == Some(crate::kit::dialog::DialogAction::Cancel)
+        {
+            self.assistant.blocks.larger = None;
+        }
+    }
+
+    /// What the person did in the run blocks: answers and Stop reach the
+    /// run, Undo run takes it back.
+    pub(super) fn serve_blocks(&mut self) {
+        for action in std::mem::take(&mut self.assistant.blocks.outbox) {
+            match action {
+                RunAction::Waited { key, waited } => {
+                    if self.plugin_key() == Some(key)
+                        && let Some(sender) =
+                            self.assistant.run.as_ref().and_then(|j| j.waited.as_ref())
+                    {
+                        let _ = sender.send(waited);
+                        self.assistant.conversation.state = State::Running;
+                    }
+                }
+                RunAction::Stop { key } => {
+                    if self.plugin_key() == Some(key) {
+                        self.generators.stop_chat();
+                        self.assistant.stop();
+                    }
+                }
+                RunAction::UndoRun { key } => self.undo_plugin_run(key),
+            }
+        }
+    }
+
     /// What the run sent since the last frame: its events, its calls, its
     /// work on the chat's session and its end.
     pub(super) fn serve_run(&mut self, ctx: &egui::Context) {
         for _ in 0..PER_FRAME {
-            if self.assistant.held.is_some() {
+            if self.assistant.held.is_some() || self.assistant.new_held.is_some() {
                 return;
             }
             let Some(job) = &self.assistant.run else {
@@ -229,6 +552,7 @@ impl App {
                     let _ = done.send(());
                 }
                 FromRun::Done(result) => self.finish_run(*result),
+                FromRun::Plugin(news) => self.plugin_news(news),
             }
         }
         // More are waiting: take them next frame.
@@ -297,6 +621,33 @@ impl App {
         self.assistant.notes.push(note);
     }
 
+    /// Undo run on a plugin run's block: each of the run's undo steps,
+    /// newest first, while the design still stands where the run left it.
+    fn undo_plugin_run(&mut self, key: u64) {
+        let id = plugin_run_id(key);
+        let done: Vec<&RunDone> = self.assistant.runs.iter().filter(|d| d.run == id).collect();
+        let labels: Vec<String> = done.iter().map(|d| d.label.clone()).collect();
+        let standing = done.first().is_some_and(|d| self.engine.still_at(d.after));
+        if !standing {
+            self.say(
+                Level::Warning,
+                "The run can't be undone from its block: the design changed since it ran",
+            );
+            return;
+        }
+        for _ in 0..labels.len() {
+            match self.engine.undo_step().map(|s| s.line()) {
+                Some(top) if labels.contains(&top) => self.history(false),
+                _ => break,
+            }
+        }
+        self.assistant.runs.retain(|d| d.run != id);
+        if let Some(block) = self.assistant.blocks.get_mut(key) {
+            block.undo = false;
+            block.note("Undone");
+        }
+    }
+
     /// Undo run on a result card: the run's one undo step, while the
     /// document still stands where the run left it.
     fn undo_run(&mut self, run: &str) {
@@ -319,3 +670,19 @@ impl App {
 #[cfg(test)]
 #[path = "assistant_run_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "plugin_run_tests.rs"]
+mod plugin_tests;
+
+#[cfg(test)]
+#[path = "part_design_tests.rs"]
+mod part_design_tests;
+
+#[cfg(test)]
+#[path = "kicad_import_tests.rs"]
+mod kicad_import_tests;
+
+#[cfg(test)]
+#[path = "items_run_tests.rs"]
+mod items_run_tests;

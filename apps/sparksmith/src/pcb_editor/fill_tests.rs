@@ -98,7 +98,8 @@ fn canvas(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -111,7 +112,6 @@ fn canvas(
             command = editor.canvas(ui, engine);
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -122,7 +122,8 @@ fn card(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 900.0))),
             events,
@@ -133,7 +134,6 @@ fn card(
             let _ = refusal::take_mark(ui.ctx());
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 

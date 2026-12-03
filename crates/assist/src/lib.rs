@@ -32,6 +32,7 @@ pub mod board_script;
 pub mod chat;
 pub mod desk;
 pub mod documents;
+pub mod engine;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures;
 pub mod harness;

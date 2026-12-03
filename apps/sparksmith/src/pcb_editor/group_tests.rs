@@ -22,7 +22,8 @@ fn frame(
     let mut command = None;
     let mut all = vec![egui::Event::ModifiersChanged(modifiers)];
     all.extend(events);
-    let mut output = ctx.run_ui(
+    crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
             events: all,
@@ -30,7 +31,6 @@ fn frame(
         },
         |ui| command = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     command
 }
 
@@ -805,5 +805,33 @@ fn picking_a_washer_inspects_the_board_hole_in_both_views() -> Fallible {
     let at = view_of(&editor, &engine).screen([center[0] + 0.75, center[1]]);
     click(&mut editor, &engine, &ctx, at, egui::Modifiers::NONE);
     assert_eq!(editor.inspected(engine.project()), Inspected::Hole(hole));
+    Ok(())
+}
+
+/// GUI check 2, N4: a kind the filter leaves out is not dragged (the press
+/// draws a rectangle), and switching it off deselects it, so Delete, Rotate
+/// and Flip have nothing of it.
+#[test]
+fn a_drag_obeys_the_filter_and_switching_a_kind_off_deselects_it() -> Fallible {
+    let engine = board(ROUTED)?;
+    let r1 = by(&engine, "R1")?;
+    let (mut editor, ctx) = setup(&engine);
+    let none = egui::Modifiers::NONE;
+    let a = part_at(&editor, &engine, r1)?;
+    let to = a + egui::vec2(0.0, 60.0);
+    // With Parts on the same drag moves it.
+    assert!(drag(&mut editor, &engine, &ctx, a, to, none).is_some());
+    editor.filter_mut().parts = false;
+    editor.deselect_filtered(engine.project());
+    assert!(editor.selected().is_empty(), "R1 is deselected");
+    assert!(drag(&mut editor, &engine, &ctx, a, to, none).is_none());
+    assert!(editor.selected().parts.is_empty());
+    // A mixed selection keeps what is still allowed.
+    *editor.filter_mut() = SelectFilter::default();
+    editor.select_all(engine.project());
+    editor.filter_mut().parts = false;
+    editor.deselect_filtered(engine.project());
+    let track = engine.project().tracks.first().ok_or("no track")?.id;
+    assert_eq!(editor.selected_track(), Some(track));
     Ok(())
 }

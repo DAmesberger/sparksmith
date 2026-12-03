@@ -1,0 +1,37 @@
+{
+  "id": "exr6-drawing-labels-lost",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exr6.pdf"
+    ],
+    "part": "Exemplar EXR-6DBVR"
+  },
+  "truth": [
+    {
+      "decision": "part/known",
+      "value": "no",
+      "source": "no library has it (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "pages",
+      "value": "{\"document\":\"exr6.pdf\",\"drawing\":2,\"land_pattern\":0,\"ordering\":3,\"pin_table\":1}",
+      "source": "the three pages (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/code",
+      "value": "SOT-23-6",
+      "source": "page 2, the drawing's heading (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "package/generator",
+      "value": "tabbed/tabbed-sot-23-6",
+      "source": "six leads on a 0.95 mm pitch, page 2, whose text has lost its dimension labels (the case is made up: its datasheet is the text in pages.json)"
+    },
+    {
+      "decision": "marking/text",
+      "value": "EX6",
+      "source": "page 3, top marking (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}

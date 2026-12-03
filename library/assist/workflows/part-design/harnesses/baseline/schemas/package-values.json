@@ -1,0 +1,21 @@
+{
+  "help": "The values the datasheet states for the package, as printed.",
+  "fields": {
+    "params": {
+      "type": "object",
+      "help": "The generator's parameters by key, each as the drawing or the land pattern prints it: a length as text with its unit (\"2.90 mm\"), a printed range as {\"min\": …, \"max\": …}, a whole number as a number, a choice as its key; no arithmetic"
+    },
+    "stated": {
+      "type": "object",
+      "help": "What the land pattern states, in millimetres as printed: count (a whole number), pitch and row_span each as {\"value\": …}, pad and exposed_pad each as {\"width\": …, \"length\": …}; a field the land pattern does not state is left out"
+    }
+  },
+  "example": {
+    "params": {
+      "body_length": {"min": "2.75 mm", "max": "3.05 mm"},
+      "pitch": "0.95 mm",
+      "leads_s": 3
+    },
+    "stated": {"count": 5, "pitch": {"value": 0.95}, "pad": {"width": 0.6, "length": 1.1}}
+  }
+}

@@ -26,7 +26,8 @@ fn frame(
     events: Vec<Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut sent = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 800.0))),
             events,
@@ -34,7 +35,6 @@ fn frame(
         },
         |ui| sent = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     (output, sent)
 }
 
@@ -288,13 +288,12 @@ fn a_label_offers_edit_rotate_and_delete() -> TestResult {
     );
     // The card's Name field takes it, once.
     let mut typing = false;
-    let mut out = ctx.run_ui(Default::default(), |ui| {
+    crate::test_frame::run(&ctx, Default::default(), |ui| {
         crate::kit::form(ui, |ui| {
             let _ = editor.inspector(ui, &engine);
         });
         typing = ui.ctx().memory(|m| m.focused().is_some());
     });
-    out.textures_delta.clear();
     assert!(typing, "the Name field has the keyboard");
     assert_eq!(editor.focus_field, None);
     assert_op!(

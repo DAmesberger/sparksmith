@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(any(windows, test))]
+mod blocked;
 pub mod container;
 mod unsaved;
 #[cfg(windows)]
@@ -134,12 +136,111 @@ fn located(path: &Path) -> Option<Location> {
 /// writers that save this way lock the file, check it and rename over it
 /// as one step. A file that changed meanwhile is kept and this document
 /// is written to a new file beside it ([`Error::Conflict`]). Without
-/// `expected` (Save As to a file the person chose) any file is replaced.
-/// Returns the identity of the saved file.
+/// `expected` (Save As to a file the person chose) any file is replaced,
+/// but a write-protected one ([`Error::WriteProtected`]). Returns the
+/// identity of the saved file.
 pub fn save_project(
     path: &Path,
     file: &EditorFile,
     expected: Option<DiskIdentity>,
+) -> Result<DiskIdentity> {
+    save_project_over(path, file, expected, WriteProtected::Refuse)
+}
+
+/// What a save or an export does with a write-protected file. A rename
+/// needs no right to write the file it replaces, so without asking first it
+/// would go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteProtected {
+    /// Leave it as it is and say so.
+    Refuse,
+    /// Replace it, as the person said; the new file is write-protected too.
+    Replace,
+}
+
+impl WriteProtected {
+    /// `Replace` when the person said so.
+    pub fn told(replace: bool) -> Self {
+        if replace { Self::Replace } else { Self::Refuse }
+    }
+}
+
+/// While it lives, the files of one set may be replaced although they are
+/// write-protected; those there afterwards are write-protected again.
+pub(crate) struct Allowed {
+    #[cfg(windows)]
+    _writable: Vec<windows::Writable>,
+}
+
+/// `path` as a person reads it: on Windows without the `\\?\` prefix that
+/// resolving a path adds (`\\?\UNC\server\share` becomes `\\server\share`).
+pub(crate) fn shown(path: &Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => std::path::PathBuf::from(rest),
+        None => path.to_path_buf(),
+    }
+}
+
+/// Whether the files at `paths` may be replaced, all of them or none: with
+/// [`WriteProtected::Refuse`] the first write-protected one is named, and
+/// nothing has changed.
+pub(crate) fn allow(paths: &[&Path], protected: WriteProtected) -> Result<Allowed> {
+    if protected == WriteProtected::Refuse
+        && let Some(path) = paths.iter().find(|p| write_protected(p))
+    {
+        return Err(Error::WriteProtected(shown(path)));
+    }
+    Ok(Allowed {
+        #[cfg(windows)]
+        _writable: paths
+            .iter()
+            .filter_map(|p| windows::Writable::for_replacement(p).transpose())
+            .collect::<Result<_>>()?,
+    })
+}
+
+/// [`atomic_write`] over a file the person chose: a write-protected one as
+/// `protected` says.
+pub(crate) fn atomic_write_over(
+    path: &Path,
+    bytes: &[u8],
+    protected: WriteProtected,
+) -> Result<()> {
+    let _allowed = allow(&[path], protected)?;
+    atomic_write(path, bytes)
+}
+
+/// Whether `path` says it must not be written: without any right to write
+/// (Unix) or read-only (Windows), or on Unix a file this person may not write
+/// (another's, an access list, a locked file). A folder counts on Unix only:
+/// Windows gives the attribute another meaning there.
+pub(crate) fn write_protected(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return cfg!(unix) && meta.permissions().readonly();
+    }
+    #[cfg(unix)]
+    let refused = matches!(
+        std::fs::OpenOptions::new().write(true).open(path),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied
+    );
+    // Elsewhere an open another program refuses answers the same.
+    #[cfg(not(unix))]
+    let refused = false;
+    refused || meta.permissions().readonly()
+}
+
+fn save_project_over(
+    path: &Path,
+    file: &EditorFile,
+    expected: Option<DiskIdentity>,
+    protected: WriteProtected,
 ) -> Result<DiskIdentity> {
     check_project_path(path)?;
     // Stage and publish beside the linked file, including across volumes.
@@ -150,6 +251,7 @@ pub fn save_project(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => path.to_owned(),
         Err(error) => return Err(error.into()),
     };
+    let _allowed = allow(&[&target], protected)?;
     container::save_container(&target, file, expected)
 }
 
@@ -172,14 +274,23 @@ pub struct SavedDocument {
 /// by its own file at the next save. Refused because another program has
 /// the file open or locked ([`Error::InUse`]), `document` is kept in its one copy,
 /// over the `copy` an earlier refused save made; saved, that is removed.
+/// `protected` says what becomes of a write-protected file.
 pub fn save_document(
     path: &Path,
     document: &Document,
     expected: Option<DiskIdentity>,
     nonce: &str,
     copy: Option<&UnsavedCopy>,
+    protected: WriteProtected,
 ) -> Result<SavedDocument> {
-    save_document_with(path, document, expected, nonce, copy, save_project)
+    save_document_with(
+        path,
+        document,
+        expected,
+        nonce,
+        copy,
+        |path, file, expected| save_project_over(path, file, expected, protected),
+    )
 }
 
 /// [`save_document`], its project written by `save`.
@@ -319,6 +430,31 @@ enum Found {
     Changed,
 }
 
+/// One try of the replacement on Windows: the file at `path` is looked at
+/// (and closed) right before `staged` is renamed over it.
+#[cfg(windows)]
+fn replace_once(
+    staged: &windows::Staged,
+    path: &Path,
+    expected: Option<DiskIdentity>,
+) -> Result<Found> {
+    if path.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
+    }
+    let mut current = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Found::Absent),
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(expected) = expected
+        && identity_of(&mut current)? != expected
+    {
+        return Ok(Found::Changed);
+    }
+    drop(current);
+    staged.rename_over(path).map(|()| Found::Replaced)
+}
+
 /// The same on Windows, where a file that is open cannot be replaced: the
 /// writers' lock is a file beside it ([`windows::SaveLock`]), and the file
 /// itself is closed before the replacement.
@@ -335,27 +471,7 @@ pub(crate) fn replace_checked(
     // program that created or moved the file meanwhile.
     for _ in 0..16 {
         let staged = windows::Staged::new(temporary)?;
-        let replaced = windows::retrying(|| {
-            if path.is_dir() {
-                return Err(std::io::Error::from(std::io::ErrorKind::IsADirectory).into());
-            }
-            // Looked at again before each try of the replacement.
-            let mut current = match File::open(path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(Found::Absent);
-                }
-                Err(error) => return Err(error.into()),
-            };
-            if let Some(expected) = expected
-                && identity_of(&mut current)? != expected
-            {
-                return Ok(Found::Changed);
-            }
-            drop(current);
-            staged.rename_over(path).map(|()| Found::Replaced)
-        });
-        match replaced {
+        match replace_once(&staged, path, expected) {
             Ok(Found::Replaced) => return Ok(identity),
             Ok(Found::Changed) => {
                 return Err(keep_beside(staged.into_temp_path(), path, identity));
@@ -666,7 +782,18 @@ pub(crate) fn staged_with(
     access: Access,
     fill: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<tempfile::NamedTempFile> {
-    let mut temporary = temporary_in(parent_of(path), path, access, std::ffi::OsStr::new(""))?;
+    let parent = parent_of(path);
+    let mut temporary =
+        temporary_in(parent, path, access, std::ffi::OsStr::new("")).map_err(|e| match e {
+            // Said of the folder, in words: never the hidden file it refused.
+            Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
+                Error::Invalid(format!(
+                    "Choose another folder: {} is write-protected, so nothing can be written in it",
+                    parent.display()
+                ))
+            }
+            other => other,
+        })?;
     fill(temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
     Ok(temporary)
@@ -705,7 +832,7 @@ fn replace_with(temporary: tempfile::TempPath, path: &Path) -> Result<()> {
 #[cfg(windows)]
 fn replace_with(temporary: tempfile::TempPath, path: &Path) -> Result<()> {
     let staged = windows::Staged::new(temporary)?;
-    windows::retrying(|| staged.rename_over(path))
+    staged.rename_over(path)
 }
 
 /// The sibling temporary file for `path`, with the permissions `path` should

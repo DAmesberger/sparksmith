@@ -147,6 +147,24 @@ impl PreviewSource {
     }
 }
 
+impl PreviewSource {
+    /// A draft's preview: its package's body (part file or envelope),
+    /// footprint and symbol unit, as the working set holds them, with the
+    /// project's library for part files and materials.
+    pub fn from_draft(
+        library: &Library,
+        package: &sparksmith_core::library::PackageDefinition,
+        footprint: Option<&FootprintDefinition>,
+        symbol: Option<PlacedUnit>,
+    ) -> Self {
+        Self {
+            body: body_of(library, &library.assets, package),
+            footprint: footprint.map(drawing),
+            symbol,
+        }
+    }
+}
+
 fn body_of(
     library: &Library,
     assets: &[PackedAsset],

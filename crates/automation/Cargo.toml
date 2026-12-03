@@ -10,14 +10,17 @@ workspace = true
 
 [dependencies]
 sparksmith-core.workspace = true
+# Item layouts a plugin shows (`workflow::items`).
+sparksmith-items.workspace = true
+sparksmith-parts-contract.workspace = true
 sparksmith-io.workspace = true
 sparksmith-help-search.workspace = true
 sparksmith-generators.workspace = true
 # The surface descriptors, `surface.lock` and the hash it records.
-sparksmith-generator-abi = { workspace = true, features = ["host-schema"] }
+sparksmith-generator-abi = { workspace = true, features = ["host-schema", "step"] }
 sparksmith-solidcraft.workspace = true
 sparksmith-firmware.workspace = true
-# KiCad import for every host (`kicad_import`).
+# The KiCad translator (`kicad_import`), a building block, in no product entry point.
 sparksmith-kicad.workspace = true
 solidcraft-control.workspace = true
 serde.workspace = true
@@ -44,6 +47,14 @@ test-fixtures = ["sparksmith-core/test-fixtures", "sparksmith-generators/test-fi
 [[test]]
 name = "build_profile"
 required-features = ["profile"]
+
+# Replays the examples on the fixture engine (`Session::fixture`), which
+# exists with `test-fixtures`. A crate that dev-depends on this one turns
+# the feature on, so `cargo test --workspace` runs it; a build of this
+# crate alone leaves it out instead of failing to compile.
+[[test]]
+name = "example_replay"
+required-features = ["test-fixtures"]
 
 [dev-dependencies]
 # Validate actual serialized results against the catalog in front-door tests.

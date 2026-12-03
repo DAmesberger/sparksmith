@@ -1093,7 +1093,10 @@ fn a_shrinking_prompt_count_warns_of_truncation() -> Fallible {
 mod board;
 mod body_run;
 mod flash_next;
+mod kicad_import;
 mod local_run;
+mod part_design;
+mod plugin_run;
 mod profiles;
 mod run1;
 mod streaming;

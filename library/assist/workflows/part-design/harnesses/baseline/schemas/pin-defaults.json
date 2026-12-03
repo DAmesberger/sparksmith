@@ -1,0 +1,9 @@
+{
+  "help": "The default or reset state the pin table prints for each pin that has one.",
+  "fields": {
+    "defaults": {
+      "type": "list",
+      "help": "One object per pin the table states a default or reset state for: number (as printed), printed (the words, exactly as printed), default (the function label those words name, empty for a state that is no function); an empty list when the table states none"
+    }
+  }
+}

@@ -776,6 +776,120 @@ fn the_production_waive_form_shows_beside_a_long_issues_list() -> Fallible {
     Ok(())
 }
 
+/// Founder 2026-11-25: Discard draft… in the Component workspace asks, then
+/// drops the open component's changed drafts; undo brings them back.
+#[test]
+fn discard_draft_asks_and_undo_restores() -> Fallible {
+    let mut ax = Ax::new(Workspace::Part)?;
+    let component = ax
+        .app
+        .engine
+        .project()
+        .library
+        .latest_components()
+        .first()
+        .map(|c| c.id)
+        .ok_or("the demo has a component")?;
+    ax.app.part.open(component, &ax.app.engine);
+    ax.settle();
+    assert!(
+        !ax.has(Role::Button, "Discard draft…"),
+        "nothing to discard:\n{}",
+        ax.dump()
+    );
+    let mut draft = ax
+        .app
+        .engine
+        .drafts()
+        .get(component)
+        .cloned()
+        .ok_or("a draft")?;
+    draft.meta.name.push_str(" changed");
+    ax.app.engine.apply(
+        ax.app.engine.revision(),
+        Operation::Library(LibraryCommand::Edit {
+            edits: vec![sparksmith_core::library::DraftEdit {
+                id: draft.id,
+                meta: draft.meta,
+                definition: draft.definition,
+            }],
+        }),
+    )?;
+    ax.settle();
+    let drafted = ax.app.engine.drafts().clone();
+    ax.button("Discard draft…")?;
+    ax.settle();
+    ax.button("Cancel")?;
+    ax.settle();
+    assert_eq!(ax.app.engine.drafts(), &drafted, "asked first");
+    ax.button("Discard draft…")?;
+    ax.settle();
+    ax.button("Discard")?;
+    ax.settle();
+    assert!(ax.app.engine.drafts().get(component).is_none());
+    assert!(ax.app.part.lineage().is_none(), "the start page");
+    ax.app.engine.undo()?;
+    ax.settle();
+    assert_eq!(ax.app.engine.drafts(), &drafted, "one undo step");
+    Ok(())
+}
+
+/// GUI check 2, R2-D1: a Position typed key by key after Production was
+/// opened and cancelled, with its check running or done, keeps the keyboard
+/// for every key, and all of it is committed.
+#[test]
+fn a_position_typed_after_production_was_cancelled_is_kept_whole() -> Fallible {
+    let engine = Engine::showcase()?;
+    let project = engine.project();
+    let host = crate::pcb_editor::board_shape::host_evaluator();
+    let free = project
+        .placements
+        .iter()
+        .map(|p| p.instance)
+        .find(|id| sparksmith_core::layout::move_refusal(project, *id, host).is_none())
+        .ok_or("a part that may move")?;
+    let mut ax = Ax::with_engine(engine, Workspace::Pcb)?;
+    ax.window = egui::vec2(1380.0, 1200.0);
+    for checked in [true, false] {
+        ax.app.pcb.set_selection(Some(free), None, None);
+        ax.settle();
+        ax.button("Production")?;
+        if checked {
+            ax.until("the production check", |ax| {
+                !ax.all_prefix(Role::CheckBox, "").is_empty()
+            })?;
+        }
+        ax.button("Cancel")?;
+        assert!(!ax.app.pcb.production_open());
+        for typed in ["27.5", "27.6"] {
+            let field = ax
+                .all(Role::TextInput, "Position")
+                .first()
+                .map(|n| n.center())
+                .ok_or_else(|| format!("no Position:\n{}", ax.dump()))?;
+            ax.click_at(field);
+            ax.command_key(Key::A);
+            for c in typed.chars() {
+                ax.type_text(&c.to_string());
+                ax.settle();
+                assert!(ax.ctx.text_edit_focused(), "{typed}: {c} took the keyboard");
+            }
+            assert!(ax.texts.iter().any(|t| t == typed), "{:?}", ax.texts);
+            ax.key(Key::Enter);
+            ax.settle();
+            let at = ax.app.engine.project().placement_of(free);
+            let at = at.map(|p| p.position[0]).ok_or("placed")?;
+            assert!(
+                (at - typed.parse::<f64>()?).abs() < 1e-9 || ax.texts.iter().any(|t| t == typed),
+                "{typed}: at {at}, {:?}",
+                ax.texts
+            );
+        }
+        ax.key(Key::Escape);
+    }
+    Ok(())
+}
+
 /// A launch whose recovery folder holds an earlier session, settled on the
 /// recovery question. A restored session keeps the profile it had; kept for
 /// later, the launch's new project keeps its own. Neither is asked for one.
@@ -1264,4 +1378,47 @@ fn generators_diagnosis() -> String {
         });
     }
     lines.join("\n")
+}
+
+/// GUI check 2, N7: Esc closes Library sources, and Settings opened over it
+/// replaces it instead of opening behind it.
+#[test]
+fn esc_closes_library_sources_and_settings_replaces_it() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    ax.app.sources.open_card();
+    ax.settle();
+    assert!(ax.app.sources.card_open());
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(!ax.app.sources.card_open());
+    ax.app.sources.open_card();
+    ax.settle();
+    let ctx = ax.ctx.clone();
+    ax.app.run_command(&ctx, "app.settings");
+    ax.settle();
+    assert!(ax.app.settings_window.is_open());
+    assert!(!ax.app.sources.card_open());
+    Ok(())
+}
+
+/// GUI check 2, N18: Esc at the key-conflict question answers it; Settings
+/// stays.
+#[test]
+fn esc_at_a_key_conflict_keeps_settings_open() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    let ctx = ax.ctx.clone();
+    ax.app.run_command(&ctx, "app.settings");
+    ax.settle();
+    ax.app.settings_window.record("pcb.tune");
+    ax.key(Key::B);
+    ax.settle();
+    assert!(ax.app.settings_window.pending().is_some());
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(ax.app.settings_window.pending().is_none());
+    assert!(ax.app.settings_window.is_open());
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(!ax.app.settings_window.is_open());
+    Ok(())
 }

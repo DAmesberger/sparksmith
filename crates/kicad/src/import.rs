@@ -218,194 +218,35 @@ pub fn import_with_models(
         }
         None => None,
     };
-    let by_reference = schematic
-        .as_ref()
-        .map(crate::sheets::symbols_by_reference)
-        .unwrap_or_default();
-    // Each part's KiCad value (the schematic's, else the footprint's) and
-    // part number: the part's typed fields and manufacturer part.
-    let schematic_values = schematic
-        .as_ref()
-        .map(crate::sheets::values_by_reference)
-        .unwrap_or_default();
-    let schematic_parts = schematic
-        .as_ref()
-        .map(crate::sheets::parts_by_reference)
-        .unwrap_or_default();
-    let part_numbers: Vec<crate::models::PartNumber> = board
-        .footprints
-        .iter()
-        .map(|fp| {
-            let mut part = schematic_parts
-                .get(&fp.reference.to_ascii_uppercase())
-                .cloned()
-                .unwrap_or_default();
-            if part.mpn.is_none() {
-                part.mpn = fp.part.mpn.clone();
-            }
-            if part.manufacturer.is_none() {
-                part.manufacturer = fp.part.manufacturer.clone();
-            }
-            part
-        })
-        .collect();
-    // Parts not fitted: KiCad's do-not-populate attribute on the footprint
-    // or symbol, or a not-fitted marker in the value, which leaves the
-    // value. Exclude-from-BOM is not one: it marks test points, mechanical
-    // items and logos.
-    let schematic_not_fitted = schematic
-        .as_ref()
-        .map(crate::sheets::not_fitted_by_reference)
-        .unwrap_or_default();
-    let mut not_fitted: Vec<Option<Why>> = Vec::with_capacity(board.footprints.len());
-    let mut values: Vec<Option<String>> = Vec::with_capacity(board.footprints.len());
-    for fp in &board.footprints {
-        let key = fp.reference.to_ascii_uppercase();
-        let value = value_text(schematic_values.get(&key).unwrap_or(&fp.value));
-        let (value, marker) = match value.as_deref().map(crate::population::split_marker) {
-            Some(Some(rest)) => ((!rest.is_empty()).then_some(rest), Some(Why::MarkerValue)),
-            _ => (value, None),
-        };
-        let attribute = [
-            fp.dnp.then_some(Why::DoNotPopulate),
-            schematic_not_fitted.get(&key).copied(),
-        ]
-        .into_iter()
-        .flatten()
-        .min();
-        not_fitted.push(attribute.or(marker));
-        values.push(value);
-    }
+    let FootprintFacts {
+        by_reference,
+        schematic_values,
+        schematic_not_fitted,
+        part_numbers,
+        not_fitted,
+        values,
+    } = footprint_facts(&board, schematic.as_ref());
     let has_variants = board.variants
         || schematic.as_ref().is_some_and(crate::sheets::has_variants)
         || setup.project_file.is_some_and(crate::project::has_variants);
     if has_variants {
         report.add(Case::VariantsNotImported);
     }
-    // Each footprint's pads in its own definition frame, with its KiCad
-    // symbol; copies of one KiCad footprint (by its `library:name`) with
-    // equal pads and symbol share a definition. Distinct KiCad footprints
-    // never do, however alike their pads: identity is never inferred from
-    // geometry.
-    // A board without nets says nothing by a footprint's pads having none.
-    let board_nets = board
-        .footprints
-        .iter()
-        .any(|fp| fp.pads.iter().any(|p| p.net.is_some()));
-    let mut definitions: Vec<SourceDefinition> = Vec::new();
-    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
-    let mut uses: Vec<usize> = Vec::with_capacity(board.footprints.len());
-    let mut per_footprint: Vec<Vec<PadRecord>> = Vec::with_capacity(board.footprints.len());
-    let mut pad_nets: Vec<Vec<Option<u32>>> = Vec::with_capacity(board.footprints.len());
-    let mut zone_overrides: Vec<Vec<(PadId, PadFillOverride)>> =
-        Vec::with_capacity(board.footprints.len());
-    for (n, fp) in board.footprints.iter().enumerate() {
-        let mut records = Vec::new();
-        let mut nets = Vec::new();
-        let mut overrides = Vec::new();
-        let mut pads = footprint_pads(
-            &board,
-            fp,
-            &mut report,
-            &mut records,
-            &mut nets,
-            &mut overrides,
-        );
-        // Mask and paste polygons that are a pad's opening become its rule.
-        let openings = translate::take_openings(&board, fp, &mut pads);
-        let tie = if fp.net_tie {
-            match translate::copper_ties(fp, &pads) {
-                Ok(tie) => {
-                    let detail = if tie.groups.len() == 1 {
-                        "Choose the purpose of this copper tie.".to_owned()
-                    } else {
-                        format!(
-                            "{} independent copper ties. Choose a purpose for each group.",
-                            tie.groups.len()
-                        )
-                    };
-                    report.add_detail(Case::ImportedTie, &fp.reference, "", &detail);
-                    Some(tie)
-                }
-                Err(reason) => {
-                    report.add_detail(Case::NetTie, &fp.reference, "", reason);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let drawings = if tie.is_some() {
-            fp.tie_copper.len()
-        } else {
-            0
-        };
-        per_footprint.push(records);
-        pad_nets.push(nets);
-        zone_overrides.push(overrides);
-        let symbol = by_reference
-            .get(&fp.reference.to_ascii_uppercase())
-            .cloned();
-        let mut key = format!("{:?}\u{0}{tie:?}\u{0}", fp.lib_id);
-        key.push_str(
-            &serde_json::to_string(&pads).map_err(|e| ImportError::Refused {
-                step: "footprint key",
-                reason: e.to_string(),
-            })?,
-        );
-        if let Some(symbol) = &symbol {
-            key.push_str(&format!("{symbol:?}"));
-        }
-        key.push_str(&format!("{:?}\0{}", fp.models, prefix_of(&fp.reference)));
-        // A part number, and the value of a part without one, tell parts
-        // apart (a generic part's value is each placed part's own field).
-        let value = values.get(n).cloned().flatten();
-        let part = part_numbers.get(n).cloned().unwrap_or_default();
-        key.push_str(&format!("\0{:?}\0{:?}", part.mpn, value));
-        // Whether it needs a body is the copy's own (an excluded copy
-        // without a model has none, an ordinary one does), so copies that
-        // differ there never share a definition, in any source order.
-        key.push_str(&format!("\0{:?}", crate::models::no_body(fp, board_nets)));
-        let next = definitions.len();
-        let index = *by_key.entry(key).or_insert(next);
-        if index == next {
-            definitions.push(SourceDefinition {
-                tie: tie.clone(),
-                pads,
-                symbol,
-                value,
-                mpn: part.mpn,
-            });
-        }
-        uses.push(index);
-        report.add_n(
-            Case::FootprintFabGraphics,
-            fp.fab_graphics.saturating_sub(openings + drawings),
-        );
-        report.add_n(Case::FootprintOpenings, openings);
-        report.add_n(Case::FootprintDrawings, fp.drawings);
-        if models.is_none() {
-            report.add_n(Case::Models, fp.models.len());
-        }
-        if fp.reference.to_ascii_uppercase().starts_with("JP")
-            && fp.pads.len() >= 2
-            && fp.models.is_empty()
-        {
-            report.add_detail(
-                Case::JumperSuggestion,
-                &fp.reference,
-                "",
-                "Review whether to convert this part to a solder jumper.",
-            );
-        }
-        report.add_n(
-            Case::PadZoneOverrides,
-            fp.pads.iter().filter(|p| !p.zone.is_empty()).count(),
-        );
-        if !fp.zone.is_empty() {
-            report.add(Case::FootprintZoneOverrides);
-        }
-    }
+    let Grouped {
+        board_nets,
+        definitions,
+        uses,
+        per_footprint,
+        pad_nets,
+        zone_overrides,
+    } = group(
+        &board,
+        &by_reference,
+        &values,
+        &part_numbers,
+        models.is_none(),
+        &mut report,
+    )?;
     report.counts.definitions = definitions.len();
     report.add_n(Case::ProjectOnly, definitions.len());
     let mut sets: Vec<Set> = Vec::with_capacity(definitions.len());
@@ -437,6 +278,14 @@ pub fn import_with_models(
             .filter(|(_, u)| **u == k)
             .map(|(fp, _)| fp.reference.as_str())
             .collect();
+        let net_names: Vec<Option<String>> = first
+            .map(|fp| {
+                fp.pads
+                    .iter()
+                    .map(|p| p.net.as_ref().map(|(_, name)| name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let nets: Vec<Vec<Option<u32>>> = pad_nets
             .iter()
             .zip(&uses)
@@ -459,11 +308,13 @@ pub fn import_with_models(
                     .part(
                         &mut session.engine,
                         &crate::models::PartRequest {
+                            part: k,
                             pads: &pads,
                             prefix: &prefix,
                             models: &fp.models,
                             facts: &crate::models::Facts::of(fp),
                             nets: &nets,
+                            net_names: &net_names,
                             mpn: mpn.as_deref(),
                         },
                     )
@@ -908,6 +759,251 @@ pub fn import_with_models(
     })
 }
 
+/// The size of the provisional rectangle: from the origin round everything on
+/// the board and the box of its outline drawings, within the sizes a board
+/// can have. What lies past the largest stays off the board. `None` for an
+/// empty board.
+/// What the board and its schematic say of each footprint, by reference.
+pub(crate) struct FootprintFacts {
+    pub(crate) by_reference: BTreeMap<String, crate::schematic::LibSymbol>,
+    pub(crate) schematic_values: BTreeMap<String, String>,
+    pub(crate) schematic_not_fitted: BTreeMap<String, Why>,
+    pub(crate) part_numbers: Vec<crate::models::PartNumber>,
+    pub(crate) not_fitted: Vec<Option<Why>>,
+    pub(crate) values: Vec<Option<String>>,
+}
+
+/// Each footprint's symbol, value, part number and fitting, from the
+/// schematic where it has them, else from the board.
+pub(crate) fn footprint_facts(
+    board: &Board,
+    schematic: Option<&crate::schematic::Schematic>,
+) -> FootprintFacts {
+    let by_reference = schematic
+        .map(crate::sheets::symbols_by_reference)
+        .unwrap_or_default();
+    // Each part's KiCad value (the schematic's, else the footprint's) and
+    // part number: the part's typed fields and manufacturer part.
+    let schematic_values = schematic
+        .map(crate::sheets::values_by_reference)
+        .unwrap_or_default();
+    let schematic_parts = schematic
+        .map(crate::sheets::parts_by_reference)
+        .unwrap_or_default();
+    let part_numbers: Vec<crate::models::PartNumber> = board
+        .footprints
+        .iter()
+        .map(|fp| {
+            let mut part = schematic_parts
+                .get(&fp.reference.to_ascii_uppercase())
+                .cloned()
+                .unwrap_or_default();
+            if part.mpn.is_none() {
+                part.mpn = fp.part.mpn.clone();
+            }
+            if part.manufacturer.is_none() {
+                part.manufacturer = fp.part.manufacturer.clone();
+            }
+            if part.datasheet.is_none() {
+                part.datasheet = fp.part.datasheet.clone();
+            }
+            part
+        })
+        .collect();
+    // Parts not fitted: KiCad's do-not-populate attribute on the footprint
+    // or symbol, or a not-fitted marker in the value, which leaves the
+    // value. Exclude-from-BOM is not one: it marks test points, mechanical
+    // items and logos.
+    let schematic_not_fitted = schematic
+        .map(crate::sheets::not_fitted_by_reference)
+        .unwrap_or_default();
+    let mut not_fitted: Vec<Option<Why>> = Vec::with_capacity(board.footprints.len());
+    let mut values: Vec<Option<String>> = Vec::with_capacity(board.footprints.len());
+    for fp in &board.footprints {
+        let key = fp.reference.to_ascii_uppercase();
+        let value = value_text(schematic_values.get(&key).unwrap_or(&fp.value));
+        let (value, marker) = match value.as_deref().map(crate::population::split_marker) {
+            Some(Some(rest)) => ((!rest.is_empty()).then_some(rest), Some(Why::MarkerValue)),
+            _ => (value, None),
+        };
+        let attribute = [
+            fp.dnp.then_some(Why::DoNotPopulate),
+            schematic_not_fitted.get(&key).copied(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        not_fitted.push(attribute.or(marker));
+        values.push(value);
+    }
+    FootprintFacts {
+        by_reference,
+        schematic_values,
+        schematic_not_fitted,
+        part_numbers,
+        not_fitted,
+        values,
+    }
+}
+
+/// The footprints grouped into the parts they are: one definition for the
+/// copies of one KiCad footprint with equal pads, symbol, part number and
+/// value, and each footprint's pads, nets and zone overrides.
+pub(crate) struct Grouped {
+    pub(crate) board_nets: bool,
+    pub(crate) definitions: Vec<SourceDefinition>,
+    pub(crate) uses: Vec<usize>,
+    pub(crate) per_footprint: Vec<Vec<PadRecord>>,
+    pub(crate) pad_nets: Vec<Vec<Option<u32>>>,
+    pub(crate) zone_overrides: Vec<Vec<(PadId, PadFillOverride)>>,
+}
+
+/// [`Grouped`] of `board`; `count_models` counts the model references the
+/// report lists when no host makes the parts.
+pub(crate) fn group(
+    board: &Board,
+    by_reference: &BTreeMap<String, crate::schematic::LibSymbol>,
+    values: &[Option<String>],
+    part_numbers: &[crate::models::PartNumber],
+    count_models: bool,
+    report: &mut Report,
+) -> Result<Grouped, ImportError> {
+    // Each footprint's pads in its own definition frame, with its KiCad
+    // symbol; copies of one KiCad footprint (by its `library:name`) with
+    // equal pads and symbol share a definition. Distinct KiCad footprints
+    // never do, however alike their pads: identity is never inferred from
+    // geometry.
+    // A board without nets says nothing by a footprint's pads having none.
+    let board_nets = board
+        .footprints
+        .iter()
+        .any(|fp| fp.pads.iter().any(|p| p.net.is_some()));
+    let mut definitions: Vec<SourceDefinition> = Vec::new();
+    let mut by_key: BTreeMap<String, usize> = BTreeMap::new();
+    let mut uses: Vec<usize> = Vec::with_capacity(board.footprints.len());
+    let mut per_footprint: Vec<Vec<PadRecord>> = Vec::with_capacity(board.footprints.len());
+    let mut pad_nets: Vec<Vec<Option<u32>>> = Vec::with_capacity(board.footprints.len());
+    let mut zone_overrides: Vec<Vec<(PadId, PadFillOverride)>> =
+        Vec::with_capacity(board.footprints.len());
+    for (n, fp) in board.footprints.iter().enumerate() {
+        let mut records = Vec::new();
+        let mut nets = Vec::new();
+        let mut overrides = Vec::new();
+        let mut pads = footprint_pads(board, fp, report, &mut records, &mut nets, &mut overrides);
+        // Mask and paste polygons that are a pad's opening become its rule.
+        let openings = translate::take_openings(board, fp, &mut pads);
+        let tie = if fp.net_tie {
+            match translate::copper_ties(fp, &pads) {
+                Ok(tie) => {
+                    let detail = if tie.groups.len() == 1 {
+                        "Choose the purpose of this copper tie.".to_owned()
+                    } else {
+                        format!(
+                            "{} independent copper ties. Choose a purpose for each group.",
+                            tie.groups.len()
+                        )
+                    };
+                    report.add_detail(Case::ImportedTie, &fp.reference, "", &detail);
+                    Some(tie)
+                }
+                Err(reason) => {
+                    report.add_detail(Case::NetTie, &fp.reference, "", reason);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let drawings = if tie.is_some() {
+            fp.tie_copper.len()
+        } else {
+            0
+        };
+        per_footprint.push(records);
+        pad_nets.push(nets);
+        zone_overrides.push(overrides);
+        let symbol = by_reference
+            .get(&fp.reference.to_ascii_uppercase())
+            .cloned();
+        let mut key = format!("{:?}\u{0}{tie:?}\u{0}", fp.lib_id);
+        key.push_str(
+            &serde_json::to_string(&pads).map_err(|e| ImportError::Refused {
+                step: "footprint key",
+                reason: e.to_string(),
+            })?,
+        );
+        if let Some(symbol) = &symbol {
+            key.push_str(&format!("{symbol:?}"));
+        }
+        key.push_str(&format!("{:?}\0{}", fp.models, prefix_of(&fp.reference)));
+        // A part number, and the value of a part without one, tell parts
+        // apart (a generic part's value is each placed part's own field).
+        let value = values.get(n).cloned().flatten();
+        let part = part_numbers.get(n).cloned().unwrap_or_default();
+        key.push_str(&format!("\0{:?}\0{:?}", part.mpn, value));
+        // Whether it needs a body is the copy's own (an excluded copy
+        // without a model has none, an ordinary one does), so copies that
+        // differ there never share a definition, in any source order.
+        key.push_str(&format!("\0{:?}", crate::models::no_body(fp, board_nets)));
+        let next = definitions.len();
+        let index = *by_key.entry(key).or_insert(next);
+        if index == next {
+            definitions.push(SourceDefinition {
+                tie: tie.clone(),
+                pads,
+                symbol,
+                value,
+                mpn: part.mpn,
+            });
+        }
+        uses.push(index);
+        report.add_n(
+            Case::FootprintFabGraphics,
+            fp.fab_graphics.saturating_sub(openings + drawings),
+        );
+        report.add_n(Case::FootprintOpenings, openings);
+        report.add_n(Case::FootprintDrawings, fp.drawings);
+        if count_models {
+            report.add_n(Case::Models, fp.models.len());
+        }
+        if fp.reference.to_ascii_uppercase().starts_with("JP")
+            && fp.pads.len() >= 2
+            && fp.models.is_empty()
+        {
+            report.add_detail(
+                Case::JumperSuggestion,
+                &fp.reference,
+                "",
+                "Review whether to convert this part to a solder jumper.",
+            );
+        }
+        report.add_n(
+            Case::PadZoneOverrides,
+            fp.pads.iter().filter(|p| !p.zone.is_empty()).count(),
+        );
+        if !fp.zone.is_empty() {
+            report.add(Case::FootprintZoneOverrides);
+        }
+    }
+    Ok(Grouped {
+        board_nets,
+        definitions,
+        uses,
+        per_footprint,
+        pad_nets,
+        zone_overrides,
+    })
+}
+
+fn provisional_size(board: &Board, drawn: Option<Bounds>) -> Option<[f64; 2]> {
+    let on_board = board::extent(board).map(|[min, max]| {
+        let corner = translate::board_point(board, [max[0], min[1]]);
+        Bounds::point(corner)
+    });
+    let all = drawn.into_iter().chain(on_board).reduce(Bounds::union)?;
+    Some(all.max.map(|v| v.clamp(5.0, 1000.0)))
+}
+
 /// The designator prefix of a reference: its leading capital letters.
 /// Place each schematic part whose reference no placed part has (the
 /// board has no footprint of it) as a part of its KiCad symbol alone,
@@ -1047,7 +1143,7 @@ fn schematic_only(
     Ok(())
 }
 
-fn prefix_of(reference: &str) -> String {
+pub(crate) fn prefix_of(reference: &str) -> String {
     let letters: String = reference
         .chars()
         .take_while(char::is_ascii_alphabetic)
@@ -1062,12 +1158,12 @@ fn prefix_of(reference: &str) -> String {
 
 /// One distinct source footprint: its pads, KiCad symbol, value and part
 /// number.
-struct SourceDefinition {
-    tie: Option<translate::ImportedTies>,
-    pads: Vec<Pad>,
-    symbol: Option<crate::schematic::LibSymbol>,
-    value: Option<String>,
-    mpn: Option<String>,
+pub(crate) struct SourceDefinition {
+    pub(crate) tie: Option<translate::ImportedTies>,
+    pub(crate) pads: Vec<Pad>,
+    pub(crate) symbol: Option<crate::schematic::LibSymbol>,
+    pub(crate) value: Option<String>,
+    pub(crate) mpn: Option<String>,
 }
 
 /// The board placement of a source footprint composed with a part's
@@ -1464,16 +1560,38 @@ impl Session<'_> {
 
     /// The board outline: a board sketch of the `Edge.Cuts` drawings (with
     /// a board evaluator), else the rectangle from the origin around them.
+    ///
+    /// Drawings that are no outline (none at all, or none that closes) leave
+    /// the board's sketch with a fault that blocks production and no waiver
+    /// accepts; the board's last valid shape is then a provisional rectangle
+    /// round everything on it. No line of that rectangle is in the sketch.
     fn outline(&mut self, board: &Board, report: &mut Report) -> Result<(), ImportError> {
-        let Some(bounds) = crate::shape::outline_bounds(board) else {
-            report.add(Case::OutlineMissing);
-            return Ok(());
-        };
+        let drawn = crate::shape::outline_bounds(board);
         if self.engine.project().rules.require().is_err() {
-            report.add(Case::OutlineNotImported);
+            report.add(match drawn {
+                Some(_) => Case::OutlineNotImported,
+                None => Case::OutlineMissing,
+            });
             return Ok(());
         }
         let curves = crate::shape::outline_edits(board, report);
+        // With drawings and no sketch engine their own box is the board.
+        if (drawn.is_none() || self.evaluators.board.is_some())
+            && let Some(size) = provisional_size(board, drawn)
+        {
+            self.apply(
+                "board.set_rectangle",
+                Operation::Board(BoardCommand::SetRectangle { size }),
+            )?;
+        }
+        let Some(bounds) = drawn else {
+            if self.evaluators.board.is_none() {
+                report.add(Case::OutlineProvisional);
+                return Ok(());
+            }
+            report.add(Case::OutlineMissing);
+            return self.draw_outline(curves);
+        };
         if self.evaluators.board.is_none() {
             // The box's corner is the origin, up to its fitted arcs.
             if bounds.min[0] < -1e-6 || bounds.min[1] < -1e-6 {
@@ -1487,6 +1605,19 @@ impl Session<'_> {
             report.add(Case::OutlineRectangle);
             return Ok(());
         }
+        self.draw_outline(curves)?;
+        match &self.engine.project().board_shape {
+            BoardShape::Sketch(sketch) if sketch.fault.is_none() => {
+                report.add(Case::OutlineSketch);
+                report.counts.cutouts = sketch.solved.cutouts.len();
+            }
+            _ => report.add(Case::OutlineNotClosed),
+        }
+        Ok(())
+    }
+
+    /// Make the board a sketch of `curves` and nothing else.
+    fn draw_outline(&mut self, curves: Vec<SketchEdit>) -> Result<(), ImportError> {
         self.apply(
             "board.start_sketch",
             Operation::Board(BoardCommand::StartSketch),
@@ -1525,13 +1656,6 @@ impl Session<'_> {
                     edits: chunk.to_vec(),
                 }),
             )?;
-        }
-        match &self.engine.project().board_shape {
-            BoardShape::Sketch(sketch) if sketch.fault.is_none() => {
-                report.add(Case::OutlineSketch);
-                report.counts.cutouts = sketch.solved.cutouts.len();
-            }
-            _ => report.add(Case::OutlineNotClosed),
         }
         Ok(())
     }

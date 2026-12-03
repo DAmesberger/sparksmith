@@ -135,9 +135,15 @@ impl Workflow {
     }
 
     /// The inputs a run starts from: those of the input steps before its
-    /// first other step, in order. The chat's one confirmation shows these;
+    /// first other step, in order (every input, for a workflow with a
+    /// module of its own). The chat's one confirmation shows these;
     /// an input step later in the run asks for its own when it comes.
     pub fn start_inputs(&self) -> Vec<&str> {
+        // A workflow with a module of its own has no steps: its start
+        // inputs are its inputs, in name order.
+        if self.module.is_some() {
+            return self.inputs.keys().map(String::as_str).collect();
+        }
         self.steps
             .iter()
             .take_while(|s| s.kind == super::StepKind::Input)
@@ -193,11 +199,23 @@ impl Workflow {
     /// compares without case.
     pub fn offered_on(&self, signal: &Signal) -> bool {
         self.offer_when.iter().any(|own| match (own, signal) {
-            (Signal::Attachment(a), Signal::Attachment(b)) => a.eq_ignore_ascii_case(b),
+            (Signal::Attachment(a), Signal::Attachment(b))
+            | (Signal::Extension(a), Signal::Extension(b)) => a.eq_ignore_ascii_case(b),
             (Signal::Workspace(a), Signal::Workspace(b)) | (Signal::Issue(a), Signal::Issue(b)) => {
                 a == b
             }
             _ => false,
+        })
+    }
+
+    /// The `project` input a dropped project of `extension` fills: the
+    /// first, in the order the inputs are asked, that accepts it.
+    pub fn input_for_project(&self, extension: &str) -> Option<&str> {
+        self.inputs_in_order().into_iter().find(|name| {
+            self.input(name).is_some_and(|i| {
+                i.ty == InputType::Project
+                    && i.accept.iter().any(|a| a.eq_ignore_ascii_case(extension))
+            })
         })
     }
 
@@ -233,4 +251,35 @@ pub const PDF: &str = "application/pdf";
 /// never trusted on its own.
 pub fn media_type(head: &[u8]) -> Option<&'static str> {
     head.starts_with(b"%PDF-").then_some(PDF)
+}
+
+/// Entries of a dropped folder looked at for [`dropped_extensions`].
+const MAX_FOLDER_ENTRIES: usize = 256;
+
+/// The extensions a dropped `path` signals ([`Signal::Extension`]): a
+/// file's own (lower case, without its dot), or for a folder those of the
+/// files directly in it (the first [`MAX_FOLDER_ENTRIES`] entries), each
+/// once, in name order.
+pub fn dropped_extensions(path: &std::path::Path) -> Vec<String> {
+    let of = |p: &std::path::Path| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+    };
+    if !path.is_dir() {
+        return of(path).into_iter().collect();
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return Vec::new();
+    };
+    let mut found: Vec<String> = entries
+        .take(MAX_FOLDER_ENTRIES)
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter_map(|p| of(&p))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }

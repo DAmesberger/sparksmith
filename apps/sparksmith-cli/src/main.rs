@@ -6,11 +6,11 @@ mod design_part;
 mod fab;
 mod fab_profile;
 mod firmware;
-mod import_kicad;
 mod interrupt;
 mod part;
 mod pinout;
 mod plugin;
+mod plugin_bench;
 mod replay;
 mod review_diff;
 mod stackup;
@@ -28,6 +28,7 @@ const USAGE: &str = concat!(
     "usage: ",
     sparksmith_core::product_short_name!(),
     " <command>
+  --version                        print the version
   commands                         print request, document and diagnostic schemas
   stdio [--permission-mode MODE] [--allow-folder DIR]... [FILE.sparksmith]
                                    JSON-lines requests on stdin, replies on stdout,
@@ -97,8 +98,8 @@ fn usage() -> String {
         fab::USAGE,
         review_diff::USAGE,
         part::USAGE,
-        import_kicad::USAGE,
         plugin::USAGE,
+        plugin_bench::USAGE,
         replay::USAGE,
     ]
     .into_iter()
@@ -265,6 +266,14 @@ impl McpOptions {
 }
 
 fn run() -> Result<()> {
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!(
+            "{} {}",
+            sparksmith_core::product::NAME,
+            sparksmith_core::product::version()
+        );
+        return Ok(());
+    }
     // The standards and materials every engine of this run draws on, from
     // the shipped library: current on this thread for the whole run, and
     // handed to every engine it makes.
@@ -429,8 +438,8 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "llm-profile" => design_part::profile(rest),
         [command, rest @ ..] if command == "review-diff" => review_diff::run(rest),
         [command, rest @ ..] if command == "part" => part::run(rest),
-        [command, rest @ ..] if command == "import-kicad" => import_kicad::run(rest),
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),
+        [command, rest @ ..] if command == "plugin-bench" => plugin_bench::run(rest),
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         _ => Err(usage().into()),
     }

@@ -20,7 +20,7 @@ use sparksmith_ui::ui_kit::{self, Button};
 
 /// Bound on typed placement coordinates (mm). The engine bounds a part's
 /// datum to its working area, a smaller square, and says so when refusing.
-const COORDINATE_LIMIT: f64 = 10_000.0;
+pub(super) const COORDINATE_LIMIT: f64 = 10_000.0;
 
 /// Why a locked placement's fields and actions are disabled.
 const LOCKED: &str = "Unlock the placement to move it";
@@ -132,6 +132,7 @@ impl PcbEditor {
             if let Some(message) = self.errors.0.get(&Field::Side) {
                 kit::field_error(ui, &side_row, message, false);
             }
+            self.part_block_row(ui, project, placement.instance);
             let mut lock = locked;
             if kit::check_row(ui, "Locked", &mut lock) {
                 action = Some((
@@ -156,7 +157,7 @@ impl PcbEditor {
                     LayoutCommand::Move {
                         instance: placement.instance,
                         position: placement.position,
-                        rotation_deg: placement.rotation_deg,
+                        rotation_deg: self.flipped_rotation(project, placement),
                         layer: side,
                     },
                     Some(Field::Side),
@@ -386,6 +387,15 @@ impl PcbEditor {
             .collect()
     }
 
+    /// The rotation a flip of `placement` asks for: a part its dimensions
+    /// hold turns so that they keep it where it is.
+    pub(super) fn flipped_rotation(&self, project: &Project, placement: &Placement) -> f64 {
+        self.shape
+            .evaluator
+            .and_then(|e| dimensions::flipped(project, placement.instance, e))
+            .map_or(placement.rotation_deg, |pose| pose.rotation_deg)
+    }
+
     /// The placement footer: Rotate 90° and Flip (disabled while locked)
     /// and Schematic ›, which shows the symbol in the Schematic.
     pub(super) fn placement_footer(
@@ -432,7 +442,7 @@ impl PcbEditor {
                 action = Some(LayoutCommand::Move {
                     instance: placement.instance,
                     position: placement.position,
-                    rotation_deg: placement.rotation_deg,
+                    rotation_deg: self.flipped_rotation(project, placement),
                     layer: opposite(placement.layer),
                 });
             }

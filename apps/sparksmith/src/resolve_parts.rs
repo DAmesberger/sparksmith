@@ -817,7 +817,8 @@ mod tests {
         events: Vec<egui::Event>,
     ) -> (Vec<(String, egui::Pos2)>, Option<ResolveAction>) {
         let mut action = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -828,7 +829,6 @@ mod tests {
             },
             |ui| action = card.window(ui.ctx(), engine),
         );
-        output.textures_delta.clear();
         (frame_texts(&output), action)
     }
 

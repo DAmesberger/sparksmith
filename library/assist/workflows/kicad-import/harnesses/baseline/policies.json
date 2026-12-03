@@ -1,0 +1,19 @@
+{
+  "format": 1,
+  "decisions": {
+    "part.known": {"methods": [{"rule": "library-search"}]},
+    "part.make": {
+      "methods": [{"check": "library.match_generators"}, "person"],
+      "pass": ["copper-identical"],
+      "unverified": "mark"
+    },
+    "package.code": {
+      "methods": [{"model": {"prompt": "package", "schema": "package"}}, {"check": "library.match_generators"}],
+      "pass": ["copper-identical"],
+      "unverified": "mark",
+      "attempts": 2
+    },
+    "part.copper": {"methods": [{"check": "kicad.compare_copper"}]},
+    "findings": {"methods": ["person"]}
+  }
+}

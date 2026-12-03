@@ -36,12 +36,85 @@ const TARGET: &str = "wasm32-unknown-unknown";
 const PROFILE: &str = "generator";
 /// Where the built modules ship (`sparksmith_io::shipped::Shelf::Generators`).
 const SHIPPED: &str = "library/generators";
+/// Each bundle's preset index, beside its manifest: what its presets
+/// generate, as matching reads them. The automation test
+/// [`PRESET_INDEX_TEST`] writes it (with [`PRESET_INDEX_UPDATE`] set) or
+/// compares it.
+const PRESET_INDEX: &str = "presets.json";
+const PRESET_INDEX_TEST: &str =
+    "kicad_models::presets::tests::the_shipped_preset_indexes_are_their_bundles_own";
+const PRESET_INDEX_UPDATE: &str = "SPARKSMITH_UPDATE_PRESET_INDEX";
 /// The probe: the generator host itself built for wasm32 (a test module,
 /// not shipped: it only has to agree with the native host).
 const PROBE: &str = "sparksmith-generators-probe";
 /// A test plugin (`crates/generators-fixture`): not shipped;
 /// its golden case runs natively, under wasmi and under the probe.
 const FIXTURE: &str = "sparksmith-gen-fixture";
+/// A harness plugin (`docs/decision-engine.md`): a module whose one
+/// capability is `step`, built with the generators and committed where
+/// it is loaded from as data.
+struct HarnessPlugin {
+    package: &'static str,
+    name: &'static str,
+    /// The committed module, from the repository's root: what the source
+    /// builds.
+    module: &'static str,
+    /// The plugin's manifest, whose `module.sha256` names the module.
+    manifest: Option<&'static str>,
+}
+
+const HARNESS_PLUGINS: &[HarnessPlugin] = &[
+    // A test plugin, never shipped: the host loop's tests load its module.
+    HarnessPlugin {
+        package: "sparksmith-gen-step-fixture",
+        name: "step-fixture",
+        module: "crates/step-fixture/module/step-fixture.wasm",
+        manifest: None,
+    },
+    // Part design, in its bundle.
+    HarnessPlugin {
+        package: "sparksmith-gen-part-design",
+        name: "part-design",
+        module: "library/assist/workflows/part-design/part-design.wasm",
+        manifest: Some("library/assist/workflows/part-design/workflow.json"),
+    },
+    // KiCad import, in its bundle.
+    HarnessPlugin {
+        package: "sparksmith-gen-kicad-import",
+        name: "kicad-import",
+        module: "library/assist/workflows/kicad-import/kicad-import.wasm",
+        manifest: Some("library/assist/workflows/kicad-import/workflow.json"),
+    },
+];
+
+/// The text of a manifest with its module's hash set to `sha256`; `None`
+/// when it names no module hash.
+fn with_module_hash(manifest: &str, sha256: &str) -> Option<String> {
+    const KEY: &str = "\"sha256\": \"";
+    let at = manifest.find(KEY)? + KEY.len();
+    let end = at + manifest.get(at..)?.find('"')?;
+    Some(format!("{}{sha256}{}", &manifest[..at], &manifest[end..]))
+}
+
+/// Each harness plugin's manifest that does not name its committed
+/// module's hash, in words.
+fn stale_manifests() -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for plugin in HARNESS_PLUGINS {
+        let Some(manifest) = plugin.manifest else {
+            continue;
+        };
+        let hash = hex(&Sha256::digest(std::fs::read(root()?.join(plugin.module))?));
+        let text = std::fs::read_to_string(root()?.join(manifest))?;
+        if with_module_hash(&text, &hash).as_deref() != Some(text.as_str()) {
+            out.push(format!(
+                "{manifest} does not name the hash of {} (sha256 {hash})",
+                plugin.module
+            ));
+        }
+    }
+    Ok(out)
+}
 /// Where `check` points the host's module tests.
 const MODULES_ENV: &str = "SPARKSMITH_GENERATOR_MODULES";
 /// Set on the generator builds, so this program runs as their rustc
@@ -262,11 +335,13 @@ fn build_package(package: &str, target_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A built module's name, size and hash.
+/// A built module's name, size and hash, and its committed copy.
 struct Built {
     name: String,
     bytes: usize,
     sha256: String,
+    /// The committed copy, from the repository's root.
+    file: String,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -281,7 +356,20 @@ fn build_all(target_dir: &Path, with_probe: bool) -> Result<Vec<Built>> {
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         built.push(Built {
+            file: format!("{SHIPPED}/{0}/{0}.wasm", generator.name),
             name: generator.name,
+            bytes: bytes.len(),
+            sha256: hex(&Sha256::digest(&bytes)),
+        });
+    }
+    for plugin in HARNESS_PLUGINS {
+        build_package(plugin.package, target_dir)?;
+        let path = artifact(target_dir, plugin.package);
+        let bytes =
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        built.push(Built {
+            file: plugin.module.into(),
+            name: plugin.name.into(),
             bytes: bytes.len(),
             sha256: hex(&Sha256::digest(&bytes)),
         });
@@ -311,8 +399,8 @@ fn shipped_module(name: &str) -> Result<PathBuf> {
 fn differing(built: &[Built]) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for b in built {
-        let file = format!("{SHIPPED}/{}/{}.wasm", b.name, b.name);
-        match std::fs::read(shipped_module(&b.name)?) {
+        let file = &b.file;
+        match std::fs::read(root()?.join(file)) {
             Ok(bytes) => {
                 let hash = hex(&Sha256::digest(&bytes));
                 if hash != b.sha256 {
@@ -425,6 +513,27 @@ fn ship(target_dir: &Path) -> Result<()> {
         }
         eprintln!("shipped {}", dir.display());
     }
+    // Each harness plugin's module where it is committed, and its hash
+    // in the plugin's manifest.
+    for plugin in HARNESS_PLUGINS {
+        let to = root()?.join(plugin.module);
+        if let Some(parent) = to.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let module = std::fs::read(artifact(target_dir, plugin.package))?;
+        std::fs::write(&to, &module)?;
+        eprintln!("wrote {}", to.display());
+        if let Some(manifest) = plugin.manifest {
+            let path = root()?.join(manifest);
+            let text = std::fs::read_to_string(&path)?;
+            let named = with_module_hash(&text, &hex(&Sha256::digest(&module)))
+                .ok_or_else(|| format!("{manifest} names no module hash"))?;
+            if named != text {
+                std::fs::write(&path, named)?;
+                eprintln!("wrote {}", path.display());
+            }
+        }
+    }
     Ok(())
 }
 
@@ -458,7 +567,7 @@ fn review_shipped() -> Result<Vec<String>> {
         let mut shipped_files = Vec::new();
         list_files(&dir, &dir, &mut shipped_files)?;
         for file in shipped_files {
-            if !expected.iter().any(|(f, _)| *f == file) {
+            if !expected.iter().any(|(f, _)| *f == file) && file != PRESET_INDEX {
                 failures.push(format!(
                     "{SHIPPED}/{}/{file} is not part of the generator's bundle",
                     generator.name
@@ -505,7 +614,8 @@ fn build_and_report(ship_it: bool) -> Result<()> {
     let built = build_all(&target_dir()?, false)?;
     report(&built);
     if ship_it {
-        ship(&target_dir()?)
+        ship(&target_dir()?)?;
+        preset_indexes(true)
     } else {
         for line in differing(&built)? {
             eprintln!("note: {line}");
@@ -539,7 +649,7 @@ fn check() -> Result<()> {
         }
         if !differ.is_empty() {
             return Err(format!(
-                "a clean build of the generator modules differs from the committed ones:\n  {}\nIf the source change is intended, run `cargo xtask generators build --ship` and commit {SHIPPED}.",
+                "a clean build of the generator modules differs from the committed ones:\n  {}\nIf the source change is intended, run `cargo xtask generators build --ship` and commit {SHIPPED} (and a harness plugin's module where it is named).",
                 differ.join("\n  ")
             )
             .into());
@@ -550,7 +660,8 @@ fn check() -> Result<()> {
             "note: module bytes are not compared on Windows (see COMPARE_BYTES); checking the bundles and golden cases only"
         );
     }
-    let failures = review_shipped()?;
+    let mut failures = review_shipped()?;
+    failures.extend(stale_manifests()?);
     if !failures.is_empty() {
         return Err(format!(
             "generator bundles in {SHIPPED} are inconsistent:\n  {}\nRun `cargo xtask generators build --ship` and commit {SHIPPED}.",
@@ -560,6 +671,7 @@ fn check() -> Result<()> {
     }
     golden_native()?;
     module_tests(&dir, &["--skip", "measure"])?;
+    preset_indexes(false)?;
     Ok(())
 }
 
@@ -650,4 +762,52 @@ fn measure() -> Result<()> {
     let built = build_all(&dir, true)?;
     report(&built);
     module_tests(&dir, &["--nocapture", "--test-threads", "1", "measure"])
+}
+
+/// Write (`update`) or compare each shipped bundle's preset index, through
+/// the automation test that generates it.
+fn preset_indexes(update: bool) -> Result<()> {
+    let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    c.current_dir(root()?)
+        .args([
+            "test",
+            "--locked",
+            "--profile",
+            "ci",
+            "--package",
+            "sparksmith-automation",
+            "--lib",
+            PRESET_INDEX_TEST,
+            "--",
+            "--exact",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+        ])
+        .stderr(std::process::Stdio::inherit())
+        .env_remove(PRESET_INDEX_UPDATE);
+    if update {
+        c.env(PRESET_INDEX_UPDATE, "1");
+    }
+    let output = c.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    // libtest passes an empty --exact selection too: the test must have run.
+    if !output.status.success() || !stdout.contains(&format!("test {PRESET_INDEX_TEST} ... ok")) {
+        return Err(if update {
+            "the preset indexes were not written".into()
+        } else {
+            "a shipped preset index is stale; run `cargo xtask generators build --ship` and commit library/generators".into()
+        });
+    }
+    eprintln!(
+        "preset indexes {}",
+        if update {
+            "written"
+        } else {
+            "match the bundles"
+        }
+    );
+    Ok(())
 }

@@ -19,6 +19,8 @@ const COLUMN: f32 = 360.0;
 
 /// The shipped workflows, checked against this program's catalog.
 pub(crate) fn shipped() -> Vec<Listed> {
+    // load::host without the person's folder: its config folder is set only by
+    // SPARKSMITH_CONFIG_DIR, which tests cannot set per test.
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows");
     load::list(Some(&folder), None, &HostCatalog)
 }
@@ -70,7 +72,7 @@ impl Chat {
         let column =
             egui::Rect::from_min_max(egui::pos2(self.size.x - COLUMN, 0.0), self.size.to_pos2());
         let (cards, actions) = (&mut self.cards, &mut self.actions);
-        let mut out = self.ctx.run_ui(input, |ui| {
+        let mut out = crate::test_frame::run(&self.ctx, input, |ui| {
             ui.scope_builder(egui::UiBuilder::new().max_rect(column.shrink(8.0)), |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| actions.extend(cards.show(ui)));
             });
@@ -358,7 +360,7 @@ fn a_file_read_before_is_ready_when_chosen_again() -> Fallible {
     chat.read()?;
     let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
     // The attached file filled it already; a pick of the same file keeps it.
-    chat.cards.picked(&card, vec![pdf]);
+    chat.cards.picked(&card, "datasheets", vec![pdf]);
     chat.settle();
     assert!(
         chat.has("tlv757p.pdf · 1 page · 1 KB ⌄"),
@@ -521,13 +523,14 @@ fn a_datasheet_field_takes_dropped_and_picked_files() -> Fallible {
     );
     chat.settle();
     chat.click(Role::Button, "Choose…")?;
-    let [CardAction::PickFiles { card }] = chat.actions.as_slice() else {
+    let [CardAction::PickFiles { card, input, .. }] = chat.actions.as_slice() else {
         return Err(format!("{:?}", chat.actions).into());
     };
-    let card = card.clone();
+    let (card, input) = (card.clone(), input.clone());
+    assert_eq!(input, "datasheets");
     chat.actions.clear();
     let (a, b) = (chat.pdf("a.pdf")?, chat.pdf("b.pdf")?);
-    chat.cards.picked(&card, vec![a]);
+    chat.cards.picked(&card, &input, vec![a]);
     assert!(chat.cards.drop_files(vec![b]).is_empty());
     chat.read()?;
     assert!(chat.has("a.pdf, b.pdf ⌄"), "{:?}", chat.names());
@@ -838,10 +841,12 @@ fn numbers_read_as_the_command_wire_does() -> Fallible {
 #[test]
 fn palette_and_slash_rows_come_from_the_workflows() {
     let listed = shipped();
+    // The two datasheet workflows, and the part plugin the library ships.
+    let ids = |rows: Vec<MenuRow>| -> Vec<String> { rows.into_iter().map(|r| r.id).collect() };
     assert_eq!(
-        palette_rows(&listed, "datasheet").len(),
-        2,
-        "both workflows"
+        ids(palette_rows(&listed, "datasheet")),
+        ["datasheet-to-body", "datasheet-to-component", "part-design"]
+            .map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     let rows = palette_rows(&listed, "component");
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -851,10 +856,10 @@ fn palette_and_slash_rows_come_from_the_workflows() {
         format!("{PALETTE_PREFIX}datasheet-to-component")
     );
     assert!(rows[0].enabled);
+    // An intent's words: the datasheet workflow's and the part plugin's.
     assert_eq!(
-        palette_rows(&listed, "assistant: chip").len(),
-        1,
-        "an intent's words"
+        ids(palette_rows(&listed, "assistant: chip")),
+        ["datasheet-to-component", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     assert!(palette_rows(&listed, "route the usb pair").is_empty());
     assert_eq!(menu_rows(&listed, "").len(), listed.len());
@@ -877,7 +882,7 @@ fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
             }],
             ..Default::default()
         };
-        let _ = ctx.run_ui(input, |ui| {
+        crate::test_frame::run(&ctx, input, |ui| {
             if let Some(id) = cards.slash_menu(ui, "component", true) {
                 chosen = Some(id);
             }
@@ -1007,5 +1012,231 @@ fn a_datasheet_picker_loads_the_current_project_folder_and_selects_its_file() ->
                 .to_string()])
         );
     }
+    Ok(())
+}
+
+/// A dropped KiCad project offers the KiCad-import plugin, by the
+/// extension its manifest names (`kicad_pro`), whether the project file or
+/// the folder holding it is dropped; the dropped path is its project input.
+/// No menu item or command imports KiCad: only this offer.
+#[test]
+fn a_dropped_kicad_project_offers_the_import_plugin() -> Fallible {
+    fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let target = to.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                copy(&entry.path(), &target)?;
+            } else {
+                std::fs::copy(entry.path(), target)?;
+            }
+        }
+        Ok(())
+    }
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("workflows");
+    copy(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/assist/workflows/kicad-import"),
+        &folder.join("kicad-import"),
+    )?;
+    let project = dir.path().join("board");
+    std::fs::create_dir_all(&project)?;
+    let pro = project.join("board.kicad_pro");
+    std::fs::write(&pro, "{}")?;
+    std::fs::write(project.join("board.kicad_pcb"), "(kicad_pcb)")?;
+    for dropped in [pro.clone(), project.clone()] {
+        let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+        let refused = cards.drop_files(vec![dropped.clone()]);
+        assert!(refused.is_empty(), "{refused:?}");
+        assert_eq!(cards.offers(), 1, "{}", dropped.display());
+    }
+    // A file of another extension offers nothing.
+    let mut cards = WorkflowCards::with(load::list(Some(&folder), None, &HostCatalog), None);
+    let notes = dir.path().join("notes.txt");
+    std::fs::write(&notes, "text")?;
+    assert_eq!(cards.drop_files(vec![notes]).len(), 1);
+    assert_eq!(cards.offers(), 0);
+    Ok(())
+}
+
+/// A project value has its own picker, never the datasheet one: File…
+/// asks for a file filtered to the input's accepted extensions, Folder…
+/// for a folder, which must hold such a file; the path is its value.
+#[test]
+fn a_project_field_picks_a_file_or_folder_of_its_extensions() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Project {
+            field: field("project", "KiCad project", false),
+            accept: vec!["kicad_pro".into()],
+            path: None,
+        },
+    );
+    chat.settle();
+    chat.click(Role::Button, "File…")?;
+    let [CardAction::PickProject { card, picker }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        picker,
+        &ProjectPicker {
+            mode: PickMode::File,
+            extensions: vec!["kicad_pro".into()],
+        }
+    );
+    let card = card.clone();
+    chat.actions.clear();
+    chat.click(Role::Button, "Folder…")?;
+    let [CardAction::PickProject { picker, .. }] = chat.actions.as_slice() else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(picker.mode, PickMode::Folder);
+    chat.actions.clear();
+    // A folder without a project file, or a PDF, is refused; a folder
+    // holding one is taken.
+    let empty = chat.dir.path().join("empty");
+    std::fs::create_dir_all(&empty)?;
+    assert!(chat.cards.project_picked(&card, empty).is_some());
+    let pdf = chat.pdf("sheet.pdf")?;
+    assert!(chat.cards.project_picked(&card, pdf).is_some());
+    let board = chat.dir.path().join("board");
+    std::fs::create_dir_all(&board)?;
+    std::fs::write(board.join("board.kicad_pro"), "{}")?;
+    assert_eq!(chat.cards.project_picked(&card, board.clone()), None);
+    chat.read()?;
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        Value::Object(values.clone()),
+        json!({"project": [board.display().to_string()]})
+    );
+    Ok(())
+}
+
+/// An optional file input given nothing is left out, whatever count it
+/// asks for when given (the part plugin's marking artwork, at most one
+/// SVG): Accept and continue answers without it.
+#[test]
+fn an_optional_file_input_left_empty_is_left_out() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("artwork", "Marking artwork", true),
+            accept: vec!["image/svg+xml".into()],
+            min: 1,
+            max: 1,
+            files: Vec::new(),
+        },
+    );
+    chat.settle();
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?} {:?}", chat.actions, chat.names()).into());
+    };
+    assert!(values.get("artwork").is_none(), "{values:?}");
+    Ok(())
+}
+
+/// A card with two file inputs (the part plugin's datasheets and its
+/// optional SVG artwork): a file picked for one goes to that one, and a
+/// file of a kind it does not take is not taken there.
+#[test]
+fn a_file_picked_goes_to_the_input_it_was_picked_for() -> Fallible {
+    let mut chat = Chat::new(SIZES[0])?;
+    started(&mut chat);
+    // Two cards of one step join into one item of two file inputs.
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("artwork", "Marking artwork", true),
+            accept: vec!["image/svg+xml".into()],
+            min: 1,
+            max: 1,
+            files: Vec::new(),
+        },
+    );
+    card(
+        &mut chat,
+        "ask",
+        ControlCard::Datasheet {
+            field: field("datasheets", "Datasheets", false),
+            accept: vec!["application/pdf".into()],
+            min: 1,
+            max: 4,
+            files: Vec::new(),
+        },
+    );
+    chat.settle();
+    // The optional artwork, empty, is folded away: Choose… is the
+    // datasheets', and the picker asks for PDFs.
+    chat.click(Role::Button, "Choose…")?;
+    let [
+        CardAction::PickFiles {
+            card,
+            input,
+            accept,
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(
+        (input.as_str(), accept.as_slice()),
+        ("datasheets", ["application/pdf".to_owned()].as_slice())
+    );
+    let card = card.clone();
+    chat.actions.clear();
+    let pdf = chat.pdf("tlv757p.pdf")?;
+    // The datasheet, picked for the datasheets: it is theirs.
+    chat.cards.picked(&card, "datasheets", vec![pdf.clone()]);
+    // The same PDF picked for the artwork: not taken there (folded, it says
+    // why once shown).
+    chat.cards.picked(&card, "artwork", vec![pdf]);
+    chat.read()?;
+    chat.settle();
+    assert!(
+        chat.has("tlv757p.pdf · 1 page · 1 KB ⌄"),
+        "{:?}",
+        chat.names()
+    );
+    // Accept and continue answers the datasheets with the PDF and no artwork.
+    chat.click(Role::Button, "Accept and continue")?;
+    let [
+        CardAction::Answer {
+            answer: ControlAnswer::Inputs { values },
+            ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?} {:?}", chat.actions, chat.names()).into());
+    };
+    assert_eq!(
+        values["datasheets"].as_array().map(Vec::len),
+        Some(1),
+        "{values:?}"
+    );
+    assert!(values.get("artwork").is_none(), "{values:?}");
     Ok(())
 }

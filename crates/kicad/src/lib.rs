@@ -9,6 +9,7 @@
 //! Tests build their boards in Rust (no `.kicad_*` fixture files).
 pub mod board;
 pub mod import;
+pub mod inventory;
 pub mod items;
 pub mod models;
 mod netlist;

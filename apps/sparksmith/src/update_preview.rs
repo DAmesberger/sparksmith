@@ -1498,20 +1498,18 @@ mod tests {
         let mut review = UpdatePreview::default();
         review.begin(&engine, Change::SyncPcb {});
         let mut left = true;
-        let mut output = ctx.run_ui(esc(), |ui| {
+        crate::test_frame::run(&ctx, esc(), |ui| {
             review.escape(ui.ctx());
             left = ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
-        output.textures_delta.clear();
         assert!(!review.is_open());
         assert!(!left, "the key is taken");
         assert_eq!(review.take_closed(), Some(Closed::Cancelled));
         assert_eq!(engine.revision(), before);
-        let mut output = ctx.run_ui(esc(), |ui| {
+        crate::test_frame::run(&ctx, esc(), |ui| {
             review.escape(ui.ctx());
             left = ui.input(|i| i.key_pressed(egui::Key::Escape));
         });
-        output.textures_delta.clear();
         assert!(left, "no review, the key goes on");
         Ok(())
     }
@@ -1543,11 +1541,10 @@ mod tests {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let output = crate::test_frame::run(ctx, input, |ui| {
             out = review.show(ui, engine);
             after(ui.ctx(), out.as_ref());
         });
-        output.textures_delta.clear();
         (output, out)
     }
 

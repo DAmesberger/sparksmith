@@ -13,18 +13,37 @@ use sparksmith_assist::workflow::{Listed, Signal, offer};
 use sparksmith_automation::WindowHost as _;
 use sparksmith_automation::view::OpenParams;
 
-/// The palette's workflow rows for `query`.
-pub(super) fn workflow_rows(listed: &[Listed], query: &str) -> Vec<PaletteRow> {
+/// The palette's workflow rows for `query`, each with its match score as
+/// a command's: by the row's title, the workflow's id, and its summary and
+/// intents as keywords.
+pub(super) fn workflow_rows(listed: &[Listed], query: &str) -> Vec<(u32, PaletteRow)> {
+    let q = query.trim().to_lowercase();
     workflow_cards::palette_rows(listed, query)
         .into_iter()
-        .map(|row| PaletteRow {
-            id: row.id,
-            title: row.title,
-            icon: "assistant",
-            detail: row.detail,
-            shortcut: None,
-            enabled: row.enabled,
-            recent: false,
+        .map(|row| {
+            let id = row.id.strip_prefix(PALETTE_PREFIX).unwrap_or(&row.id);
+            let keywords = listed
+                .iter()
+                .filter_map(|l| l.loaded.as_ref())
+                .find(|loaded| loaded.workflow.id == id)
+                .map(|loaded| {
+                    let w = &loaded.workflow;
+                    format!("{} {}", w.summary, w.intents.join(" "))
+                })
+                .unwrap_or_default();
+            let score = sparksmith_core::help::match_score(&q, &row.title, id, &keywords, false);
+            (
+                score,
+                PaletteRow {
+                    id: row.id,
+                    title: row.title,
+                    icon: "assistant",
+                    detail: row.detail,
+                    shortcut: None,
+                    enabled: row.enabled,
+                    recent: false,
+                },
+            )
         })
         .collect()
 }
@@ -63,12 +82,28 @@ impl App {
             self.offer_datasheet_workflows();
         }
         self.workflow_cards.frame();
-        if let Some((card, receiver)) = &self.workflow_pick
+        if let Some((card, input, receiver)) = &self.workflow_pick
             && let Ok(paths) = receiver.try_recv()
         {
-            let card = card.clone();
+            let (card, input) = (card.clone(), input.clone());
             self.workflow_pick = None;
-            self.workflow_cards.picked(&card, paths);
+            self.workflow_cards.picked(&card, &input, paths);
+        }
+        if let Some((card, receiver)) = &self.project_pick
+            && let Ok(path) = receiver.try_recv()
+        {
+            let card = card.clone();
+            self.project_pick = None;
+            if let Some(path) = path
+                && let Some(why) = self.workflow_cards.project_picked(&card, path)
+            {
+                self.messages.push(Level::Info, &why, self.now);
+                self.toast(
+                    Level::Info,
+                    crate::refusal::clip(&why, crate::refusal::MAX_SHOWN),
+                    Vec::new(),
+                );
+            }
         }
         for key in self.workflow_cards.take_new() {
             self.assistant
@@ -111,8 +146,15 @@ impl App {
                     );
                 }
             }
-            CardAction::PickFiles { card } => {
-                self.workflow_pick = Some((card, self.files.pick_pdfs()));
+            CardAction::PickFiles {
+                card,
+                input,
+                accept,
+            } => {
+                self.workflow_pick = Some((card, input, self.files.pick_files(&accept)));
+            }
+            CardAction::PickProject { card, picker } => {
+                self.project_pick = Some((card, self.files.pick_project(&picker)));
             }
             other => self.workflow_cards.outbox.push(other),
         }

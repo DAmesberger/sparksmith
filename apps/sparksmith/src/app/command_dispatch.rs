@@ -215,12 +215,9 @@ impl App {
                 AppCommand::ClearRecent if self.sources.recent_projects().is_empty() => {
                     Err("No recent projects".into())
                 }
-                AppCommand::ImportReport if !self.import_report.available() => {
-                    Err("No KiCad import in this project".into())
-                }
+
                 AppCommand::New
                 | AppCommand::Open
-                | AppCommand::ImportKicad
                 | AppCommand::Save
                 | AppCommand::SaveAs
                 | AppCommand::Export
@@ -259,6 +256,12 @@ impl App {
                     return Err("Select parts on the PCB layout".into());
                 }
                 self.pcb.arrange(how).map(|_| ())
+            }
+            Action::MakeBlock => {
+                if self.workspace != Workspace::Pcb {
+                    return Err("Select parts on the PCB layout".into());
+                }
+                self.pcb.make_block().map(|_| ())
             }
             Action::Ribbon(workspace, event) => ribbons
                 .iter()
@@ -303,6 +306,10 @@ impl App {
                 let operation = self.pcb.arrange(how).ok();
                 self.apply(ctx, crate::refusal::Origin::Command, operation);
             }
+            Action::MakeBlock => {
+                let operation = self.pcb.make_block().ok();
+                self.apply(ctx, crate::refusal::Origin::Command, operation);
+            }
             Action::Key => {}
         }
     }
@@ -327,8 +334,7 @@ impl App {
             }
             AppCommand::New => self.files.request(file_ui::Action::New),
             AppCommand::Open => self.files.request(file_ui::Action::Open),
-            AppCommand::ImportKicad => self.files.request(file_ui::Action::ImportKicad),
-            AppCommand::ImportReport => self.import_report.open(),
+
             AppCommand::Save => self.files.request(file_ui::Action::Save),
             AppCommand::SaveAs => self.files.request(file_ui::Action::SaveAs),
             AppCommand::Export => self.files.request(file_ui::Action::Export),
@@ -522,12 +528,13 @@ impl App {
                 None => self.registry.search(query, &recent, &active),
                 Some(found) => self.registry.ranked(query, found, &recent, &active),
             };
-            let mut rows: Vec<PaletteRow> = commands
+            let q = query.trim().to_lowercase();
+            let commands: Vec<(u32, PaletteRow)> = commands
                 .into_iter()
                 .filter(|command| command.stackup_layer().is_none_or(|l| l.on(&stack)))
                 .map(|command| {
                     let state = self.availability(command, &ribbons);
-                    PaletteRow {
+                    let row = PaletteRow {
                         id: command.id.clone(),
                         title: command.title.clone(),
                         icon: command.icon,
@@ -538,10 +545,16 @@ impl App {
                         shortcut: self.registry.shortcut(command),
                         enabled: state.is_ok(),
                         recent: recent.contains(&command.id),
-                    }
+                    };
+                    (crate::commands::match_score(&q, command), row)
                 })
                 .collect();
-            rows.extend(super::workflow_host::workflow_rows(&workflows, query));
+            // Workflows take their place among the commands by how well
+            // the query names them.
+            let mut rows = super::command_palette::interleave(
+                commands,
+                super::workflow_host::workflow_rows(&workflows, query),
+            );
             rows.extend(recent_rows(&projects, query));
             rows.extend(self.help.palette_rows(&self.engine, query));
             rows

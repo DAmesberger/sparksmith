@@ -2,7 +2,9 @@
 //! ([`Seen`]): a mutant changes what was seen, never the product.
 use super::Fallible;
 use super::truth::{self, Copper, Shape};
+use crate::diagnostics::Severity;
 use crate::diagnostics::{Finding, FindingCode};
+use crate::fabrication::preflight;
 use crate::fabrication::readback;
 use crate::fabrication::{self, FabricationOptions, Identity, ProductionSnapshot};
 use crate::geometry::Point;
@@ -13,6 +15,7 @@ use crate::layout::fill::{self, RefillTarget};
 use crate::layout::router::reroute::Rerouted;
 use crate::library::PadKind;
 use crate::model::board::CutoutKind;
+use crate::model::fill::{FilledRegion, IslandRemoval};
 use crate::model::{CopperLayer, Document, Fill, Layer, Project};
 use crate::rules::{CopperObject, NetClass, RuleKey, RuleValue};
 use crate::{Engine, ObjectRef, format};
@@ -36,10 +39,23 @@ pub(super) enum Rule {
     Connectivity,
     /// No edit loses copper without saying so.
     Silent,
+    /// A locked block's parts stay, a moved block keeps its shape, and a
+    /// part is in one block.
+    Block,
     /// Copper of two nets that meets is a finding no waiver accepts.
     Short,
+    /// Copper of two nets nearer than the rules allow is told.
+    Close,
+    /// What is told as an error blocks the production check.
+    Blocks,
+    /// A board without a valid outline gives no files.
+    Outline,
+    /// Copper off the board is told with how far it reaches past it.
+    Overhang,
     /// A fill is the board's now, or told as stale.
     Stale,
+    /// A fill has the islands that join its net, and no others.
+    Island,
     /// A fill keeps every clearance.
     Clearance,
     /// The check before every export passes.
@@ -95,6 +111,8 @@ pub(super) struct Seen {
     pub files: Vec<(String, Vec<u8>)>,
     /// The release the files state.
     pub identity: Identity,
+    /// The files were refused as the outline is not valid.
+    pub refused: bool,
 }
 
 /// The board with every fill computed again.
@@ -130,6 +148,7 @@ impl Seen {
             made: refilled(project)?,
             files: Vec::new(),
             identity: Identity::default(),
+            refused: true,
         })
     }
 
@@ -140,7 +159,13 @@ impl Seen {
             &ProductionSnapshot::resolve(&seen.made, None)?,
             &options(),
             &Default::default(),
-        )?;
+        );
+        if project.board_shape.invalid().is_some() {
+            // Refused, whatever else it is: `outline`.
+            seen.refused = set.is_err();
+            return Ok(seen);
+        }
+        let set = set?;
         seen.identity = set.identity;
         seen.files = set.files.into_iter().map(|f| (f.name, f.bytes)).collect();
         Ok(seen)
@@ -167,11 +192,15 @@ pub(super) fn all(seen: &Seen, pixel: f64) -> Fallible<Vec<Broken>> {
     let mut out = Vec::new();
     connectivity(seen, &mut out);
     shorts(seen, &mut out);
+    close(seen, &mut out);
+    overhang(seen, &mut out);
+    blocks(seen, &mut out)?;
     stale(seen, &mut out);
     clearance(&seen.made, None, &mut out)?;
     let fresh: BTreeSet<Id> = seen.current().map(|f| f.id).collect();
     clearance(&seen.project, Some(&fresh), &mut out)?;
     if !seen.files.is_empty() {
+        islands_stay(seen, &mut out)?;
         read_back(seen, &mut out)?;
         image(seen, pixel, &mut out)?;
         inventory(seen, &mut out)?;
@@ -334,6 +363,161 @@ fn shorts(seen: &Seen, out: &mut Vec<Broken>) {
     }
 }
 
+/// Pads, tracks and vias of different nets, each pair measured again: nearer
+/// than the rules allow is a finding that names both. The rules are the test
+/// profile's number and the classes' own clearances, which two pads of one
+/// part and the two halves of a differential pair are free of.
+fn close(seen: &Seen, out: &mut Vec<Broken>) {
+    let project = &seen.project;
+    let pieces = truth::copper(project);
+    let class = |net: Option<Id>| {
+        let assigned = project
+            .rules
+            .assignments
+            .iter()
+            .find(|a| Some(a.net) == net)?;
+        let class = assigned.class;
+        let found = project.rules.net_classes.iter().find(|c| c.id == class)?;
+        found.clearance
+    };
+    let part = |o: ObjectRef| match o {
+        ObjectRef::Pad { instance, .. } => Some(instance),
+        _ => None,
+    };
+    for (k, a) in pieces.iter().enumerate() {
+        for b in &pieces[..k] {
+            let (Some(x), Some(y)) = (a.object, b.object) else {
+                continue;
+            };
+            if a.net.is_none() || b.net.is_none() || a.net == b.net {
+                continue;
+            }
+            if !a.layers.iter().any(|l| b.on(*l)) {
+                continue;
+            }
+            let mut need = COPPER;
+            let halves = project.rules.diff_pairs.iter().any(|p| {
+                let own = [Some(p.positive), Some(p.negative)];
+                own.contains(&a.net) && own.contains(&b.net)
+            });
+            if !halves && (part(x).is_none() || part(x) != part(y)) {
+                for net in [a.net, b.net] {
+                    need = need.max(class(net).unwrap_or(0.0));
+                }
+            }
+            let gap = a.shape.gap(&b.shape, need);
+            // Copper of two tied nets that touches elsewhere is told by the
+            // tie, in place of the short.
+            let touching = gap <= REACH;
+            let told = |f: &Finding| {
+                f.code == FindingCode::BoardCheckLimit
+                    || (matches!(
+                        f.code,
+                        FindingCode::BoardClearance | FindingCode::BoardOverlap
+                    ) || touching && f.code == FindingCode::TieSecondJoin)
+                        && f.objects.contains(&x)
+                        && f.objects.contains(&y)
+            };
+            if gap < need - SLACK && !seen.findings.iter().any(told) {
+                out.push(broken(
+                    Rule::Close,
+                    format!("{x:?} and {y:?} are {gap:.4} mm apart, {need:.4} needed"),
+                ));
+            }
+        }
+    }
+}
+
+/// Pads, tracks and vias reaching past the board, measured again by points
+/// along their outlines at most `STEP` apart: each is a finding naming it
+/// that says how far, within the chords of both and the step.
+fn overhang(seen: &Seen, out: &mut Vec<Broken>) {
+    const STEP: f64 = 0.005;
+    const NEAR: f64 = 0.02;
+    let board = seen.project.board();
+    let outer = Shape::of_outline(&board.outer);
+    let cutouts: Vec<Shape> = board
+        .cutouts
+        .iter()
+        .map(|c| Shape::of_outline(&c.outline))
+        .collect();
+    let off = |p: Point| {
+        let mut off: f64 = if outer.inside(p) { 0.0 } else { outer.edge(p) };
+        for c in cutouts.iter().filter(|c| c.inside(p)) {
+            off = off.max(c.edge(p));
+        }
+        off
+    };
+    for piece in truth::copper(&seen.project) {
+        let Some(object) = piece.object else {
+            continue;
+        };
+        let mut far: f64 = 0.0;
+        for ring in &piece.shape.rings {
+            for (k, a) in ring.iter().enumerate() {
+                let b = ring[(k + 1) % ring.len()];
+                let n = ((b[0] - a[0]).hypot(b[1] - a[1]) / STEP).ceil().max(1.0);
+                for i in 0..n as usize {
+                    let t = i as f64 / n;
+                    far = far.max(off([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]));
+                }
+            }
+        }
+        if far <= NEAR {
+            continue;
+        }
+        let told = seen.findings.iter().any(|f| {
+            f.code == FindingCode::BoardCheckLimit
+                || f.code == FindingCode::BoardOutsideOutline
+                    && f.objects.contains(&object)
+                    && f.measured.iter().any(|m| (m.value - far).abs() <= NEAR)
+        });
+        if !told {
+            out.push(broken(
+                Rule::Overhang,
+                format!("{object:?} reaches {far:.4} mm past the board, not told so"),
+            ));
+        }
+    }
+}
+
+/// Every error of the board's checks, and what is left to do on it, is an
+/// item of the production check that blocks; and a board without a valid
+/// outline gives no files.
+fn blocks(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
+    let report = preflight::report(
+        &seen.project,
+        &Default::default(),
+        None,
+        &Default::default(),
+    )?;
+    let blocking: BTreeSet<&str> = report
+        .items
+        .iter()
+        .filter(|i| i.blocks())
+        .map(|i| i.key.as_str())
+        .collect();
+    for f in &seen.findings {
+        let must = f.code.severity() == Severity::Error
+            || matches!(
+                f.code,
+                FindingCode::BoardUnrouted | FindingCode::BoardUnplaced | FindingCode::FillStale
+            );
+        let key = preflight::key(&f.code, &f.objects);
+        if must && !blocking.contains(key.as_str()) {
+            out.push(broken(
+                Rule::Blocks,
+                format!("{key} ({}) does not block", f.message),
+            ));
+        }
+    }
+    let invalid = seen.project.board_shape.invalid().is_some();
+    if invalid && (report.ready() || !seen.refused) {
+        out.push(broken(Rule::Outline, "files of a board that is none"));
+    }
+    Ok(())
+}
+
 fn stale(seen: &Seen, out: &mut Vec<Broken>) {
     for fill in seen.current() {
         let again = seen.made.fills.iter().find(|f| f.id == fill.id);
@@ -353,6 +537,105 @@ fn stale(seen: &Seen, out: &mut Vec<Broken>) {
     }
 }
 
+fn removes(fill: &Fill) -> bool {
+    fill.net.is_some() && fill.settings.islands != IslandRemoval::Never
+}
+
+fn regions(project: &Project, id: Id) -> Vec<FilledRegion> {
+    project
+        .fill(id)
+        .and_then(|f| f.computed.as_ref())
+        .map_or_else(Vec::new, |c| c.regions.clone())
+}
+
+/// Every island of a fill that removes what joins nothing reaches a pad, via
+/// or track of its net, through its net's other fills if need be; and one
+/// the fill has when it keeps every island, but not else, does not.
+fn islands_stay(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
+    let project = &seen.made;
+    let mut pieces = truth::copper(project);
+    pieces.extend(truth::fills(project));
+    let groups = truth::grouped(&pieces, Some(REACH));
+    let reached: BTreeSet<usize> = pieces
+        .iter()
+        .zip(&groups)
+        .filter(|(p, _)| p.fill.is_none())
+        .map(|(_, g)| *g)
+        .collect();
+    for fill in project.fills.iter().filter(|f| removes(f)) {
+        let floats = pieces
+            .iter()
+            .zip(&groups)
+            .any(|(p, g)| p.fill == Some(fill.id) && !reached.contains(g));
+        if floats {
+            out.push(broken(
+                Rule::Island,
+                format!("fill {} keeps an island that joins nothing", fill.id),
+            ));
+        }
+        let mut keeps = project.clone();
+        if let Some(f) = keeps.fills.iter_mut().find(|f| f.id == fill.id) {
+            f.settings.islands = IslandRemoval::Never;
+        }
+        let keeps = refilled(&keeps)?;
+        let others = |p: &Project| -> Vec<Vec<FilledRegion>> {
+            p.fills
+                .iter()
+                .filter(|f| f.layer == fill.layer && f.net != fill.net && above(f, fill))
+                .map(|f| regions(p, f.id))
+                .collect()
+        };
+        // What it clears is other copper then: its islands say nothing.
+        if others(project) != others(&keeps) {
+            continue;
+        }
+        let kept = regions(project, fill.id);
+        for region in regions(&keeps, fill.id) {
+            if kept.contains(&region) {
+                continue;
+            }
+            let shape = Shape::of_region(&region);
+            let joins = pieces.iter().zip(&groups).find(|(p, g)| {
+                p.net == fill.net
+                    && p.on(fill.layer)
+                    && reached.contains(g)
+                    && p.fill != Some(fill.id)
+                    && p.shape.overlaps(&shape)
+                    // Not through a fill that another net's kept from it
+                    // while it was judged (`layout::fill::groups`).
+                    && !gave_up(project, fill, p.fill)
+            });
+            if let Some((p, _)) = joins {
+                out.push(broken(
+                    Rule::Island,
+                    format!("fill {} lost an island that joins {:?}", fill.id, p.object),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `a` is poured before `b`.
+fn above(a: &Fill, b: &Fill) -> bool {
+    a.priority > b.priority || a.priority == b.priority && a.id < b.id
+}
+
+/// Whether a fill of another net between `fill` and the lower `other` gave
+/// up islands.
+fn gave_up(project: &Project, fill: &Fill, other: Option<Id>) -> bool {
+    let Some(other) = other.and_then(|id| project.fill(id)) else {
+        return false;
+    };
+    project.fills.iter().any(|f| {
+        f.layer == fill.layer
+            && f.net != fill.net
+            && above(fill, f)
+            && above(f, other)
+            && f.computed.as_ref().is_some_and(|c| c.removed_islands > 0)
+    })
+}
+
 /// What the copper checks allow for chords (`proof`).
 const SLACK: f64 = super::super::proof::SPACING_SLACK_MM;
 /// The least clearances of the boards' profile (`rules/fixtures`), mm.
@@ -363,7 +646,13 @@ const EDGE: f64 = 0.3;
 /// The clearance a fill keeps to `object` of `net`, read from the document's
 /// own records: the overrides, the classes and the fill, and else the
 /// profile's numbers above. The largest of what they ask is kept.
-fn required(project: &Project, fill: &Fill, object: CopperObject, net: Option<Id>) -> f64 {
+fn required(
+    project: &Project,
+    fill: &Fill,
+    object: CopperObject,
+    net: Option<Id>,
+    own_gap: Option<f64>,
+) -> f64 {
     let key = RuleKey::Clearance {
         a: CopperObject::Fill,
         b: object,
@@ -399,7 +688,7 @@ fn required(project: &Project, fill: &Fill, object: CopperObject, net: Option<Id
     mm = mm.max(own(class(fill.net)).unwrap_or(0.0));
     if copper {
         mm = mm.max(own(class(net)).unwrap_or(0.0));
-        mm = mm.max(fill.settings.clearance.unwrap_or(COPPER));
+        mm = mm.max(own_gap.or(fill.settings.clearance).unwrap_or(COPPER));
     }
     mm
 }
@@ -411,8 +700,24 @@ struct Against {
     net: Option<Id>,
     /// Copper of the fill's own net is its own; a bare hole is nobody's.
     own: bool,
+    /// Further nets it is of: a tie's bridge, which no fill may meet.
+    also: Vec<Option<Id>>,
+    /// The gap fills keep to this pad in place of their own.
+    gap: Option<f64>,
     shape: Shape,
     layers: Vec<CopperLayer>,
+}
+
+/// The clearance a pad's own override asks of fills, or its part's.
+fn pad_gap(project: &Project, instance: Id, pad: PadId) -> Option<f64> {
+    let placement = project.placements.iter().find(|p| p.instance == instance)?;
+    let own = placement
+        .pad_fill_overrides
+        .iter()
+        .find(|e| e.pad == pad)
+        .and_then(|e| e.settings.clearance);
+    own.or(placement.fill_override.clearance)
+        .map(|c| c.to_mm_f64())
 }
 
 fn against(project: &Project) -> Fallible<Vec<Against>> {
@@ -424,16 +729,35 @@ fn against(project: &Project) -> Fallible<Vec<Against>> {
             kind: c.kind,
             net: c.net,
             own: c.net.is_some(),
+            also: Vec::new(),
+            gap: match c.object {
+                Some(ObjectRef::Pad { instance, pad }) => pad_gap(project, instance, pad),
+                _ => None,
+            },
             shape: c.shape,
             layers: c.layers,
         })
         .collect();
+    for bridge in truth::bridges(project) {
+        out.push(Against {
+            what: format!("the bridge of {}", bridge.instance),
+            kind: CopperObject::Track,
+            net: None,
+            own: false,
+            also: bridge.nets.into_iter().map(Some).collect(),
+            gap: None,
+            shape: bridge.shape,
+            layers: vec![bridge.layer],
+        });
+    }
     for hole in truth::holes(project)? {
         out.push(Against {
             what: format!("the hole at {:?}", hole.from),
             kind: hole.kind,
             net: hole.net,
             own: hole.plated && hole.net.is_some(),
+            also: Vec::new(),
+            gap: None,
             shape: hole.shape(),
             layers: stack.clone(),
         });
@@ -475,13 +799,16 @@ fn clearance(project: &Project, only: Option<&BTreeSet<Id>>, out: &mut Vec<Broke
                 if same || !t.layers.contains(&fill.layer) {
                     continue;
                 }
-                let need = required(project, fill, t.kind, t.net);
+                let need = std::iter::once(&t.net)
+                    .chain(&t.also)
+                    .map(|net| required(project, fill, t.kind, *net, t.gap))
+                    .fold(0.0, f64::max);
                 let gap = region.shape.gap(&t.shape, need);
                 if gap < need - SLACK {
                     short(&t.what, gap, need);
                 }
             }
-            let edge = required(project, fill, CopperObject::BoardEdge, None);
+            let edge = required(project, fill, CopperObject::BoardEdge, None, None);
             let first = region.shape.rings.first().and_then(|r| r.first());
             if first.is_some_and(|p| !outer.inside(*p)) {
                 short("the board, which it is outside of", 0.0, edge);
@@ -492,7 +819,7 @@ fn clearance(project: &Project, only: Option<&BTreeSet<Id>>, out: &mut Vec<Broke
             }
             for (cut, plated) in &cutouts {
                 let need = match plated {
-                    true => edge.max(required(project, fill, CopperObject::PthHole, None)),
+                    true => edge.max(required(project, fill, CopperObject::PthHole, None, None)),
                     false => edge,
                 };
                 let gap = region.shape.gap(cut, need);
@@ -534,9 +861,9 @@ fn clearance(project: &Project, only: Option<&BTreeSet<Id>>, out: &mut Vec<Broke
                 // The one that gives way keeps its clearance: the lower
                 // priority, and of two alike the later.
                 let need = if them.priority <= fill.priority {
-                    required(project, them, CopperObject::Fill, fill.net)
+                    required(project, them, CopperObject::Fill, fill.net, None)
                 } else {
-                    required(project, fill, CopperObject::Fill, them.net)
+                    required(project, fill, CopperObject::Fill, them.net, None)
                 };
                 let gap = region.shape.gap(&other.shape, need);
                 if gap < need - SLACK {
@@ -606,8 +933,12 @@ fn image(seen: &Seen, pixel: f64, out: &mut Vec<Broken>) -> Fallible {
     };
     let mut pieces = truth::copper(project);
     pieces.extend(truth::fills(project));
+    let bridges = truth::bridges(project);
     for layer in project.stackup.layers() {
         let mut want = grid.blank();
+        for bridge in bridges.iter().filter(|b| b.layer == layer) {
+            bridge.shape.paint(0.0, &mut want);
+        }
         for piece in pieces.iter().filter(|c| c.on(layer)) {
             piece.shape.paint(0.0, &mut want);
         }
@@ -782,10 +1113,25 @@ fn inventory(seen: &Seen, out: &mut Vec<Broken>) -> Fallible {
         if !named.is_empty() {
             say(format!("{name}: pads on nets they are not on: {named:?}"));
         }
+        let bridged = file
+            .objects
+            .iter()
+            .filter(|o| function(o) == "EtchedComponent")
+            .count();
+        let bridges = truth::bridges(project)
+            .iter()
+            .filter(|b| b.layer == layer)
+            .count();
+        if bridged != bridges {
+            say(format!(
+                "{name}: {bridged} bridges, {bridges} in the design"
+            ));
+        }
         let drawn = file
             .objects
             .iter()
             .filter(|o| o.object_attributes.contains_key(".C"))
+            .filter(|o| function(o) != "EtchedComponent")
             .count();
         let wanted = pads.iter().filter(|p| p.on(layer)).count();
         if drawn != wanted {
@@ -963,6 +1309,75 @@ pub(super) fn lost(
                     vias(before)
                 ),
             ));
+        }
+    }
+    out
+}
+
+/// [`Rule::Block`]: an edit moved a part of a block that is locked, or moved
+/// the block `moved` and not all of its parts alike, or another part with
+/// it; or a part is in two blocks, or in one and not in the design.
+pub(super) fn layout_blocks(before: &Project, after: &Project, moved: Option<Id>) -> Vec<Broken> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for block in after.blocks.iter() {
+        for id in &block.members {
+            if !seen.insert(*id) || !after.instances.iter().any(|i| i.id == *id) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("part {id} is in two blocks, or not in the design"),
+                ));
+            }
+        }
+    }
+    let pose = |p: &Project, id: Id| {
+        p.placements
+            .iter()
+            .find(|q| q.instance == id)
+            .map(|q| (q.position, q.rotation_deg, q.layer))
+    };
+    for block in before.blocks.iter().filter(|b| b.locked) {
+        for id in &block.members {
+            if pose(before, *id).is_some() && pose(before, *id) != pose(after, *id) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("part {id} of the locked {} moved", block.name),
+                ));
+            }
+        }
+    }
+    let Some(block) = moved.and_then(|id| before.blocks.iter().find(|b| b.id == id)) else {
+        return out;
+    };
+    for p in before.placements.iter() {
+        if !block.members.contains(&p.instance)
+            && pose(after, p.instance) != pose(before, p.instance)
+        {
+            out.push(broken(
+                Rule::Block,
+                format!("part {} is in no moved block and moved", p.instance),
+            ));
+        }
+    }
+    let of = |p: &Project| -> Vec<(Point, Layer)> {
+        block
+            .members
+            .iter()
+            .filter_map(|id| pose(p, *id))
+            .map(|(at, _, layer)| (at, layer))
+            .collect()
+    };
+    let (was, now) = (of(before), of(after));
+    let apart = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]);
+    for (i, (a, b)) in was.iter().zip(&now).enumerate() {
+        for (c, d) in was.iter().zip(&now).skip(i + 1) {
+            let same = (apart(a.0, c.0) - apart(b.0, d.0)).abs() < 1e-6;
+            if !same || (a.1 == c.1) != (b.1 == d.1) {
+                out.push(broken(
+                    Rule::Block,
+                    format!("{} moved and is not what it was", block.name),
+                ));
+            }
         }
     }
     out

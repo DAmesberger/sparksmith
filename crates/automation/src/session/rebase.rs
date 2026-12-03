@@ -130,6 +130,23 @@ impl Session {
         self.seen.keep(revision, &document);
     }
 
+    /// What changed since the session answered at `revision`: each object
+    /// added, changed or removed, as its collection's path and its id
+    /// (`/drafts/26`), and the changed places that are no collection of
+    /// objects. `None` when the session no longer holds that state. For a
+    /// run that must hear what another hand touched under it.
+    pub fn touched_since(&self, revision: u64) -> Option<Vec<String>> {
+        let then = self.seen.at(revision)?;
+        let touched = reply::touched(then, self.engine.document()).ok()?;
+        let mut out: Vec<String> = touched
+            .objects
+            .keys()
+            .map(|(path, id)| format!("{path}/{id}"))
+            .collect();
+        out.extend(touched.fields);
+        Some(out)
+    }
+
     /// `request` moved onto the current revision when it was prepared
     /// against an earlier one the session answered at and changes nothing
     /// that changed since, with the revision it came from; as it is when

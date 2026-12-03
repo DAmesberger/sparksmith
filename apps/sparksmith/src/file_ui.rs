@@ -3,12 +3,11 @@
 //! Dialogs stay in the app. Reads, writes, native export and recovery run outside
 //! the UI thread; every result retains its document epoch and captured content.
 use crate::kit::severity::Level;
-use sparksmith_automation::cancel::Cancel;
 use sparksmith_automation::{FileChange, HostFile};
 use sparksmith_core::library::standards::Context;
 use sparksmith_core::{Document, Engine, FirstSave, Project, format::EditorFile};
 use sparksmith_io::recovery::{self, RecoveryEntry, RecoveryRecord, RecoveryStore, Snapshot};
-use sparksmith_io::{DiskIdentity, SavedDocument, UnsavedCopy};
+use sparksmith_io::{DiskIdentity, SavedDocument, UnsavedCopy, WriteProtected};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
 use std::{
@@ -29,7 +28,13 @@ const SNAPSHOT_IDLE: f64 = 2.0;
 /// would never be kept (review: crash recovery cadence).
 pub(crate) const MAX_SNAPSHOT_INTERVAL: f64 = 30.0;
 
-/// Seconds a save or import may take before the app bar says that the
+const SAVE_AS: &str = "Save As…";
+
+/// What Replace does with a write-protected file.
+const REPLACE_PROTECTED: &str =
+    "Replace puts this version in its place. The file stays write-protected.";
+
+/// Seconds a save may take before the app bar says that the
 /// system has not answered.
 const HELD_ACCESS: f64 = 3.0;
 
@@ -67,8 +72,6 @@ struct Ticket {
 enum Transition {
     New,
     Open(Option<PathBuf>),
-    /// Import a KiCad project (picked when `None`) as a new project.
-    Import(Option<PathBuf>),
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,8 +82,6 @@ enum Kind {
     /// Print every schematic sheet to a PDF.
     SchematicPdf,
     Restore,
-    /// A KiCad project imported as a new project.
-    Import,
     Close,
 }
 #[derive(Clone)]
@@ -266,10 +267,6 @@ pub enum Action {
     New,
     Open,
     OpenPath(PathBuf),
-    /// File › Import KiCad project…: pick a `.kicad_pro` or `.kicad_pcb`.
-    ImportKicad,
-    /// Import this KiCad project or board file (from Finder).
-    ImportKicadPath(PathBuf),
     Save,
     SaveAs,
     Export,
@@ -283,6 +280,12 @@ pub enum Effect {
         /// What the opened file held, for its next save.
         identity: Option<DiskIdentity>,
         recovered: bool,
+        /// A recovery's saved file: the recovered document is one undo
+        /// step over it.
+        saved: Option<Box<EditorFile>>,
+        /// A new project made for a run ([`FileUi::ask_new_for_run`]): the
+        /// run carries on in it.
+        for_run: bool,
     },
     /// A save gave the project its name or identity
     /// (`sparksmith_core::first_save`): the engine takes them
@@ -292,19 +295,11 @@ pub enum Effect {
         given: FirstSave,
         saved: bool,
     },
-    /// A KiCad project imported from `source`: the new project, unsaved,
-    /// and the import's report.
-    Imported {
-        document: Box<EditorFile>,
-        source: PathBuf,
-        report: Box<sparksmith_automation::kicad_import::Report>,
-    },
     Close,
 }
 
 enum Job {
     Read(Ticket, PathBuf),
-    Import(Ticket, PathBuf, Cancel),
     /// Write the document; replace the file only while it holds the
     /// identity, when one is given. A first save names and identifies it
     /// here, off the UI thread: that reads the whole document.
@@ -314,8 +309,9 @@ enum Job {
         Document,
         Option<DiskIdentity>,
         Option<UnsavedCopy>,
+        WriteProtected,
     ),
-    SchematicPdf(Ticket, PathBuf, Arc<Project>),
+    SchematicPdf(Ticket, PathBuf, Arc<Project>, WriteProtected),
     Recover(Ticket, Document, Option<PathBuf>),
     ClearRecovery(Ticket, bool),
     Restore(Ticket, Snapshot),
@@ -327,21 +323,16 @@ enum Event {
     Startup(Outcome<recovery::Listing>),
     Picked(Ticket, Kind, Option<PathBuf>),
     Read(Ticket, PathBuf, Outcome<(Box<EditorFile>, DiskIdentity)>),
-    Imported(
-        Ticket,
-        PathBuf,
-        Outcome<
-            Box<(
-                EditorFile,
-                sparksmith_automation::kicad_import::Report,
-                Option<String>,
-            )>,
-        >,
-    ),
     Written(Ticket, PathBuf, Outcome<Wrote>),
-    PdfExported(Ticket, PathBuf, Outcome<usize>),
+    PdfExported(Ticket, PathBuf, Arc<Project>, Outcome<Printed>),
     Recovered(Ticket, bool, bool, Outcome<()>),
-    Restored(Ticket, Outcome<Box<(RecoveryRecord, Snapshot)>>),
+    /// The record, its snapshot and the file it was saved from, read
+    /// again so the recovery is one undo step over it (`None` when it was
+    /// never saved or no longer reads).
+    Restored(
+        Ticket,
+        Outcome<Box<(RecoveryRecord, Snapshot, Option<EditorFile>)>>,
+    ),
     Discarded(Snapshot, Outcome<()>),
     /// The older sessions that are gone, and why the rest are not.
     DiscardedOlder(Vec<PathBuf>, Outcome<()>),
@@ -356,6 +347,27 @@ enum Wrote {
     Kept(Box<sparksmith_io::Conflict>),
     /// Nothing: another program has the file open.
     InUse(Box<sparksmith_io::InUse>),
+    /// Nothing: the file is write-protected; what to say.
+    Protected(String),
+}
+
+/// What a PDF export wrote.
+enum Printed {
+    Pages(usize),
+    /// Nothing: the file is write-protected; what to say.
+    Protected(String),
+}
+
+/// A refused save, or PDF export, to answer.
+#[derive(Clone)]
+struct NotSaved {
+    path: PathBuf,
+    said: String,
+    /// The file is write-protected, which the person may replace; else
+    /// another program has it, and the save can be tried again.
+    protected: bool,
+    /// The document of a refused PDF export.
+    pdf: Option<Arc<Project>>,
 }
 
 /// This session's recovery snapshot, which the file worker writes while the
@@ -477,7 +489,6 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
             return;
         }
         ctx.request_repaint();
-        let mut import_catalog = sparksmith_automation::kicad_import::ImportCatalog::default();
         while let Ok(job) = jobs.recv() {
             let result = match job {
                 Job::Read(ticket, path) => {
@@ -486,19 +497,8 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                         .map_err(|e| e.to_string());
                     Event::Read(ticket, path, value)
                 }
-                Job::Import(ticket, path, cancel) => {
-                    // The CLI's import, off the UI thread; the window
-                    // shows that it runs (`FileUi::importing`) and stops it.
-                    let value = sparksmith_io::rule_profiles::for_new_board_shown_from_env()
-                        .map_err(|e| e.to_string())
-                        .and_then(|(profile, said)| {
-                            let imported =
-                                cancel.scope(|| import_catalog.import_on(&path, &profile))?;
-                            Ok(Box::new((imported.engine.to_file(), imported.report, said)))
-                        });
-                    Event::Imported(ticket, path, value)
-                }
-                Job::Write(ticket, path, document, expected, unsaved) => {
+
+                Job::Write(ticket, path, document, expected, unsaved, protected) => {
                     // A random nonce: two new projects saved under one file
                     // name are still two projects.
                     let nonce = sparksmith_io::interface::random_hex().unwrap_or_default();
@@ -509,19 +509,32 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                         expected,
                         &nonce,
                         unsaved.as_ref(),
+                        protected,
                     ) {
                         Ok(saved) => Ok(Wrote::Saved(Box::new(saved))),
                         Err(sparksmith_io::Error::Conflict(conflict)) => Ok(Wrote::Kept(conflict)),
                         Err(sparksmith_io::Error::InUse(in_use)) => Ok(Wrote::InUse(in_use)),
+                        Err(error @ sparksmith_io::Error::WriteProtected(_)) => {
+                            Ok(Wrote::Protected(error.to_string()))
+                        }
                         Err(error) => Err(error.to_string()),
                     };
                     Event::Written(ticket, path, result)
                 }
-                Job::SchematicPdf(ticket, path, project) => {
-                    let result =
-                        sparksmith_io::schematic_pdf::export_schematic_pdf(&project, &[], &path)
-                            .map_err(|e| e.to_string());
-                    Event::PdfExported(ticket, path, result)
+                Job::SchematicPdf(ticket, path, project, protected) => {
+                    let result = match sparksmith_io::schematic_pdf::export_schematic_pdf(
+                        &project,
+                        &[],
+                        &path,
+                        protected,
+                    ) {
+                        Ok(pages) => Ok(Printed::Pages(pages)),
+                        Err(error @ sparksmith_io::Error::WriteProtected(_)) => {
+                            Ok(Printed::Protected(error.to_string()))
+                        }
+                        Err(error) => Err(error.to_string()),
+                    };
+                    Event::PdfExported(ticket, path, project, result)
                 }
                 Job::Recover(ticket, document, origin) => {
                     let result = recovery.lock().write(&document, origin.as_deref());
@@ -534,7 +547,13 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
                 Job::Restore(ticket, snapshot) => {
                     let result = directory.as_ref().map_err(Clone::clone).and_then(|dir| {
                         recovery::restore(dir, &snapshot)
-                            .map(Box::new)
+                            .map(|(record, snapshot)| {
+                                let saved = record
+                                    .original_path
+                                    .as_deref()
+                                    .and_then(|p| sparksmith_io::read_project(p).ok());
+                                Box::new((record, snapshot, saved))
+                            })
                             .map_err(|e| e.to_string())
                     });
                     Event::Restored(ticket, result)
@@ -600,8 +619,7 @@ pub struct FileUi {
     /// own recovery snapshot of the restored document (so the work is never
     /// in no file at all).
     restored_source: Option<(u64, Snapshot)>,
-    /// The file a restored session was opened from, or the KiCad file an
-    /// imported project came from: until the project has
+    /// The file a restored session was opened from: until the project has
     /// a path, the save panel proposes its name and folder.
     restored_origin: Option<PathBuf>,
     recovery_choice_pending: bool,
@@ -615,23 +633,30 @@ pub struct FileUi {
     /// The save request whose file is being written (not while its save
     /// panel is open), for [`FileUi::saving`].
     writing: Option<u64>,
-    /// The KiCad import running (not while its file panel is open), for
-    /// [`FileUi::importing`].
-    importing: Option<u64>,
-    /// Stops the import that runs.
-    import_cancel: Cancel,
-    /// When the running save or import sent its file to the worker, and
+    /// When the running save sent its file to the worker, and
     /// the file, for [`FileUi::activity`].
     access: (f64, PathBuf),
     /// The window is closing with the user's answer (or nothing unsaved):
     /// the exit keeps no recovery copy.
     closed: bool,
-    /// A refused save to answer: the file another program has open, and
-    /// what to say.
-    in_use: Option<(PathBuf, String)>,
+    /// A refused save to answer.
+    not_saved: Option<NotSaved>,
     /// Export to SolidCraft: its window and the export running on its own
     /// thread, which saving and recovery do not wait for.
     model_export: crate::model_export::ModelExport,
+    /// A New asked for a run (an import that makes a new project): the
+    /// unsaved-changes question is open for it, then how it ended.
+    run_new: RunNew,
+}
+/// A New asked for a run, through the person's own unsaved-changes
+/// question ([`FileUi::ask_new_for_run`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RunNew {
+    #[default]
+    None,
+    Asking,
+    /// The new project was made (`Ok`), or the person kept theirs open.
+    Ended(Result<(), String>),
 }
 impl FileUi {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Self {
@@ -685,12 +710,12 @@ impl FileUi {
             recovery_retry_at: 0.0,
             now: 0.0,
             close_pending: false,
+            run_new: RunNew::None,
             writing: None,
-            importing: None,
-            import_cancel: Cancel::default(),
+
             access: (0.0, PathBuf::new()),
             closed: false,
-            in_use: None,
+            not_saved: None,
             model_export: crate::model_export::ModelExport::new(ctx),
         }
     }
@@ -743,8 +768,8 @@ impl FileUi {
     pub fn path(&self) -> Option<&Path> {
         self.controller.path.as_deref()
     }
-    /// The file a project without a path of its own was imported or
-    /// restored from: its first save proposes, and gives an Untitled
+    /// The file a project without a path of its own was restored from: its
+    /// first save proposes, and gives an Untitled
     /// project, this file's name.
     pub fn unsaved_origin(&self) -> Option<&Path> {
         self.restored_origin
@@ -754,6 +779,36 @@ impl FileUi {
     pub fn busy(&self) -> bool {
         self.controller.flight.is_some() || self.recovery_choice_pending
     }
+    /// A run asks for a new project while the open one holds unsaved
+    /// work: the person's own question (save, don't save or cancel) is
+    /// opened, as File › New opens it. `false` when it could not be asked
+    /// (a file operation or question is open, or nothing is unsaved).
+    pub fn ask_new_for_run(&mut self) -> bool {
+        if self.busy() || self.prompting() || self.run_new == RunNew::Asking {
+            return false;
+        }
+        match self.controller.request(Transition::New) {
+            None if self.controller.prompt.is_some() => {
+                self.run_new = RunNew::Asking;
+                true
+            }
+            _ => false,
+        }
+    }
+    /// How the run's New ended, once: made, or the person kept the open
+    /// project (they cancelled the question or the save it led to).
+    pub fn take_run_new(&mut self) -> Option<Result<(), String>> {
+        if self.run_new == RunNew::Asking && !self.busy() && !self.prompting() {
+            self.run_new = RunNew::Ended(Err(KEPT.to_owned()));
+        }
+        match std::mem::take(&mut self.run_new) {
+            RunNew::Ended(ended) => Some(ended),
+            other => {
+                self.run_new = other;
+                None
+            }
+        }
+    }
     /// A save is writing its file: from the request (or the save panel's
     /// answer) until the write ends, however long the system holds it.
     pub fn saving(&self) -> bool {
@@ -762,32 +817,12 @@ impl FileUi {
             .as_ref()
             .is_some_and(|f| f.kind == Kind::Save && Some(f.ticket.id) == self.writing)
     }
-    /// A KiCad import is running: from the file's choice until the new
-    /// project is ready.
-    pub fn importing(&self) -> bool {
-        self.controller
-            .flight
-            .as_ref()
-            .is_some_and(|f| f.kind == Kind::Import && Some(f.ticket.id) == self.importing)
-    }
-    /// Stop the running import: nothing is imported.
-    pub fn stop_import(&mut self) {
-        self.import_cancel.set();
-    }
-    /// Whether the running import can be stopped (it was not yet).
-    pub fn import_stoppable(&self) -> bool {
-        self.importing() && !self.import_cancel.is_set()
-    }
-    /// The app bar's text for a running save or import, and when it next
+    /// The app bar's text for a running save, and when it next
     /// changes. One the system holds past [`HELD_ACCESS`] (a permission
     /// prompt behind the window, a slow disk) says what it waits for.
     pub fn activity(&self) -> Option<(String, Option<Duration>)> {
         let work = if self.saving() {
             "Saving\u{2026}"
-        } else if self.importing() && self.import_cancel.is_set() {
-            "Stopping the import\u{2026}"
-        } else if self.importing() {
-            "Importing KiCad project\u{2026}"
         } else {
             return None;
         };
@@ -795,21 +830,13 @@ impl FileUi {
         Some(activity_text(work, path, self.now - since))
     }
     pub fn prompting(&self) -> bool {
-        self.controller.prompt.is_some() || self.in_use.is_some() || !self.recoveries.is_empty()
+        self.controller.prompt.is_some() || self.not_saved.is_some() || !self.recoveries.is_empty()
     }
     /// The latest file message, with its severity said explicitly.
     pub fn take_status(&mut self) -> Option<(Level, String)> {
         self.status.take()
     }
-    /// An imported project, from the KiCad file `source`: unsaved (a
-    /// recovery snapshot keeps it, and quitting asks), and its first save
-    /// proposes the KiCad project's folder and name.
-    pub fn adopt_imported(&mut self, engine: &Engine, source: PathBuf) -> Outcome<()> {
-        self.adopt(engine, None, None, true)?;
-        self.restored_source = None;
-        self.restored_origin = Some(source);
-        Ok(())
-    }
+
     /// The engine holds a new document: opened from `path` (whose bytes
     /// had `identity`), new, or `recovered`. Path, saved state, disk
     /// identity and the recovery snapshot change together.
@@ -826,7 +853,7 @@ impl FileUi {
             self.restored_source = None;
             self.restored_origin = None;
         }
-        self.in_use = None;
+        self.not_saved = None;
         self.document = engine.document().clone();
         self.saved_document = (!recovered).then(|| self.document.clone());
         self.model_export.document_opened();
@@ -909,14 +936,13 @@ impl FileUi {
     /// The app is ending without a Save or Don't Save answer (Dock › Quit,
     /// a logout): write unsaved work to this session's recovery snapshot,
     /// so the next launch offers it. It is written here and not on the file
-    /// worker, so no save, open or import holds it up, and waited for until
-    /// it is there, however long that takes; a running import is stopped.
+    /// worker, so no save or open holds it up, and waited for until
+    /// it is there, however long that takes.
     /// `say` is told what it waits for. Whether there was work to keep.
     pub fn keep_for_recovery(&mut self, say: &mut dyn FnMut(&str)) -> Outcome<bool> {
         if self.closed || !self.controller.dirty() {
             return Ok(false);
         }
-        self.stop_import();
         if self.controller.recovered.as_ref() == Some(&self.controller.current) {
             return Ok(true);
         }
@@ -941,11 +967,7 @@ impl FileUi {
             self.writing = Some(ticket.id);
             self.access = (self.now, path.clone());
         }
-        if let Job::Import(ticket, path, cancel) = &job {
-            self.importing = Some(ticket.id);
-            self.import_cancel = cancel.clone();
-            self.access = (self.now, path.clone());
-        }
+
         if let Err(error) = self.sender.send(job) {
             self.controller.flight = None;
             self.controller.recovery_flight = None;
@@ -996,8 +1018,7 @@ impl FileUi {
                     Action::New => Transition::New,
                     Action::Open => Transition::Open(None),
                     Action::OpenPath(path) => Transition::Open(Some(path)),
-                    Action::ImportKicad => Transition::Import(None),
-                    Action::ImportKicadPath(path) => Transition::Import(Some(path)),
+
                     _ => Transition::Close,
                 };
                 if let Some(transition) = self.controller.request(transition) {
@@ -1010,6 +1031,10 @@ impl FileUi {
         match transition {
             Transition::New => match new_project() {
                 Ok((engine, said)) => {
+                    let for_run = self.run_new == RunNew::Asking;
+                    if for_run {
+                        self.run_new = RunNew::Ended(Ok(()));
+                    }
                     if let Some(said) = said {
                         self.status = Some((Level::Warning, said));
                     }
@@ -1018,9 +1043,16 @@ impl FileUi {
                         path: None,
                         identity: None,
                         recovered: false,
+                        saved: None,
+                        for_run,
                     });
                 }
-                Err(error) => self.status = Some((Level::Error, error)),
+                Err(error) => {
+                    if self.run_new == RunNew::Asking {
+                        self.run_new = RunNew::Ended(Err(error.clone()));
+                    }
+                    self.status = Some((Level::Error, error));
+                }
             },
             Transition::Open(path) => {
                 if let Some(ticket) = self.begin(Kind::Open, None) {
@@ -1037,21 +1069,7 @@ impl FileUi {
                     }
                 }
             }
-            Transition::Import(path) => {
-                if let Some(ticket) = self.begin(Kind::Import, None) {
-                    if let Some(path) = path {
-                        match absolute_path(path) {
-                            Ok(path) => self.send(Job::Import(ticket, path, Cancel::default())),
-                            Err(error) => {
-                                self.controller.cancel(&ticket, Kind::Import);
-                                self.status = Some((Level::Error, error));
-                            }
-                        }
-                    } else {
-                        self.pick(ticket, Kind::Import);
-                    }
-                }
-            }
+
             Transition::Close => self.clear_recovery(true),
         }
     }
@@ -1061,18 +1079,26 @@ impl FileUi {
         };
         if !save_as && let Some(path) = self.controller.path.clone() {
             let expected = self.controller.disk;
-            self.write(ticket, path, expected);
+            self.write(ticket, path, expected, WriteProtected::Refuse);
         } else {
             self.pick(ticket, Kind::Save);
         }
     }
     /// Write the captured document to `path`.
-    fn write(&mut self, ticket: Ticket, path: PathBuf, expected: Option<DiskIdentity>) {
+    fn write(
+        &mut self,
+        ticket: Ticket,
+        path: PathBuf,
+        expected: Option<DiskIdentity>,
+        protected: WriteProtected,
+    ) {
         let Some(document) = self.captured.clone() else {
             return;
         };
         let unsaved = self.controller.unsaved.clone();
-        self.send(Job::Write(ticket, path, document, expected, unsaved));
+        self.send(Job::Write(
+            ticket, path, document, expected, unsaved, protected,
+        ));
     }
     /// What a save to `path` may replace: the window's own file only while
     /// it holds what was opened or saved here, any other whatever it holds.
@@ -1083,28 +1109,45 @@ impl FileUi {
             .filter(|own| sparksmith_io::same_file(own, path))
             .and(self.controller.disk)
     }
-    /// A refused save's dialog: Try again, Save As or Cancel. A question
-    /// the save was the answer to (quitting, opening) goes on with it.
-    fn in_use_dialog(&mut self, ctx: &egui::Context, path: PathBuf, said: &str) {
+    /// A refused save's dialog: Try again (Replace, for a write-protected
+    /// file), Save As or Cancel. A question the save was the answer to
+    /// (quitting, opening) goes on with it.
+    fn not_saved_dialog(&mut self, ctx: &egui::Context, refused: NotSaved) {
         let mut choice = None;
         ui_kit::Window::new(
-            egui::Id::unique("file-in-use"),
+            egui::Id::unique("file-not-saved"),
             "status_warning",
-            "The project was not saved",
+            if refused.pdf.is_some() {
+                "The PDF was not written"
+            } else {
+                "The project was not saved"
+            },
         )
         .required()
         .show_body(ctx, |ui| {
             dialog_body(ui, |ui| {
-                crate::kit::note(ui, said);
+                crate::kit::note(ui, &refused.said);
+                if refused.protected {
+                    crate::kit::note(ui, REPLACE_PROTECTED);
+                }
                 crate::kit::actions(ui, |ui| {
-                    if crate::kit::primary(ui, "Try again", true).clicked() {
-                        choice = Some(InUseChoice::Again);
-                    }
-                    if ui_kit::button(ui, "Save As…", Button::Normal).clicked() {
-                        choice = Some(InUseChoice::SaveAs);
+                    if refused.protected {
+                        if crate::kit::primary(ui, SAVE_AS, true).clicked() {
+                            choice = Some(NotSavedChoice::SaveAs);
+                        }
+                        if ui_kit::button(ui, "Replace", Button::Normal).clicked() {
+                            choice = Some(NotSavedChoice::Write(WriteProtected::Replace));
+                        }
+                    } else {
+                        if crate::kit::primary(ui, "Try again", true).clicked() {
+                            choice = Some(NotSavedChoice::Write(WriteProtected::Refuse));
+                        }
+                        if ui_kit::button(ui, SAVE_AS, Button::Normal).clicked() {
+                            choice = Some(NotSavedChoice::SaveAs);
+                        }
                     }
                     if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
-                        choice = Some(InUseChoice::Cancel);
+                        choice = Some(NotSavedChoice::Cancel);
                     }
                 });
             });
@@ -1112,20 +1155,30 @@ impl FileUi {
         let Some(choice) = choice else {
             return;
         };
-        self.in_use = None;
+        self.not_saved = None;
         match choice {
-            InUseChoice::Again => {
-                let next = self.controller.prompt.take();
-                if let Some(ticket) = self.begin(Kind::Save, next) {
-                    let expected = self.expected_at(&path);
-                    self.write(ticket, path, expected);
+            NotSavedChoice::Write(protected) if refused.pdf.is_some() => {
+                if let Some(project) = refused.pdf
+                    && let Some(ticket) = self.begin(Kind::SchematicPdf, None)
+                {
+                    self.send(Job::SchematicPdf(ticket, refused.path, project, protected));
                 }
             }
-            InUseChoice::SaveAs => {
+            NotSavedChoice::SaveAs if refused.pdf.is_some() => {
+                self.request(Action::ExportSchematicPdf);
+            }
+            NotSavedChoice::Write(protected) => {
+                let next = self.controller.prompt.take();
+                if let Some(ticket) = self.begin(Kind::Save, next) {
+                    let expected = self.expected_at(&refused.path);
+                    self.write(ticket, refused.path, expected, protected);
+                }
+            }
+            NotSavedChoice::SaveAs => {
                 let next = self.controller.prompt.take();
                 self.save(true, next);
             }
-            InUseChoice::Cancel => {}
+            NotSavedChoice::Cancel => {}
         }
     }
     /// The folder and file name the project's save panel proposes: its
@@ -1143,16 +1196,7 @@ impl FileUi {
     fn pick(&mut self, ticket: Ticket, kind: Kind) {
         let (folder, filename) = self.save_proposal();
         let dialog = self.picker.clone().set_directory(folder);
-        let dialog = if kind == Kind::Import {
-            self.picker
-                .clone()
-                .set_directory(&self.folder)
-                .set_title("Import KiCad project")
-                .add_filter(
-                    "KiCad project or board",
-                    &["kicad_pro", "kicad_pcb", "KICAD_PRO", "KICAD_PCB"],
-                )
-        } else if kind == Kind::Export {
+        let dialog = if kind == Kind::Export {
             dialog
                 .set_title("Export PCB to Solidcraft")
                 .set_file_name("board.solidcraft")
@@ -1179,7 +1223,7 @@ impl FileUi {
         // Solidcraft services do. Awaiting it does not block egui or file I/O.
         type Picking =
             std::pin::Pin<Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>>;
-        let future: Picking = if matches!(kind, Kind::Open | Kind::Import) {
+        let future: Picking = if kind == Kind::Open {
             Box::pin(dialog.pick_file())
         } else {
             Box::pin(dialog.save_file())
@@ -1208,16 +1252,66 @@ impl FileUi {
         }));
         receiver
     }
-    /// Pick PDF documents for a workflow's datasheet field, with the same
-    /// parented native picker; the paths (none when cancelled) arrive on
-    /// the returned channel.
-    pub fn pick_pdfs(&self) -> Receiver<Vec<PathBuf>> {
-        let dialog = self
-            .picker
-            .clone()
-            .set_directory(&self.folder)
-            .set_title("Choose datasheets")
-            .add_filter("PDF document", &["pdf", "PDF"]);
+    /// Pick one project for a workflow's project field, with the same
+    /// parented native picker: a file of one of `picker`'s extensions, or a
+    /// folder. The path (none when cancelled) arrives on the returned
+    /// channel.
+    pub fn pick_project(
+        &self,
+        picker: &crate::workflow_cards::ProjectPicker,
+    ) -> Receiver<Option<PathBuf>> {
+        let dialog = self.picker.clone().set_directory(&self.folder);
+        let future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<rfd::FileHandle>> + Send>,
+        > = match picker.mode {
+            crate::workflow_cards::PickMode::Folder => Box::pin(
+                dialog
+                    .set_title("Choose the project's folder")
+                    .pick_folder(),
+            ),
+            crate::workflow_cards::PickMode::File => {
+                let extensions: Vec<String> = picker
+                    .extensions
+                    .iter()
+                    .flat_map(|e| [e.to_ascii_lowercase(), e.to_ascii_uppercase()])
+                    .collect();
+                Box::pin(
+                    dialog
+                        .set_title("Choose the project")
+                        .add_filter("Project", &extensions)
+                        .pick_file(),
+                )
+            }
+        };
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(sparksmith_core::library::standards::carried(move || {
+            let picked = pollster::block_on(future).map(|handle| handle.path().to_path_buf());
+            let _ = sender.send(picked);
+        }));
+        receiver
+    }
+    /// Pick files for a workflow's file input of the media types it
+    /// `accept`s (PDF datasheets, SVG artwork), with the same parented native
+    /// picker; the paths (none when cancelled) arrive on the returned
+    /// channel.
+    pub fn pick_files(&self, accept: &[String]) -> Receiver<Vec<PathBuf>> {
+        let svg = accept.iter().any(|a| a == "image/svg+xml");
+        let pdf = accept.is_empty() || accept.iter().any(|a| a == "application/pdf");
+        let mut dialog =
+            self.picker
+                .clone()
+                .set_directory(&self.folder)
+                .set_title(if svg && !pdf {
+                    "Choose artwork"
+                } else {
+                    "Choose datasheets"
+                });
+        if pdf {
+            dialog = dialog.add_filter("PDF document", &["pdf", "PDF"]);
+        }
+        if svg {
+            dialog = dialog.add_filter("SVG image", &["svg", "SVG"]);
+        }
         let future = dialog.pick_files();
         let (sender, receiver) = mpsc::channel();
         std::thread::spawn(sparksmith_core::library::standards::carried(move || {
@@ -1332,14 +1426,12 @@ impl FileUi {
                     // what this window opened or saved (review finding 16).
                     Kind::Save => {
                         let expected = self.expected_at(&path);
-                        self.write(ticket, path, expected);
+                        self.write(ticket, path, expected, WriteProtected::Refuse);
                     }
                     Kind::Open if ticket.stamp == self.controller.current => {
                         self.send(Job::Read(ticket, path))
                     }
-                    Kind::Import if ticket.stamp == self.controller.current => {
-                        self.send(Job::Import(ticket, path, Cancel::default()))
-                    }
+
                     Kind::Export if ticket.stamp == self.controller.current => {
                         // The export runs on its own thread: the file
                         // workflow is free again at once.
@@ -1351,7 +1443,8 @@ impl FileUi {
                     Kind::SchematicPdf if ticket.stamp == self.controller.current => {
                         if let Some(document) = self.captured.as_ref() {
                             let project = Arc::clone(&document.project);
-                            self.send(Job::SchematicPdf(ticket, path, project));
+                            let refuse = WriteProtected::Refuse;
+                            self.send(Job::SchematicPdf(ticket, path, project, refuse));
                         }
                     }
                     _ => {
@@ -1371,7 +1464,22 @@ impl FileUi {
                     }
                     self.controller.cancel(&ticket, Kind::Save);
                     self.status = Some((Level::Error, said.clone()));
-                    self.in_use = Some((path, said));
+                    self.not_saved = Some(NotSaved {
+                        path,
+                        said,
+                        protected: false,
+                        pdf: None,
+                    });
+                }
+                Ok(Wrote::Protected(said)) => {
+                    self.controller.cancel(&ticket, Kind::Save);
+                    self.status = Some((Level::Error, said.clone()));
+                    self.not_saved = Some(NotSaved {
+                        path,
+                        said,
+                        protected: true,
+                        pdf: None,
+                    });
                 }
                 Ok(wrote) => {
                     // A conflict kept both versions: this document is in
@@ -1392,7 +1500,7 @@ impl FileUi {
                             Some(sparksmith_io::Error::Conflict(conflict).to_string()),
                         ),
                         // Answered above.
-                        Wrote::InUse(_) => return,
+                        Wrote::InUse(_) | Wrote::Protected(_) => return,
                     };
                     if let Some((current, continuation)) =
                         self.controller.saved(&ticket, path.clone(), identity)
@@ -1452,45 +1560,28 @@ impl FileUi {
                         path: Some(path),
                         identity: Some(identity),
                         recovered: false,
+                        saved: None,
+                        for_run: false,
                     }),
                     Err(error) => {
                         self.status = Some((Level::Error, format!("Open failed: {error}")))
                     }
                 }
             }
-            Event::Imported(ticket, path, result) => {
-                self.importing = None;
-                if !self.controller.accept(&ticket, Kind::Import) {
-                    self.status = Some((
-                        Level::Warning,
-                        "Import cancelled because the current document changed".into(),
-                    ));
-                    return;
-                }
-                match result.map(|imported| *imported) {
-                    _ if self.import_cancel.is_set() => {
-                        self.status =
-                            Some((Level::Info, "Import stopped; nothing was imported".into()));
-                    }
-                    Ok((document, report, said)) => {
-                        if let Some(said) = said {
-                            self.status = Some((Level::Warning, said));
-                        }
-                        self.effects.push(Effect::Imported {
-                            document: Box::new(document),
-                            source: path,
-                            report: Box::new(report),
-                        });
-                    }
-                    Err(error) => {
-                        self.status = Some((Level::Error, format!("Import failed: {error}")))
-                    }
-                }
-            }
-            Event::PdfExported(ticket, path, result) => {
+
+            Event::PdfExported(ticket, path, project, result) => {
                 let current = self.controller.accept(&ticket, Kind::SchematicPdf);
                 self.status = Some(match result {
-                    Ok(pages) if current => (
+                    Ok(Printed::Protected(said)) => {
+                        self.not_saved = Some(NotSaved {
+                            path,
+                            said: said.clone(),
+                            protected: true,
+                            pdf: Some(project),
+                        });
+                        (Level::Error, said)
+                    }
+                    Ok(Printed::Pages(pages)) if current => (
                         Level::Ok,
                         format!(
                             "Printed {} to {}",
@@ -1498,7 +1589,7 @@ impl FileUi {
                             path.display()
                         ),
                     ),
-                    Ok(pages) => (
+                    Ok(Printed::Pages(pages)) => (
                         Level::Warning,
                         format!(
                             "Printed {} to {}; the document has changed",
@@ -1552,7 +1643,7 @@ impl FileUi {
                 }
                 match result {
                     Ok(restored) => {
-                        let (record, snapshot) = *restored;
+                        let (record, snapshot, saved) = *restored;
                         let Some(epoch) = self.controller.current.epoch.checked_add(1) else {
                             self.status =
                                 Some((Level::Error, "Document identity exhausted".into()));
@@ -1568,6 +1659,8 @@ impl FileUi {
                             path: None,
                             identity: None,
                             recovered: true,
+                            saved: saved.map(Box::new),
+                            for_run: false,
                         });
                     }
                     Err(error) => {
@@ -1606,16 +1699,14 @@ impl FileUi {
                 self.pick(ticket, Kind::Export);
             }
         }
-        if let Some((path, said)) = self.in_use.clone() {
-            self.in_use_dialog(ctx, path, &said);
+        if let Some(refused) = self.not_saved.clone() {
+            self.not_saved_dialog(ctx, refused);
             return;
         }
         if let Some(transition) = &self.controller.prompt {
             let title = match transition {
                 Transition::Close => "Save changes before quitting?",
-                Transition::New | Transition::Open(_) | Transition::Import(_) => {
-                    "Save changes before continuing?"
-                }
+                Transition::New | Transition::Open(_) => "Save changes before continuing?",
             };
             let mut choice = None;
             ui_kit::Window::new(egui::Id::unique("file-unsaved"), "status_warning", title)
@@ -1765,6 +1856,8 @@ impl FileUi {
 /// recovery copy either: the session's snapshot is removed before the
 /// window closes, as in Solidcraft.
 const DONT_SAVE: &str = "Don't Save";
+/// Why a run's new project was not made: the person kept theirs open.
+const KEPT: &str = "The person kept their open project: they cancelled the question about its unsaved changes, so no new project was started and nothing changed.";
 
 /// The recovery question's button that discards the sessions past the
 /// listing's read limit.
@@ -1816,8 +1909,8 @@ fn recovery_label(entry: &RecoveryEntry, now_ms: u64) -> String {
 }
 
 #[derive(Clone, Copy)]
-enum InUseChoice {
-    Again,
+enum NotSavedChoice {
+    Write(WriteProtected),
     SaveAs,
     Cancel,
 }

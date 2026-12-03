@@ -49,7 +49,8 @@ impl Harness {
     fn frame_with(&mut self, mut events: Vec<egui::Event>, modifiers: egui::Modifiers) {
         self.time += 0.1;
         events.insert(0, egui::Event::ModifiersChanged(modifiers));
-        let mut output = self.ctx.run_ui(
+        crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
                 time: Some(self.time),
@@ -60,7 +61,6 @@ impl Harness {
                 self.editor.canvas(ui, &self.engine);
             },
         );
-        output.textures_delta.clear();
     }
 
     /// Screen position of a point in millimetres.

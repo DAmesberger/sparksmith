@@ -21,9 +21,16 @@ pub(crate) const WINDOW: egui::Vec2 = egui::vec2(1380.0, 900.0);
 /// egui's click time, and separate clicks are never a double-click.
 const FRAME_SECONDS: f64 = 0.25;
 
-/// How long [`Ax::until`] waits, in real time, for work off the UI thread:
-/// generous, as a loaded CI machine runs many such tests at once.
-pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(120);
+/// The outer bound of [`Ax::until`], in real time. A wait ends on its
+/// condition, or as soon as the run it waits on has ended without it; this
+/// bound only stops a test that hangs. A plugin run's steps each take a
+/// frame of the whole app (its engine calls are lent to the UI thread), so
+/// on a loaded machine a run takes minutes: the bound is far above that.
+pub(crate) const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20 * 60);
+
+/// Frames [`Ax::until`] still draws after the run it waited on ended, so
+/// what the run sent last is drawn before the wait gives up on it.
+const AFTER_THE_RUN: usize = 120;
 
 /// Frames [`Ax::click`] follows a widget that is still moving.
 const MOVES: usize = 8;
@@ -65,6 +72,13 @@ pub(crate) struct Ax {
     pub copied: Vec<String>,
     /// Files the next frame drops on the window.
     dropped: Vec<egui::DroppedFileHandle>,
+    /// The system's light or dark theme the window follows; `None`: as
+    /// egui starts (dark).
+    pub theme: Option<egui::Theme>,
+    /// Every texture the frames uploaded, and the last frame, for
+    /// [`Ax::picture`].
+    atlas: crate::kit::text::tests::Atlas,
+    last: Option<egui::FullOutput>,
 }
 
 impl Ax {
@@ -97,6 +111,13 @@ impl Ax {
     ) -> Fallible<Self> {
         let mut engine = engine;
         engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+        // The icons the window installs at startup (`App::new`), once per
+        // process; without them a test's frames draw none.
+        sparksmith_ui::icon_svg::install();
+        // The lists' keys too: without them a test's lists take no key, or
+        // take them only when an earlier test of the process installed
+        // them.
+        crate::kit::list::install();
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let mut files = FileUi::with_directory(
@@ -129,6 +150,8 @@ impl Ax {
         app.workspace = workspace;
         // Settings › AI reads and writes here, never the person's config.
         app.settings_window.ai = settings_ai::AiPage::at(dir.path().join("config"));
+        // Plugin runs are kept here, never in the person's data folder.
+        app.assistant.data_dir = Some(dir.path().join("data"));
         // The shipped workflows only, never the person's own; documents are
         // copied into the test's folder.
         app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
@@ -148,6 +171,9 @@ impl Ax {
             seen: Vec::new(),
             copied: Vec::new(),
             dropped: Vec::new(),
+            theme: None,
+            atlas: Default::default(),
+            last: None,
         };
         ax.settle();
         Ok(ax)
@@ -168,13 +194,22 @@ impl Ax {
             time: Some(self.time),
             events,
             dropped_files: std::mem::take(&mut self.dropped),
+            system_theme: self.theme,
             ..Default::default()
         };
         let Self {
-            app, ctx, frame, ..
+            app,
+            ctx,
+            frame,
+            atlas,
+            ..
         } = self;
-        let mut out = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
-        out.textures_delta.clear();
+        let mut out = crate::test_frame::run_keeping(
+            ctx,
+            input,
+            |ui| eframe::App::ui(app, ui, frame),
+            |uploads| atlas.take(uploads),
+        );
         let painted = crate::kit::text::tests::painted(&out);
         self.seen = painted
             .iter()
@@ -190,6 +225,7 @@ impl Ax {
         if let Some(update) = out.platform_output.accesskit_update.take() {
             self.nodes = nodes(&update);
         }
+        self.last = Some(out);
     }
 
     /// Input that came while one frame ran long: all of it at the window's
@@ -219,6 +255,19 @@ impl Ax {
         for _ in 0..6 {
             self.frame(vec![]);
         }
+    }
+
+    /// With `SPARKSMITH_TEXT_PICTURES=<dir>`, the last frame as
+    /// `<name>.png` there (the window at one pixel per point; a canvas
+    /// drawn by the GPU is left empty).
+    pub(crate) fn picture(&self, name: &str) -> Fallible {
+        let (Some(dir), Some(out)) = (std::env::var_os("SPARKSMITH_TEXT_PICTURES"), &self.last)
+        else {
+            return Ok(());
+        };
+        let png = self.atlas.png(&self.ctx, out, self.window, 1.0)?;
+        std::fs::write(std::path::Path::new(&dir).join(format!("{name}.png")), png)?;
+        Ok(())
     }
 
     /// The tree as text, one node per line, for failure messages.
@@ -317,6 +366,26 @@ impl Ax {
         self.frame(vec![]);
     }
 
+    /// A primary-button drag from `from` to `to`: press, ten moves, release,
+    /// each in its own frame.
+    pub(crate) fn drag(&mut self, from: egui::Pos2, to: egui::Pos2) {
+        let primary = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.hover(from);
+        self.frame(vec![primary(from, true)]);
+        for step in 1..=10u8 {
+            self.frame(vec![egui::Event::PointerMoved(
+                from.lerp(to, f32::from(step) / 10.0),
+            )]);
+        }
+        self.frame(vec![primary(to, false)]);
+        self.frame(vec![]);
+    }
+
     pub(crate) fn click_at(&mut self, at: egui::Pos2) {
         self.click_at_with(at, egui::PointerButton::Primary, egui::Modifiers::NONE);
     }
@@ -356,6 +425,42 @@ impl Ax {
         self.click(Role::Button, name)
     }
 
+    /// Press the chat's button `name` as a person would: scroll the
+    /// transcript with the wheel until the button shows whole in it, then
+    /// click it. A waiting item comes into view at its top, so a tall
+    /// one's buttons start below the transcript.
+    pub(crate) fn chat_button(&mut self, name: &str) -> Fallible {
+        self.chat_click(Role::Button, name)
+    }
+
+    /// [`Ax::chat_button`] for any node of the chat: a step's disclosure,
+    /// a link.
+    pub(crate) fn chat_click(&mut self, role: Role, name: &str) -> Fallible {
+        for _ in 0..60 {
+            let shown = self.app.assistant.transcript_rect;
+            let button = self.find(role, name)?;
+            if shown.contains_rect(button.rect) {
+                self.click_at(button.center());
+                return Ok(());
+            }
+            let dy = if button.rect.bottom() > shown.bottom() {
+                -60.0
+            } else {
+                60.0
+            };
+            self.hover(shown.center());
+            self.frame(vec![egui::Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, dy),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            }]);
+            self.settle();
+        }
+        Err(format!("{name} does not come into the chat's view").into())
+    }
+
     /// One key press and release with `modifiers`.
     pub(crate) fn key_with(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
         let event = |pressed| egui::Event::Key {
@@ -383,26 +488,54 @@ impl Ax {
         self.frame(vec![egui::Event::Text(text.into())]);
     }
 
-    /// Frames until `done`, or an error naming `what` after [`PATIENCE`]
-    /// of real time: background work (a model thread, a reader) runs at the
-    /// machine's pace, not the frames'.
+    /// Frames until `done`. Background work (a run's steps, a model
+    /// thread, a reader) goes at the machine's pace, so the wait is for the
+    /// condition, not a time: it gives up early only when a run it saw
+    /// going has ended without it (after [`AFTER_THE_RUN`] frames to draw
+    /// what the run sent), and otherwise only at [`PATIENCE`], the bound
+    /// for a hung test. Either error names `what` and the chat's state.
     pub(crate) fn until(&mut self, what: &str, mut done: impl FnMut(&Self) -> bool) -> Fallible {
-        let deadline = std::time::Instant::now() + PATIENCE;
+        let started = std::time::Instant::now();
+        let mut saw_run = false;
+        let mut after_run = 0;
         loop {
             self.frame(vec![]);
             if done(self) {
                 return Ok(());
             }
-            if std::time::Instant::now() > deadline {
-                return Err(format!("{what} did not happen").into());
+            if self.app.assistant.run.is_some() {
+                saw_run = true;
+                after_run = 0;
+            } else if saw_run {
+                after_run += 1;
+                if after_run > AFTER_THE_RUN {
+                    return Err(format!(
+                        "{what} did not happen: the run ended without it; the chat is {:?}",
+                        self.app.assistant.conversation.state
+                    )
+                    .into());
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            if started.elapsed() > PATIENCE {
+                return Err(format!(
+                    "{what} did not happen in {} minutes, the bound for a hung test; the chat is {:?}, {}",
+                    PATIENCE.as_secs() / 60,
+                    self.app.assistant.conversation.state,
+                    if self.app.assistant.run.is_some() {
+                        "its run still going"
+                    } else {
+                        "no run going"
+                    }
+                )
+                .into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 }
 
 /// The nodes of `update` in tree order, each with its accessible name.
-fn nodes(update: &TreeUpdate) -> Vec<Node> {
+pub(crate) fn nodes(update: &TreeUpdate) -> Vec<Node> {
     let index: HashMap<NodeId, usize> = update
         .nodes
         .iter()

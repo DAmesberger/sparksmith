@@ -146,6 +146,10 @@ impl SettingsWindow {
             self.toggle();
         }
     }
+    /// Drop an open key-conflict question, leaving both keys as they are.
+    pub fn drop_question(&mut self) -> bool {
+        self.open && self.pending.take().is_some()
+    }
     pub fn is_recording(&self) -> bool {
         self.open && self.recording.is_some()
     }
@@ -361,6 +365,17 @@ impl SettingsWindow {
                 });
                 kit::section(ui, "settings-keyboard", "Keyboard", true, None, |ui| {
                     action = self.keyboard(ui, registry, unapplied);
+                });
+                // macOS has it in the app menu too.
+                kit::section(ui, "settings-about", "About", true, None, |ui| {
+                    let version = crate::build_info::version();
+                    kit::value_row(ui, "Version", &version);
+                    kit::value_row(ui, "Website", sparksmith_core::product::WEBSITE);
+                    kit::note(
+                        ui,
+                        "MIT OR Apache-2.0. Built on Solidcraft's engine. The licences and \
+                         notices of everything in it come with the package.",
+                    );
                 });
             });
         if closed {
@@ -623,7 +638,7 @@ impl super::App {
             self.help.open,
             self.settings_window.is_open(),
             self.live.is_open(),
-            self.import_report.is_open(),
+            self.sources.card_open(),
         ]
     }
 
@@ -634,8 +649,10 @@ impl super::App {
         let escape = now.contains(&true)
             && !self.palette.is_open()
             && !self.settings_window.is_recording()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        let [messages, shortcuts, settings, live, report] =
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            // A key conflict asked in Settings is answered first: no.
+            && !self.settings_window.drop_question();
+        let [messages, shortcuts, settings, live, sources] =
             super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -647,10 +664,11 @@ impl super::App {
         if !live {
             self.live.close();
         }
-        if !report {
-            self.import_report.close();
+
+        if !sources {
+            self.sources.close_card();
         }
-        self.system_windows = [messages, shortcuts, settings, live, report];
+        self.system_windows = [messages, shortcuts, settings, live, sources];
     }
 
     /// Settings › Libraries from the user settings and the running registry.
@@ -1045,7 +1063,8 @@ mod tests {
         key: K,
     ) -> (Option<(String, Chord)>, usize) {
         let mut out = (None, 0);
-        ctx.run_ui(
+        crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -1060,9 +1079,7 @@ mod tests {
                 out.0 = window.capture(ui.ctx());
                 out.1 = ui.input(|i| i.events.len());
             },
-        )
-        .textures_delta
-        .clear();
+        );
         out
     }
 
@@ -1090,7 +1107,8 @@ mod tests {
         let (mut reveal, mut reason) = (RevealSettings::default(), false);
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1380.0, 900.0));
         let mut frame = |events: Vec<egui::Event>| {
-            let mut out = ctx.run_ui(
+            let out = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(screen),
                     events,
@@ -1107,7 +1125,6 @@ mod tests {
                     );
                 },
             );
-            out.textures_delta.clear();
             let mut all = Vec::new();
             for shape in &out.shapes {
                 texts(&shape.shape, shape.clip_rect, &mut all);

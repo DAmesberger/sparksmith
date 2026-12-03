@@ -250,9 +250,7 @@ mod tests {
             0.0,
         );
         let mut out = MessagesResponse::default();
-        ctx.run_ui(Default::default(), |ui| out = m.window(ui.ctx()))
-            .textures_delta
-            .clear();
+        crate::test_frame::run(&ctx, Default::default(), |ui| out = m.window(ui.ctx()));
         assert_eq!(out, MessagesResponse::default());
         assert_eq!(m.len(), 1);
     }

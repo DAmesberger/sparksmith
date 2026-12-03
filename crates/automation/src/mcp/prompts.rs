@@ -52,6 +52,15 @@ fn describe(workflow: &Workflow, name: &str) -> String {
                 .join(", ")
         ),
         InputType::Url => "An https URL.".to_owned(),
+        InputType::Project => format!(
+            "The path of a project file ({}) or of a folder holding one.",
+            input
+                .accept
+                .iter()
+                .map(|e| format!(".{e}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
         InputType::Text | InputType::Number | InputType::Integer | InputType::EnumFrom => {
             String::new()
         }

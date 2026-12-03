@@ -101,7 +101,8 @@ fn canvas_frame(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
             events,
@@ -109,7 +110,6 @@ fn canvas_frame(
         },
         |ui| command = editor.canvas(ui, engine),
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -364,7 +364,8 @@ fn short_card(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -382,7 +383,6 @@ fn short_card(
             let _ = refusal::take_mark(ui.ctx());
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -568,7 +568,8 @@ fn the_placement_card_states_the_hold_at_once() -> Fallible {
         .map(|d| d.id)
         .ok_or("no dimension")?;
     ctx.enable_accesskit();
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
@@ -581,7 +582,6 @@ fn the_placement_card_states_the_hold_at_once() -> Fallible {
             let _ = refusal::take_mark(ui.ctx());
         },
     );
-    output.textures_delta.clear();
     let mut painted = Vec::new();
     for clipped in &output.shapes {
         collect_texts(&clipped.shape, &mut painted);
@@ -664,7 +664,8 @@ fn a_refused_board_parameter_keeps_its_value_and_shows_the_whole_reason() -> Fal
     let frame = |editor: &mut PcbEditor, engine: &Engine, events| {
         let mut command = None;
         let mut mark = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 1200.0))),
                 events,
@@ -675,7 +676,6 @@ fn a_refused_board_parameter_keeps_its_value_and_shows_the_whole_reason() -> Fal
                 mark = refusal::take_mark(ui.ctx());
             },
         );
-        output.textures_delta.clear();
         (output, command, mark)
     };
     let width = engine.project().board_size[0];
@@ -810,7 +810,8 @@ fn a_valid_value_clears_a_board_parameter_error() -> Fallible {
     let mut editor = PcbEditor::default();
     let frame = |editor: &mut PcbEditor, events| {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 1200.0))),
                 events,
@@ -818,7 +819,6 @@ fn a_valid_value_clears_a_board_parameter_error() -> Fallible {
             },
             |ui| command = editor.subject_slot(ui, &engine).output,
         );
-        output.textures_delta.clear();
         (output, command)
     };
     let key = |key, modifiers| egui::Event::Key {
@@ -895,7 +895,8 @@ fn a_rectangle_boards_parameters_read_and_undo_clears_a_dimension_error() -> Fal
     editor.set_selection(Some(r1), None, None);
     let frame = |editor: &mut PcbEditor, engine: &Engine, events| {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(320.0, 1200.0))),
                 events,
@@ -906,7 +907,6 @@ fn a_rectangle_boards_parameters_read_and_undo_clears_a_dimension_error() -> Fal
                 let _ = refusal::take_mark(ui.ctx());
             },
         );
-        output.textures_delta.clear();
         (output, command)
     };
     let key = |key, modifiers| egui::Event::Key {
@@ -1121,5 +1121,44 @@ fn aligning_a_held_or_locked_part_is_refused_and_names_it() -> Fallible {
     assert!((a[0] - x).abs() < 1e-9, "x stays where it is held");
     let why = refused(&mut engine, align(AlignTo::Left))?;
     assert!(why.starts_with("R1 is held"), "{why}");
+    Ok(())
+}
+
+/// N1: Flip on J1, whose shell face dimensions hold on the board's bottom
+/// edge, turns it with the flip, so the face stays on the edge; a part its
+/// origin holds flips in place.
+#[test]
+fn a_flip_keeps_an_edge_held_part_in_its_place() -> Fallible {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith"
+    );
+    let engine = Engine::from_file(sparksmith_io::read_project(std::path::Path::new(path))?)?;
+    let mut editor = PcbEditor::default();
+    editor.sync(&engine);
+    for (name, turn) in [("J1", 180.0), ("R2", 0.0)] {
+        let id = engine
+            .project()
+            .instance_by_designator(name)
+            .ok_or("part")?
+            .id;
+        let was = engine.project().placement_of(id).cloned().ok_or("placed")?;
+        let Some(Operation::Layout(LayoutCommand::Move {
+            position,
+            rotation_deg,
+            layer,
+            ..
+        })) = editor.menu_act(&engine, menu::Act::Flip(id))
+        else {
+            return Err(format!("{name}: no flip").into());
+        };
+        assert_eq!(position, was.position, "{name}");
+        assert_eq!(layer, opposite(was.layer), "{name}");
+        assert_eq!(
+            rotation_deg,
+            (was.rotation_deg + turn).rem_euclid(360.0),
+            "{name}"
+        );
+    }
     Ok(())
 }

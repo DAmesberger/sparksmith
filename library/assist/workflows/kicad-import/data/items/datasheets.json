@@ -1,0 +1,9 @@
+{"format": 1, "name": "datasheets", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "datasheets", "at": "/rows", "key": "part", "columns": [
+    {"id": "part", "title": "Part", "kind": "text"},
+    {"id": "number", "title": "Part number", "kind": "text"},
+    {"id": "sheet", "title": "Datasheet", "kind": "text"},
+    {"id": "link", "title": "Link in the file", "kind": "link"}]}],
+ "actions": [{"id": "continue", "title": "Continue", "primary": true}]}

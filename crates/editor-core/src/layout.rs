@@ -24,7 +24,9 @@ const EPS: f64 = 1e-8;
 pub const WORKING_AREA_MM: [f64; 2] = [-1000.0, 2000.0];
 
 pub mod arrange;
+pub mod blocks;
 pub mod board_edge;
+pub mod board_text;
 pub mod bodies;
 pub mod connectivity;
 mod copper;
@@ -70,9 +72,9 @@ pub(crate) use courtyard::limit_finding as courtyard_limit_finding;
 pub use courtyard::{PlacedCourtyard, placed_courtyards};
 pub use pad_hole::{PadHoleIndex, items as pad_hole_items};
 pub use placed::{
-    BoardDrawing, PlacedBridge, PlacedGraphic, PlacedHole, PlacedItem, PlacedKeepout, PlacedPad,
-    model_to_board, pick_graphic, pick_pad, placed_bridges, placed_graphics, placed_keepouts,
-    placed_pads, placement_transform, seat_height,
+    BoardDrawing, GraphicOwner, PlacedBridge, PlacedGraphic, PlacedHole, PlacedItem, PlacedKeepout,
+    PlacedPad, Whose, board_text_graphic, model_to_board, pick_graphic, pick_pad, placed_bridges,
+    placed_graphics, placed_keepouts, placed_pads, placement_transform, seat_height,
 };
 pub use via::{LayerChangeRequest, ViaRequest, via_pad_clearance_conflict};
 /// Nearby copper pairs one check may compare per shape on average, and
@@ -172,16 +174,15 @@ pub enum LayoutCommand {
     /// it and what the board's fab profile says of it. Copper layers keep
     /// their place from the top and the bottom stays the bottom; `moves`
     /// sends the copper of a layer the stackup lacks to one it has. A layer
-    /// whose plies state several Dk has none, or with `average_dk` their
-    /// average by thickness. A host with the stackup library carries this out
+    /// whose sheets state several Dk takes their average by thickness, with
+    /// the sheets it is calculated from. The board keeps the stackup's id and
+    /// name until a layer is edited. A host with the stackup library carries this out
     /// as `layout.edit_stackup`.
     #[serde(rename = "layout.use_stackup")]
     UseStackup {
         stackup: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         moves: Vec<restack::LayerMove>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        average_dk: bool,
     },
     /// Add a board via; the outcome names it (`Outcome::ViaAdded`).
     #[serde(rename = "layout.add_via")]
@@ -321,6 +322,20 @@ pub enum LayoutCommand {
         objects: several::Objects,
         locked: bool,
     },
+    /// Add text to the board's silkscreen; the outcome names it
+    /// (`Outcome::TextAdded`). Example:
+    /// `{"text":{"text":"Sensor node rev A","position":{"x_nm":20000000,"y_nm":5000000},"height_nm":1000000,"side":"Top"}}`.
+    #[serde(rename = "layout.text_add")]
+    AddText {
+        text: Box<crate::model::BoardTextSpec>,
+    },
+    /// Replace a board text with an edited one of the same id: its words,
+    /// place, height, turn or side.
+    #[serde(rename = "layout.text_edit")]
+    EditText { text: Box<crate::model::BoardText> },
+    /// Delete a board text.
+    #[serde(rename = "layout.text_delete")]
+    DeleteText { id: Id },
     /// Record the track pieces an import refused, replacing those
     /// recorded: copper left ending where one ran says why
     /// (`board.track_dangling`).
@@ -366,6 +381,9 @@ declare_entries!(LayoutCommand in layout {
     DeleteObjects "layout.delete_objects" Edit "Delete several board objects" [returns(none, parts_kept)],
     LockObjects "layout.lock_objects" Edit "Lock or unlock several board objects",
     SetRefusedImportTracks "layout.set_refused_import_tracks" Edit "Record tracks an import refused" [since(0, 3)],
+    AddText "layout.text_add" Edit "Add text to the silkscreen" [since(5, 0), returns(text_added)],
+    EditText "layout.text_edit" Edit "Edit a board text" [since(5, 0)],
+    DeleteText "layout.text_delete" Edit "Delete a board text" [since(5, 0)],
 });
 
 impl LayoutCommand {
@@ -373,6 +391,12 @@ impl LayoutCommand {
     /// outcome is `Outcome::PartPlaced`).
     pub fn places_part(&self) -> bool {
         matches!(self, Self::PlacePart { .. } | Self::SetPart { .. })
+    }
+
+    /// Whether the command adds a board text (its outcome is
+    /// `Outcome::TextAdded`).
+    pub fn adds_text(&self) -> bool {
+        matches!(self, Self::AddText { .. })
     }
 }
 
@@ -713,6 +737,71 @@ pub fn pad_labels(project: &Project) -> BTreeMap<(Id, PadId), String> {
     labels
 }
 
+/// The pads of `instances` that touch a pad of another net in `after` and
+/// did not in `before`, in the words of a refusal: "D3 pad 2 (N46) touches
+/// J2 pad 1 (+3V3)". A move that shorts two nets is taken (the board check
+/// lists it as `board.overlap`); the host says it at once with this, naming
+/// both nets (run 5, A14: the move was silent).
+pub fn pad_shorts_made(before: &Project, after: &Project, instances: &[Id]) -> Vec<String> {
+    let made = touching_pads(after, instances);
+    if made.is_empty() {
+        return Vec::new();
+    }
+    let had = touching_pads(before, instances);
+    let labels = pad_labels(after);
+    let name = |pad: &WorldPad| {
+        let designator = after
+            .instance(pad.instance)
+            .map_or("a part", |i| i.designator.as_str());
+        let label = labels
+            .get(&(pad.instance, pad.pad))
+            .cloned()
+            .unwrap_or_else(|| pad.pad.to_string());
+        format!("{designator} pad {label} ({})", after.net_name(pad.net))
+    };
+    made.iter()
+        .filter(|(key, _)| !had.iter().any(|(k, _)| k == key))
+        .map(|(_, (a, b))| format!("{} touches {}", name(a), name(b)))
+        .collect()
+}
+
+/// Pairs of copper pads of different nets that touch, one of them of
+/// `instances` (that one first), by their keys.
+#[allow(clippy::type_complexity)] // A pair of pad keys and the pads.
+fn touching_pads(
+    project: &Project,
+    instances: &[Id],
+) -> Vec<(((Id, PadId), (Id, PadId)), (WorldPad, WorldPad))> {
+    let all = pads(project);
+    let rings: Vec<CopperRing> = all.iter().map(CopperRing::of_pad).collect();
+    let mut out = Vec::new();
+    for (i, a) in all.iter().enumerate() {
+        if !instances.contains(&a.instance) {
+            continue;
+        }
+        for (j, b) in all.iter().enumerate() {
+            let both_moved = instances.contains(&b.instance);
+            // A pair of two moved pads is taken once.
+            if a.net == b.net || (both_moved && j <= i) {
+                continue;
+            }
+            if !(a.through || b.through || a.layer == b.layer) {
+                continue;
+            }
+            let (Some(ra), Some(rb)) = (rings.get(i), rings.get(j)) else {
+                continue;
+            };
+            if ra.gap(rb, 2.0 * EPS) <= EPS {
+                out.push((
+                    ((a.instance, a.pad), (b.instance, b.pad)),
+                    (a.clone(), b.clone()),
+                ));
+            }
+        }
+    }
+    out
+}
+
 /// Whether an instance has a resolvable physical choice.
 pub fn board_placeable(project: &Project, instance: Id) -> bool {
     project
@@ -812,6 +901,9 @@ pub fn move_refusal(
     if placement.locked {
         return Some(locked(project, instance, "move"));
     }
+    if let Some(error) = blocks::lock_refusal(project, instance, "move") {
+        return Some(error);
+    }
     dimensions::held(project, instance, evaluator)
 }
 
@@ -871,6 +963,9 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
         } => {
             if project.placement_of(instance).is_some_and(|p| p.locked) {
                 return Err(locked(project, instance, "move"));
+            }
+            if let Some(error) = blocks::lock_refusal(project, instance, "move") {
+                return Err(error);
             }
             let missing = unplaced(project, instance);
             let placement = project
@@ -1018,6 +1113,9 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
         LayoutCommand::LockObjects { objects, locked } => {
             several::lock(project, &objects, locked)?;
         }
+        LayoutCommand::AddText { text } => return board_text::add(project, *text).map(Some),
+        LayoutCommand::EditText { text } => board_text::edit(project, *text)?,
+        LayoutCommand::DeleteText { id } => board_text::delete(project, id)?,
         LayoutCommand::SetRefusedImportTracks { tracks } => {
             crate::model::import_review::check_refused(&tracks)?;
             project.refused_import_tracks = tracks;
@@ -1216,6 +1314,9 @@ fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result<()> {
     }
     validate(project)?;
     let vias: BTreeSet<Id> = added_vias.into_iter().chain(moved_vias).collect();
+    for via in project.vias.iter().filter(|v| vias.contains(&v.id)) {
+        via::check_inside(project, via)?;
+    }
     router::check_committed(project, &changed, &vias)
 }
 
@@ -1251,8 +1352,9 @@ pub struct ImportedCopper {
 /// Add an imported board's tracks and vias as its file has them. Only what
 /// a document cannot hold is left out ([`validate`]: a net or copper layer
 /// the board lacks, a size out of range, a via without a ring or not
-/// through, copper off the board). No rule is read: what breaks the fab
-/// profile is the board checks' to report, as in an opened file. Not an
+/// through, copper off the working area). No rule is read: what breaks the
+/// fab profile or lies off the board is the board checks' to report, as in
+/// an opened file. Not an
 /// operation: an importer adds it to the document it builds, which
 /// [`crate::Engine::replace_document`] validates.
 pub fn import_copper(
@@ -1280,7 +1382,7 @@ pub fn import_copper(
         out.tracks += 1;
     }
     for request in vias {
-        if let Err(why) = via::check_held(project, &request, &nets) {
+        if let Err(why) = via::check_held(&request, &nets) {
             out.refused_vias.push((request, why));
             continue;
         }
@@ -1300,7 +1402,13 @@ fn check_held(project: &Project, request: &RouteRequest, nets: &BTreeSet<Id>) ->
     if !project.stackup.has(request.layer) {
         return invalid("track lies on a copper layer the stackup lacks");
     }
-    check_track_inside(project, request)
+    if ![request.start, request.end]
+        .into_iter()
+        .all(in_working_area)
+    {
+        return invalid("track copper must lie inside the working area");
+    }
+    Ok(())
 }
 
 fn check_track_shape(request: &RouteRequest) -> Result<()> {
@@ -1467,6 +1575,11 @@ pub fn validate(project: &Project) -> Result<()> {
         return invalid("board dimensions must be 5–1000 mm");
     }
     instances::text::check(project)?;
+    // What the add and edit commands check of a text, a file is held to
+    // when it is read (its id is in the global allocation check).
+    for text in project.board_texts.iter() {
+        text.check()?;
+    }
     let mut placed = BTreeSet::new();
     for placement in &project.placements {
         let Some(instance) = project
@@ -1522,8 +1635,11 @@ pub fn validate(project: &Project) -> Result<()> {
         if !project.stackup.has(track.layer) {
             return invalid("track lies on a copper layer the stackup lacks");
         }
-        if !track_inside_board(project, track) {
-            return invalid("track copper lies outside board outline");
+        // Copper off the board is kept (an import's is never dropped); the
+        // board check tells it, and no edit puts copper there
+        // ([`copper_stays`]).
+        if ![track.start, track.end].into_iter().all(in_working_area) {
+            return invalid("track copper lies outside the working area");
         }
     }
     Ok(())
@@ -1592,26 +1708,66 @@ fn track_within(track: &Track, size: Point) -> bool {
     })
 }
 
+/// The tracks and vias whose copper is not wholly on the board's box.
+pub fn outside_board(project: &Project) -> BTreeSet<Id> {
+    let size = project.board_size;
+    let tracks = project
+        .tracks
+        .iter()
+        .filter(|t| !track_within(t, size))
+        .map(|t| t.id);
+    let vias = project
+        .vias
+        .iter()
+        .filter(|v| !via::within(v, size))
+        .map(|v| v.id);
+    tracks.chain(vias).collect()
+}
+
+/// Refuse an edit that leaves copper off the board: a track or via outside
+/// the box now that was not outside it in `base`. What was outside already
+/// (an imported board's) stays as it is.
+pub(crate) fn copper_stays(base: &Project, project: &Project) -> Result<()> {
+    let now = outside_board(project);
+    if now.is_empty() {
+        return Ok(());
+    }
+    let before = outside_board(base);
+    if project.board_size != base.board_size {
+        return copper_fits(project, project.board_size, &before);
+    }
+    for track in &project.tracks {
+        if now.contains(&track.id) && !before.contains(&track.id) {
+            return invalid("track copper must lie inside the board outline");
+        }
+    }
+    for via in &project.vias {
+        if now.contains(&via.id) && !before.contains(&via.id) {
+            return via::check_inside(project, via);
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a board `size` that would leave tracks or vias off the board,
 /// naming them by count and net ("2 tracks on GND and CC2 would lie
 /// outside 38 × 64 mm"), so a designer knows what to move or remove.
 /// A resized board is judged once its dimensioned parts have carried their
 /// copper (`updates::finalize`): copper that follows the edges is no
 /// refusal.
-pub(crate) fn copper_fits(project: &Project, size: Point) -> Result<()> {
+///
+/// Copper among `outside` was off the board before and stays there.
+pub(crate) fn copper_fits(project: &Project, size: Point, outside: &BTreeSet<Id>) -> Result<()> {
     let tracks: Vec<Id> = project
         .tracks
         .iter()
-        .filter(|t| !track_within(t, size))
+        .filter(|t| !track_within(t, size) && !outside.contains(&t.id))
         .map(|t| t.net)
         .collect();
     let vias: Vec<Id> = project
         .vias
         .iter()
-        .filter(|v| {
-            let (r, [x, y]) = (v.diameter / 2.0, v.position);
-            x - r < -EPS || y - r < -EPS || x + r > size[0] + EPS || y + r > size[1] + EPS
-        })
+        .filter(|v| !via::within(v, size) && !outside.contains(&v.id))
         .map(|v| v.net)
         .collect();
     let counted = |nets: &[Id], one: &str, many: &str| -> Option<String> {
@@ -1837,7 +1993,7 @@ pub enum BoardCheck {
     /// Pad holes and their copper ([`pad_hole`]).
     PadHoles,
     Courtyards,
-    /// Track widths and drill sizes ([`physical`]).
+    /// Track widths, drill sizes and board text heights ([`physical`]).
     Physical,
     /// Fills and keepouts.
     Fills,

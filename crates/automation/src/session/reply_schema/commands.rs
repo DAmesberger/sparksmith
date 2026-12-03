@@ -158,6 +158,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             ],
             &[],
         ),
+        ReviewReport => cx.typed::<crate::review::ReviewReportReply>(),
         ReviewCheck => {
             let draft = object(
                 &[
@@ -315,6 +316,15 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             );
             r
         }
+        KicadRead => cx.typed::<super::super::kicad::ReadReply>(),
+        MatchGenerators => cx.typed::<super::super::kicad::MatchReply>(),
+        KicadCompare => cx.typed::<super::super::kicad::CompareReply>(),
+        CompareLands => cx.typed::<sparksmith_core::library::lands::LandsCompared>(),
+        ComparePins => cx.typed::<sparksmith_core::library::pinout::numbers::NumbersCompared>(),
+        ExplainRules => cx.typed::<super::super::rules_check::ExplainRulesReply>(),
+        RuleSweep => cx.typed::<sparksmith_core::functions::rules::RuleSweep>(),
+        ValueOnPage => cx.typed::<super::super::verify::ValueOnPageReply>(),
+        KicadBuild => cx.typed::<super::super::kicad::BuildReply>(),
         DocumentText => assistant::document_text(cx),
         DocumentPage => assistant::document_page(cx),
         PinoutEdit => assistant::pinout_edit(cx),

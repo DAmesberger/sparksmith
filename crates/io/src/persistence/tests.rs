@@ -165,11 +165,13 @@ fn a_writer_holding_the_original_handle_detects_the_other_writers_rename() -> Re
 fn a_locked_file_is_refused_at_once_and_this_version_is_kept() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("board.sparksmith");
-    let saved = save_document(&path, Engine::demo()?.document(), None, "", None)?;
+    let refuse = WriteProtected::Refuse;
+    let saved = save_document(&path, Engine::demo()?.document(), None, "", None, refuse)?;
     let before = std::fs::read(&path)?;
     let holder = File::open(&path)?;
     holder.lock()?;
-    let refused = save_document(&path, &saved.document, Some(saved.identity), "", None);
+    let identity = Some(saved.identity);
+    let refused = save_document(&path, &saved.document, identity, "", None, refuse);
     let Err(Error::InUse(in_use)) = refused else {
         return Err(Error::Invalid(format!("{refused:?}")));
     };
@@ -181,15 +183,64 @@ fn a_locked_file_is_refused_at_once_and_this_version_is_kept() -> Result<()> {
         format::EditorFile::from_document(&saved.document)
     );
     drop(holder);
-    let saved = save_document(
-        &path,
-        &saved.document,
-        Some(saved.identity),
-        "",
-        Some(&copy),
-    )?;
+    let saved = save_document(&path, &saved.document, identity, "", Some(&copy), refuse)?;
     assert_eq!(open_project(&path)?.1, saved.identity);
     assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+    Ok(())
+}
+
+/// GUI check 2, N2: a write-protected file is not replaced, through a link
+/// neither, whether it was opened or only named; told to, a save replaces
+/// it and it stays write-protected.
+#[test]
+fn a_write_protected_file_is_replaced_only_when_told() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.sparksmith");
+    let file = Engine::demo()?.to_file();
+    let opened = save_project(&path, &file, None)?;
+    let mut protected = std::fs::metadata(&path)?.permissions();
+    protected.set_readonly(true);
+    std::fs::set_permissions(&path, protected.clone())?;
+    let before = std::fs::read(&path)?;
+    // By its own name, and where links are made freely, through one.
+    #[cfg(unix)]
+    let named = {
+        let link = dir.path().join("link.sparksmith");
+        std::os::unix::fs::symlink(&path, &link)?;
+        vec![path.clone(), link]
+    };
+    #[cfg(not(unix))]
+    let named = vec![path.clone()];
+    let mut edited = file.clone();
+    edited.project.name = "Edited".into();
+    for path in &named {
+        for expected in [None, Some(opened)] {
+            let refused = save_project(path, &edited, expected);
+            assert!(
+                matches!(refused, Err(Error::WriteProtected(_))),
+                "{refused:?}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(&path)?, before);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), named.len());
+
+    let saved = save_document(
+        &path,
+        Engine::profiled()?.document(),
+        Some(opened),
+        "",
+        None,
+        WriteProtected::Replace,
+    )?;
+    assert_eq!(open_project(&path)?.1, saved.identity);
+    assert_eq!(std::fs::metadata(&path)?.permissions(), protected);
+    assert_eq!(std::fs::read_dir(dir.path())?.count(), named.len());
+    // So Windows can remove the folder.
+    let mut writable = protected;
+    #[allow(clippy::permissions_set_readonly_false)]
+    writable.set_readonly(false);
+    std::fs::set_permissions(&path, writable)?;
     Ok(())
 }
 
@@ -828,4 +879,46 @@ fn a_set_of_new_files_is_published_whole_or_not_at_all() -> Result<()> {
     staged(dir.path())?.publish()?;
     assert_eq!(names(dir.path())?, files);
     Ok(())
+}
+
+/// A file written into a write-protected folder is refused in words, of the
+/// folder, never the hidden temporary file it could not make (run 3, A27).
+#[cfg(unix)]
+#[test]
+fn a_write_protected_folder_is_said_in_words() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("kept");
+    std::fs::create_dir(&folder)?;
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o555))?;
+    let refused = atomic_write(&folder.join("schematic.pdf"), b"%PDF");
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755))?;
+    let said = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert_eq!(
+        said,
+        format!(
+            "Choose another folder: {} is write-protected, so nothing can be written in it",
+            folder.display()
+        )
+    );
+    assert_eq!(std::fs::read_dir(&folder)?.count(), 0);
+    Ok(())
+}
+
+/// A resolved Windows path is named without its `\\?\` prefix; others stay.
+#[test]
+fn a_path_is_named_as_a_person_reads_it() {
+    use std::path::{Path, PathBuf};
+    assert_eq!(
+        super::shown(Path::new(r"\\?\C:\Users\me\board.solidcraft")),
+        PathBuf::from(r"C:\Users\me\board.solidcraft")
+    );
+    assert_eq!(
+        super::shown(Path::new(r"\\?\UNC\server\share\board.sparksmith")),
+        PathBuf::from(r"\\server\share\board.sparksmith")
+    );
+    assert_eq!(
+        super::shown(Path::new("/home/me/board.sparksmith")),
+        PathBuf::from("/home/me/board.sparksmith")
+    );
 }

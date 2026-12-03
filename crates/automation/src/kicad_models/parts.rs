@@ -310,11 +310,11 @@ pub(super) fn make(
     // Each source pad's package terminal: its land's preset pad's; a
     // thermal via (no land) shares its land's number's; holes, mechanical
     // pads and fiducials land none.
-    let preset_pads = &candidate.generation.footprint.pads;
+    let preset_terminals = &candidate.shape.terminals;
     let paired: BTreeMap<usize, &str> = found
         .pads
         .iter()
-        .filter_map(|(source, preset)| Some((*source, preset_pads.get(*preset)?.terminal.as_str())))
+        .filter_map(|(source, preset)| Some((*source, preset_terminals.get(*preset)?.as_str())))
         .collect();
     let by_number: BTreeMap<super::lands::Key, &str> = paired
         .iter()
@@ -344,10 +344,10 @@ pub(super) fn make(
     // A component terminal never joins pads a placed copy keeps on
     // different nets.
     let component_of: BTreeMap<&str, &str> = candidate
-        .generation
+        .shape
         .binding
         .iter()
-        .map(|b| (b.package_terminal.as_str(), b.terminal.as_str()))
+        .map(|(package, component)| (package.as_str(), component.as_str()))
         .collect();
     for nets in request.nets {
         let mut seen: BTreeMap<&str, u32> = BTreeMap::new();

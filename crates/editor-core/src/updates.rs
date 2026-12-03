@@ -957,6 +957,7 @@ fn stage_change(
             graph: &layout::GraphSource::given(graph),
             evaluator,
             moved_parts: &[],
+            moved_block: false,
             loose: None,
             preserve_copper: false,
             reviewed: true,
@@ -2564,10 +2565,22 @@ fn findings_after(
         .map(|p| p.instance)
         .filter(|i| project.placements.iter().all(|q| q.instance != *i))
         .collect();
+    // A staged part lies beside the board: its copper and holes past the
+    // edge are where it waits, not what the update makes (run 4, A13: the
+    // review listed thirteen "extends beyond the board edge" rows for two
+    // parts not placed yet). The board and the net a finding also names
+    // are not parties.
     let off_board = |f: &Finding| {
-        f.code == "board.outside_outline"
-            && !f.objects.is_empty()
-            && f.objects.iter().all(|o| match o {
+        let parties: Vec<&ObjectRef> = f
+            .objects
+            .iter()
+            .filter(|o| !matches!(o, ObjectRef::Board | ObjectRef::Net { .. }))
+            .collect();
+        matches!(
+            f.code.as_str(),
+            "board.outside_outline" | "board.edge_clearance"
+        ) && !parties.is_empty()
+            && parties.iter().all(|o| match o {
                 ObjectRef::Pad { instance, .. } | ObjectRef::Instance { id: instance } => {
                     staged.contains(instance)
                 }
@@ -2957,6 +2970,22 @@ pub(crate) fn preview(
                 plan.block(
                     &format!("{designator} is locked on the board; unlock it to update"),
                     format!("Placement of {designator} is locked; unlock it before updating."),
+                    refs(),
+                );
+            }
+            // A locked block holds its parts as a part's own lock does.
+            if let Some(block) =
+                crate::instances::blocks::block_of(project, placement.instance).filter(|b| b.locked)
+            {
+                plan.block(
+                    &format!(
+                        "{designator} is in the locked block {}; unlock the block to update",
+                        block.name
+                    ),
+                    format!(
+                        "{designator} is in the locked block {}; unlock the block before updating.",
+                        block.name
+                    ),
                     refs(),
                 );
             }

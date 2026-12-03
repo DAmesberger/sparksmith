@@ -67,6 +67,38 @@ fn stage(
     Ok(staged)
 }
 
+/// The component `pinout` would make as a new part, on a scratch copy of
+/// `document`, and each row's terminal ([`crate::Engine::pinout_component`]).
+pub(crate) fn staged_component(
+    document: &Document,
+    pinout: &PinoutDocument,
+) -> Result<(
+    crate::library::ComponentDefinition,
+    std::collections::BTreeMap<String, crate::ids::TerminalId>,
+)> {
+    let mut scratch = document.clone();
+    let target = PinoutTarget::New {
+        name: pinout.device.name.clone(),
+        row: None,
+    };
+    let staged = stage(&mut scratch, &target, pinout, &PinoutAccept::All)?;
+    let component = staged
+        .drafts
+        .iter()
+        .find_map(|d| match &d.definition {
+            crate::library::Definition::Component(c) => Some(c.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Invalid("pinout.document: the pinout makes no component".into()))?;
+    let rows = staged
+        .changes
+        .iter()
+        .filter(|c| c.object == "terminal")
+        .filter_map(|c| Some((c.row.clone()?, c.terminal?)))
+        .collect();
+    Ok((component, rows))
+}
+
 /// `library.pinout_preview`: in full with `detail`, else compact
 /// ([`PinoutPlan::compact`]).
 pub(crate) fn preview(

@@ -1,0 +1,28 @@
+{
+  "id": "r0603-in-the-library",
+  "split": "dev",
+  "inputs": {
+    "datasheets": [
+      "exr6.pdf"
+    ],
+    "part": "ExampleCo EX-R0603-10K0-F"
+  },
+  "setup": [
+    {
+      "entry": "library.generate_part",
+      "params": {
+        "generator": "chip",
+        "scope": "component",
+        "preset": "resistor-0603",
+        "params": {"part_numbers": ["ExampleCo=EX-R0603-10K0-F"]}
+      }
+    }
+  ],
+  "truth": [
+    {
+      "decision": "part/known",
+      "value": "EX-R0603-10K0-F",
+      "source": "the part the case's setup puts into the project's library (the case is made up: its datasheet is the text in pages.json)"
+    }
+  ]
+}

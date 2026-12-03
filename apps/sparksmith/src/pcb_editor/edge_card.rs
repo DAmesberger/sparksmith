@@ -587,7 +587,7 @@ impl PcbEditor {
                     error: why.as_ref().map(|(key, text)| (*key, text.as_str())),
                     error_last: editing
                         .is_some_and(|e| why.as_ref().is_some_and(|(k, _)| *k != row_key(e))),
-                    ..ListView::new(
+                    ..list::new_view(
                         id,
                         "Dimensions",
                         Layout::Bounded {

@@ -84,12 +84,19 @@ impl<'a> BackingPopup<'a> {
         self.0.get_expected_size()
     }
     pub fn show<R>(self, body: impl FnOnce(&mut egui::Ui) -> R) -> Option<egui::InnerResponse<R>> {
-        let slot =
-            self.0.is_open().then(|| BackingSlot::reserve(self.0.ctx(), egui::LayerId::new(egui::Order::Foreground, self.0.get_id()))).flatten();
-        self.0.show(|ui| match slot {
+        let open = self.0.is_open();
+        let ctx = self.0.ctx().clone();
+        let slot = open.then(|| BackingSlot::reserve(&ctx, egui::LayerId::new(egui::Order::Foreground, self.0.get_id()))).flatten();
+        let shown = self.0.show(|ui| match slot {
             Some(slot) => slot.body(ui, body),
             None => body(ui),
-        })
+        });
+        // Esc closes the open popup and goes no further: the card or panel
+        // around it must not take the same key (the innermost thing first).
+        if open {
+            ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
+        shown
     }
 }
 
@@ -998,14 +1005,14 @@ impl Container {
         background: Option<Background>,
         body: impl FnOnce(&mut egui::Ui) -> R,
     ) -> egui::InnerResponse<R> {
-        let Some(background) = background else { return panel.frame(frame).show(ui, body) };
+        let Some(background) = background else { return panel.frame(frame).show(ui, |ui| hold_side(ui, body)) };
         let slot = ui.painter().add(egui::Shape::Noop);
         let mut host = None;
         let shown = panel.frame(frame).show(ui, |ui| {
             // Capture before the body can narrow the clip or change opacity. Frame adds
             // no content clip, so this is the host/slide clip including its padding.
             let painter = ui.painter().clone();
-            let inner = body(ui);
+            let inner = hold_side(ui, body);
             host = Some((painter, ui.min_rect()));
             inner
         });
@@ -1077,3 +1084,27 @@ impl Container {
         self.surface == Surface::InputShield || !input_blocked()
     }
 }
+
+/// A left or right dock keeps the width it was given (its default, or where the person
+/// dragged it): its content lays out within that width, so wrapping content wraps at the
+/// dock's edge, and what cannot wrap is clipped there. Stock Panel stores the content's
+/// width as the dock's own, so one row that cannot wrap would widen the dock up to its
+/// largest size and keep it there. Top and bottom bars still take their content's height.
+fn hold_side<R>(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let side = ui.stack().iter().find_map(|frame| frame.kind().filter(egui::UiKind::is_panel));
+    if !matches!(side, Some(egui::UiKind::LeftPanel | egui::UiKind::RightPanel)) {
+        return body(ui);
+    }
+    let rect = ui.max_rect();
+    let mut held = ui.new_child(egui::UiBuilder::new().id_salt("side-dock").max_rect(rect).layout(*ui.layout()));
+    held.set_max_width(rect.width());
+    held.shrink_clip_rect(rect);
+    let inner = body(&mut held);
+    let bottom = held.min_rect().max.y.clamp(rect.min.y, rect.max.y);
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, bottom)));
+    inner
+}
+
+#[cfg(test)]
+#[path = "container_tests.rs"]
+mod tests;

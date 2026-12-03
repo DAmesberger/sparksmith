@@ -230,6 +230,7 @@ impl PartEditor {
         {
             self.identity.expect_new = false;
         }
+        self.discarding = false;
         self.lineage = None;
         self.source = None;
         self.draft = None;
@@ -244,6 +245,14 @@ impl PartEditor {
         self.leave_subject();
         self.identity.on_start = self.identity.at.is_some();
         self.start.focus = true;
+    }
+
+    /// Show the start page after the shown draft was discarded. Its search
+    /// does not take the keyboard: the person was not looking for a part,
+    /// and Ctrl+Z still undoes the discard (run 4, C10).
+    pub fn show_start_after_discard(&mut self) {
+        self.show_start();
+        self.start.focus = false;
     }
 
     /// Whether a library-folder item is shown read-only.

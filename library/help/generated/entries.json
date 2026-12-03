@@ -233,7 +233,7 @@
       "module": "assist",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "3943579687fc2dbb",
+      "schema_digest": "091eb7d7cf1cea34",
       "examples": []
     }
   },
@@ -248,6 +248,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "fa1f64e041f99fab",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/assist.review_report",
+    "title": "Review report from a run's ledger",
+    "summary": "Build the review report of a plugin run from its ledger, for library.review_check.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "c7122b0bf7029f56",
       "examples": []
     }
   },
@@ -276,6 +290,104 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "d2a6eaec77fd86c3",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.add",
+    "title": "Make a block",
+    "summary": "Make a block of `parts`: parts that belong together.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "ded7a9d87b31f7d7",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.board_lock",
+    "title": "Lock or unlock blocks on the board",
+    "summary": "Lock or unlock blocks on the board, as one undo step.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "fa335cc3e694ebc0",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.board_move",
+    "title": "Move a block on the board",
+    "summary": "Move a block's placed parts as one on the board, as one undo step.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "d5173502033f7b9b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.delete",
+    "title": "Delete blocks",
+    "summary": "Delete blocks as one undo step.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "869f9ab107d4c073",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.list",
+    "title": "List the blocks",
+    "summary": "The blocks: name, parts, and what each is on the board.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.members",
+    "title": "Change a block's parts",
+    "summary": "Take parts into a block (`add`) and let parts go (`remove`), as one undo step.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "ff0c6f8c164453e6",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/block.rename",
+    "title": "Rename a block",
+    "summary": "Rename a block.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "19c486c52d52efb8",
       "examples": []
     }
   },
@@ -678,7 +790,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c539a5a143c73477",
+      "schema_digest": "54a2d08dbd7fbdc7",
       "examples": []
     }
   },
@@ -692,7 +804,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "f33d56e8e295e093",
+      "schema_digest": "ee0597f8e89d2f43",
       "examples": []
     }
   },
@@ -1014,7 +1126,7 @@
       "module": "model3d",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "6609a1e45512ad08",
+      "schema_digest": "16251eef82ba600c",
       "examples": []
     }
   },
@@ -1141,6 +1253,48 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "c8578dc526a9cb49",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/kicad.build",
+    "title": "Build a project from a KiCad read",
+    "summary": "Build this session's project from a KiCad read, each part made as chosen.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "6fbb72b40b223923",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/kicad.compare_copper",
+    "title": "Compare footprint copper with KiCad's",
+    "summary": "Compare a footprint of the project with a read KiCad part's copper: identical, or what differs.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "3965c42c89e6f54d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/kicad.read",
+    "title": "Read an attached KiCad project",
+    "summary": "Read a KiCad project attached to this session, by its title, into tables and a handle.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "kicad",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "30c1ffa43d51c1c1",
       "examples": []
     }
   },
@@ -1322,7 +1476,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3a1402fad0c07e68",
+      "schema_digest": "d3bf56d4bc3f3bc4",
       "examples": []
     }
   },
@@ -1630,7 +1784,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "941da897bada23f7",
+      "schema_digest": "d8d73dfe39427370",
       "examples": []
     }
   },
@@ -1644,7 +1798,7 @@
       "module": "layout",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "b0078808d53b7e15",
+      "schema_digest": "d6d37321c23228a1",
       "examples": []
     }
   },
@@ -1659,6 +1813,63 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "8c0ca73827fa1a28",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.text_add",
+    "title": "Add text to the silkscreen",
+    "summary": "Add text to the board's silkscreen; the outcome names it (`Outcome::TextAdded`).",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "7c971b45d206bbe6",
+      "examples": [
+        {
+          "entry": "entry/layout.text_add",
+          "params": {
+            "text": {
+              "height_nm": 1000000,
+              "position": {
+                "x_nm": 20000000,
+                "y_nm": 5000000
+              },
+              "side": "Top",
+              "text": "Sensor node rev A"
+            }
+          }
+        }
+      ]
+    }
+  },
+  {
+    "id": "entry/layout.text_delete",
+    "title": "Delete a board text",
+    "summary": "Delete a board text.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "244adef7c3868093",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.text_edit",
+    "title": "Edit a board text",
+    "summary": "Replace a board text with an edited one of the same id: its words, place, height, turn or side.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "8412c745919504d0",
       "examples": []
     }
   },
@@ -1770,7 +1981,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3fe1251b959e72ba",
+      "schema_digest": "263c8ab4b98598b7",
       "examples": []
     }
   },
@@ -1957,6 +2168,34 @@
     }
   },
   {
+    "id": "entry/library.compare_lands",
+    "title": "Compare lands with land-pattern values",
+    "summary": "A footprint's lands against the numbers its land pattern states, each value ok or not.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "c901aa2b5fcae4eb",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.compare_pins",
+    "title": "Compare pin rows with package terminals",
+    "summary": "A pinout's rows against a package's terminals: each missing, extra or duplicated number named.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7552d41b89c373cf",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.discard_draft",
     "title": "Discard a draft",
     "summary": "Drop a draft.",
@@ -2102,6 +2341,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "359bcf35a67db619",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.explain_rules",
+    "title": "Explain pin rules on a made selection",
+    "summary": "Each pin rule's own verdict on a made selection, through the rules panel's explain pipeline.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "d3d17707b5396f3d",
       "examples": []
     }
   },
@@ -2354,6 +2607,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "86267001d8dfd939",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.match_generators",
+    "title": "Match a package to generator presets",
+    "summary": "Which shipped generator presets make a package, each with why it fits or not.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "generators",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "11152c97b1c55cc3",
       "examples": []
     }
   },
@@ -2652,6 +2919,20 @@
     }
   },
   {
+    "id": "entry/library.rule_sweep",
+    "title": "Sweep pin rules for blocked pairs",
+    "summary": "What each pin rule blocks over every function and pair, and whether it cites a source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "b8df401c2fee2460",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.search",
     "title": "List or search library components",
     "summary": "List or search library components and Parts, ranked, at their latest revision.",
@@ -2848,6 +3129,20 @@
     }
   },
   {
+    "id": "entry/library.value_on_page",
+    "title": "Find a value on a document's page",
+    "summary": "Whether a value is printed on the page of an attached document it is cited to.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "89ffe1277003338b",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/net_class.add",
     "title": "Add a net class",
     "summary": "Add a net class; the outcome names it (`Outcome::NetClassAdded`).",
@@ -2969,7 +3264,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0f75aa55818ebf7c",
+      "schema_digest": "0930717222df09e4",
       "examples": []
     }
   },
@@ -2983,7 +3278,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "96b00328a2842a6d",
+      "schema_digest": "a2603973693f85a0",
       "examples": []
     }
   },
@@ -3067,7 +3362,7 @@
       "module": "checks",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "8179456145cb1eba",
+      "schema_digest": "c8b7fbd7ea9a1af3",
       "examples": []
     }
   },
@@ -3165,7 +3460,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "f6c36c678611d089",
+      "schema_digest": "7c5a770930c0170f",
       "examples": []
     }
   },
@@ -3221,7 +3516,7 @@
       "module": "files",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "d6b27c72606417bf",
+      "schema_digest": "d60ee39b134c3acd",
       "examples": []
     }
   },
@@ -3579,7 +3874,7 @@
       "module": "fab",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "25eb940b6114128a",
+      "schema_digest": "ada7bcf37d13b5f1",
       "examples": []
     }
   },
@@ -4195,7 +4490,7 @@
       "module": "view",
       "class": "show",
       "entry_kind": "show",
-      "schema_digest": "74fda399933448fc",
+      "schema_digest": "5cda9cf6fa83864e",
       "examples": []
     }
   },

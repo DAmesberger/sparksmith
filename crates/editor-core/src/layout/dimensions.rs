@@ -840,6 +840,143 @@ pub fn follow(
     Ok(placed)
 }
 
+/// The parts the solve put over the board's edge, for a person to be told
+/// at once: those with a pad beyond the outline (as
+/// `board.outside_outline` judges it) in `solved` that had none `before`,
+/// and stand elsewhere than the edit `asked`. One line per dimension that
+/// did it: the one without which the part stays where it was asked. A distance
+/// holds the part's feature, not the side of the edge the part lies on, so
+/// a flipped or turned part can satisfy it from outside.
+pub fn put_over_edge(
+    before: &Project,
+    asked: &Project,
+    solved: &Project,
+    evaluator: Option<&dyn super::outline::BoardShapeEvaluator>,
+) -> Vec<String> {
+    let displaced: BTreeSet<Id> = solved
+        .placements
+        .iter()
+        .filter(|p| {
+            asked
+                .placement_of(p.instance)
+                .is_some_and(|a| !same_position(a.position, p.position))
+        })
+        .map(|p| p.instance)
+        .collect();
+    let Some(evaluator) = evaluator.filter(|_| !displaced.is_empty()) else {
+        return Vec::new();
+    };
+    let over = |project: &Project| -> BTreeSet<Id> {
+        let edges = super::board_edge::BoardEdges::of(project);
+        super::placed_pads(project)
+            .iter()
+            .filter(|p| displaced.contains(&p.instance))
+            .filter(|p| {
+                let ring = super::CopperRing::of_placed_pad(p);
+                matches!(
+                    edges.verdict(&ring, 0.0),
+                    super::board_edge::EdgeVerdict::Outside
+                )
+            })
+            .map(|p| p.instance)
+            .collect()
+    };
+    let parts: Vec<Id> = over(solved).difference(&over(before)).copied().collect();
+    let Ok(board) = board_sketch(solved, evaluator) else {
+        return Vec::new();
+    };
+    let mut by: Vec<(Option<PartDimension>, Vec<Id>)> = Vec::new();
+    for id in parts {
+        let found = put_by(before, asked, id, &board, evaluator, &by);
+        match by.iter_mut().find(|(d, _)| *d == found) {
+            Some((_, ids)) => ids.push(id),
+            None => by.push((found, vec![id])),
+        }
+    }
+    by.into_iter()
+        .map(|(d, ids)| {
+            let first = ids
+                .first()
+                .map(|id| super::outline::part_name(solved, *id))
+                .unwrap_or_default();
+            let who = match ids.len() {
+                0 | 1 => format!("{first} extends"),
+                n => format!("{first} and {} more extend", n - 1),
+            };
+            let why = d.map_or_else(
+                || "held there by dimensions".to_owned(),
+                |d| dimension_words(solved, &board, &d),
+            );
+            format!("{who} beyond the board: {why}")
+        })
+        .collect()
+}
+
+/// The dimension that put `id` elsewhere than `asked` has it: one without
+/// which it stays there. The ones found already are tried first.
+fn put_by(
+    before: &Project,
+    asked: &Project,
+    id: Id,
+    board: &BoardSketch,
+    evaluator: &dyn super::outline::BoardShapeEvaluator,
+    found: &[(Option<PartDimension>, Vec<Id>)],
+) -> Option<PartDimension> {
+    let target = ConstraintTarget::Placement(id);
+    let at = asked.placement_of(id)?.position;
+    let c = component_of(asked, target)?;
+    let known = found.iter().filter_map(|(d, _)| d.as_ref());
+    known
+        .chain(c.dimensions.iter().filter(|d| !d.reference))
+        .find(|d| {
+            let mut without = c.clone();
+            without.dimensions.retain(|o| o.id != d.id);
+            solve_component(before, asked, &without, board, evaluator).is_ok_and(|s| {
+                s.solution
+                    .poses
+                    .iter()
+                    .any(|(t, pose)| *t == target && same_position(pose.position, at))
+            })
+        })
+        .cloned()
+}
+
+/// The pose that puts `instance` on the other side where its dimensions
+/// keep it: mirrored in place or turned by 180° with it, whichever leaves
+/// it at its position (a part held by a face on an edge keeps the face on
+/// that edge). `None` for a part no live dimension names, and when neither
+/// does: the flip is then asked for in place, and the engine places or
+/// refuses it.
+pub fn flipped(
+    project: &Project,
+    instance: Id,
+    evaluator: &dyn super::outline::BoardShapeEvaluator,
+) -> Option<PartPose> {
+    let target = ConstraintTarget::Placement(instance);
+    let c = component_of(project, target)?;
+    let board = board_sketch(project, evaluator).ok()?;
+    let here = project.placement_of(instance)?;
+    [0.0, 180.0].into_iter().find_map(|turn| {
+        let to = PartPose {
+            position: here.position,
+            rotation_deg: (here.rotation_deg + turn).rem_euclid(360.0),
+        };
+        let mut moved = project.clone();
+        let p = moved
+            .placements
+            .iter_mut()
+            .find(|p| p.instance == instance)?;
+        p.layer = match p.layer {
+            crate::model::Layer::Top => crate::model::Layer::Bottom,
+            crate::model::Layer::Bottom => crate::model::Layer::Top,
+        };
+        p.rotation_deg = to.rotation_deg;
+        let solved = solve_component(project, &moved, &c, &board, evaluator).ok()?;
+        let pose = solved.solution.poses.iter().find(|(t, _)| *t == target)?.1;
+        same_pose(&pose, &to).then_some(to)
+    })
+}
+
 /// Put a target at a solved pose (a fill or keepout only translates).
 fn place(project: &mut Project, target: ConstraintTarget, pose: &PartPose) -> Result<()> {
     if !pose.valid() {

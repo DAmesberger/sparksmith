@@ -196,7 +196,8 @@ pub fn export(
     })
 }
 
-/// A ZIP must be a new `.zip` file; a folder must be new or empty.
+/// A ZIP must be a new `.zip` file; a folder must be new or empty, and not
+/// write-protected. No file is replaced, write-protected or not.
 fn check_output(output: &Path, zip: bool) -> Result<()> {
     if zip {
         if output.extension().and_then(|e| e.to_str()) != Some("zip") {
@@ -212,13 +213,39 @@ fn check_output(output: &Path, zip: bool) -> Result<()> {
         }
         return Ok(());
     }
+    // What to do comes first: a card or a toast may show only the start.
     if output.try_exists()? && (!output.is_dir() || std::fs::read_dir(output)?.next().is_some()) {
         return Err(Error::Invalid(format!(
-            "fabrication.output: {} exists and is not an empty folder; choose a new folder",
+            "fabrication.output: choose a new folder; {} already holds files, which are never replaced",
             output.display()
         )));
     }
+    if crate::persistence::write_protected(output) {
+        return Err(Error::WriteProtected(crate::persistence::shown(output)));
+    }
+    // The folder it is made in.
+    let folder = existing_folder(output)?;
+    if folder.is_dir() && crate::persistence::write_protected(folder) {
+        return Err(protected_folder(folder));
+    }
     Ok(())
+}
+
+/// A folder nothing may be written in, in words.
+fn protected_folder(folder: &Path) -> Error {
+    Error::Invalid(format!(
+        "fabrication.output: choose another folder; {} is write-protected, so nothing can be written in it",
+        folder.display()
+    ))
+}
+
+/// The nearest folder of `output` that exists: where its files are staged.
+fn existing_folder(output: &Path) -> Result<&Path> {
+    let mut parent = folder_of(output);
+    while !parent.try_exists()? && parent != Path::new(".") {
+        parent = folder_of(parent);
+    }
+    Ok(parent)
 }
 
 /// A set made and not released: dropped, it leaves nothing.
@@ -308,10 +335,7 @@ fn folder_of(path: &Path) -> &Path {
 fn stage_folder(output: &Path, files: &[FabFile]) -> Result<Staged> {
     // Beside the output, or above it where that folder is not made yet: a
     // refused set leaves no folder behind.
-    let mut parent = folder_of(output);
-    while !parent.try_exists()? && parent != Path::new(".") {
-        parent = folder_of(parent);
-    }
+    let parent = existing_folder(output)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix(".sparksmith-fab-");
     // tempfile's folders are owner-only. The output folder gets the usual
@@ -330,7 +354,12 @@ fn stage_folder(output: &Path, files: &[FabFile]) -> Result<Staged> {
         ));
         existing
     };
-    let staging = builder.tempdir_in(parent)?;
+    // A folder that refuses the staging folder is write-protected to this
+    // person, whatever its mode says.
+    let staging = builder.tempdir_in(parent).map_err(|e| match e.kind() {
+        std::io::ErrorKind::PermissionDenied => protected_folder(parent),
+        _ => e.into(),
+    })?;
     for file in files {
         let path = staging.path().join(&file.name);
         let mut f = std::fs::File::create(&path)?;
@@ -874,6 +903,169 @@ mod tests {
         Ok(())
     }
 
+    /// Copper off the board, as an import keeps it: refused until it is
+    /// accepted, then released with the drawings, read back as it is.
+    #[test]
+    fn copper_off_the_board_is_released_only_once_it_is_accepted() -> Result<()> {
+        use sparksmith_core::Operation;
+        use sparksmith_core::fabrication::{FabricationCommand, preflight};
+        use sparksmith_core::model::{CopperLayer, Track};
+        let mut file = sparksmith_core::Engine::showcase()?.to_file();
+        let net = file.project.tracks[0].net;
+        let [width, height] = file.project.board_size;
+        for (start, end) in [
+            ([width - 1.0, height + 2.0], [width + 8.0, height + 5.0]),
+            ([-9.0, -4.0], [-3.0, -4.0]),
+        ] {
+            let id = file.project.next_id;
+            file.project.next_id += 1;
+            file.project.tracks.push(Track {
+                id,
+                net,
+                start,
+                end,
+                width: 0.4,
+                layer: CopperLayer::Top,
+                locked: false,
+            });
+        }
+        let mut engine = sparksmith_core::Engine::from_file(file)?;
+        engine.refill_stale()?;
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("fab");
+        let refused = run(engine.project(), &output, false);
+        let text = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(text.starts_with("2 unwaived errors"), "{text}");
+        assert_nothing(dir.path(), "refused")?;
+        let report = preflight::report(
+            engine.project(),
+            engine.drafts(),
+            None,
+            engine.check_settings(),
+        )?;
+        let keys: Vec<String> = report
+            .items
+            .iter()
+            .filter(|i| i.blocks())
+            .map(|i| i.key.clone())
+            .collect();
+        engine.apply(
+            engine.revision(),
+            Operation::Fabrication(FabricationCommand::Waive {
+                keys,
+                reason: "a coupon in the frame".into(),
+                profile: None,
+            }),
+        )?;
+        run(engine.project(), &output, false)?;
+        // Whole, at its place: not cut at the outline.
+        let copper = std::fs::read_to_string(output.join("b-copper-l1-top.gbr"))?;
+        let place = |[x, y]: [f64; 2]| {
+            let nm = |v: f64| (v * 1e6).round() as i64;
+            format!("X{}Y{}", nm(x), nm(y))
+        };
+        assert!(copper.contains(&place([width + 8.0, height + 5.0])));
+        assert!(copper.contains("X-9000000Y-4000000"));
+        Ok(())
+    }
+
+    /// The outline of a board that is none yet is not released, waived or
+    /// not, as a folder or a ZIP.
+    #[test]
+    fn a_board_without_a_valid_outline_is_not_released() -> Result<()> {
+        use sparksmith_core::library::footprint_source::{EvaluatorRef, SketchBlob, SolveSummary};
+        use sparksmith_core::model::board::{
+            BoardShape, BoardSketch, ShapeFault, ShapeFaultKind, SolvedBoard,
+        };
+        let mut project = sparksmith_core::Engine::showcase()?.project().clone();
+        let evaluator = EvaluatorRef {
+            engine: "test".into(),
+            rev: "0".into(),
+        };
+        project.board_shape = BoardShape::Sketch(Box::new(BoardSketch {
+            evaluator: evaluator.clone(),
+            sketch: SketchBlob("{}".into()),
+            parameters: Vec::new(),
+            cutouts: Vec::new(),
+            holes: Vec::new(),
+            edges: Vec::new(),
+            next_feature: 1,
+            solve: SolveSummary {
+                evaluator,
+                status: Default::default(),
+                dof: 0,
+                result_hash: String::new(),
+            },
+            solved: SolvedBoard::rectangle(project.board_size),
+            current: false,
+            outline_fit: 0.01,
+            fault: Some(ShapeFault {
+                kind: ShapeFaultKind::Open,
+                message: "The outline is open".into(),
+                at: Vec::new(),
+            }),
+            idle: Vec::new(),
+        }));
+        for (id, copper) in sparksmith_core::layout::fill::refill(
+            &project,
+            sparksmith_core::layout::fill::RefillTarget::All,
+        )? {
+            if let Some(f) = project.fills.iter_mut().find(|f| f.id == id) {
+                f.computed = Some(copper);
+            }
+        }
+        let dir = tempfile::tempdir()?;
+        for (name, zip) in [("fab", false), ("fab.zip", true)] {
+            let refused = run(&project, &dir.path().join(name), zip);
+            let text = refused.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(text.starts_with("1 unwaived error"), "{text}");
+            assert_nothing(dir.path(), name)?;
+        }
+        // Nor as a file may say it was accepted.
+        let report = sparksmith_core::fabrication::preflight::report(
+            &project,
+            &Default::default(),
+            None,
+            &Default::default(),
+        )?;
+        for item in report.items.iter().filter(|i| i.blocks()) {
+            project
+                .production
+                .waivers
+                .push(sparksmith_core::model::production::Waiver {
+                    key: item.key.clone(),
+                    reason: "accepted".into(),
+                    accepted: Vec::new(),
+                    footprints: Vec::new(),
+                    given_for: None,
+                });
+        }
+        let refused = run(&project, &dir.path().join("fab"), false);
+        assert!(refused.is_err());
+        assert_nothing(dir.path(), "waived")?;
+        Ok(())
+    }
+
+    /// A board of a picked fabricator's stackup is released with its name in
+    /// the order notes, and its drawing reads back.
+    #[test]
+    fn a_picked_stackup_is_released_with_its_name() -> Result<()> {
+        let mut project = sparksmith_core::Engine::showcase()?.project().clone();
+        project.stackup = project
+            .stackup
+            .clone()
+            .picked_from("test-4", "TEST-4-7628 1.6 mm");
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("fab");
+        run(&project, &output, false)?;
+        let notes = std::fs::read_to_string(output.join("b-order-notes.txt"))?;
+        assert!(
+            notes.contains("\nStackup: TEST-4-7628 1.6 mm (test-4)\n"),
+            "{notes}"
+        );
+        Ok(())
+    }
+
     /// Every kind of fault in every kind of file is refused, as a folder and
     /// as a ZIP, naming the file, and nothing is written; no waiver releases
     /// it.
@@ -1004,6 +1196,77 @@ mod tests {
         assert!(refused.contains("exists; choose a new file"), "{refused}");
         assert_eq!(std::fs::read(&output)?, b"another program's file");
         assert_eq!(std::fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    /// A set goes over nothing that is there: not over a write-protected
+    /// ZIP or file in the folder, and not into a write-protected folder.
+    #[test]
+    fn a_set_replaces_nothing_that_is_write_protected() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("fab");
+        std::fs::create_dir(&folder)?;
+        let mut kept = Vec::new();
+        for (file, output, zip) in [
+            (dir.path().join("fab.zip"), dir.path().join("fab.zip"), true),
+            (folder.join("board.gbr"), folder.clone(), false),
+        ] {
+            std::fs::write(&file, b"theirs")?;
+            let writable = std::fs::metadata(&file)?.permissions();
+            let mut protected = writable.clone();
+            protected.set_readonly(true);
+            std::fs::set_permissions(&file, protected)?;
+            let refused = check_output(&output, zip).err().map(|e| e.to_string());
+            let named = refused.is_some_and(|e| e.contains(&output.display().to_string()));
+            assert!(named, "{output:?}");
+            kept.push((file, writable));
+        }
+        for (file, writable) in kept {
+            assert_eq!(std::fs::read(&file)?, b"theirs");
+            std::fs::set_permissions(&file, writable)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let empty = dir.path().join("empty");
+            std::fs::create_dir(&empty)?;
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o555))?;
+            let refused = check_output(&empty, false);
+            assert!(
+                matches!(refused, Err(Error::WriteProtected(_))),
+                "{refused:?}"
+            );
+            // A new folder in a write-protected one (run 3, A27): said in
+            // words, what to do first, never a hidden temporary file.
+            let inside = empty.join("fab");
+            let said = check_output(&inside, false).err().map(|e| e.to_string());
+            let said = said.unwrap_or_default();
+            assert!(
+                said.starts_with("fabrication.output: choose another folder; ")
+                    && said.contains(&empty.display().to_string())
+                    && said.contains("write-protected")
+                    && !said.contains(".sparksmith-fab"),
+                "{said}"
+            );
+            std::fs::set_permissions(&empty, std::fs::Permissions::from_mode(0o755))?;
+        }
+        Ok(())
+    }
+
+    /// An output that already holds files says what to do first, so a card
+    /// that shows only the start of it still says it (run 3, A26).
+    #[test]
+    fn a_full_folder_says_to_choose_a_new_one_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("board.gbr"), b"theirs")?;
+        let said = check_output(dir.path(), false)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            said.starts_with("fabrication.output: choose a new folder; "),
+            "{said}"
+        );
         Ok(())
     }
 

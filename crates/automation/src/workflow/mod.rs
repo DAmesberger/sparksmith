@@ -22,8 +22,13 @@ pub mod ask;
 pub mod control;
 pub mod entries;
 pub mod event;
+/// Items a plugin shows: the `sparksmith-items` crate.
+pub use sparksmith_items as items;
 pub mod load;
+pub mod lock;
 pub mod offer;
+pub mod plugin;
+pub mod text_form;
 
 pub use control::{Control, ControlCard};
 pub use load::{Catalog, HostCatalog, Listed, Loaded, Source};
@@ -53,7 +58,7 @@ pub fn valid_profile_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
-const MAX_TITLE: usize = 60;
+use sparksmith_items::MAX_TITLE;
 const MAX_SUMMARY: usize = 200;
 const MAX_TEXT: usize = 400;
 const MIN_INTENTS: usize = 3;
@@ -117,7 +122,32 @@ pub struct Workflow {
     /// The answer shapes of its model steps, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, Output>,
+    /// The steps the shipped `steps` module runs; none when the workflow
+    /// has a module of its own.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<Step>,
+    /// The module that runs it (`docs/decision-engine.md`): one capability,
+    /// `step`. Absent: the shipped `steps` module runs `steps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module: Option<plugin::ModuleRef>,
+    /// The kinds of decision it makes; its harnesses' policies and the
+    /// evaluation runner are held to this list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<plugin::DecisionKind>,
+    /// Its tuned harnesses: folders under `harnesses/`, each for the
+    /// models its `harness.json` lists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harnesses: Vec<String>,
+    /// The harness a model without one of its own runs on, with a
+    /// warning; none: such a model runs on the app's generic default, with
+    /// the same warning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+    /// What it adds to the app beside its offer in the chat: commands,
+    /// tools, panels, Browser sections, checks, importers, exporters,
+    /// resident runs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contributes: Vec<plugin::Contribution>,
 }
 
 /// A signal that offers a workflow's card without a model (§3.3). Never
@@ -129,6 +159,10 @@ pub enum Signal {
     Attachment(String),
     /// The person is in this workspace.
     Workspace(String),
+    /// A file whose name ends in `.<extension>` (any case) was dropped or
+    /// attached, or a folder that holds such a file (`kicad_pro`). The
+    /// mapping from names to workflows is this data, not code.
+    Extension(String),
     /// The person acts on an Issues row with this rule code.
     Issue(String),
 }
@@ -213,6 +247,12 @@ pub enum InputType {
     Url,
     /// Pages such as `"1-5, 31, 32"`.
     PageRanges,
+    /// A project of another tool the person dropped or picked: a file whose
+    /// extension is one of `accept` (`kicad_pro`), or a folder holding one,
+    /// as a list of that one path (the shape a file input's card gives).
+    /// The host attaches it to the run's session and gives the plugin its
+    /// title, never its path.
+    Project,
 }
 
 impl InputType {
@@ -228,6 +268,7 @@ impl InputType {
             Self::Files => "files",
             Self::Url => "url",
             Self::PageRanges => "page_ranges",
+            Self::Project => "project",
         }
     }
 
@@ -522,30 +563,10 @@ pub struct Step {
     pub actions: Vec<ResultAction>,
 }
 
-/// A refusal of a workflow file: where, and why.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Problem {
-    /// The field, as a JSON pointer into `workflow.json` (`/steps/3/call`).
-    pub at: String,
-    pub message: String,
-}
-
-impl std::fmt::Display for Problem {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.at.is_empty() {
-            write!(f, "{}", self.message)
-        } else {
-            write!(f, "{}: {}", self.at, self.message)
-        }
-    }
-}
-
-fn problem(at: impl Into<String>, message: impl Into<String>) -> Problem {
-    Problem {
-        at: at.into(),
-        message: message.into(),
-    }
-}
+/// A refusal of a workflow file: where (a JSON pointer into
+/// `workflow.json`), and why.
+pub use sparksmith_items::Problem;
+use sparksmith_items::{problem, text_rule};
 
 /// A pointer a step uses: into the inputs, an earlier step's result, or
 /// the item of `each`.
@@ -611,7 +632,10 @@ impl Workflow {
         self.check_head(&mut out);
         self.check_inputs(&mut out);
         self.check_outputs(&mut out);
-        self.check_steps(&mut out);
+        plugin::check_manifest(self, &mut out);
+        if self.module.is_none() {
+            self.check_steps(&mut out);
+        }
         if out.is_empty() { Ok(()) } else { Err(out) }
     }
 
@@ -664,6 +688,10 @@ impl Workflow {
                 Signal::Attachment(media) if !valid_media_type(media) => out.push(problem(
                     at,
                     format!("{media:?} is not a media type such as application/pdf"),
+                )),
+                Signal::Extension(extension) if !valid_extension(extension) => out.push(problem(
+                    at,
+                    format!("{extension:?}: an extension of 1–16 characters a–z, 0–9 or '_', without its dot"),
                 )),
                 Signal::Workspace(name) | Signal::Issue(name) if !valid_id(name, true) => {
                     out.push(problem(
@@ -1332,7 +1360,12 @@ impl Input {
         };
         use InputType as T;
         only("multiline", self.multiline, &[T::Text], out);
-        only("accept", !self.accept.is_empty(), &[T::Files], out);
+        only(
+            "accept",
+            !self.accept.is_empty(),
+            &[T::Files, T::Project],
+            out,
+        );
         only("options", !self.options.is_empty(), &[T::Enum], out);
         only("multiple", self.multiple, &[T::Enum, T::EnumFrom], out);
         only("from", self.from.is_some(), &[T::EnumFrom], out);
@@ -1411,6 +1444,22 @@ impl Input {
                         out.push(problem(
                             format!("{at}/accept/{k}"),
                             format!("{media:?} is not a media type such as application/pdf"),
+                        ));
+                    }
+                }
+            }
+            T::Project => {
+                if self.accept.is_empty() {
+                    out.push(problem(
+                        format!("{at}/accept"),
+                        "name the file extensions taken, such as kicad_pro",
+                    ));
+                }
+                for (k, extension) in self.accept.iter().enumerate() {
+                    if !valid_extension(extension) {
+                        out.push(problem(
+                            format!("{at}/accept/{k}"),
+                            format!("{extension:?}: an extension of 1–16 characters a–z, 0–9 or '_', without its dot"),
                         ));
                     }
                 }
@@ -1536,6 +1585,10 @@ impl Input {
                 }
                 Ok(())
             }
+            T::Project => match value.as_array().map(Vec::as_slice) {
+                Some([path]) if path.as_str().is_some_and(|p| !p.is_empty()) => Ok(()),
+                _ => Err("give the project's path, as a list of one path".into()),
+            },
             T::Url => {
                 let url = value.as_str().ok_or("give a URL as text")?;
                 if !url.starts_with("https://") || url.len() > 2048 {
@@ -1560,25 +1613,30 @@ impl Output {
         let Some(map) = value.as_object() else {
             return Err(vec![problem("", "the answer is an object of named fields")]);
         };
+        // Each problem says exactly what to change, so one corrected call
+        // is enough.
+        let known: Vec<&str> = self.fields.keys().map(String::as_str).collect();
         let mut out = Vec::new();
         for (name, field) in &self.fields {
             match map.get(name) {
                 None | Some(Value::Null) if field.optional => {}
-                None | Some(Value::Null) => out.push(problem(format!("/{name}"), "missing")),
+                None | Some(Value::Null) => out.push(problem(
+                    format!("/{name}"),
+                    format!("add the field `{name}`: it is required"),
+                )),
                 Some(v) if !field.ty.admits(v) => out.push(problem(
                     format!("/{name}"),
-                    format!("give {}", field.ty.name()),
+                    format!("give `{name}` as {}", field.ty.name()),
                 )),
                 Some(_) => {}
             }
         }
         for name in map.keys() {
             if !self.fields.contains_key(name) {
-                let known: Vec<&str> = self.fields.keys().map(String::as_str).collect();
                 out.push(problem(
                     format!("/{name}"),
                     format!(
-                        "not a field of this answer; its fields: {}",
+                        "remove the field `{name}`: this answer has only the fields {}, and nothing else",
                         known.join(", ")
                     ),
                 ));
@@ -1628,6 +1686,15 @@ fn bounds(n: f64, min: &Option<Number>, max: &Option<Number>) -> Result<(), Stri
 
 fn number(bound: &Option<Number>) -> Option<f64> {
     bound.as_ref().and_then(Number::as_f64)
+}
+
+/// A file extension as a signal or a project input names it: 1 to 16
+/// characters a–z, 0–9 or `_`, without its dot.
+fn valid_extension(extension: &str) -> bool {
+    (1..=16).contains(&extension.len())
+        && extension
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn fits_integer(ty: InputType) -> bool {
@@ -1734,12 +1801,6 @@ fn entry_rule(out: &mut Vec<Problem>, at: &str, name: &str) {
             at,
             format!("{name:?} is not an entry name such as library.generators"),
         ));
-    }
-}
-
-fn text_rule(out: &mut Vec<Problem>, at: &str, text: &str, max: usize) {
-    if text.trim().is_empty() || text.len() > max {
-        out.push(problem(at, format!("give 1 to {max} bytes of text")));
     }
 }
 

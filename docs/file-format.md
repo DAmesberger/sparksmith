@@ -46,6 +46,7 @@ A reader tells the two apart when it opens the path: a folder, or a file startin
     vias.jsonl
     fills.jsonl                  fill definitions only, never computed copper
     keepouts.jsonl
+    blocks.jsonl
     dimensions.jsonl             part dimensions
     model-traces.jsonl           the 3D model faces and edges the dimensions name
     interface.jsonl              published datums and the append-only slot table
@@ -154,6 +155,7 @@ The declarations are data in `sparksmith_core::format::records`, and the encoder
 | `board/vias.jsonl` | `id`, `net`, `span`, `drill`, `diameter`, `position`, `tented`, `fill` (left out when open), `locked` | `net`, then `id` | allowed |
 | `board/fills.jsonl` | `id`, `net`, `layer`, `name`, `region`, `priority`, `settings`, `outline`, `locked` | `id` | allowed |
 | `board/keepouts.jsonl` | `id`, `name`, `layers`, `forbid`, `outline` | `id` | allowed |
+| `board/blocks.jsonl` | `id`, `name`, `locked`, `members` | `id` | refused |
 | `board/dimensions.jsonl` | `id`, `kind`, `refs`, `value`, `reference` | `id` | allowed |
 | `rules/waivers.jsonl` | `key`, `accepted`, `footprints`, `given_for`, `reason` | `key` | allowed (numbers a check measured, of any unit) |
 
@@ -176,17 +178,19 @@ Notes:
 
 ### 4.1 Order audit
 
-F2 checked every collection of the project (each `Shared<Vec<T>>` in `sparksmith_core`, and the other lists of the document) for whether its order means something. `sparksmith_core::format::order::sort` sorts the ones whose order means nothing on every write, on every read and after every edit the engine applies, so the document in memory is the document a reopened file gives; a collection already in order is left untouched and stays shared. Adding a published revision, an origin or an asset inserts it in place. Nothing in the engine reads meaning into the order of these: lookups go by id (`model::by_id`, a binary search with a scan as fallback), fill ranking is by priority with id breaking ties, and library lookups go by lineage and revision.
+F2 checked every collection of the project (each `Shared<Vec<T>>` in `sparksmith_core`, and the other lists of the document) for whether its order means something. Each collection is declared once, with its identities, its saved order and its size section, in `sparksmith_core::model::collections` (`collections!`); the identity check, the drafts' check, `sparksmith_core::format::order::sort` and the save-size sections are generated from it, and a test fails when a field of the project, its sheets or its library is neither declared nor named as not a collection. `sparksmith_core::format::order::sort` sorts the ones whose order means nothing on every write, on every read and after every edit the engine applies, so the document in memory is the document a reopened file gives; a collection already in order is left untouched and stays shared. Adding a published revision, an origin or an asset inserts it in place. Nothing in the engine reads meaning into the order of these: lookups go by id (`model::by_id`, a binary search with a scan as fallback), fill ranking is by priority with id breaking ties, and library lookups go by lineage and revision.
 
 | Collection | Order means | Saved order |
 |---|---|---|
-| `instances`, `occurrences`, `wires`, `junctions`, `nets`, `tracks`, `vias`, `fills`, `keepouts`, `labels`, `sheet_symbols`, `drawings` | nothing (creation order) | by `id` |
+| `instances`, `occurrences`, `wires`, `junctions`, `nets`, `tracks`, `vias`, `fills`, `keepouts`, `board_texts`, `blocks`, `labels`, `sheet_symbols`, `sheets.locals`, `drawings` | nothing (creation order) | by `id` |
 | `part_dimensions` | the Dimensions list's order, which `layout.dimension_order` sets: document data | left as is. **The F1 declaration of `board/dimensions.jsonl` (sorted by `id`) loses this order; F3 must keep it, for example as an ordered list of ids in `board.json`.** |
 | `placements` | nothing | by `instance` |
 | library `components`, `symbols`, `packages`, `footprints`, `bindings`, `quantity_kinds`, `fields`, `parts`, `models`, `package_rows` | nothing (publish order) | by lineage, then revision |
 | library `origins` | nothing | by the local revision (`local`), records of one revision in their order |
 | library `assets` | nothing | by hash |
 | library `generated` | nothing | by root revision |
+| library `reviews` | nothing | by component lineage |
+| `sheets.uses` | nothing | by sheet path |
 | `model_traces` | the order the part dimensions name their 3D references | rebuilt in that order from the sorted dimensions on every edit; left as is |
 | `production.waivers` | nothing | by key text, already enforced by validation |
 | `interface.datums`, `.retired`, `.rules_off` | slot order | ascending, already enforced by validation |

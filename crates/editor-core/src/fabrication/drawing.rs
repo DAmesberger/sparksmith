@@ -411,6 +411,9 @@ fn notes(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Stri
             )
         ),
     ];
+    if let Some(line) = super::order::stackup_line(project) {
+        out.push(format!("{line}."));
+    }
     let table = super::drill::table(&super::drill::holes(project));
     let capped: Vec<String> = table
         .capped()
@@ -495,7 +498,7 @@ fn waived(project: &Project, settings: &crate::layout::CheckSettings) -> Vec<Str
                     },
                     |f| f.message.clone(),
                 );
-            let accepted = crate::model::production::accepted_words(&w.accepted)
+            let accepted = crate::model::production::waiver_words(w)
                 .map_or_else(String::new, |a| format!(" Accepted: {a}."));
             let reason = if w.reason.is_empty() {
                 String::new()
@@ -595,13 +598,14 @@ fn assembly_sides(project: &Project) -> Result<Vec<AssemblySide>> {
             BoardDrawing::Courtyard(side) => (&mut courtyard, side),
             BoardDrawing::Silkscreen(_) => continue,
         };
+        let layout::GraphicOwner::Part { instance, graphic } = g.owner else {
+            continue;
+        };
         if let PlacedItem::Shape { shape, .. } = &g.item {
-            let name = format!("assembly graphic {} of part {}", g.graphic.0, g.instance);
+            let name = format!("assembly graphic {} of part {instance}", graphic.0);
             let ring = drawing_shape(shape, DRAWING_CHORD_MM, &name)?;
             if ring.len() >= 2 {
-                map.entry((g.instance, bottom(side)))
-                    .or_default()
-                    .push(ring);
+                map.entry((instance, bottom(side))).or_default().push(ring);
             }
         }
     }

@@ -183,9 +183,9 @@ struct Fake;
 impl Catalog for Fake {
     fn module_version(&self, id: &str) -> Option<(u16, u16)> {
         match id {
-            "library" => Some((5, 0)),
-            "generators" => Some((3, 0)),
-            "assist" => Some((1, 4)),
+            "library" => Some((6, 0)),
+            "generators" => Some((4, 0)),
+            "assist" => Some((2, 0)),
             _ => None,
         }
     }
@@ -207,7 +207,7 @@ fn availability_names_versions_entries_and_reach() -> Fallible {
     workflow.reach.insert("library".into(), Class::Read);
     let why = workflow.availability(&Fake);
     assert!(
-        why.contains(&"needs library 2.0; this host has library 5.0".to_owned()),
+        why.contains(&"needs library 2.0; this host has library 6.0".to_owned()),
         "{why:?}"
     );
     assert!(
@@ -272,6 +272,11 @@ fn a_folder_loads_with_its_digest_and_a_user_workflow_replaces_a_shipped_one() -
     assert_eq!(
         user.loaded.as_ref().map(|l| l.workflow.version.as_str()),
         Some("1.3")
+    );
+    assert_eq!(
+        user.replaces.as_deref(),
+        Some("1.2"),
+        "named: in place of the shipped 1.2"
     );
     Ok(())
 }
@@ -401,7 +406,7 @@ fn each_rule_names_its_field() -> Fallible {
         ),
         (
             Box::new(|v| v["inputs"]["part"]["accept"] = json!(["text/plain"])),
-            "/inputs/part/accept: is for files inputs, not text",
+            "/inputs/part/accept: is for files, project inputs, not text",
         ),
         (
             Box::new(|v| v["inputs"]["part"]["default"] = json!("x".repeat(65))),
@@ -562,7 +567,7 @@ fn each_rule_names_its_field() -> Fallible {
 }
 
 #[test]
-fn ten_controls_each_with_its_inputs() -> Fallible {
+fn eleven_controls_each_with_its_inputs() -> Fallible {
     let names: Vec<&str> = Control::ALL.iter().map(|c| c.name()).collect();
     assert_eq!(
         names,
@@ -571,6 +576,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
             "number",
             "choice",
             "datasheet",
+            "project",
             "url",
             "page_ranges",
             "impact",
@@ -583,7 +589,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
         assert_eq!(serde_json::to_value(control)?, json!(control.name()));
     }
     // Each input type has a default control that shows it; only the first
-    // six take input.
+    // seven take input.
     for ty in [
         InputType::Text,
         InputType::Length,
@@ -593,6 +599,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
         InputType::Enum,
         InputType::EnumFrom,
         InputType::Files,
+        InputType::Project,
         InputType::Url,
         InputType::PageRanges,
     ] {
@@ -603,7 +610,7 @@ fn ten_controls_each_with_its_inputs() -> Fallible {
             ty.name()
         );
     }
-    assert_eq!(Control::ALL.iter().filter(|c| c.takes_input()).count(), 6);
+    assert_eq!(Control::ALL.iter().filter(|c| c.takes_input()).count(), 7);
     Ok(())
 }
 
@@ -653,10 +660,10 @@ fn a_step_answer_is_checked_against_its_output() -> Fallible {
     assert_eq!(
         text,
         [
-            "/generator: give text",
-            "/pages: missing",
-            "/why: missing",
-            "/colour: not a field of this answer; its fields: generator, pages, params, preset, why",
+            "/generator: give `generator` as text",
+            "/pages: add the field `pages`: it is required",
+            "/why: add the field `why`: it is required",
+            "/colour: remove the field `colour`: this answer has only the fields generator, pages, params, preset, why, and nothing else",
         ]
     );
     Ok(())
@@ -899,5 +906,102 @@ fn the_shipped_body_workflow_passes_its_check_and_follows_its_method() -> Fallib
     );
     let procedure = method_section(&method, "procedure").ok_or("a procedure section")?;
     in_order(procedure, &calls)?;
+    Ok(())
+}
+
+/// A person's copy of a shipped workflow that is not newer never takes its
+/// place: the shipped one runs and the copy is named as not used, with its
+/// version or why it does not load. A folder of only harnesses is no copy:
+/// its harnesses add to the shipped one.
+#[test]
+fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallible {
+    let temp = tempfile::tempdir()?;
+    let (ours, theirs) = (temp.path().join("shipped"), temp.path().join("user"));
+    let text = shipped_text()?;
+    copy_folder(&ours, DATASHEET, &text)?;
+    let shipped_one = |listed: &[load::Listed]| -> Result<load::Listed, String> {
+        let one = listed
+            .iter()
+            .find(|l| l.id == DATASHEET)
+            .cloned()
+            .ok_or("not listed")?;
+        Ok(one)
+    };
+    for (version, older) in [("1.1", true), ("1.2", false)] {
+        let copy = copy_folder(
+            &theirs,
+            DATASHEET,
+            &text.replace("\"1.2\"", &format!("\"{version}\"")),
+        )?;
+        let listed = load::list(Some(&ours), Some(&theirs), &Fake);
+        let one = shipped_one(&listed)?;
+        assert_eq!(
+            one.source,
+            Source::Shipped,
+            "{version}: the shipped one runs"
+        );
+        assert_eq!(one.replaces, None);
+        let unused = one.unused.unwrap_or_default();
+        assert!(
+            unused.contains(&format!("Your copy in {}", copy.display()))
+                && unused.contains(&format!(
+                    "is version {version}, not newer than the shipped 1.2"
+                ))
+                && unused.ends_with("the shipped one runs."),
+            "{version} (older: {older}): {unused}"
+        );
+    }
+    // A copy that does not load: the shipped one runs, the copy is named.
+    copy_folder(&theirs, DATASHEET, "{\"format\": 2}")?;
+    let one = shipped_one(&load::list(Some(&ours), Some(&theirs), &Fake))?;
+    assert_eq!(one.source, Source::Shipped);
+    assert!(
+        one.unused
+            .as_deref()
+            .is_some_and(|u| u.contains("does not load") && u.contains("workflow.json")),
+        "{:?}",
+        one.unused
+    );
+    // Only harnesses: no copy; they add to the shipped one.
+    std::fs::remove_dir_all(theirs.join(DATASHEET))?;
+    let own = theirs.join(DATASHEET).join("harnesses");
+    std::fs::create_dir_all(own.join("tuned"))?;
+    let one = shipped_one(&load::list(Some(&ours), Some(&theirs), &Fake))?;
+    assert_eq!(one.source, Source::Shipped);
+    assert_eq!(one.unused, None, "harnesses are no copy");
+    assert_eq!(
+        one.loaded.and_then(|l| l.own_harnesses),
+        Some(own),
+        "the person's harnesses go with the shipped one"
+    );
+    Ok(())
+}
+
+/// The library ships the plugins' bundles beside its workflows: the part
+/// plugin and the KiCad import list from it, available here, each module
+/// the one its manifest names.
+#[test]
+fn the_library_ships_the_part_and_kicad_plugins() -> Fallible {
+    use sha2::Digest as _;
+    let listed = load::list(Some(&shipped_folder()), None, &HostCatalog);
+    for id in ["part-design", "kicad-import"] {
+        let one = listed
+            .iter()
+            .find(|l| l.id == id)
+            .ok_or(format!("{id} is not in the library"))?;
+        assert_eq!(one.source, Source::Shipped);
+        assert!(one.available(), "{id}: {:?}", one.why_not);
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(one.folder.join(WORKFLOW_FILE))?)?;
+        let module = std::fs::read(
+            one.folder
+                .join(manifest["module"]["file"].as_str().unwrap_or_default()),
+        )?;
+        let sha: String = sha2::Sha256::digest(&module)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(manifest["module"]["sha256"], sha.as_str(), "{id}");
+    }
     Ok(())
 }

@@ -72,6 +72,15 @@ pub struct RunFacts {
     pub output_tokens: u64,
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
+    /// Of the output, what was reasoning and what the answer: reasoning
+    /// tokens when the server reports them, and the characters of each
+    /// always.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    #[serde(default)]
+    pub reasoning_chars: u64,
+    #[serde(default)]
+    pub answer_chars: u64,
     /// Why the run stopped.
     pub stop: String,
     /// Draft IDs in the saved project, with kind and name.
@@ -136,6 +145,9 @@ pub(crate) fn tally_facts(facts: &mut RunFacts, tally: &crate::usage::Tally) {
     facts.output_tokens = tally.usage.output_tokens;
     facts.cache_write_tokens = tally.usage.cache_write_tokens;
     facts.cache_read_tokens = tally.usage.cache_read_tokens;
+    facts.reasoning_tokens = tally.usage.reasoning_tokens;
+    facts.reasoning_chars = tally.reasoning_chars;
+    facts.answer_chars = tally.answer_chars;
 }
 
 pub(crate) fn finish_facts(
@@ -236,6 +248,17 @@ pub fn markdown(report: Option<&ReviewReport>, facts: &RunFacts) -> String {
         s,
         "Tokens: {} input, {} cache write, {} cache read, {} output.{estimated}\n",
         facts.input_tokens, facts.cache_write_tokens, facts.cache_read_tokens, facts.output_tokens
+    );
+    let _ = writeln!(
+        s,
+        "Of the output: {} characters of reasoning, {} of answer{}.\n",
+        facts.reasoning_chars,
+        facts.answer_chars,
+        if facts.reasoning_tokens > 0 {
+            format!("; {} reasoning tokens as reported", facts.reasoning_tokens)
+        } else {
+            String::new()
+        }
     );
     if !facts.capabilities.is_empty() {
         let _ = writeln!(s, "Declared for this model: {}.\n", facts.capabilities);

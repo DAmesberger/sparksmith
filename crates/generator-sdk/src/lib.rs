@@ -32,6 +32,8 @@ pub mod land_pattern;
 pub mod marking;
 pub mod orderable;
 pub mod pins;
+#[cfg(feature = "step")]
+pub mod step;
 pub mod units;
 
 pub use sparksmith_generator_abi as abi;

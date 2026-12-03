@@ -805,3 +805,100 @@ fn after_a_keychain_refusal_save_retries_the_saved_connection() -> Fallible {
     );
     Ok(())
 }
+
+/// A model server on another computer of the local network, over plain
+/// HTTP (an LLM server on a workstation): Connection asks for no key, says
+/// the connection is unencrypted, tests and saves it, and the chat is
+/// ready without a key. A key for it is still refused
+/// (`a_key_for_plain_http_to_another_computer_is_refused_and_never_kept`).
+#[test]
+fn a_server_on_the_local_network_over_plain_http_takes_no_key_and_says_it_is_unencrypted()
+-> Fallible {
+    test_keyring::KEYS.with(|k| k.borrow_mut().clear());
+    let mut ax = settings_at(LARGE)?;
+    let shipped = Shipped::locate()?;
+    let index = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.endpoint().is_ok_and(|e| e.is_loopback()))
+        .ok_or("a local choice")?;
+    let keyring = ax.app.settings_window.ai.keyring();
+    let state = page(&mut ax)?;
+    let settings = state.settings.clone()?;
+    let mut quick = Quick::open(Choice::Model(index), state, &settings, &shipped, keyring);
+    quick.draft.base_url = "http://192.168.1.20:8000/v1".into();
+    quick.draft.model = "m".into();
+    state.quick = Some(quick);
+    ax.settle();
+    assert!(!ax.has(Role::PasswordInput, "API key"), "{}", ax.dump());
+    assert!(ax.texts.iter().any(|t| t == UNENCRYPTED), "{:?}", ax.texts);
+    let test = scroll_to(&mut ax, Role::Button, "Test connection")?;
+    assert!(!test.disabled, "Test needs no key here");
+    press(&mut ax, "Save")?;
+    ax.settle();
+    let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
+    assert_eq!(
+        saved.run_endpoint().map(|e| e.base_url.as_str()),
+        Some("http://192.168.1.20:8000/v1")
+    );
+    assert_eq!(readiness(&saved, test_keyring::MEMORY), Ok(()));
+    assert!(
+        test_keyring::KEYS.with(|k| k.borrow().is_empty()),
+        "no key kept"
+    );
+    Ok(())
+}
+
+/// The shipped datasheet workflow in `shipped`, and the person's copy of
+/// it at `version` in `user`.
+fn shipped_and_copy(
+    shipped: &std::path::Path,
+    user: &std::path::Path,
+    version: &str,
+) -> Fallible<std::path::PathBuf> {
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../library/assist/workflows/datasheet-to-component");
+    for (root, edit) in [(shipped, None), (user, Some(version))] {
+        let to = root.join("datasheet-to-component");
+        std::fs::create_dir_all(&to)?;
+        for name in ["workflow.json", "method.md"] {
+            let text = std::fs::read_to_string(from.join(name))?;
+            let text = match edit {
+                Some(v) if name == "workflow.json" => text.replace("\"1.2\"", &format!("\"{v}\"")),
+                _ => text,
+            };
+            std::fs::write(to.join(name), text)?;
+        }
+    }
+    Ok(user.join("datasheet-to-component"))
+}
+
+/// Settings › AI names the person's copy of a shipped workflow either
+/// way: one not newer as not used, beside the shipped one that runs; a
+/// newer one as theirs, in place of the shipped version.
+#[test]
+fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
+    let temp = tempfile::tempdir()?;
+    let (shipped, user) = (temp.path().join("shipped"), temp.path().join("user"));
+    let copy = shipped_and_copy(&shipped, &user, "1.1")?;
+    let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
+    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    assert!(title.ends_with(" v1.2"), "{title}");
+    assert!(
+        status.starts_with("Shipped · ")
+            && status.contains(&format!(
+                "Your copy in {} is version 1.1, not newer than the shipped 1.2: the shipped one runs.",
+                copy.display()
+            )),
+        "{status}"
+    );
+    shipped_and_copy(&shipped, &user, "1.3")?;
+    let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
+    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    assert!(title.ends_with(" v1.3"), "{title}");
+    assert!(
+        status.starts_with("Yours, in place of the shipped 1.2 · "),
+        "{status}"
+    );
+    Ok(())
+}

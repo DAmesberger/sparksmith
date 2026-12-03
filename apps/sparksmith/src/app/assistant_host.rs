@@ -188,6 +188,17 @@ impl App {
         Ok((grant, reach))
     }
 
+    /// What a plugin run started from the chat may reach: the app's own
+    /// plugin-run profile (`assist/reach/plugin-run.json`), which the run
+    /// then holds to its plugin's manifest reach. The chat's model never
+    /// gets it.
+    pub(super) fn plugin_grant(&mut self) -> Result<(Grant, ReachProfile), String> {
+        let reach = self.assistant.library()?.plugin_reach.clone();
+        let mut grant = reach.grant();
+        grant.folders = self.project_folder().into_iter().collect();
+        Ok((grant, reach))
+    }
+
     /// The model the chat uses, the person's limits if they set any (none
     /// by default: the chat runs until it is done or stopped) and their
     /// permissions: Settings › AI's endpoint for the assistant and its
@@ -218,7 +229,7 @@ impl App {
         let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
         let key = if endpoint.check_key_allowed().is_ok() && keyring.has(&endpoint) {
             KeySource::Keychain
-        } else if endpoint.is_loopback() {
+        } else if endpoint.is_loopback() || endpoint.is_unencrypted() {
             KeySource::None
         } else {
             match profile.provider {
@@ -313,7 +324,7 @@ impl App {
             let cards = &mut self.workflow_cards;
             host.show_edge(ui, panel, frame, |ui| {
                 super::help_sheet::region(ui, ui.max_rect(), "panel/assistant", 1);
-                self.assistant.column(ui, &now, cards)
+                self.assistant.column(ui, &now, cards, &self.engine)
             })
             .inner
         };
@@ -733,9 +744,26 @@ impl App {
         let _ = self.generators.take_met();
         let (mut window, engine, assistant) = self.window_for_assistant(busy);
         let entry = request.run.as_ref().is_some_and(|run| run.entry);
+        let rehearsed = request.run.as_ref().is_some_and(|run| run.dry_run);
         let (reply, changes) = assistant.session.lend_file(engine, &host, |session| {
             let input = request.input.clone();
-            if entry {
+            if entry && rehearsed {
+                let before = session.engine().revision();
+                let envelope = desk::rehearse_on(
+                    session,
+                    &grant,
+                    turn.as_deref(),
+                    Some(&mut window),
+                    &mut asker,
+                    &request.verb,
+                    input,
+                );
+                Called {
+                    envelope,
+                    before,
+                    after: session.engine().revision(),
+                }
+            } else if entry {
                 let before = session.engine().revision();
                 let envelope = desk::call_on(
                     session,
@@ -769,6 +797,19 @@ impl App {
             self.generators.hold(Waiting::Chat { request, allowed });
             return;
         }
+        // A run's new project, refused over the person's unsaved work: the
+        // person's own question (save, don't save or cancel) is asked, as
+        // File › New asks it, and the call is answered once that ends
+        // ([`Self::serve_run_new`]), never run a second time.
+        if entry
+            && request.verb == "project.new"
+            && reply.envelope["ok"] != true
+            && asker.question.is_none()
+            && self.files.ask_new_for_run()
+        {
+            self.assistant.new_held = Some(request);
+            return;
+        }
         // The chat's own call: what it changed is the turn's.
         if request.run.is_none()
             && let Some(turn) = self.assistant.turn.as_mut()
@@ -792,6 +833,34 @@ impl App {
                 let _ = request.reply.send(reply);
             }
         }
+    }
+
+    /// The run's held `project.new`, answered once the person's question
+    /// ends: the new project the File › New path made, which the session
+    /// then counts as the one it started, or the person kept theirs open.
+    pub(super) fn serve_run_new(&mut self) {
+        let Some(ended) = self.files.take_run_new() else {
+            return;
+        };
+        let Some(request) = self.assistant.new_held.take() else {
+            return;
+        };
+        let called = match ended {
+            Ok(()) => {
+                self.assistant
+                    .session
+                    .started_new(self.engine.document().clone());
+                let revision = self.engine.revision();
+                Called {
+                    envelope: json!({"ok": true, "result": {"revision": revision}}),
+                    before: revision,
+                    after: revision,
+                }
+            }
+            Err(why) => Called::refused(json!({"ok": false, "error": {
+                "code": "file.kept", "message": why}})),
+        };
+        let _ = request.reply.send(called);
     }
 
     /// Hold `request` as an Ask card about `question`.

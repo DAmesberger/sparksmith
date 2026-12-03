@@ -1,0 +1,1710 @@
+//! Step 2 of the flow, the pins and their functions
+//! (`docs/design/decision-engine.md` §7.1): the model reads the pin table
+//! in chunks of at most [`CHUNK`] rows as typed rows, each chunk as many
+//! rows as fit the wire (measured on the last, halved when one did not);
+//! the plugin writes
+//! them into a working pinout document (`assist.pinout_edit`) and holds it
+//! to the package the generator made (`library.compare_pins`): every
+//! terminal numbered once, and no other number. A refusal goes back to
+//! the model in the engine's words while the policy allows.
+use crate::{Phase, Request, State, ask, decision, json, verified};
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use sparksmith_generator_sdk::abi::codec;
+use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
+use sparksmith_generator_sdk::step::wire::{
+    Answer, Candidate, Confidence, Evidence, Source, Status, Usage, limits,
+};
+
+/// The decision kind of the pin table, as the manifest declares it.
+pub const KIND_PINS: &str = "pin.table";
+/// The decision kind of one function's direction.
+pub const KIND_DIRECTION: &str = "pin.direction";
+/// The bundle's map from a type as a pin table prints it to the directions
+/// its functions may take.
+pub const TYPE_MAP: &str = "data/maps/type-codes.json";
+/// The prompt of the vote on the rows the rules leave unsettled.
+pub const VOTE_PROMPT: &str = "pin-vote";
+
+/// The bundle's map of peripheral kinds and their single-signal roles.
+pub const ROLE_MAP: &str = "data/maps/role-kinds.json";
+
+/// A peripheral kind of the role map: the labels it goes by and the roles
+/// that carry one signal (a UART's TX), so are held by one pin at a time.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct RoleKind {
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub single: Vec<String>,
+}
+/// Most rows one model request reads.
+pub const CHUNK: u32 = 40;
+/// Most functions one row lists (`library.pinout_preview`'s bound).
+const MAX_FUNCTIONS: usize = 32;
+/// The directions a pinout function takes.
+const DIRECTIONS: [&str; 6] = [
+    "input",
+    "output",
+    "bidirectional",
+    "passive",
+    "power_input",
+    "power_output",
+];
+
+/// One row as the model reads it off the pin table.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Row {
+    number: Number,
+    name: String,
+    /// The pin's type as the table prints it (`I`, `O`, `I/O`, `P`).
+    #[serde(default, rename = "type")]
+    code: String,
+    #[serde(default)]
+    functions: Vec<Function>,
+}
+
+/// A pin's number, as text or as a whole number. Read by hand, not as an
+/// untagged enum: that buffers through serde's content, which brings
+/// floating-point code into the module.
+#[derive(Clone, Debug)]
+enum Number {
+    Text(String),
+    Whole(u64),
+}
+
+impl<'de> Deserialize<'de> for Number {
+    fn deserialize<D: sparksmith_generator_sdk::step::serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Self, D::Error> {
+        struct Seen;
+        impl sparksmith_generator_sdk::step::serde::de::Visitor<'_> for Seen {
+            type Value = Number;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a pin number, as text or a whole number")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Number, E> {
+                Ok(Number::Text(v.to_string()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Number, E> {
+                Ok(Number::Whole(v))
+            }
+            fn visit_i64<E: sparksmith_generator_sdk::step::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> Result<Number, E> {
+                u64::try_from(v)
+                    .map(Number::Whole)
+                    .map_err(|_| E::custom("a pin number is not negative"))
+            }
+        }
+        deserializer.deserialize_any(Seen)
+    }
+}
+
+impl Number {
+    fn text(&self) -> String {
+        match self {
+            Self::Text(text) => text.trim().to_string(),
+            Self::Whole(n) => n.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Function {
+    label: String,
+    direction: String,
+    /// The type the function table prints for this function (`I1/O/T`);
+    /// empty when it gives none.
+    #[serde(default, rename = "type")]
+    code: String,
+    /// The page of the function table that prints that type; 0: the first
+    /// function table.
+    #[serde(default)]
+    page: u32,
+    #[serde(default)]
+    peripheral: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    mux: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Peripheral {
+    label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kind: String,
+    #[serde(default)]
+    roles: Vec<Role>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Role {
+    label: String,
+    #[serde(default = "one")]
+    capacity: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+/// The model's answer for one chunk.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Chunk {
+    pins: Vec<Row>,
+    #[serde(default)]
+    peripherals: Vec<Peripheral>,
+}
+
+/// The most bytes one chunk's edit may take: it is kept in the state while
+/// it is out, beside the rest of the state, within the step's bound.
+pub const EDIT_BYTES: usize = limits::TEXT_BYTES / 2;
+
+/// Rows a chunk asks for now: [`CHUNK`] at first, then as many as the
+/// last chunk's encoded size says fit, halved when one did not.
+fn per(state: &State) -> u32 {
+    if state.rows_per == 0 {
+        CHUNK
+    } else {
+        state.rows_per.min(CHUNK)
+    }
+}
+
+/// The rows the next chunk reads, 1-based and inclusive (`1 to 40`).
+pub fn rows_span(state: &State) -> (u32, u32) {
+    let from = state.chunk + 1;
+    (from, (from + per(state) - 1).min(state.terminals.max(from)))
+}
+
+/// A chunk read and written: how many rows the next may ask for, so that
+/// its answer fits the event and its edit a request, each with a quarter
+/// to spare, measured on this chunk's encoded bytes.
+pub fn measured(state: &mut State, answer_bytes: usize, edit_bytes: usize, rows: usize) {
+    state.next_per = fit(
+        rows,
+        &[
+            (answer_bytes, limits::EVENT_BYTES),
+            (edit_bytes, EDIT_BYTES),
+        ],
+    );
+}
+
+/// How many rows of the pin table the next chunk may span: as many as
+/// `rows` rows took of each budget (bytes spent, bytes there are) allow,
+/// with a quarter to spare; at least one, at most [`CHUNK`]. The pin
+/// table, its device modes and its rules are read in chunks so sized.
+pub fn fit(rows: usize, spent: &[(usize, usize)]) -> u32 {
+    let rows = rows.max(1);
+    let fit = spent
+        .iter()
+        .map(|(used, budget)| (budget * 3 / 4) / (used / rows).max(1))
+        .min()
+        .unwrap_or(rows)
+        .max(1);
+    u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK)
+}
+
+/// A chunk too large for the wire (`what`): asked again in halves, down
+/// to one row. A row that alone does not fit goes to the person with why.
+pub fn too_large(state: &mut State, what: &str) -> Vec<Request> {
+    let (from, to) = rows_span(state);
+    let rows = to.saturating_sub(from) + 1;
+    if rows > 1 {
+        state.rows_per = (rows / 2).max(1);
+        ask(state, "pins", Phase::Pins)
+    } else {
+        state.note = cut(format!(
+            "Row {from} of the pin table alone {what}: it cannot be read in one answer."
+        ));
+        ask(state, "pin-large", Phase::Asking)
+    }
+}
+
+/// A function's signal and drive for its direction: the one combination
+/// the pinout takes without a finding.
+fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
+    match direction {
+        "power_input" | "power_output" => ("power", "none"),
+        "output" | "bidirectional" => ("unspecified", "push_pull"),
+        _ => ("unspecified", "none"),
+    }
+}
+
+/// A row key the working document keeps (`r12`, `rA3`).
+pub(crate) fn row_key(number: &str) -> String {
+    let kept: String = number
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    format!("r{kept}")
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct EditFunction<'a> {
+    label: &'a str,
+    direction: &'a str,
+    signal: &'static str,
+    drive: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    peripheral: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    role: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    mux: &'a str,
+}
+
+/// A row as written. It carries no default: a row's default is what the
+/// pin table prints for it, which only the pins' defaults write
+/// ([`crate::modes`]); a row the table prints none for has none.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct EditPin<'a> {
+    row: String,
+    number: BTreeMap<&'a str, String>,
+    name: &'a str,
+    class: &'static str,
+    functions: Vec<EditFunction<'a>>,
+    /// The pin table's page, which every function of the row is read off:
+    /// the review holds each imported function to it.
+    source: Span,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Span {
+    page: u32,
+    table: &'static str,
+}
+
+fn span(state: &State) -> Span {
+    Span {
+        page: state.pages.pin_table,
+        table: "pin table",
+    }
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Reference<'a> {
+    title: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Device<'a> {
+    name: &'a str,
+    reference: Reference<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Variant<'a> {
+    name: &'a str,
+    terminal_count: u32,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Edit<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<&'a str>,
+    new: bool,
+    clear: bool,
+    format: u32,
+    device: Device<'a>,
+    variants: Vec<Variant<'a>>,
+    peripherals: Vec<Peripheral>,
+    pins: Vec<EditPin<'a>>,
+}
+
+/// A row as read, kept while its chunk is checked against the page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Seen {
+    pub number: String,
+    pub name: String,
+    /// The type as printed; empty when the table gives none.
+    pub code: String,
+    /// The labels of its functions, in order.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The type each function's own table prints for it; empty for one
+    /// without.
+    #[serde(default)]
+    pub codes: Vec<String>,
+    /// The function table page each function's type is cited to; 0 for one
+    /// without.
+    #[serde(default)]
+    pub pages: Vec<u32>,
+    /// The directions of its functions as written, in order.
+    pub directions: Vec<String>,
+    /// Its functions whole, kept only for a row whose type the map does not
+    /// settle: the person may change a direction, and the row is written
+    /// again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<Said>,
+}
+
+/// One function of a row as written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Said {
+    pub label: String,
+    pub direction: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peripheral: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mux: String,
+}
+
+/// The kind of the role map a peripheral is: its stated kind, or the kind
+/// whose names its label starts with, followed by a number or nothing
+/// (`UART0`, `USART2`, `SPI`).
+fn kind_of<'m>(state: &'m State, peripheral: &Peripheral) -> Option<(&'m str, &'m RoleKind)> {
+    let label = peripheral.label.trim();
+    state.role_kinds.iter().find_map(|(kind, of)| {
+        let stated = peripheral.kind.trim().eq_ignore_ascii_case(kind);
+        let named = of.names.iter().any(|name| {
+            label.len() >= name.len()
+                && label.is_char_boundary(name.len())
+                && label[..name.len()].eq_ignore_ascii_case(name)
+                && label[name.len()..]
+                    .trim_start_matches(['_', '-', ' '])
+                    .chars()
+                    .all(|c| c.is_ascii_digit())
+        });
+        (stated || named).then_some((kind.as_str(), of))
+    })
+}
+
+/// Why a peripheral's single-signal role is given room for more than one
+/// pin: a UART's TX is one signal, so one pin holds it at a time. A
+/// capacity set to the pads that can carry it would let the preview pass
+/// two pins on it without a conflict.
+fn wide_role(state: &State, peripherals: &[Peripheral]) -> Option<String> {
+    let mut wide = Vec::new();
+    for peripheral in peripherals {
+        let Some((kind, of)) = kind_of(state, peripheral) else {
+            continue;
+        };
+        let prefix = format!("{}_", peripheral.label.trim());
+        for role in &peripheral.roles {
+            let label = role.label.trim();
+            // A role may carry its peripheral's name (`SPI2_CK` of `SPI2`).
+            let bare = match label.get(..prefix.len()) {
+                Some(head) if head.eq_ignore_ascii_case(&prefix) => &label[prefix.len()..],
+                _ => label,
+            };
+            if role.capacity > 1 && of.single.iter().any(|s| s.eq_ignore_ascii_case(bare)) {
+                wide.push(format!(
+                    "role {label} of {} (a {} {bare}) has capacity {}",
+                    peripheral.label.trim(),
+                    kind.to_ascii_uppercase(),
+                    role.capacity
+                ));
+            }
+        }
+    }
+    (!wide.is_empty()).then(|| {
+        format!(
+            "A role that carries one signal is held by one pin at a time, so its capacity is 1: {}. List every pin that can carry it as a function; give the role capacity 1.",
+            wide.join("; ")
+        )
+    })
+}
+
+/// Whether `word` is printed on the page as a word of its own (a cell of a
+/// table), whatever the case: `IN` is not found in `PIN`.
+pub fn printed(text: &str, word: &str) -> bool {
+    let word = word.trim();
+    !word.is_empty()
+        && text
+            .split_whitespace()
+            .map(|token| {
+                token.trim_matches(|c: char| {
+                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
+                })
+            })
+            .any(|token| token.eq_ignore_ascii_case(word))
+}
+
+/// A type the table prints for no pin (a dash), which no map needs.
+fn no_type(code: &str) -> bool {
+    matches!(code, "" | "-" | "\u{2014}" | "\u{2013}")
+}
+
+/// Why the rows of a chunk are not as the page prints them: each name and
+/// type that is not on the pin table's page. None when every one is.
+pub fn not_on_page(state: &State, text: &str) -> Option<String> {
+    let mut missing = Vec::new();
+    for row in &state.chunk_rows {
+        if !printed(text, &row.name) {
+            missing.push(format!("pin {}'s name {}", row.number, row.name));
+        }
+        if !no_type(&row.code) && !printed(text, &row.code) {
+            missing.push(format!("pin {}'s type {}", row.number, row.code));
+        }
+    }
+    (!missing.is_empty()).then(|| {
+        format!(
+            "Not printed on page {} as given: {}. Give each name and type exactly as the pin table prints them.",
+            state.pages.pin_table,
+            missing.join(", ")
+        )
+    })
+}
+
+/// Each row of the chunk as decisions: `pin/<n>`, its name and printed
+/// type as read off the page, and `pin/<n>/function/<label>/direction` for
+/// each function, its direction by the model. A direction is settled when
+/// the printed type is one the map knows (it was held to it); unverified
+/// when the table prints none or one the map does not know.
+pub fn row_decisions(state: &State) -> Vec<crate::Decision> {
+    state
+        .chunk_rows
+        .iter()
+        .flat_map(|row| {
+            let (ok, note) = type_check(state, row);
+            let mut made = vec![pin_decision(state, row)];
+            made.extend(direction_decisions(
+                state,
+                row,
+                "model",
+                ok,
+                vec![verified("type-direction", ok, &cut(note))],
+            ));
+            made
+        })
+        .collect()
+}
+
+/// Whether the printed type settles the row's directions, and why not.
+pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
+    // A function with its own printed type is settled by it; the others
+    // by the row's.
+    if let Some(code) = row
+        .codes
+        .iter()
+        .find(|c| !c.is_empty() && !state.fn_map.contains_key(c.as_str()))
+    {
+        return (
+            false,
+            format!("the function type {code} is not in the type-code map"),
+        );
+    }
+    let own = row.codes.len() == row.directions.len() && row.codes.iter().all(|c| !c.is_empty());
+    let note = if own || state.type_map.contains_key(&row.code) {
+        String::new()
+    } else if no_type(&row.code) && row.directions.is_empty() {
+        // A pin with no function needs no type.
+        String::new()
+    } else if no_type(&row.code) {
+        "the table prints no type for this pin".into()
+    } else {
+        format!("the type {} is not in the type-code map", row.code)
+    };
+    (note.is_empty(), note)
+}
+
+/// The printed type (or, without one, the name) on the pin table's page.
+fn printed_evidence(state: &State, row: &Seen) -> Evidence {
+    let mut evidence = page(state, &row.name);
+    if !no_type(&row.code) {
+        evidence.location = "pin table, type".into();
+        evidence.quote = row.code.clone();
+    }
+    evidence
+}
+
+/// `pin/<n>`: the pin's name, with its printed type as evidence. Both were
+/// found on the cited page as printed, so it is settled.
+fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
+    let mut made = decision(
+        &format!("pin/{}", row.number),
+        KIND_PINS,
+        cut(format!("What is pin {} of {}?", row.number, state.part)),
+        Answer {
+            value: row.name.clone(),
+            by: "model".into(),
+            why: cut(format!(
+                "Read off page {} of {}; type {} as printed.",
+                state.pages.pin_table, state.pages.document, row.code
+            )),
+            verified: vec![verified("on-page", true, "")],
+            confidence: Confidence::Medium,
+            usage: Usage::default(),
+            revision: 0,
+        },
+        Status::Settled,
+    );
+    made.candidates = vec![Candidate {
+        value: row.name.clone(),
+        title: cut(format!("{} (type {})", row.name, row.code)),
+        evidence: vec![printed_evidence(state, row)],
+    }];
+    made
+}
+
+/// A function's label as one segment of a decision id: `~` and `/`
+/// escaped as in a JSON pointer.
+fn segment(label: &str) -> String {
+    label.replace('~', "~0").replace('/', "~1")
+}
+
+/// `pin/<n>/function/<label>/direction` for each function of `row`: its
+/// direction as the row now has it, answered `by` (model, vote, person),
+/// settled when `ok`.
+pub fn direction_decisions(
+    state: &State,
+    row: &Seen,
+    by: &str,
+    ok: bool,
+    checks: Vec<crate::Verified>,
+) -> Vec<crate::Decision> {
+    row.labels
+        .iter()
+        .zip(&row.directions)
+        .enumerate()
+        .map(|(n, (label, direction))| {
+            let own = row.codes.get(n).filter(|c| !c.is_empty());
+            let mut made = decision(
+                &format!("pin/{}/function/{}/direction", row.number, segment(label)),
+                KIND_DIRECTION,
+                cut(format!(
+                    "Which way does {label} on pin {} of {} go?",
+                    row.number, state.part
+                )),
+                Answer {
+                    value: direction.clone(),
+                    by: by.into(),
+                    why: cut(format!(
+                        "Pin {} ({}) is printed as type {} on page {} of {}.",
+                        row.number, row.name, row.code, state.pages.pin_table, state.pages.document
+                    )),
+                    verified: checks.clone(),
+                    confidence: match (by, ok) {
+                        ("person", _) => Confidence::High,
+                        (_, true) => Confidence::Medium,
+                        _ => Confidence::Low,
+                    },
+                    usage: Usage::default(),
+                    revision: 0,
+                },
+                if ok {
+                    Status::Settled
+                } else {
+                    Status::Unverified
+                },
+            );
+            // The function's own printed type, on the function table's page,
+            // else the row's on the pin table's.
+            let table = state
+                .pages
+                .function_table(row.pages.get(n).copied().unwrap_or(0));
+            let evidence = match (own, table) {
+                (Some(code), Some(table)) => Evidence {
+                    source: Source::Document,
+                    reference: table.document.clone(),
+                    page: table.page,
+                    location: "function table, type".into(),
+                    quote: code.clone(),
+                },
+                _ => printed_evidence(state, row),
+            };
+            made.candidates = vec![Candidate {
+                value: direction.clone(),
+                title: cut(format!("{label}: {direction}")),
+                evidence: vec![evidence],
+            }];
+            made
+        })
+        .collect()
+}
+
+/// `decisions` as Record requests, each within the wire's bound.
+pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
+    decisions
+        .chunks(limits::DECISIONS)
+        .map(|chunk| Request::Record {
+            decisions: chunk.to_vec(),
+        })
+        .collect()
+}
+
+/// The rows of a chunk as `assist.pinout_edit` takes them, or why the
+/// answer is refused, in words the model reads.
+pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), String> {
+    let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
+        .map_err(|e| format!("The answer does not read as rows: {e}."))?;
+    let (from, to) = rows_span(state);
+    if chunk.pins.is_empty() {
+        return Err(format!("Give the rows {from} to {to} of the pin table."));
+    }
+    if let Some(why) = wide_role(state, &chunk.peripherals) {
+        return Err(why);
+    }
+    let mut pins = Vec::new();
+    let mut seen = Vec::new();
+    for row in &chunk.pins {
+        let number = row.number.text();
+        if number.is_empty() || row.name.trim().is_empty() {
+            return Err("Give every row its number and its name as the table prints them.".into());
+        }
+        if row.functions.len() > MAX_FUNCTIONS {
+            return Err(format!(
+                "Pin {number} lists {} functions; a pin has at most {MAX_FUNCTIONS}.",
+                row.functions.len()
+            ));
+        }
+        if let Some(why) = split_function(state, row) {
+            return Err(why);
+        }
+        let mut functions = Vec::new();
+        let mut codes: Vec<&str> = Vec::new();
+        let mut cited: Vec<u32> = Vec::new();
+        for function in &row.functions {
+            let direction = function.direction.trim();
+            if !DIRECTIONS.contains(&direction) {
+                return Err(format!(
+                    "Pin {number}, function {}: the direction is one of {}, not \"{direction}\".",
+                    function.label,
+                    DIRECTIONS.join(", ")
+                ));
+            }
+            // The direction the function's own printed type allows, read
+            // strictly (a type that reads both ways is bidirectional).
+            let own = function.code.trim();
+            if !own.is_empty() {
+                if let Some(allowed) = state.fn_map.get(own)
+                    && !allowed.iter().any(|a| a == direction)
+                {
+                    return Err(format!(
+                        "Pin {number} ({}): its function {} is printed as type {own}, which allows {}: it cannot be {direction}.",
+                        row.name.trim(),
+                        function.label.trim(),
+                        allowed.join(" or ")
+                    ));
+                }
+                let (signal, drive) = signal_and_drive(direction);
+                functions.push(EditFunction {
+                    label: function.label.trim(),
+                    direction,
+                    signal,
+                    drive,
+                    peripheral: function.peripheral.trim(),
+                    role: function.role.trim(),
+                    mux: function.mux.trim(),
+                });
+                codes.push(own);
+                cited.push(function.page);
+                continue;
+            }
+            // The direction the row's printed type allows (the bundle's map).
+            let code = row.code.trim();
+            if let Some(allowed) = state.type_map.get(code)
+                && !allowed.iter().any(|a| a == direction)
+            {
+                return Err(format!(
+                    "Pin {number} ({}) is printed as type {code}, which allows {}: its function {} cannot be {direction}.",
+                    row.name.trim(),
+                    if allowed.is_empty() {
+                        "no function".into()
+                    } else {
+                        allowed.join(" or ")
+                    },
+                    function.label.trim(),
+                ));
+            }
+            let (signal, drive) = signal_and_drive(direction);
+            functions.push(EditFunction {
+                label: function.label.trim(),
+                direction,
+                signal,
+                drive,
+                peripheral: function.peripheral.trim(),
+                role: function.role.trim(),
+                mux: function.mux.trim(),
+            });
+            codes.push("");
+            cited.push(0);
+        }
+        seen.push(Seen {
+            number: number.clone(),
+            name: row.name.trim().to_string(),
+            code: row.code.trim().to_string(),
+            labels: functions.iter().map(|f| f.label.to_string()).collect(),
+            codes: codes.iter().map(|c| (*c).to_string()).collect(),
+            pages: cited.clone(),
+            directions: functions.iter().map(|f| f.direction.to_string()).collect(),
+            functions: if type_check(
+                state,
+                &Seen {
+                    number: String::new(),
+                    name: String::new(),
+                    code: row.code.trim().to_string(),
+                    labels: Vec::new(),
+                    codes: codes.iter().map(|c| (*c).to_string()).collect(),
+                    pages: Vec::new(),
+                    directions: functions.iter().map(|f| f.direction.to_string()).collect(),
+                    functions: Vec::new(),
+                },
+            )
+            .0
+            {
+                Vec::new()
+            } else {
+                functions
+                    .iter()
+                    .map(|f| Said {
+                        label: f.label.into(),
+                        direction: f.direction.into(),
+                        peripheral: f.peripheral.into(),
+                        role: f.role.into(),
+                        mux: f.mux.into(),
+                    })
+                    .collect()
+            },
+        });
+        pins.push(EditPin {
+            row: row_key(&number),
+            number: BTreeMap::from([(state.code.as_str(), number)]),
+            name: row.name.trim(),
+            class: if functions.is_empty() {
+                "device_nc"
+            } else {
+                "electrical"
+            },
+            functions,
+            source: span(state),
+        });
+    }
+    let rows = pins.len();
+    let first = state.chunk == 0;
+    let params = json(&Edit {
+        handle: (!first).then_some(state.pin_doc.as_str()),
+        new: first && state.pin_doc.is_empty(),
+        clear: first && !state.pin_doc.is_empty(),
+        format: 1,
+        device: Device {
+            name: &state.part,
+            reference: Reference {
+                title: &state.pages.document,
+            },
+        },
+        variants: vec![Variant {
+            name: &state.code,
+            // The package's count when the model gave one, else the rows'.
+            terminal_count: if state.terminals > 0 {
+                state.terminals
+            } else {
+                u32::try_from(rows).unwrap_or(u32::MAX)
+            },
+        }],
+        peripherals: chunk.peripherals,
+        pins,
+    });
+    Ok((params, seen))
+}
+
+/// The request of an open pin step.
+pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
+    let call = |entry: &str, params: String, want: &[&str]| Request::Call {
+        id,
+        entry: entry.into(),
+        params,
+        want: want.iter().map(|w| (*w).to_string()).collect(),
+        dry_run: false,
+    };
+    Some(match what {
+        "pin-read" => call(
+            "assist.document_text",
+            crate::text_map(&[
+                ("document", state.pages.document.clone()),
+                ("pages", state.pages.pin_table.to_string()),
+            ]),
+            &[],
+        ),
+        "pin-fread" => {
+            let reads = state.pages.function_reads();
+            let (document, pages) = reads.get(state.fn_texts.len()).cloned().unwrap_or_default();
+            call(
+                "assist.document_text",
+                crate::text_map(&[("document", document), ("pages", pages)]),
+                &[],
+            )
+        }
+        "pin-fcite" => Request::Data {
+            id,
+            file: state
+                .fn_texts
+                .get(usize::try_from(state.fn_cited).unwrap_or(usize::MAX))
+                .cloned()
+                .unwrap_or_default(),
+            want: vec!["/text".into()],
+        },
+        "pins" => {
+            let (from, to) = rows_span(state);
+            Request::Model {
+                id,
+                prompt: "pin-table".into(),
+                values: crate::text_map(&[
+                    ("attempt", state.attempt.to_string()),
+                    ("from", from.to_string()),
+                    ("note", state.note.clone()),
+                    ("package", state.code.clone()),
+                    ("part", state.part.clone()),
+                    ("terminals", state.terminals.to_string()),
+                    ("to", to.to_string()),
+                ]),
+                context: pin_context(state),
+                schema: "pin-table".into(),
+                tools: Vec::new(),
+                samples: 1,
+            }
+        }
+        "pin-large" => Request::Decide {
+            id,
+            decision: crate::Decision {
+                id: "pins/table".into(),
+                kind: KIND_PINS.into(),
+                question: cut(format!(
+                    "{} How do the pins of {} go on?",
+                    state.note, state.part
+                )),
+                candidates: vec![Candidate {
+                    value: "unread".into(),
+                    title: "Leave the pins unread: enter them in the part editor".into(),
+                    evidence: vec![page(state, &state.part)],
+                }],
+                answer: None,
+                status: Status::Person,
+            },
+            recommended: "unread".into(),
+        },
+        "pin-check" => Request::Item {
+            id,
+            layout: PINS_LAYOUT.into(),
+            data: check_data(state),
+            waits: sparksmith_generator_sdk::step::wire::Waits::Once,
+            place: crate::PLACE_CHAT.into(),
+        },
+        "pin-fix" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-apply" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Apply<'a> {
+                handle: &'a str,
+                expected_revision: u64,
+            }
+            call(
+                "assist.pinout_apply",
+                json(&Apply {
+                    handle: &state.pin_doc,
+                    expected_revision: state.revision,
+                }),
+                &[],
+            )
+        }
+        "pin-vote" => Request::Model {
+            id,
+            prompt: VOTE_PROMPT.into(),
+            values: crate::text_map(&[
+                (
+                    "numbers",
+                    state
+                        .doubt
+                        .iter()
+                        .map(|row| row.number.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+                ("package", state.code.clone()),
+                ("part", state.part.clone()),
+            ]),
+            context: pin_context(state),
+            schema: "pin-table".into(),
+            tools: Vec::new(),
+            samples: state.vote_samples,
+        },
+        "pin-map" => Request::Data {
+            id,
+            file: TYPE_MAP.into(),
+            want: vec!["/codes".into(), "/functions".into()],
+        },
+        "pin-roles" => Request::Data {
+            id,
+            file: ROLE_MAP.into(),
+            want: vec!["/kinds".into()],
+        },
+        "pin-draft" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Exact {
+                id: u64,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Closure {
+                component: Exact,
+            }
+            call(
+                "library.draft_closure",
+                json(&Closure {
+                    component: Exact {
+                        id: state.root_id,
+                        revision: state.root_revision,
+                    },
+                }),
+                &["/outcome/ids"],
+            )
+        }
+        "pin-preview" => call(
+            "assist.pinout_preview",
+            json(&Preview {
+                handle: &state.pin_doc,
+                // The made component's draft: the pins go onto its package.
+                target: Target {
+                    target: "draft",
+                    id: state.component_draft,
+                },
+            }),
+            &["/findings"],
+        ),
+        "pin-cite" => Request::Data {
+            id,
+            file: state.pin_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "pin-edit" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-count" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Exact {
+                id: u64,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Package {
+                revision: Exact,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Compare<'a> {
+                handle: &'a str,
+                package: Package,
+                variant: &'a str,
+            }
+            call(
+                "library.compare_pins",
+                json(&Compare {
+                    handle: &state.pin_doc,
+                    package: Package {
+                        revision: Exact {
+                            id: state.package_id,
+                            revision: state.package_revision,
+                        },
+                    },
+                    variant: &state.code,
+                }),
+                &["/ok", "/terminals", "/words"],
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// The package is made: on to the pins, or the run ends where there is no
+/// pin table to read or no package to hold the pins to.
+pub fn start(state: &mut State) -> Vec<Request> {
+    if state.pages.pin_table == 0 {
+        return finish(state, "unread", "The datasheet has no pin table to read.");
+    }
+    if state.package_id == 0 {
+        return finish(
+            state,
+            "unread",
+            "The generator's report names no package to hold the pins to.",
+        );
+    }
+    state.attempt = 1;
+    state.note.clear();
+    state.chunk = 0;
+    ask(state, "pin-read", Phase::PinText)
+}
+
+/// The rows the model gave did not hold: ask again with the reason while
+/// the policy allows (from the first chunk), else end with the package
+/// made and the pins unread.
+pub fn refused(state: &mut State, why: String) -> Vec<Request> {
+    state.note = why.clone();
+    if state.attempt < state.attempts_pins {
+        state.attempt += 1;
+        state.chunk = 0;
+        // The rows are read again from the first: what was in doubt too.
+        state.doubt.clear();
+        state.split.clear();
+        state.said.clear();
+        ask(state, "pins", Phase::Pins)
+    } else {
+        let mut requests = vec![Request::Record {
+            decisions: vec![pins_decision(state, false, &why)],
+        }];
+        requests.extend(finish(state, "unread", &why));
+        requests
+    }
+}
+
+/// A chunk was written: the next chunk, filled as the last one measured,
+/// or the count once every row is in.
+pub fn written(state: &mut State) -> Vec<Request> {
+    let (_, to) = rows_span(state);
+    state.chunk = to;
+    state.rows_per = state.next_per;
+    if state.chunk < state.terminals {
+        ask(state, "pins", Phase::Pins)
+    } else {
+        ask(state, "pin-count", Phase::PinCount)
+    }
+}
+
+/// `text` within the wire's bound on a name or summary, cut at a character
+/// with an ellipsis.
+pub fn cut(text: String) -> String {
+    const MAX: usize = limits::NAME_BYTES;
+    if text.len() <= MAX {
+        return text;
+    }
+    let mut end = MAX - 3;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\u{2026}", &text[..end])
+}
+
+/// The table's decision: the working document's handle, with how it was
+/// held to the package.
+pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
+    decision(
+        "pins/table",
+        KIND_PINS,
+        format!(
+            "What are the {} pins of {} and their functions?",
+            state.terminals, state.part
+        ),
+        Answer {
+            value: state.pin_doc.clone(),
+            by: "model".into(),
+            why: format!(
+                "Read off page {} of {}.",
+                state.pages.pin_table, state.pages.document
+            ),
+            verified: if ok {
+                vec![
+                    verified("pin-count", true, ""),
+                    verified("role-capacity", true, ""),
+                    verified("pin-preview", true, ""),
+                ]
+            } else {
+                vec![verified("pin-count", false, &cut(note.to_string()))]
+            },
+            confidence: if ok {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            usage: Usage::default(),
+            revision: 0,
+        },
+        if ok {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    )
+}
+
+/// The count held: the table is settled. Rows the vote split go to the
+/// person; then the pinout is applied to the made part's draft.
+pub fn counted(state: &mut State) -> Vec<Request> {
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, true, "")],
+    }];
+    requests.extend(if state.split.is_empty() {
+        crate::ask(state, "pin-apply", Phase::PinApply)
+    } else {
+        crate::ask(state, "pin-check", Phase::PinCheck)
+    });
+    requests
+}
+
+/// End the run with the package made and the pins as they stand: `read`,
+/// or `unread` with why.
+pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
+    state.pins = pins.to_string();
+    let (status, reason) = if pins == "applied" {
+        (
+            crate::STATUS_DONE,
+            format!(
+                "Its {} pins are read, numbered as the package and applied to its draft.",
+                state.terminals
+            ),
+        )
+    } else if pins == "read" {
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "Its {} pins are read and numbered as the package; they are not applied: {why}",
+                state.terminals
+            ),
+        )
+    } else {
+        (
+            crate::STATUS_FAILED,
+            format!("The pins were not read: {why}"),
+        )
+    };
+    crate::report(state, crate::STAGE_PINS, status, &reason);
+    // The later stages report theirs; the last ends the run (`crate::next`).
+    crate::next(state, None)
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Target {
+    target: &'static str,
+    id: u64,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Preview<'a> {
+    handle: &'a str,
+    target: Target,
+}
+
+/// A finding of the preview that refuses the rows: the fixed functions
+/// and defaults take a role more often than it holds (two pins on one
+/// UART TX).
+pub const DOUBLE_USE: &str = "function.default_conflict";
+
+/// What the preview found against the rows, in its own words; None when
+/// nothing.
+pub fn previewed(findings: &[(String, String)]) -> Option<String> {
+    let found: Vec<&str> = findings
+        .iter()
+        .filter(|(code, _)| code == DOUBLE_USE)
+        .map(|(_, message)| message.as_str())
+        .collect();
+    (!found.is_empty()).then(|| {
+        format!(
+            "The preview of the rows finds: {} Give each pin only the functions the table lists for it.",
+            found.join(" ")
+        )
+    })
+}
+
+/// How one row fared in the vote.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Vote<'a> {
+    number: &'a str,
+    /// The directions as written, then as each sample gives them; a sample
+    /// that gave no row for the pin gives none.
+    written: &'a [String],
+    samples: Vec<Vec<String>>,
+    agree: bool,
+}
+
+/// What the vote cost and what it settled, for the bench: every sample's
+/// tokens and every row's agreement.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Tally<'a> {
+    rows: Vec<Vote<'a>>,
+    samples: &'a [Usage],
+    agreed: usize,
+    split: usize,
+}
+
+/// The vote's answers: a row is settled when every sample gives its
+/// functions the directions written; any other row stays unverified, for
+/// the person. Records each row and the vote's tally, then ends the pins.
+pub fn voted(
+    state: &mut State,
+    answers: &[String],
+    usage: Usage,
+    samples: &[Usage],
+) -> Vec<Request> {
+    // Each sample's directions by pin number; a sample whose answer does
+    // not read gives no rows.
+    let read: Vec<BTreeMap<String, Vec<String>>> = answers
+        .iter()
+        .map(|answer| {
+            codec::read::<Chunk>(answer.as_bytes(), limits::EVENT_BYTES)
+                .map(|chunk| {
+                    chunk
+                        .pins
+                        .iter()
+                        .map(|row| {
+                            let mut directions: Vec<String> = row
+                                .functions
+                                .iter()
+                                .map(|f| f.direction.trim().to_string())
+                                .collect();
+                            directions.sort();
+                            (row.number.text(), directions)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let asked = usize::try_from(state.vote_samples).unwrap_or(usize::MAX);
+    let doubt = core::mem::take(&mut state.doubt);
+    let mut rows = Vec::new();
+    let mut decisions = Vec::new();
+    for row in &doubt {
+        let mut written = row.directions.clone();
+        written.sort();
+        let given: Vec<Vec<String>> = read
+            .iter()
+            .map(|sample| sample.get(&row.number).cloned().unwrap_or_default())
+            .collect();
+        // Every sample asked answered, and each gives what was written.
+        let agree = read.len() == asked && given.iter().all(|g| *g == written);
+        let said = given
+            .iter()
+            .map(|g| {
+                if g.is_empty() {
+                    "nothing".into()
+                } else {
+                    g.join(", ")
+                }
+            })
+            .collect::<Vec<String>>()
+            .join(" / ");
+        let note = if agree {
+            format!(
+                "{} of {} samples give {}",
+                read.len(),
+                asked,
+                written.join(", ")
+            )
+        } else {
+            format!("written {}; the samples give {said}", written.join(", "))
+        };
+        let (_, typed) = type_check(state, row);
+        decisions.extend(direction_decisions(
+            state,
+            row,
+            if agree { "vote" } else { "model" },
+            agree,
+            vec![
+                verified("type-direction", false, &cut(typed)),
+                verified("vote", agree, &cut(note)),
+            ],
+        ));
+        if !agree {
+            state.split.push(row.clone());
+            state.said.push(said);
+        }
+        rows.push(Vote {
+            number: &row.number,
+            written: &row.directions,
+            samples: given,
+            agree,
+        });
+    }
+    let agreed = rows.iter().filter(|r| r.agree).count();
+    let split = rows.len() - agreed;
+    let tally = json(&Tally {
+        rows,
+        samples,
+        agreed,
+        split,
+    });
+    decisions.push(decision(
+        "pins/vote",
+        KIND_PINS,
+        cut(format!(
+            "Do {} samples agree on the {} pins the rules left open?",
+            asked,
+            doubt.len()
+        )),
+        Answer {
+            value: tally,
+            by: "vote".into(),
+            why: cut(format!("{agreed} agree, {split} split.")),
+            verified: Vec::new(),
+            confidence: if split == 0 {
+                Confidence::Medium
+            } else {
+                Confidence::Low
+            },
+            usage,
+            revision: 0,
+        },
+        if split == 0 {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    ));
+    let mut requests = records(decisions);
+    requests.extend(counted(state));
+    requests
+}
+
+/// The layout of the item that asks the person about the rows the vote
+/// split (`data/items/pins.json`).
+pub const PINS_LAYOUT: &str = "pins";
+
+/// A function of a split row as the pins item shows it.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct CheckRow<'a> {
+    /// The table's key: the pin's number, with the function's place
+    /// after the first (`6`, `6 (2)`).
+    pin: String,
+    /// The pin's number, which the pin map colours.
+    number: &'a str,
+    name: &'a str,
+    #[serde(rename = "type")]
+    code: &'a str,
+    function: &'a str,
+    /// What each sample of the vote gave the pin.
+    samples: String,
+    direction: &'a str,
+    state: &'static str,
+    detail: Evidence,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Check<'a> {
+    title: String,
+    summary: String,
+    /// The made part's component draft: the pin map draws its package.
+    package: String,
+    rows: Vec<CheckRow<'a>>,
+    /// The pin table's page, beside the table.
+    source: Evidence,
+}
+
+/// The pin table's page as evidence, quoting `quote`.
+fn page(state: &State, quote: &str) -> Evidence {
+    Evidence {
+        source: Source::Document,
+        reference: state.pages.document.clone(),
+        page: state.pages.pin_table,
+        location: "pin table".into(),
+        quote: quote.into(),
+    }
+}
+
+/// The pins item's data: each function of each split row, its direction
+/// as written and editable, what the samples gave, the pin map of the made
+/// part and the pin table's page.
+fn check_data(state: &State) -> String {
+    let mut rows = Vec::new();
+    for (row, said) in state.split.iter().zip(&state.said) {
+        for (n, function) in row.functions.iter().enumerate() {
+            rows.push(CheckRow {
+                pin: if n == 0 {
+                    row.number.clone()
+                } else {
+                    format!("{} ({})", row.number, n + 1)
+                },
+                number: &row.number,
+                name: &row.name,
+                code: &row.code,
+                function: &function.label,
+                samples: said.clone(),
+                direction: &function.direction,
+                state: "check",
+                detail: page(state, &row.name),
+            });
+        }
+    }
+    let first = state.split.first().map_or("", |row| row.name.as_str());
+    json(&Check {
+        title: cut(format!("Pins of {} to check", state.part)),
+        summary: cut(format!(
+            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as page {} gives it, then apply the pins to the made part.",
+            state.split.len(),
+            state.pages.pin_table
+        )),
+        package: format!("draft:{}", state.component_draft),
+        rows,
+        source: page(state, first),
+    })
+}
+
+/// A table cell the person changed, as the item answers it.
+#[derive(Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Cell {
+    row: String,
+    column: String,
+    value: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Answered {
+    #[serde(default)]
+    cells: Vec<Cell>,
+}
+
+/// The person's answer to the pins item: `apply` writes each split row
+/// again with the directions as the person left them, records them as the
+/// person's, and previews again before the pins are applied; any other
+/// action leaves the pins read and not applied.
+pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    if action != "apply" {
+        state.split.clear();
+        state.said.clear();
+        return finish(state, "read", "the person left them unapplied.");
+    }
+    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let mut split = core::mem::take(&mut state.split);
+    state.said.clear();
+    for cell in answer.cells.iter().filter(|c| c.column == "direction") {
+        let value = cell.value.trim();
+        if !DIRECTIONS.contains(&value) {
+            continue;
+        }
+        // `6` is the first function of pin 6, `6 (2)` its second.
+        let (number, place) = match cell.row.split_once(" (") {
+            Some((number, rest)) => (
+                number,
+                rest.trim_end_matches(')').parse::<usize>().unwrap_or(1),
+            ),
+            None => (cell.row.as_str(), 1),
+        };
+        if let Some(function) = split
+            .iter_mut()
+            .find(|row| row.number == number)
+            .and_then(|row| row.functions.get_mut(place.saturating_sub(1)))
+        {
+            function.direction = value.into();
+        }
+    }
+    let mut decisions = Vec::new();
+    for row in &mut split {
+        row.directions = row.functions.iter().map(|f| f.direction.clone()).collect();
+        row.labels = row.functions.iter().map(|f| f.label.clone()).collect();
+        for mut made in direction_decisions(
+            state,
+            row,
+            "person",
+            true,
+            vec![verified("person", true, "")],
+        ) {
+            if let Some(answer) = made.answer.as_mut() {
+                answer.why = cut(format!(
+                    "Set by the person from page {} of {}.",
+                    state.pages.pin_table, state.pages.document
+                ));
+            }
+            decisions.push(made);
+        }
+    }
+    state.pin_edit = fix_params(state, &split);
+    let mut requests = records(decisions);
+    requests.extend(crate::ask(state, "pin-fix", Phase::PinFix));
+    requests
+}
+
+/// `assist.pinout_edit` writing `rows` again into the working document.
+fn fix_params(state: &State, rows: &[Seen]) -> String {
+    let pins = rows
+        .iter()
+        .map(|row| {
+            let functions: Vec<EditFunction<'_>> = row
+                .functions
+                .iter()
+                .map(|f| {
+                    let (signal, drive) = signal_and_drive(&f.direction);
+                    EditFunction {
+                        label: &f.label,
+                        direction: &f.direction,
+                        signal,
+                        drive,
+                        peripheral: &f.peripheral,
+                        role: &f.role,
+                        mux: &f.mux,
+                    }
+                })
+                .collect();
+            EditPin {
+                row: row_key(&row.number),
+                number: BTreeMap::from([(state.code.as_str(), row.number.clone())]),
+                name: &row.name,
+                class: if functions.is_empty() {
+                    "device_nc"
+                } else {
+                    "electrical"
+                },
+                functions,
+                source: span(state),
+            }
+        })
+        .collect();
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fix<'a> {
+        handle: &'a str,
+        pins: Vec<EditPin<'a>>,
+    }
+    json(&Fix {
+        handle: &state.pin_doc,
+        pins,
+    })
+}
+
+/// The person's answer on a row too large to read: the pins stay unread,
+/// with why.
+pub fn large_answered(state: &mut State) -> Vec<Request> {
+    let why = state.note.clone();
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    requests.extend(finish(state, "unread", &why));
+    requests
+}
+
+/// What a pin-table request reads: the pin table's page, and the function
+/// table's when the pages name one.
+fn pin_context(state: &State) -> Vec<String> {
+    let mut context = vec![state.pin_text.clone()];
+    context.extend(state.fn_texts.iter().filter(|t| !t.is_empty()).cloned());
+    context
+}
+
+/// One function table's text read: each function type of the chunk found
+/// on it is marked; the next table is read, and once all are, a type found
+/// on none goes back to the model.
+pub fn fcited(state: &mut State, text: &str) -> Vec<Request> {
+    let typed: Vec<(String, String)> = state
+        .chunk_rows
+        .iter()
+        .flat_map(|row| row.labels.iter().cloned().zip(row.codes.iter().cloned()))
+        .filter(|(_, code)| !code.is_empty())
+        .collect();
+    if state.fn_found.len() != typed.len() {
+        state.fn_found = vec![false; typed.len()];
+    }
+    for (found, (_, code)) in state.fn_found.iter_mut().zip(&typed) {
+        if crate::written(text, code) {
+            *found = true;
+        }
+    }
+    state.fn_cited += 1;
+    let at = |state: &State| usize::try_from(state.fn_cited).unwrap_or(usize::MAX);
+    while at(state) < state.fn_texts.len() && state.fn_texts[at(state)].is_empty() {
+        state.fn_cited += 1;
+    }
+    if at(state) < state.fn_texts.len() {
+        return ask(state, "pin-fcite", Phase::PinCite);
+    }
+    let missing: Vec<String> = typed
+        .iter()
+        .zip(&state.fn_found)
+        .filter(|(_, found)| !**found)
+        .map(|((label, code), _)| format!("{label}'s type {code}"))
+        .collect();
+    state.fn_found.clear();
+    if missing.is_empty() {
+        return cited(state);
+    }
+    let tables: Vec<String> = state
+        .pages
+        .function_tables
+        .iter()
+        .map(|t| format!("page {} of {}", t.page, t.document))
+        .collect();
+    refused(
+        state,
+        cut(format!(
+            "Not printed on the function tables ({}) as given: {}. Give each function's type exactly as its table prints it.",
+            tables.join(", "),
+            missing.join(", ")
+        )),
+    )
+}
+
+/// The chunk's rows are as their pages print them: each recorded, the
+/// ones the rules leave open kept for the vote, and the chunk written.
+pub fn cited(state: &mut State) -> Vec<Request> {
+    let decisions = row_decisions(state);
+    for row in state.chunk_rows.clone() {
+        if !type_check(state, &row).0 {
+            state.doubt.push(row);
+        }
+    }
+    let mut requests = records(decisions);
+    // Each pin's functions, which its default is chosen among (P3).
+    crate::modes::keep(state);
+    crate::devmodes::keep(state);
+    state.chunk_rows.clear();
+    requests.extend(ask(state, "pin-edit", Phase::PinEdit));
+    requests
+}
+
+/// A signal that goes both ways given as two functions, one input and one
+/// output (`GPIO5` and `GPIO5 (output)`), where its printed type reads both
+/// ways: it is one bidirectional function. Its words, when so.
+fn split_function(state: &State, row: &Row) -> Option<String> {
+    let base = |label: &str| -> String {
+        label
+            .split(|c: char| c == '(' || c.is_whitespace())
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    for (n, function) in row.functions.iter().enumerate() {
+        let name = base(&function.label);
+        let pair: Vec<&Function> = row
+            .functions
+            .iter()
+            .skip(n)
+            .filter(|f| base(&f.label) == name)
+            .collect();
+        let has = |d: &str| pair.iter().any(|f| f.direction.trim() == d);
+        if pair.len() < 2 || !has("input") || !has("output") {
+            continue;
+        }
+        let code = pair
+            .iter()
+            .map(|f| f.code.trim())
+            .find(|c| !c.is_empty())
+            .unwrap_or(row.code.trim());
+        if state.fn_map.get(code).is_some_and(|allowed| {
+            !allowed.is_empty() && allowed.iter().all(|a| a == "bidirectional")
+        }) {
+            return Some(format!(
+                "{name} is printed {code}: give it as one bidirectional function, not separate input and output."
+            ));
+        }
+    }
+    None
+}

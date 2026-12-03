@@ -30,6 +30,7 @@ use crate::{Error, Result};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sparksmith_core::functions::MAX_FUNCTIONS;
 use sparksmith_core::library::pinout::{
     MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS, PinoutAccept,
     PinoutTarget,
@@ -190,6 +191,56 @@ pub struct PinoutEditParams {
     /// Rule labels to remove.
     #[serde(default)]
     pub remove_rules: Vec<Value>,
+    /// Take functions out of rows already in the document, after the pins
+    /// above: what an earlier edit added and a later answer no longer
+    /// names. A row that is not there, a label it does not have, or the
+    /// row's default refuses the whole edit.
+    #[serde(default)]
+    pub remove_functions: Vec<FunctionRef>,
+    /// Add a function to rows already in the document, after the removals
+    /// above: a pin tied off in one mode takes the tied state as a second
+    /// function. A row that is not there, a label the row has already, or
+    /// a row at its most functions refuses the whole edit.
+    #[serde(default)]
+    pub functions: Vec<FunctionPatch>,
+    /// Set (or, without `default`, clear) the default function of rows
+    /// already in the document, after the pins and functions above. A row
+    /// that is not there, or a default that is not one of that row's
+    /// function labels, refuses the whole edit.
+    #[serde(default)]
+    pub defaults: Vec<DefaultPatch>,
+}
+
+/// One row's default function, by its label.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultPatch {
+    /// The row's key.
+    pub row: String,
+    /// One of the row's function labels; left out, the row has no default.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// One function added to a row, by the row's key.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionPatch {
+    /// The row's key.
+    pub row: String,
+    /// The function as a row lists it, with a text `label` the row does
+    /// not have yet.
+    pub function: Map<String, Value>,
+}
+
+/// One function of a row, by the row's key and the function's label.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FunctionRef {
+    /// The row's key.
+    pub row: String,
+    /// The function's label.
+    pub label: String,
 }
 
 /// `assist.pinout_preview`.
@@ -380,6 +431,48 @@ impl Session {
         }
     }
 
+    /// Every page's text of an attached document (`asked`, or the one
+    /// attached), by page number, with its title: what a verifier reads.
+    pub(super) fn document_pages(
+        &mut self,
+        asked: Option<&str>,
+    ) -> Result<(String, Vec<(u32, String)>)> {
+        let title = self.document_title(bounded(asked)?)?;
+        let documents =
+            self.assist.documents.as_mut().ok_or_else(|| {
+                refused("assist.no_documents", "no documents are attached".into())
+            })?;
+        let text = documents
+            .text(&title, &[])
+            .map_err(|why| refused("assist.document", why))?;
+        let mut pages: Vec<(u32, String)> = Vec::new();
+        for line in text.lines() {
+            let marked = line
+                .strip_prefix("=== page ")
+                .and_then(|rest| rest.strip_suffix(" ==="))
+                .and_then(|n| n.trim().parse::<u32>().ok());
+            match (marked, pages.last_mut()) {
+                (Some(n), _) => pages.push((n, String::new())),
+                (None, Some((_, page))) => {
+                    page.push_str(line);
+                    page.push('\n');
+                }
+                (None, None) => {}
+            }
+        }
+        Ok((title, pages))
+    }
+
+    /// `assist.review_report`: the run's report from its ledger alone.
+    pub(super) fn review_report(params: &crate::review::ReviewReportParams) -> Result<Value> {
+        crate::review::report_from_ledger(params)
+            .and_then(|report| {
+                serde_json::to_value(crate::review::ReviewReportReply { report })
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|why| refused("assist.review_report", why))
+    }
+
     pub(super) fn document_text(&mut self, params: DocumentTextParams) -> Result<Value> {
         let title = self.document_title(bounded(params.document.as_deref())?)?;
         let pages = match params.pages.as_deref() {
@@ -484,6 +577,17 @@ impl Session {
         // Working documents live for the whole session and are never removed.
         // The capacity check above bounds both this addition and the handle.
         Ok(format!("{HANDLE_PREFIX}{}", self.assist.working.len() + 1))
+    }
+
+    /// The working pinout document `handle` names, or the only one open.
+    pub(super) fn working_document(&self, handle: Option<&str>) -> Result<Map<String, Value>> {
+        let handle = self.working_handle(handle, false, false)?;
+        Ok(self
+            .assist
+            .working
+            .get(&handle)
+            .map(|w| w.pinout.clone())
+            .unwrap_or_default())
     }
 
     fn open_handles(&self) -> String {
@@ -775,8 +879,164 @@ fn edit(
         "rules removed",
         remove(doc, "rules", "label", &params.remove_rules),
     );
+    changes.insert(
+        "functions removed",
+        remove_functions(doc, &params.remove_functions)?,
+    );
+    changes.insert("functions added", add_functions(doc, params.functions)?);
+    changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
+}
+
+/// Take each function out of its row: the row must be in the document,
+/// have the label, and not have it as its default. How many were taken.
+fn remove_functions(
+    doc: &mut Map<String, Value>,
+    taken: &[FunctionRef],
+) -> std::result::Result<usize, String> {
+    if taken.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} functions a call"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match taken.first() {
+            Some(one) => Err(format!("no row {} in the document", one.row)),
+            None => Ok(0),
+        };
+    };
+    for one in taken {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(one.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", one.row));
+        };
+        if row.get("default").and_then(Value::as_str) == Some(one.label.as_str()) {
+            return Err(format!(
+                "{} is the default of row {}; set another default first",
+                one.label, one.row
+            ));
+        }
+        let Some(Value::Array(functions)) = row.get_mut("functions") else {
+            return Err(format!("row {} has no function {}", one.row, one.label));
+        };
+        let before = functions.len();
+        functions.retain(|f| f["label"].as_str() != Some(one.label.as_str()));
+        if functions.len() == before {
+            return Err(format!("row {} has no function {}", one.row, one.label));
+        }
+    }
+    Ok(taken.len())
+}
+
+/// Add each patch's function to its row: the row must be in the document,
+/// the label new to it, and the row below [`MAX_FUNCTIONS`], the bound the
+/// document's validation holds every row to. How many were added.
+fn add_functions(
+    doc: &mut Map<String, Value>,
+    patches: Vec<FunctionPatch>,
+) -> std::result::Result<usize, String> {
+    if patches.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} functions a call"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match patches.first() {
+            Some(patch) => Err(format!("no row {} in the document", patch.row)),
+            None => Ok(0),
+        };
+    };
+    let mut added = 0;
+    for patch in patches {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(patch.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", patch.row));
+        };
+        let Some(label) = patch.function.get("label").and_then(Value::as_str) else {
+            return Err(format!(
+                "the function added to row {} needs a text label",
+                patch.row
+            ));
+        };
+        let functions = row
+            .entry("functions")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let Value::Array(functions) = functions else {
+            return Err(format!("the functions of row {} are not a list", patch.row));
+        };
+        if functions.iter().any(|f| f["label"].as_str() == Some(label)) {
+            return Err(format!(
+                "row {} has the function {label} already",
+                patch.row
+            ));
+        }
+        if functions.len() >= MAX_FUNCTIONS {
+            return Err(format!(
+                "row {} lists {MAX_FUNCTIONS} functions, the most a row may list",
+                patch.row
+            ));
+        }
+        functions.push(Value::Object(patch.function));
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// Set each patch's default on its row: the row must be in the document
+/// and the default one of its function labels (exactly, as the preview
+/// matches it). How many rows changed.
+fn set_defaults(
+    doc: &mut Map<String, Value>,
+    patches: &[DefaultPatch],
+) -> std::result::Result<usize, String> {
+    if patches.len() > MAX_PINOUT_PINS {
+        return Err(format!("at most {MAX_PINOUT_PINS} defaults"));
+    }
+    let Some(Value::Array(pins)) = doc.get_mut("pins") else {
+        return match patches.first() {
+            Some(patch) => Err(format!("no row {} in the document", patch.row)),
+            None => Ok(0),
+        };
+    };
+    let mut changed = 0;
+    for patch in patches {
+        let Some(Value::Object(row)) = pins
+            .iter_mut()
+            .find(|p| p["row"].as_str() == Some(patch.row.as_str()))
+        else {
+            return Err(format!("no row {} in the document", patch.row));
+        };
+        let before = row.get("default").cloned();
+        match &patch.default {
+            Some(label) => {
+                let labels: Vec<&str> = row
+                    .get("functions")
+                    .and_then(Value::as_array)
+                    .map(|fs| fs.iter().filter_map(|f| f["label"].as_str()).collect())
+                    .unwrap_or_default();
+                if !labels.contains(&label.as_str()) {
+                    return Err(format!(
+                        "{label} is not a function of row {}; its functions are {}",
+                        patch.row,
+                        if labels.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            labels.join(", ")
+                        }
+                    ));
+                }
+                row.insert("default".into(), Value::String(label.clone()));
+            }
+            None => {
+                row.remove("default");
+            }
+        }
+        if row.get("default") != before.as_ref() {
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Upsert `items` into the array `key` of `doc`, matching on `field`.

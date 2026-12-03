@@ -41,7 +41,8 @@ fn frame_of(
     height: f32,
 ) -> (Vec<String>, Option<Operation>) {
     let mut sent = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, height))),
             events,
@@ -49,7 +50,6 @@ fn frame_of(
         },
         |ui| sent = gallery.show(ui.ctx(), engine),
     );
-    output.textures_delta.clear();
     fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
@@ -73,7 +73,8 @@ fn painted(
     width: f32,
     height: f32,
 ) -> (Vec<(String, bool)>, bool) {
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
             ..Default::default()
@@ -82,7 +83,6 @@ fn painted(
             gallery.show(ui.ctx(), engine);
         },
     );
-    output.textures_delta.clear();
     fn walk(shape: &egui::Shape, texts: &mut Vec<(String, bool)>, fill: &mut bool) {
         match shape {
             egui::Shape::Text(text) => {
@@ -613,4 +613,15 @@ fn a_package_edit_during_generation_requires_a_fresh_replacement() -> TestResult
     engine.undo()?;
     assert_eq!(engine.document(), &edited);
     Ok(())
+}
+
+/// Red when a part without pads is said to have a footprint like any other.
+#[test]
+fn a_made_kelvin_tie_says_it_has_no_pads() {
+    let said = made_text("Kelvin tie", false, true);
+    assert!(
+        said.contains("no pads of its own") && said.contains("anchor"),
+        "{said}"
+    );
+    assert!(!made_text("R 0603", false, false).contains("anchor"));
 }

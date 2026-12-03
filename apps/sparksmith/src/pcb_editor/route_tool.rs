@@ -378,7 +378,7 @@ impl PcbEditor {
         {
             return Some((net, pad.center(), self.layer));
         }
-        if let Some(via) = self.pick_via(project, at) {
+        if let Some(via) = self.pick_via(project, at, 0.0) {
             return Some((via.net, via.position, self.layer));
         }
         let reach = f64::from(8.0 / scale);
@@ -886,6 +886,21 @@ impl PcbEditor {
             }
             return None;
         }
+        // A pad of the routed net with no copper on the routing layer (a top
+        // pad clicked while routing on Inner 1) ends the route on it through
+        // a via at the head, as the layer's key and a click on the pad do;
+        // a via the step cannot place keeps the route on its layer and says
+        // why. It was a corner under the pad before, silently (run 5, A15).
+        if self.pending_via.is_none()
+            && self.route_pad(project, at, scale).is_none()
+            && let Some((_, layer)) = self.route_pad_elsewhere(at, scale)
+        {
+            self.change_layer_to(layer, None);
+            if let Some(why) = self.refuse_layer_change(project) {
+                self.route.refused = Some(why);
+                return None;
+            }
+        }
         let snapped = self
             .route_pad(project, at, scale)
             .map(|p| (p.center(), p.net));
@@ -1233,14 +1248,13 @@ mod tests {
         ));
         let ctx = egui::Context::default();
         let mut scale = 0.0;
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
             let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
             let view =
                 super::super::board_view(rect, project.board_size, 1.0, egui::Vec2::ZERO, false);
             scale = view.view.scale;
             editor.paint_route_preview(ui.painter(), view, project, [10.0, 5.0]);
         });
-        output.textures_delta.clear();
         let t = sparksmith_ui::theme::Tokens::get();
         let added: Vec<&egui::epaint::PathShape> = output
             .shapes
@@ -1316,7 +1330,7 @@ mod tests {
                 Rc::new(Planned::Single(Box::new(plan(layer)))),
             ));
             let ctx = egui::Context::default();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let output = crate::test_frame::run(&ctx, egui::RawInput::default(), |ui| {
                 let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
                 let view = super::super::board_view(
                     rect,
@@ -1327,7 +1341,6 @@ mod tests {
                 );
                 editor.paint_route_preview(ui.painter(), view, project, [10.0, 5.0]);
             });
-            output.textures_delta.clear();
             output
                 .shapes
                 .iter()

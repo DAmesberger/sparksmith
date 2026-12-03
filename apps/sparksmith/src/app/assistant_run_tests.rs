@@ -9,7 +9,7 @@
 //! undoes the whole run as one step. Stop mid-run leaves the document as it
 //! was; Just chat goes on as chat; the start page's Create from datasheet…
 //! opens the chat on the card. At 1024×640 and 1920×1080.
-use super::super::ax_harness::{Ax, Fallible, PATIENCE};
+use super::super::ax_harness::{Ax, Fallible};
 use crate::assistant::State;
 use crate::assistant::worker::ChatModel;
 use crate::shell::Workspace;
@@ -23,8 +23,8 @@ use sparksmith_assist::usage::Usage;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-const SMALL: egui::Vec2 = egui::vec2(1024.0, 640.0);
-const LARGE: egui::Vec2 = egui::vec2(1920.0, 1080.0);
+pub(super) const SMALL: egui::Vec2 = egui::vec2(1024.0, 640.0);
+pub(super) const LARGE: egui::Vec2 = egui::vec2(1920.0, 1080.0);
 
 /// A model answering from a script shared with the test.
 struct Script(Arc<Mutex<VecDeque<ModelReply>>>);
@@ -63,7 +63,7 @@ fn reply(content: Vec<Part>, stop: StopReason) -> ModelReply {
 }
 
 /// The model's answer to a judgement step.
-fn answer(step: &str, result: Value) -> ModelReply {
+pub(super) fn answer(step: &str, result: Value) -> ModelReply {
     reply(
         vec![Part::ToolCall {
             id: format!("answer-{step}"),
@@ -76,7 +76,7 @@ fn answer(step: &str, result: Value) -> ModelReply {
     )
 }
 
-fn text(text: &str) -> ModelReply {
+pub(super) fn text(text: &str) -> ModelReply {
     reply(vec![Part::text(text)], StopReason::EndTurn)
 }
 
@@ -91,7 +91,7 @@ fn script(after: Vec<ModelReply>) -> Vec<ModelReply> {
 
 /// The demo project on the Component workspace at `window`, its chat on
 /// `replies`.
-fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
+pub(super) fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
     let mut ax = Ax::new(Workspace::Part)?;
     ax.window = window;
     let script = Arc::new(Mutex::new(VecDeque::from(replies)));
@@ -118,23 +118,11 @@ impl egui::DroppedFile for Dropped {
     }
 }
 
-/// Frames until `done`, for up to [`PATIENCE`] of real time (a run's steps
-/// take real work: the PDF read, the generator); the error shows the chat.
-fn wait(ax: &mut Ax, what: &str, mut done: impl FnMut(&Ax) -> bool) -> Fallible {
-    let deadline = std::time::Instant::now() + PATIENCE;
-    while std::time::Instant::now() < deadline {
-        ax.frame(vec![]);
-        if done(ax) {
-            return Ok(());
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    Err(format!(
-        "{what} did not happen; the chat is {:?}:\n{}",
-        ax.app.assistant.conversation.state,
-        ax.dump()
-    )
-    .into())
+/// Frames until `done` ([`Ax::until`]: the condition, not a time); the
+/// error shows the chat.
+pub(super) fn wait(ax: &mut Ax, what: &str, done: impl FnMut(&Ax) -> bool) -> Fallible {
+    ax.until(what, done)
+        .map_err(|why| format!("{why}:\n{}", ax.dump()).into())
 }
 
 /// Drop EXR-22's datasheet on the window; the workflow's compact card
@@ -463,5 +451,45 @@ fn a_typed_path_becomes_a_chip() -> Fallible {
     ax.button("Remove exr22.pdf")?;
     assert!(ax.app.assistant.files.is_empty());
     assert_eq!(ax.app.assistant.composer, "read please");
+    Ok(())
+}
+
+/// Esc in the card's open file list closes the list and nothing else; Esc
+/// again dismisses the card (Just chat), and the keyboard goes back to the
+/// composer, so the next keys are the person's message, not the canvas's
+/// shortcuts.
+#[test]
+fn esc_closes_the_cards_open_list_only_and_a_dismissed_card_hands_the_keyboard_to_the_composer()
+-> Fallible {
+    let mut ax = app(LARGE, Vec::new())?;
+    drop_datasheet(&mut ax)?;
+    let files = ax.find_prefix(Role::Button, "exr22.pdf · 2 pages")?.name;
+    ax.click(Role::Button, &files)?;
+    ax.settle();
+    assert!(egui::Popup::is_any_open(&ax.ctx), "the file list is open");
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!egui::Popup::is_any_open(&ax.ctx), "Esc closed the list");
+    assert!(
+        ax.has(Role::Button, "Accept and continue"),
+        "and only the list: {}",
+        ax.dump()
+    );
+    ax.key(egui::Key::Escape);
+    ax.settle();
+    assert!(!ax.has(Role::Button, "Accept and continue"), "dismissed");
+    assert_eq!(
+        ax.ctx.memory(|m| m.focused()),
+        Some(crate::assistant::Assistant::composer_id())
+    );
+    let revision = ax.app.engine.revision();
+    ax.type_text("so");
+    ax.settle();
+    assert_eq!(ax.app.assistant.composer, "so");
+    assert_eq!(
+        ax.app.engine.revision(),
+        revision,
+        "nothing reached the canvas"
+    );
     Ok(())
 }

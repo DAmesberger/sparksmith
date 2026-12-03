@@ -10,8 +10,8 @@ use crate::library::{Outline, Segment};
 use crate::model::board::{BoardFeatureId, BoardSketch, CutoutKind, SolvedBoard, SolvedCutout};
 use crate::model::{BoardShape, CopperLayer, Project, Track, Via, ViaSpan};
 use crate::rules::{
-    CopperObject, NetClassSpec, ProjectRules, RuleKey, RuleProfile, RuleValue, RulesCommand,
-    fixtures,
+    CopperObject, NetClassSpec, ProfileImpact, ProjectRules, RuleKey, RuleProfile, RuleValue,
+    RulesCommand, fixtures,
 };
 use crate::tests::support::nm;
 use crate::{Engine, Operation, Outcome, Query, QueryResult};
@@ -428,7 +428,7 @@ fn a_legend_over_a_cutout_is_reported_as_one() -> Result<()> {
     let graphic = crate::instances::text::target(&project, instance, None)?;
     let (at, name) = layout::placed_graphics(&project)
         .into_iter()
-        .filter(|g| g.instance == instance && g.graphic == graphic)
+        .filter(|g| g.instance() == Some(instance) && g.graphic() == Some(graphic))
         .find_map(|g| match g.item {
             PlacedItem::Text(t) => Some((t.at, t.text)),
             PlacedItem::Shape { .. } => None,
@@ -463,9 +463,11 @@ fn a_legend_line_past_the_board_edge_is_not_reported() -> Result<()> {
         .into_iter()
         .filter(|g| matches!(g.layer, BoardDrawing::Silkscreen(_)))
         .find_map(|g| match &g.item {
-            PlacedItem::Shape { shape, .. } => {
-                shape.flatten(0.01).first().map(|p| (g.instance, p[0]))
-            }
+            PlacedItem::Shape { shape, .. } => shape
+                .flatten(0.01)
+                .first()
+                .zip(g.instance())
+                .map(|(p, i)| (i, p[0])),
             PlacedItem::Text(_) => None,
         })
         .ok_or_else(|| Error::NotFound("a legend line".into()))?;
@@ -477,7 +479,7 @@ fn a_legend_line_past_the_board_edge_is_not_reported() -> Result<()> {
     }
     let crosses = layout::placed_graphics(&project)
         .into_iter()
-        .filter(|g| g.instance == instance)
+        .filter(|g| g.instance() == Some(instance))
         .any(|g| match &g.item {
             PlacedItem::Shape { shape, .. } => shape.flatten(0.01).iter().any(|p| p[0] < 0.0),
             PlacedItem::Text(_) => false,
@@ -992,7 +994,8 @@ fn the_default_rules_keep_every_former_verdict() -> Result<()> {
 #[test]
 fn shrinking_the_board_names_the_copper_left_outside() -> Result<()> {
     let mut project = Engine::showcase()?.project().clone();
-    crate::layout::copper_fits(&project, project.board_size)?;
+    let none = Default::default();
+    crate::layout::copper_fits(&project, project.board_size, &none)?;
     let net = project
         .nets
         .first()
@@ -1006,7 +1009,7 @@ fn shrinking_the_board_names_the_copper_left_outside() -> Result<()> {
     .into();
     project.vias = vec![via(4, net, [30.0, 20.0], 0.3, 0.6)].into();
     let name = project.net_name(net).to_owned();
-    let error = crate::layout::copper_fits(&project, [25.0, 64.0])
+    let error = crate::layout::copper_fits(&project, [25.0, 64.0], &none)
         .err()
         .ok_or_else(|| Error::NotFound("a refusal".into()))?
         .to_string();
@@ -1016,7 +1019,10 @@ fn shrinking_the_board_names_the_copper_left_outside() -> Result<()> {
         )),
         "{error}"
     );
-    crate::layout::copper_fits(&project, [31.0, 64.0])?;
+    crate::layout::copper_fits(&project, [31.0, 64.0], &none)?;
+    // Copper that was off the board before does not stand in the way.
+    let outside = [2, 4].into();
+    crate::layout::copper_fits(&project, [30.5, 64.0], &outside)?;
     Ok(())
 }
 
@@ -1190,5 +1196,62 @@ fn a_dangling_track_end_warns_and_a_connected_one_does_not() -> Result<()> {
         .ok_or_else(|| Error::NotFound("preflight item".into()))?;
     assert_eq!(item.severity, crate::issues::Severity::Warning);
     assert!(!item.blocks());
+    Ok(())
+}
+
+/// A switch that keeps an issue but holds it to a farther limit names it
+/// as worse, with the limit before and after; one that leaves it as it
+/// was names nothing.
+#[test]
+fn a_profile_switch_names_an_issue_it_makes_worse() -> Result<()> {
+    let mut engine = Engine::demo()?;
+    let net = engine.project().nets.first().map(|n| n.id).unwrap_or(0);
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::Route {
+            request: RouteRequest {
+                net,
+                start: [20.0, 0.5],
+                end: [30.0, 0.5],
+                width: 0.3,
+                layer: CopperLayer::Top,
+            },
+        }),
+    )?;
+    let edge = |name: &str, mm: f64| {
+        profile(name, |r| {
+            for o in CopperObject::ALL {
+                r.copper.clearance.set(o, CopperObject::BoardEdge, mm);
+            }
+        })
+    };
+    engine.apply(
+        engine.revision(),
+        Operation::Rules(RulesCommand::set_profile(edge("Edge Four", 0.4)?, false)),
+    )?;
+    assert_eq!(found(engine.project(), "board.edge_clearance").len(), 1);
+    let preview = |engine: &Engine, profile: RuleProfile| -> Result<ProfileImpact> {
+        match engine.query(Query::PreviewProfile {
+            profile: crate::rules::ProfileChoice::Profile(Box::new(profile)),
+            options: Default::default(),
+            keep_overrides: false,
+        })? {
+            QueryResult::ProfileImpact(impact) => Ok(*impact),
+            _ => Err(Error::Invalid("no impact".into())),
+        }
+    };
+    let worse = preview(&engine, edge("Edge Five", 0.5)?)?;
+    assert!(worse.new_issues.is_empty(), "{worse:#?}");
+    let [line] = worse.worse_issues.as_slice() else {
+        return Err(Error::Invalid(format!("{worse:#?}")));
+    };
+    assert!(
+        line.contains("is 0.35 mm from the board edge")
+            && line.ends_with("(0.35 mm, needs at least 0.4 mm → at least 0.5 mm)"),
+        "{line}"
+    );
+    // The same limit under another name: nothing worse.
+    let same = preview(&engine, edge("Edge Four Again", 0.4)?)?;
+    assert!(same.worse_issues.is_empty(), "{same:#?}");
     Ok(())
 }

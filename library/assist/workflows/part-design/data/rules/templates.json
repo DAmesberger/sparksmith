@@ -1,0 +1,29 @@
+{
+  "format": 1,
+  "templates": {
+    "strapping": {
+      "pins": 1, "functions": 1, "trigger": true, "verdict": "warn",
+      "script": "let f = function(\"{pin1}\"); if f != \"\" && f != \"{function1}\" { warn(\"{message}\", [\"{pin1}\"]) } else { ok() }"
+    },
+    "debug": {
+      "pins": 1, "functions": 1, "trigger": true, "verdict": "warn",
+      "script": "if !active(\"{pin1}\", \"{function1}\") { warn(\"{message}\", [\"{pin1}\"]) } else { ok() }"
+    },
+    "usb": {
+      "pins": 2, "functions": 2, "trigger": true, "verdict": "warn",
+      "script": "if !(active(\"{pin1}\", \"{function1}\") && active(\"{pin2}\", \"{function2}\")) { warn(\"{message}\", [\"{pin1}\", \"{pin2}\"]) } else { ok() }"
+    },
+    "reserved": {
+      "pins": 1, "functions": 1, "trigger": true, "verdict": "forbid",
+      "script": "let f = function(\"{pin1}\"); if f != \"\" && f != \"{function1}\" { forbid(\"{message}\", [\"{pin1}\"]) } else { ok() }"
+    },
+    "exclusion": {
+      "pins": 2, "functions": 2, "trigger": false, "verdict": "forbid",
+      "script": "if active(\"{pin1}\", \"{function1}\") && active(\"{pin2}\", \"{function2}\") { forbid(\"{message}\", [\"{pin1}\", \"{pin2}\"]) } else { ok() }"
+    },
+    "requirement": {
+      "pins": 2, "functions": 2, "trigger": false, "verdict": "require",
+      "script": "if active(\"{pin1}\", \"{function1}\") && !active(\"{pin2}\", \"{function2}\") { require(\"{message}\", [\"{pin1}\", \"{pin2}\"]) } else { ok() }"
+    }
+  }
+}

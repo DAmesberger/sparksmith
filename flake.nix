@@ -31,6 +31,10 @@
           )
         );
 
+      # rustup has no MSVC C compiler outside Windows; the GNU target compiles the same
+      # `cfg(windows)` code.
+      windowsTarget = "x86_64-pc-windows-gnu";
+
       # Linux only (adapted from Solidcraft's flake): winit dlopens Wayland/X11, wgpu
       # loads EGL/Vulkan and rfd reaches the desktop portal through libdbus. macOS
       # uses AppKit and Metal and needs none of these.
@@ -62,6 +66,9 @@
             (pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml)
             pkgs.git
             pkgs.sccache
+            # A tool, not a dependency: the dev board's authoring and rebase
+            # scripts (examples/esp32-s31-devboard/regenerate.sh --rebase).
+            pkgs.python3
           ]
           ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.pkg-config ];
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
@@ -74,17 +81,48 @@
             # sccache shares compiled crates across worktrees and target directories.
             # Set RUSTC_WRAPPER to an empty string to build without it.
             export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+            # Our own sccache server and cache: sccache's default port (4226) is
+            # anybody's, and a server another project started there would take our
+            # compilations into its cache and ignore our base directories.
+            export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
             export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
             # Paths under these directories are made relative before hashing, so the same
             # crate compiled in another worktree or target directory is a cache hit. The
             # sccache server reads them when it starts: after adding a worktree, run
-            # `sccache --stop-server` once so the next build picks the new list up.
+            # `sccache --stop-server` once in this shell (it stops the server on our
+            # port only) so the next build picks the new list up.
             if [ -z "''${SCCACHE_BASEDIRS:-}" ]; then
               dirs=$(git worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p' | tr '\n' ':')
               case "$CARGO_TARGET_DIR" in /*) dirs="$dirs$CARGO_TARGET_DIR:" ;; esac
               export SCCACHE_BASEDIRS="''${dirs%:}"
             fi
             echo "sparksmith: $(rustc --version); run cargo xtask ci"
+          '';
+        };
+        # `cargo xtask windows-check`: the same toolchain with the Windows target, and a
+        # MinGW C compiler for the C that some dependencies' build scripts compile.
+        windows = pkgs.mkShell {
+          name = "sparksmith-windows";
+          packages = [
+            ((pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+              targets = [ windowsTarget ];
+            })
+            pkgs.git
+            pkgs.sccache
+          ];
+          depsBuildBuild = [ pkgs.pkgsCross.mingwW64.stdenv.cc ];
+          CC_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-gcc";
+          CXX_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-g++";
+          AR_x86_64_pc_windows_gnu = "x86_64-w64-mingw32-ar";
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "x86_64-w64-mingw32-gcc";
+          shellHook = ''
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-target/nix-windows}"
+            export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+            export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
+            export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            echo "sparksmith: $(rustc --version) for ${windowsTarget}; run cargo xtask windows-check"
           '';
         };
       });

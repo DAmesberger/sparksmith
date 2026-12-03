@@ -294,7 +294,8 @@ impl Harness {
     ) -> (R, Vec<(String, Rect)>) {
         self.time += 0.05;
         let mut result = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 900.0))),
                 time: Some(self.time),
@@ -303,7 +304,6 @@ impl Harness {
             },
             |ui| result = Some(add(ui)),
         );
-        output.textures_delta.clear();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {
                 egui::Shape::Text(t) => out.push((
@@ -930,7 +930,8 @@ fn the_card_never_paints_over_itself_in_a_small_column() -> Fallible<()> {
         let column = Rect::from_min_size(pos2(100.0, 40.0), vec2(220.0, height as f32));
         let mut shown = Vec::new();
         for _ in 0..3 {
-            let mut output = h.ctx.run_ui(
+            let output = crate::test_frame::run(
+                &h.ctx,
                 RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(420.0, 900.0))),
                     ..Default::default()
@@ -941,7 +942,6 @@ fn the_card_never_paints_over_itself_in_a_small_column() -> Fallible<()> {
                     surface.card(&mut child, &engine, Workspace::Pcb, &[]);
                 },
             );
-            output.textures_delta.clear();
             shown = output
                 .shapes
                 .iter()
@@ -1374,4 +1374,17 @@ fn the_waived_list_shows_the_accepted_value() {
         "No longer holds \u{b7} Accepted: 0.15 mm, needs at least 0.2 mm"
     );
     assert_eq!(waived_reason(&waiver(Vec::new(), "taken"), false), "taken");
+}
+
+/// Run 4: a waive refused for an empty reason says why under the field as
+/// a sentence ("The fabricator states nothing about this, …"), though core
+/// words it after its code in lower case.
+#[test]
+fn a_refused_waive_s_reason_starts_with_a_capital() {
+    assert_eq!(
+        capitalised("the fabricator states nothing about this, so accepting it needs a reason"),
+        "The fabricator states nothing about this, so accepting it needs a reason"
+    );
+    assert_eq!(capitalised(""), "");
+    assert_eq!(capitalised("Already"), "Already");
 }

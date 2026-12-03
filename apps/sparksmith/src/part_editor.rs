@@ -69,15 +69,20 @@ pub use model_view::reset_model_view;
 pub use part_props::{PartReturn, meaning_label, spec_text};
 use sparksmith_core::functions::{Direction, TerminalFunctions};
 use sparksmith_core::geometry::Bounds;
+use sparksmith_core::library::footprint_edit;
+use sparksmith_core::library::footprint_source::{
+    Expr, FootprintEdit, PadTemplate, PadTemplateParams,
+};
 use sparksmith_core::library::graphics::{
     self, Fill, HAlign, Justify, PIN_TEXT_HEIGHT, SYMBOL_MODULE_MM, SYMBOL_STROKE_MM, ShapeNm,
     TextContent, VAlign,
 };
 use sparksmith_core::library::{
-    Drafts, Item, PackageTerminal, Pad, Pin, PinDirection, Terminal, TerminalClass, TerminalMap,
-    Unit,
+    Drafts, FootprintDefinition, Item, PackageDefinition, PackageTerminal, Pad, PadKind, PadSide,
+    Pin, PinDirection, Terminal, TerminalClass, TerminalMap, TerminalRule, Unit,
 };
 use sparksmith_core::units::{Nm, PointNm};
+use sparksmith_solidcraft::footprint::SketchEvaluator;
 // The tests below take points in millimetres.
 use sparksmith_core::{
     ComponentRef, DefinitionId, Engine, FunctionId, GraphicId, LibraryCommand, ObjectRef,
@@ -92,7 +97,33 @@ use sparksmith_ui::ui_kit::type_face;
 use std::sync::Arc;
 #[cfg(test)]
 pub use working_set::Template;
+#[cfg(test)]
+pub use working_set::open_drafts;
 pub use working_set::{WorkingSet, create_blank};
+
+/// `footprint` with a sketched 1 × 1.4 mm pad at `at` that lands `terminal`.
+fn sketched_land(
+    footprint: &FootprintDefinition,
+    package: &PackageDefinition,
+    terminal: PackageTerminalId,
+    number: &str,
+    at: sparksmith_core::Point,
+) -> sparksmith_core::Result<FootprintDefinition> {
+    let edit = FootprintEdit::AddPad {
+        template: PadTemplate::Rect,
+        at,
+        params: PadTemplateParams {
+            width: Expr("1 mm".into()),
+            height: Expr("1.4 mm".into()),
+            radius_ratio: None,
+            kind: PadKind::Smd,
+            side: PadSide::Top,
+            terminal: Some(terminal),
+            number: number.to_owned(),
+        },
+    };
+    footprint_edit::edit(footprint, package, &[edit], &SketchEvaluator).map(|(next, _)| next)
+}
 
 /// One selected object of the Symbol view: a pin by its terminal or a
 /// graphic by its stable ID.
@@ -154,9 +185,13 @@ pub enum Request {
     Blank,
     /// Draft the lineages of a published component revision.
     Draft(ComponentRef),
+    /// Discard the open component's drafts.
+    Discard(DefinitionId),
 }
 
 pub struct PartEditor {
+    /// The Discard confirmation is open.
+    discarding: bool,
     /// Working copy edited by widgets.
     draft: Option<WorkingSet>,
     /// What the working copy was loaded from; a difference is uncommitted work.
@@ -177,6 +212,9 @@ pub struct PartEditor {
     request: Option<Request>,
     view: View,
     selected: Option<TerminalId>,
+    /// The terminal a Locate chose on the Mapping tab, scrolled into view
+    /// on its next frame.
+    mapping_reveal: Option<TerminalId>,
     /// Toasts to post on the next frame with a context: command results
     /// and gesture refusals (the editor `notice` string's replacement).
     posts: Vec<kit::toast::Posted>,
@@ -271,6 +309,7 @@ pub struct PartEditor {
 impl Default for PartEditor {
     fn default() -> Self {
         Self {
+            discarding: false,
             draft: None,
             baseline: None,
             source: None,
@@ -282,6 +321,7 @@ impl Default for PartEditor {
             request: None,
             view: View::Details,
             selected: Some(TerminalId(1)),
+            mapping_reveal: None,
             posts: Vec::new(),
             terminal_card: None,
             issue_slot: None,
@@ -429,6 +469,19 @@ impl PartEditor {
             self.fit_on_build = false;
             self.footprint_view = None;
         }
+        // Lands that arrive at once (a generator's package, a pad table, a
+        // sketch replaced by explicit pads) are shown whole: the view fitted to the empty footprint would
+        // show a corner of them, or only the designator text (run 3, C7).
+        let lands = |s: &Option<WorkingSet>| {
+            s.as_ref()
+                .map(|s| (s.footprint.pads.is_empty(), s.footprint.source.is_some()))
+        };
+        if let (Some((was_empty, was_from)), Some((false, from))) =
+            (lands(&self.draft), lands(&set))
+            && (was_empty || was_from != from)
+        {
+            self.footprint_view = None;
+        }
         self.baseline = set.clone();
         self.draft = set;
         self.source = Some(current);
@@ -499,6 +552,9 @@ impl PartEditor {
     /// Send the working copy with sibling references at their pending
     /// revisions; the next sync shows what the engine accepted.
     fn send(&mut self, engine: &Engine) -> Option<Operation> {
+        if let (Some(set), Some(was)) = (self.draft.as_mut(), self.baseline.as_ref()) {
+            set.name_companions(&was.metas.component.name);
+        }
         let set = self.draft.as_ref()?.retargeted(engine.drafts());
         self.baseline = self.draft.clone();
         self.awaiting = true;
@@ -845,6 +901,12 @@ impl PartEditor {
             }
             _ => false,
         }
+    }
+
+    /// The text of the open Paste table flow (tests).
+    #[cfg(test)]
+    pub(crate) fn paste_text(&self) -> Option<&str> {
+        self.pins.table.paste.as_ref().map(|f| f.text.as_str())
     }
 
     pub fn on_tab(&mut self, tab: &str) {
@@ -1256,7 +1318,9 @@ impl PartEditor {
     }
 
     /// Add a passive terminal with its package terminal, pad and mapping,
-    /// but no pin; the first terminal of an empty symbol also gets a first
+    /// but no pin. On a footprint that is a sketch, or is empty and can
+    /// become one, the pad is a sketched one, unless pads drawn before wait
+    /// for a terminal (Mapping lands them); the first terminal of an empty symbol also gets a first
     /// unit. Returns the terminal, or `None` with a notice at a limit.
     fn new_terminal(&mut self) -> Option<TerminalId> {
         let set = self.draft.as_mut()?;
@@ -1278,9 +1342,7 @@ impl PartEditor {
         let electrical = allocate(&mut set.component.next_local);
         let function = allocate(&mut set.component.next_local);
         let physical = allocate(&mut set.package.next_local);
-        let pad = allocate(&mut set.footprint.next_local);
-        let (Some(electrical), Some(function), Some(physical), Some(pad)) =
-            (electrical, function, physical, pad)
+        let (Some(electrical), Some(function), Some(physical)) = (electrical, function, physical)
         else {
             self.tell(Level::Error, NO_MORE_TERMINALS);
             return None;
@@ -1316,14 +1378,46 @@ impl PartEditor {
             .find(|n| !taken(n))
             .unwrap_or_else(|| physical.to_string());
         let chip = set.package.chip().is_some() && set.package.terminals.len() >= 2;
-        let land = Pad::smd_rect_mm(
-            PadId(pad),
-            physical,
-            number.clone(),
-            [0.0, row * 2.0],
-            [1.0, 1.4],
-        )
-        .ok()?;
+        let mut package = set.package.clone();
+        package.terminals.push(PackageTerminal {
+            id: physical,
+            designation: number.clone(),
+        });
+        let at = if set.footprint.pads.is_empty() {
+            [0.0, row * 2.0]
+        } else {
+            footprint_geometry::free_spot(&set.footprint.pads)
+        };
+        let footprint = if set.footprint.source.is_some() || set.footprint.pads.is_empty() {
+            let waiting =
+                |p: &Pad| p.terminal.is_none() && p.kind.terminal_rule() == TerminalRule::Required;
+            if set.footprint.pads.iter().any(waiting) {
+                Ok(set.footprint.clone())
+            } else {
+                sketched_land(&set.footprint, &package, physical, &number, at)
+            }
+        } else {
+            let mut footprint = set.footprint.clone();
+            let id = allocate(&mut footprint.next_local)?;
+            let land = Pad::smd_rect_mm(
+                PadId(id),
+                physical,
+                number.clone(),
+                [0.0, row * 2.0],
+                [1.0, 1.4],
+            )
+            .ok()?;
+            footprint.pads.push(land);
+            Ok(footprint)
+        };
+        match footprint {
+            Ok(footprint) => set.footprint = footprint,
+            Err(error) => {
+                self.tell(Level::Error, crate::refusal::shown_error(&error));
+                return None;
+            }
+        }
+        set.package = package;
         set.component.terminals.push(Terminal {
             id: electrical,
             name: number.clone(),
@@ -1331,11 +1425,6 @@ impl PartEditor {
                 FunctionId(function),
                 Direction::Passive,
             )),
-        });
-        set.footprint.pads.push(land);
-        set.package.terminals.push(PackageTerminal {
-            id: physical,
-            designation: number,
         });
         set.binding.mappings.push(TerminalMap {
             package_terminal: physical,
@@ -1371,10 +1460,28 @@ impl PartEditor {
             unit.pins.retain(|p| p.terminal != selected);
         }
         set.binding.mappings.retain(|m| m.terminal != selected);
-        set.package.terminals.retain(|t| !physical.contains(&t.id));
-        set.footprint
+        let lands: Vec<PadId> = set
+            .footprint
             .pads
-            .retain(|p| p.terminal.is_none_or(|t| !physical.contains(&t)));
+            .iter()
+            .filter(|p| p.terminal.is_some_and(|t| physical.contains(&t)))
+            .map(|p| p.id)
+            .collect();
+        if set.footprint.source.is_some() {
+            // Sketched pads go with their outlines; an array's stay, and
+            // Issues lists them without a terminal.
+            for pad in lands {
+                let edit = [FootprintEdit::RemovePad { pad }];
+                if let Ok((footprint, _)) =
+                    footprint_edit::edit(&set.footprint, &set.package, &edit, &SketchEvaluator)
+                {
+                    set.footprint = footprint;
+                }
+            }
+        } else {
+            set.footprint.pads.retain(|p| !lands.contains(&p.id));
+        }
+        set.package.terminals.retain(|t| !physical.contains(&t.id));
         self.selected = set.component.terminals.first().map(|t| t.id);
     }
 
@@ -1947,89 +2054,120 @@ impl PartEditor {
         None
     }
 
+    /// The Mapping canvas: a header, and one row per package terminal under
+    /// it that scrolls (only the rows in view are laid out), so a part of
+    /// any size lists every terminal. A Locate scrolls its row into view.
     fn mapping_canvas(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(set) = &self.draft else {
             return;
         };
         let t = Tokens::get();
         let painter = ui.painter().with_clip_rect(rect);
-        let left = rect.left() + t.space_24;
-        let right = rect.right() - t.space_24;
+        let inset = t.space_24;
         painter.text(
-            Pos2::new(left, rect.top() + t.space_16),
+            Pos2::new(rect.left() + inset, rect.top() + t.space_16),
             Align2::LEFT_TOP,
             "Electrical terminal",
             type_face::semibold(t.font_panel),
             t.text,
         );
         painter.text(
-            Pos2::new(right, rect.top() + t.space_16),
+            Pos2::new(rect.right() - inset, rect.top() + t.space_16),
             Align2::RIGHT_TOP,
             "Package terminal / copper pads",
             type_face::semibold(t.font_panel),
             t.text,
         );
-        let top = rect.top() + t.form_header_height + t.space_16;
-        let mut clicked = None;
-        for (index, physical) in set.package.terminals.iter().enumerate() {
-            let y = top + index as f32 * (t.control_height + t.space_12);
-            let electrical = set
-                .binding
-                .terminal_of(physical.id)
-                .and_then(|id| set.component.terminal(id));
-            // Only a mapped row is linked; an unmapped one reads "Unmapped".
-            if let Some(electrical) = electrical {
-                let ink = if Some(electrical.id) == self.selected {
-                    t.body_selected
-                } else {
-                    t.accent
-                };
-                painter.line_segment(
-                    [Pos2::new(left + 120.0, y), Pos2::new(right - 150.0, y)],
-                    Stroke::new(2.0, ink),
-                );
-            }
-            // Pads by their numbers, as the footprint shows them.
-            let numbers: Vec<&str> = set
-                .footprint
-                .pads
-                .iter()
-                .filter(|p| p.terminal == Some(physical.id))
-                .map(|p| p.number.as_str())
-                .collect();
-            let pad_ids = match numbers.as_slice() {
-                [] => "no pad".to_owned(),
-                [one] => format!("pad {one}"),
-                many => format!("pads {}", many.join(", ")),
-            };
-            painter.text(
-                Pos2::new(left, y),
-                Align2::LEFT_CENTER,
-                electrical.map(|e| e.name.as_str()).unwrap_or("Unmapped"),
-                FontId::proportional(t.font_label),
-                t.text,
-            );
-            painter.text(
-                Pos2::new(right, y),
-                Align2::RIGHT_CENTER,
-                format!("{}  ·  {pad_ids}", physical.designation),
-                FontId::proportional(t.font_label),
-                t.text,
-            );
-            if ui
-                .interact(
-                    Rect::from_min_max(
-                        Pos2::new(left, y - t.control_height / 2.0),
-                        Pos2::new(right, y + t.control_height / 2.0),
-                    ),
-                    ui.scope_id().with(("mapping-row", physical.id.0)),
-                    Sense::click(),
-                )
-                .clicked()
-            {
-                clicked = Some(electrical.map(|e| e.id));
-            }
+        let list = Rect::from_min_max(
+            Pos2::new(rect.left(), rect.top() + t.form_header_height + t.space_8),
+            rect.max,
+        );
+        if list.height() < 1.0 {
+            return;
         }
+        let row_height = t.control_height + t.space_12;
+        let terminals = &set.package.terminals;
+        // The row a Locate chose, once, scrolled to the middle.
+        let reveal = self.mapping_reveal.take().and_then(|electrical| {
+            terminals
+                .iter()
+                .position(|p| set.binding.terminal_of(p.id) == Some(electrical))
+        });
+        let mut clicked = None;
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(list));
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt("mapping-rows")
+            .auto_shrink([false, false]);
+        if let Some(index) = reveal {
+            let middle = index as f32 * row_height - (list.height() - row_height) / 2.0;
+            area = area.vertical_scroll_offset(middle.max(0.0));
+        }
+        area.show_rows(&mut child, row_height, terminals.len(), |ui, rows| {
+            for index in rows {
+                let Some(physical) = terminals.get(index) else {
+                    continue;
+                };
+                let width = ui.available_width();
+                let (row, response) =
+                    ui.allocate_exact_size(egui::vec2(width, row_height), Sense::click());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        format!("Package terminal {}", physical.designation),
+                    )
+                });
+                let (left, right) = (row.left() + inset, row.right() - inset);
+                let y = row.center().y;
+                let painter = ui.painter();
+                let electrical = set
+                    .binding
+                    .terminal_of(physical.id)
+                    .and_then(|id| set.component.terminal(id));
+                // Only a mapped row is linked; an unmapped one reads "Unmapped".
+                if let Some(electrical) = electrical {
+                    let ink = if Some(electrical.id) == self.selected {
+                        t.body_selected
+                    } else {
+                        t.accent
+                    };
+                    painter.line_segment(
+                        [Pos2::new(left + 120.0, y), Pos2::new(right - 150.0, y)],
+                        Stroke::new(2.0, ink),
+                    );
+                }
+                // Pads by their numbers, as the footprint shows them.
+                let numbers: Vec<&str> = set
+                    .footprint
+                    .pads
+                    .iter()
+                    .filter(|p| p.terminal == Some(physical.id))
+                    .map(|p| p.number.as_str())
+                    .collect();
+                let pad_ids = match numbers.as_slice() {
+                    [] => "no pad".to_owned(),
+                    [one] => format!("pad {one}"),
+                    many => format!("pads {}", many.join(", ")),
+                };
+                painter.text(
+                    Pos2::new(left, y),
+                    Align2::LEFT_CENTER,
+                    electrical.map(|e| e.name.as_str()).unwrap_or("Unmapped"),
+                    FontId::proportional(t.font_label),
+                    t.text,
+                );
+                painter.text(
+                    Pos2::new(right, y),
+                    Align2::RIGHT_CENTER,
+                    format!("{}  ·  {pad_ids}", physical.designation),
+                    FontId::proportional(t.font_label),
+                    t.text,
+                );
+                if response.clicked() {
+                    clicked = Some(electrical.map(|e| e.id));
+                }
+            }
+        });
         if let Some(selected) = clicked {
             self.selected = selected;
         }
@@ -2045,6 +2183,19 @@ pub fn run(engine: &mut Engine, request: Request) -> sparksmith_core::Result<Opt
         #[cfg(test)]
         Request::Create(template) => working_set::create(engine, template).map(|_| None),
         Request::Blank => working_set::create_blank(engine).map(|_| None),
+        Request::Discard(component) => {
+            let name = engine
+                .drafts()
+                .get(component)
+                .map(|d| d.meta.name.clone())
+                .unwrap_or_default();
+            working_set::discard(engine, component)?;
+            let stays = match engine.project().library.latest(component) {
+                Some((_, revision)) => format!("; {revision} stays published"),
+                None => String::new(),
+            };
+            Ok(Some(format!("Discarded the draft of {name}{stays}")))
+        }
         Request::Draft(component) => {
             let created = working_set::open_drafts(engine, component)?;
             let name = engine
@@ -2819,6 +2970,88 @@ mod draft_tests {
         Ok(())
     }
 
+    /// Founder 2026-11-25: Discard drops the open component's drafts in one
+    /// undo step, a published revision stays, and a new component goes whole.
+    #[test]
+    fn discarding_a_components_drafts_is_one_undo_step() -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = Engine::default();
+        run(&mut engine, Request::Create(Template::TwoTerminal))?;
+        let component = engine
+            .drafts()
+            .items
+            .iter()
+            .find(|d| d.definition.kind() == sparksmith_core::DefinitionKind::Component)
+            .ok_or("a component draft")?
+            .id;
+        let drafted = engine.drafts().clone();
+        let said = run(&mut engine, Request::Discard(component))?.ok_or("nothing said")?;
+        assert_eq!(said, "Discarded the draft of Resistor");
+        assert!(engine.drafts().items.is_empty());
+        engine.undo()?;
+        assert_eq!(engine.drafts(), &drafted, "one undo step");
+
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Publish {
+                drafts: drafted.items.iter().map(|d| d.id).collect(),
+                close: true,
+            }),
+        )?;
+        let published = engine.project().library.clone();
+        let revision = published.latest(component).ok_or("published")?.1;
+        run(
+            &mut engine,
+            Request::Draft(ComponentRef::new(component, revision)),
+        )?;
+        let said = run(&mut engine, Request::Discard(component))?.ok_or("nothing said")?;
+        assert_eq!(said, "Discarded the draft of Resistor; r1 stays published");
+        assert!(engine.drafts().items.is_empty());
+        assert_eq!(engine.project().library, published);
+        assert!(run(&mut engine, Request::Discard(component)).is_err());
+        Ok(())
+    }
+
+    /// Discard keeps a package another component's drafts name, and takes a
+    /// new component's Part drafts along.
+    #[test]
+    fn discarding_keeps_what_another_component_uses() -> Result<(), Box<dyn std::error::Error>> {
+        use sparksmith_core::library::{Definition, DefinitionMeta, DraftEdit};
+        let mut engine = Engine::default();
+        let first = working_set::create(&mut engine, Template::TwoTerminal)?;
+        let second = working_set::create(&mut engine, Template::Header)?;
+        let of = |engine: &Engine, id| WorkingSet::of(engine.drafts(), id).ok_or("a set");
+        let shared = of(&engine, first)?.ids.package;
+        let mut set = of(&engine, second)?;
+        set.binding.package.id = shared;
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Edit {
+                edits: vec![DraftEdit {
+                    id: set.ids.binding,
+                    meta: set.metas.binding,
+                    definition: Definition::Binding(set.binding),
+                }],
+            }),
+        )?;
+        let mut part = Definition::empty(sparksmith_core::DefinitionKind::Part);
+        if let Definition::Part(part) = &mut part {
+            part.component = ComponentRef::new(first, sparksmith_core::Revision::FIRST);
+        }
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::NewDraft {
+                meta: DefinitionMeta::default(),
+                definition: part,
+            }),
+        )?;
+        assert_eq!(engine.drafts().items.len(), 11);
+        run(&mut engine, Request::Discard(first))?;
+        assert!(engine.drafts().get(shared).is_some(), "the other names it");
+        assert!(engine.drafts().get(first).is_none());
+        assert_eq!(engine.drafts().items.len(), 6, "and the Part draft went");
+        Ok(())
+    }
+
     /// GUI run 2, R2-B1: opening a component releases the drafts of the
     /// ones opened before it, unless they hold changes; opening is one undo
     /// step with that.
@@ -2933,6 +3166,248 @@ mod draft_tests {
         engine.undo()?;
         assert!(engine.drafts().items.is_empty(), "one undo step");
         assert!(!engine.can_undo());
+        Ok(())
+    }
+
+    /// GUI run 3, C9 and C6: Blank component, then Paste table… with pin
+    /// numbers. The symbol gets a unit with a pin per terminal (its canvas
+    /// had nothing to draw on), and the package is numbered from the table
+    /// with each number mapped to its row's terminal, so a generator's
+    /// package lands every terminal by number. C7: when the lands then
+    /// arrive at once, the footprint view fits them again.
+    #[test]
+    fn a_pasted_table_gives_a_blank_component_its_symbol_and_numbers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::pins_table::{self, ColumnMap, Delimiter, Mapping};
+        use sparksmith_core::library::pinout::{PinoutAccept, PinoutApply, PinoutTarget};
+        use sparksmith_core::library::{Definition, DraftEdit, Pad};
+        let ctx = egui::Context::default();
+        let mut engine = Engine::default();
+        let mut editor = PartEditor::default();
+        let component = create_blank(&mut engine)?;
+        editor.open(component, &engine);
+        assert!(editor.commit(&ctx, &engine).is_none());
+        let rows = pins_table::split_table(
+            "Pin,Name,Type\n1,VDD,power\n2,PA0,io\n3,PA1,io\n4,VSS,power\n",
+            Delimiter::Auto,
+        )?;
+        let mapping = Mapping {
+            columns: vec![ColumnMap::Number, ColumnMap::Name, ColumnMap::Type],
+            source_title: "Datasheet".into(),
+            ..Mapping::default()
+        };
+        let (document, _) = pins_table::document(&rows, &mapping, "SNS4", "package");
+        let document = document.ok_or("no document")?;
+        let target = PinoutTarget::Draft { id: component };
+        let QueryResult::PinoutPlan(plan) = engine.query(Query::PinoutPreview {
+            target: target.clone(),
+            document: Box::new(document.clone()),
+            detail: false,
+        })?
+        else {
+            return Err("no plan".into());
+        };
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::PinoutApply(Box::new(PinoutApply {
+                target,
+                document,
+                base: plan.base,
+                accept: PinoutAccept::All,
+            }))),
+        )?;
+        let set = WorkingSet::of(engine.drafts(), component).ok_or("no working set")?;
+        assert_eq!(set.component.terminals.len(), 4);
+        let unit = set.symbol.units.first().ok_or("the symbol has no unit")?;
+        assert!(
+            set.component
+                .terminals
+                .iter()
+                .all(|t| unit.pin(t.id).is_some())
+        );
+        for (number, name) in [("1", "VDD"), ("2", "PA0"), ("3", "PA1"), ("4", "VSS")] {
+            let physical = set
+                .package
+                .terminals
+                .iter()
+                .find(|t| t.designation == number)
+                .ok_or_else(|| format!("no package terminal {number}"))?;
+            let terminal = set.binding.terminal_of(physical.id);
+            let named = terminal
+                .and_then(|t| set.component.terminal(t))
+                .map(|t| t.name.as_str());
+            assert_eq!(named, Some(name), "pad {number}");
+        }
+        // The view fitted to the empty footprint is fitted again when the
+        // lands arrive at once.
+        editor.sync(&engine);
+        editor.footprint_view = Some(symbol_canvas::ViewState {
+            pan: egui::Vec2::ZERO,
+            scale: 400.0,
+        });
+        let draft = engine
+            .drafts()
+            .get(set.ids.footprint)
+            .ok_or("footprint")?
+            .clone();
+        let Definition::Footprint(mut body) = draft.definition else {
+            return Err("not a footprint".into());
+        };
+        body.source = None;
+        body.pads = set
+            .package
+            .terminals
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                Pad::smd_rect_mm(
+                    PadId(i as u32 + 1),
+                    t.id,
+                    t.designation.clone(),
+                    [i as f64 * 0.65, 0.0],
+                    [0.4, 1.5],
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        engine.apply(
+            engine.revision(),
+            Operation::Library(LibraryCommand::Edit {
+                edits: vec![DraftEdit {
+                    id: set.ids.footprint,
+                    meta: draft.meta,
+                    definition: Definition::Footprint(body),
+                }],
+            }),
+        )?;
+        editor.sync(&engine);
+        assert!(
+            editor.footprint_view.is_none(),
+            "the view fits the new lands"
+        );
+        Ok(())
+    }
+
+    fn committed(
+        editor: &mut PartEditor,
+        engine: &mut Engine,
+        component: DefinitionId,
+    ) -> sparksmith_core::Result<WorkingSet> {
+        let ctx = egui::Context::default();
+        if let Some(operation) = editor.commit(&ctx, engine) {
+            engine.apply_hosted(
+                engine.revision(),
+                operation,
+                sparksmith_core::Evaluators {
+                    footprint: Some(&SketchEvaluator),
+                    board: None,
+                },
+            )?;
+        }
+        editor.commit(&ctx, engine);
+        let set = WorkingSet::of(engine.drafts(), component)
+            .ok_or(sparksmith_core::Error::Limit("no set".into()))?;
+        footprint_edit::check_fresh(&set.footprint, &set.package, &SketchEvaluator)?;
+        Ok(set)
+    }
+
+    /// GUI check 2, N3: a terminal before the footprint (the order the
+    /// own-part guide gives) leaves the footprint a sketch, its pad in it.
+    #[test]
+    fn terminals_before_the_footprint_leave_it_a_sketch() -> sparksmith_core::Result<()> {
+        let mut engine = Engine::default();
+        let mut editor = PartEditor::default();
+        let component = create_blank(&mut engine)?;
+        editor.open(component, &engine);
+        editor.commit(&egui::Context::default(), &engine);
+        for count in 1..=2 {
+            editor.on_tool("terminal", &engine);
+            let set = committed(&mut editor, &mut engine, component)?;
+            assert!(set.footprint.source.is_some());
+            assert_eq!(set.footprint.pads.len(), count);
+            assert!(set.footprint.pads.iter().all(|p| p.terminal.is_some()));
+        }
+        assert!(editor.footprint_sketching());
+        editor.on_tool("footprint", &engine);
+        // Removing one takes its sketched pad with it.
+        editor.remove_selected();
+        let set = committed(&mut editor, &mut engine, component)?;
+        assert_eq!(set.component.terminals.len(), 1);
+        assert_eq!(set.footprint.pads.len(), 1);
+        Ok(())
+    }
+
+    /// Run 4, N2: a blank component's symbol, package, footprint and
+    /// binding drafts take its name when it is named, and follow a
+    /// rename; a name the person gave one of them stays.
+    #[test]
+    fn a_named_blank_component_names_its_package() -> sparksmith_core::Result<()> {
+        let mut engine = Engine::default();
+        let mut editor = PartEditor::default();
+        let component = create_blank(&mut engine)?;
+        editor.open(component, &engine);
+        editor.commit(&egui::Context::default(), &engine);
+        let rename = |editor: &mut PartEditor, name: &str| {
+            if let Some(set) = editor.draft.as_mut() {
+                set.metas.component.name = name.into();
+            }
+        };
+        rename(&mut editor, "Sensor hub");
+        let set = committed(&mut editor, &mut engine, component)?;
+        assert_eq!(set.metas.package.name, "Sensor hub package");
+        assert_eq!(set.metas.symbol.name, "Sensor hub symbol");
+        assert_eq!(set.metas.footprint.name, "Sensor hub footprint");
+        assert_eq!(set.metas.binding.name, "Sensor hub binding");
+        if let Some(set) = editor.draft.as_mut() {
+            set.metas.footprint.name = "Hub land pattern".into();
+        }
+        rename(&mut editor, "Hub");
+        let set = committed(&mut editor, &mut engine, component)?;
+        assert_eq!(set.metas.package.name, "Hub package");
+        assert_eq!(set.metas.footprint.name, "Hub land pattern");
+        Ok(())
+    }
+
+    /// The other order: pads drawn first keep waiting for their terminals,
+    /// and Terminal adds no pad beside them.
+    #[test]
+    fn terminals_after_drawn_pads_add_no_pad() -> sparksmith_core::Result<()> {
+        let mut engine = Engine::default();
+        let mut editor = PartEditor::default();
+        let component = create_blank(&mut engine)?;
+        editor.open(component, &engine);
+        editor.commit(&egui::Context::default(), &engine);
+        let set = WorkingSet::of(engine.drafts(), component)
+            .ok_or(sparksmith_core::Error::Limit("no set".into()))?;
+        let pad = |x: f64, number: &str| FootprintEdit::AddPad {
+            template: PadTemplate::Rect,
+            at: [x, 0.0],
+            params: PadTemplateParams {
+                width: Expr("1 mm".into()),
+                height: Expr("1 mm".into()),
+                radius_ratio: None,
+                kind: PadKind::Smd,
+                side: PadSide::Top,
+                terminal: None,
+                number: number.into(),
+            },
+        };
+        engine.apply_hosted(
+            engine.revision(),
+            Operation::Library(LibraryCommand::EditFootprint {
+                draft: set.ids.footprint,
+                edits: vec![pad(-1.0, "1"), pad(1.0, "2")],
+            }),
+            sparksmith_core::Evaluators {
+                footprint: Some(&SketchEvaluator),
+                board: None,
+            },
+        )?;
+        editor.commit(&egui::Context::default(), &engine);
+        editor.on_tool("terminal", &engine);
+        let set = committed(&mut editor, &mut engine, component)?;
+        assert_eq!(set.component.terminals.len(), 1);
+        assert_eq!(set.footprint.pads.len(), 2, "the drawn pads only");
+        assert_eq!(set.package.terminals[0].designation, "1");
         Ok(())
     }
 
@@ -3081,7 +3556,8 @@ mod draft_tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<(String, Pos2)> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(360.0, 2400.0))),
                 events,
@@ -3091,7 +3567,6 @@ mod draft_tests {
                 editor.inspector(ui, engine);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
             match shape {
@@ -3116,7 +3591,8 @@ mod draft_tests {
         ctx: &egui::Context,
         events: Vec<egui::Event>,
     ) -> Vec<String> {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(600.0, 400.0))),
                 events,
@@ -3126,7 +3602,6 @@ mod draft_tests {
                 editor.canvas(ui, engine);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
             match shape {

@@ -76,7 +76,7 @@ impl Harness {
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) {
-        self.frame_output(events).textures_delta.clear();
+        self.frame_output(events);
     }
 
     fn frame_output(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
@@ -91,7 +91,7 @@ impl Harness {
         let Self {
             app, ctx, frame, ..
         } = self;
-        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
+        crate::test_frame::run(ctx, input, |ui| eframe::App::ui(app, ui, frame))
     }
 
     fn client(&self) -> Fallible<Client> {
@@ -457,7 +457,7 @@ fn a_held_export_ends_with_the_project_it_was_asked_for() -> Fallible {
     }
     assert_eq!(h.app.live_held(), Some("project.export_fabrication"));
     h.app
-        .replace(Engine::showcase()?.to_file(), None, None, false);
+        .replace(Engine::showcase()?.to_file(), None, None, false, None);
     h.frame(Vec::new());
     assert_eq!(h.app.live_held(), None);
     // Allow, had it been pressed, finds nothing to run.

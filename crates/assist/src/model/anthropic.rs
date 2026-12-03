@@ -247,6 +247,9 @@ pub fn parse_reply(response: &Value, requested_model: &str) -> Result<ModelReply
             output_tokens: n("output_tokens"),
             cache_write_tokens: n("cache_creation_input_tokens"),
             cache_read_tokens: n("cache_read_input_tokens"),
+            // The Messages API reports no reasoning count apart: its
+            // characters are measured instead.
+            reasoning_tokens: 0,
         },
         usage_estimated: false,
     })

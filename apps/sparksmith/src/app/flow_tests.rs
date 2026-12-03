@@ -96,9 +96,7 @@ impl Harness {
         let Self {
             app, ctx, frame, ..
         } = self;
-        ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame))
-            .textures_delta
-            .clear();
+        crate::test_frame::run(ctx, input, |ui| eframe::App::ui(app, ui, frame));
     }
 
     /// Select the label, give its name field the keyboard and type over it.
@@ -629,6 +627,7 @@ fn opening_another_project_closes_the_production_dialog() -> Fallible {
         Some(h.dir.path().join("other.sparksmith")),
         None,
         false,
+        None,
     );
     h.frame(vec![]);
     assert!(!h.app.pcb.production_open(), "{}", said(&h.app));
@@ -765,10 +764,13 @@ fn a_reroute_after_a_board_edit_is_one_toast() -> Fallible {
         .items()
         .map(|t| (t.text.clone(), t.actions.clone()))
         .collect();
+    // The pair's two halves. IO42 stays: the +3V3 via J1 carries ends
+    // 0.128 mm from it, clear of JLCPCB 4-layer's 0.09 mm track to via
+    // (PCBWay 4-layer's 0.18 mm re-routed it too).
     assert_eq!(
         shown,
         [(
-            "Re-routed 3 connections".to_owned(),
+            "Re-routed 2 connections".to_owned(),
             vec![ToastAction::Undo]
         )]
     );
@@ -840,7 +842,7 @@ fn folder_placement_stays_with_the_project_that_requested_it() -> Fallible {
         .open_assign(String::new(), vec![selected]);
     let mut other = Engine::default().to_file();
     other.project.name = "Second project".into();
-    h.app.replace(other, None, None, false);
+    h.app.replace(other, None, None, false, None);
     assert!(!h.app.schematic.palette_mut().is_open());
     let before = h.app.engine.document().clone();
     h.app.sources.wait_for_bundle()?;
@@ -939,7 +941,7 @@ fn folder_assignment_requires_the_instance_version_that_was_chosen() -> Fallible
         .read_bundle(&h.app.engine, pick.clone(), purpose.clone());
     let mut copy = h.app.engine.to_file();
     copy.project.name = "Project copy".into();
-    h.app.replace(copy, None, None, false);
+    h.app.replace(copy, None, None, false, None);
     let before = h.app.engine.document().clone();
     h.app.sources.wait_for_bundle()?;
     h.app.library_bundles();
@@ -959,6 +961,164 @@ fn folder_assignment_requires_the_instance_version_that_was_chosen() -> Fallible
         Some(part),
         "{}",
         said(&h.app)
+    );
+    Ok(())
+}
+
+/// A flip that a dimension turns into a part over the board's edge is made,
+/// and one toast with Undo says so at once: the part with the dimension
+/// that put it there, and the connections it opened.
+#[test]
+fn a_part_put_over_the_boards_edge_is_said_at_once() -> Fallible {
+    use sparksmith_core::layout::LayoutCommand;
+    let mut h = Harness::new()?;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    h.app.engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+    h.app.document_replaced();
+    let project = h.app.engine.project();
+    let j1 = project.instance_by_designator("J1").ok_or("J1")?.id;
+    let at = project.placement_of(j1).cloned().ok_or("placed")?;
+    let flip = Operation::Layout(LayoutCommand::Move {
+        instance: j1,
+        position: at.position,
+        rotation_deg: at.rotation_deg,
+        layer: sparksmith_core::model::Layer::Bottom,
+    });
+    h.app.apply(&h.ctx, Origin::Command, Some(flip));
+    let shown: Vec<_> = h
+        .app
+        .toasts
+        .items()
+        .map(|t| (t.text.clone(), t.actions.clone()))
+        .collect();
+    let [(text, actions)] = shown.as_slice() else {
+        return Err(format!("{shown:?}").into());
+    };
+    // 15 connections. 975986b4 counted 16 on the example as it was then:
+    // the board left had the same pads unrouted as before pairs counted
+    // coupled out to three pair gaps (A23), and the re-route also took J1's
+    // USB receptacle stubs, which ran coupled 0.2 mm apart, as one of its
+    // connections. 2bacc472 moved the example to JLCPCB 4-layer (and
+    // regenerated it); with that file the same code leaves 15, one fewer,
+    // and its later regenerations (f03c8c1c, ecd6a8d6) keep 15. Measured
+    // by running this test with each commit's example; the board.unrouted
+    // naming of A21 (9a6f4cd8) does not enter this count, which is the
+    // re-route's own list, and gives 15 with it switched off too.
+    assert!(
+        text.starts_with(
+            "J1 extends beyond the board: J1 · front face to the bottom edge (0 mm). Re-routed "
+        ) && text.contains("15 left unrouted (")
+            && text.contains("VBUS"),
+        "{text}"
+    );
+    assert_eq!(*actions, [ToastAction::Undo]);
+    Ok(())
+}
+
+/// Run 4, N3: deleting a keep-out says so, with Undo, as every Layout
+/// delete now does; Undo brings it back.
+#[test]
+fn deleting_a_keepout_says_so_with_undo() -> Fallible {
+    use sparksmith_core::layout::fill::FillCommand;
+    use sparksmith_core::model::fill::{KeepoutLayers, KeepoutRules, KeepoutSpec};
+    let mut h = Harness::new()?;
+    let outline = sparksmith_core::library::Outline {
+        start: [2.0, 2.0],
+        segments: [[6.0, 2.0], [6.0, 6.0], [2.0, 6.0], [2.0, 2.0]]
+            .into_iter()
+            .map(|to| sparksmith_core::library::Segment::Line { to })
+            .collect(),
+    };
+    let sparksmith_core::Outcome::KeepoutAdded { keepout } = h.app.engine.apply(
+        h.app.engine.revision(),
+        Operation::Fill(FillCommand::AddKeepout {
+            keepout: Box::new(KeepoutSpec {
+                name: "Test".into(),
+                outline,
+                layers: KeepoutLayers::All,
+                forbid: KeepoutRules::default(),
+            }),
+        }),
+    )?
+    else {
+        return Err("no keepout".into());
+    };
+    h.app.apply(
+        &h.ctx,
+        Origin::Command,
+        Some(Operation::Fill(FillCommand::DeleteKeepout { id: keepout })),
+    );
+    assert!(h.app.engine.project().keepout(keepout).is_none());
+    let shown: Vec<_> = h
+        .app
+        .toasts
+        .items()
+        .map(|t| (t.text.clone(), t.actions.clone()))
+        .collect();
+    assert_eq!(
+        shown,
+        [("Deleted the keep-out".to_owned(), vec![ToastAction::Undo])]
+    );
+    h.app.engine.undo()?;
+    assert!(h.app.engine.project().keepout(keepout).is_some());
+    Ok(())
+}
+
+/// Run 5, A14: a part moved so that its pad lies on another net's pad was
+/// taken with no word; only Issues listed the short. The move is still
+/// taken (Undo takes it back), and its toast now says the short at once,
+/// naming both pads and both nets. A move that makes no short says none.
+#[test]
+fn a_move_that_shorts_two_nets_says_so_at_once() -> Fallible {
+    use sparksmith_core::layout::LayoutCommand;
+    let mut h = Harness::new()?;
+    h.app.workspace = Workspace::Pcb;
+    let project = h.app.engine.project_arc().clone();
+    let r1 = project.instance_by_designator("R1").ok_or("R1")?.id;
+    let r2 = project.instance_by_designator("R2").ok_or("R2")?.id;
+    let placed = project.placement_of(r2).cloned().ok_or("R2 placed")?;
+    let net = |instance, terminal| {
+        project
+            .net_of(sparksmith_core::Endpoint {
+                instance,
+                terminal: sparksmith_core::TerminalId(terminal),
+            })
+            .map(|n| project.net_name(n.id))
+            .ok_or("demo net")
+    };
+    let (r2_2, r1_1) = (net(r2, 2)?, net(r1, 1)?);
+    assert_ne!(r2_2, r1_1);
+    let move_by = |dx: f64| {
+        Operation::Layout(LayoutCommand::Move {
+            instance: r2,
+            position: [placed.position[0] + dx, placed.position[1]],
+            rotation_deg: placed.rotation_deg,
+            layer: placed.layer,
+        })
+    };
+    // 1 mm to the left: clear of R1, nothing to say about shorts.
+    h.app.apply(&h.ctx, Origin::Command, Some(move_by(-1.0)));
+    assert!(
+        !toasts(&h.app).iter().any(|t| t.contains("Short")),
+        "{:?}",
+        toasts(&h.app)
+    );
+    // R2's pad 2 (at x 16.8) onto R1's pad 1 (at x 7.2).
+    h.app.apply(&h.ctx, Origin::Command, Some(move_by(-9.6)));
+    let said: Vec<_> = h
+        .app
+        .toasts
+        .items()
+        .map(|t| (t.text.clone(), t.level, t.actions.clone()))
+        .collect();
+    let short = format!("Short: R2 pad 2 ({r2_2}) touches R1 pad 1 ({r1_1})");
+    assert!(
+        said.iter()
+            .any(|(text, level, actions)| text.starts_with(&short)
+                && *level == Level::Warning
+                && actions.contains(&ToastAction::Undo)),
+        "{said:?}"
     );
     Ok(())
 }

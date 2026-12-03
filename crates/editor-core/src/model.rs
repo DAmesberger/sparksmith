@@ -13,7 +13,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub mod assembly_link;
+pub mod block;
 pub mod board;
+pub mod board_text;
+pub mod collections;
 pub mod dimension;
 pub mod fill;
 pub mod import_review;
@@ -23,7 +26,9 @@ pub mod sheet;
 mod stackup;
 pub mod variants;
 mod via;
+pub use block::Block;
 pub use board::{BoardShape, SolvedBoard};
+pub use board_text::{BoardText, BoardTextSpec};
 pub use dimension::PartDimension;
 pub use fill::{Fill, Keepout};
 pub use sheet::{
@@ -32,8 +37,9 @@ pub use sheet::{
 };
 pub use stackup::{
     BarrelPlating, COPPER_UM_RANGE, CopperFoil, CopperLayer, DIELECTRIC_MM_RANGE, DK_RANGE,
-    Dielectric, DielectricKind, GlassDk, GlassStep, GlassStyle, MASK_UM_RANGE, MAX_COPPER_LAYERS,
-    MIN_COPPER_LAYERS, OUNCE_UM, PresetDielectric, Stackup, StackupPresets, Unsaved,
+    Dielectric, DielectricKind, DielectricSheet, GlassDk, GlassStep, GlassStyle, MASK_UM_RANGE,
+    MAX_COPPER_LAYERS, MIN_COPPER_LAYERS, OUNCE_UM, PickedStackup, PresetDielectric, Stackup,
+    StackupPresets, Unsaved, sheets_dk, weighted_dk,
 };
 pub use variants::{AssemblyVariant, AssemblyVariants, Population, VariantOverride};
 pub use via::{Via, ViaFill, ViaSpan};
@@ -673,6 +679,12 @@ pub struct Project {
     pub fills: Shared<Vec<Fill>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keepouts: Shared<Vec<Keepout>>,
+    /// Text on the board's silkscreen that belongs to no part.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub board_texts: Shared<Vec<BoardText>>,
+    /// Blocks: parts that belong together (`instances::blocks`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Shared<Vec<Block>>,
     /// Schematic sheets in page order.
     #[serde(default, skip_serializing_if = "Sheets::is_default")]
     pub sheets: Sheets,
@@ -771,6 +783,7 @@ impl NewBoard {
                 silkscreen_top: false,
                 silkscreen_bottom: false,
                 dk_estimates: Unsaved::default(),
+                picked: None,
             },
         }
     }
@@ -812,6 +825,8 @@ impl Project {
             model_traces: Shared::default(),
             fills: Shared::default(),
             keepouts: Shared::default(),
+            board_texts: Shared::default(),
+            blocks: Shared::default(),
             sheets: Sheets::default(),
             properties: ProjectProperties::default(),
             labels: Shared::default(),
@@ -897,6 +912,9 @@ impl Project {
     pub fn placement_of(&self, instance: Id) -> Option<&Placement> {
         by_id(&self.placements, instance, |p| p.instance)
     }
+    pub fn block(&self, id: Id) -> Option<&Block> {
+        by_id(&self.blocks, id, |b| b.id)
+    }
     pub fn via(&self, id: Id) -> Option<&Via> {
         by_id(&self.vias, id, |v| v.id)
     }
@@ -916,6 +934,9 @@ impl Project {
     }
     pub fn keepout(&self, id: Id) -> Option<&Keepout> {
         by_id(&self.keepouts, id, |k| k.id)
+    }
+    pub fn board_text(&self, id: Id) -> Option<&BoardText> {
+        by_id(&self.board_texts, id, |t| t.id)
     }
     /// The solved board outline: the sketch's last solve, or the
     /// `board_size` rectangle.

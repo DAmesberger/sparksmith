@@ -1,0 +1,27 @@
+{
+  "reset": [
+    "high-Z",
+    "hi-Z",
+    "high impedance",
+    "Z",
+    "tri-state",
+    "tristate",
+    "floating",
+    "float",
+    "reset",
+    "pull-up",
+    "pull-down",
+    "weak pull-up",
+    "weak pull-down",
+    "WPU",
+    "WPD",
+    "PU",
+    "PD",
+    "IE",
+    "OE",
+    "analog",
+    "disabled",
+    "off",
+    "-"
+  ]
+}

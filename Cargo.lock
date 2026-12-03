@@ -7333,6 +7333,7 @@ name = "sparksmith"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "block2 0.6.2",
  "eframe",
  "egui",
@@ -7345,14 +7346,16 @@ dependencies = [
  "pollster 0.4.0",
  "rfd",
  "serde_json",
+ "sha2 0.10.9",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
- "spade",
  "sparksmith-assist",
  "sparksmith-automation",
  "sparksmith-core",
+ "sparksmith-generator-abi",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-solidcraft",
  "sparksmith-ui",
  "tempfile",
@@ -7390,7 +7393,10 @@ dependencies = [
  "sha2 0.10.9",
  "sparksmith-automation",
  "sparksmith-core",
+ "sparksmith-generator-abi",
+ "sparksmith-generators",
  "sparksmith-io",
+ "sparksmith-parts-contract",
  "sparksmith-solidcraft",
  "tempfile",
  "thiserror 2.0.21",
@@ -7417,7 +7423,9 @@ dependencies = [
  "sparksmith-generators",
  "sparksmith-help-search",
  "sparksmith-io",
+ "sparksmith-items",
  "sparksmith-kicad",
+ "sparksmith-parts-contract",
  "sparksmith-solidcraft",
  "tempfile",
  "thiserror 2.0.21",
@@ -7454,6 +7462,7 @@ dependencies = [
  "sha2 0.10.9",
  "sparksmith-fabcheck",
  "sparksmith-generator-abi",
+ "sparksmith-parts-contract",
  "sparksmith-units-derive",
  "thiserror 2.0.21",
 ]
@@ -7548,6 +7557,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-kicad-import"
+version = "0.1.0"
+dependencies = [
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-microsd"
 version = "0.1.0"
 dependencies = [
@@ -7580,6 +7596,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparksmith-gen-part-design"
+version = "0.1.0"
+dependencies = [
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
 name = "sparksmith-gen-power-inductor"
 version = "0.1.0"
 dependencies = [
@@ -7600,6 +7623,13 @@ name = "sparksmith-gen-standoff"
 version = "0.1.0"
 dependencies = [
  "sparksmith-generator-abi",
+ "sparksmith-generator-sdk",
+]
+
+[[package]]
+name = "sparksmith-gen-step-fixture"
+version = "0.1.0"
+dependencies = [
  "sparksmith-generator-sdk",
 ]
 
@@ -7709,9 +7739,19 @@ dependencies = [
  "sha2 0.10.9",
  "sparksmith-core",
  "sparksmith-generators",
+ "sparksmith-parts-contract",
  "tempfile",
  "thiserror 2.0.21",
  "zip",
+]
+
+[[package]]
+name = "sparksmith-items"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -7723,6 +7763,16 @@ dependencies = [
  "serde_json",
  "sparksmith-core",
  "sparksmith-fabcheck",
+]
+
+[[package]]
+name = "sparksmith-parts-contract"
+version = "0.1.0"
+dependencies = [
+ "schemars",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -7766,7 +7816,9 @@ dependencies = [
  "solidcraft-viewport",
  "solidcraft-viewport-egui",
  "solidcraft-viewport-gpu",
+ "spade",
  "sparksmith-core",
+ "sparksmith-items",
  "tempfile",
  "tiny-skia",
  "toml 1.1.8+spec-1.1.0",
@@ -10291,6 +10343,7 @@ dependencies = [
  "sparksmith-solidcraft",
  "syn 2.0.119",
  "tempfile",
+ "zip",
 ]
 
 [[package]]

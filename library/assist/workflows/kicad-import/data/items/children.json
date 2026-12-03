@@ -1,0 +1,9 @@
+{"format": 1, "name": "children", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "children", "at": "/rows", "key": "part", "columns": [
+    {"id": "part", "title": "Part", "kind": "text"},
+    {"id": "number", "title": "Part number", "kind": "text"},
+    {"id": "sheet", "title": "Datasheet", "kind": "text"},
+    {"id": "state", "title": "State", "kind": "text"},
+    {"id": "note", "title": "Note", "kind": "text"}]}]}

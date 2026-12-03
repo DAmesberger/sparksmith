@@ -4,6 +4,8 @@
 //! - 0 `sparksmith-units-derive`: the core's compile-time derive of the
 //!   millimetre wire form of its nanometre records.
 //! - 1 `sparksmith-core`: document, commands, engine. Pure: no files, UI or Solidcraft.
+//!   `sparksmith-items`: the item layouts a plugin shows, their answers and
+//!   drawings (serde only), read by the automation session and drawn by the UI toolkit.
 //! - 2 `sparksmith-io`: file effects. `sparksmith-help-search`: the one help search
 //!   over the core's help index (full text and embeddings; it reads no files). `sparksmith-kicad`: KiCad board import over the
 //!   command engine (it reads the bytes it is given). `sparksmith-solidcraft`: native 3D via `solidcraft-engine` only.
@@ -19,6 +21,11 @@
 //! `sparksmith-fabcheck` (production files read back and compared) is a leaf
 //! the core ships, so that every export reads its own files back; other crates
 //! may use it as a dev-dependency only; `xtask` uses it directly.
+//!
+//! `sparksmith-parts-contract` (the wire contract with an online parts
+//! library: routes, documents, limits, hashes, sign-in) is a leaf, so a
+//! parts server can build against it without the editor; the core uses its
+//! identities and bounds.
 //!
 //! Generator plugins sit beside the layers:
 //! - `sparksmith-generator-abi` is a leaf: wire types any crate may use; it
@@ -36,6 +43,7 @@ use std::process::Command;
 const LAYERS: &[(&str, u8)] = &[
     ("sparksmith-units-derive", 0),
     ("sparksmith-core", 1),
+    ("sparksmith-items", 1),
     ("sparksmith-io", 2),
     ("sparksmith-help-search", 2),
     ("sparksmith-kicad", 2),
@@ -73,7 +81,9 @@ const UI_USERS: &[&str] = &["sparksmith", "sparksmith-ui"];
 const CORE_FORBIDDEN: &[&str] = &["tempfile"];
 
 /// Leaf crates: below every layer, depending on no workspace crate.
-const LEAVES: &[&str] = &["sparksmith-generator-abi", READERS];
+const LEAVES: &[&str] = &["sparksmith-generator-abi", READERS, PARTS_CONTRACT];
+/// The wire contract with an online parts library (`docs/parts-contract.md`).
+const PARTS_CONTRACT: &str = "sparksmith-parts-contract";
 /// The verification readers (Gerber, Excellon, comparison): a leaf the core
 /// ships (`fabrication::readback`), so the check before an export is one;
 /// other workspace crates may use it only as a dev-dependency.

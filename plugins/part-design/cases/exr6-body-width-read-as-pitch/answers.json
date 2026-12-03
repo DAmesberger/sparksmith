@@ -1,0 +1,141 @@
+[
+  {
+    "step": "find-pages",
+    "result": {
+      "document": "exr6.pdf",
+      "pin_table": 1,
+      "drawing": 2,
+      "ordering": 3
+    }
+  },
+  {
+    "step": "package",
+    "result": {
+      "code": "SOT-23-6",
+      "terminals": 6,
+      "pitch": "0.95mm"
+    }
+  },
+  {
+    "step": "package-values",
+    "result": {
+      "params": {},
+      "stated": {
+        "count": 6,
+        "pitch": {
+          "value": 1.6
+        }
+      }
+    }
+  },
+  {
+    "step": "pin-table",
+    "result": {
+      "pins": [
+        {
+          "number": "1",
+          "name": "IN",
+          "type": "P",
+          "functions": [
+            {
+              "label": "IN",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "2",
+          "name": "GND",
+          "type": "P",
+          "functions": [
+            {
+              "label": "GND",
+              "direction": "power_input"
+            }
+          ]
+        },
+        {
+          "number": "3",
+          "name": "EN",
+          "type": "I",
+          "functions": [
+            {
+              "label": "EN",
+              "direction": "input"
+            }
+          ]
+        },
+        {
+          "number": "4",
+          "name": "NC",
+          "type": "-",
+          "functions": []
+        },
+        {
+          "number": "5",
+          "name": "OUT",
+          "type": "O",
+          "functions": [
+            {
+              "label": "OUT",
+              "direction": "power_output"
+            }
+          ]
+        },
+        {
+          "number": "6",
+          "name": "FB",
+          "type": "I",
+          "functions": [
+            {
+              "label": "FB",
+              "direction": "input"
+            }
+          ]
+        }
+      ],
+      "peripherals": []
+    }
+  },
+  {
+    "step": "pin-defaults",
+    "result": {
+      "defaults": []
+    }
+  },
+  {
+    "step": "device-modes",
+    "result": {
+      "modes": []
+    }
+  },
+  {
+    "step": "pin-rules",
+    "result": {
+      "rules": []
+    }
+  },
+  {
+    "step": "marking-page",
+    "result": {
+      "document": "exr6.pdf",
+      "page": 3,
+      "quote": "TOP MARKING"
+    }
+  },
+  {
+    "step": "marking",
+    "result": {
+      "lines": [
+        {
+          "parts": [
+            {
+              "text": "EX6",
+              "kind": "text"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

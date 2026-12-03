@@ -67,12 +67,11 @@ impl Harness {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
+        let output = crate::test_frame::run(ctx, input, |ui| {
             effects.extend(files.tick(ui.ctx()));
             files.observe(engine, *now);
             files.dialogs(ui.ctx());
         });
-        output.textures_delta.clear();
         let mut painted = Vec::new();
         for shape in &output.shapes {
             texts(&shape.shape, &mut painted);
@@ -273,124 +272,6 @@ fn automatic_cleanup_after_restore_preserves_a_changed_source() -> Fallible {
     Ok(())
 }
 
-/// An original two-resistor KiCad board (written here; no KiCad files).
-const KICAD_BOARD: &str = r#"(kicad_pcb (version 20240108) (generator "sparksmith_test")
-  (general (thickness 1.6))
-  (layers (0 "F.Cu" signal) (31 "B.Cu" signal) (44 "Edge.Cuts" user))
-  (setup (pad_to_mask_clearance 0))
-  (net 0 "") (net 1 "SIG")
-  (footprint "Demo:R_0805" (layer "F.Cu") (at 10 10)
-    (property "Reference" "R1" (at 0 -2 0) (layer "F.SilkS"))
-    (pad "1" smd rect (at -1 0) (size 0.8 0.6) (layers "F.Cu") (net 1 "SIG"))
-    (pad "2" smd rect (at 1 0) (size 0.8 0.6) (layers "F.Cu")))
-  (gr_rect (start 0 0) (end 20 20) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
-)
-"#;
-
-/// File › Import KiCad project… with a project file: the CLI's import
-/// runs on the file worker (saying so), the new project arrives with its
-/// report, and the app adopts it unsaved, its first save proposing the
-/// KiCad project's folder and name.
-#[test]
-fn a_kicad_import_arrives_unsaved_with_its_report() -> Fallible {
-    let mut h = Harness::new()?;
-    let kicad = h.dir.path().join("kicad");
-    std::fs::create_dir_all(&kicad)?;
-    std::fs::write(kicad.join("demo.kicad_pcb"), KICAD_BOARD)?;
-    let project = kicad.join("demo.kicad_pro");
-    std::fs::write(&project, b"{}")?;
-    h.files.request(Action::ImportKicadPath(project.clone()));
-    assert!(h.files.importing());
-    h.until("the imported project", |h| {
-        h.effects
-            .iter()
-            .any(|e| matches!(e, Effect::Imported { .. }))
-    })?;
-    assert!(!h.files.importing());
-    let Some(Effect::Imported {
-        document,
-        source,
-        report,
-    }) = h
-        .effects
-        .drain(..)
-        .find(|e| matches!(e, Effect::Imported { .. }))
-    else {
-        return Err("no import".into());
-    };
-    assert_eq!(source, project);
-    assert_eq!(report.counts.footprints, 1);
-    let names: Vec<_> = document
-        .project
-        .library
-        .components
-        .iter()
-        .map(|c| c.meta.name.clone())
-        .collect();
-    assert_eq!(
-        names,
-        ["R_0805"],
-        "the footprint name without its library nickname"
-    );
-    h.engine.replace_document(*document)?;
-    h.files.adopt_imported(&h.engine, source)?;
-    assert!(h.files.dirty());
-    assert_eq!(h.files.path(), None);
-    let (folder, name) = h.files.save_proposal();
-    assert_eq!(folder, kicad.as_path());
-    assert_eq!(name, "demo.sparksmith");
-    Ok(())
-}
-
-/// Stop ends a running import: nothing is imported, and the next one runs.
-#[test]
-fn a_stopped_import_imports_nothing_and_the_next_one_runs() -> Fallible {
-    let mut h = Harness::new()?;
-    let board = h.dir.path().join("demo.kicad_pcb");
-    std::fs::write(&board, KICAD_BOARD)?;
-    h.files.request(Action::ImportKicadPath(board.clone()));
-    assert!(h.files.import_stoppable());
-    h.files.stop_import();
-    assert!(!h.files.import_stoppable());
-    assert!(
-        h.files
-            .activity()
-            .is_some_and(|(text, _)| text.starts_with("Stopping the import"))
-    );
-    h.until("the import to stop", |h| !h.files.importing())?;
-    assert!(h.effects.is_empty());
-    assert_eq!(
-        h.files.take_status().map(|(_, text)| text).as_deref(),
-        Some("Import stopped; nothing was imported")
-    );
-    h.files.request(Action::ImportKicadPath(board));
-    h.until("the imported project", |h| {
-        h.effects
-            .iter()
-            .any(|e| matches!(e, Effect::Imported { .. }))
-    })
-}
-
-/// A KiCad file that is not a board says why, and nothing is replaced.
-#[test]
-fn a_failed_kicad_import_says_why() -> Fallible {
-    let mut h = Harness::new()?;
-    let board = h.dir.path().join("broken.kicad_pcb");
-    std::fs::write(&board, b"(not a board)")?;
-    h.files.request(Action::ImportKicadPath(board));
-    h.until("the refusal", |h| !h.files.busy())?;
-    h.frame(vec![]);
-    let status = h.files.take_status().ok_or("no status")?;
-    assert_eq!(status.0, Level::Error);
-    assert!(status.1.starts_with("Import failed: "), "{}", status.1);
-    assert!(
-        h.effects
-            .iter()
-            .all(|e| !matches!(e, Effect::Imported { .. }))
-    );
-    Ok(())
-}
-
 /// Nothing unsaved: quitting closes the window at once, with no dialog.
 #[test]
 fn quitting_a_saved_project_closes_without_asking() -> Fallible {
@@ -582,7 +463,7 @@ fn a_first_save_names_an_untitled_project_after_its_file() -> Fallible {
 }
 
 /// E2E run 6, finding 6: a project file written while the project was
-/// still Untitled (an import, or a first save that did not finish) takes
+/// still Untitled (a first save that did not finish) takes
 /// its file's name at the next ⌘S; a name someone chose is kept.
 #[test]
 fn saving_an_untitled_project_under_its_file_names_it() -> Fallible {
@@ -659,14 +540,14 @@ fn a_save_another_program_blocks_is_tried_again() -> Fallible {
     );
     assert!(h.files.dirty() && h.files.prompting());
     h.click("Cancel")?;
-    assert!(h.files.in_use.is_none());
+    assert!(h.files.not_saved.is_none());
     assert_eq!(h.files.controller.prompt, Some(Transition::New));
     h.files.controller.prompt = None;
 
     refuse(&mut h)?;
     h.click("Try again")?;
     h.until("the write", |h| !h.files.busy())?;
-    assert!(h.files.in_use.is_none());
+    assert!(h.files.not_saved.is_none());
     assert_eq!(sparksmith_io::read_project(&path)?.project.name, "Blocked");
     assert!(!copy.exists());
     assert_eq!(h.files.controller.unsaved, None);
@@ -689,7 +570,7 @@ fn a_locked_file_is_said_at_once() -> Fallible {
     let holder = std::fs::File::open(&path)?;
     holder.lock()?;
     h.files.request(Action::Save);
-    h.until("the refusal", |h| h.files.in_use.is_some())?;
+    h.until("the refusal", |h| h.files.not_saved.is_some())?;
     assert!(!h.files.saving() && h.files.dirty());
     assert_eq!(h.files.activity(), None);
     drop(holder);
@@ -698,6 +579,83 @@ fn a_locked_file_is_said_at_once() -> Fallible {
     h.until("the write", |h| !h.files.busy())?;
     assert_eq!(sparksmith_io::read_project(&path)?.project.name, "Locked");
     assert!(!h.dir.path().join("locked (unsaved 1).sparksmith").exists());
+    Ok(())
+}
+
+/// GUI check 2, N2: a write-protected file is not replaced silently: the
+/// dialog says so, Cancel leaves everything, and Replace replaces it, still
+/// write-protected.
+#[test]
+fn a_write_protected_file_is_replaced_only_when_the_person_says_so() -> Fallible {
+    let mut h = Harness::new()?;
+    let path = h.dir.path().join("protected.sparksmith");
+    sparksmith_io::write_project(&path, &h.engine.to_file())?;
+    let (_, identity) = sparksmith_io::open_project(&path)?;
+    let before = std::fs::read(&path)?;
+    let writable = std::fs::metadata(&path)?.permissions();
+    let mut protected = writable.clone();
+    protected.set_readonly(true);
+    std::fs::set_permissions(&path, protected.clone())?;
+    h.files
+        .adopt(&h.engine, Some(path.clone()), Some(identity), false)?;
+    h.edit("Replaced")?;
+    for choice in ["Cancel", "Replace"] {
+        h.files.request(Action::Save);
+        h.until("the refusal", |h| h.files.not_saved.is_some())?;
+        assert!(h.files.dirty());
+        assert_eq!(std::fs::read(&path)?, before);
+        let painted = h.shown();
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text.contains("write-protected")),
+            "{painted:?}"
+        );
+        h.click(choice)?;
+        h.until("the answer", |h| !h.files.busy())?;
+        assert!(h.files.not_saved.is_none());
+    }
+    assert_eq!(sparksmith_io::read_project(&path)?.project.name, "Replaced");
+    assert!(!h.files.dirty());
+    assert_eq!(std::fs::metadata(&path)?.permissions(), protected);
+    std::fs::set_permissions(&path, writable)?;
+    Ok(())
+}
+
+/// A PDF over a write-protected file is not written: Cancel leaves it, and
+/// Replace writes it, still write-protected.
+#[test]
+fn a_write_protected_pdf_is_replaced_only_when_the_person_says_so() -> Fallible {
+    let mut h = Harness::new()?;
+    let path = h.dir.path().join("schematic.pdf");
+    std::fs::write(&path, b"theirs")?;
+    let writable = std::fs::metadata(&path)?.permissions();
+    let mut protected = writable.clone();
+    protected.set_readonly(true);
+    std::fs::set_permissions(&path, protected.clone())?;
+    for choice in ["Cancel", "Replace"] {
+        let ticket = h
+            .files
+            .begin(Kind::SchematicPdf, None)
+            .ok_or("no export started")?;
+        let picked = Event::Picked(ticket, Kind::SchematicPdf, Some(path.clone()));
+        h.files.event_sender.send(picked)?;
+        h.until("the refusal", |h| h.files.not_saved.is_some())?;
+        assert_eq!(std::fs::read(&path)?, b"theirs");
+        let painted = h.shown();
+        assert!(
+            painted
+                .iter()
+                .any(|(text, _)| text == "The PDF was not written"),
+            "{painted:?}"
+        );
+        h.click(choice)?;
+        h.until("the answer", |h| !h.files.busy())?;
+        assert!(h.files.not_saved.is_none());
+    }
+    assert!(std::fs::read(&path)?.starts_with(b"%PDF-"));
+    assert_eq!(std::fs::metadata(&path)?.permissions(), protected);
+    std::fs::set_permissions(&path, writable)?;
     Ok(())
 }
 
@@ -861,23 +819,6 @@ fn an_exit_that_cannot_keep_the_work_says_why() -> Fallible {
     let kept = h.files.keep_for_recovery(&mut |_| {});
     assert!(kept.as_ref().is_err_and(|why| !why.is_empty()), "{kept:?}");
     assert!(h.files.dirty());
-    Ok(())
-}
-
-/// A running import is stopped by the exit, which keeps the work without
-/// waiting for it.
-#[test]
-fn an_exit_stops_a_running_import() -> Fallible {
-    let mut h = Harness::new()?;
-    h.edit("Kept")?;
-    let board = h.dir.path().join("demo.kicad_pcb");
-    std::fs::write(&board, KICAD_BOARD)?;
-    let ticket = h.files.begin(Kind::Import, None).ok_or("no import")?;
-    let cancel = Cancel::default();
-    h.files.send(Job::Import(ticket, board, cancel.clone()));
-    assert_eq!(h.files.keep_for_recovery(&mut |_| {}), Ok(true));
-    assert!(cancel.is_set());
-    assert_eq!(h.recoverable()?, ["Kept"]);
     Ok(())
 }
 
@@ -1138,5 +1079,42 @@ fn continuous_editing_is_snapshotted_within_the_maximum_interval() -> Fallible {
     h.until("a snapshot during continuous editing", |h| {
         h.recoverable().is_ok_and(|names| names == [name.as_str()])
     })?;
+    Ok(())
+}
+
+/// Run 4, A25: Restore reads the file the session was saved from, so the
+/// app can make the recovery one undo step over it; a session whose file
+/// is gone carries none.
+#[test]
+fn a_restore_carries_the_file_it_was_saved_from() -> Fallible {
+    for exists in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let original = dir.path().join("board.sparksmith");
+        let saved = Engine::demo()?.to_file();
+        if exists {
+            sparksmith_io::persistence::write_project(&original, &saved)?;
+        }
+        let mut recovered = saved.clone();
+        recovered.project.name = "Recovered".into();
+        RecoveryStore::new(&dir.path().join("recovery"))?.write(&recovered, Some(&original))?;
+        let mut h = Harness::in_dir(dir)?;
+        h.until("the recovery question", |h| !h.files.recoveries.is_empty())?;
+        h.click("Restore")?;
+        h.until("the restored project", |h| !h.effects.is_empty())?;
+        let Some(Effect::Replace {
+            document,
+            recovered: true,
+            saved: carried,
+            ..
+        }) = h.effects.pop()
+        else {
+            return Err("expected the restored project".into());
+        };
+        assert_eq!(document.project.name, "Recovered");
+        assert_eq!(
+            carried.map(|s| s.project.name),
+            exists.then(|| saved.project.name.clone())
+        );
+    }
     Ok(())
 }

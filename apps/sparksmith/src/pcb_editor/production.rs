@@ -36,7 +36,7 @@ use sparksmith_core::fabrication::{
 };
 use sparksmith_core::issues::Severity;
 use sparksmith_core::model::Document;
-use sparksmith_core::model::production::accepted_words;
+use sparksmith_core::model::production::waiver_words;
 use sparksmith_core::rules::RuleProfile;
 use sparksmith_core::{Engine, Operation, ReportKey};
 use sparksmith_io::fabrication::{ExportReport, ExportRequest, Progress};
@@ -54,7 +54,7 @@ pub(super) const UNNAMED: &str = "Save or name the project first: the files take
 
 /// The production files' base name: the options' own, else the project's.
 /// An Untitled project takes the name its first save gives it: its own
-/// file's (one saved as Untitled), else the KiCad or recovery file it came
+/// file's (one saved as Untitled), else the recovery file it came
 /// from. A new project neither saved nor named has none (`None`): Export
 /// waits for a name rather than writing "Untitled" files.
 pub(super) fn files_stem(
@@ -142,15 +142,28 @@ pub(super) struct ProductionDialog {
     opening: bool,
 }
 
+/// Every installed fab profile the check can run under: the user's own,
+/// then the shipped ones (JLCPCB, PCBWay, Standard) that no user profile of
+/// the same id replaces (run 4, A22: only the board's profile and the
+/// user's were offered, so a shipped one was reachable only in Rules…).
+fn installed(library: Option<&ProfileLibrary>) -> Vec<RuleProfile> {
+    let Some(listing) = library.and_then(|l| l.list().ok()) else {
+        return Vec::new();
+    };
+    let mut out = listing.profiles;
+    for builtin in listing.builtins {
+        if !out.iter().any(|p| p.id == builtin.id) {
+            out.push(builtin);
+        }
+    }
+    out
+}
+
 impl ProductionDialog {
     /// A new dialog writing into `folder` (the project's kept production
     /// folder) when that folder still exists.
     pub(super) fn new(library: Option<ProfileLibrary>, folder: Option<PathBuf>) -> Self {
-        let user_profiles = library
-            .as_ref()
-            .and_then(|l| l.list().ok())
-            .map(|l| l.profiles)
-            .unwrap_or_default();
+        let user_profiles = installed(library.as_ref());
         Self {
             library,
             user_profiles,
@@ -201,9 +214,18 @@ impl ProductionDialog {
             Pick::Board,
             format!("{} · this board", engine.project().rules.profile_name()),
         )];
+        // The board's own profile is the first row; the same profile
+        // again would read as a second choice.
+        let own = engine
+            .project()
+            .rules
+            .profile
+            .as_ref()
+            .map(|p| p.id.as_str());
         out.extend(
             self.user_profiles
                 .iter()
+                .filter(|p| Some(p.id.as_str()) != own)
                 .map(|p| (Pick::User(p.id.clone()), p.name.clone())),
         );
         if let (Pick::User(id), Err(_)) = (&self.pick, self.profile()) {
@@ -228,7 +250,7 @@ impl ProductionDialog {
     /// longer reads has none: what was read before is not what is there.
     fn reload_profiles(&mut self) {
         if let Some(library) = &self.library {
-            self.user_profiles = library.list().map(|l| l.profiles).unwrap_or_default();
+            self.user_profiles = installed(Some(library));
         }
     }
 
@@ -638,14 +660,51 @@ pub fn size_text(bytes: usize) -> String {
     }
 }
 
+/// Whether a finding is one unrouted pad (`board.unrouted`, one per pad).
+fn is_unrouted(item: &sparksmith_core::fabrication::preflight::PreflightItem) -> bool {
+    item.code == "board.unrouted"
+}
+
+/// "52 pads unrouted on 16 nets", or `None` when every pad is routed: the
+/// one wording of the open unrouted pads, for the result line and for why
+/// Export is off, so the two never count them apart (run 5, N1 follow-up).
+fn unrouted_words(report: &PreflightReport) -> Option<String> {
+    let open: Vec<_> = report
+        .items
+        .iter()
+        .filter(|i| is_unrouted(i) && i.waiver.is_none())
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    let nets: std::collections::BTreeSet<_> = open
+        .iter()
+        .flat_map(|i| i.objects.iter())
+        .filter_map(|o| match o {
+            sparksmith_core::ObjectRef::Net { id } => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let pads = if open.len() == 1 { "pad" } else { "pads" };
+    let in_nets = if nets.len() == 1 { "net" } else { "nets" };
+    Some(format!(
+        "{} {pads} unrouted on {} {in_nets}",
+        open.len(),
+        nets.len()
+    ))
+}
+
 /// "2 errors · 1 warning · 1 waived", or "No issues".
+/// Unrouted pads are counted apart, by pad and by net, as Issues lists
+/// them (one row per net): the same findings read "52 errors" here and "16
+/// to do" in Issues before (run 4, N1). They still block the export.
 pub fn report_summary(report: &PreflightReport) -> String {
     let mut parts = Vec::new();
     let unwaived = |s: Severity| {
         report
             .items
             .iter()
-            .filter(|i| i.severity == s && i.waiver.is_none())
+            .filter(|i| i.severity == s && i.waiver.is_none() && !is_unrouted(i))
             .count()
     };
     for (severity, level) in [
@@ -656,6 +715,9 @@ pub fn report_summary(report: &PreflightReport) -> String {
         let n = unwaived(severity);
         if n > 0 {
             parts.push(level.count_words(n));
+        }
+        if severity == Severity::Error {
+            parts.extend(unrouted_words(report));
         }
     }
     if report.waived > 0 {
@@ -671,6 +733,41 @@ pub fn report_summary(report: &PreflightReport) -> String {
 /// The link to the guide that says how to clear what disables Export.
 const WHY_OFF: &str = "Why is Export off?";
 
+/// Why Export is off while errors block it, counted as the result line
+/// counts them: unrouted pads apart from the other errors and in the same
+/// words ([`unrouted_words`]), as in "Fix or waive the 38 errors and route
+/// the 52 pads unrouted on 16 nets first; 1 cannot be waived". Run 5: the
+/// line said 38 errors and this said 90, the unrouted pads counted again.
+fn blocked_words(report: &PreflightReport) -> String {
+    let errors: Vec<_> = report
+        .items
+        .iter()
+        .filter(|i| i.blocks() && !is_unrouted(i))
+        .collect();
+    let fixed_only = errors.iter().filter(|i| !i.offers_waiver()).count();
+    let fix = match (errors.len(), fixed_only) {
+        (0, _) => None,
+        (1, 1) => Some("Fix the error".to_owned()),
+        (1, _) => Some("Fix or waive the error".to_owned()),
+        (n, k) if k == n => Some(format!("Fix the {}", Level::Error.count_words(n))),
+        (n, _) => Some(format!("Fix or waive the {}", Level::Error.count_words(n))),
+    };
+    let tail = match (errors.len(), fixed_only) {
+        (_, 0) => String::new(),
+        (1, _) => "; it cannot be waived".to_owned(),
+        (n, k) if k == n => "; they cannot be waived".to_owned(),
+        (_, k) => format!("; {k} cannot be waived"),
+    };
+    let head = match (fix, unrouted_words(report)) {
+        (Some(fix), Some(unrouted)) => format!("{fix} and route the {unrouted}"),
+        (Some(fix), None) => fix,
+        (None, Some(unrouted)) => format!("Route the {unrouted}"),
+        // Every blocking finding is an error, unrouted or not; kept total.
+        (None, None) => format!("Fix the {}", Level::Error.count_words(report.blocking)),
+    };
+    format!("{head} first{tail}")
+}
+
 /// Why Export is disabled, or `None` when it can run.
 pub(super) fn export_blocked(
     dialog: &ProductionDialog,
@@ -684,45 +781,22 @@ pub(super) fn export_blocked(
     match report {
         None => return Some("Checking the design…".into()),
         Some(Err(error)) => return Some(error.clone()),
-        // Errors only a profile that allows the board resolves are not
-        // waived: say so.
-        Some(Ok(report))
-            if report.blocking > 0
-                && report
-                    .items
-                    .iter()
-                    .filter(|i| i.blocks())
-                    .all(|i| !i.offers_waiver()) =>
-        {
+        Some(Ok(report)) if report.blocking > 0 => {
             let blocking = || report.items.iter().filter(|i| i.blocks());
-            // Only a finding with needs is resolved by another profile.
-            return Some(if blocking().any(|i| i.code == "rules.no_fab_profile") {
-                "Choose a fab profile first".into()
-            } else if blocking().any(|i| i.needs.is_some()) {
-                "Fix the design or switch to a fab profile that allows it first".into()
-            } else if report.blocking == 1 {
-                "Fix the error first; it cannot be waived".into()
-            } else {
-                format!(
-                    "Fix the {} errors first; they cannot be waived",
-                    report.blocking
-                )
-            });
-        }
-        Some(Ok(report)) if report.blocking == 1 => {
-            return Some("Fix or waive the error first".into());
-        }
-        Some(Ok(report)) if report.blocking > 1 => {
-            let fixed_only = report
-                .items
-                .iter()
-                .filter(|i| i.blocks() && !i.offers_waiver())
-                .count();
-            let words = format!("Fix or waive the {} errors first", report.blocking);
-            return Some(match fixed_only {
-                0 => words,
-                n => format!("{words}; {n} cannot be waived"),
-            });
+            // Errors only a profile that allows the board resolves are not
+            // waived: say so. Only a finding with needs is resolved by
+            // another profile.
+            if blocking().all(|i| !i.offers_waiver()) {
+                if blocking().any(|i| i.code == "rules.no_fab_profile") {
+                    return Some("Choose a fab profile first".into());
+                }
+                if blocking().any(|i| i.needs.is_some()) {
+                    return Some(
+                        "Fix the design or switch to a fab profile that allows it first".into(),
+                    );
+                }
+            }
+            return Some(blocked_words(report));
         }
         Some(Ok(_)) => {}
     }
@@ -804,14 +878,16 @@ impl PcbEditor {
         let output = stem.as_deref().and_then(|s| dialog.output(s));
         let report = dialog.current(engine).cloned();
         let blocked = export_blocked(&dialog, report.as_ref(), stem.is_some(), output.as_ref());
-        // The footer's status line says why errors keep Export disabled, as
-        // a review's says its gate; the other reasons show in the body.
+        // Why errors keep Export disabled is said in the body, under the
+        // result, in the kit's wrapped refusal row: the footer's one status
+        // line cut it to "Fix or waive the 38 er…" (run 6). The footer keeps
+        // the export's progress.
         let errors = matches!(&report, Some(Ok(report)) if report.blocking > 0);
+        let reason = blocked.clone().filter(|_| errors);
         let status = dialog
             .progress
             .as_ref()
-            .map(|p| format!("Step {} of {} · {}", p.step, p.total, p.label))
-            .or_else(|| blocked.clone().filter(|_| errors));
+            .map(|p| format!("Step {} of {} · {}", p.step, p.total, p.label));
         // A missing profile is named for as long as it is picked.
         let refusal_text = dialog.profile().err().or_else(|| dialog.refusal.clone());
         let panel = DialogPanel {
@@ -833,6 +909,7 @@ impl PcbEditor {
                 report.as_ref(),
                 output.as_ref(),
                 stem.as_deref(),
+                reason.as_deref(),
             );
         });
         let mut close = false;
@@ -888,6 +965,7 @@ fn body(
     report: Option<&Result<PreflightReport, String>>,
     output: Option<&PathBuf>,
     stem: Option<&str>,
+    blocked: Option<&str>,
 ) -> Option<Operation> {
     let mut op = None;
     if let Some(p) = &dialog.progress
@@ -930,6 +1008,9 @@ fn body(
                 Some(Err(_)) => {}
                 Some(Ok(report)) => {
                     kit::value_row(ui, "Result", &report_summary(report));
+                    if let Some(reason) = blocked {
+                        kit::refusal_wrapped(ui, reason);
+                    }
                     if report.blocking > 0 {
                         help_sheet::guide_row(ui, WHY_OFF, "guide/export-disabled");
                     }
@@ -1296,6 +1377,13 @@ fn findings(
     required: bool,
 ) -> Option<Operation> {
     let under = dialog.profile().ok().flatten();
+    // What the fabricator does not state is accepted only with a reason.
+    let required = required
+        || report.items.iter().any(|i| {
+            dialog.waiving.ticked.contains(&i.key)
+                && (i.not_stated.is_some()
+                    || sparksmith_core::fabrication::preflight::needs_reason(&i.code))
+        });
     let w = &mut dialog.waiving;
     // Keep only ticks of findings that can still be waived.
     let can: BTreeSet<&str> = report
@@ -1499,7 +1587,7 @@ fn row_tip(item: &PreflightItem) -> String {
         } else {
             format!("Waived: {}", waiver.reason)
         });
-        tip.extend(accepted_words(&waiver.accepted).map(|a| format!("Accepted: {a}")));
+        tip.extend(waiver_words(waiver).map(|a| format!("Accepted: {a}")));
     }
     if let Some(lapsed) = &item.lapsed {
         tip.push(lapsed.text.clone());

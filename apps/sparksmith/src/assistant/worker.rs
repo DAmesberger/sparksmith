@@ -50,6 +50,8 @@ pub struct RunCall {
     pub grant: Grant,
     pub turn: Option<String>,
     pub entry: bool,
+    /// An entry rehearsed on a fork, with nothing kept (`dry_run`).
+    pub dry_run: bool,
 }
 
 /// What the turn's thread tells the window.
@@ -170,6 +172,8 @@ pub enum FromRun {
     Work(Work, Sender<()>),
     /// The run ended, or was refused before anything ran.
     Done(Box<Result<WorkflowOutcome, String>>),
+    /// A plugin run's news (`super::plugin_worker`).
+    Plugin(super::plugin_worker::FromPlugin),
 }
 
 /// A workflow run in the chat.
@@ -182,6 +186,9 @@ pub struct RunJob {
     pub run: Option<String>,
     /// The workflow's result step, whose result the model is told.
     pub result_step: String,
+    /// A plugin run: what the person did in its items, or Stop. `None`
+    /// for a run of the steps runner, whose answers go on `answers`.
+    pub waited: Option<Sender<sparksmith_assist::engine::Waited>>,
 }
 
 impl RunJob {
@@ -192,9 +199,9 @@ impl RunJob {
 
 /// The window's session, as a run's desk: each call and each piece of work
 /// is sent to the window and waited for.
-struct WindowDesk<'a> {
-    tx: &'a Sender<FromRun>,
-    wake: &'a (dyn Fn() + Send + Sync),
+pub(super) struct WindowDesk<'a> {
+    pub(super) tx: &'a Sender<FromRun>,
+    pub(super) wake: &'a (dyn Fn() + Send + Sync),
 }
 
 impl WindowDesk<'_> {
@@ -220,6 +227,7 @@ impl Desk for WindowDesk<'_> {
             grant: grant.clone(),
             turn: turn.map(str::to_owned),
             entry: false,
+            dry_run: false,
         };
         self.ask(run, verb, input)
     }
@@ -229,6 +237,17 @@ impl Desk for WindowDesk<'_> {
             grant: grant.clone(),
             turn: turn.map(str::to_owned),
             entry: true,
+            dry_run: false,
+        };
+        self.ask(run, entry, params).envelope
+    }
+
+    fn rehearse(&mut self, grant: &Grant, turn: Option<&str>, entry: &str, params: Value) -> Value {
+        let run = RunCall {
+            grant: grant.clone(),
+            turn: turn.map(str::to_owned),
+            entry: true,
+            dry_run: true,
         };
         self.ask(run, entry, params).envelope
     }
@@ -347,5 +366,6 @@ pub fn start_run(
         cancel,
         run: None,
         result_step,
+        waited: None,
     })
 }

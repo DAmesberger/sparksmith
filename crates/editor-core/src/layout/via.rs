@@ -93,6 +93,9 @@ pub struct LayerChangeRequest {
 pub(super) fn add(project: &mut Project, request: ViaRequest) -> Result<Id> {
     let before = project.vias.iter().filter(|v| v.net == request.net).count();
     let id = insert(project, request)?;
+    if let Some(via) = project.via(id) {
+        check_inside(project, via)?;
+    }
     super::via_class::check_vias(project, request.net, before)?;
     check_clearance(project, id)?;
     Ok(id)
@@ -120,12 +123,8 @@ fn via_of(id: Id, request: ViaRequest) -> Via {
 
 /// Whether the document can hold the via `request` asks for, whatever the
 /// rules say of it.
-pub(super) fn check_held(
-    project: &Project,
-    request: &ViaRequest,
-    nets: &BTreeSet<Id>,
-) -> Result<()> {
-    check_shape(project, &via_of(0, *request), nets)
+pub(super) fn check_held(request: &ViaRequest, nets: &BTreeSet<Id>) -> Result<()> {
+    check_shape(&via_of(0, *request), nets)
 }
 
 fn unlocked(project: &mut Project, id: Id) -> Result<&mut Via> {
@@ -160,6 +159,9 @@ pub(super) fn move_to(project: &mut Project, id: Id, position: Point) -> Result<
         [position[0] - via.position[0], position[1] - via.position[1]],
     );
     via.position = position;
+    if let Some(via) = project.via(id) {
+        check_inside(project, via)?;
+    }
     let Some(index) = index else {
         return Err(Error::NotFound("unknown via".into()));
     };
@@ -724,7 +726,7 @@ impl<'a> ViaCx<'a> {
                         "A via on {name}: drill is {} mm from {}; {}",
                         mm_against(gap, need.mm),
                         near.describe(),
-                        need.text()
+                        need.text_at(limits.project(), gap)
                     ),
                     vec![me],
                 )
@@ -752,7 +754,7 @@ impl<'a> ViaCx<'a> {
                             "A via on {name}: drill is {} mm from {}; {}",
                             mm_against(gap, need.mm),
                             shape.words(project),
-                            need.text()
+                            need.text_at(limits.project(), gap)
                         ),
                         vec![me, shape.object],
                     )
@@ -777,7 +779,7 @@ impl<'a> ViaCx<'a> {
                             "Vias on {name} and {}: drills are {} mm apart; {}",
                             project.net_name(other.net),
                             mm_against(gap, need.mm),
-                            need.text()
+                            need.text_at(limits.project(), gap)
                         ),
                         vec![me, ObjectRef::Via { id: other.id }],
                     )
@@ -855,7 +857,7 @@ impl<'a> ViaCx<'a> {
                 issues.push(
                     Finding::new(
                         FindingCode::BoardHoleClearance,
-                        format!("{name} {how}; {}", need.text()),
+                        format!("{name} {how}; {}", need.text_at(limits.project(), gap)),
                         vec![me, shape.object],
                     )
                     .requiring(need.at_most(gap))
@@ -879,7 +881,7 @@ impl<'a> ViaCx<'a> {
                             "{name} and a via on {}: drills are {} mm apart; {}",
                             project.net_name(via.net),
                             mm_against(gap, need.mm),
-                            need.text()
+                            need.text_at(limits.project(), gap)
                         ),
                         vec![me, ObjectRef::Via { id: via.id }],
                     )
@@ -910,7 +912,11 @@ impl<'a> ViaCx<'a> {
                 issues.push(
                     Finding::new(
                         FindingCode::BoardHoleSpacing,
-                        format!("{name} and {}: holes {how}; {}", other.name, need.text()),
+                        format!(
+                            "{name} and {}: holes {how}; {}",
+                            other.name,
+                            need.text_at(limits.project(), gap)
+                        ),
                         vec![me, other.object()],
                     )
                     .requiring(need.at_most(gap))
@@ -941,14 +947,18 @@ pub(super) fn edge_text(
     let edge = limits.clearance(kind, None, CopperObject::BoardEdge, None);
     match edges.verdict(ring, edge) {
         EdgeVerdict::Clear => None,
-        EdgeVerdict::Outside => Some(("extends beyond the board edge".into(), None, None)),
+        EdgeVerdict::Outside => Some((
+            "extends beyond the board edge".into(),
+            None,
+            Some(super::copper::overhang(edges, ring)),
+        )),
         EdgeVerdict::Inside(kind) => Some((
             format!(
                 "lies in {}",
                 super::board_edge::EdgeLoopKind::Cutout(kind).describe()
             ),
             None,
-            None,
+            Some(super::copper::overhang(edges, ring)),
         )),
         EdgeVerdict::TooClose { gap, near } => {
             let need = limits.clearance_need(kind, None, CopperObject::BoardEdge, None);
@@ -957,7 +967,7 @@ pub(super) fn edge_text(
                     "is {} mm from {}; {}",
                     mm_against(gap, need.mm),
                     near.describe(),
-                    need.text()
+                    need.text_at(limits.project(), gap)
                 ),
                 need.at_most(gap),
                 Some(need.measured(gap)),
@@ -1014,14 +1024,31 @@ pub(super) fn validate(project: &Project, nets: &BTreeSet<Id>) -> Result<()> {
         if via.id == 0 || via.id >= project.next_id || !ids.insert(via.id) {
             return invalid("invalid or duplicate via identity");
         }
-        check_shape(project, via, nets)?;
+        check_shape(via, nets)?;
     }
     Ok(())
 }
 
+/// Whether a via's pad lies wholly on a board of `size`.
+pub(super) fn within(via: &Via, size: Point) -> bool {
+    let r = via.diameter / 2.0;
+    let [w, h] = size;
+    let [x, y] = via.position;
+    x - r >= -EPS && y - r >= -EPS && x + r <= w + EPS && y + r <= h + EPS
+}
+
+/// Refuses a via an edit puts off the board.
+pub(super) fn check_inside(project: &Project, via: &Via) -> Result<()> {
+    if within(via, project.board_size) {
+        Ok(())
+    } else {
+        invalid("via copper must lie inside the board outline")
+    }
+}
+
 /// What every stored via keeps: a net of the board, a ring round its drill,
-/// its copper on the board and a through span.
-fn check_shape(project: &Project, via: &Via, nets: &BTreeSet<Id>) -> Result<()> {
+/// its place in the working area and a through span.
+fn check_shape(via: &Via, nets: &BTreeSet<Id>) -> Result<()> {
     if !nets.contains(&via.net) {
         return invalid("via references an unknown net");
     }
@@ -1036,11 +1063,8 @@ fn check_shape(project: &Project, via: &Via, nets: &BTreeSet<Id>) -> Result<()> 
             "via drill must be positive and smaller than its pad, at most {MAX_DIAMETER_MM} mm"
         ));
     }
-    let r = via.diameter / 2.0;
-    let [w, h] = project.board_size;
-    let [x, y] = via.position;
-    if x - r < -EPS || y - r < -EPS || x + r > w + EPS || y + r > h + EPS {
-        return invalid("via copper must lie inside the board outline");
+    if !super::in_working_area(via.position) {
+        return invalid("via copper must lie inside the working area");
     }
     if let ViaSpan::Between { .. } = via.span {
         return Err(Error::Unsupported(

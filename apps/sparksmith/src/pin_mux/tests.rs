@@ -678,7 +678,8 @@ impl Harness {
         self.time += 0.4;
         let instance = instance(engine, id)?;
         let mut sent = None;
-        let output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))),
                 time: Some(self.time),
@@ -694,8 +695,7 @@ impl Harness {
                 }
             },
         );
-        let mut output = output;
-        output.textures_delta.clear();
+        let output = output;
         let mut texts = Vec::new();
         fn walk(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
             match shape {

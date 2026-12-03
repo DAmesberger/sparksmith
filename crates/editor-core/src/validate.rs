@@ -4,7 +4,7 @@ use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::instances;
 use crate::library::{self, Drafts};
-use crate::model::Project;
+use crate::model::{Project, collections};
 use crate::{layout, nets, schematic};
 use std::collections::BTreeSet;
 
@@ -63,30 +63,9 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
     if p.name.trim().is_empty() || p.name.len() > 256 {
         return Err(Error::Invalid("project name is empty or too long".into()));
     }
-    let lineages: BTreeSet<Id> = p.library.revisions().iter().map(|r| r.id.0).collect();
+    // Every collection, from its one declaration (`model::collections`).
     let mut ids = BTreeSet::new();
-    for id in lineages
-        .into_iter()
-        .chain(p.instances.iter().map(|i| i.id))
-        .chain(p.sheets.locals.iter().map(|i| i.id))
-        .chain(p.occurrences.iter().map(|o| o.id))
-        .chain(p.wires.iter().map(|w| w.id))
-        .chain(p.junctions.iter().map(|j| j.id))
-        .chain(p.labels.iter().map(|l| l.id))
-        .chain(p.sheet_symbols.iter().map(|s| s.id))
-        .chain(
-            p.sheet_symbols
-                .iter()
-                .flat_map(|s| s.pins.iter().map(|pin| pin.id)),
-        )
-        .chain(p.drawings.iter().map(|d| d.id))
-        .chain(p.tracks.iter().map(|t| t.id))
-        .chain(p.vias.iter().map(|v| v.id))
-        .chain(p.fills.iter().map(|f| f.id))
-        .chain(p.keepouts.iter().map(|k| k.id))
-        .chain(p.part_dimensions.iter().map(|d| d.id))
-        .chain(instances::variants::ids(p))
-    {
+    for id in collections::global_ids(p) {
         if id == 0 || id >= p.next_id || !ids.insert(id) {
             return Err(Error::Invalid("invalid global identity allocation".into()));
         }
@@ -111,6 +90,7 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
         schematic::validate(p)?;
         nets::validate(p)?;
     }
+    instances::blocks::check(p)?;
     layout::validate(p)?;
     Ok(())
 }
@@ -130,25 +110,7 @@ pub fn edited_document(before: &Project, after: &Project, drafts: &Drafts) -> Re
 /// Draft invariants against an already valid project.
 pub fn drafts_only(p: &Project, drafts: &Drafts) -> Result<()> {
     library::drafts::validate(drafts, &p.library)?;
-    let objects: BTreeSet<Id> = p
-        .instances
-        .iter()
-        .map(|i| i.id)
-        .chain(p.sheets.locals.iter().map(|i| i.id))
-        .chain(p.occurrences.iter().map(|o| o.id))
-        .chain(p.wires.iter().map(|w| w.id))
-        .chain(p.junctions.iter().map(|j| j.id))
-        .chain(p.labels.iter().map(|l| l.id))
-        .chain(p.sheet_symbols.iter().map(|s| s.id))
-        .chain(
-            p.sheet_symbols
-                .iter()
-                .flat_map(|s| s.pins.iter().map(|pin| pin.id)),
-        )
-        .chain(p.drawings.iter().map(|d| d.id))
-        .chain(p.tracks.iter().map(|t| t.id))
-        .chain(p.vias.iter().map(|v| v.id))
-        .collect();
+    let objects: BTreeSet<Id> = collections::object_ids(p).collect();
     for draft in &drafts.items {
         if draft.id.0 >= p.next_id || objects.contains(&draft.id.0) {
             return Err(Error::Invalid(format!(

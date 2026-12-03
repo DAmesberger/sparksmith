@@ -1,0 +1,499 @@
+//! A run block from its record's rows: open while the run goes, folded to
+//! the plugin's summary once it ended, and drawn again from a run's folder
+//! alone, read-only with the reason.
+use super::*;
+use sparksmith_generator_abi::step::Usage;
+
+type Fallible = Result<(), Box<dyn std::error::Error>>;
+
+const REVIEW: &str = r#"{"format": 1, "name": "review", "title": "Pins",
+    "parts": [{"part": "table", "id": "pins", "at": "/rows", "key": "number",
+        "columns": [{"id": "number", "title": "Number", "kind": "text"},
+                    {"id": "name", "title": "Name", "kind": "text", "editable": true}]}],
+    "actions": [{"id": "continue", "title": "Continue", "primary": true}]}"#;
+
+fn row(n: u64, event: Event, requests: Vec<Request>) -> StepRow {
+    StepRow {
+        record: "step".into(),
+        n,
+        event,
+        state_sha256: String::new(),
+        requests,
+        fuel: 0,
+        ms: 0.0,
+    }
+}
+
+/// A run that asks the model, shows the pins and is answered, then ends.
+fn rows(answered: bool) -> Vec<StepRow> {
+    let mut rows = vec![
+        row(
+            1,
+            Event::Resume,
+            vec![Request::Model {
+                id: 1,
+                prompt: "pin-table".into(),
+                values: r#"{"part":"TPS62130"}"#.into(),
+                context: vec!["page 26".into()],
+                schema: "pin-table".into(),
+                tools: Vec::new(),
+                samples: 1,
+            }],
+        ),
+        row(
+            2,
+            Event::Model {
+                id: 1,
+                answers: vec![r#"{"count":16}"#.into()],
+                handles: Vec::new(),
+                refusals: Vec::new(),
+                usage: Usage::default(),
+                samples: Vec::new(),
+            },
+            vec![Request::Item {
+                id: 2,
+                layout: "review".into(),
+                data: r#"{"rows":[{"number":"1","name":"VIN"}]}"#.into(),
+                waits: Waits::Once,
+                place: "chat".into(),
+            }],
+        ),
+    ];
+    if answered {
+        rows.push(row(
+            3,
+            Event::Answer {
+                id: 2,
+                action: "continue".into(),
+                values: r#"{"cells":[{"part":"pins","row":"1","column":"name","value":"PVIN"}]}"#
+                    .into(),
+            },
+            vec![Request::Done {
+                outcome: Outcome::Made,
+                summary: "made · 16 pins".into(),
+                result: "{}".into(),
+            }],
+        ));
+    }
+    rows
+}
+
+fn block(answered: bool) -> RunBlock {
+    let mut block = RunBlock::new("Part design");
+    block.set_layouts(&BTreeMap::from([("review".to_owned(), REVIEW.to_owned())]));
+    for row in rows(answered) {
+        block.apply(&row);
+    }
+    block
+}
+
+#[test]
+fn a_block_is_open_while_its_run_goes_and_folds_to_its_summary() {
+    let mut running = block(false);
+    running.set_waiting(&[2]);
+    assert!(running.open());
+    assert_eq!(running.line(), "waits for you");
+    assert_eq!(running.item_ids(), vec![2]);
+    let item = &running.items[&2];
+    assert_eq!(running.closed(item), None);
+    // Every step in order: the model request with what it got and answered.
+    assert!(
+        matches!(&running.steps[0], Step::Model { prompt, answered: Some(a), .. }
+        if prompt == "pin-table" && a.contains("16"))
+    );
+
+    let mut done = block(true);
+    done.finish(None, true);
+    assert!(!done.open());
+    assert_eq!(done.line(), "made · 16 pins");
+    assert_eq!(done.summary(), Some("made · 16 pins"));
+    assert_eq!(
+        done.closed(&done.items[&2]).as_deref(),
+        Some("Answered: continue")
+    );
+    // The answer is the item's: its cell shows the value given.
+    assert_eq!(done.items[&2].state.answer.cells.len(), 1);
+    // Opened by the person, it shows its steps again.
+    done.folded = Some(false);
+    assert!(done.open());
+}
+
+#[test]
+fn a_finished_run_draws_again_from_its_folder_alone() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    std::fs::write(
+        dir.path().join(ITEMS_FILE),
+        json!({"title": "Part design", "layouts": {"review": REVIEW},
+            "warning": "Not tuned for your model; it runs on the harness made for Baseline"})
+        .to_string(),
+    )?;
+    let mut record = String::new();
+    for row in rows(false) {
+        record.push_str(&serde_json::to_string(&row)?);
+        record.push('\n');
+    }
+    // A row of another kind in the record is passed over.
+    record.push_str("{\"record\":\"model\",\"n\":1}\n");
+    std::fs::write(dir.path().join(RECORD_FILE), record)?;
+    std::fs::write(
+        dir.path().join(RUN_FILE),
+        json!({"on": {}, "run": {"ended": {"outcome": "cancelled",
+            "summary": "stopped at the pins", "result": "{}"}}})
+        .to_string(),
+    )?;
+    let block = RunBlock::from_folder(dir.path())?;
+    assert_eq!(block.title, "Part design");
+    assert!(
+        block
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.starts_with("Not tuned"))
+    );
+    assert!(!block.live);
+    assert_eq!(block.line(), "stopped at the pins");
+    assert_eq!(block.item_ids(), vec![2]);
+    assert_eq!(
+        block.closed(&block.items[&2]).as_deref(),
+        Some("This run was stopped")
+    );
+    assert_eq!(block.item_title(2), "Pins");
+    Ok(())
+}
+
+#[test]
+fn a_decision_is_the_options_item_and_answers_its_value() -> Fallible {
+    let mut block = RunBlock::new("Part design");
+    let decision: Decision = serde_json::from_value(json!({
+        "id": "package", "kind": "package.generator", "question": "Which package?",
+        "candidates": [{"value": "qfn", "title": "QFN-16", "evidence": []},
+                       {"value": "dfn", "title": "DFN-16", "evidence": []}],
+        "status": "person"}))?;
+    block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Decide {
+            id: 4,
+            decision,
+            recommended: "qfn".into(),
+        }],
+    ));
+    assert_eq!(block.item_title(4), "Which package?");
+    assert_eq!(
+        block.items[&4].state.answer.chosen.get("choice"),
+        Some(&vec!["qfn".to_owned()])
+    );
+    block.apply(&row(
+        2,
+        Event::Answer {
+            id: 4,
+            action: "choose".into(),
+            values: r#"{"value":"dfn"}"#.into(),
+        },
+        Vec::new(),
+    ));
+    assert_eq!(
+        block.items[&4].state.answer.chosen.get("choice"),
+        Some(&vec!["dfn".to_owned()])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_child_run_is_a_block_inside_its_parents() {
+    let mut block = RunBlock::new("Import");
+    block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Sub {
+            id: 7,
+            plugin: "part-design".into(),
+            inputs: "{}".into(),
+        }],
+    ));
+    assert_eq!(block.children.len(), 1);
+    block.apply(&row(
+        2,
+        Event::Child {
+            id: 7,
+            outcome: Outcome::Partial,
+            result: "2 pins open".into(),
+            ledger: "[]".into(),
+        },
+        Vec::new(),
+    ));
+    assert_eq!(block.children[0].line(), "2 pins open");
+    assert!(!block.children[0].live);
+}
+
+/// The pins item with its own arrangement in the window: the table beside
+/// the cited page.
+const REVIEW_LARGE: &str = r#"{"format": 1, "name": "review", "title": "Pins",
+    "parts": [{"part": "table", "id": "pins", "at": "/rows", "key": "number",
+        "columns": [{"id": "number", "title": "Number", "kind": "text"},
+                    {"id": "name", "title": "Name", "kind": "text", "editable": true},
+                    {"id": "state", "title": "State", "kind": "state"}]},
+        {"part": "excerpt", "at": "/source"}],
+    "large": [{"part": "row", "parts": [
+        {"part": "table", "id": "pins", "at": "/rows", "key": "number",
+         "columns": [{"id": "number", "title": "Number", "kind": "text"},
+                     {"id": "name", "title": "Name", "kind": "text", "editable": true},
+                     {"id": "state", "title": "State", "kind": "state"}]},
+        {"part": "excerpt", "at": "/source"}]}],
+    "actions": [{"id": "continue", "title": "Continue", "primary": true}]}"#;
+
+/// A block over `rows` with the large pins layout, waiting on item 2.
+fn pictured(rows: &[StepRow]) -> RunBlocks {
+    let mut blocks = RunBlocks::default();
+    let mut block = RunBlock::new("Part design");
+    block.set_layouts(&BTreeMap::from([(
+        "review".to_owned(),
+        REVIEW_LARGE.to_owned(),
+    )]));
+    let key = blocks.add(block);
+    blocks.apply(key, rows);
+    if let Some(block) = blocks.get_mut(key) {
+        block.set_waiting(&[2]);
+    }
+    blocks
+}
+
+/// The block open while it runs, the item larger, and the block folded
+/// once done, in both themes. With `SPARKSMITH_TEXT_PICTURES=<dir>` the
+/// pictures are written there.
+#[test]
+fn a_run_block_draws_open_larger_and_folded_in_both_themes() -> Fallible {
+    use crate::kit::text::tests::{Screen, painted};
+    let mut rows = rows(false);
+    if let Some(Request::Item { data, place, .. }) = rows[1].requests.first_mut() {
+        *data = json!({"rows": [
+            {"number": "1", "name": "VIN", "state": "ok"},
+            {"number": "2", "name": "SW", "state": "check"},
+            {"number": "3", "name": "EN", "state": "open"}],
+            "source": {"page": 3, "location": "Table 1", "quote": "1 VIN, 2 SW, 3 EN"}})
+        .to_string();
+        *place = "window".into();
+    }
+    let screen = Screen::new(egui::vec2(900.0, 700.0));
+    let engine = sparksmith_core::Engine::default();
+    for dark in [false, true] {
+        sparksmith_ui::theme::set_dark(dark);
+        let theme = if dark { "dark" } else { "light" };
+        let mut blocks = pictured(&rows);
+        // Placed in the window, the item opens there.
+        assert_eq!(blocks.larger, Some((1, 2)));
+        let out = screen.run(vec![], |ui| {
+            blocks.show_larger(ui, &engine);
+        });
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("Back to the chat")),
+            "{texts:?}"
+        );
+        screen.picture(&format!("run-block-larger-{theme}"), &out, 2.0)?;
+        // In the chat it says where it is; back, it is drawn there.
+        blocks.larger = None;
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1, &engine));
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        for shown in [
+            "Part design",
+            "waits for you",
+            "Model: pin-table",
+            "Pins",
+            "Continue",
+        ] {
+            assert!(
+                texts.iter().any(|t| t.contains(shown)),
+                "{shown}: {texts:?}"
+            );
+        }
+        screen.picture(&format!("run-block-open-{theme}"), &out, 2.0)?;
+
+        let mut done = rows.clone();
+        done.extend(super::tests::rows(true).into_iter().skip(2));
+        let mut blocks = pictured(&done);
+        blocks.larger = None;
+        if let Some(block) = blocks.get_mut(1) {
+            block.finish(None, true);
+        }
+        let out = screen.run(vec![], |ui| blocks.show_key(ui, 1, &engine));
+        let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+        assert!(
+            texts.iter().any(|t| t.contains("made · 16 pins")),
+            "{texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("Undo run")), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("Continue")),
+            "folded: {texts:?}"
+        );
+        screen.picture(&format!("run-block-folded-{theme}"), &out, 2.0)?;
+    }
+    sparksmith_ui::theme::set_dark(false);
+    Ok(())
+}
+
+/// An excerpt shows the page it cites, rendered from the document the run
+/// was given, beside the value it speaks for; a page of a document the run
+/// was not given shows the citation and the quoted words.
+#[test]
+fn an_excerpt_shows_the_cited_page_of_the_runs_document() -> Fallible {
+    use crate::kit::text::tests::{Screen, painted};
+    let dir = tempfile::tempdir()?;
+    let pdf = dir.path().join("exr22.pdf");
+    sparksmith_assist::fixtures::exr22_datasheet(&pdf)?;
+    let mut inputs = serde_json::Map::new();
+    inputs.insert("datasheets".into(), json!([pdf.to_string_lossy()]));
+    inputs.insert("part".into(), json!("EXR-22"));
+    let documents = Pages::from_inputs(&inputs);
+    assert_eq!(documents.keys().collect::<Vec<_>>(), ["exr22.pdf"]);
+
+    let lands = r#"{"format": 1, "name": "lands", "title": "Lands",
+        "parts": [{"part": "excerpt", "at": "/source", "value_at": "/stated"}],
+        "actions": [{"id": "apply", "title": "Apply", "primary": true}]}"#;
+    let mut block = RunBlock::new("Part design");
+    block.set_layouts(&BTreeMap::from([("lands".to_owned(), lands.to_owned())]));
+    block.pages.set_documents(documents);
+    block.apply(&row(
+        1,
+        Event::Resume,
+        vec![Request::Item {
+            id: 3,
+            layout: "lands".into(),
+            data: json!({"stated": "0.60 mm",
+                "source": {"source": "document", "reference": "exr22.pdf", "page": 1,
+                           "location": "", "quote": "EXR-22 PIN TABLE"}})
+            .to_string(),
+            waits: Waits::Once,
+            place: "chat".into(),
+        }],
+    ));
+    block.set_waiting(&[3]);
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(block);
+    let screen = Screen::new(egui::vec2(900.0, 1100.0));
+    let engine = sparksmith_core::Engine::default();
+    let ready = |blocks: &RunBlocks| blocks.get(key).map_or(0, |b| b.pages.ready());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+    // Until it is rendered, the quoted words.
+    let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("EXR-22 PIN TABLE")),
+        "{texts:?}"
+    );
+    while ready(&blocks) < 2 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+    }
+    assert_eq!(ready(&blocks), 1, "the page, rendered");
+    // Drawn: the quoted words give way to the page.
+    let out = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+    let texts: Vec<String> = painted(&out).into_iter().map(|(t, ..)| t).collect();
+    assert!(
+        texts.iter().any(|t| t.contains("0.60 mm")),
+        "the value beside it: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("\u{201c}EXR-22 PIN TABLE")),
+        "the page instead of the quoted words: {texts:?}"
+    );
+    screen.picture("run-block-excerpt-page", &out, 1.0)?;
+    Ok(())
+}
+
+/// An `image` part shows the picture the run holds under its blob handle
+/// (a rendered page, or a file input the run holds), read from the kept
+/// run alone; a handle the run does not hold, or one that is no picture,
+/// shows none.
+#[test]
+fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
+    use crate::kit::text::tests::Screen;
+    use base64::Engine as _;
+    let dir = tempfile::tempdir()?;
+    // A 4×2 picture, as assist.document_page replies.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    let blob = json!({"text": "Page 31 of exr6.pdf, rendered", "media_type": "image/png",
+        "data": base64::engine::general_purpose::STANDARD.encode(&png)});
+    // The same picture as a file input the run holds.
+    let file = dir.path().join("mark.png");
+    std::fs::write(&file, &png)?;
+    let held = sparksmith_assist::engine::held::read(&file, &["image/png".to_owned()])?.value();
+    std::fs::write(
+        dir.path().join(RUN_FILE),
+        json!({"on": {}, "run": {"blobs": {"next": 2,
+            "held": {"blob:1": blob, "blob:2": {"text": "not a picture"}, "blob:3": held}}}})
+        .to_string(),
+    )?;
+    let layout = r#"{"format": 1, "name": "drawing", "title": "Drawing",
+        "parts": [{"part": "image", "at": "/picture"}]}"#;
+    std::fs::write(
+        dir.path().join(ITEMS_FILE),
+        json!({"title": "Part design", "layouts": {"drawing": layout}}).to_string(),
+    )?;
+    let item = |id: u32, handle: &str| Request::Item {
+        id,
+        layout: "drawing".into(),
+        data: json!({"picture": handle}).to_string(),
+        waits: Waits::No,
+        place: "chat".into(),
+    };
+    let rows = [row(
+        1,
+        Event::Resume,
+        vec![
+            item(1, "blob:1"),
+            item(2, "blob:2"),
+            item(3, "draft:9"),
+            item(4, "blob:3"),
+        ],
+    )];
+    let mut record = String::new();
+    for row in &rows {
+        record.push_str(&serde_json::to_string(row)?);
+        record.push('\n');
+    }
+    std::fs::write(dir.path().join(RECORD_FILE), record)?;
+
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(RunBlock::from_folder(dir.path())?);
+    if let Some(block) = blocks.get_mut(key) {
+        block.folded = Some(false);
+    }
+    let screen = Screen::new(egui::vec2(900.0, 900.0));
+    let engine = sparksmith_core::Engine::default();
+    let ready = |blocks: &RunBlocks| blocks.get(key).map_or(0, |b| b.pages.pictures_ready());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while ready(&blocks) == 0 && std::time::Instant::now() < deadline {
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    // Some frames more: the two that hold no picture are settled too.
+    for _ in 0..5 {
+        let _ = screen.run(vec![], |ui| blocks.show_key(ui, key, &engine));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(ready(&blocks), 2, "only blob:1 and blob:3 are pictures");
+    let block = blocks.get(key).ok_or("the block")?;
+    let probe = egui::Context::default();
+    let mut named = None;
+    let mut held_name = None;
+    crate::test_frame::run(&probe, egui::RawInput::default(), |ui| {
+        named = block
+            .pages
+            .image(ui, "blob:1")
+            .map(|(_, size, name)| (size, name));
+        assert!(
+            block.pages.image(ui, "draft:9").is_none(),
+            "a draft is no blob"
+        );
+        held_name = block.pages.image(ui, "blob:3").map(|(_, _, name)| name);
+    });
+    let (size, name) = named.ok_or("the picture")?;
+    assert_eq!(size, egui::vec2(4.0, 2.0));
+    assert_eq!(name, "Page 31 of exr6.pdf, rendered");
+    // A held file is named by its title.
+    assert_eq!(held_name.as_deref(), Some("mark.png"));
+    Ok(())
+}

@@ -497,9 +497,9 @@ fn rasterize(
 pub(crate) struct Atlas(HashMap<egui::TextureId, egui::ColorImage>);
 
 impl Atlas {
-    /// Take the texture updates of `output` (call it for every frame).
-    pub(crate) fn take(&mut self, output: &mut FullOutput) {
-        for (id, deltas) in &output.textures_delta.set {
+    /// Take a frame's texture updates (call it for every frame).
+    pub(crate) fn take(&mut self, uploads: &egui::TexturesDelta) {
+        for (id, deltas) in &uploads.set {
             for delta in deltas {
                 let egui::ImageData::Color(image) = &delta.image;
                 let image: &egui::ColorImage = image;
@@ -522,7 +522,6 @@ impl Atlas {
                 }
             }
         }
-        output.textures_delta.clear();
     }
 
     /// `output` as PNG bytes, `size` points at `ppp` pixels per point.
@@ -561,18 +560,23 @@ impl Screen {
         }
     }
 
+    /// Keep the font atlas of a frame run elsewhere on this screen's context.
+    pub(crate) fn keep(&self, uploads: &egui::TexturesDelta) {
+        self.atlas.borrow_mut().take(uploads);
+    }
+
     /// One frame with `events`; `add` draws into the screen's root Ui.
     pub(crate) fn run(&self, events: Vec<Event>, add: impl FnMut(&mut Ui)) -> FullOutput {
-        let mut out = self.ctx.run_ui(
+        crate::test_frame::run_keeping(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 events,
                 ..Default::default()
             },
             add,
-        );
-        self.atlas.borrow_mut().take(&mut out);
-        out
+            |uploads| self.atlas.borrow_mut().take(uploads),
+        )
     }
 
     /// `output` rasterized at one pixel per point, as RGBA rows from the

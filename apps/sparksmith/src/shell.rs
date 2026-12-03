@@ -228,7 +228,7 @@ mod tool_width_tests {
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
         let variant = |id, label| Tool::new(id, "line", label);
         let mut widths = (0.0, 0.0, 0.0);
-        ctx.run_ui(Default::default(), |ui| {
+        crate::test_frame::run(&ctx, Default::default(), |ui| {
             let long = "Hierarchical sheet label";
             let named = Tool::family(
                 Tool::new("label", "line", "Label"),
@@ -243,9 +243,7 @@ mod tool_width_tests {
                 tool_width(ui, &shown),
                 tool_width(ui, &Tool::new("plain", "line", long)),
             );
-        })
-        .textures_delta
-        .clear();
+        });
         let (named, shown, plain) = widths;
         assert_eq!(
             named, BUTTON_MIN_WIDTH,
@@ -1003,6 +1001,15 @@ fn overflow_item(ui: &mut Ui, tool: &Tool) -> Response {
         font,
         ink,
     );
+    if let Some(key) = &tool.shortcut {
+        ui.painter().text(
+            pos2(rect.right() - t.space_8, rect.center().y),
+            Align2::RIGHT_CENTER,
+            key,
+            FontId::proportional(t.font_small),
+            t.text_dim,
+        );
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, tool.enabled, tool.selected, tool.label)
     });

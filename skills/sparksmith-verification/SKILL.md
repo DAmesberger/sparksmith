@@ -13,8 +13,9 @@ A full `cargo xtask ci` takes long and shares one machine with other agents, so 
 
 1. **While iterating:** `cargo xtask affected --run` tests the changed crates and every crate that depends on them, plus the crates whose tests read changed shared data (`xtask/affected.txt`). Run focused tests (`cargo test --profile ci -p CRATE NAME`) between edits as before.
 2. **Before any full CI:** `cargo xtask fast` must pass. It checks formatting, the structural gates that run in seconds, strict Clippy on the changed crates and the surface lock when the automation crate is affected. It stops after the first class of gates that fails.
-3. **Once per merge batch:** one full `cargo xtask ci`, through the full-CI lock when one is in use. Green means the log's own last line: `cargo xtask ci` printed no `xtask:` error and exited 0.
-4. **On push:** hosted CI runs `cargo xtask ci` again, as the extra safety net, not as the first check.
+3. **Before any push:** `nix develop .#windows -c cargo xtask windows-check` must pass. It is strict Clippy of the whole workspace, tests included, for Windows, on this machine: hosted Windows fails first on what it finds. Run it with `-p CRATE` after a change to `cfg(unix)`, `cfg(windows)` or path code. It runs no test and does not see `cfg(target_env = "msvc")`.
+4. **Once per merge batch:** one full `cargo xtask ci`, through the full-CI lock when one is in use. Green means the log's own last line: `cargo xtask ci` printed no `xtask:` error and exited 0.
+5. **On push:** hosted CI runs `cargo xtask ci` again, as the extra safety net, not as the first check.
 
 `--base REV` compares with another revision than the merge-base with `main`. A test that reads files outside its crate's folder needs a rule in `xtask/affected.txt`, or `affected` will not select it. [Milestone 0](../../docs/milestone-0.md) defines the remaining acceptance evidence; report unimplemented gates explicitly.
 
@@ -30,7 +31,7 @@ Choose evidence by the changed behavior:
 | Performance | Reproducible workload and machine/settings; latency distributions and invalidation/upload counters |
 | Crash/data-loss fix | Reproducer and regression; file/transaction state remains recoverable |
 
-For whole-app UI flows, drive the headless app through its accessibility tree with the `Ax` harness (`apps/sparksmith/src/app/ax_harness.rs`, flows in `ax_tests.rs`): find widgets by role and name, click and type with real events. A widget a test cannot find by name needs an accessible label, not a pixel position.
+For whole-app UI flows, drive the headless app through its accessibility tree with the `Ax` harness (`apps/sparksmith/src/app/ax_harness.rs`, flows in `ax_tests.rs`): find widgets by role and name, click and type with real events. A widget a test cannot find by name needs an accessible label, not a pixel position. Any other headless frame runs through `crate::test_frame::run` (or `run_keeping`, which also hands a picturing test the uploads) in the app and in `crates/ui`: it hands egui's texture uploads over, and `cargo xtask test-frames` rejects a frame run by hand.
 
 Run focused checks during development and the implemented aggregate gate before merging or handing off executable changes. Broaden testing when a shared boundary changes. Documentation-only work needs link/skill validation, not a full CAD build. Do not add superficial tests that only mirror implementation text.
 

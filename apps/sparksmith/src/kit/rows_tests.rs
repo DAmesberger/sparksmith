@@ -44,7 +44,9 @@ impl Harness {
     /// Run one frame with `events`; `add` draws into the screen's root Ui.
     pub fn frame(&mut self, events: Vec<Event>, mut add: impl FnMut(&mut Ui)) -> Vec<Painted> {
         self.time += 0.4;
-        let mut output = self.ctx.run_ui(
+        let atlas = &mut self.atlas;
+        let output = crate::test_frame::run_keeping(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -52,8 +54,8 @@ impl Harness {
                 ..Default::default()
             },
             |ui| add(ui),
+            |uploads| atlas.take(uploads),
         );
-        self.atlas.take(&mut output);
         fn walk(shape: &egui::Shape, clip: Rect, out: &mut Vec<Painted>) {
             match shape {
                 egui::Shape::Text(t) => out.push(Painted {
@@ -83,7 +85,9 @@ impl Harness {
     /// Run one frame with `events` and return egui's whole output.
     pub fn output(&mut self, events: Vec<Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
         self.time += 0.4;
-        let mut output = self.ctx.run_ui(
+        let atlas = &mut self.atlas;
+        crate::test_frame::run_keeping(
+            &self.ctx,
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
                 time: Some(self.time),
@@ -91,9 +95,8 @@ impl Harness {
                 ..Default::default()
             },
             |ui| add(ui),
-        );
-        self.atlas.take(&mut output);
-        output
+            |uploads| atlas.take(uploads),
+        )
     }
 
     /// Settle, then click at `at` (press and release on separate frames).

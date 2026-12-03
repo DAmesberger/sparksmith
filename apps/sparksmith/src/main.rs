@@ -1,6 +1,10 @@
 //! Sparksmith desktop editor (formerly Pcbcraft).
+// Started by a click, it opens no console window beside its own.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+mod about;
 mod app;
 mod assistant;
+mod build_info;
 #[cfg(test)]
 mod bundle_tests;
 mod commands;
@@ -15,6 +19,7 @@ mod generators;
 mod input_steps;
 mod issue_reports;
 mod issues;
+mod items_host;
 mod keymap;
 mod keys;
 mod kit;
@@ -43,11 +48,14 @@ mod recent_projects;
 mod refusal;
 mod resolve_parts;
 mod reveal;
+mod run_blocks;
 mod scene;
 mod schematic_editor;
 mod shell;
 mod sketch_glyphs;
 mod symbol_view;
+#[cfg(test)]
+mod test_frame;
 mod ties;
 mod update_preview;
 mod variants;
@@ -76,11 +84,21 @@ pub(crate) fn test_stack() -> Result<sparksmith_solidcraft::stack::Stack, String
 }
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).is_some_and(|a| a == "--version") {
+        println!(
+            "{} {}",
+            sparksmith_core::product::NAME,
+            crate::build_info::version()
+        );
+        return Ok(());
+    }
     let compact = std::env::args().any(|argument| argument == "--compact");
     // Files opened from Finder arrive as AppKit events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
     let viewport = egui::ViewportBuilder::default()
+        // The menu entry's name (packaging/linux), so its icon is the window's.
+        .with_app_id(sparksmith_core::product::BUNDLE_ID)
         .with_inner_size(if compact {
             [900.0, 680.0]
         } else {

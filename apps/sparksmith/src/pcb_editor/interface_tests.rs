@@ -49,7 +49,8 @@ fn frame(
     let mut command = None;
     // A second a frame, so two presses never read as a double-click.
     let time = ctx.input(|i| i.time) + 1.0;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -63,7 +64,6 @@ fn frame(
             command = editor.subject_slot(ui, engine).output;
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -616,6 +616,31 @@ fn the_publish_preview_waits_then_shows_changes_and_the_dry_run() -> TestResult 
     Ok(())
 }
 
+/// A publish refused for a write-protected file says so and offers to
+/// replace it, unticked; a new preview asks again only when refused again.
+#[test]
+fn a_write_protected_publish_offers_to_replace() -> TestResult {
+    let engine = demo()?;
+    let ctx = context();
+    let mut editor = PcbEditor::default();
+    editor.open_publish(&ctx, &engine);
+    let _hold = waiting(&mut editor);
+    let previewed = || Done::PublishPreview(Ok(preview(&engine, "J1 opening")));
+    editor.interface_answer(&ctx, previewed());
+    const REPLACE: &str = "Replace write-protected files";
+    let shown = shows(&mut editor, &engine, &ctx);
+    assert!(!shown.iter().any(|t| t == REPLACE), "{shown:?}");
+    editor.interface_answer(&ctx, Done::Protected("board is write-protected".into()));
+    let shown = shows(&mut editor, &engine, &ctx);
+    for text in [REPLACE, "board is write-protected"] {
+        assert!(shown.iter().any(|t| t == text), "{text} in {shown:?}");
+    }
+    editor.interface_answer(&ctx, previewed());
+    let shown = shows(&mut editor, &engine, &ctx);
+    assert!(!shown.iter().any(|t| t == REPLACE), "{shown:?}");
+    Ok(())
+}
+
 #[test]
 fn a_stale_or_failed_publish_preview_offers_to_compute_it_again() -> TestResult {
     let mut engine = demo()?;
@@ -986,11 +1011,10 @@ fn painted_at(
     view: &View,
     at_rest: bool,
 ) -> (Vec<String>, Vec<egui::Color32>, Vec<Pos2>) {
-    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+    let output = crate::test_frame::run(ctx, egui::RawInput::default(), |ui| {
         let painter = ui.painter().clone();
         editor.paint_datums(ui, &painter, view, engine, at_rest);
     });
-    output.textures_delta.clear();
     let mut words = Vec::new();
     let mut colours = Vec::new();
     let mut points = Vec::new();

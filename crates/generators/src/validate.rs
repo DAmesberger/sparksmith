@@ -61,10 +61,16 @@ fn count(what: &str, n: usize, max: usize) -> Result<(), Failure> {
     Ok(())
 }
 
+/// A length as a person reads it.
+fn mm(nm: i64) -> f64 {
+    nm as f64 / 1e6
+}
+
 fn coordinate(v: i64) -> Result<(), Failure> {
     if v.checked_abs().is_none_or(|a| a > limits::COORDINATE_NM) {
         return Err(invalid(format!(
-            "The generator returned a coordinate of {v} nm, beyond the 1 m bound."
+            "The generator returned a coordinate of {} mm, beyond the 1 m bound.",
+            mm(v)
         )));
     }
     Ok(())
@@ -78,7 +84,8 @@ fn point(p: &Point) -> Result<(), Failure> {
 fn positive(what: &str, v: i64) -> Result<(), Failure> {
     if v <= 0 || v > limits::COORDINATE_NM {
         return Err(invalid(format!(
-            "The generator returned a {what} of {v} nm; it must be positive and at most 1 m."
+            "The generator returned a {what} of {} mm; it must be positive and at most 1 m.",
+            mm(v)
         )));
     }
     Ok(())
@@ -87,8 +94,8 @@ fn positive(what: &str, v: i64) -> Result<(), Failure> {
 fn graphic(g: &Graphic) -> Result<(), Failure> {
     if g.stroke_nm < 0 || g.stroke_nm > limits::COORDINATE_NM {
         return Err(invalid(format!(
-            "The generator returned a stroke of {} nm.",
-            g.stroke_nm
+            "The generator returned a stroke of {} mm.",
+            mm(g.stroke_nm)
         )));
     }
     match &g.shape {
@@ -181,8 +188,8 @@ fn symbol(symbol: &Symbol, terminals: &BTreeSet<&str>) -> Result<(), Failure> {
             point(&pin.at)?;
             if pin.length_nm < 0 || pin.length_nm > limits::COORDINATE_NM {
                 return Err(invalid(format!(
-                    "The generator returned a pin length of {} nm.",
-                    pin.length_nm
+                    "The generator returned a pin length of {} mm.",
+                    mm(pin.length_nm)
                 )));
             }
             drawn.insert(pin.terminal.as_str());
@@ -653,19 +660,18 @@ pub fn generation(g: &Generation, scope: Scope) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Check a description: ABI 1, an id, a version from 1, unique
-/// capabilities, a [`GENERATE_PART`] capability (a generator) of effect
-/// `none` with at least one scope, unique parameter keys, every default of
-/// its parameter's type, presets naming known parameters, a deterministic
-/// plugin whenever a capability is of effect `none`, and `needs` only for
-/// a plugin with `read` or `edit` capabilities.
-pub fn description(d: &Description) -> Result<(), Failure> {
-    let bad = |message: String| {
-        Failure::one(
-            "generator.invalid_description",
-            format!("{message} The generator was not used."),
-        )
-    };
+fn bad(message: String) -> Failure {
+    Failure::one(
+        "generator.invalid_description",
+        format!("{message} The generator was not used."),
+    )
+}
+
+/// What every plugin's description holds, whatever it offers: ABI 1, an
+/// id, a version from 1, unique capabilities, a deterministic plugin
+/// whenever a capability is of effect `none`, and `needs` only for a
+/// plugin with `read` or `edit` capabilities.
+fn plugin(d: &Description) -> Result<(), Failure> {
     if d.abi != sparksmith_generator_abi::v1::ABI {
         return Err(bad(format!(
             "The generator describes itself as ABI {}.",
@@ -704,6 +710,42 @@ pub fn description(d: &Description) -> Result<(), Failure> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Check the description of a harness plugin (`docs/decision-engine.md`):
+/// what every plugin's holds ([`plugin`]), and a `step` capability of
+/// effect `none` that takes no parameters of its own (its state and its
+/// event are the two text parameters of every step).
+#[cfg(feature = "step")]
+pub fn harness_description(d: &Description) -> Result<(), Failure> {
+    use sparksmith_generator_abi::step::STEP;
+    plugin(d)?;
+    let Some(step) = d.capabilities.iter().find(|c| c.name == STEP) else {
+        return Err(bad(format!(
+            "The plugin offers no \"{STEP}\" capability, so it runs no workflow."
+        )));
+    };
+    if step.effect != Effect::None {
+        return Err(bad(format!(
+            "Its \"{STEP}\" capability declares effect {:?}; a step asks the host for everything and is of effect none.",
+            step.effect
+        )));
+    }
+    if !step.params.is_empty() || !step.presets.is_empty() || step.part.is_some() {
+        return Err(bad(format!(
+            "Its \"{STEP}\" capability declares parameters, presets or a part offer; a step takes its state and its event."
+        )));
+    }
+    Ok(())
+}
+
+/// Check a generator's description: what every plugin's holds
+/// ([`plugin`]), a [`GENERATE_PART`] capability of effect `none` with at
+/// least one scope, unique parameter keys, every default of its
+/// parameter's type, and presets naming known parameters.
+pub fn description(d: &Description) -> Result<(), Failure> {
+    plugin(d)?;
     let Some(part) = d.part() else {
         return Err(bad(format!(
             "The plugin offers no \"{GENERATE_PART}\" capability, so it makes no parts."

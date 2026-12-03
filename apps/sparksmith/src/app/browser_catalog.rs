@@ -591,7 +591,11 @@ fn details(ui: &mut egui::Ui, engine: &Engine, found: &Found, feed: &Feed) -> Op
             action = Some(Action::Place(item.clone()));
         }
         let favourite = feed.context.favourites.contains(&item.key());
-        let label = if favourite { "★" } else { "☆" };
+        let label = if favourite {
+            "Unfavourite"
+        } else {
+            "Favourite"
+        };
         if ui_kit::button(ui, label, Button::Normal)
             .on_hover_text(if favourite {
                 "Remove from Favourites"
@@ -831,7 +835,8 @@ mod tests {
 
     fn frame(ctx: &egui::Context, engine: &Engine) -> (bool, Vec<String>) {
         let mut drew = false;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -843,7 +848,6 @@ mod tests {
                 kit::form(ui, |ui| drew = Catalog::default().show(ui, engine));
             },
         );
-        output.textures_delta.clear();
         (drew, labels(&output))
     }
 
@@ -1062,7 +1066,8 @@ mod tests {
             let card = egui::Rect::from_min_size(egui::pos2(7.0, 7.0), egui::vec2(width, 3000.0));
             let mut painted = Vec::new();
             for _ in 0..3 {
-                let mut output = ctx.run_ui(
+                let output = crate::test_frame::run(
+                    &ctx,
                     egui::RawInput {
                         screen_rect: Some(egui::Rect::from_min_size(
                             egui::Pos2::ZERO,
@@ -1083,7 +1088,6 @@ mod tests {
                         );
                     },
                 );
-                output.textures_delta.clear();
                 painted = texts(&output);
             }
             assert!(painted.len() > 8, "{width}: {painted:?}");

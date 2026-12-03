@@ -508,7 +508,8 @@ mod tests {
             events: Vec<egui::Event>,
         ) -> (Vec<(String, Pos2)>, Option<Operation>) {
             let mut command = None;
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 3000.0))),
                     events,
@@ -516,7 +517,6 @@ mod tests {
                 },
                 |ui| command = kit::form(ui, |ui| editor.inspector(ui, engine)),
             );
-            output.textures_delta.clear();
             fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2)>) {
                 match shape {
                     egui::Shape::Text(text) => out.push((

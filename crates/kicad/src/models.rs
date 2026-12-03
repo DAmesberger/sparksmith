@@ -66,16 +66,21 @@ impl Reference {
 /// The manufacturer part number and manufacturer a part's properties
 /// name, by the conventional property names (any letter case, spaces,
 /// `_` and `-` ignored): `MPN`, `Manufacturer Part Number`, `MFR PN`,
-/// `Part Number` …; `Manufacturer`, `MFR`, `Manf`. Empty values and KiCad's
-/// `~` name nothing.
+/// `Part Number` …; `Manufacturer`, `MFR`, `Manf`; and the `Datasheet`. Empty
+/// values and KiCad's `~` name nothing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PartNumber {
     pub mpn: Option<String>,
     pub manufacturer: Option<String>,
+    /// The `Datasheet` property as written: a link or a file's name. The
+    /// import never opens it; the app says what may be done with it.
+    pub datasheet: Option<String>,
 }
 
 /// Longest part number or manufacturer kept, bytes.
 const MAX_PART_TEXT: usize = 256;
+/// Longest `Datasheet` kept, bytes: a link may be long.
+const MAX_DATASHEET_TEXT: usize = 1024;
 
 impl PartNumber {
     /// Take `name`'s `value` when it is a part number or manufacturer
@@ -87,9 +92,14 @@ impl PartNumber {
             .map(|c| c.to_ascii_uppercase())
             .collect();
         let value = value.trim();
+        let limit = if key == "DATASHEET" {
+            MAX_DATASHEET_TEXT
+        } else {
+            MAX_PART_TEXT
+        };
         if value.is_empty()
             || value == "~"
-            || value.len() > MAX_PART_TEXT
+            || value.len() > limit
             || value.contains(char::is_control)
         {
             return;
@@ -106,6 +116,7 @@ impl PartNumber {
             | "MANFPN"
             | "PARTNUMBER" => &mut self.mpn,
             "MANUFACTURER" | "MANUFACTURERNAME" | "MFR" | "MFG" | "MANF" => &mut self.manufacturer,
+            "DATASHEET" => &mut self.datasheet,
             _ => return,
         };
         if slot.is_none() {
@@ -180,6 +191,9 @@ pub fn no_body(footprint: &crate::board::Footprint, board_nets: bool) -> Option<
 
 /// One source footprint, as the host is asked to make its part.
 pub struct PartRequest<'a> {
+    /// Which distinct part it is: its index among the parts an inventory
+    /// lists ([`crate::inventory::Inventory::parts`]).
+    pub part: usize,
     /// Its pads in the footprint's frame, numbered, each landing its
     /// source terminal.
     pub pads: &'a [Pad],
@@ -192,6 +206,9 @@ pub struct PartRequest<'a> {
     /// placed copy of the footprint: a generator terminal may never join
     /// pads a copy keeps on different nets.
     pub nets: &'a [Vec<Option<u32>>],
+    /// The board net's name of each pad of its first copy (by index into
+    /// `pads`), for saying which net a pad is wired to.
+    pub net_names: &'a [Option<String>],
     /// The manufacturer part number the source names, when it names one.
     pub mpn: Option<&'a str>,
 }

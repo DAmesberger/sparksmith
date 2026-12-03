@@ -25,6 +25,8 @@ test-support = []
 
 [dependencies]
 sparksmith-core.workspace = true
+# The item layouts a plugin shows, drawn by `items`.
+sparksmith-items.workspace = true
 # SolidCraft's MIT/Apache crates the vendored code draws with: the widget registry, interface
 # text, colour rules, vector geometry, the camera and the viewport's GPU pipelines (the blurred
 # panel backing).
@@ -40,6 +42,8 @@ egui.workspace = true
 egui-wgpu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The triangulation filled outlines share (`fill`), as Layout's copper used it.
+spade = "2.15"
 log = "0.4"
 web-time = "1"
 tiny-skia = "0.12"

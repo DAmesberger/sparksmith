@@ -46,6 +46,7 @@ pub use component::{
     ComponentDefinition, MAX_DESIGNATOR_PREFIX, Terminal, TerminalClass, designator_prefix_valid,
 };
 pub use drafts::{Draft, DraftEdit, Drafts};
+pub use footprint::lands;
 pub use footprint::{
     ApertureId, CHECK_CHORD_MM, CornerMask, Datum, FiducialRole, FootprintDefinition,
     FootprintKeepout, Hole, HoleShape, KeepoutScope, MASK_EXPANSION_NM, MAX_FOOTPRINT_KEEPOUTS,

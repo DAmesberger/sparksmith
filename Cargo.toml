@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/editor-core",
     "crates/units-derive",
+    "crates/items",
+    "crates/parts-contract",
     "crates/io",
     "crates/solidcraft-integration",
     "crates/automation",
@@ -13,6 +15,9 @@ members = [
     "crates/generators",
     "crates/generators-probe",
     "crates/generators-fixture",
+    "crates/step-fixture",
+    "plugins/part-design",
+    "plugins/kicad-import",
     "crates/fabcheck",
     "crates/help-search",
     "crates/kicad",
@@ -52,6 +57,8 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 sparksmith-core = { path = "crates/editor-core" }
 sparksmith-units-derive = { path = "crates/units-derive" }
+sparksmith-items = { path = "crates/items" }
+sparksmith-parts-contract = { path = "crates/parts-contract" }
 sparksmith-io = { path = "crates/io" }
 sparksmith-solidcraft = { path = "crates/solidcraft-integration" }
 sparksmith-automation = { path = "crates/automation" }
@@ -135,6 +142,15 @@ overflow-checks = true
 [profile.ci.package."*"]
 opt-level = 2
 debug = false
+
+# The downloads (`cargo xtask package`): no debug information, and the checked
+# arithmetic of every other profile.
+[profile.dist]
+inherits = "release"
+overflow-checks = true
+strip = true
+lto = "thin"
+codegen-units = 16
 
 # Generator modules (`generators/*`, built by `cargo xtask generators build`):
 # small, panic-free and byte-reproducible. The committed module's SHA-256 is

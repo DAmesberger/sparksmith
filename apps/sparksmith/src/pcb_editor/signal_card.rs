@@ -361,7 +361,7 @@ fn target_rows(ui: &mut Ui, target: &PairTarget) {
     );
     kit::value_row(ui, "Source", &target.source);
     if kit::action_row(ui, "Open source", &target.url) {
-        ui.ctx().open_url(egui::OpenUrl::new_tab(&target.url));
+        crate::online_library::open_in_browser(&target.url);
     }
 }
 
@@ -602,4 +602,66 @@ fn group_section(
     let group = edited?;
     refusal::mark(ui.ctx(), Origin::Command);
     Some(Operation::Rules(RulesCommand::EditLengthGroup { group }))
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    /// The pair target's "Open source" row hands its address to the app's
+    /// one open-in-browser path, on the person's click and not before.
+    #[test]
+    fn the_signal_cards_source_link_reaches_the_browser_path() -> Result<(), String> {
+        let target = PairTarget {
+            interface: "USB 2.0".into(),
+            ohms: 90.0,
+            tolerance_pct: 15.0,
+            source: "Example Standards Body, USB guide, section 4".into(),
+            url: "https://standards.example.org/usb-guide".into(),
+        };
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            crate::test_frame::run(&ctx, input, |ui| target_rows(ui, &target))
+        };
+        frame(Vec::new());
+        let out = frame(Vec::new());
+        let open = out.platform_output.accesskit_update.and_then(|u| {
+            u.nodes
+                .iter()
+                .find(|(_, n)| n.label().is_some_and(|l| l.contains("Open source")))
+                .and_then(|(_, n)| n.bounds())
+        });
+        let bounds = open.ok_or("no Open source row in the tree")?;
+        assert!(
+            crate::online_library::opened().is_empty(),
+            "nothing opens before the click"
+        );
+        let at = egui::pos2(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        frame(vec![egui::Event::PointerMoved(at)]);
+        for pressed in [true, false] {
+            frame(vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(
+            crate::online_library::opened(),
+            ["https://standards.example.org/usb-guide"]
+        );
+        Ok(())
+    }
 }

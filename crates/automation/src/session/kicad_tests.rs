@@ -1,0 +1,731 @@
+//! The KiCad entries through the session, on original synthetic boards
+//! written here (no KiCad file or library): a read's tables, a build that
+//! is byte for byte the import's, choices, matching, copper comparison and
+//! the refusals.
+use super::*;
+use crate::session::{Request, Session};
+use sparksmith_core::Engine;
+use std::path::{Path, PathBuf};
+
+type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Attached projects: titles and where the test wrote them.
+struct Lent(Vec<(String, PathBuf)>);
+
+impl KicadSources for Lent {
+    fn titles(&self) -> Vec<String> {
+        self.0.iter().map(|(t, _)| t.clone()).collect()
+    }
+    fn locate(&self, title: &str) -> std::result::Result<PathBuf, String> {
+        self.0
+            .iter()
+            .find(|(t, _)| t == title)
+            .map(|(_, p)| p.clone())
+            .ok_or_else(|| "not attached".to_owned())
+    }
+}
+
+/// A board of `footprints` (KiCad text) on two layers with nets A–D.
+fn board(footprints: &str) -> String {
+    format!(
+        r#"(kicad_pcb (version 20240108) (generator "sparksmith kicad entries test")
+        (general (thickness 1.6)) (layers (0 "F.Cu" signal) (31 "B.Cu" signal))
+        (net 0 "") (net 1 "A") (net 2 "B") (net 3 "C") (net 4 "D")
+        (gr_rect (start 0 0) (end 120 40) (stroke (width 0.1) (type default)) (layer "Edge.Cuts"))
+        {footprints})"#
+    )
+}
+
+/// Two chip lands 1.5 mm apart (a 0603 chip's), with `value`.
+fn chip(name: &str, x: f64, value: &str) -> String {
+    format!(
+        r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (pad "1" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "2" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#
+    )
+}
+
+/// Three lands no shipped preset is: an odd triangle.
+fn odd(name: &str) -> String {
+    format!(
+        r#"(footprint "Original:Odd" (layer "F.Cu") (at 60 10)
+        (property "Reference" "{name}")
+        (pad "1" smd rect (at -1.3 0) (size 0.7 0.4) (layers "F.Cu" "F.Paste" "F.Mask") (net 3 "C"))
+        (pad "2" smd rect (at 1.1 0.2) (size 0.5 0.9) (layers "F.Cu" "F.Paste" "F.Mask") (net 4 "D"))
+        (pad "3" smd rect (at 0.2 2.7) (size 1.2 0.3) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A")))"#
+    )
+}
+
+/// The test board: two alike chips (one part), another chip value (a
+/// second part) and the odd part.
+fn three_parts() -> String {
+    board(
+        &[
+            chip("R1", 20.0, "10k"),
+            chip("R2", 30.0, "10k"),
+            chip("R3", 40.0, "4k7"),
+            odd("U1"),
+        ]
+        .concat(),
+    )
+}
+
+/// A fixture session with `text` attached as `title`.
+fn attached(dir: &Path, title: &str, text: &str) -> Fallible<(Session, PathBuf)> {
+    let path = dir.join(format!("{title}.kicad_pcb"));
+    std::fs::write(&path, text)?;
+    let mut session = Session::fixture(Engine::default());
+    session.attach_kicad(Some(Box::new(Lent(vec![(title.to_owned(), path.clone())]))));
+    Ok((session, path))
+}
+
+fn read(session: &mut Session, title: &str) -> Fallible<Value> {
+    Ok(session.execute(Request::KicadRead(ReadParams {
+        source: title.to_owned(),
+    }))?)
+}
+
+fn handle(reply: &Value) -> Fallible<String> {
+    Ok(reply["handle"].as_str().ok_or("a handle")?.to_owned())
+}
+
+fn build(session: &mut Session, handle: &str, parts: Vec<PartChoice>) -> Fallible<Value> {
+    Ok(session.execute(Request::KicadBuild(BuildParams {
+        expected_revision: session.engine().revision(),
+        source: handle.to_owned(),
+        parts,
+        profile: None,
+    }))?)
+}
+
+/// The part (by index) whose uses hold `reference`.
+fn part_of(reply: &Value, reference: &str) -> Fallible<usize> {
+    let parts = reply["parts"].as_array().ok_or("parts")?;
+    parts
+        .iter()
+        .position(|p| {
+            p["uses"]
+                .as_array()
+                .is_some_and(|u| u.iter().any(|r| r == reference))
+        })
+        .ok_or_else(|| format!("no part of {reference}").into())
+}
+
+#[test]
+fn a_read_answers_a_handle_and_the_tables() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    assert!(handle(&reply)?.starts_with("kicad-"));
+    let footprints = reply["footprints"].as_array().ok_or("footprints")?;
+    assert_eq!(footprints.len(), 4);
+    let parts = reply["parts"].as_array().ok_or("parts")?;
+    assert_eq!(parts.len(), 3, "{parts:#?}");
+    let chips = &parts[part_of(&reply, "R1")?];
+    assert_eq!(chips["uses"], serde_json::json!(["R1", "R2"]));
+    assert_eq!(chips["value"], "10k");
+    assert_eq!(chips["prefix"], "R");
+    assert_eq!(chips["lands"].as_array().map(Vec::len), Some(2));
+    assert_ne!(part_of(&reply, "R3")?, part_of(&reply, "R1")?);
+    // Each footprint names its part.
+    for f in footprints {
+        let p = f["part"].as_u64().ok_or("part")? as usize;
+        let uses = parts[p]["uses"].as_array().ok_or("uses")?;
+        assert!(uses.contains(&f["reference"]));
+    }
+    let nets: Vec<(&str, u64)> = reply["nets"]
+        .as_array()
+        .ok_or("nets")?
+        .iter()
+        .filter_map(|n| Some((n["name"].as_str()?, n["pads"].as_u64()?)))
+        .collect();
+    assert_eq!(nets, [("A", 4), ("B", 3), ("C", 1), ("D", 1)]);
+    // No project file: said, not refused.
+    let cases = reply["not_understood"].as_array().ok_or("cases")?;
+    assert!(
+        cases.iter().any(|c| c["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("no project file"))),
+        "{cases:#?}"
+    );
+    Ok(())
+}
+
+/// The key test: the import is read plus build, so a build with no
+/// choices is byte for byte today's import.
+#[test]
+fn a_build_without_choices_is_the_import_byte_for_byte() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, path) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    let built = build(&mut session, &handle(&reply)?, Vec::new())?;
+    assert!(built["revision"].as_u64().is_some());
+    let imported = crate::kicad_import::import_in_fixture_pool(&path, None)?;
+    let ours = sparksmith_core::format::encode(&session.engine().to_file())?;
+    let theirs = sparksmith_core::format::encode(&imported.engine.to_file())?;
+    assert!(ours == theirs, "the build is not the import");
+    // The chips are a generator's parts, the odd part its own lands.
+    let project = session.engine().project();
+    let generated = |designator: &str| {
+        project.instance_by_designator(designator).is_some_and(|i| {
+            project
+                .library
+                .generated
+                .iter()
+                .any(|g| g.root.id == i.component.id)
+        })
+    };
+    assert!(generated("R1") && generated("R3"));
+    assert!(!generated("U1"));
+    Ok(())
+}
+
+#[test]
+fn a_build_makes_each_part_as_chosen() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    let r1 = part_of(&reply, "R1")?;
+    build(
+        &mut session,
+        &handle(&reply)?,
+        vec![PartChoice {
+            part: r1,
+            make: Make::SourceLands,
+        }],
+    )?;
+    let project = session.engine().project();
+    let generated = |designator: &str| {
+        project.instance_by_designator(designator).is_some_and(|i| {
+            project
+                .library
+                .generated
+                .iter()
+                .any(|g| g.root.id == i.component.id)
+        })
+    };
+    assert!(!generated("R1") && !generated("R2"), "the chosen lands");
+    assert!(generated("R3"), "the others as the import decides");
+    Ok(())
+}
+
+#[test]
+fn a_build_releases_its_read_and_refuses_what_it_cannot_do() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    let held = handle(&reply)?;
+    let twice = |part: usize| {
+        vec![
+            PartChoice {
+                part,
+                make: Make::Auto,
+            },
+            PartChoice {
+                part,
+                make: Make::SourceLands,
+            },
+        ]
+    };
+    let revision = session.engine().revision();
+    for parts in [
+        twice(0),
+        vec![PartChoice {
+            part: 99,
+            make: Make::Auto,
+        }],
+    ] {
+        assert!(build(&mut session, &held, parts).is_err());
+        assert_eq!(
+            session.engine().revision(),
+            revision,
+            "a refusal changes nothing"
+        );
+    }
+    build(&mut session, &held, Vec::new())?;
+    let again = build(&mut session, &held, Vec::new())
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(again.contains("no read is held"), "{again}");
+    Ok(())
+}
+
+#[test]
+fn a_read_names_only_an_attached_project_and_keeps_few() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, path) = attached(dir.path(), "demo", &three_parts())?;
+    // A path is no title: never read.
+    for title in [
+        path.display().to_string(),
+        "other".to_owned(),
+        String::new(),
+    ] {
+        assert!(read(&mut session, &title).is_err(), "{title}");
+    }
+    let mut handles = Vec::new();
+    for _ in 0..=MAX_HELD {
+        handles.push(handle(&read(&mut session, "demo")?)?);
+    }
+    // The oldest was released, the newest are held.
+    let compare = |session: &mut Session, held: &str| {
+        session.execute(Request::KicadCompare(CompareParams {
+            part: sparksmith_core::FootprintRef {
+                id: sparksmith_core::DefinitionId(0),
+                revision: sparksmith_core::Revision(1),
+            },
+            source: held.to_owned(),
+            source_part: 0,
+        }))
+    };
+    let oldest = compare(&mut session, &handles[0])
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(oldest.contains("no read is held"), "{oldest}");
+    let newest = compare(&mut session, &handles[MAX_HELD])
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(newest.contains("no such footprint"), "{newest}");
+    // Without attached projects nothing is read.
+    let mut bare = Session::fixture(Engine::default());
+    assert!(read(&mut bare, "demo").is_err());
+    Ok(())
+}
+
+#[test]
+fn presets_say_why_they_fit_or_not() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    let lands: Vec<sparksmith_core::library::Pad> =
+        serde_json::from_value(reply["parts"][part_of(&reply, "R1")?]["lands"].clone())?;
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        lands: Some(lands),
+        prefix: Some("R".into()),
+        ..MatchParams::default()
+    }))?;
+    let chosen = matched["chosen"].as_str().ok_or("a chosen preset")?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    let row = rows
+        .iter()
+        .find(|r| r["name"] == chosen)
+        .ok_or("the chosen preset's row")?;
+    assert_eq!(row["fits"], true, "{row}");
+    assert!(
+        rows.iter().any(|r| r["fits"] == false),
+        "every preset is listed"
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r["why"].as_str().is_some_and(|w| !w.is_empty()))
+    );
+    // Without lands nothing is chosen; a count rules presets out.
+    let counted = session.execute(Request::MatchGenerators(MatchParams {
+        terminals: Some(2),
+        ..MatchParams::default()
+    }))?;
+    assert!(counted["chosen"].is_null() && counted["unchosen"].is_string());
+    let rows = counted["presets"].as_array().ok_or("presets")?;
+    assert!(rows.iter().any(|r| r["fits"] == true));
+    assert!(rows.iter().any(|r| {
+        r["fits"] == false
+            && r["why"]
+                .as_str()
+                .is_some_and(|w| w.contains("lands, not 2"))
+    }));
+    Ok(())
+}
+
+#[test]
+fn a_built_footprint_compares_identical_and_another_does_not() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "demo", &three_parts())?;
+    let reply = read(&mut session, "demo")?;
+    let (r1, u1) = (part_of(&reply, "R1")?, part_of(&reply, "U1")?);
+    build(&mut session, &handle(&reply)?, Vec::new())?;
+    // The built project's R1 footprint, against the read it came from.
+    let again = handle(&read(&mut session, "demo")?)?;
+    let project = session.engine().project();
+    let instance = project.instance_by_designator("R1").ok_or("R1")?;
+    let published = sparksmith_core::instances::resolve(&project.library, instance)?
+        .physical
+        .ok_or("R1's footprint")?
+        .footprint;
+    let footprint = sparksmith_core::FootprintRef {
+        id: published.id,
+        revision: published.revision,
+    };
+    let compare = |session: &mut Session, part: usize| -> Fallible<Value> {
+        Ok(session.execute(Request::KicadCompare(CompareParams {
+            part: footprint,
+            source: again.clone(),
+            source_part: part,
+        }))?)
+    };
+    let same = compare(&mut session, r1)?;
+    assert_eq!(same["identical"], true, "{same}");
+    let other = compare(&mut session, u1)?;
+    assert_eq!(other["identical"], false, "{other}");
+    assert!(
+        other["differences"]
+            .as_array()
+            .is_some_and(|d| !d.is_empty())
+    );
+    Ok(())
+}
+
+/// The model tests' boards through the entries (`kicad_models::tests`):
+/// two SOT parts wired by a schematic, chips by value, with a project file
+/// of rules; each read and built with no choices is the import, byte for
+/// byte, and its tables name the schematic's sheet and symbols.
+#[test]
+fn the_model_tests_boards_build_through_the_entries_as_imported() -> Fallible {
+    use crate::kicad_models::tests::{
+        board, chip_footprint, global_label, six_schematic, sot_footprint, wires,
+    };
+    let project_file =
+        br#"{"board":{"design_settings":{"rules":{"min_copper_edge_clearance":0.4}}},
+        "net_settings":{"classes":[
+          {"name":"Default","clearance":0.2,"track_width":0.25,"via_diameter":0.6,"via_drill":0.3},
+          {"name":"Power","clearance":0.3,"track_width":0.5}],
+        "netclass_patterns":[{"netclass":"Power","pattern":"A*"}]}}"#;
+    let boards = [
+        (
+            "nets",
+            board(
+                "nets",
+                &[
+                    sot_footprint("U1", [20.0, 10.0], 0.0, false, ""),
+                    sot_footprint("U2", [40.0, 10.0], 90.0, true, ""),
+                ]
+                .concat(),
+            ),
+            Some(six_schematic(
+                &[("U1", [50.0, 50.0]), ("U2", [80.0, 50.0])],
+                &[("A", [43.65, 47.46]), ("D", [86.35, 52.54])],
+                &[
+                    wires(&[[41.23, 47.77], [35.0, 47.77]]),
+                    global_label("B", [35.0, 47.77]),
+                ]
+                .concat(),
+            )),
+        ),
+        (
+            "chips",
+            board(
+                "chips",
+                &[
+                    chip_footprint("R1", 20.0, "10k"),
+                    chip_footprint("R2", 30.0, "10k"),
+                    chip_footprint("C1", 40.0, "100n"),
+                ]
+                .concat(),
+            ),
+            None,
+        ),
+    ];
+    for (name, text, schematic) in boards {
+        let dir = tempfile::tempdir()?;
+        let (mut session, path) = attached(dir.path(), name, &text)?;
+        std::fs::write(path.with_extension("kicad_pro"), project_file)?;
+        if let Some(schematic) = &schematic {
+            std::fs::write(path.with_extension("kicad_sch"), schematic)?;
+        }
+        let reply = read(&mut session, name)?;
+        assert_eq!(
+            reply["rules"]["classes"],
+            serde_json::json!(["Default", "Power"]),
+            "{name}"
+        );
+        if schematic.is_some() {
+            assert_eq!(reply["sheets"].as_array().map(Vec::len), Some(1), "{name}");
+            let symbols = reply["symbols"].as_array().ok_or("symbols")?;
+            let six = symbols
+                .iter()
+                .find(|s| s["lib_id"] == "Original:Six")
+                .ok_or("the six-pin symbol")?;
+            assert_eq!(six["uses"], serde_json::json!(["U1", "U2"]), "{name}");
+        }
+        build(&mut session, &handle(&reply)?, Vec::new())?;
+        let imported = crate::kicad_import::import_in_fixture_pool(&path, None)?;
+        let ours = sparksmith_core::format::encode(&session.engine().to_file())?;
+        let theirs = sparksmith_core::format::encode(&imported.engine.to_file())?;
+        assert!(ours == theirs, "{name}: the build is not the import");
+    }
+    Ok(())
+}
+
+/// The live demo's input (TLV757P): the model gave the package as
+/// "SOT-23 (DBV)" with five terminals on 0.95 mm. The vendor code in
+/// brackets and the family name without its pin-count suffix still name
+/// the SOT-23-5 preset, which is the one that fits.
+#[test]
+fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23 (DBV)".into()),
+        terminals: Some(5),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    let fitting: Vec<&str> = rows
+        .iter()
+        .filter(|r| r["fits"] == true)
+        .filter_map(|r| r["preset"].as_str())
+        .collect();
+    assert!(fitting.contains(&"tabbed-sot-23-5"), "{matched}");
+    match fitting.as_slice() {
+        [one] => assert_eq!(
+            matched["chosen"].as_str().map(|c| c.ends_with(one)),
+            Some(true),
+            "{matched}"
+        ),
+        _ => assert!(
+            matched["chosen"].is_null() && matched["unchosen"].is_string(),
+            "several fit: none is picked silently: {matched}"
+        ),
+    }
+    // A code that names no preset decides nothing: the terminals and the
+    // pitch still find it.
+    let unknown = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("XQZ-77".into()),
+        terminals: Some(5),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let row = unknown["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .find(|r| r["preset"] == "tabbed-sot-23-5")
+        .ok_or("the SOT-23-5 row")?;
+    assert_eq!(row["fits"], true, "{row}");
+    assert!(
+        row["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("decides nothing")),
+        "{row}"
+    );
+    Ok(())
+}
+
+/// A chip of two lands 1.5 mm apart with `value`, its pads numbered
+/// `numbers`.
+fn chip_numbered(name: &str, x: f64, value: &str, numbers: [&str; 2]) -> String {
+    format!(
+        r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (pad "{}" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "{}" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#,
+        numbers[0], numbers[1]
+    )
+}
+
+/// A library part is placed as that part only when its pads pair with the
+/// file's by number; lands that pair only across other numbers would join
+/// the wrong nets, so the part is made of the file's lands instead.
+#[test]
+fn a_library_part_is_placed_only_when_its_pads_pair_by_number() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let text = board(
+        &[
+            chip_numbered("R1", 20.0, "10k", ["1", "2"]),
+            chip_numbered("D1", 60.0, "red", ["A", "K"]),
+        ]
+        .concat(),
+    );
+    let (mut session, _) = attached(dir.path(), "numbers", &text)?;
+    let made = session.dispatch(
+        serde_json::json!({"command": "library.generate_part", "params": {
+        "generator": "chip", "scope": "component", "preset": "resistor-0603",
+        "params": {}, "expected_revision": session.engine().revision()}}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let component = session.engine().project().library.components[0].clone();
+    let library = sparksmith_core::ComponentRef::new(component.id, component.revision);
+    let reply = read(&mut session, "numbers")?;
+    let (r1, d1) = (part_of(&reply, "R1")?, part_of(&reply, "D1")?);
+    build(
+        &mut session,
+        &handle(&reply)?,
+        vec![
+            PartChoice {
+                part: r1,
+                make: Make::Library(library),
+            },
+            PartChoice {
+                part: d1,
+                make: Make::Library(library),
+            },
+        ],
+    )?;
+    // A part placed from the library pins a copy that an origin names.
+    let project = session.engine().project();
+    let copied = |designator: &str| {
+        project.instance_by_designator(designator).is_some_and(|i| {
+            project
+                .library
+                .origins
+                .iter()
+                .any(|o| o.local.id == i.component.id)
+        })
+    };
+    assert!(
+        copied("R1"),
+        "numbered as the file: placed as the library part"
+    );
+    assert!(
+        !copied("D1"),
+        "numbered otherwise: made of the file's lands"
+    );
+    Ok(())
+}
+
+/// A chip with a `Datasheet` property of `datasheet`.
+fn chip_with_datasheet(name: &str, x: f64, value: &str, datasheet: &str) -> String {
+    format!(
+        r#"(footprint "Original:Chip" (layer "F.Cu") (at {x} 30)
+        (property "Reference" "{name}") (property "Value" "{value}")
+        (property "Datasheet" "{datasheet}")
+        (pad "1" smd roundrect (at -0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 1 "A"))
+        (pad "2" smd roundrect (at 0.75 0) (size 0.85 0.95) (roundrect_rratio 0.25) (layers "F.Cu" "F.Paste" "F.Mask") (net 2 "B")))"#
+    )
+}
+
+/// A part's `Datasheet` field: a web link is reported to be listed, a PDF
+/// inside the project folder by its path relative to the folder, and a name
+/// that leaves the folder as neither.
+#[test]
+fn a_read_reports_a_datasheet_link_or_a_pdf_inside_the_project() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let text = board(
+        &[
+            chip_with_datasheet("R1", 10.0, "1k", "https://example.com/r.pdf"),
+            chip_with_datasheet("R2", 20.0, "2k", "${KIPRJMOD}/sheets/r2.pdf"),
+            chip_with_datasheet("R3", 30.0, "3k", "../elsewhere/r3.pdf"),
+            chip_with_datasheet("R4", 40.0, "4k", "/opt/sheets/r4.pdf"),
+            chip_with_datasheet("R5", 50.0, "5k", "~"),
+        ]
+        .concat(),
+    );
+    let (mut session, _) = attached(dir.path(), "sheets", &text)?;
+    let reply = read(&mut session, "sheets")?;
+    let field = |reference: &str, key: &str| -> Fallible<Value> {
+        let part = part_of(&reply, reference)?;
+        Ok(reply["parts"][part][key].clone())
+    };
+    assert_eq!(field("R1", "datasheet_url")?, "https://example.com/r.pdf");
+    assert_eq!(field("R1", "datasheet_file")?, Value::Null);
+    assert_eq!(field("R2", "datasheet_file")?, "sheets/r2.pdf");
+    assert_eq!(field("R2", "datasheet_url")?, Value::Null);
+    for outside in ["R3", "R4", "R5"] {
+        assert_eq!(field(outside, "datasheet_file")?, Value::Null, "{outside}");
+        assert_eq!(field(outside, "datasheet_url")?, Value::Null, "{outside}");
+    }
+    Ok(())
+}
+
+/// A KiCad build fills the project this session started while nothing
+/// but its library (what the run's own parts published) changed since. On
+/// a project holding any other unsaved work it is refused and changes
+/// nothing, the one this session started included: an import never
+/// discards the person's work.
+#[test]
+fn a_build_fills_only_the_project_this_session_started() -> Fallible {
+    use crate::session::HostFile;
+    let dir = tempfile::tempdir()?;
+    let (mut session, _) = attached(dir.path(), "board", &three_parts())?;
+    let mut engine = Engine::default();
+    engine.set_generators(crate::session::generators::fixture_runtime());
+    // The host's file holds revision `kept` (`None`: work no file has).
+    let host = |kept: Option<u64>| HostFile {
+        path: None,
+        identity: None,
+        unsaved: None,
+        kept,
+        busy: false,
+    };
+    let refusal = |reply: Fallible<Value>| match reply {
+        Ok(reply) => format!("built: {reply}"),
+        Err(error) => error.to_string(),
+    };
+    let rename = |s: &mut Session| {
+        let operation = serde_json::to_value(sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "The person's".into(),
+            },
+        ))
+        .unwrap_or_default();
+        s.dispatch(serde_json::json!({"command": "project.apply", "params": {
+            "expected_revision": s.engine().revision(), "operation": operation}}))
+    };
+    let new = |s: &mut Session| {
+        s.dispatch(serde_json::json!({"command": "project.new", "params": {
+            "expected_revision": s.engine().revision()}}))
+    };
+
+    // The person's own unsaved project: refused, nothing changed.
+    let before = engine.document().clone();
+    let (why, changes) = session.lend_file(&mut engine, &host(None), |s| {
+        let reply = read(s, "board")?;
+        Fallible::Ok(refusal(build(s, &handle(&reply)?, Vec::new())))
+    });
+    let why = why?;
+    assert!(why.contains("unsaved changes"), "{why}");
+    assert!(changes.is_empty());
+    assert_eq!(*engine.document(), before, "the person's project is kept");
+
+    // Started by this session, then edited beyond its library: refused.
+    let (started, changes) = session.lend_file(&mut engine, &host(Some(0)), |s| {
+        // Saved: the host's file holds this revision.
+        new(s)
+    });
+    assert_eq!(started["ok"], true, "{started}");
+    let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
+        return Err(format!("a new project: {changes:?}").into());
+    };
+    let (why, _) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
+        assert_eq!(rename(s)["ok"], true);
+        let reply = read(s, "board")?;
+        Fallible::Ok(refusal(build(s, &handle(&reply)?, Vec::new())))
+    });
+    let why = why?;
+    assert!(why.contains("unsaved changes"), "{why}");
+    assert_eq!(engine.project().name, "The person's", "the edit is kept");
+
+    // Started by this session, its library the only change: filled, and
+    // what the library gained is in the built project.
+    let saved = host(Some(engine.revision()));
+    let (_, changes) = session.lend_file(&mut engine, &saved, new);
+    let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
+        return Err(format!("a new project: {changes:?}").into());
+    };
+    let (built, _) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
+        let made = s.dispatch(
+            serde_json::json!({"command": "library.generate_part", "params": {
+            "generator": "chip", "scope": "component", "preset": "resistor-0603",
+            "params": {}, "expected_revision": s.engine().revision()}}),
+        );
+        assert_eq!(made["ok"], true, "{made}");
+        let published = s.engine().project().library.components.last().cloned();
+        let reply = read(s, "board")?;
+        Fallible::Ok((
+            published.ok_or("a published part")?,
+            build(s, &handle(&reply)?, Vec::new())?,
+        ))
+    });
+    let (published, built) = built?;
+    assert!(built["revision"].is_u64(), "{built}");
+    let project = engine.project();
+    assert!(project.instance_by_designator("U1").is_some());
+    let kept = sparksmith_core::ComponentRef::new(published.id, published.revision);
+    assert!(
+        project.library.component(kept).is_some(),
+        "the part published before the build is in the built project"
+    );
+    Ok(())
+}

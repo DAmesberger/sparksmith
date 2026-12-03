@@ -1,0 +1,478 @@
+//! Step 3 of the part plugin (P6): checks, review and publishing, once,
+//! with the part number the datasheet prints, so the next run finds it.
+use super::*;
+use std::path::Path;
+
+/// The made part's run up to its publishing card, on `sheet`.
+fn made(sheet: String, part: &str, person: Chooser, session: &mut Session) -> Fallible<Ran> {
+    run_as(
+        &bundle()?,
+        person,
+        sheet,
+        part,
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+        ],
+        session,
+    )
+}
+
+/// A decision's answer: its value, who gave it, and whether a verifier
+/// held it to its page.
+fn answered(ran: &Ran, id: &str) -> Option<(String, String, bool)> {
+    let answer = ran.outcome.ledger.get(id)?.answer.as_ref()?;
+    Some((
+        answer.value.clone(),
+        answer.by.clone(),
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "printed-on-page" && v.ok),
+    ))
+}
+
+/// The part numbers `query` finds in the libraries.
+fn found(session: &mut Session, query: &str) -> Vec<String> {
+    let reply = session.dispatch(json!({"command": "library.search", "params": {"query": query}}));
+    reply["result"]["result"]["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|hit| hit["entry"]["mpn"].as_str().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err("the run did not end".into());
+    };
+    // The run's sentence, and the publishing in its stage's line.
+    assert_eq!(ended.summary, "Made and published Exemplar EXR-6DBVR.");
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert_eq!(publish["status"], "done", "{card}");
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("Published as EXR-6DBVR by Exemplar")),
+        "{card}"
+    );
+    // The person has no library folder: the card says so, and nothing more
+    // is asked.
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("no library folder that takes writes")),
+        "{card}"
+    );
+    // The part number is the one the ordering table prints; the maker
+    // is not printed on the pages read, so it is the person's, unverified.
+    assert_eq!(
+        answered(&ran, "part/number"),
+        Some(("EXR-6DBVR".into(), "person".into(), true))
+    );
+    assert_eq!(
+        answered(&ran, "part/manufacturer"),
+        Some(("Exemplar".into(), "person".into(), false))
+    );
+    assert_eq!(
+        answered(&ran, "part/publish").map(|(value, by, _)| (value, by)),
+        Some(("publish".into(), "person".into()))
+    );
+    // The card said what publishing makes: each lineage with the revision
+    // it gets, the made component's second and the Part's first, and that
+    // the set is publishable.
+    let card = ran
+        .outcome
+        .ledger
+        .get("part/publish")
+        .ok_or("no publish decision")?;
+    let makes = card
+        .candidates
+        .iter()
+        .find(|c| c.value == "publish")
+        .and_then(|c| c.evidence.iter().find(|e| e.reference == "component.check"))
+        .map(|e| e.quote.clone())
+        .ok_or("the card shows no publish set")?;
+    let (count, set) = makes
+        .strip_prefix("publishable: ")
+        .and_then(|rest| rest.split_once(" new revisions: "))
+        .ok_or_else(|| format!("not a publish set: {makes}"))?;
+    let lineages: Vec<&str> = set.split("; ").collect();
+    assert_eq!(
+        count.parse::<usize>()?,
+        lineages.len(),
+        "{makes}\n{}",
+        ran.record
+    );
+    assert!(
+        lineages
+            .iter()
+            .any(|l| l.starts_with("component ") && l.ends_with(" at revision 2")),
+        "{makes}"
+    );
+    assert!(
+        lineages
+            .last()
+            .is_some_and(|l| l.starts_with("part ") && l.ends_with(" at revision 1")),
+        "{makes}"
+    );
+    let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
+    assert_eq!(
+        cards,
+        ["part/number", "part/manufacturer", "part/publish"],
+        "{}",
+        ran.record
+    );
+    // Published in its own undo step, with no draft left open.
+    let engine = session.engine();
+    assert!(engine.drafts().items.is_empty(), "{}", ran.record);
+    assert_eq!(
+        engine.undo_step().and_then(|step| step.label),
+        Some("Publish EXR-6DBVR".into())
+    );
+    assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
+    // The next run on the same part number asks the model nothing and
+    // makes nothing.
+    let components = session.engine().project().library.components.len();
+    let again = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    assert!(again.sent.is_empty() && again.pins_sent.is_empty());
+    assert_eq!(
+        session.engine().project().library.components.len(),
+        components
+    );
+    Ok(())
+}
+
+#[test]
+fn every_value_of_the_review_is_one_decision_of_the_ledger_with_its_page() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = made(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let ledger = ran.outcome.ledger.value();
+    let reply = session.dispatch(json!({"command": "assist.review_report", "params": {
+        "ledger": ledger, "part": "EXR-6DBVR"}}));
+    let values = reply["result"]["report"]["values"]
+        .as_array()
+        .ok_or_else(|| format!("no report: {reply}"))?;
+    // The decisions read off a page: each is a value, and nothing else is.
+    let mut paged: Vec<String> = ledger["decisions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|d| {
+            d["candidates"].as_array().into_iter().flatten().any(|c| {
+                c["evidence"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|e| e["source"] == "document" && e["page"].as_u64() > Some(0))
+            })
+        })
+        .filter_map(|d| d["id"].as_str().map(str::to_owned))
+        .collect();
+    let mut listed: Vec<String> = values
+        .iter()
+        .filter_map(|v| v["note"].as_str())
+        .filter_map(|note| note.strip_prefix("decision "))
+        .filter_map(|rest| rest.split(';').next())
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(listed.len(), values.len(), "each value names its decision");
+    paged.sort();
+    listed.sort();
+    assert_eq!(listed, paged);
+    for id in ["part/number", "package/code", "pin/1"] {
+        assert!(listed.iter().any(|l| l == id), "{id} is in the review");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_part_number_with_a_space_is_taken_as_printed_not_split_off_the_name() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // The name's last word alone (7731A) would be a wrong part number, and
+    // the rest (Northwind Micro NWX) a wrong maker.
+    let sheet = datasheet_ordering(
+        &dir,
+        "SOT-23-6",
+        "NORTHWIND MICRO EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+        "NWX 7731A",
+    )?;
+    let ran = made(
+        sheet.clone(),
+        "Northwind Micro NWX 7731A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert_eq!(
+        answered(&ran, "part/number"),
+        Some(("NWX 7731A".into(), "person".into(), true))
+    );
+    assert_eq!(
+        answered(&ran, "part/manufacturer"),
+        Some(("Northwind Micro".into(), "person".into(), true))
+    );
+    assert_eq!(found(&mut session, "NWX 7731A"), ["NWX 7731A"]);
+    let again = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        "Northwind Micro NWX 7731A",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    Ok(())
+}
+
+#[test]
+fn a_person_who_keeps_the_drafts_publishes_nothing() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        picks: vec![("part/publish", "keep")],
+        ..Chooser::default()
+    };
+    let ran = made(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        person,
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{card}\n{}", ran.record);
+    assert!(found(&mut session, "EXR-6DBVR").is_empty());
+    assert!(!session.engine().drafts().items.is_empty());
+    Ok(())
+}
+
+/// The shape of a vendor's datasheet whose ordering table runs over two
+/// pages: the part's name is "<manufacturer> <part number>"; the title
+/// page prints the manufacturer; the ordering table's first page (3) lists
+/// other orderable numbers and its next page (4) the part's own. The part
+/// number is found on page 4 and the manufacturer on page 1, each as its
+/// page prints it; the name as typed is never taken whole.
+#[test]
+fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                "NORTHWIND MICRO EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "PACKAGING INFORMATION NWX7709A SOT-23-6 NWX7710A SOT-23-6 NWX7712A SOT-23-6",
+                "ORDERABLE PART NUMBERS ",
+            ),
+            &words(
+                "PACKAGING INFORMATION NWX7728A SOT-23-6 NWX7733A SOT-23-6 NWX7750A SOT-23-6",
+                "ORDERABLE PART NUMBERS ",
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let ran = made(
+        path.to_string_lossy().into_owned(),
+        "Northwind Micro NWX7733A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert_eq!(
+        answered(&ran, "part/number"),
+        Some(("NWX7733A".into(), "person".into(), true))
+    );
+    let number = ran.outcome.ledger.get("part/number").ok_or("no number")?;
+    assert_eq!(number.candidates[0].evidence[0].page, 4);
+    assert_eq!(
+        answered(&ran, "part/manufacturer"),
+        Some(("Northwind Micro".into(), "person".into(), true))
+    );
+    Ok(())
+}
+
+/// A session whose person has one library folder, `My parts`, that takes
+/// writes, in `dir`: the folder.
+fn with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf)> {
+    let mut engine = sparksmith_core::Engine::profiled()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.join("config"),
+        cache: dir.join("cache"),
+    };
+    let mut session = Session::with_sources(
+        engine,
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?,
+    );
+    let folder = dir.join("my-parts");
+    let created = session.dispatch(json!({"command": "library.source.create", "params": {
+        "path": folder.display().to_string(), "name": "My parts"}}));
+    assert_eq!(created["ok"], true, "{created}");
+    Ok((session, folder))
+}
+
+/// Published once, never made again: the published part goes to the
+/// person's library folder too, after the folder's impact preview and on
+/// the person's word, with what the write did in the ledger. A run in a
+/// new project, whose own library is empty, finds it there and makes
+/// nothing.
+#[test]
+fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, folder) = with_a_folder(&dir.path().join("person"))?;
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        // The person allows the write when the app asks, after the card.
+        Chooser {
+            allows: vec!["library.publish_to_folder"],
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
+    assert_eq!(
+        cards,
+        [
+            "part/number",
+            "part/manufacturer",
+            "part/publish",
+            "part/folder"
+        ],
+        "{}",
+        ran.record
+    );
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("in your library folder My parts")),
+        "{card}"
+    );
+    // The folder card showed the preview; the person's answer and what
+    // the write did are in the ledger.
+    let decided = ran
+        .outcome
+        .ledger
+        .get("part/folder")
+        .ok_or("no folder decision")?;
+    let preview = decided
+        .candidates
+        .iter()
+        .find(|c| c.value == "folder")
+        .and_then(|c| {
+            c.evidence
+                .iter()
+                .find(|e| e.reference == "library.promote_preview")
+        })
+        .map(|e| e.quote.clone())
+        .ok_or("the card shows no preview")?;
+    assert!(preview.contains("new to the folder"), "{preview}");
+    let answer = decided.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        (answer.value.as_str(), answer.by.as_str()),
+        ("folder", "person")
+    );
+    let written = answer
+        .verified
+        .iter()
+        .find(|v| v.by == "folder-written")
+        .ok_or("no write in the ledger")?;
+    assert!(
+        written.ok && written.note.contains("records written"),
+        "{written:?}"
+    );
+    // The folder holds the part's lineages.
+    assert!(
+        std::fs::read_dir(folder.join("lineages"))?.count() > 0,
+        "nothing was written to the folder"
+    );
+
+    // A new project: its own library is empty, the folder still has it.
+    let revision = session.engine().revision();
+    let started = session.dispatch(json!({"command": "project.new", "params": {
+        "expected_revision": revision}}));
+    assert_eq!(started["ok"], true, "{started}");
+    assert!(session.engine().project().library.components.is_empty());
+    let again = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    assert!(again.sent.is_empty() && again.pins_sent.is_empty());
+    Ok(())
+}

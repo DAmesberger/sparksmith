@@ -18,7 +18,8 @@ fn canvas_frame(
     events: Vec<egui::Event>,
 ) -> (Vec<egui::Shape>, Option<Operation>) {
     let mut operation = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(CANVAS),
             events,
@@ -30,7 +31,6 @@ fn canvas_frame(
             });
         },
     );
-    output.textures_delta.clear();
     let mut shapes = Vec::new();
     fn flatten(shape: egui::Shape, out: &mut Vec<egui::Shape>) {
         match shape {
@@ -311,6 +311,36 @@ fn fit_keeps_the_page_clear_of_the_navigation_bar() -> TestResult {
     Ok(())
 }
 
+/// Run 4, A10: a sheet zoomed in on is shown as it was left when the
+/// person comes back from another sheet; a sheet shown for the first time
+/// is fitted.
+#[test]
+fn coming_back_to_a_sheet_keeps_its_view() -> TestResult {
+    let mut engine = Engine::demo()?;
+    let first = engine.project().sheets.first();
+    let second = add_sheet(&mut engine)?;
+    let ctx = ctx();
+    let mut editor = SchematicEditor::default();
+    editor.fit();
+    canvas_frame(&mut editor, &engine, &ctx, vec![]);
+    let fitted = (editor.pan, editor.scale);
+    // Zoomed in on the first sheet.
+    editor.scale = fitted.1 * 3.0;
+    editor.pan = fitted.0 + vec2(40.0, -25.0);
+    let zoomed = (editor.pan, editor.scale);
+    editor.show_sheet(second, engine.project());
+    canvas_frame(&mut editor, &engine, &ctx, vec![]);
+    assert_ne!(
+        (editor.pan, editor.scale),
+        zoomed,
+        "the new sheet is fitted"
+    );
+    editor.show_sheet(first, engine.project());
+    canvas_frame(&mut editor, &engine, &ctx, vec![]);
+    assert_eq!((editor.pan, editor.scale), zoomed);
+    Ok(())
+}
+
 #[test]
 fn a_shown_sheet_draws_only_its_own_symbols() -> TestResult {
     let mut engine = Engine::demo()?;
@@ -424,7 +454,8 @@ fn card_click(
 ) -> Result<Option<Operation>, Box<dyn std::error::Error>> {
     let frame = |editor: &mut SchematicEditor, events| {
         let mut command = None;
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 1400.0))),
                 events,
@@ -432,7 +463,6 @@ fn card_click(
             },
             |ui| command = kit::form(ui, |ui| editor.inspector(ui, engine)),
         );
-        output.textures_delta.clear();
         (output, command)
     };
     fn find(shape: &egui::Shape, label: &str) -> Option<Pos2> {

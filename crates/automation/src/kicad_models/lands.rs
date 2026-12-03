@@ -63,7 +63,7 @@ impl Key {
 }
 
 /// A two-terminal part's polarity: positive (`+`, anode) or negative.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum Polarity {
     Positive,
     Negative,
@@ -204,6 +204,19 @@ impl Lands {
     /// The lands' count, for the two-pad rule.
     pub(super) fn len(&self) -> usize {
         self.lands.len()
+    }
+    /// The least distance between two land centres, mm; `None` for one land.
+    pub(super) fn pitch_mm(&self) -> Option<f64> {
+        let mut least: Option<f64> = None;
+        for (k, a) in self.lands.iter().enumerate() {
+            for b in &self.lands[k + 1..] {
+                let [ax, ay] = a.pad.position.to_mm_f64();
+                let [bx, by] = b.pad.position.to_mm_f64();
+                let d = (ax - bx).hypot(ay - by);
+                least = Some(least.map_or(d, |l| l.min(d)));
+            }
+        }
+        least
     }
 }
 

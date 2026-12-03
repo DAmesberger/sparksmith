@@ -504,7 +504,8 @@ fn card_texts(editor: &mut PcbEditor, engine: &Engine, ctx: &egui::Context) -> V
     let mut out = Vec::new();
     // Two frames: sections lay out on the first.
     for _ in 0..2 {
-        let mut output = ctx.run_ui(
+        let output = crate::test_frame::run(
+            ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 2400.0))),
                 ..Default::default()
@@ -513,8 +514,6 @@ fn card_texts(editor: &mut PcbEditor, engine: &Engine, ctx: &egui::Context) -> V
                 editor.subject_slot(ui, engine);
             },
         );
-        // No renderer applies the font atlas; egui rejects dropping it.
-        output.textures_delta.clear();
         out.clear();
         for shape in &output.shapes {
             walk(&shape.shape, &mut out);
@@ -669,7 +668,8 @@ fn the_high_speed_footer_buttons_share_one_height() -> TestResult {
     let mut heights = Vec::new();
     for _ in 0..2 {
         ctx.enable_accesskit();
-        let mut output = ctx.run_ui(
+        let mut output = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 2400.0))),
                 ..Default::default()
@@ -678,7 +678,6 @@ fn the_high_speed_footer_buttons_share_one_height() -> TestResult {
                 editor.subject_slot(ui, &engine);
             },
         );
-        output.textures_delta.clear();
         let update = output
             .platform_output
             .accesskit_update
@@ -881,7 +880,9 @@ fn a_pair_changes_layer_on_its_first_leg_and_at_a_corner() -> TestResult {
         let at: Vec<Point> = sent.vias.iter().map(|v| v.position).collect();
         assert_eq!(at.len(), 2, "{name}");
         let apart = sparksmith_core::geometry::distance(at[0], at[1]);
-        assert!((0.8..0.9).contains(&apart), "{name}: {at:?}");
+        // The USB class's 0.6 mm vias and JLCPCB 4-layer's 0.09 mm via to
+        // via, with 5 µm to spare, rounded up: 0.70 mm (`layout::pair::via_pitch`).
+        assert!((0.69..0.71).contains(&apart), "{name}: {at:?}");
         for net in nets {
             assert!(
                 sent.add

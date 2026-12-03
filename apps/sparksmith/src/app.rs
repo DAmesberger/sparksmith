@@ -13,7 +13,7 @@ mod command_dispatch;
 mod command_palette;
 mod generator_wait;
 pub(crate) mod help_sheet;
-mod import_report;
+
 mod key_reveal;
 mod list_prefs;
 mod live_mcp;
@@ -111,10 +111,8 @@ pub struct App {
     /// Every message of this run, with the full engine text.
     messages: Messages,
     messages_open: bool,
-    /// The last KiCad import's report while its project is open.
-    import_report: import_report::ImportReport,
     /// Messages, Keyboard shortcuts, Settings, Connect AI assistants and
-    /// the KiCad import report open last frame, in that order
+    /// the sources card open last frame, in that order
     /// (`system_windows`).
     system_windows: [bool; 5],
     /// Live MCP: assistants editing this window's project (off at start).
@@ -168,7 +166,16 @@ pub struct App {
     /// The question card `assist.ask` showed, for the chat to hold its call.
     asks: window_host::AskSlot,
     /// A datasheet field's Choose…: its card and the picker's answer.
-    workflow_pick: Option<(String, std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>)>,
+    workflow_pick: Option<(
+        String,
+        String,
+        std::sync::mpsc::Receiver<Vec<std::path::PathBuf>>,
+    )>,
+    /// A project field's File… or Folder…: its card and the picker's answer.
+    project_pick: Option<(
+        String,
+        std::sync::mpsc::Receiver<Option<std::path::PathBuf>>,
+    )>,
     /// ⌘ commands pressed over a focused field, run once it committed.
     after_commit: command_dispatch::AfterCommit,
     help: help_sheet::HelpSheet,
@@ -215,13 +222,14 @@ impl App {
         // Solidcraft's icons and glyphs, which its UI kit draws only once
         // a host installs them (once per process).
         sparksmith_ui::icon_svg::install();
+        crate::kit::list::install();
         fonts::setup_bundled_fonts(&cc.egui_ctx);
         fonts::load_system_fonts_in_background(&cc.egui_ctx);
         let render_state = cc.wgpu_render_state.as_ref().ok_or("wgpu is required")?;
         let (mut engine, said) = file_ui::new_project()?;
         let mut files = FileUi::new(cc, &engine);
         // `sparksmith FILE.sparksmith` opens that project through the file
-        // workflow; a KiCad project or board file is imported.
+        // workflow.
         if let Some(path) = std::env::args_os()
             .skip(1)
             .map(PathBuf::from)
@@ -382,7 +390,6 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            import_report: import_report::ImportReport::default(),
             system_windows: [false; 5],
             live: Default::default(),
             assistant: Default::default(),
@@ -408,6 +415,7 @@ impl App {
             workflow_cards: Default::default(),
             asks: Default::default(),
             workflow_pick: None,
+            project_pick: None,
             after_commit: Default::default(),
             help: Default::default(),
             settings_window: Default::default(),
@@ -433,9 +441,18 @@ impl App {
         let Some(operation) = operation else {
             return;
         };
-        // A dimension whose value defines a board parameter brings its edit.
-        let first = self.pcb.first.take();
-        let first = first.filter(|_| matches!(operation, Operation::Dimension(_)));
+        // A dimension whose value defines a board parameter brings its edit,
+        // a selection's Delete or Lock its blocks'.
+        let first = self.pcb.first.take().filter(|first| {
+            use sparksmith_core::layout::LayoutCommand as L;
+            match &operation {
+                Operation::Dimension(_) => !matches!(first, Operation::Block(_)),
+                Operation::Layout(L::DeleteObjects { .. } | L::LockObjects { .. }) => {
+                    matches!(first, Operation::Block(_))
+                }
+                _ => false,
+            }
+        });
         if self.opening != self.engine.opening() {
             // Made for a document that is no longer the open one.
             self.document_replaced();
@@ -524,6 +541,11 @@ impl App {
             Operation::Schematic(command) => Some(command.clone()),
             _ => None,
         };
+        // A delete in Layout says what went, with Undo (run 4, N3).
+        let deleted = deleted_line(&operation);
+        // A part move says at once which pads it made touch another net's.
+        let moving =
+            moved_parts(&operation).map(|parts| (self.engine.project_arc().clone(), parts));
         // A placement says what it joined and the issues it added.
         let placing = matches!(
             &operation,
@@ -583,6 +605,10 @@ impl App {
                 if let sparksmith_core::Outcome::Pasted { report } = &outcome {
                     self.schematic.select_pasted(self.engine.project(), report);
                 }
+                // A block just made is selected, its name on its card.
+                if let sparksmith_core::Outcome::BlockAdded { block } = &outcome {
+                    self.pcb.select_block(*block);
+                }
                 if let sparksmith_core::Outcome::PartsKept { parts } = &outcome {
                     self.say(
                         Level::Info,
@@ -601,11 +627,31 @@ impl App {
                 {
                     self.placed(&before, counts, *instance, designator);
                 }
-                // Moved parts' dragged copper the engine re-routed, or
-                // left unrouted, in the same undo step.
+                if let Some(text) = deleted {
+                    self.say_with(Level::Ok, text, vec![ToastAction::Undo]);
+                }
+                // Pads a part move made touch another net's: a short, said
+                // at once with both nets, as a refusal is (run 5, A14: only
+                // Issues showed it). Moved parts' dragged copper the engine
+                // re-routed, or left unrouted, in the same undo step, and
+                // the parts their dimensions put over the board's edge: one
+                // toast, since only the newest shows.
+                let shorts = moving.map_or_else(Vec::new, |(before, parts)| {
+                    sparksmith_core::layout::pad_shorts_made(&before, self.engine.project(), &parts)
+                });
                 let rerouted = self.engine.rerouted();
-                if let Some(line) = rerouted.line() {
-                    let level = if rerouted.unrouted.is_empty() {
+                let lines: Vec<String> = shorts
+                    .iter()
+                    .map(|s| format!("Short: {s}"))
+                    .chain(rerouted.over_edge.iter().cloned())
+                    .chain(rerouted.line())
+                    .collect();
+                if !lines.is_empty() {
+                    let line = lines.join(". ");
+                    let level = if shorts.is_empty()
+                        && rerouted.unrouted.is_empty()
+                        && rerouted.over_edge.is_empty()
+                    {
                         Level::Info
                     } else {
                         Level::Warning
@@ -903,12 +949,11 @@ impl App {
         }
     }
 
-    /// The Messages window, while open, and the KiCad import report.
+    /// The Messages window, while open.
     fn messages_window(&mut self, ctx: &egui::Context) {
         if self.messages_open && self.messages.window(ctx).closed {
             self.messages_open = false;
         }
-        self.import_report.window(ctx);
     }
 
     /// Component workspace requests the app runs on the engine (drafting a
@@ -928,6 +973,16 @@ impl App {
                     self.part.open(component, &self.engine);
                     Some("Started a blank component: Terminal adds its first terminal".to_owned())
                 })
+            }
+            request @ part_editor::Request::Discard(_) => {
+                match part_editor::run(&mut self.engine, request) {
+                    Ok(Some(text)) => {
+                        self.part.show_start_after_discard();
+                        self.say_with(Level::Ok, text, vec![ToastAction::Undo]);
+                        return;
+                    }
+                    other => other,
+                }
             }
             request => part_editor::run(&mut self.engine, request),
         };
@@ -1351,23 +1406,50 @@ impl App {
         }
     }
 
+    #[cfg(test)]
     fn replace(
         &mut self,
         document: EditorFile,
         path: Option<PathBuf>,
         identity: Option<sparksmith_io::DiskIdentity>,
         recovered: bool,
+        saved: Option<EditorFile>,
+    ) {
+        self.replace_for(document, path, identity, recovered, saved, false);
+    }
+
+    /// [`Self::replace`]; `for_run`: the new project a run asked for
+    /// ([`crate::file_ui::FileUi::ask_new_for_run`]), which the run goes on in.
+    fn replace_for(
+        &mut self,
+        document: EditorFile,
+        path: Option<PathBuf>,
+        identity: Option<sparksmith_io::DiskIdentity>,
+        recovered: bool,
+        saved: Option<EditorFile>,
+        for_run: bool,
     ) {
         let name = path
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| document.project.name.clone());
-        if let Err(error) = self.engine.replace_document(document) {
+        let replaced = match saved {
+            Some(saved) => self.engine.recover_over(saved, document),
+            None => self.engine.replace_document(document),
+        };
+        if let Err(error) = replaced {
             self.say(Level::Error, format!("Open failed: {error}"));
             return;
         }
-        self.document_replaced();
+        if for_run {
+            // A run's new project, made after the person's answer: the run
+            // carries on in it, so the conversation is kept.
+            self.editors_replaced();
+        } else {
+            self.document_replaced();
+        }
         match self.files.adopt(&self.engine, path, identity, recovered) {
+            Ok(()) if for_run => self.say(Level::Info, "AI assistant opened a new project"),
             Ok(()) if recovered => {
                 self.say(Level::Info, format!("Recovered {name}; save it to keep it"));
             }
@@ -1388,6 +1470,7 @@ impl App {
         );
         self.workflow_cards.document_opened();
         self.workflow_pick = None;
+        self.project_pick = None;
         self.asks.shown = None;
         self.editors_replaced();
     }
@@ -1408,7 +1491,6 @@ impl App {
             sheet_work,
             generators,
             sources,
-            import_report,
             live,
             issues,
             browser_component,
@@ -1429,6 +1511,7 @@ impl App {
             assistant: _,
             workflow_cards: _,
             workflow_pick: _,
+            project_pick: _,
             asks: _,
             // The window's and the person's.
             workspace: _,
@@ -1477,32 +1560,7 @@ impl App {
         *updating = None;
         #[cfg(target_os = "macos")]
         menu_runs.clear();
-        import_report.clear();
         forget_in_memory(ctx);
-    }
-
-    /// A KiCad project imported from `source` (File › Import KiCad
-    /// project…): the new project, unsaved, with its report shown.
-    fn imported(
-        &mut self,
-        document: EditorFile,
-        source: PathBuf,
-        report: sparksmith_automation::kicad_import::Report,
-    ) {
-        if let Err(error) = self.engine.replace_document(document) {
-            self.say(Level::Error, format!("Import failed: {error}"));
-            return;
-        }
-        self.document_replaced();
-        let name = source.file_name().map_or_else(
-            || source.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        self.import_report.set(&source, report);
-        match self.files.adopt_imported(&self.engine, source) {
-            Ok(()) => self.say(Level::Ok, format!("Imported {name}; save it to keep it")),
-            Err(error) => self.say(Level::Error, error),
-        }
     }
 
     /// Take on what a session lent the window's engine did to its file
@@ -1551,12 +1609,17 @@ impl App {
                     path,
                     identity,
                     recovered,
-                } => self.replace(*document, path, identity, recovered),
-                Effect::Imported {
-                    document,
-                    source,
-                    report,
-                } => self.imported(*document, source, *report),
+                    saved,
+                    for_run,
+                } => self.replace_for(
+                    *document,
+                    path,
+                    identity,
+                    recovered,
+                    saved.map(|s| *s),
+                    for_run,
+                ),
+
                 Effect::FirstSave { given, saved } => {
                     self.engine.adopt_first_save(&given);
                     self.files.first_saved(&self.engine, saved);
@@ -1587,7 +1650,7 @@ impl App {
             } else {
                 concat!(
                     sparksmith_core::product_name!(),
-                    " opens .sparksmith projects and imports KiCad projects"
+                    " opens .sparksmith projects"
                 )
             };
             self.say(
@@ -2068,6 +2131,7 @@ impl eframe::App for App {
         self.poll_sheet(&ctx);
         self.refill_fills(&ctx);
         self.file_effects(&ctx);
+        self.serve_run_new();
         self.recent_projects(&ctx);
         // What a generator's answer lets run.
         self.serve_generator_wait(&ctx);
@@ -2082,6 +2146,8 @@ impl eframe::App for App {
         // on them reaches the run.
         self.workflow_frame(&ctx);
         self.serve_cards(&ctx);
+        self.serve_blocks();
+        self.larger_keys(&ctx);
         self.library_sources(&ctx);
         self.component_subject(&ctx);
         // A2: the Component workspace catalog's action and feed.
@@ -2244,8 +2310,20 @@ pub(crate) fn sheet_rows(
 }
 
 #[cfg(test)]
+#[path = "app/annotate_tests.rs"]
+mod annotate_tests;
+#[cfg(test)]
+#[path = "app/block_tests.rs"]
+mod block_tests;
+#[cfg(test)]
 #[path = "app/board_param_tests.rs"]
 mod board_param_tests;
+#[cfg(test)]
+#[path = "app/board_text_tests.rs"]
+mod board_text_tests;
+#[cfg(test)]
+#[path = "app/browser_pcb_tests.rs"]
+mod browser_pcb_tests;
 #[cfg(test)]
 #[path = "app/browser_tree_tests.rs"]
 mod browser_tree_tests;
@@ -2268,11 +2346,38 @@ mod flow_tests;
 #[path = "app/generator_wait_tests.rs"]
 mod generator_wait_tests;
 #[cfg(test)]
+#[path = "app/items_tests.rs"]
+mod items_tests;
+#[cfg(test)]
+#[path = "app/items_views_tests.rs"]
+mod items_views_tests;
+#[cfg(test)]
+#[path = "app/keepout_tests.rs"]
+mod keepout_tests;
+#[cfg(test)]
+#[path = "app/mapping_scroll_tests.rs"]
+mod mapping_scroll_tests;
+#[cfg(test)]
 #[path = "app/open_project_tests.rs"]
 mod open_project_tests;
 #[cfg(test)]
+#[path = "app/part_discard_tests.rs"]
+mod part_discard_tests;
+#[cfg(test)]
 #[path = "app/parts_band_tests.rs"]
 mod parts_band_tests;
+#[cfg(test)]
+#[path = "app/paste_table_tests.rs"]
+mod paste_table_tests;
+#[cfg(test)]
+#[path = "app/power_port_tests.rs"]
+mod power_port_tests;
+#[cfg(test)]
+#[path = "app/search_tests.rs"]
+mod search_tests;
+#[cfg(test)]
+#[path = "app/via_tests.rs"]
+mod via_tests;
 
 #[cfg(test)]
 #[path = "app/ax_harness.rs"]
@@ -2280,6 +2385,10 @@ pub(crate) mod ax_harness;
 #[cfg(test)]
 #[path = "app/variants_tests.rs"]
 mod variants_tests;
+
+#[cfg(test)]
+#[path = "app/hover_card_tests.rs"]
+mod hover_card_tests;
 
 #[cfg(test)]
 #[path = "app/ax_tests.rs"]
@@ -2300,9 +2409,7 @@ mod font_tests {
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let frame = |ctx: &egui::Context| {
-            ctx.run_ui(Default::default(), |_| {})
-                .textures_delta
-                .clear();
+            crate::test_frame::run(&ctx, Default::default(), |_| {});
         };
         frame(&ctx);
         let draws = |ctx: &egui::Context, font: &egui::FontId| {
@@ -2325,9 +2432,7 @@ mod font_tests {
     fn the_shift_glyph_stays_the_size_of_a_capital_with_the_system_fonts() {
         let ctx = egui::Context::default();
         install_system_fonts(&ctx);
-        ctx.run_ui(Default::default(), |_| {})
-            .textures_delta
-            .clear();
+        crate::test_frame::run(&ctx, Default::default(), |_| {});
         for font in [
             egui::FontId::proportional(13.0),
             egui::FontId::proportional(11.0),
@@ -2448,16 +2553,14 @@ mod quit_tests {
             }),
         )?;
         files.observe(&engine, 0.0);
-        let mut output = ctx.run_ui(input(vec![], true), |ui| {
+        let output = crate::test_frame::run(&ctx, input(vec![], true), |ui| {
             guard_close(ui.ctx(), &mut files, false);
         });
-        output.textures_delta.clear();
         assert!(commands(&output).contains(&egui::ViewportCommand::CancelClose));
         assert!(files.prompting(), "no unsaved-changes question");
-        let mut output = ctx.run_ui(input(vec![], true), |ui| {
+        let output = crate::test_frame::run(&ctx, input(vec![], true), |ui| {
             guard_close(ui.ctx(), &mut files, true);
         });
-        output.textures_delta.clear();
         assert!(!commands(&output).contains(&egui::ViewportCommand::CancelClose));
         Ok(())
     }
@@ -2485,16 +2588,14 @@ mod quit_tests {
             modifiers: egui::Modifiers::COMMAND,
         };
         let plain = egui::Context::default();
-        let mut output = plain.run_ui(input(vec![press.clone()], false), |_| {});
-        output.textures_delta.clear();
+        let output = crate::test_frame::run(&plain, input(vec![press.clone()], false), |_| {});
         assert!(
             commands(&output).contains(&egui::ViewportCommand::Close),
             "egui's default quit key closes directly"
         );
         let ctx = egui::Context::default();
         quit_through_registry(&ctx);
-        let mut output = ctx.run_ui(input(vec![press], false), |_| {});
-        output.textures_delta.clear();
+        let output = crate::test_frame::run(&ctx, input(vec![press], false), |_| {});
         assert!(!commands(&output).contains(&egui::ViewportCommand::Close));
         Ok(())
     }
@@ -2511,14 +2612,14 @@ mod theme_tests {
         let ctx = egui::Context::default();
         super::follow_system_theme(&ctx, true);
         for _ in 0..3 {
-            let mut output = ctx.run_ui(
+            let output = crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     system_theme: Some(egui::Theme::Dark),
                     ..Default::default()
                 },
                 |ui| super::follow_system_theme(ui.ctx(), false),
             );
-            output.textures_delta.clear();
             let told: Vec<_> = output
                 .viewport_output
                 .values()
@@ -2528,4 +2629,37 @@ mod theme_tests {
             assert!(told.is_empty(), "{told:?}");
         }
     }
+}
+
+/// The parts a Layout command moves (a drag, a typed position, a turn or
+/// flip, a group move, align or distribute), whose pads the app checks for
+/// a new short once it is applied.
+fn moved_parts(operation: &Operation) -> Option<Vec<sparksmith_core::Id>> {
+    use sparksmith_core::layout::LayoutCommand;
+    match operation {
+        Operation::Layout(LayoutCommand::Move { instance, .. }) => Some(vec![*instance]),
+        Operation::Layout(LayoutCommand::MoveParts { moves, .. }) => {
+            Some(moves.iter().map(|m| m.instance).collect())
+        }
+        Operation::Layout(
+            LayoutCommand::Align { instances, .. } | LayoutCommand::Distribute { instances, .. },
+        ) => Some(instances.clone()),
+        _ => None,
+    }
+}
+
+/// What a Layout delete says once it is applied: the object it removed.
+fn deleted_line(operation: &Operation) -> Option<&'static str> {
+    use sparksmith_core::instances::blocks::BlockCommand;
+    use sparksmith_core::layout::LayoutCommand;
+    Some(match operation {
+        Operation::Layout(LayoutCommand::DeleteTrack { .. }) => "Deleted the track",
+        Operation::Layout(LayoutCommand::DeleteVia { .. }) => "Deleted the via",
+        Operation::Layout(LayoutCommand::DeleteText { .. }) => "Deleted the text",
+        Operation::Fill(FillCommand::Delete { .. }) => "Deleted the fill",
+        Operation::Fill(FillCommand::DeleteKeepout { .. }) => "Deleted the keep-out",
+        Operation::Block(BlockCommand::Delete { ids }) if ids.len() == 1 => "Deleted the block",
+        Operation::Block(BlockCommand::Delete { .. }) => "Deleted the blocks",
+        _ => return None,
+    })
 }

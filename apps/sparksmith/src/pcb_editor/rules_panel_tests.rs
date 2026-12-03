@@ -18,7 +18,8 @@ fn frame(
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -34,7 +35,6 @@ fn frame(
                 .data_mut(|d| d.insert_temp(egui::Id::unique("test-mark"), mark));
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -605,6 +605,7 @@ fn impact_text_counts_changes_and_issues() -> TestResult {
         dropped_overrides: vec![RuleKey::MaskWebMin],
         new_issues: vec!["Clearance R1 ↔ R2".into()],
         resolved_issues: Vec::new(),
+        worse_issues: vec!["USB_D: 90 Ω check excludes … (positive 1.556 mm → 30.456 mm)".into()],
         kept_choices: Vec::new(),
         reset_choices: Vec::new(),
         chosen_choices: Vec::new(),
@@ -613,12 +614,20 @@ fn impact_text_counts_changes_and_issues() -> TestResult {
     };
     let summary = impact_summary("Fine 4/4", &impact);
     assert!(summary.starts_with("Fine 4/4 · "), "{summary}");
-    assert!(summary.ends_with("rules change · 1 new issue"), "{summary}");
+    assert!(
+        summary.ends_with("rules change · 1 new issue · 1 worse"),
+        "{summary}"
+    );
     let groups = impact_groups(&impact);
     let titles: Vec<_> = groups.iter().map(|g| g.title.as_str()).collect();
     assert_eq!(
         titles,
-        ["Rules that change", "Overrides dropped", "New issues"]
+        [
+            "Rules that change",
+            "Overrides dropped",
+            "New issues",
+            "Issues that get worse"
+        ]
     );
     assert!(
         groups[0]
@@ -652,7 +661,8 @@ fn impact_text_counts_changes_and_issues() -> TestResult {
             "Choices kept",
             "Choices set to the profile's defaults",
             "Overrides dropped",
-            "New issues"
+            "New issues",
+            "Issues that get worse"
         ]
     );
     assert_eq!(groups[1].lines, ["Top and bottom copper: 35 µm → 70 µm"]);
@@ -713,7 +723,8 @@ fn the_rule_rows_do_not_overlap_in_the_properties_column() -> TestResult {
     assert_eq!(editor.subject(), Subject::Dialog);
     let mut output = None;
     for _ in 0..3 {
-        let mut out = ctx.run_ui(
+        let out = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -725,7 +736,6 @@ fn the_rule_rows_do_not_overlap_in_the_properties_column() -> TestResult {
                 editor.subject_slot(ui, &engine);
             },
         );
-        out.textures_delta.clear();
         output = Some(out);
     }
     let output = output.ok_or("no frame")?;
@@ -967,7 +977,8 @@ fn the_value_fields_show_their_whole_value_in_the_properties_column() -> TestRes
     click(&mut editor, &engine, &ctx, "Rules…")?;
     let mut output = None;
     for _ in 0..3 {
-        let mut out = ctx.run_ui(
+        let out = crate::test_frame::run(
+            &ctx,
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
@@ -979,7 +990,6 @@ fn the_value_fields_show_their_whole_value_in_the_properties_column() -> TestRes
                 editor.subject_slot(ui, &engine);
             },
         );
-        out.textures_delta.clear();
         output = Some(out);
     }
     let output = output.ok_or("no frame")?;

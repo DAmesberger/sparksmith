@@ -36,7 +36,7 @@ fn show_with(
         delete: true,
         reorder: true,
         click_edits,
-        ..ListView::new(egui::Id::unique("test-list"), "Parts", layout)
+        ..super::new_view(egui::Id::unique("test-list"), "Parts", layout)
     };
     let values = ["12.700 mm", "3 mm", "-1.25 mm", "40 mm", "Held", "0.5 mm"];
     let cols = Columns::measure(
@@ -203,7 +203,7 @@ fn ten_thousand_rows_build_a_screenful() {
     let mut built = 0;
     let started = std::time::Instant::now();
     h.frame(vec![], |ui| {
-        let view = ListView::new(
+        let view = super::new_view(
             egui::Id::unique("vias"),
             "Vias",
             Layout::Scrolled { height: 400.0 },
@@ -230,7 +230,7 @@ fn reveal_scrolls_a_row_into_view() {
         .iter()
         .map(|n| Line::item(RowKey::of(n), n.as_str()))
         .collect();
-    let view = ListView::new(
+    let view = super::new_view(
         egui::Id::unique("reveal"),
         "Vias",
         Layout::Scrolled { height: 300.0 },
@@ -325,7 +325,7 @@ fn an_error_shows_under_its_row_and_in_sight() -> Result<(), Box<dyn std::error:
     let paint = |ui: &mut egui::Ui| {
         let view = ListView {
             error: Some((RowKey::of("R10"), why)),
-            ..ListView::new(
+            ..super::new_view(
                 egui::Id::unique("error-list"),
                 "Parts",
                 Layout::Bounded { rows: 8 },
@@ -413,7 +413,7 @@ fn an_error_on_another_row_moves_nothing_while_a_value_is_typed() {
                 editing,
                 error: error.then(|| (RowKey::of("C1"), why)),
                 error_last: editing,
-                ..ListView::new(
+                ..super::new_view(
                     egui::Id::unique("typed-list"),
                     "Parts",
                     Layout::Bounded { rows: 8 },

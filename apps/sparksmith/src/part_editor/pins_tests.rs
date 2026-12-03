@@ -48,7 +48,8 @@ impl Harness {
     fn frame(&mut self, events: Vec<egui::Event>) -> (Texts, Option<Operation>) {
         self.time += 0.05;
         let mut operation = None;
-        let mut output = self.ctx.run_ui(
+        let output = crate::test_frame::run(
+            &self.ctx,
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1260.0, 1400.0))),
                 time: Some(self.time),
@@ -71,7 +72,6 @@ impl Harness {
                 operation = a.or(b);
             },
         );
-        output.textures_delta.clear();
         let mut out = Vec::new();
         fn texts(shape: &egui::Shape, out: &mut Texts) {
             match shape {
@@ -380,7 +380,8 @@ fn peripheral_role_captions_use_the_room_they_have() -> TestResult {
     let component = h.component()?.clone();
     let ctx = egui::Context::default();
     fonts::setup_bundled_fonts(&ctx);
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        &ctx,
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 900.0))),
             ..Default::default()
@@ -389,7 +390,6 @@ fn peripheral_role_captions_use_the_room_they_have() -> TestResult {
             let _ = pins_table::peripherals(ui, &component, pins_table::Lit::default());
         },
     );
-    output.textures_delta.clear();
     fn texts(shape: &egui::Shape, out: &mut Vec<(String, bool)>) {
         match shape {
             egui::Shape::Text(text) => out.push((text.galley.job.text.clone(), text.galley.elided)),
@@ -729,8 +729,69 @@ fn paste_preview_plans_without_changing_the_document() -> TestResult {
         assert!(shown.iter().any(|t| t == "Flagged rows"), "{shown:?}");
         assert!(!shown.iter().any(|t| t == "To review"), "{shown:?}");
     }
+    // A pasted table goes only when the person says so (run 3, C1).
     h.click("Cancel")?;
+    assert!(h.editor.pins.table.paste.is_some(), "asked first");
+    // A new window is laid out unseen on its first frame.
+    h.frame(vec![]);
+    h.click("Discard")?;
     assert!(h.editor.pins.table.paste.is_none());
+    Ok(())
+}
+
+fn esc(h: &mut Harness) {
+    let key = |pressed| egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame(vec![key(true)]);
+    h.frame(vec![key(false)]);
+    h.frame(vec![]);
+}
+
+/// Run 3, C1: Esc never throws a pasted table away. With a drop-down list
+/// open it closes the list only; otherwise it asks, and Cancel there keeps
+/// the table as it was. An empty dialog closes at once.
+#[test]
+fn esc_keeps_a_pasted_table_until_the_person_discards_it() -> TestResult {
+    let mut h = Harness::new()?;
+    h.click("Paste table…")?;
+    esc(&mut h);
+    assert!(
+        h.editor.pins.table.paste.is_none(),
+        "nothing pasted: it closes"
+    );
+    h.click("Paste table…")?;
+    let table = "Pin;Name\n1;PA9\n2;PA10\n";
+    h.editor.pins.table.paste.as_mut().ok_or("not open")?.text = table.into();
+    // The Separator list open, then Esc: the list closes, the dialog stays.
+    h.click("Detect")?;
+    let shown = h.texts();
+    assert!(
+        shown.iter().any(|t| t == "Semicolon"),
+        "the list is open: {shown:?}"
+    );
+    esc(&mut h);
+    assert!(!h.texts().iter().any(|t| t == "Discard the pasted table"));
+    assert!(h.editor.pins.table.paste.is_some());
+    // Esc again asks; its Cancel keeps the table.
+    esc(&mut h);
+    h.frame(vec![]);
+    assert!(h.texts().iter().any(|t| t == "Discard the pasted table"));
+    let (shown, _) = h.frame(vec![]);
+    let cancel = shown
+        .iter()
+        .filter(|(t, _)| t == "Cancel")
+        .map(|(_, p)| *p)
+        .next_back()
+        .ok_or("no Cancel")?;
+    h.click_at(cancel)?;
+    let flow = h.editor.pins.table.paste.as_ref().ok_or("closed")?;
+    assert_eq!(flow.text, table);
+    assert!(!h.texts().iter().any(|t| t == "Discard the pasted table"));
     Ok(())
 }
 
@@ -1136,5 +1197,159 @@ fn gpio_options_show_only_for_a_gpio_pin() -> TestResult {
     for row in gpio_rows {
         assert!(shown.iter().any(|t| t == row), "{row} on a GPIO pin");
     }
+    Ok(())
+}
+
+/// A table typed into Paste table line by line (run 4).
+const TYPED_TABLE: &str = include_str!("../app/paste_table_typed.txt");
+
+/// Run 4, C3: a table typed line by line maps its captioned columns by
+/// their captions, not Ignore; a column the person set keeps their choice
+/// while the table grows.
+#[test]
+fn typed_captions_map_their_columns() -> TestResult {
+    let mut flow = pins_table::PasteFlow::new();
+    let mut typed = String::new();
+    for c in TYPED_TABLE.chars().take_while(|c| *c != '3') {
+        typed.push(c);
+        flow.text = typed.clone();
+        flow.rows()?;
+    }
+    let read = [
+        ColumnMap::Number,
+        ColumnMap::Name,
+        ColumnMap::Type,
+        ColumnMap::Function,
+    ];
+    assert_eq!(flow.mapping.columns, read);
+    if let Some(column) = flow.mapping.columns.get_mut(3) {
+        *column = ColumnMap::Mux;
+    }
+    flow.text = TYPED_TABLE.into();
+    flow.rows()?;
+    assert_eq!(
+        flow.mapping.columns[3],
+        ColumnMap::Mux,
+        "the person's choice"
+    );
+    assert_eq!(flow.mapping.columns[..3], read[..3]);
+    // The captions are the mapping's own names, in any case or plural.
+    let captions = ["Number", "functions", "NAME", "Mux / AF"].map(String::from);
+    assert_eq!(
+        pins_table::initial_columns(4, Some(&captions)),
+        [
+            ColumnMap::Number,
+            ColumnMap::Function,
+            ColumnMap::Name,
+            ColumnMap::Mux
+        ]
+    );
+    Ok(())
+}
+
+/// Run 4, C4: the rows shown that wait for review are confirmed with one
+/// button that names them, in one edit; rows the filter hides stay.
+#[test]
+fn confirm_shown_rows_confirms_what_the_filter_shows() -> TestResult {
+    let mut h = Harness::new()?;
+    let ids = h.terminals()?;
+    let (first, second) = match ids.as_slice() {
+        [a, b, ..] => (*a, *b),
+        _ => return Err("two terminals expected".into()),
+    };
+    let second_name = h
+        .component()?
+        .terminals
+        .iter()
+        .find(|t| t.id == second)
+        .map(|t| t.name.clone())
+        .ok_or("no terminal")?;
+    h.component_mut()?.review = Some(Box::new(ImportReview {
+        unreviewed: [first].into_iter().collect(),
+        uncertain: [second].into_iter().collect(),
+    }));
+    assert!(h.commit()?);
+    // Both shown: the button names them and the flagged one.
+    let component = h.component()?.clone();
+    let pending: Vec<_> = component.terminals.iter().collect();
+    let tip = super::confirm_shown_tip(&pending, 1);
+    assert!(tip.contains(&second_name), "{tip}");
+    assert!(tip.ends_with("; 1 of them was flagged uncertain"), "{tip}");
+    // Filtered to the second's name, only it is confirmed.
+    h.editor.pins.table.query = second_name.clone();
+    h.click("Confirm 1 shown row")?;
+    let review = h.component()?.review.clone().ok_or("all confirmed")?;
+    assert!(review.unreviewed.contains(&first));
+    assert!(!review.uncertain.contains(&second));
+    h.editor.pins.table.query.clear();
+    h.click("Confirm 1 shown row")?;
+    assert!(h.component()?.review.is_none());
+    assert!(h.commit()?);
+    assert!(h.engine_component()?.review.is_none());
+    Ok(())
+}
+
+/// Run 4, C5: the preview lists its findings, not only their count; a
+/// finding that names a pin the draft already has offers Locate, which
+/// shows it on the Symbol tab.
+#[test]
+fn the_preview_lists_its_findings_and_locates_one() -> TestResult {
+    let mut h = Harness::new()?;
+    h.click("Paste table…")?;
+    let flow = h.editor.pins.table.paste.as_mut().ok_or("not open")?;
+    flow.text = "Pin;Name;AF7\n1;PA9;USART1_TX\n2;PA10;USART1_RX\n".into();
+    flow.mapping.source_title = "EXM datasheet".into();
+    h.click("Preview")?;
+    let component = h.editor.draft.as_ref().ok_or("no draft")?.ids.component;
+    let terminal = *h.terminals()?.first().ok_or("no terminal")?;
+    let flow = h.editor.pins.table.paste.as_mut().ok_or("closed")?;
+    let (_, plan) = flow.plan.as_mut().ok_or("no plan")?;
+    plan.findings.push(sparksmith_core::Finding::new(
+        sparksmith_core::diagnostics::FindingCode::ComponentDesignatorPrefix,
+        "An example finding on a pin the draft has".into(),
+        vec![sparksmith_core::ObjectRef::LibraryObject {
+            definition: component,
+            local: terminal.0,
+        }],
+    ));
+    let messages: Vec<String> = plan.findings.iter().map(|f| f.message.clone()).collect();
+    let shown = h.texts();
+    for message in &messages {
+        assert!(
+            shown.iter().any(|t| t == message),
+            "{message} not in {shown:?}"
+        );
+    }
+    h.click("Locate")?;
+    h.frame(vec![]);
+    assert_eq!(h.editor.located(), ("symbol", true));
+    assert!(h.editor.pins.table.paste.is_some(), "the table is kept");
+    // A finding on the whole component (its designator prefix) opens the
+    // tab that sets it; one on a pin the import would add has no Locate
+    // (run 5's window check: three findings, none with Locate).
+    h.editor.on_tab("pins");
+    h.frame(vec![]);
+    let flow = h.editor.pins.table.paste.as_mut().ok_or("closed")?;
+    let (_, plan) = flow.plan.as_mut().ok_or("no plan")?;
+    plan.findings = vec![
+        sparksmith_core::Finding::new(
+            sparksmith_core::diagnostics::FindingCode::ComponentDesignatorPrefix,
+            "A component needs a designator prefix".into(),
+            vec![sparksmith_core::ObjectRef::Definition { id: component }],
+        ),
+        sparksmith_core::Finding::new(
+            sparksmith_core::diagnostics::FindingCode::ComponentDesignatorPrefix,
+            "A finding on a pin the import adds".into(),
+            vec![sparksmith_core::ObjectRef::LibraryObject {
+                definition: component,
+                local: u32::MAX,
+            }],
+        ),
+    ];
+    let locates = h.texts().iter().filter(|t| *t == "Locate").count();
+    assert_eq!(locates, 1, "one Locate, on the component's finding");
+    h.click("Locate")?;
+    h.frame(vec![]);
+    assert_eq!(h.editor.located().0, "details");
     Ok(())
 }

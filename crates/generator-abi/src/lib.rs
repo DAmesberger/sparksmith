@@ -22,6 +22,10 @@ pub mod params;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod parity;
 pub mod runtime;
+// Harness plugins and their host only: a generator module is the bytes it
+// was without this code.
+#[cfg(feature = "step")]
+pub mod step;
 pub mod surface;
 pub mod v1;
 

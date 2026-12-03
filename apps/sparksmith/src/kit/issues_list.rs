@@ -420,7 +420,7 @@ pub fn issues_list(
         role: egui::Role::Tree,
         multiple: false,
         editing: reason.is_some(),
-        ..ListView::new(id, "Issues", list::Layout::Scrolled { height })
+        ..list::new_view(id, "Issues", list::Layout::Scrolled { height })
     };
     // A field that just opened (or was refused) shows whole, with the
     // refusal under it.

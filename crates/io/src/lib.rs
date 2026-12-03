@@ -30,8 +30,8 @@ pub mod shipped;
 pub mod standards;
 
 pub use persistence::{
-    Conflict, DiskIdentity, InUse, SavedDocument, UnsavedCopy, create_project, open_project,
-    read_project, same_file, save_document, save_project, write_project,
+    Conflict, DiskIdentity, InUse, SavedDocument, UnsavedCopy, WriteProtected, create_project,
+    open_project, read_project, same_file, save_document, save_project, write_project,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -62,6 +62,13 @@ pub enum Error {
     /// A save could not replace its file: another program has it open.
     #[error("{0}")]
     InUse(Box<persistence::InUse>),
+    /// A save or an export did not replace a file, which is write-protected;
+    /// nothing was written.
+    #[error(
+        "{} is write-protected and was not replaced. Choose another name, or make it writable and try again.",
+        .0.display()
+    )]
+    WriteProtected(std::path::PathBuf),
 }
 
 impl Error {
@@ -75,6 +82,7 @@ impl Error {
             Self::Json(_) => "malformed_file",
             Self::Conflict(_) => "file_conflict",
             Self::InUse(_) => "file_in_use",
+            Self::WriteProtected(_) => "file_write_protected",
         }
     }
     pub fn diagnostic(&self) -> sparksmith_core::Diagnostic {
@@ -87,6 +95,18 @@ impl Error {
                 expected_revision: None,
                 actual_revision: None,
             },
+        }
+    }
+}
+
+/// A parts-contract refusal as io's.
+impl From<sparksmith_parts_contract::Error> for Error {
+    fn from(error: sparksmith_parts_contract::Error) -> Self {
+        use sparksmith_parts_contract::Error as Contract;
+        match error {
+            Contract::TooLarge(message) => Self::TooLarge(message),
+            Contract::Invalid(message) => Self::Invalid(message),
+            Contract::Unreadable(error) => Self::Json(error),
         }
     }
 }

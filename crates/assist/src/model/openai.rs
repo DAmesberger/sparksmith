@@ -555,6 +555,9 @@ pub fn parse_reply(
         output_tokens: output.unwrap_or_else(|| crate::usage::estimated_output_tokens(&content)),
         cache_write_tokens: 0,
         cache_read_tokens: cached,
+        reasoning_tokens: usage["completion_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .unwrap_or(0),
     };
     Ok(ModelReply {
         model: response["model"]

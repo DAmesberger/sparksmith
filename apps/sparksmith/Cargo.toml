@@ -27,12 +27,15 @@ unreachable = "deny"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+base64 = "0.22"
 sparksmith-core.workspace = true
 sparksmith-help-search.workspace = true
 sparksmith-io.workspace = true
 sparksmith-solidcraft.workspace = true
 sparksmith-automation.workspace = true
 sparksmith-assist.workspace = true
+sparksmith-generator-abi = { workspace = true, features = ["step"] }
+sparksmith-items.workspace = true
 sparksmith-ui.workspace = true
 solidcraft-viewport-gpu.workspace = true
 solidcraft-viewport-egui.workspace = true
@@ -42,7 +45,6 @@ eframe.workspace = true
 serde_json.workspace = true
 rfd = "0.17"
 pollster = "0.4"
-spade = "2.15"
 
 # The macOS menu bar (src/native_menu.rs), as Solidcraft's: its Quit asks
 # about unsaved work instead of ending the app at once. Its Paste reads the
@@ -58,6 +60,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 block2 = "0.6"
 
 [dev-dependencies]
+sha2.workspace = true
 sparksmith-core = { workspace = true, features = ["test-fixtures"] }
 sparksmith-io = { workspace = true, features = ["seeded-faults"] }
 sparksmith-automation = { workspace = true, features = ["test-fixtures"] }

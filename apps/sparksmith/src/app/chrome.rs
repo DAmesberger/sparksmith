@@ -239,11 +239,6 @@ impl App {
                         if let Some(wake) = wake {
                             ctx.request_repaint_after(wake);
                         }
-                        if self.files.import_stoppable()
-                            && ui_kit::button(ui, "Stop", Button::Enabled(true)).clicked()
-                        {
-                            self.files.stop_import();
-                        }
                     }
                     if let Some(work) = self.stoppable() {
                         kit::status_chip(ui, None, work);
@@ -397,6 +392,21 @@ impl App {
                     self.navigation_bar(ui, layout.canvas);
                     self.toasts_above_navigation(ui, layout.canvas);
                 });
+                // A plugin item open larger covers the canvas (`crate::run_blocks`).
+                if let Some(title) = self.assistant.blocks.larger_title() {
+                    let blocks = &mut self.assistant.blocks;
+                    let engine = &self.engine;
+                    shell::card(
+                        &ctx,
+                        "run-item-larger",
+                        layout.canvas,
+                        None,
+                        |ui| kit::card_title(ui, &title, ""),
+                        |ui| {
+                            blocks.show_larger(ui, engine);
+                        },
+                    );
+                }
                 if let Some(rect) = layout.browser {
                     let summary = browser::summary(&self.engine);
                     let lit = self.lit();
@@ -694,11 +704,14 @@ impl App {
             },
             Workspace::Pcb => browser::Lit {
                 component: self.browser_component,
+                instance: self.pcb.selected_instance(),
                 placement: self.pcb.selected_instance(),
                 track: self.pcb.selected_track(),
+                block: self.pcb.selected_block(),
                 net: self.pcb.highlighted_net(),
                 board: self.pcb.selected_instance().is_none()
-                    && self.pcb.selected_track().is_none(),
+                    && self.pcb.selected_track().is_none()
+                    && self.pcb.selected_block().is_none(),
                 ..Default::default()
             },
         }
@@ -714,6 +727,19 @@ impl App {
             Pick::EditComponent(id) => {
                 self.workspace = Workspace::Part;
                 self.part.open(id, &self.engine);
+            }
+            // In PCB a part's row selects it there and brings it into view;
+            // one not on the board yet shows as not placed.
+            Pick::Instance(id) if self.workspace == Workspace::Pcb => {
+                use crate::issues::Locate;
+                let placed = self.engine.project().placement_of(id).is_some();
+                if !placed
+                    || !self
+                        .pcb
+                        .locate(&self.engine, &[sparksmith_core::ObjectRef::Instance { id }])
+                {
+                    self.pcb.set_selection(Some(id), None, None);
+                }
             }
             Pick::Instance(id) | Pick::Locate(id) => {
                 self.workspace = Workspace::Schematic;
@@ -742,6 +768,10 @@ impl App {
                     .find(|t| t.id == id)
                     .map(|t| t.net);
                 self.pcb.set_selection(None, Some(id), net);
+            }
+            Pick::Block(id) => {
+                self.workspace = Workspace::Pcb;
+                self.pcb.show_block(id, self.engine.project());
             }
             Pick::Board => {
                 self.workspace = Workspace::Pcb;
@@ -841,7 +871,7 @@ impl App {
                 .menu(&filter)
                 .align(egui::RectAlign::TOP_START)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .show(|ui| self.pcb.filter_menu(ui));
+                .show(|ui| self.pcb.filter_menu(ui, self.engine.project()));
             self.sources.set_selection_filter(self.pcb.filter());
         }
         if pcb {
@@ -1144,11 +1174,9 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let mut output = ctx.run_ui(input, |ui| {
+            crate::test_frame::run(&ctx, input, |ui| {
                 ui.horizontal(|ui| tab_rect = tab(ui, &name, &path).rect);
-            });
-            output.textures_delta.clear();
-            output
+            })
         });
         assert_eq!(cuts, 1, "the name is cut");
         assert!(missing.is_empty(), "{missing:?}");
@@ -1282,7 +1310,8 @@ mod tests {
         let mut frame = |width: &mut f32, events: Vec<egui::Event>| {
             time += 0.05;
             let mut resized = shell::Resized::default();
-            let mut output = ctx.run_ui(
+            crate::test_frame::run(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0))),
                     time: Some(time),
@@ -1306,7 +1335,6 @@ mod tests {
                     );
                 },
             );
-            output.textures_delta.clear();
             resized
         };
         let button = |pos, pressed| egui::Event::PointerButton {

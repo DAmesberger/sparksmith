@@ -29,7 +29,8 @@ fn frame_at(
     width: f32,
 ) -> (egui::FullOutput, Option<Operation>) {
     let mut command = None;
-    let mut output = ctx.run_ui(
+    let output = crate::test_frame::run(
+        ctx,
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 Pos2::ZERO,
@@ -42,7 +43,6 @@ fn frame_at(
             command = editor.subject_slot(ui, engine).output;
         },
     );
-    output.textures_delta.clear();
     (output, command)
 }
 
@@ -396,7 +396,7 @@ fn a_waiver_without_a_reason_is_committed_by_default() -> TestResult {
 }
 
 /// E2E run 10, finding 7: production files take the project's name, and
-/// an Untitled project the name its first save gives it (its KiCad board's
+/// an Untitled project the name its first save gives it (its recovered file's
 /// until saved); a new project neither saved nor named is asked for one
 /// instead of writing "Untitled" files.
 #[test]
@@ -405,14 +405,14 @@ fn production_files_take_the_name_the_first_save_gives() {
     let untitled = sparksmith_core::Project::default();
     assert_eq!(untitled.name, sparksmith_core::UNTITLED);
     let options = FabricationOptions::default();
-    let kicad = Path::new("/k/sensetap/sense tap.kicad_pcb");
+    let origin = Path::new("/k/sensetap/sense tap.sparksmith");
     assert_eq!(
-        files_stem(&untitled, &options, None, Some(kicad)).as_deref(),
+        files_stem(&untitled, &options, None, Some(origin)).as_deref(),
         Some("sense_tap")
     );
     let saved = Path::new("/d/Untitled.sparksmith");
     assert_eq!(
-        files_stem(&untitled, &options, Some(saved), Some(kicad)).as_deref(),
+        files_stem(&untitled, &options, Some(saved), Some(origin)).as_deref(),
         Some("Untitled"),
         "a file saved as Untitled keeps that name"
     );
@@ -422,7 +422,7 @@ fn production_files_take_the_name_the_first_save_gives() {
         ..sparksmith_core::Project::default()
     };
     assert_eq!(
-        files_stem(&named, &options, None, Some(kicad)).as_deref(),
+        files_stem(&named, &options, None, Some(origin)).as_deref(),
         Some("USB_board")
     );
     let own = FabricationOptions {
@@ -1330,5 +1330,277 @@ fn a_row_says_what_was_accepted_and_what_it_is_now() -> TestResult {
         "Via on GND too close to via on VCC \u{b7} Was accepted at 0.15 mm, is now 0.12 mm"
     );
     assert!(row_tip(&item).contains("is now 0.12 mm"));
+    Ok(())
+}
+
+/// Run 4, A22: the Fab profile choice offers every installed profile, the
+/// shipped ones too, not only the board's own and the user's; the board's
+/// own profile is listed once, as "· this board"; picking a shipped one
+/// checks under it.
+#[test]
+fn the_fab_profile_choice_offers_the_shipped_profiles() -> TestResult {
+    let engine = Engine::showcase()?;
+    let tmp = tempfile::tempdir()?;
+    let library = ProfileLibrary::new(
+        tmp.path().join("fab-profiles"),
+        sparksmith_io::shipped::ShippedLibrary::locate()?,
+    );
+    let mut editor = PcbEditor::default();
+    editor.open_production_in(Some(library));
+    let ctx = context();
+    let own = engine
+        .project()
+        .rules
+        .profile
+        .as_ref()
+        .map(|p| p.id.clone())
+        .ok_or("the showcase has a profile")?;
+    let d = dialog(&mut editor)?;
+    let options = d.options_list(&engine);
+    let names: Vec<&str> = options.iter().map(|(_, n)| n.as_str()).collect();
+    for shipped in [
+        "JLCPCB 2-layer",
+        "JLCPCB 4-layer",
+        "PCBWay 4-layer",
+        "Standard",
+    ] {
+        assert!(
+            names.iter().any(|n| n.starts_with(shipped)),
+            "{shipped} in {names:?}"
+        );
+    }
+    assert!(
+        !options
+            .iter()
+            .any(|(p, _)| matches!(p, Pick::User(id) if *id == own)),
+        "the board's own profile twice: {names:?}"
+    );
+    let other = options
+        .iter()
+        .find_map(|(p, _)| matches!(p, Pick::User(_)).then(|| p.clone()))
+        .ok_or("no other profile")?;
+    d.pick = other;
+    d.wait_check(&ctx, &engine);
+    assert!(matches!(d.current(&engine), Some(Ok(_))));
+    Ok(())
+}
+
+/// Run 4, N1: Production counted every unrouted pad as an error ("52
+/// errors") while Issues lists one row per net ("16 to do"). The summary
+/// now names them apart, by pad and by net, so the two can be read side by
+/// side; they still block the export.
+#[test]
+fn unrouted_pads_are_counted_apart_by_pad_and_net() {
+    use sparksmith_core::ObjectRef;
+    let item = |code: &str, objects: Vec<ObjectRef>| PreflightItem {
+        key: format!("{code} {objects:?}"),
+        code: code.into(),
+        severity: Severity::Error,
+        title: String::new(),
+        fix: None,
+        objects,
+        waiver: None,
+        needs: None,
+        not_stated: None,
+        lapsed: None,
+        measured: Vec::new(),
+    };
+    let pad = |instance: u64, net: u64| {
+        vec![
+            ObjectRef::Pad {
+                instance,
+                pad: sparksmith_core::PadId(1),
+            },
+            ObjectRef::Net { id: net },
+        ]
+    };
+    let report = PreflightReport {
+        items: vec![
+            item("board.clearance", Vec::new()),
+            item("board.unrouted", pad(1, 10)),
+            item("board.unrouted", pad(2, 10)),
+            item("board.unrouted", pad(3, 11)),
+        ],
+        errors: 4,
+        blocking: 4,
+        ..PreflightReport::default()
+    };
+    assert_eq!(
+        report_summary(&report),
+        "1 error · 3 pads unrouted on 2 nets"
+    );
+}
+
+/// Run 5, N1 follow-up: the result line read "38 errors · 52 pads unrouted
+/// on 16 nets" while the disabled Export said "Fix or waive the 90 errors
+/// first; 53 cannot be waived", counting the unrouted pads as errors again.
+/// Export now counts them as the line does, in the line's own words.
+#[test]
+fn export_counts_unrouted_pads_as_the_result_line_does() -> TestResult {
+    use sparksmith_core::ObjectRef;
+    let engine = Engine::showcase()?;
+    let base = report_with_error(&engine);
+    let item = |code: &str, objects: Vec<ObjectRef>| {
+        let mut item = base.items[0].clone();
+        item.key = format!("{code} {objects:?}");
+        item.code = code.into();
+        item.objects = objects;
+        item
+    };
+    let pad = |instance: u64, net: u64| {
+        vec![
+            ObjectRef::Pad {
+                instance,
+                pad: sparksmith_core::PadId(1),
+            },
+            ObjectRef::Net { id: net },
+        ]
+    };
+    let of = |items: Vec<PreflightItem>| PreflightReport {
+        errors: items.len(),
+        blocking: items.len(),
+        items,
+        ..base.clone()
+    };
+    let unrouted = [
+        item("board.unrouted", pad(1, 10)),
+        item("board.unrouted", pad(2, 10)),
+        item("board.unrouted", pad(3, 11)),
+    ];
+    let mut editor = open(&engine)?;
+    let tmp = tempfile::tempdir()?;
+    let d = dialog(&mut editor)?;
+    d.location = Some(tmp.path().to_path_buf());
+    let out = d.output("x");
+    let blocked = |report: PreflightReport| {
+        let line = report_summary(&report);
+        (
+            export_blocked(d, Some(&Ok(report)), true, out.as_ref()),
+            line,
+        )
+    };
+
+    // Waivable errors beside unrouted pads, one error that cannot be waived.
+    let mut items = vec![
+        base.items[0].clone(),
+        item("board.clearance", Vec::new()),
+        item("fill.stale", Vec::new()),
+    ];
+    items.extend(unrouted.iter().cloned());
+    let (why, line) = blocked(of(items));
+    assert_eq!(line, "3 errors · 3 pads unrouted on 2 nets");
+    assert_eq!(
+        why.as_deref(),
+        Some(
+            "Fix or waive the 3 errors and route the 3 pads unrouted on 2 nets first; 1 cannot be waived"
+        )
+    );
+    // Only unrouted pads: nothing to waive, only to route.
+    let (why, line) = blocked(of(unrouted.to_vec()));
+    assert_eq!(line, "3 pads unrouted on 2 nets");
+    assert_eq!(
+        why.as_deref(),
+        Some("Route the 3 pads unrouted on 2 nets first")
+    );
+    // One error that cannot be waived beside them.
+    let mut items = vec![item("fill.stale", Vec::new())];
+    items.extend(unrouted.iter().cloned());
+    let (why, _) = blocked(of(items));
+    assert_eq!(
+        why.as_deref(),
+        Some("Fix the error and route the 3 pads unrouted on 2 nets first; it cannot be waived")
+    );
+    Ok(())
+}
+
+/// GUI check of integ-13: the footer's one status line cut the reason
+/// Export is off to "Fix or waive the 38 er…". The reason now shows under
+/// the result in the kit's wrapped refusal row, whole: at the Properties
+/// card's width (as at 1920 × 1080) and in a narrower slot (a narrow
+/// window), and the footer no longer carries it.
+#[test]
+fn the_reason_export_is_off_is_shown_whole_at_any_width() -> TestResult {
+    use sparksmith_core::ObjectRef;
+    let engine = Engine::showcase()?;
+    let base = report_with_error(&engine);
+    let item = |code: &str, objects: Vec<ObjectRef>| {
+        let mut item = base.items[0].clone();
+        item.key = format!("{code} {objects:?}");
+        item.code = code.into();
+        item.objects = objects;
+        item
+    };
+    let pad = |instance: u64, net: u64| {
+        vec![
+            ObjectRef::Pad {
+                instance,
+                pad: sparksmith_core::PadId(1),
+            },
+            ObjectRef::Net { id: net },
+        ]
+    };
+    let items = vec![
+        base.items[0].clone(),
+        item("board.clearance", Vec::new()),
+        item("fill.stale", Vec::new()),
+        item("board.unrouted", pad(1, 10)),
+        item("board.unrouted", pad(2, 10)),
+        item("board.unrouted", pad(3, 11)),
+    ];
+    let report = PreflightReport {
+        errors: items.len(),
+        blocking: items.len(),
+        items,
+        ..base.clone()
+    };
+    let reason = "Fix or waive the 3 errors and route the 3 pads unrouted on 2 nets first; \
+                  1 cannot be waived";
+    let mut editor = open(&engine)?;
+    let ctx = context();
+    let tmp = tempfile::tempdir()?;
+    {
+        let d = dialog(&mut editor)?;
+        d.report = Some(((engine.report_key(), Pick::Board, None), Ok(report)));
+        d.location = Some(tmp.path().to_path_buf());
+    }
+    let card = sparksmith_ui::theme::Tokens::get().form_card_width;
+    for width in [card, 180.0] {
+        frame_at(&mut editor, &engine, &ctx, vec![], width);
+        let (output, _) = frame_at(&mut editor, &engine, &ctx, vec![], width);
+        fn walk(shape: &Shape, out: &mut Vec<(String, bool, usize)>) {
+            match shape {
+                Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, out)),
+                Shape::Text(text) => out.push((
+                    text.galley.job.text.clone(),
+                    text.galley.elided,
+                    text.galley.rows.len(),
+                )),
+                _ => {}
+            }
+        }
+        let mut shown = Vec::new();
+        for shape in &output.shapes {
+            walk(&shape.shape, &mut shown);
+        }
+        let rows: Vec<_> = shown.iter().filter(|(t, ..)| t == reason).collect();
+        match rows.as_slice() {
+            [(_, false, lines)] => {
+                assert!(*lines > 1, "{width}: the reason wraps ({lines} line)");
+            }
+            _ => {
+                return Err(format!(
+                    "{width}: the reason is not shown whole once: {rows:?} in {:?}",
+                    texts(&output)
+                )
+                .into());
+            }
+        }
+        assert!(
+            !shown
+                .iter()
+                .any(|(t, elided, _)| *elided && reason.starts_with(t.trim_end_matches('…'))),
+            "{width}: a cut copy of the reason is shown"
+        );
+    }
     Ok(())
 }

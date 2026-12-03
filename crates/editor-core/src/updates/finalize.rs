@@ -19,6 +19,8 @@ pub(crate) struct Finalize<'a> {
     pub evaluator: Option<&'a dyn BoardShapeEvaluator>,
     /// Parts the operation moved by hand: their attached copper is carried.
     pub moved_parts: &'a [Id],
+    /// They are a block's: those it takes over the board's edge are named.
+    pub moved_block: bool,
     /// Selected loose copper a group drag slides with its parts.
     pub loose: Option<&'a layout::arrange::CopperMove>,
     /// A board edit that must keep every connection its parts carry.
@@ -62,6 +64,8 @@ pub(crate) fn finalize(
         schematic::tidy(project)?;
         // A removed part takes its variant overrides with it.
         instances::variants::follow_instances(project);
+        // And it leaves its block.
+        instances::blocks::follow_instances(project);
         let changes = nets::reconcile(project)?;
         if f.sheet_move && !f.reviewed {
             nets::refuse_moved_merges(base, project)?;
@@ -91,7 +95,14 @@ pub(crate) fn finalize(
     // Dimensioned parts, fills and keepouts are solved after the board (and
     // a move that cannot land is refused); a solved part, like a part moved
     // by hand, carries the copper attached to its pads.
+    let asked = (!project.part_dimensions.is_empty()).then(|| project.clone());
     let mut placed = layout::dimensions::follow(base, project, f.evaluator)?;
+    let over_edge = match &asked {
+        Some(asked) if !placed.is_empty() => {
+            layout::dimensions::put_over_edge(base, asked, project, f.evaluator)
+        }
+        _ => Vec::new(),
+    };
     for instance in f.moved_parts {
         if !placed.contains(instance) {
             placed.push(*instance);
@@ -104,11 +115,10 @@ pub(crate) fn finalize(
             layout::dimensions::protect_connections(base, project, &rerouted)?;
         }
     }
-    // A resized board must hold its tracks and vias where the carry left
-    // them: copper that followed its parts onto a smaller board fits.
-    if project.board_size != base.board_size {
-        layout::copper_fits(project, project.board_size)?;
-    }
+    // No edit leaves copper off the board. A resized board must hold its
+    // tracks and vias where the carry left them: copper that followed its
+    // parts onto a smaller board fits.
+    layout::copper_stays(base, project)?;
     // Board-following fills take the (possibly changed) outline.
     layout::fill::follow_board(project)?;
     if !f.reviewed && schematic_edited {
@@ -125,5 +135,11 @@ pub(crate) fn finalize(
         interface::assembly_link::guard_driven(base, project, f.evaluator)?;
     }
     interface::assembly_link::follow_cycles(base, project, f.evaluator)?;
+    rerouted.over_edge = over_edge;
+    if f.moved_block {
+        rerouted
+            .over_edge
+            .extend(layout::blocks::put_over_edge(base, project, f.moved_parts));
+    }
     Ok(Finalized { rerouted })
 }

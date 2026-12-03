@@ -1,0 +1,30 @@
+{"format": 1, "name": "pins", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "table", "id": "pins", "at": "/rows", "key": "pin", "columns": [
+    {"id": "pin", "title": "Pin", "kind": "text"},
+    {"id": "name", "title": "Name", "kind": "text"},
+    {"id": "type", "title": "Type", "kind": "text"},
+    {"id": "function", "title": "Function", "kind": "text"},
+    {"id": "samples", "title": "Samples gave", "kind": "text"},
+    {"id": "direction", "title": "Direction", "kind": "choice", "editable": true,
+     "options": ["input", "output", "bidirectional", "passive", "power_input", "power_output"]},
+    {"id": "state", "title": "State", "kind": "state"}]},
+  {"part": "row", "parts": [
+    {"part": "pinmap", "id": "map", "at": "/package", "rows_at": "/rows", "key": "number"},
+    {"part": "excerpt", "at": "/source"}]}],
+ "large": [{"part": "row", "parts": [
+  {"part": "stack", "parts": [
+   {"part": "table", "id": "pins", "at": "/rows", "key": "pin", "columns": [
+     {"id": "pin", "title": "Pin", "kind": "text"},
+     {"id": "name", "title": "Name", "kind": "text"},
+     {"id": "type", "title": "Type", "kind": "text"},
+     {"id": "function", "title": "Function", "kind": "text"},
+     {"id": "samples", "title": "Samples gave", "kind": "text"},
+     {"id": "direction", "title": "Direction", "kind": "choice", "editable": true,
+      "options": ["input", "output", "bidirectional", "passive", "power_input", "power_output"]},
+     {"id": "state", "title": "State", "kind": "state"}]},
+   {"part": "pinmap", "id": "map", "at": "/package", "rows_at": "/rows", "key": "number"}]},
+  {"part": "excerpt", "at": "/source"}]}],
+ "actions": [{"id": "leave", "title": "Leave the pins unapplied"},
+             {"id": "apply", "title": "Apply the pins", "primary": true}]}

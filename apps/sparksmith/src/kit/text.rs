@@ -13,7 +13,7 @@ use egui::{Color32, FontId, Galley, Rect, Response, Sense, Ui, pos2};
 use std::sync::Arc;
 
 /// The ellipsis that marks shortened text.
-pub const ELLIPSIS: char = '\u{2026}';
+pub use sparksmith_ui::text::ELLIPSIS;
 
 /// `text` laid out on one line of at most `width`, cut with an ellipsis
 /// (`galley.elided` says whether it was).
