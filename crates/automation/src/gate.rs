@@ -516,8 +516,14 @@ pub(crate) fn lexical(path: &str) -> Option<PathBuf> {
 }
 
 /// Where `path` really leads: links followed in its deepest existing part,
-/// the rest as written. `None` for a dangling link, which could lead anywhere.
+/// the rest as written. `None` for a dangling link, which could lead
+/// anywhere, and for a path longer than a request may name
+/// ([`FilePath::too_long`]): each part costs a look at the disk, on the
+/// window's thread in live mode.
 pub(crate) fn real_path(path: &Path) -> Option<PathBuf> {
+    if sparksmith_core::permission::FilePath::too_long(&path.to_string_lossy()).is_some() {
+        return None;
+    }
     let mut rest = Vec::new();
     let mut existing = path;
     loop {
