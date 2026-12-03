@@ -807,3 +807,33 @@ fn a_code_names_a_preset_by_a_declared_name_whole_not_by_a_part_of_one() -> Fall
     assert!(matched["chosen"].is_null(), "{matched}");
     Ok(())
 }
+
+/// The engine orders the rows for every caller: the presets the code names
+/// first (whole or by a leading run), then those that fit. "SOT-23 (DBV)"
+/// with no terminal count puts the SOT-23-5 and SOT-23-6 presets ahead of
+/// every other row, and every fitting row ahead of every other.
+#[test]
+fn the_presets_a_code_names_come_first_in_the_reply() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23 (DBV)".into()),
+        ..MatchParams::default()
+    }))?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    let at = |preset: &str| rows.iter().position(|r| r["preset"] == preset);
+    let (five, six) = (
+        at("tabbed-sot-23-5").ok_or("no SOT-23-5 row")?,
+        at("tabbed-sot-23-6").ok_or("no SOT-23-6 row")?,
+    );
+    let named = rows
+        .iter()
+        .take_while(|r| r["why"].as_str().is_some_and(|w| w.starts_with("named ")))
+        .count();
+    assert!(five < named && six < named, "{matched}");
+    let fitting = rows.iter().take_while(|r| r["fits"] == true).count();
+    assert!(
+        rows.iter().skip(fitting).all(|r| r["fits"] == false),
+        "{matched}"
+    );
+    Ok(())
+}

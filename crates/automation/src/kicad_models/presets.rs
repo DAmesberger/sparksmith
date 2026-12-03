@@ -900,7 +900,7 @@ impl Presets {
             .iter()
             .zip(&out)
             .any(|(candidate, (assessed, _))| assessed.fits && named(candidate));
-        let out: Vec<Assessed> = candidates
+        let mut out: Vec<(bool, Assessed)> = candidates
             .iter()
             .zip(out)
             .map(|(candidate, (mut assessed, mut why))| {
@@ -919,9 +919,14 @@ impl Presets {
                     why.push("nothing asked rules it out".to_owned());
                 }
                 assessed.why = why.join("; ");
-                assessed
+                (named(candidate), assessed)
             })
             .collect();
+        // The rows in the order every caller shows them: the presets the
+        // code names first, then those that fit, each group in the
+        // library's order (the sort is stable).
+        out.sort_by_key(|(named, assessed)| (!*named, !assessed.fits));
+        let out: Vec<Assessed> = out.into_iter().map(|(_, assessed)| assessed).collect();
         // Without lands, what is asked chooses only when exactly one preset
         // fits it; several are never picked between silently.
         let chosen = match (ask.pads, &chosen) {
