@@ -4,6 +4,7 @@
 //! pattern ([`super::parts`]), so identifying a package never changes a pad.
 use super::lands::{self, Fit, Lands, Polarity};
 use super::{BTreeMap, Engine, ModelPlacement, Pad};
+use serde::{Deserialize, Serialize};
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::library::PadKind;
 use sparksmith_core::library::generated::{self, GeneratorRuntime, expand};
@@ -11,8 +12,10 @@ use sparksmith_core::library::package_fit::land_miss;
 use sparksmith_core::units::Nm;
 use sparksmith_generators::abi::v1;
 use sparksmith_io::generator_bundle::GeneratorBundle;
+use sparksmith_io::shipped::Shelf;
 use sparksmith_io::shipped::ShippedLibrary;
 use sparksmith_kicad::models::Facts;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 // A preset identifies the *package*; its lands are one design choice among
@@ -45,7 +48,8 @@ const MIN_NAME_CHARS: usize = 4;
 
 pub(super) struct Candidate {
     pub(super) bundle: Arc<GeneratorBundle>,
-    pub(super) generation: v1::Generation,
+    /// What matching and the build read of the preset's generation.
+    pub(super) shape: Shape,
     /// The generator's name in the shipped library and the preset's key.
     pub(super) generator: String,
     pub(super) preset: String,
@@ -61,11 +65,64 @@ pub(super) struct Candidate {
     /// (`socket` of a header's style, `black` of a shroud's colour), in
     /// lower case: a variant whose lands are another preset's too.
     departures: Vec<String>,
+}
+
+/// What matching and the build read of a preset's generation, and nothing
+/// more: the preset index keeps this, never a whole generation (a part is
+/// generated whole only when it is built, [`super::parts`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Shape {
+    /// The land pattern its footprint expands to (`expand::land_pattern`).
+    pub(super) pads: Vec<Pad>,
+    /// Each footprint pad's package terminal, in the footprint's order.
+    pub(super) terminals: Vec<String>,
+    /// Each package terminal's component terminal; empty for a package.
+    pub(super) binding: Vec<(String, String)>,
+    /// The component's designator prefix; `None` for a package.
+    pub(super) prefix: Option<String>,
+    /// Each lead's key and contact point, nanometres.
+    pub(super) leads: Vec<(String, [i64; 3])>,
+    /// The polar pads' polarity, by pad label.
+    polarity: BTreeMap<String, Polarity>,
     /// The body's length and width (the package envelope), millimetres.
     body_mm: [f64; 2],
     /// The courtyard's extent, millimetres.
     courtyard_mm: Option<[f64; 2]>,
 }
+
+/// One preset in the index: its key, scope and parameters, the names and
+/// departures matching reads, and its [`Shape`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Indexed {
+    key: String,
+    scope: v1::Scope,
+    params: v1::Params,
+    names: Vec<String>,
+    departures: Vec<String>,
+    shape: Shape,
+}
+
+/// The preset index of one generator bundle: [`INDEX_FILE`] beside its
+/// manifest, written by `cargo xtask generators build --ship` and compared
+/// by `generators check`; or the same, made live and kept in the user's
+/// cache. It is used only for the bundle (`generator.json`'s hash) and the
+/// format it was built from; otherwise the presets are generated live.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Index {
+    pub(crate) format: u32,
+    pub(crate) bundle: ContentHash,
+    pub(crate) presets: Vec<Indexed>,
+}
+
+/// The preset index's file in a generator's bundle folder.
+pub(crate) const INDEX_FILE: &str = "presets.json";
+/// The index format this program writes and reads.
+pub(crate) const INDEX_FORMAT: u32 = 1;
+/// Largest index read.
+const INDEX_BYTES: u64 = 32 * 1024 * 1024;
 #[derive(Default)]
 pub(crate) struct Presets {
     /// The runtime the importer chose; else the
@@ -80,6 +137,31 @@ pub(crate) struct Presets {
     permanent_failure: Option<String>,
     refresh: bool,
     matches: BTreeMap<ContentHash, Result<Found, Miss>>,
+    /// The active generator's presets generated live so far, kept in
+    /// the cache once all are.
+    live: Vec<Indexed>,
+    /// Where presets generated live are kept by bundle hash (the user's
+    /// cache); `None`: kept nowhere. Unset: [`default_cache`].
+    pub(super) cache: Option<Option<PathBuf>>,
+    /// A test of generating live: no stored index is read.
+    #[cfg(test)]
+    pub(super) live_only: bool,
+}
+
+/// The user's cache folder for preset indexes made live; none in a test
+/// build, so a test never writes the person's cache.
+fn default_cache() -> Option<PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    sparksmith_io::settings::UserDirs::from_env()
+        .ok()
+        .map(|dirs| dirs.cache.join("preset-index"))
+}
+
+/// The cache file of bundle `hash` of generator `name`.
+fn cache_file(dir: &Path, name: &str, hash: ContentHash) -> PathBuf {
+    dir.join(format!("{name}-{hash}.json"))
 }
 /// The package a footprint's lands are: a preset, and how they fit it.
 #[derive(Clone, Debug)]
@@ -201,6 +283,176 @@ fn mm2(v: [i64; 2]) -> [f64; 2] {
     v.map(|n| n as f64 / 1e6)
 }
 
+/// Why a preset could not be indexed: a call that may succeed when tried
+/// again (cancelled), or a preset that never will.
+enum Failure {
+    Retry(String),
+    Permanent(String),
+}
+
+/// The scope a generator's presets are indexed in: as parts when it makes
+/// them, else as packages; `None` when it makes no packages.
+fn indexed_scope(desc: &v1::Description) -> Option<v1::Scope> {
+    if !desc.scopes().contains(&v1::Scope::Package) {
+        None
+    } else if desc.scopes().contains(&v1::Scope::Component) {
+        Some(v1::Scope::Component)
+    } else {
+        Some(v1::Scope::Package)
+    }
+}
+
+/// `preset` generated and indexed.
+fn generate_indexed(
+    runtime: &dyn GeneratorRuntime,
+    bundle: &GeneratorBundle,
+    desc: &v1::Description,
+    preset: &v1::Preset,
+    scope: v1::Scope,
+) -> Result<Indexed, Failure> {
+    let request = generated::complete(desc, scope, &preset.params)
+        .map_err(|e| Failure::Permanent(e.to_string()))?;
+    let generation = runtime
+        .generate(&bundle.module, &request)
+        .map_err(|e| Failure::Retry(e.to_string()))?
+        .generation;
+    indexed(desc, preset, scope, &generation).map_err(Failure::Permanent)
+}
+
+/// What the index keeps of `preset`, generated as `generation`.
+fn indexed(
+    description: &v1::Description,
+    preset: &v1::Preset,
+    scope: v1::Scope,
+    generation: &v1::Generation,
+) -> Result<Indexed, String> {
+    let pads = expand::land_pattern(generation).map_err(|e| e.to_string())?;
+    let envelope = generation.package.geometry.envelope_nm;
+    let courtyard = &generation.footprint.courtyard;
+    let courtyard_mm = (!courtyard.is_empty()).then(|| {
+        let lo = [0, 1].map(|a| courtyard.iter().map(|p| p[a]).min().unwrap_or(0));
+        let hi = [0, 1].map(|a| courtyard.iter().map(|p| p[a]).max().unwrap_or(0));
+        mm2([hi[0] - lo[0], hi[1] - lo[1]])
+    });
+    let departures = description
+        .params()
+        .iter()
+        .filter(|p| matches!(p.ty, v1::ParamType::Enum { .. }))
+        .filter_map(|p| match (preset.params.get(&p.key), &p.default) {
+            (Some(v1::ParamValue::Text(chosen)), v1::ParamValue::Text(default))
+                if chosen != default =>
+            {
+                Some(chosen.to_lowercase())
+            }
+            _ => None,
+        })
+        .collect();
+    let names = std::iter::once(&preset.key)
+        .chain(&preset.aliases)
+        .map(|n| plain(n))
+        .filter(|n| n.len() >= MIN_NAME_CHARS && n.bytes().any(|b| b.is_ascii_digit()))
+        .collect();
+    Ok(Indexed {
+        key: preset.key.clone(),
+        scope,
+        params: preset.params.clone(),
+        names,
+        departures,
+        shape: Shape {
+            pads,
+            terminals: generation
+                .footprint
+                .pads
+                .iter()
+                .map(|p| p.terminal.clone())
+                .collect(),
+            binding: generation
+                .binding
+                .iter()
+                .map(|b| (b.package_terminal.clone(), b.terminal.clone()))
+                .collect(),
+            prefix: generation.component.as_ref().map(|c| c.prefix.clone()),
+            leads: generation
+                .package
+                .geometry
+                .leads
+                .iter()
+                .map(|l| (l.key.clone(), l.contact))
+                .collect(),
+            polarity: polarities(generation),
+            body_mm: mm2([envelope[0], envelope[1]]),
+            courtyard_mm,
+        },
+    })
+}
+
+/// The candidate `indexed` is, of generator `name`'s `bundle`.
+fn candidate(name: &str, bundle: &Arc<GeneratorBundle>, indexed: Indexed) -> Candidate {
+    let Indexed {
+        key,
+        scope,
+        params,
+        names,
+        departures,
+        shape,
+    } = indexed;
+    let lands = Lands::new(&shape.pads, |label| shape.polarity.get(label).copied());
+    let tolerance_nm = lands.tolerance_nm(CENTRE_FLOOR_NM, CENTRE_FRACTION);
+    Candidate {
+        bundle: bundle.clone(),
+        generator: name.to_owned(),
+        name: format!("{name}/{key}"),
+        preset: key,
+        scope,
+        params,
+        lands,
+        tolerance_nm,
+        names,
+        departures,
+        shape,
+    }
+}
+
+/// The bytes of the file at `path`, if it reads and holds at most `limit`.
+fn read_at_most(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// The index made for bundle `hash` of generator `name` and this format:
+/// the one shipped beside its manifest, else the one kept in `cache`.
+/// Any other (another bundle's, another format, unreadable) is not used.
+fn stored_index(
+    library: &ShippedLibrary,
+    cache: Option<&Path>,
+    name: &str,
+    hash: ContentHash,
+) -> Option<Index> {
+    let shipped = library
+        .read(
+            Shelf::Generators,
+            &format!("{name}/{INDEX_FILE}"),
+            INDEX_BYTES,
+        )
+        .ok();
+    let usable = |bytes: Vec<u8>| {
+        serde_json::from_slice::<Index>(&bytes)
+            .ok()
+            .filter(|index| index.format == INDEX_FORMAT && index.bundle == hash)
+    };
+    shipped.and_then(usable).or_else(|| {
+        let path = cache_file(cache?, name, hash);
+        let bytes = read_at_most(&path, INDEX_BYTES)?;
+        usable(bytes)
+    })
+}
+
 impl Presets {
     /// Called once per import. Recheck the library revision before the first
     /// footprint search; keep no previous project's geometry match cache.
@@ -265,10 +517,8 @@ impl Presets {
         if let Some(failure) = &self.permanent_failure {
             return Err(failure.clone());
         }
-        let revision = self
-            .revision
-            .as_ref()
-            .ok_or("Missing generator revisions")?;
+        let revision = self.revision.clone().ok_or("Missing generator revisions")?;
+        let cache = self.cache.get_or_insert_with(default_cache).clone();
         while let Some((name, hash)) = revision.get(self.next_generator) {
             super::check_cancelled()?;
             if self.active.is_none() {
@@ -278,48 +528,71 @@ impl Presets {
                         "Generator {name} changed during indexing. Retry to use its new revision."
                     ));
                 }
+                let bundle = Arc::new(bundle);
+                // The index made for this bundle: its presets as they were
+                // generated, without generating one.
+                if let Some(index) = self
+                    .reads_indexes()
+                    .then(|| stored_index(library, cache.as_deref(), name, *hash))
+                    .flatten()
+                {
+                    for indexed in index.presets {
+                        self.partial.push(candidate(name, &bundle, indexed));
+                    }
+                    self.next_generator += 1;
+                    continue;
+                }
                 super::check_cancelled()?;
                 let desc = runtime
                     .describe(&bundle.module)
                     .map_err(|e| format!("Generator {name}: {e}"))?;
-                self.active = Some((Arc::new(bundle), desc, 0));
+                self.live.clear();
+                self.active = Some((bundle, desc, 0));
             }
             let Some((bundle, desc, next)) = &mut self.active else {
                 return Err("Missing active generator".into());
             };
-            if desc.scopes().contains(&v1::Scope::Package) {
-                let scope = if desc.scopes().contains(&v1::Scope::Component) {
-                    v1::Scope::Component
-                } else {
-                    v1::Scope::Package
-                };
+            if let Some(scope) = indexed_scope(desc) {
                 while let Some(preset) = desc.presets().get(*next) {
                     super::check_cancelled()?;
-                    let permanent =
-                        |why: String| format!("Invalid preset {name}/{}: {why}", preset.key);
-                    let request =
-                        generated::complete(desc, scope, &preset.params).map_err(|e| {
-                            let reason = permanent(e.to_string());
+                    // A cancellation belongs to this attempt: the cursor
+                    // stays, and the failed call is retried.
+                    let indexed = match generate_indexed(runtime, bundle, desc, preset, scope) {
+                        Ok(indexed) => indexed,
+                        Err(Failure::Retry(why)) => {
+                            return Err(format!("Generator {name}/{}: {why}", preset.key));
+                        }
+                        Err(Failure::Permanent(why)) => {
+                            let reason = format!("Invalid preset {name}/{}: {why}", preset.key);
                             self.permanent_failure = Some(reason.clone());
-                            reason
-                        })?;
-                    // A cancellation belongs to this
-                    // attempt. Retain the cursor and retry the failed call.
-                    let generation = runtime
-                        .generate(&bundle.module, &request)
-                        .map_err(|e| format!("Generator {name}/{}: {e}", preset.key))?
-                        .generation;
-                    let candidate =
-                        Self::indexed_candidate(name, bundle, desc, preset, scope, generation)
-                            .map_err(|e| {
-                                let reason = permanent(e);
-                                self.permanent_failure = Some(reason.clone());
-                                reason
-                            })?;
-                    self.partial.push(candidate);
+                            return Err(reason);
+                        }
+                    };
+                    self.partial.push(candidate(name, bundle, indexed.clone()));
+                    self.live.push(indexed);
                     *next += 1;
                 }
             }
+            // Made live: kept by bundle hash, so the next session reads it.
+            if let Some(dir) = &cache {
+                let index = Index {
+                    format: INDEX_FORMAT,
+                    bundle: *hash,
+                    presets: std::mem::take(&mut self.live),
+                };
+                if let Ok(text) = serde_json::to_vec(&index) {
+                    // A cache that cannot be written only costs the next
+                    // session the same generation.
+                    let _ = std::fs::create_dir_all(dir).and_then(|()| {
+                        sparksmith_io::persistence::atomic_write(
+                            &cache_file(dir, name, *hash),
+                            &text,
+                        )
+                        .map_err(std::io::Error::other)
+                    });
+                }
+            }
+            self.live.clear();
             self.active = None;
             self.next_generator += 1;
         }
@@ -328,59 +601,48 @@ impl Presets {
         Ok(())
     }
 
-    fn indexed_candidate(
+    /// Whether stored indexes are read (always, but in a test of generating
+    /// live).
+    fn reads_indexes(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.live_only
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
+    }
+
+    /// The index of bundle `bundle` of generator `name`, generated live:
+    /// what `generators build --ship` writes as its [`INDEX_FILE`].
+    #[cfg(test)]
+    pub(crate) fn live_index(
         name: &str,
         bundle: &Arc<GeneratorBundle>,
-        description: &v1::Description,
-        preset: &v1::Preset,
-        scope: v1::Scope,
-        generation: v1::Generation,
-    ) -> Result<Candidate, String> {
-        let pads = expand::land_pattern(&generation).map_err(|e| e.to_string())?;
-        let polarity = polarities(&generation);
-        let lands = Lands::new(&pads, |label| polarity.get(label).copied());
-        let tolerance_nm = lands.tolerance_nm(CENTRE_FLOOR_NM, CENTRE_FRACTION);
-        let envelope = generation.package.geometry.envelope_nm;
-        let courtyard = &generation.footprint.courtyard;
-        let courtyard_mm = (!courtyard.is_empty()).then(|| {
-            let lo = [0, 1].map(|a| courtyard.iter().map(|p| p[a]).min().unwrap_or(0));
-            let hi = [0, 1].map(|a| courtyard.iter().map(|p| p[a]).max().unwrap_or(0));
-            mm2([hi[0] - lo[0], hi[1] - lo[1]])
-        });
-        let departures = description
-            .params()
-            .iter()
-            .filter(|p| matches!(p.ty, v1::ParamType::Enum { .. }))
-            .filter_map(|p| match (preset.params.get(&p.key), &p.default) {
-                (Some(v1::ParamValue::Text(chosen)), v1::ParamValue::Text(default))
-                    if chosen != default =>
-                {
-                    Some(chosen.to_lowercase())
-                }
-                _ => None,
-            })
-            .collect();
-        let names = std::iter::once(&preset.key)
-            .chain(&preset.aliases)
-            .map(|n| plain(n))
-            .filter(|n| n.len() >= MIN_NAME_CHARS && n.bytes().any(|b| b.is_ascii_digit()))
-            .collect();
-        Ok(Candidate {
-            generator: name.to_owned(),
-            preset: preset.key.clone(),
-            scope,
-            params: preset.params.clone(),
-            bundle: bundle.clone(),
-            lands,
-            tolerance_nm,
-            name: format!("{name}/{}", preset.key),
-            names,
-            departures,
-            body_mm: mm2([envelope[0], envelope[1]]),
-            courtyard_mm,
-            generation,
+        runtime: &dyn GeneratorRuntime,
+    ) -> Result<Index, String> {
+        let desc = runtime
+            .describe(&bundle.module)
+            .map_err(|e| format!("Generator {name}: {e}"))?;
+        let mut presets = Vec::new();
+        if let Some(scope) = indexed_scope(&desc) {
+            for preset in desc.presets() {
+                presets.push(
+                    generate_indexed(runtime, bundle, &desc, preset, scope).map_err(|f| {
+                        let (Failure::Retry(why) | Failure::Permanent(why)) = f;
+                        format!("Generator {name}/{}: {why}", preset.key)
+                    })?,
+                );
+            }
+        }
+        Ok(Index {
+            format: INDEX_FORMAT,
+            bundle: bundle.hash,
+            presets,
         })
     }
+
     /// The preset `pads` (a footprint's lands) are, or why none is; the
     /// placed part's manufacturer part number `mpn`, when it names one of
     /// the fitting presets, chooses among them.
@@ -896,15 +1158,13 @@ fn lead_off_land(
 ) -> Option<(String, f64)> {
     let frame = placement.transform();
     let mut worst: Option<(String, f64)> = None;
-    for lead in &candidate.generation.package.geometry.leads {
-        let [x, y, _] = lead
-            .contact
-            .map(|v| Nm::new(v).map_or(f64::NAN, Nm::to_mm_f64));
+    for (lead, contact) in &candidate.shape.leads {
+        let [x, y, _] = contact.map(|v| Nm::new(v).map_or(f64::NAN, Nm::to_mm_f64));
         let q = frame.apply([x, y, 0.0]);
         let o = frame.apply_vector([x, y, 0.0]);
         // The lands the lead's number names, read as matching reads them
         // (`01` is `1`, `41_3` a sub-pad of `41`).
-        let key = lands::Key::of(&lead.key);
+        let key = lands::Key::of(lead);
         let miss = pads
             .iter()
             .filter(|p| {
@@ -916,7 +1176,7 @@ fn lead_off_land(
         if let Some(miss) = miss.filter(|m| *m > LEAD_MISS_EPSILON_MM)
             && worst.as_ref().is_none_or(|(_, w)| miss > *w)
         {
-            worst = Some((lead.key.clone(), miss));
+            worst = Some((lead.clone(), miss));
         }
     }
     worst
@@ -993,7 +1253,7 @@ fn by_evidence(
     // chip capacitor).
     let kind = |index: usize| {
         let c = &candidates[index];
-        let prefix = c.generation.component.as_ref().map(|c| c.prefix.as_str());
+        let prefix = c.shape.prefix.as_deref();
         (c.generator.as_str(), prefix.unwrap_or_default())
     };
     let kinds: std::collections::BTreeSet<(&str, &str)> =
@@ -1047,27 +1307,18 @@ fn by_evidence(
 /// in the same order (a male pin header of a socket's pins and pitch).
 fn twin(candidates: &[Candidate], index: usize) -> Option<usize> {
     let of = &candidates[index];
-    let prefix = |c: &Candidate| c.generation.component.as_ref().map(|c| c.prefix.clone());
+    let prefix = |c: &Candidate| c.shape.prefix.clone();
     let leads = |c: &Candidate| {
         let mut leads: Vec<(String, [i64; 2])> = c
-            .generation
-            .package
-            .geometry
+            .shape
             .leads
             .iter()
-            .map(|l| (l.key.clone(), [l.contact[0], l.contact[1]]))
+            .map(|(key, contact)| (key.clone(), [contact[0], contact[1]]))
             .collect();
         leads.sort();
         leads
     };
-    let pads = |c: &Candidate| -> Vec<String> {
-        c.generation
-            .footprint
-            .pads
-            .iter()
-            .map(|p| p.terminal.clone())
-            .collect()
-    };
+    let pads = |c: &Candidate| c.shape.terminals.clone();
     candidates.iter().position(|c| {
         c.departures.is_empty()
             && c.generator == of.generator
@@ -1151,10 +1402,10 @@ fn choose(
         // replaces geometry matching or changes electrical definitions.
         let declared = |index: &usize| {
             candidates[*index]
-                .generation
-                .component
+                .shape
+                .prefix
                 .as_ref()
-                .map(|c| c.prefix.to_ascii_uppercase())
+                .map(|p| p.to_ascii_uppercase())
                 .filter(|p| !p.is_empty() && prefix.to_ascii_uppercase().starts_with(p.as_str()))
                 .map_or(0, |p| p.len())
         };
@@ -1193,8 +1444,9 @@ fn choose(
             let distance = |(i, fit): &(usize, Fit)| {
                 let c = &candidates[*i];
                 match courtyard {
-                    None => body_distance(extent, c.body_mm, fit),
+                    None => body_distance(extent, c.shape.body_mm, fit),
                     Some(()) => c
+                        .shape
                         .courtyard_mm
                         .map_or(f64::INFINITY, |p| body_distance(extent, p, fit)),
                 }
@@ -1288,7 +1540,7 @@ mod tests {
             .iter()
             .find(|c| c.name == name)
             .ok_or_else(|| format!("No {name} preset"))
-            .and_then(|c| expand::land_pattern(&c.generation).map_err(|e| e.to_string()))
+            .map(|c| c.shape.pads.clone())
     }
     fn loaded() -> Result<Presets, String> {
         let mut presets = Presets::default();
@@ -1547,10 +1799,10 @@ mod tests {
             take("electrolytic/electrolytic-panasonic-d")?,
             take("electrolytic/electrolytic-panasonic-d8")?,
         ];
-        let body = two[0].body_mm;
-        let courtyard = two[0].courtyard_mm.ok_or("No courtyard")?;
-        two[1].body_mm = body.map(|v| 1.25 * v);
-        two[1].courtyard_mm = Some(courtyard.map(|v| 1.25 * v));
+        let body = two[0].shape.body_mm;
+        let courtyard = two[0].shape.courtyard_mm.ok_or("No courtyard")?;
+        two[1].shape.body_mm = body.map(|v| 1.25 * v);
+        two[1].shape.courtyard_mm = Some(courtyard.map(|v| 1.25 * v));
         let imported = Lands::new(&lands, Polarity::of);
         let fitting = || {
             two.iter()
@@ -1708,8 +1960,8 @@ mod tests {
         for candidate in candidates(&presets)? {
             // Lands the matcher never takes (custom shapes, repeated
             // numbers) choose no body.
-            let own = expand::land_pattern(&candidate.generation)?;
-            if candidate.generation.package.geometry.leads.is_empty() || fit(&own, &own).is_none() {
+            let own = candidate.shape.pads.clone();
+            if candidate.shape.leads.is_empty() || fit(&own, &own).is_none() {
                 continue;
             }
             for quarter in 0..4 {
@@ -1735,7 +1987,7 @@ mod tests {
             .iter()
             .find(|c| c.name == "tabbed/tabbed-sot-23-6")
             .ok_or("SOT-23-6 preset")?;
-        let mut moved = expand::land_pattern(&sot.generation)?;
+        let mut moved = sot.shape.pads.clone();
         let [x, y] = moved[0].position.to_mm_f64();
         moved[0].position = PointNm::from_mm_f64_rounded([x + 0.8, y])?;
         let (lead, miss) = lead_off_land(&moved, sot, &ModelPlacement::default())
@@ -1897,7 +2149,10 @@ mod tests {
                 }
             }
         }
-        let mut presets = Presets::default();
+        let mut presets = Presets {
+            live_only: true,
+            ..Presets::default()
+        };
         let mut engine = Engine::demo()?;
         let runtime = Arc::new(Interrupted {
             runtime: crate::session::generators::fixture_runtime(),
@@ -1922,6 +2177,164 @@ mod tests {
         assert!(presets.matches.is_empty());
         assert_eq!(engine.revision(), revision);
         assert!(engine.project().library.models.is_empty());
+        Ok(())
+    }
+
+    /// Set to write each shipped generator's preset index
+    /// (`cargo xtask generators build --ship` does).
+    const UPDATE_INDEX: &str = "SPARKSMITH_UPDATE_PRESET_INDEX";
+
+    /// Each shipped generator's preset index is the one its bundle
+    /// generates: written with [`UPDATE_INDEX`] set, compared otherwise
+    /// (`cargo xtask generators check`).
+    #[test]
+    fn the_shipped_preset_indexes_are_their_bundles_own() -> Fallible {
+        let library = ShippedLibrary::locate()?;
+        let runtime = crate::session::generators::fixture_runtime();
+        let update = std::env::var_os(UPDATE_INDEX).is_some();
+        let mut stale = Vec::new();
+        for name in library.generators()? {
+            let bundle = Arc::new(library.generator(&name)?);
+            let index = Presets::live_index(&name, &bundle, runtime.as_ref())?;
+            let mut text = serde_json::to_string(&index)?;
+            text.push('\n');
+            let path = library
+                .shelf(Shelf::Generators)
+                .join(&name)
+                .join(INDEX_FILE);
+            if update {
+                std::fs::write(&path, &text)?;
+            } else if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+                stale.push(name);
+            }
+        }
+        if stale.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "the preset index of {} is stale; run `cargo xtask generators build --ship`",
+                stale.join(", ")
+            )
+            .into())
+        }
+    }
+
+    /// A generator's bundle copied from the shipped library into a library
+    /// at `root`, without its index.
+    fn copied(root: &Path, name: &str) -> Result<ShippedLibrary, Box<dyn std::error::Error>> {
+        let shipped = ShippedLibrary::locate()?;
+        // The marker that makes a folder a shipped library.
+        std::fs::create_dir_all(root)?;
+        for entry in std::fs::read_dir(shipped.root())? {
+            let path = entry?.path();
+            if path.is_file() {
+                std::fs::copy(&path, root.join(path.file_name().ok_or("a file name")?))?;
+            }
+        }
+        let from = shipped.shelf(Shelf::Generators).join(name);
+        let to = root.join(Shelf::Generators.dir_name()).join(name);
+        let mut stack = vec![(from, to)];
+        while let Some((from, to)) = stack.pop() {
+            std::fs::create_dir_all(&to)?;
+            for entry in std::fs::read_dir(&from)? {
+                let path = entry?.path();
+                let into = to.join(path.file_name().ok_or("a file name")?);
+                if path.is_dir() {
+                    stack.push((path, into));
+                } else if path.file_name().is_some_and(|n| n != INDEX_FILE) {
+                    std::fs::copy(&path, &into)?;
+                }
+            }
+        }
+        Ok(ShippedLibrary::at(root)?)
+    }
+
+    /// A runtime that describes but generates nothing: presets it
+    /// indexes come from a stored index or not at all.
+    struct NoGeneration(Arc<dyn GeneratorRuntime + Send + Sync>);
+    impl GeneratorRuntime for NoGeneration {
+        fn describe(
+            &self,
+            module: &[u8],
+        ) -> Result<v1::Description, sparksmith_generators::abi::Failure> {
+            self.0.describe(module)
+        }
+        fn generate(
+            &self,
+            _: &[u8],
+            _: &v1::Request,
+        ) -> Result<sparksmith_generators::abi::Generated, sparksmith_generators::abi::Failure>
+        {
+            Err(sparksmith_generators::abi::Failure::one(
+                "generator.refused",
+                "this runtime generates nothing".into(),
+            ))
+        }
+    }
+
+    /// An index built from another bundle is not used: the presets are
+    /// generated live instead, as that bundle generates them, and kept in
+    /// the cache by the bundle's hash, so the next session reads them
+    /// there without generating any.
+    #[test]
+    fn a_stale_index_is_ignored_and_the_presets_are_generated_and_kept() -> Fallible {
+        let dir = tempfile::tempdir()?;
+        let library = copied(&dir.path().join("library"), "chip")?;
+        let fixture = crate::session::generators::fixture_runtime();
+        let bundle = Arc::new(library.generator("chip")?);
+        let truth = Presets::live_index("chip", &bundle, fixture.as_ref())?;
+        // Built from another bundle: a preset that bundle does not have.
+        let mut stale = Presets::live_index("chip", &bundle, fixture.as_ref())?;
+        stale.bundle = ContentHash([9; 32]);
+        if let Some(first) = stale.presets.first_mut() {
+            first.key = "from-another-bundle".into();
+        }
+        std::fs::write(
+            library
+                .shelf(Shelf::Generators)
+                .join("chip")
+                .join(INDEX_FILE),
+            serde_json::to_vec(&stale)?,
+        )?;
+        let cache = dir.path().join("cache");
+        let names = |presets: &Presets| -> Vec<String> {
+            presets
+                .candidates
+                .iter()
+                .flatten()
+                .map(|c| c.preset.clone())
+                .collect()
+        };
+        let truth_names: Vec<String> = truth.presets.iter().map(|p| p.key.clone()).collect();
+
+        // Nothing generates: the stale index is refused, so no preset is.
+        let mut refused = Presets {
+            cache: Some(None),
+            ..Presets::default()
+        };
+        assert!(
+            refused
+                .load_from(&library, &NoGeneration(fixture.clone()))
+                .is_err()
+        );
+
+        // Generated live, as the bundle makes them, and kept.
+        let mut live = Presets {
+            cache: Some(Some(cache.clone())),
+            ..Presets::default()
+        };
+        live.load_from(&library, fixture.as_ref())?;
+        assert_eq!(names(&live), truth_names);
+        let kept = cache_file(&cache, "chip", bundle.hash);
+        assert!(kept.is_file(), "kept by the bundle's hash");
+
+        // The next session reads the kept index: nothing is generated.
+        let mut next = Presets {
+            cache: Some(Some(cache)),
+            ..Presets::default()
+        };
+        next.load_from(&library, &NoGeneration(fixture))?;
+        assert_eq!(names(&next), truth_names);
         Ok(())
     }
     /// A single-row male header footprint with long oval lands is a female

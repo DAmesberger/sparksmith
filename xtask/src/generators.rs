@@ -36,6 +36,14 @@ const TARGET: &str = "wasm32-unknown-unknown";
 const PROFILE: &str = "generator";
 /// Where the built modules ship (`sparksmith_io::shipped::Shelf::Generators`).
 const SHIPPED: &str = "library/generators";
+/// Each bundle's preset index, beside its manifest: what its presets
+/// generate, as matching reads them. The automation test
+/// [`PRESET_INDEX_TEST`] writes it (with [`PRESET_INDEX_UPDATE`] set) or
+/// compares it.
+const PRESET_INDEX: &str = "presets.json";
+const PRESET_INDEX_TEST: &str =
+    "kicad_models::presets::tests::the_shipped_preset_indexes_are_their_bundles_own";
+const PRESET_INDEX_UPDATE: &str = "SPARKSMITH_UPDATE_PRESET_INDEX";
 /// The probe: the generator host itself built for wasm32 (a test module,
 /// not shipped: it only has to agree with the native host).
 const PROBE: &str = "sparksmith-generators-probe";
@@ -559,7 +567,7 @@ fn review_shipped() -> Result<Vec<String>> {
         let mut shipped_files = Vec::new();
         list_files(&dir, &dir, &mut shipped_files)?;
         for file in shipped_files {
-            if !expected.iter().any(|(f, _)| *f == file) {
+            if !expected.iter().any(|(f, _)| *f == file) && file != PRESET_INDEX {
                 failures.push(format!(
                     "{SHIPPED}/{}/{file} is not part of the generator's bundle",
                     generator.name
@@ -606,7 +614,8 @@ fn build_and_report(ship_it: bool) -> Result<()> {
     let built = build_all(&target_dir()?, false)?;
     report(&built);
     if ship_it {
-        ship(&target_dir()?)
+        ship(&target_dir()?)?;
+        preset_indexes(true)
     } else {
         for line in differing(&built)? {
             eprintln!("note: {line}");
@@ -662,6 +671,7 @@ fn check() -> Result<()> {
     }
     golden_native()?;
     module_tests(&dir, &["--skip", "measure"])?;
+    preset_indexes(false)?;
     Ok(())
 }
 
@@ -752,4 +762,52 @@ fn measure() -> Result<()> {
     let built = build_all(&dir, true)?;
     report(&built);
     module_tests(&dir, &["--nocapture", "--test-threads", "1", "measure"])
+}
+
+/// Write (`update`) or compare each shipped bundle's preset index, through
+/// the automation test that generates it.
+fn preset_indexes(update: bool) -> Result<()> {
+    let mut c = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    c.current_dir(root()?)
+        .args([
+            "test",
+            "--locked",
+            "--profile",
+            "ci",
+            "--package",
+            "sparksmith-automation",
+            "--lib",
+            PRESET_INDEX_TEST,
+            "--",
+            "--exact",
+            "--format",
+            "pretty",
+            "--color",
+            "never",
+        ])
+        .stderr(std::process::Stdio::inherit())
+        .env_remove(PRESET_INDEX_UPDATE);
+    if update {
+        c.env(PRESET_INDEX_UPDATE, "1");
+    }
+    let output = c.output()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}");
+    // libtest passes an empty --exact selection too: the test must have run.
+    if !output.status.success() || !stdout.contains(&format!("test {PRESET_INDEX_TEST} ... ok")) {
+        return Err(if update {
+            "the preset indexes were not written".into()
+        } else {
+            "a shipped preset index is stale; run `cargo xtask generators build --ship` and commit library/generators".into()
+        });
+    }
+    eprintln!(
+        "preset indexes {}",
+        if update {
+            "written"
+        } else {
+            "match the bundles"
+        }
+    );
+    Ok(())
 }
