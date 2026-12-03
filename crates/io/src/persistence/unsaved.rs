@@ -58,7 +58,7 @@ impl std::fmt::Display for InUse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} was not saved: another program has it open, or it may not be written ({}). \
+            "{} was not saved: another program has it open ({}). \
              The file is as it was.",
             self.path.display(),
             self.cause

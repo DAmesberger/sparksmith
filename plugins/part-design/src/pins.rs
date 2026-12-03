@@ -192,11 +192,28 @@ pub fn rows_span(state: &State) -> (u32, u32) {
 /// its answer fits the event and its edit a request, each with a quarter
 /// to spare, measured on this chunk's encoded bytes.
 pub fn measured(state: &mut State, answer_bytes: usize, edit_bytes: usize, rows: usize) {
+    state.next_per = fit(
+        rows,
+        &[
+            (answer_bytes, limits::EVENT_BYTES),
+            (edit_bytes, EDIT_BYTES),
+        ],
+    );
+}
+
+/// How many rows of the pin table the next chunk may span: as many as
+/// `rows` rows took of each budget (bytes spent, bytes there are) allow,
+/// with a quarter to spare; at least one, at most [`CHUNK`]. The pin
+/// table, its device modes and its rules are read in chunks so sized.
+pub fn fit(rows: usize, spent: &[(usize, usize)]) -> u32 {
     let rows = rows.max(1);
-    let by_event = (limits::EVENT_BYTES * 3 / 4) / (answer_bytes / rows).max(1);
-    let by_edit = (EDIT_BYTES * 3 / 4) / (edit_bytes / rows).max(1);
-    let fit = by_event.min(by_edit).max(1);
-    state.next_per = u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK);
+    let fit = spent
+        .iter()
+        .map(|(used, budget)| (budget * 3 / 4) / (used / rows).max(1))
+        .min()
+        .unwrap_or(rows)
+        .max(1);
+    u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK)
 }
 
 /// A chunk too large for the wire (`what`): asked again in halves, down

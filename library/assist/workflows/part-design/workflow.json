@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.6",
+  "version": "0.7",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -48,7 +48,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "e09af9353225978a64e41a6c6f38a88b60d88ada571beb32b14135a742e8a340"
+    "sha256": "c1fe2ba1d701bcdfa378609af1fceb5d2ea59a536ced5158b5410a11839169c1"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
