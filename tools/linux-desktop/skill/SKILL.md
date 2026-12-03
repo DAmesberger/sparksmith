@@ -164,9 +164,17 @@ character. A physical keyboard never does this. Type long text with
 
 File dialogs are GTK's portal file chooser (xdg-desktop-portal-gtk), a
 separate floating window; `apps` lists it and `--app portal` addresses it.
-To open a file: `key ctrl+l`, `type /results/work/x.sparksmith`, then
-`press Select --app portal --role button --exact` (Return in the location
-field does not confirm). GTK reports a floating dialog's element boxes
+`key` does not reach the portal: GTK ignores wtype's named keys there,
+with or without modifiers (ctrl+a, ctrl+l, BackSpace, Delete, Home, End,
+the arrows, Return; tried with delays too). Only `type` text arrives,
+inserted at the cursor. To open a file, `type /results/work/x.sparksmith`
+(a leading `/` opens the location field by itself), then
+`press Open --app portal --role button --exact` (or Select, as the dialog
+names it). To save, set the Name field whole through AT-SPI instead of
+typing into it: `set-text @<path of the "text" node> /results/work/x.sparksmith --app portal`
+(find the path with `tree --app portal`; the field starts with its base
+name selected, so typing would only replace that part), then
+`press Save --app portal --role button --exact`. GTK reports a floating dialog's element boxes
 relative to its window, not the screen: `status` shows the window's origin;
 prefer `press` there.
 
