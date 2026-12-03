@@ -3085,6 +3085,18 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 let requests = marking::answered(&mut state, &action);
                 return Ok((state, requests));
             }
+            if entry.what == "mark-confirm" {
+                #[derive(Default, Deserialize)]
+                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                struct Chosen {
+                    #[serde(default)]
+                    value: String,
+                }
+                let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+                let requests = marking::confirmed(&mut state, &chosen.value);
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
             if entry.what.starts_with("pub-") {
                 let requests = publish::answered(&mut state, &entry.what, &values);
                 state.open.sort_by_key(|o| o.id);
