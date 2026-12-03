@@ -539,6 +539,22 @@ pub struct State {
     /// first, then each after it.
     #[serde(default)]
     pub number_page: u32,
+    /// The ordering table as its first page shows it: the shape its rows
+    /// share ([`publish::shape`]) and the header line above them, for
+    /// following it onto the next pages.
+    #[serde(default)]
+    pub table_rows: String,
+    #[serde(default)]
+    pub table_header: Vec<String>,
+    /// How the part number is being looked for: following the table (0),
+    /// searching the whole document (1), or reading again the page of the
+    /// best hit (2).
+    #[serde(default)]
+    pub number_search: u8,
+    /// The whole-document search's best hit so far: its page and rank
+    /// ([`publish::rank`]); page 0 for none.
+    #[serde(default)]
+    pub number_best: [u32; 2],
 }
 
 fn json<T: Serialize>(value: &T) -> String {
@@ -1898,6 +1914,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .is_some_and(|policy| policy.unverified == "ask"),
                 ),
                 number_page: 0,
+                table_rows: String::new(),
+                table_header: Vec::new(),
+                number_search: 0,
+                number_best: [0, 0],
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)

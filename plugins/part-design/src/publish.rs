@@ -61,9 +61,9 @@ fn number_page(state: &State) -> u32 {
     }
 }
 
-/// The last page of the document the part number is read from: the
-/// ordering table is followed to its end, bounded only by the document.
-/// Without an ordering table only the title page is read.
+/// The last page of the document: the ordering table is followed to its
+/// end, and the whole document searched after it, bounded by nothing
+/// else. Without an ordering table only the title page is read.
 fn last_page(state: &State) -> u32 {
     let first = number_page(state);
     if state.pages.ordering == 0 {
@@ -77,32 +77,135 @@ fn last_page(state: &State) -> u32 {
         .max(first)
 }
 
-/// What the part's variants share in an ordering table: each word of its
-/// name with a digit, up to and with its first digit (`EXR-6DBVR` is
-/// `EXR-6`, `NWX7733A` is `NWX7`: its variants `NWX7709A` and `NWX7750A`
-/// differ after it), as pages are compared ([`word`]).
-fn stems(state: &State) -> Vec<String> {
-    state
-        .part
-        .split_whitespace()
-        .map(word)
-        .filter_map(|w| {
-            let end = w.find(|c: char| c.is_ascii_digit())?;
-            Some(w[..=end].to_string())
-        })
-        .collect()
+/// The words of each line of `page` of `text` ([`word`]).
+fn lines_of(text: &str, page: u32) -> Vec<Vec<String>> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            on = number == page;
+            continue;
+        }
+        if on {
+            let words: Vec<String> = line
+                .split_whitespace()
+                .map(word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !words.is_empty() {
+                out.push(words);
+            }
+        }
+    }
+    out
 }
 
-/// Whether `page` of `text` still prints the part's family: a word that
-/// begins with one of its stems. An ordering table lists the variants, so
-/// it goes on over the pages that print them and has ended at the first
-/// that prints none (the next section).
-fn prints_family(text: &str, page: u32, stems: &[String]) -> bool {
-    pages_of(text)
+/// What kind of value a word is: a number (`n`), a code of letters and
+/// digits (`c`: a part number, a package) or a word of letters (`w`).
+fn class(word: &str) -> char {
+    let digits = word.chars().any(|c| c.is_ascii_digit());
+    let letters = word.chars().any(char::is_alphabetic);
+    match (digits, letters) {
+        (true, true) => 'c',
+        (true, false) => 'n',
+        _ => 'w',
+    }
+}
+
+/// A line's shape: its words' kinds in order, a run of words as one (a
+/// packing called "tape and reel" or "tube" is one column).
+pub(crate) fn shape(line: &[String]) -> String {
+    let mut out = String::new();
+    for w in line {
+        let c = class(w);
+        if !(c == 'w' && out.ends_with('w')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The ordering table on its first page: the shape most of its rows share
+/// (at least two lines, each with a code: an orderable number) and the
+/// line above the first of them, its header. `None` when the page holds
+/// no such rows (its text is not laid out as lines).
+fn table_of(lines: &[Vec<String>]) -> Option<(String, Vec<String>)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in lines.iter().filter(|l| l.len() >= 2) {
+        let s = shape(line);
+        if !s.contains('c') {
+            continue;
+        }
+        match counts.iter_mut().find(|(k, _)| *k == s) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((s, 1)),
+        }
+    }
+    let (rows, _) = counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .max_by_key(|(_, n)| *n)?;
+    let first = lines.iter().position(|l| shape(l) == rows)?;
+    let header = first
+        .checked_sub(1)
+        .and_then(|k| lines.get(k))
+        .cloned()
+        .unwrap_or_default();
+    Some((rows, header))
+}
+
+/// Whether the page of `lines` carries the ordering table on: it repeats
+/// its header line, or holds a row of its shape.
+fn continues(lines: &[Vec<String>], state: &State) -> bool {
+    !state.table_rows.is_empty()
+        && lines.iter().any(|l| {
+            (!state.table_header.is_empty() && *l == state.table_header)
+                || shape(l) == state.table_rows
+        })
+}
+
+/// How a page prints the part number `run` (its words), at its best: 2 in
+/// a row of the ordering table's shape; 1 as a value among values (a code
+/// or a number beside it, as in a table's row); 0 in prose (words on both
+/// sides, as an application note names a part). `None`: not printed.
+pub(crate) fn rank(lines: &[Vec<String>], run: &[String], rows: &str) -> Option<u32> {
+    let mut best = None;
+    for line in lines {
+        let Some(at) = (0..line.len()).find(|&k| line[k..].starts_with(run)) else {
+            continue;
+        };
+        let rank = if !rows.is_empty() && shape(line) == rows {
+            2
+        } else {
+            let before = at.checked_sub(1).and_then(|k| line.get(k));
+            let after = line.get(at + run.len());
+            let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
+            u32::from(value(before) || value(after))
+        };
+        best = best.max(Some(rank));
+    }
+    best
+}
+
+/// The best rank `page` of `text` prints one of `decision`'s numbers at:
+/// its runs with a digit, as [`number_decision`] holds a part number has
+/// (the maker's name, printed on the title page, is no hit).
+fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
+    let lines = lines_of(text, page);
+    decision
+        .candidates
         .iter()
-        .filter(|(p, _)| *p == page)
-        .flat_map(|(_, words)| words)
-        .any(|w| stems.iter().any(|s| w.starts_with(s.as_str())))
+        .filter(|c| c.value.chars().any(|c| c.is_ascii_digit()))
+        .filter_map(|c| {
+            let run: Vec<String> = c.value.split_whitespace().map(word).collect();
+            rank(&lines, &run, rows)
+        })
+        .max()
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -818,20 +921,65 @@ pub fn replied(
                 state.number_page = number_page(state);
             }
             let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
-            let decision = number_decision(state, &text.text, state.number_page);
-            if !decision.candidates.is_empty() {
-                return put(state, "pub-number", Phase::PartNumber, decision, "");
+            let page = state.number_page;
+            let lines = lines_of(&text.text, page);
+            let decision = number_decision(state, &text.text, page);
+            match state.number_search {
+                // Following the ordering table: the number is taken where
+                // the table prints it.
+                0 => {
+                    if page == number_page(state)
+                        && let Some((rows, header)) = table_of(&lines)
+                    {
+                        state.table_rows = rows;
+                        state.table_header = header;
+                    }
+                    // A page is the table's when it is its first, or carries it
+                    // on: repeats its header or holds its rows. The table ends
+                    // at the first page that does neither.
+                    let in_table = page == number_page(state) || continues(&lines, state);
+                    if in_table && !decision.candidates.is_empty() {
+                        return put(state, "pub-number", Phase::PartNumber, decision, "");
+                    }
+                    if in_table && !state.table_rows.is_empty() && page < last_page(state) {
+                        let next = page + 1;
+                        state.number_page = next;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    // Not in the table as followed (or its structure could
+                    // not be read): the whole document is searched.
+                    if state.pages.ordering == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 1;
+                    state.number_best = [0, 0];
+                    state.number_page = 1;
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // Searching the whole document: each page's best hit ranked,
+                // a row of the table's shape above a value among values; a
+                // mention in prose is never taken.
+                1 => {
+                    if let Some(rank) = page_rank(&text.text, page, &decision, &state.table_rows)
+                        && rank > 0
+                        && (state.number_best[0] == 0 || rank > state.number_best[1])
+                    {
+                        state.number_best = [page, rank];
+                    }
+                    if page < last_page(state) {
+                        state.number_page = page + 1;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    if state.number_best[0] == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 2;
+                    state.number_page = state.number_best[0];
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // The best hit's page, read again: the number as it prints it.
+                _ => put(state, "pub-number", Phase::PartNumber, decision, ""),
             }
-            // Not on this page. The ordering table goes on over the next
-            // while its pages print the part's family; it is followed to its
-            // end, bounded only by the document.
-            let on_table = state.number_page == number_page(state)
-                || prints_family(&text.text, state.number_page, &stems(state));
-            if on_table && state.number_page < last_page(state) {
-                state.number_page += 1;
-                return ask(state, "pub-more", Phase::PartNumber);
-            }
-            number_none(state)
         }
         "pub-reread" => {
             let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();

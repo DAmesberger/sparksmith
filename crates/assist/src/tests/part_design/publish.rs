@@ -347,9 +347,17 @@ fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible 
     Ok(())
 }
 
-/// A datasheet of a pin table, a package drawing and the ordering table
-/// on the pages `ordering`, then the pages `after`.
-fn long_ordering(dir: &Path, ordering: &[&str], after: &[&str]) -> Fallible<String> {
+/// The ordering table's header line.
+const HEADER: &str = "ORDERABLE DEVICE PACKAGE PINS PACKING QTY";
+
+/// A table row of the orderable number `number`.
+fn row(number: &str) -> String {
+    format!("{number} SOT-23-6 6 TAPE AND REEL 3000")
+}
+
+/// A datasheet of a pin table and a package drawing, then the pages
+/// `after`, each its lines.
+fn long_ordering(dir: &Path, after: &[Vec<String>]) -> Fallible<String> {
     let path = dir.join("nwx.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     let mut pages = vec![
@@ -362,33 +370,45 @@ fn long_ordering(dir: &Path, ordering: &[&str], after: &[&str]) -> Fallible<Stri
             "ALL DIMENSIONS IN MILLIMETRES ",
         ),
     ];
-    pages.extend(ordering.iter().map(|rows| {
-        words(
-            &format!("PACKAGING INFORMATION {rows}"),
-            "ORDERABLE PART NUMBERS ",
-        )
-    }));
-    pages.extend(after.iter().map(|text| words(text, "SEE THE NOTES ")));
+    pages.extend(after.iter().map(|lines| lines.join("\n")));
     let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
     std::fs::write(&path, crate::fixtures::text_pdf(&pages))?;
     Ok(path.to_string_lossy().into_owned())
 }
 
-/// The ordering table is followed to its end, however many pages it runs
-/// over: here six, the part's row on the last (page 8). No count of pages
-/// stops the search; the table does.
+/// A page of the ordering table: its title on the first, the header, and
+/// a row of each of `numbers`.
+fn table_page(title: &str, numbers: &[&str]) -> Vec<String> {
+    let mut lines = vec![title.to_owned(), HEADER.to_owned()];
+    lines.extend(numbers.iter().map(|n| row(n)));
+    lines
+}
+
+/// The ordering table is followed to its end by its structure, however
+/// many pages it runs over: here six, each repeating the header, the
+/// part's row on the last (page 8). No count of pages stops the search;
+/// the table does.
 #[test]
 fn a_part_number_on_the_ordering_table_s_sixth_page_is_found_there() -> Fallible {
     let dir = tempfile::tempdir()?;
-    let rows = [
-        "NWX7701A SOT-23-6 NWX7702A SOT-23-6",
-        "NWX7703A SOT-23-6 NWX7704A SOT-23-6",
-        "NWX7705A SOT-23-6 NWX7706A SOT-23-6",
-        "NWX7707A SOT-23-6 NWX7708A SOT-23-6",
-        "NWX7709A SOT-23-6 NWX7710A SOT-23-6",
-        "NWX7728A SOT-23-6 NWX7733A SOT-23-6",
-    ];
-    let sheet = long_ordering(dir.path(), &rows, &["REVISION HISTORY"])?;
+    let mut after = vec![table_page(
+        "PACKAGING INFORMATION",
+        &["NWX7701A", "NWX7702A"],
+    )];
+    for numbers in [
+        ["NWX7703A", "NWX7704A"],
+        ["NWX7705A", "NWX7706A"],
+        ["NWX7707A", "NWX7708A"],
+        ["NWX7709A", "NWX7710A"],
+        ["NWX7728A", "NWX7733A"],
+    ] {
+        after.push(table_page("PACKAGING INFORMATION (CONTINUED)", &numbers));
+    }
+    after.push(vec![
+        "REVISION HISTORY".into(),
+        "REV A FIRST RELEASE".into(),
+    ]);
+    let sheet = long_ordering(dir.path(), &after)?;
     let mut session = profiled_session();
     let ran = made(
         sheet,
@@ -403,41 +423,54 @@ fn a_part_number_on_the_ordering_table_s_sixth_page_is_found_there() -> Fallible
     Ok(())
 }
 
-/// Where the ordering table ends (the next page prints none of the part's
-/// family), the search ends: a later page that names the number in
-/// passing (a note) is not the ordering table, and the part is not
-/// published on its word.
+/// Past the ordering table's end the number is searched in the whole
+/// document, and a hit ranks by where it stands. A later application note
+/// that names the number in prose never wins: with nothing else, no
+/// number is taken. A package-option addendum that prints it in a row of
+/// the table's columns is taken, and over the note.
 #[test]
-fn the_search_for_the_part_number_ends_where_the_ordering_table_ends() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let sheet = long_ordering(
-        dir.path(),
-        &["NWX7709A SOT-23-6 NWX7710A SOT-23-6"],
-        &[
-            "REVISION HISTORY FIRST RELEASE",
-            "APPLICATION NOTE THE NWX7733A IN A BUCK CONVERTER",
-        ],
-    )?;
-    let mut session = profiled_session();
-    let ran = made(
-        sheet,
-        "Northwind Micro NWX7733A",
-        Chooser::default(),
-        &mut session,
-    )?;
-    assert!(
-        ran.outcome.ledger.get("part/number").is_none(),
-        "{}",
-        ran.record
-    );
-    let (_, card) = result(&ran.outcome)?;
-    let publish = card["stages"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|s| s["stage"] == "publish")
-        .ok_or("no publish stage")?;
-    assert_eq!(publish["status"], "open", "{card}");
+fn a_mention_in_prose_never_wins_over_a_row_and_is_never_taken_alone() -> Fallible {
+    let note = vec![
+        "APPLICATION NOTE".to_owned(),
+        "THE NWX7733A IN A BUCK CONVERTER".to_owned(),
+    ];
+    let history = vec![
+        "REVISION HISTORY".to_owned(),
+        "REV A FIRST RELEASE".to_owned(),
+    ];
+    let table = table_page("PACKAGING INFORMATION", &["NWX7709A", "NWX7710A"]);
+    for (addendum, page) in [(false, None), (true, Some(6))] {
+        let dir = tempfile::tempdir()?;
+        let mut after = vec![table.clone(), history.clone(), note.clone()];
+        if addendum {
+            after.push(table_page("PACKAGE OPTION ADDENDUM", &["NWX7733A"]));
+        }
+        let sheet = long_ordering(dir.path(), &after)?;
+        let mut session = profiled_session();
+        let ran = made(
+            sheet,
+            "Northwind Micro NWX7733A",
+            Chooser::default(),
+            &mut session,
+        )?;
+        let found = ran
+            .outcome
+            .ledger
+            .get("part/number")
+            .and_then(|d| d.candidates.first())
+            .map(|c| c.evidence[0].page);
+        assert_eq!(found, page, "addendum {addendum}: {}", ran.record);
+        if page.is_none() {
+            let (_, card) = result(&ran.outcome)?;
+            let publish = card["stages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| s["stage"] == "publish")
+                .ok_or("no publish stage")?;
+            assert_eq!(publish["status"], "open", "{card}");
+        }
+    }
     Ok(())
 }
 /// A session whose person has one library folder, `My parts`, that takes
