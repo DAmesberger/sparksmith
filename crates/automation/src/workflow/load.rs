@@ -1,8 +1,13 @@
 //! Loading workflows from their folders and deciding which can run here.
 //!
 //! Shipped workflows are in the library's `assist/workflows/<id>/`; a
-//! person's own in `<config>/assist/workflows/<id>/`, which takes the place
-//! of a shipped one of the same id. Each folder is checked when read
+//! person's own in `<config>/assist/workflows/<id>/`. A person's copy of a
+//! shipped workflow runs in its place only when its version is newer, and
+//! then says so ([`Listed::replaces`]); otherwise the shipped one runs and
+//! the copy is named as not used ([`Listed::unused`]). A person's folder
+//! with no `workflow.json`, only `harnesses/`, is no copy: its harnesses
+//! add to the shipped bundle's ([`Loaded::own_harnesses`]). Each folder is
+//! checked when read
 //! ([`load_folder`]); one that fails is listed as unavailable with the
 //! reason and never runs ([`list`]). A workflow whose `needs` this host
 //! cannot meet, or whose steps call an entry it lacks or cannot reach, is
@@ -67,6 +72,13 @@ pub struct Loaded {
     pub digest: String,
     pub folder: PathBuf,
     pub source: Source,
+    /// The person's own harnesses for this shipped workflow
+    /// (`<config>/assist/workflows/<id>/harnesses/`), when they keep some
+    /// without a copy of the whole workflow.
+    pub own_harnesses: Option<PathBuf>,
+    /// A person's copy that runs in place of the shipped one: the shipped
+    /// one's version ([`Listed::replaces`]), for the run to say so.
+    pub replaces: Option<String>,
 }
 
 /// A workflow as listed: available, or why not.
@@ -80,6 +92,12 @@ pub struct Listed {
     pub loaded: Option<Loaded>,
     /// Empty when it can run here.
     pub why_not: Vec<String>,
+    /// The person's copy runs in place of the shipped one: the shipped
+    /// one's version.
+    pub replaces: Option<String>,
+    /// The shipped one runs, and the person's copy of it is not used: why,
+    /// in words that name the copy's folder.
+    pub unused: Option<String>,
 }
 
 impl Listed {
@@ -145,6 +163,8 @@ pub fn load_folder(folder: &Path, source: Source) -> Result<Loaded, String> {
         method,
         folder: folder.to_owned(),
         source,
+        own_harnesses: None,
+        replaces: None,
     })
 }
 
@@ -161,16 +181,66 @@ pub fn digest(workflow: &[u8], method: &[u8]) -> String {
     format!("sha256:{hex}")
 }
 
-/// Every workflow in the shipped and the user's folders, by id; a user's
-/// takes the place of a shipped one of the same id. A folder that fails its
-/// check is listed with the reason, as is one this host cannot run.
+/// Every workflow in the shipped and the user's folders, by id. A user's
+/// copy of a shipped workflow takes its place only when its version is
+/// newer, and is named either way ([`Listed::replaces`],
+/// [`Listed::unused`]); a user's folder that holds only harnesses adds them
+/// to the shipped one. A folder that fails its check is listed with the
+/// reason, as is one this host cannot run.
 pub fn list(shipped: Option<&Path>, user: Option<&Path>, catalog: &dyn Catalog) -> Vec<Listed> {
-    let mut listed: Vec<Listed> = Vec::new();
-    for (folder, source) in [(shipped, Source::Shipped), (user, Source::User)] {
-        let Some(folder) = folder else { continue };
-        for entry in read_folders(folder, source) {
-            listed.retain(|l| l.id != entry.id);
-            listed.push(entry);
+    let mut listed: Vec<Listed> = shipped
+        .map(|folder| read_folders(folder, Source::Shipped))
+        .unwrap_or_default();
+    for copy in user
+        .map(|folder| read_folders(folder, Source::User))
+        .unwrap_or_default()
+    {
+        let Some(at) = listed.iter().position(|l| l.id == copy.id) else {
+            listed.push(copy);
+            continue;
+        };
+        let shipped_version = listed[at]
+            .loaded
+            .as_ref()
+            .map(|l| l.workflow.version.clone());
+        let place = copy.folder.display().to_string();
+        match (&copy.loaded, shipped_version) {
+            // Only harnesses: they add to the shipped bundle.
+            (None, Some(_)) if harnesses_only(&copy.folder) => {
+                if let Some(loaded) = listed[at].loaded.as_mut() {
+                    loaded.own_harnesses = Some(copy.folder.join(HARNESSES));
+                }
+            }
+            (None, Some(_)) => {
+                listed[at].unused = Some(format!(
+                    "Your copy in {place} does not load ({}): the shipped one runs.",
+                    copy.why_not.join("; ")
+                ));
+            }
+            (Some(mine), Some(theirs)) => {
+                let newer = mine
+                    .workflow
+                    .version()
+                    .zip(super::parse_version(&theirs))
+                    .is_some_and(|(mine, theirs)| mine > theirs);
+                if newer {
+                    let mut copy = copy;
+                    if let Some(loaded) = copy.loaded.as_mut() {
+                        loaded.replaces = Some(theirs.clone());
+                    }
+                    listed[at] = Listed {
+                        replaces: Some(theirs),
+                        ..copy
+                    };
+                } else {
+                    listed[at].unused = Some(format!(
+                        "Your copy in {place} is version {}, not newer than the shipped {theirs}: the shipped one runs.",
+                        mine.workflow.version
+                    ));
+                }
+            }
+            // The shipped one does not load: the person's runs, or fails.
+            (_, None) => listed[at] = copy,
         }
     }
     for entry in &mut listed {
@@ -192,6 +262,8 @@ fn read_folders(folder: &Path, source: Source) -> Vec<Listed> {
         folder: folder.to_owned(),
         loaded: None,
         why_not: vec![why],
+        replaces: None,
+        unused: None,
     };
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -223,6 +295,8 @@ fn read_folders(folder: &Path, source: Source) -> Vec<Listed> {
                     folder: dir,
                     loaded: Some(loaded),
                     why_not: Vec::new(),
+                    replaces: None,
+                    unused: None,
                 },
                 Err(why) => Listed {
                     id,
@@ -230,10 +304,21 @@ fn read_folders(folder: &Path, source: Source) -> Vec<Listed> {
                     folder: dir,
                     loaded: None,
                     why_not: vec![why],
+                    replaces: None,
+                    unused: None,
                 },
             }
         })
         .collect()
+}
+
+/// The folder of a person's own harnesses inside a workflow's folder.
+const HARNESSES: &str = "harnesses";
+
+/// A person's folder that holds no workflow, only its harnesses (and
+/// perhaps the data they name): no copy of the shipped one.
+fn harnesses_only(folder: &Path) -> bool {
+    !folder.join(WORKFLOW_FILE).exists() && folder.join(HARNESSES).is_dir()
 }
 
 fn read_text(path: &Path) -> Result<String, String> {

@@ -1830,7 +1830,7 @@ fn workflows(ui: &mut egui::Ui, state: &mut State) {
             kit::hint(
                 ui,
                 "Read only: workflows are files in the library or your config folder",
-                "Yours are in <config>/assist/workflows/<id>/ and take the place of a shipped one of the same id.",
+                "Yours are in <config>/assist/workflows/<id>/. One takes the place of a shipped one of the same id only when its version is newer, and says so; a folder of only harnesses/ adds them to the shipped one.",
             );
         },
     );
@@ -1842,19 +1842,25 @@ fn workflows(ui: &mut egui::Ui, state: &mut State) {
 /// A workflow's title with its version, and where it comes from and
 /// whether it can run here, or why not.
 fn workflow_row(listed: &Listed) -> (String, String) {
-    let source = match listed.source {
-        Source::Shipped => "Shipped",
-        Source::User => "Yours",
+    let source = match (listed.source, &listed.replaces) {
+        (Source::Shipped, _) => "Shipped".to_owned(),
+        (Source::User, Some(shipped)) => format!("Yours, in place of the shipped {shipped}"),
+        (Source::User, None) => "Yours".to_owned(),
     };
     let title = match &listed.loaded {
         Some(l) => format!("{} v{}", l.workflow.title, l.workflow.version),
         None => listed.id.clone(),
     };
-    let status = if listed.available() {
+    let mut status = if listed.available() {
         format!("{source} · available")
     } else {
         format!("{source} · unavailable: {}", listed.why_not.join("; "))
     };
+    // A copy of the person's that is not used is named beside the shipped one.
+    if let Some(unused) = &listed.unused {
+        status.push_str(" · ");
+        status.push_str(unused);
+    }
     (title, status)
 }
 

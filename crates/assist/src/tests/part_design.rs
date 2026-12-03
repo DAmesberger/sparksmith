@@ -1,4 +1,4 @@
-//! The part-design plugin (`plugins/part-design`) on a real session with a
+//! The part-design plugin (`plugins/part-design`, its bundle in the library) on a real session with a
 //! scripted model: its committed module and its bundle as they are. The
 //! first steps of the flow: already made?, the pages, the package's code,
 //! the generator; then the pins, and publishing (`part_design/publish.rs`).
@@ -10,7 +10,7 @@ use crate::workflow::{Source, load};
 use sparksmith_generator_abi::step::{Outcome, Status};
 use std::path::PathBuf;
 
-/// The plugin's folder: its source, its bundle and its corpus cases.
+/// The plugin's folder: its source and its corpus cases.
 fn plugin_folder() -> PathBuf {
     std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
@@ -18,9 +18,14 @@ fn plugin_folder() -> PathBuf {
         .join("../../plugins/part-design")
 }
 
+/// The plugin's bundle, as the library ships it.
+fn bundle_folder() -> PathBuf {
+    plugin_folder().join("../../library/assist/workflows/part-design")
+}
+
 fn bundle() -> Fallible<Bundle> {
     Ok(Bundle::load(
-        load::load_folder(&plugin_folder().join("part-design"), Source::Shipped)?,
+        load::load_folder(&bundle_folder(), Source::Shipped)?,
         None,
     )?)
 }
@@ -42,7 +47,7 @@ fn bundle_that_marks(dir: &tempfile::TempDir) -> Fallible<Bundle> {
         Ok(())
     }
     let folder = dir.path().join("part-design");
-    copy(&plugin_folder().join("part-design"), &folder)?;
+    copy(&bundle_folder(), &folder)?;
     let policies = folder.join("harnesses/baseline/policies.json");
     let text = std::fs::read_to_string(&policies)?;
     let marks = text.replace("\"unverified\": \"ask\"", "\"unverified\": \"mark\"");
@@ -1212,7 +1217,7 @@ fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() 
         "{data}"
     );
     assert_eq!(data["stated"], "0.5 mm");
-    let file = plugin_folder().join("part-design/data/items/lands.json");
+    let file = bundle_folder().join("data/items/lands.json");
     let shipped = sparksmith_automation::workflow::items::ItemLayout::parse(
         &std::fs::read_to_string(file)?,
         "lands",
