@@ -37,6 +37,7 @@
 
 extern crate alloc;
 
+mod devmodes;
 mod marking;
 mod modes;
 mod pins;
@@ -208,6 +209,7 @@ pub enum Phase {
     PinFix,
     PinApply,
     Modes,
+    Devices,
     Rules,
     Marking,
     PartNumber,
@@ -247,6 +249,10 @@ pub struct Pages {
     /// each a page of a document given.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub function_tables: Vec<FunctionTable>,
+    /// The pages of `document` that state the device's modes (boot or
+    /// strapping modes, a debug mode), when it has them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<u32>,
 }
 
 /// A page that prints each function's own type, in its document.
@@ -466,6 +472,9 @@ pub struct State {
     /// The pin modes' own state (`modes`).
     #[serde(default)]
     pub modes: modes::Work,
+    /// The device modes' own state (`devmodes`).
+    #[serde(default)]
+    pub devices: devmodes::Work,
     /// The marking step's own state.
     #[serde(default)]
     pub marking: marking::Marking,
@@ -816,6 +825,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("mode-") => {
             modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
+        what if what.starts_with("dev-") => {
+            devmodes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
+        }
         what if what.starts_with("mark-") => marking::request(state, what, entry.id, entry.sheet)
             .unwrap_or(Request::Close { id: entry.id }),
         what if what == "rules" || what.starts_with("rule-") => {
@@ -894,13 +906,20 @@ fn end(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     Modes,
+    Devices,
     Rules,
     Marking,
     Publish,
 }
 
 /// The stages in their order.
-const STAGES: [Stage; 4] = [Stage::Modes, Stage::Rules, Stage::Marking, Stage::Publish];
+const STAGES: [Stage; 5] = [
+    Stage::Modes,
+    Stage::Devices,
+    Stage::Rules,
+    Stage::Marking,
+    Stage::Publish,
+];
 
 /// The stages' names in the result's `stages`, in the flow's order.
 pub const STAGE_PACKAGE: &str = "package";
@@ -911,6 +930,7 @@ impl Stage {
     pub fn name(self) -> &'static str {
         match self {
             Stage::Modes => "defaults",
+            Stage::Devices => "modes",
             Stage::Rules => "rules",
             Stage::Marking => "marking",
             Stage::Publish => "publish",
@@ -1013,6 +1033,7 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     for stage in STAGES.iter().skip(from) {
         match stage {
             Stage::Modes => return modes::start(state),
+            Stage::Devices => return devmodes::start(state),
             Stage::Rules => return rules::start(state),
             Stage::Marking => return marking::start(state),
             // A part is published with its pins applied; else it ends
@@ -1741,6 +1762,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }),
                     ..modes::Work::default()
                 },
+                devices: devmodes::Work {
+                    attempts: attempts(devmodes::KIND_MODE),
+                    ..devmodes::Work::default()
+                },
                 marking: marking::Marking::new(
                     attempts(marking::KIND_MARKING),
                     policies
@@ -1834,6 +1859,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 (what, refusal) if what.starts_with("rule-") => {
                     rules::replied(&mut state, what, entry.sheet, handle, &view, refusal)
+                }
+                (what, refusal) if what.starts_with("dev-") => {
+                    devmodes::replied(&mut state, what, handle, &view, refusal)
                 }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
@@ -2672,6 +2700,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ordering: Option<u32>,
                         #[serde(default)]
                         function_tables: Vec<FunctionTableIn>,
+                        #[serde(default)]
+                        modes: Vec<u32>,
                     }
                     let found = answers
                         .first()
@@ -2706,6 +2736,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                         page: t.page,
                                     })
                                     .collect(),
+                                modes: {
+                                    let mut modes = found.modes;
+                                    modes.sort_unstable();
+                                    modes.dedup();
+                                    modes
+                                },
                             };
                             // The rule: each page is a page of a document
                             // that was given.
@@ -2733,6 +2769,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     ("ordering", pages.ordering, false),
                                 ]
                                 .into_iter()
+                                .chain(pages.modes.iter().map(|page| ("a modes page", *page, true)))
                                 .find(|(_, page, needed)| !within(*page) || (*needed && *page == 0))
                                 .map(|(name, page, _)| {
                                     format!(
@@ -2826,6 +2863,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     marking::modelled(&mut state, what, &answers, said)
                 }
                 "rules" => rules::modelled(&mut state, &answers, said),
+                "dev-read" => devmodes::modelled(&mut state, &answers, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -3176,6 +3214,7 @@ mod tests {
             STAGE_PACKAGE,
             STAGE_PINS,
             Stage::Modes.name(),
+            Stage::Devices.name(),
             Stage::Rules.name(),
             Stage::Marking.name(),
             Stage::Publish.name(),

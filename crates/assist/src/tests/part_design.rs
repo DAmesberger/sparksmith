@@ -193,6 +193,8 @@ struct Ran {
     marking_sent: Vec<String>,
     /// The pin rules' model requests.
     rules_sent: Vec<String>,
+    /// The device modes' model requests (P3b).
+    devices_sent: Vec<String>,
     person: Chooser,
     /// The run's record, for a failure's message.
     record: String,
@@ -232,8 +234,8 @@ fn run_as(
         replies.push(pin_rows("ap"));
     }
     // The later stages' answers, each before those of the stages after it
-    // a test scripts: the pins' defaults (P3), then the pin rules (P4),
-    // then the marking.
+    // a test scripts: the pins' defaults (P3), the device modes (P3b), then
+    // the pin rules (P4), then the marking.
     let before = |replies: &[Value], later: &[&str]| {
         replies
             .iter()
@@ -248,8 +250,16 @@ fn run_as(
         .iter()
         .any(|r| r.to_string().contains("pin-defaults"))
     {
-        let at = before(&replies, &["pin-rules", "marking"]);
+        let at = before(&replies, &["device-modes", "pin-rules", "marking"]);
         replies.insert(at, says("ad", "pin-defaults", json!({"defaults": []})));
+    }
+    // The device modes: this datasheet describes none.
+    if !replies
+        .iter()
+        .any(|r| r.to_string().contains("device-modes"))
+    {
+        let at = before(&replies, &["pin-rules", "marking"]);
+        replies.insert(at, says("dm", "device-modes", json!({"modes": []})));
     }
     // The pin rules: this datasheet states none of them.
     if !replies.iter().any(|r| r.to_string().contains("pin-rules")) {
@@ -313,6 +323,10 @@ fn run_as(
     let (rules_sent, sent): (Vec<String>, Vec<String>) = sent
         .into_iter()
         .partition(|text| text.contains("List each restriction the datasheet states"));
+    // And the device modes'.
+    let (devices_sent, sent): (Vec<String>, Vec<String>) = sent
+        .into_iter()
+        .partition(|text| text.contains("For each pin in each mode the pages describe"));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))
@@ -326,6 +340,7 @@ fn run_as(
         modes_sent,
         marking_sent,
         rules_sent,
+        devices_sent,
         person,
         record,
         measure,
@@ -980,8 +995,9 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
                 .unwrap_or_default()
         })
         .collect();
-    // Each case whose pins are applied asks the model once more: for the
-    // pins' defaults (P3; the made-up pages print none).
+    // Each case whose pins are applied asks the model twice more: for the
+    // pins' defaults (P3) and the device modes (P3b); the made-up pages
+    // print neither.
     assert_eq!(
         told,
         [
@@ -993,52 +1009,52 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             // A regulator's supply printed I and output printed O: the
             // first pin table is accepted as it is (one pin-table request);
             // the two more are the vote on GND, printed with no type.
-            "exl5-ldo-supply-printed-i-and-o: partial generator requests=10 right=false missing=[] \
+            "exl5-ldo-supply-printed-i-and-o: partial generator requests=11 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exm6-gpio-split-in-two: partial generator requests=9 right=false missing=[] \
+            "exm6-gpio-split-in-two: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 2/0/0/0",
-            "exm6-io-mux-spi-read-as-inputs: partial generator requests=9 right=false missing=[] \
+            "exm6-io-mux-spi-read-as-inputs: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Two function tables: the LP IO MUX's I1/O/T catches LP I2C
             // read as inputs.
-            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=9 right=false missing=[] \
+            "exm6-lp-io-mux-i2c-read-as-inputs: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 3/0/0/0",
             // The model read the body's width as the pitch: the page prints
             // the value, the made lands differ, the person kept them.
-            "exr6-body-width-read-as-pitch: partial generator requests=8 right=false missing=[] \
+            "exr6-body-width-read-as-pitch: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, package.lands 0/0/1/0",
             // The code stands unverified: the drawing has no text to bear
             // it out. The rule still finds the generator.
-            "exr6-drawing-without-text: partial generator requests=7 right=false missing=[] \
+            "exr6-drawing-without-text: partial generator requests=8 right=false missing=[] \
              | package.code 0/0/0/1, package.generator 1/0/0/0",
-            "exr6-generator: partial generator requests=8 right=false missing=[] \
+            "exr6-generator: partial generator requests=9 right=false missing=[] \
              | marking.text 1/0/0/0, package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0",
             "exr6-no-generator: partial from-scratch requests=2 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // A pitch the page does not print went back to the model: one
             // more model request, and nothing for the person.
-            "exr6-pitch-not-printed: partial generator requests=9 right=false missing=[] \
+            "exr6-pitch-not-printed: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0",
             // The 24 November mistakes, made up: each first pin table is
             // refused for what is wrong with it (below), the second is right.
-            "exr6-row-off-page: partial generator requests=9 right=false missing=[] \
+            "exr6-row-off-page: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.table 1/0/0/0",
             // Several presets carry the code: the person chose, here the
             // oracle with the case's truth.
-            "exr6-several-presets-fit: partial generator requests=8 right=false missing=[] \
+            "exr6-several-presets-fit: partial generator requests=9 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 0/0/1/0",
-            "exs6-role-capacity-pad-count: partial generator requests=9 right=false missing=[] \
+            "exs6-role-capacity-pad-count: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-spi-read-as-inputs: partial generator requests=9 right=false missing=[] \
+            "exs6-spi-read-as-inputs: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
-            "exs6-two-pins-one-role: partial generator requests=9 right=false missing=[] \
+            "exs6-two-pins-one-role: partial generator requests=10 right=false missing=[] \
              | package.code 1/0/0/0, package.generator 1/0/0/0, pages 1/0/0/0, part.known 1/0/0/0, \
              pin.direction 4/0/0/0",
             // Found at step 0: made, with no model request.
@@ -1080,12 +1096,12 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
         assert!(record.contains(caught), "{case}: {caught}\n{record}");
     }
     // One more request a case on the generator path: its pin table; two
-    // for each made-up case, whose first table is refused; one for the
-    // pins' defaults (P3) and one for the pin rules (P4, none stated) in
-    // each of the thirteen cases whose pins are applied; and two for its
-    // marking: the page, which no heading names, and the lines (one, the
-    // page, where the datasheet shows no marking).
-    assert_eq!(backend.wire.posts.len(), 115);
+    // for each made-up case, whose first table is refused; one each for the
+    // pins' defaults (P3), the device modes (P3b, none stated) and the pin
+    // rules (P4, none stated) in each of the thirteen cases whose pins are
+    // applied; and two for its marking: the page, which no heading names,
+    // and the lines (one, the page, where the datasheet shows no marking).
+    assert_eq!(backend.wire.posts.len(), 128);
     Ok(())
 }
 
@@ -1518,13 +1534,12 @@ fn each_pin_carries_its_printed_type_as_evidence() -> Fallible {
     Ok(())
 }
 
-/// The EXR-6 with pins 3 and 6 both given UART0's TX as their first (the
-/// default) function, and the TX role given `capacity`.
+/// The EXR-6 with pins 3 and 6 both given UART0's TX as their only
+/// function (fixed, so always active), and the TX role given `capacity`.
 fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
-    let tx = |name: &str, number: &str, own: &str| {
+    let tx = |name: &str, number: &str| {
         json!({"number": number, "name": name, "type": "I/O", "functions": [
             {"label": format!("UART0_TX_{number}"), "direction": "output", "peripheral": "UART0", "role": "TX"},
-            {"label": name, "direction": own},
         ]})
     };
     says(
@@ -1534,10 +1549,10 @@ fn two_pins_on_tx(id: &str, capacity: u32) -> Value {
             "pins": [
                 row("1", "IN", "P", Some("power_input")),
                 row("2", "GND", "P", Some("power_input")),
-                tx("EN", "3", "input"),
+                tx("EN", "3"),
                 row("4", "NC", "-", None),
                 row("5", "OUT", "O", Some("power_output")),
-                tx("FB", "6", "input"),
+                tx("FB", "6"),
             ],
             "peripherals": [{"label": "UART0", "roles": [{"label": "TX", "capacity": capacity}]}],
         }),
@@ -2629,3 +2644,6 @@ mod modes;
 
 #[path = "part_design_rules.rs"]
 mod rules;
+
+#[path = "part_design_devmodes.rs"]
+mod devmodes;

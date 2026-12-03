@@ -157,7 +157,8 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
         )
     );
     // The summary is one sentence; each stage's outcome is in the result,
-    // the chain in its order (pins, defaults, rules, marking, publishing).
+    // the chain in its order (pins, defaults, device modes, rules, marking,
+    // publishing).
     let stages: Vec<&str> = result["stages"]
         .as_array()
         .into_iter()
@@ -166,7 +167,9 @@ fn defaults_the_table_prints_are_held_to_the_page_and_applied() -> Fallible {
         .collect();
     assert_eq!(
         stages,
-        ["package", "pins", "defaults", "rules", "marking", "publish"],
+        [
+            "package", "pins", "defaults", "modes", "rules", "marking", "publish"
+        ],
         "{result}"
     );
     assert_eq!(
