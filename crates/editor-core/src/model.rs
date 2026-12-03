@@ -16,6 +16,7 @@ pub mod assembly_link;
 pub mod block;
 pub mod board;
 pub mod board_text;
+pub mod collections;
 pub mod dimension;
 pub mod fill;
 pub mod import_review;

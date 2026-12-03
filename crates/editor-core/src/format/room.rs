@@ -16,6 +16,7 @@ use super::{
 };
 use crate::diagnostics::{Error, Result};
 use crate::library::Drafts;
+use crate::model::collections::collections;
 use crate::model::{Document, Project};
 use serde::Serialize;
 use std::sync::Arc;
@@ -120,54 +121,18 @@ impl Count {
     }
 }
 
-/// The sections measured on their own, by field path and the depth their
-/// value is written at in the saved document (`project` is depth 1, its
-/// fields' values 2, the library's 3).
-macro_rules! sections {
-    ($mac:ident) => {
-        $mac!(
-            (instances; 2),
-            (occurrences; 2),
-            (wires; 2),
-            (junctions; 2),
-            (nets; 2),
-            (placements; 2),
-            (tracks; 2),
-            (vias; 2),
-            (part_dimensions; 2),
-            (model_traces; 2),
-            (fills; 2),
-            (keepouts; 2),
-            (blocks; 2),
-            (labels; 2),
-            (sheet_symbols; 2),
-            (sheets.uses; 3),
-            (sheets.locals; 3),
-            (drawings; 2),
-            (interface; 2),
-            (library.components; 3),
-            (library.symbols; 3),
-            (library.packages; 3),
-            (library.footprints; 3),
-            (library.bindings; 3),
-            (library.quantity_kinds; 3),
-            (library.fields; 3),
-            (library.parts; 3),
-            (library.models; 3),
-            (library.package_rows; 3),
-            (library.origins; 3),
-            (library.generated; 3),
-            (library.reviews; 3),
-        )
-    };
-}
-
 macro_rules! count_sections {
-    ($(($($field:ident).+; $depth:expr)),* $(,)?) => {
-        [$(stringify!($($field).+)),*].len()
+    (@one _) => { 0 };
+    (@one $depth:literal) => { 1 };
+    ($(($($field:ident).+; $section:tt; $ids:tt; $order:tt)),* $(,)?) => {
+        0 $(+ count_sections!(@one $section))*
     };
 }
-const SECTIONS: usize = sections!(count_sections);
+/// The sections measured on their own: the collections declared with the
+/// depth their value is written at in the saved document (`project` is
+/// depth 1, its fields' values 2, the library's 3), from their one
+/// declaration ([`crate::model::collections`]).
+const SECTIONS: usize = collections!(count_sections);
 
 /// The last document an engine measured, its sections' lengths and the
 /// rest of it, kept so the next commit measures only what changed.
@@ -267,8 +232,8 @@ impl Room {
         let previous = before.map_or([0usize; SECTIONS], |b| b.sections);
         let mut slots = sections.iter_mut().zip(previous);
         macro_rules! measure_sections {
-            ($(($($field:ident).+; $depth:expr)),* $(,)?) => {
-                $(
+            (@one _; $($field:ident).+) => {};
+            (@one $depth:literal; $($field:ident).+) => {
                     let (slot, kept) = slots
                         .next()
                         .ok_or_else(|| Error::Invalid("a section is not counted".into()))?;
@@ -281,10 +246,12 @@ impl Room {
                         Count::of(&new.$($field).+)?.at($depth)
                     };
                     skeleton.$($field).+ = Default::default();
-                )*
+            };
+            ($(($($field:ident).+; $section:tt; $ids:tt; $order:tt)),* $(,)?) => {
+                $(measure_sections!(@one $section; $($field).+);)*
             };
         }
-        sections!(measure_sections);
+        collections!(measure_sections);
         let assets = match before {
             Some(before)
                 if same_section(

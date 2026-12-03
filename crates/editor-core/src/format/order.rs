@@ -8,55 +8,35 @@
 //!
 //! [`sort`] runs on write and on read. A collection already in order is not
 //! touched, so a shared section stays shared.
-use crate::library::{Library, Published};
+use crate::library::Published;
 use crate::model::Project;
+use crate::model::sheet::SheetUse;
 use std::ops::DerefMut;
 
 /// Sort `project`'s collections by their keys (stable, so records that
 /// share a key keep their order).
 pub fn sort(project: &mut Project) {
-    by_key(&mut project.instances, |i| i.id);
-    by_key(&mut project.occurrences, |o| o.id);
-    by_key(&mut project.wires, |w| w.id);
-    by_key(&mut project.junctions, |j| j.id);
-    by_key(&mut project.nets, |n| n.id);
-    by_key(&mut project.placements, |p| p.instance);
-    by_key(&mut project.tracks, |t| t.id);
-    by_key(&mut project.vias, |v| v.id);
-    // Part dimensions are not sorted: their order is the Dimensions
-    // list's, set by `layout.dimension_order`.
-    by_key(&mut project.fills, |f| f.id);
-    by_key(&mut project.keepouts, |k| k.id);
-    by_key(&mut project.blocks, |b| b.id);
-    by_key(&mut project.labels, |l| l.id);
-    by_key(&mut project.sheet_symbols, |s| s.id);
-    by_key(&mut project.sheets.locals, |i| i.id);
-    if !project.sheets.uses.is_sorted_by(|a, b| a.path <= b.path) {
-        project.sheets.uses.sort_by(|a, b| a.path.cmp(&b.path));
+    macro_rules! sort {
+        (@one $p:ident; $($field:ident).+; _) => {};
+        (@one $p:ident; $($field:ident).+; {$f:path}) => { $f(&mut $p.$($field).+) };
+        (@one $p:ident; $($field:ident).+; [$key:expr]) => { by_key(&mut $p.$($field).+, $key) };
+        ($(($($field:ident).+; $section:tt; $ids:tt; $order:tt)),* $(,)?) => {
+            $(sort!(@one project; $($field).+; $order);)*
+        };
     }
-    by_key(&mut project.drawings, |d| d.id);
-    library(&mut project.library);
+    // Every collection, from its one declaration (`model::collections`).
+    crate::model::collections::collections!(sort);
 }
 
-fn library(library: &mut Library) {
-    revisions(&mut library.components);
-    revisions(&mut library.symbols);
-    revisions(&mut library.packages);
-    revisions(&mut library.footprints);
-    revisions(&mut library.bindings);
-    revisions(&mut library.quantity_kinds);
-    revisions(&mut library.fields);
-    revisions(&mut library.parts);
-    revisions(&mut library.models);
-    revisions(&mut library.package_rows);
-    by_key(&mut library.origins, |o| o.local);
-    by_key(&mut library.assets, |a| a.hash);
-    by_key(&mut library.generated, |g| g.root);
-    by_key(&mut library.reviews, |r| r.component);
+/// Sheet uses by their path.
+pub(crate) fn by_path(uses: &mut impl DerefMut<Target = Vec<SheetUse>>) {
+    if !uses.is_sorted_by(|a, b| a.path <= b.path) {
+        uses.sort_by(|a, b| a.path.cmp(&b.path));
+    }
 }
 
 /// Published revisions by lineage, then revision.
-fn revisions<T>(items: &mut impl DerefMut<Target = Vec<Published<T>>>) {
+pub(crate) fn revisions<T>(items: &mut impl DerefMut<Target = Vec<Published<T>>>) {
     by_key(items, |p| (p.id, p.revision));
 }
 
