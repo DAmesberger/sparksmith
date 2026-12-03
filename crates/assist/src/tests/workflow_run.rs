@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// The shipped datasheet workflow, as the host lists it.
 fn shipped() -> Fallible<Loaded> {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/automation/tests/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     Ok(load::load_folder(&folder, Source::Shipped)?)
 }
 

@@ -1,6 +1,6 @@
-//! The retired datasheet-to-component workflow, kept as the step runner's
-//! fixture, as an external agent runs it: the
-//! `datasheet_to_component` prompt, then only MCP verb calls, scripted here
+//! The step runner's fixture workflow (`test-step-runner`, a cut-down
+//! copy of the retired datasheet workflow) as an external agent runs it: the
+//! `test_step_runner` prompt, then only MCP verb calls, scripted here
 //! in place of a model (no network, no model). The agent's steps end at
 //! `library.review_check`; publishing stays behind the import review gate
 //! until the person has confirmed the rows.
@@ -12,16 +12,16 @@ use crate::workflow::{HostCatalog, Loaded, METHOD_FILE, load};
 use crate::{Grant, Mode};
 use serde_json::{Value, json};
 
-/// The prompt of the retired datasheet workflow.
-const DATASHEET_PART: &str = "datasheet_to_component";
+/// The prompt of the step runner's fixture workflow.
+const DATASHEET_PART: &str = "test_step_runner";
 
 /// The shipped library's workflows that can run here, and the retired
 /// datasheet workflow kept as the fixture
-/// (`crates/automation/tests/workflows`).
+/// (`crates/automation/tests/fixtures/workflows`).
 pub(super) fn shipped() -> Vec<Loaded> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut all = Vec::new();
-    for folder in ["../../library/assist/workflows", "tests/workflows"] {
+    for folder in ["../../library/assist/workflows", "tests/fixtures/workflows"] {
         all.extend(load::available(&load::list(
             Some(&root.join(folder)),
             None,
@@ -32,11 +32,11 @@ pub(super) fn shipped() -> Vec<Loaded> {
     all
 }
 
-/// The retired datasheet workflow's method, as on disk.
+/// The fixture workflow's method, as on disk.
 fn method() -> Fallible<String> {
     Ok(std::fs::read_to_string(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/automation/tests/workflows/datasheet-to-component")
+            .join("../../crates/automation/tests/fixtures/workflows/test-step-runner")
             .join(METHOD_FILE),
     )?)
 }
@@ -158,7 +158,7 @@ fn the_prompt_is_listed_and_returns_the_workflow() -> Fallible<()> {
     assert_eq!(all, ["datasheets", "part", "notes"]);
     let workflow = &workflows
         .iter()
-        .find(|w| w.workflow.id == "datasheet-to-component")
+        .find(|w| w.workflow.id == "test-step-runner")
         .ok_or("the datasheet workflow")?
         .workflow;
     assert_eq!(prompt["title"], workflow.title.as_str());
@@ -193,7 +193,6 @@ fn the_prompt_is_listed_and_returns_the_workflow() -> Fallible<()> {
         task.contains("- https://example.com/exm48-errata.pdf") && task.contains("QFN-48 only")
     );
     for step in [
-        "No guessing",
         "library.pinout_schema",
         "library.pinout_preview",
         "library.pinout_apply",
@@ -202,7 +201,7 @@ fn the_prompt_is_listed_and_returns_the_workflow() -> Fallible<()> {
         "library.draft_closure",
         "component.check_drafts",
         "library.review_check",
-        "Verification checklist",
+        "The review report",
     ] {
         assert!(workflow.contains(step), "{step}");
     }
@@ -233,7 +232,7 @@ fn the_prompt_is_listed_and_returns_the_workflow() -> Fallible<()> {
 #[test]
 fn the_method_file_and_the_prompt_are_one_source() -> Fallible<()> {
     let on_disk = method()?;
-    assert!(on_disk.starts_with("# Create a component from datasheets"));
+    assert!(on_disk.starts_with("# Test step runner"));
     let mut arguments = rmcp::model::JsonObject::new();
     arguments.insert("part".into(), json!("P"));
     arguments.insert("datasheets".into(), json!("a.pdf"));

@@ -90,8 +90,8 @@ fn script(after: Vec<ModelReply>) -> Vec<ModelReply> {
 }
 
 /// The demo project on the Component workspace at `window`, its chat on
-/// `replies`, with the retired datasheet workflow (the step runner's
-/// fixture) as its only workflow.
+/// `replies`, with the step runner's fixture workflow
+/// (`test-step-runner`) as its only workflow.
 pub(super) fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
     let mut ax = Ax::new(Workspace::Part)?;
     ax.window = window;
@@ -363,7 +363,7 @@ fn offer_reply() -> ModelReply {
             id: "offer".into(),
             name: "show".into(),
             input: json!({"name": "assist.offer", "params": {
-                "workflow": "datasheet-to-component",
+                "workflow": "test-step-runner",
                 "inputs": {"part": "EXR-22"},
                 "why": "You named the part and attached its datasheet."}}),
             malformed: None,

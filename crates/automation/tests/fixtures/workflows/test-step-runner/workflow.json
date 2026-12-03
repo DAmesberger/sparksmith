@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "id": "datasheet-to-component",
+  "id": "test-step-runner",
   "version": "1.2",
   "harness_profile": "datasheet",
   "title": "Datasheet → component",

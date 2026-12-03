@@ -25,8 +25,8 @@ pub(crate) fn shipped() -> Vec<Listed> {
     load::list(Some(&folder), None, &HostCatalog)
 }
 
-/// The shipped workflows and the retired datasheet workflow, kept as the
-/// step runner's fixture (`crates/automation/tests/workflows`), listed as
+/// The shipped workflows and the step runner's fixture workflow
+/// (`test-step-runner`) (`crates/automation/tests/fixtures/workflows`), listed as
 /// shipped: the window's tests run the step cards with it.
 pub(crate) fn with_fixture() -> Vec<Listed> {
     let mut listed = shipped();
@@ -35,11 +35,11 @@ pub(crate) fn with_fixture() -> Vec<Listed> {
     listed
 }
 
-/// The retired datasheet workflow alone, listed as shipped: a dropped PDF
+/// The step runner's fixture workflow alone, listed as shipped: a dropped PDF
 /// offers its card only.
 pub(crate) fn fixture() -> Vec<Listed> {
-    let folder =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/automation/tests/workflows");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/workflows");
     load::list(Some(&folder), None, &HostCatalog)
 }
 
@@ -266,7 +266,7 @@ fn card(chat: &mut Chat, step: &str, card: ControlCard) {
 fn started(chat: &mut Chat) {
     chat.cards.event(&WorkflowEvent::Started {
         run: "run-1".into(),
-        workflow: "datasheet-to-component".into(),
+        workflow: "test-step-runner".into(),
         version: "1.0".into(),
         digest: "sha256:0".into(),
         label: "Datasheet → component: TLV75733PDBVR".into(),
@@ -320,7 +320,7 @@ fn a_dropped_pdf_offers_the_datasheet_workflow() -> Fallible {
         else {
             return Err(format!("{:?}", chat.actions).into());
         };
-        assert_eq!(workflow, "datasheet-to-component");
+        assert_eq!(workflow, "test-step-runner");
         let copy = chat.dir.path().join("conversation").join("tlv757p.pdf");
         assert_eq!(
             Value::Object(inputs.clone()),
@@ -348,12 +348,12 @@ fn the_conversation_fills_one_card() -> Fallible {
     let pdf = chat.pdf("tlv757p.pdf")?;
     chat.cards.attach(std::slice::from_ref(&pdf));
     chat.read()?;
-    let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
+    let card = chat.cards.offer("test-step-runner", Map::new(), "")?;
     let mut part = Map::new();
     part.insert("part".into(), json!("TLV75733PDBVR"));
     let again = chat
         .cards
-        .offer("datasheet-to-component", part, "You named the part.")?;
+        .offer("test-step-runner", part, "You named the part.")?;
     assert_eq!(card, again);
     assert_eq!(chat.cards.offers(), 1);
     chat.settle();
@@ -376,7 +376,7 @@ fn a_file_read_before_is_ready_when_chosen_again() -> Fallible {
     let pdf = chat.pdf("tlv757p.pdf")?;
     chat.cards.attach(std::slice::from_ref(&pdf));
     chat.read()?;
-    let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
+    let card = chat.cards.offer("test-step-runner", Map::new(), "")?;
     // The attached file filled it already; a pick of the same file keeps it.
     chat.cards.picked(&card, "datasheets", vec![pdf]);
     chat.settle();
@@ -408,11 +408,9 @@ fn a_file_no_workflow_takes_is_named() -> Fallible {
 #[test]
 fn just_chat_declines_the_offer() -> Fallible {
     let mut chat = Chat::new(SIZES[1])?;
-    let card = chat.cards.offer(
-        "datasheet-to-component",
-        Map::new(),
-        "You asked for a part.",
-    )?;
+    let card = chat
+        .cards
+        .offer("test-step-runner", Map::new(), "You asked for a part.")?;
     chat.settle();
     assert!(chat.has("You asked for a part."));
     chat.key(egui::Key::Escape);
@@ -906,7 +904,7 @@ fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
             }
         });
     }
-    assert_eq!(chosen.as_deref(), Some("datasheet-to-component"));
+    assert_eq!(chosen.as_deref(), Some("test-step-runner"));
     assert_eq!(cards.items.len(), 1);
     Ok(())
 }
@@ -919,10 +917,10 @@ fn a_workspace_signal_offers_what_names_it() -> Fallible {
     assert!(chat.cards.workspace("pcb").is_empty());
     assert!(chat.cards.workspace("component").is_empty());
     let folder = chat.dir.path().join("workflows");
-    let ours = folder.join("datasheet-to-component");
+    let ours = folder.join("test-step-runner");
     std::fs::create_dir_all(&ours)?;
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/automation/tests/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     let text = std::fs::read_to_string(shipped.join("workflow.json"))?.replace(
         r#""offer_when": [{"attachment": "application/pdf"}]"#,
         r#""offer_when": [{"attachment": "application/pdf"}, {"workspace": "component"}]"#,

@@ -1,6 +1,6 @@
 # Datasheet assistant
 
-> **Retired, 3 December 2026.** The datasheet-to-component workflow, its `datasheet_to_component` MCP prompt and the CLI's `design-part` no longer ship: the part design plugin (`library/assist/workflows/part-design/`, [decision engine](design/decision-engine.md)) makes a part from its datasheets. The workflow is kept only as the step runner's test fixture (`crates/automation/tests/workflows/`). This page is the record of what it was.
+> **Retired, 3 December 2026.** The datasheet-to-component workflow, its `datasheet_to_component` MCP prompt and the CLI's `design-part` no longer ship: the part design plugin (`library/assist/workflows/part-design/`, [decision engine](design/decision-engine.md)) makes a part from its datasheets. The workflow is kept only as the step runner's test fixture (`crates/automation/tests/fixtures/workflows/` (as `test-step-runner`)). This page is the record of what it was.
 
 2 November 2026; model layer 5 November 2026; MCP workflow 9 November 2026. AI-assisted component design: an agent reads a part's datasheets and authors the component through the Sparksmith commands, and a person reviews and publishes it. The first part is the Espressif ESP32-S31-WROOM-3 module ([below](#first-part-esp32-s31-wroom-3)).
 

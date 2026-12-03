@@ -329,9 +329,9 @@ mod tests {
     fn a_run_of_the_persons_copy_names_it() -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempfile::tempdir()?;
         let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/automation/tests/workflows/datasheet-to-component");
+            .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
         for (root, version) in [("shipped", "1.2"), ("user", "1.3")] {
-            let to = temp.path().join(root).join("datasheet-to-component");
+            let to = temp.path().join(root).join("test-step-runner");
             std::fs::create_dir_all(&to)?;
             let manifest = std::fs::read_to_string(from.join("workflow.json"))?
                 .replace("\"1.2\"", &format!("\"{version}\""));

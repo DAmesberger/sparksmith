@@ -857,9 +857,9 @@ fn shipped_and_copy(
     version: &str,
 ) -> Fallible<std::path::PathBuf> {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/automation/tests/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     for (root, edit) in [(shipped, None), (user, Some(version))] {
-        let to = root.join("datasheet-to-component");
+        let to = root.join("test-step-runner");
         std::fs::create_dir_all(&to)?;
         for name in ["workflow.json", "method.md"] {
             let text = std::fs::read_to_string(from.join(name))?;
@@ -870,7 +870,7 @@ fn shipped_and_copy(
             std::fs::write(to.join(name), text)?;
         }
     }
-    Ok(user.join("datasheet-to-component"))
+    Ok(user.join("test-step-runner"))
 }
 
 /// Settings › AI names the person's copy of a shipped workflow either

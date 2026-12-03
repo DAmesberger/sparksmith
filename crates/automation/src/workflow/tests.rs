@@ -1,5 +1,5 @@
-//! The workflow contract: the retired datasheet workflow, kept as the step
-//! runner's fixture, passes its load check, and every rule refuses a broken file naming the field.
+//! The workflow contract: the step runner's fixture workflow
+//! (`test-step-runner`) passes its load check, and every rule refuses a broken file naming the field.
 use super::control::{Control, ControlCard};
 use super::load::{self, Catalog, HostCatalog, Source};
 use super::*;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 type Fallible = std::result::Result<(), Box<dyn std::error::Error>>;
 
-const DATASHEET: &str = "datasheet-to-component";
+const DATASHEET: &str = "test-step-runner";
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -18,9 +18,9 @@ fn shipped_folder() -> PathBuf {
     repo().join("library/assist/workflows")
 }
 
-/// The retired datasheet workflow, kept as the step runner's fixture.
+/// The step runner's fixture workflow (`test-step-runner`).
 fn fixture_folder() -> PathBuf {
-    repo().join("crates/automation/tests/workflows")
+    repo().join("crates/automation/tests/fixtures/workflows")
 }
 
 fn shipped_text() -> Result<String, std::io::Error> {
@@ -178,7 +178,7 @@ fn the_shipped_index_stays_under_one_kib() -> Fallible {
     let workflow = shipped()?;
     let index = index(&[&workflow]);
     assert!(index.len() < 1024, "{} bytes: {index}", index.len());
-    assert!(index.starts_with("datasheet-to-component v1.2: "));
+    assert!(index.starts_with("test-step-runner v1.2: "));
     Ok(())
 }
 
@@ -295,7 +295,7 @@ fn a_folder_is_refused_when_its_name_method_or_headings_do_not_fit() -> Fallible
         .err()
         .unwrap_or_default();
     assert!(
-        why.contains("the folder must be named datasheet-to-component"),
+        why.contains("the folder must be named test-step-runner"),
         "{why}"
     );
 
@@ -702,7 +702,7 @@ fn heading_anchors_follow_github() {
 }
 
 /// `offer_when` matches structured signals only: a dropped PDF offers
-/// part design (the retired datasheet workflow's fixture the same way) and
+/// part design (the step runner's fixture the same way) and
 /// fills its files input; another type, a workspace it does not name, or
 /// an issue offers nothing.
 #[test]
@@ -1022,18 +1022,24 @@ fn a_persons_copy_of_a_retired_workflow_does_not_run_and_says_why() -> Fallible 
         assert!(shipped.iter().all(|l| l.id != *id), "{id} still ships");
     }
     let temp = tempfile::tempdir()?;
-    let copy = copy_folder(temp.path(), DATASHEET, &shipped_text()?)?;
+    // The retired workflow's id on a copy of the fixture.
+    const RETIRED: &str = "datasheet-to-component";
+    let copy = copy_folder(
+        temp.path(),
+        RETIRED,
+        &shipped_text()?.replace(&format!("\"{DATASHEET}\""), &format!("\"{RETIRED}\"")),
+    )?;
     let listed = load::list(Some(&shipped_folder()), Some(temp.path()), &HostCatalog);
     let theirs = listed
         .iter()
-        .find(|l| l.id == DATASHEET)
+        .find(|l| l.id == RETIRED)
         .ok_or("the copy is listed")?;
     assert_eq!(theirs.source, Source::User);
     assert!(!theirs.available());
     assert!(
         load::available(&listed)
             .iter()
-            .all(|l| l.workflow.id != DATASHEET)
+            .all(|l| l.workflow.id != RETIRED)
     );
     let why = theirs.why_not.first().cloned().unwrap_or_default();
     assert!(
@@ -1046,7 +1052,7 @@ fn a_persons_copy_of_a_retired_workflow_does_not_run_and_says_why() -> Fallible 
     let own = copy_folder(
         temp.path(),
         "my-part",
-        &shipped_text()?.replace("\"datasheet-to-component\"", "\"my-part\""),
+        &shipped_text()?.replace("\"test-step-runner\"", "\"my-part\""),
     )?;
     let listed = load::list(Some(&shipped_folder()), Some(temp.path()), &HostCatalog);
     let mine = listed

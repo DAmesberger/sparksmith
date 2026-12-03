@@ -572,18 +572,18 @@ fn the_datasheet_prompt_serves_the_method() -> Fallible<()> {
     let mut arguments = rmcp::model::JsonObject::new();
     arguments.insert("part".into(), json!("EXM-48"));
     arguments.insert("datasheets".into(), json!("/data/exm48.pdf\n\n"));
-    let prompt = prompts::get(&workflows, "datasheet_to_component", Some(&arguments))?;
+    let prompt = prompts::get(&workflows, "test_step_runner", Some(&arguments))?;
     let text = serde_json::to_value(&prompt.messages)?.to_string();
     assert!(text.contains("Part name: EXM-48"), "{text}");
     assert!(text.contains("- /data/exm48.pdf"), "{text}");
     assert!(prompts::get(&workflows, "explain", None).is_err());
     let mut missing = rmcp::model::JsonObject::new();
     missing.insert("part".into(), json!("EXM-48"));
-    assert!(prompts::get(&workflows, "datasheet_to_component", Some(&missing)).is_err());
+    assert!(prompts::get(&workflows, "test_step_runner", Some(&missing)).is_err());
 
     let skill = &workflows
         .iter()
-        .find(|w| w.workflow.id == "datasheet-to-component")
+        .find(|w| w.workflow.id == "test-step-runner")
         .ok_or("the datasheet workflow")?
         .method;
     for tool in [

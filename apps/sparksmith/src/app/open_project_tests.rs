@@ -192,7 +192,7 @@ fn no_background_result_reaches_the_project_opened_next() -> Fallible {
                 .outbox
                 .push(crate::workflow_cards::CardAction::Start {
                     card: "card-1".into(),
-                    workflow: "datasheet-to-component".into(),
+                    workflow: "test-step-runner".into(),
                     inputs: Default::default(),
                 });
             Ok(())

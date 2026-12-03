@@ -816,7 +816,7 @@ mod tests {
     /// The shipped datasheet workflow's manifest with `edit` applied.
     fn manifest(edit: impl FnOnce(&mut Value)) -> Result<Result<Workflow, String>, std::io::Error> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../crates/automation/tests/workflows/datasheet-to-component")
+            .join("../../crates/automation/tests/fixtures/workflows/test-step-runner")
             .join(WORKFLOW_FILE);
         let mut value: Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
         if let Some(map) = value.as_object_mut() {
