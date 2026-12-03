@@ -902,19 +902,28 @@ fn a_part_made_by_a_child_is_placed_from_the_library_with_the_file_s_copper() ->
         .and_then(|d| d.answer.as_ref())
         .map(|a| a.value.clone());
     assert_eq!(made.as_deref(), Some("made"), "{}", ran.children[0]);
-    // Placed as the library's part: its instances pin the copy an origin
-    // names, and its copper is the file's.
+    // Placed as the part its child made: the import fills the run's own
+    // project, which holds that part already, so U1 is it, held once and
+    // never copied; and its copper is the file's.
     let project_now = session.engine().project();
     let u1 = project_now
         .instance_by_designator("U1")
         .ok_or_else(|| format!("U1 placed: {:?}\n{}", ran.outcome.end, ran.record))?;
+    let component = project_now
+        .library
+        .component(u1.component)
+        .ok_or("U1's component is in the library")?;
+    let held = project_now
+        .library
+        .latest_components()
+        .iter()
+        .filter(|c| c.meta.name == component.meta.name)
+        .count();
+    assert_eq!(held, 1, "the child's part, held once\n{}", ran.record);
     assert!(
-        project_now
-            .library
-            .origins
-            .iter()
-            .any(|o| o.local.id == u1.component.id),
-        "U1 pins the part its child made\n{}",
+        component.meta.name.contains("EXW-6"),
+        "U1 is the part its child made, not {}\n{}",
+        component.meta.name,
         ran.record
     );
     assert!(regulator_copper(&ran)?, "identical copper\n{}", ran.record);

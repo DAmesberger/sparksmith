@@ -1566,7 +1566,7 @@ impl Session {
         }
         if hosting.busy {
             return refuse(
-                "The window is opening, saving or asking about a file; try again once it is done.",
+                "The window is asking about a file, or opening or saving one: answer the question open in the window, then ask again.",
             );
         }
         if replaces && hosting.kept.is_none_or(|kept| !self.engine.still_at(kept)) {
@@ -1585,7 +1585,8 @@ impl Session {
     }
 
     /// Whether the open project is the one this session started, changed
-    /// in nothing but its library (and the ids its publishes took) since.
+    /// in nothing but its library, its drafts and the ids they took since:
+    /// what a run's own parts make, which a build into it keeps.
     fn started_untouched(&self) -> bool {
         let Some(started) = &self.started else {
             return false;
@@ -1594,7 +1595,7 @@ impl Session {
         let mut project = (*now.project).clone();
         project.library = started.project.library.clone();
         project.next_id = started.project.next_id;
-        project == *started.project && now.drafts == started.drafts
+        project == *started.project
     }
 
     fn host_changed(&mut self, change: FileChange) {
