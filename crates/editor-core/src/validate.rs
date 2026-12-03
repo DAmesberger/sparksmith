@@ -86,6 +86,7 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
         .chain(p.keepouts.iter().map(|k| k.id))
         .chain(p.blocks.iter().map(|b| b.id))
         .chain(p.part_dimensions.iter().map(|d| d.id))
+        .chain(p.board_texts.iter().map(|t| t.id))
         .chain(instances::variants::ids(p))
     {
         if id == 0 || id >= p.next_id || !ids.insert(id) {
