@@ -578,8 +578,9 @@ pub(crate) struct Conversation<'a> {
     /// The conversation stops once the tally reaches this many requests.
     pub(crate) max_requests: Option<u32>,
     /// Requests allowed past `max_requests`, one each time the answering
-    /// call (`assist.step_result`) was refused, so the model reads the
-    /// refusal and sends the call again corrected.
+    /// call (`assist.step_result`), or any call, was refused, so the model
+    /// reads the refusal and sends the call again corrected. Given to a
+    /// step whose only call is its answer.
     pub(crate) retry_refused_answer: u32,
 }
 
@@ -952,7 +953,10 @@ pub(crate) fn converse(
                     step,
                     images,
                 } => {
-                    answer_refused |= answering;
+                    // In a step whose only call is the answer, any refused
+                    // call (a malformed one, an entry it may not call) is
+                    // a botched answer too.
+                    answer_refused |= answering || error;
                     if !error {
                         // Something may have changed (a preview refused, the
                         // document edited, the same preview fine): only

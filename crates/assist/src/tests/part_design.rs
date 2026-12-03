@@ -2328,6 +2328,40 @@ fn values_as_printed_are_converted_and_a_range_is_its_middle() -> Fallible {
     Ok(())
 }
 
+/// The ESP32-S31 rerun's third package attempt called an entry the step
+/// does not offer (`{"assist": "step_result", …}` as the tool). That is a
+/// botched answer too: the refusal gets the one more request.
+#[test]
+fn a_call_the_step_does_not_offer_gets_one_more_request() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let wrong = chat_call(
+        "a2",
+        "assist",
+        &json!({"step": "package", "result": {"code": "SOT-23-6"}}).to_string(),
+    );
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            wrong,
+            package("a3", "SOT-23-6"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let row = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["record"] == "model" && row["prompt"] == "package")
+        .ok_or("no package row")?;
+    assert_eq!(row["usage"]["requests"], 2, "{row}");
+    assert_eq!(row["refusals"], json!([]), "{row}");
+    Ok(())
+}
+
 /// A reply that stops at the output limit while still reasoning: no call.
 fn cut_off(id: &str) -> Value {
     json!({"id": id, "object": "chat.completion", "model": "local-27b",
