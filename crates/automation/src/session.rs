@@ -2390,6 +2390,7 @@ impl Session {
         });
         let mut reply = self.apply(params.expected_revision, operation)?;
         self.sources.rescan();
+        self.sources.wrote();
         reply["written"] = json!({
             "records": written.written,
             "unchanged": written.unchanged,

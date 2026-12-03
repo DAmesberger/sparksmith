@@ -97,5 +97,48 @@ fn the_browser_and_the_assistant_session_agree_on_the_person_s_folders() -> Fall
         "{stored:?}"
     );
     assert_eq!(stored.sources.len(), 2, "theirs and the run's");
+
+    // A call publishes a part into the run's folder: the browser reads
+    // the folder again, so its entries show the part with no Rescan.
+    let entries = |ax: &Ax| -> usize {
+        ax.app
+            .sources
+            .sources()
+            .iter()
+            .filter(|v| v.setting.path.display().to_string() == made)
+            .map(|v| match &v.status {
+                crate::library_sources::Status::Ready { catalog, .. } => catalog.entries.len(),
+                _ => 0,
+            })
+            .sum()
+    };
+    assert_eq!(entries(&ax), 0, "the new folder is empty");
+    let library = created["result"]["created"]["library"].clone();
+    let component = ax
+        .app
+        .engine
+        .project()
+        .library
+        .latest_components()
+        .first()
+        .map(|c| (c.id, c.revision))
+        .ok_or("the demo has a component")?;
+    ax.app.mirror_sources();
+    let host = ax.app.files.host_file();
+    let (published, _) = ax
+        .app
+        .assistant
+        .session
+        .lend_file(&mut ax.app.engine, &host, |s| {
+            let revision = s.engine().revision();
+            s.dispatch(json!({"command": "library.publish_to_folder", "params": {
+            "expected_revision": revision,
+            "root": {"kind": "component", "id": component.0, "revision": component.1},
+            "library": library}}))
+        });
+    assert_eq!(published["ok"], true, "{published}");
+    ax.app.adopt_sources();
+    ax.app.sources.wait()?;
+    assert!(entries(&ax) > 0, "the browser shows what the run published");
     Ok(())
 }

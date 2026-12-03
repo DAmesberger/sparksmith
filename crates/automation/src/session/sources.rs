@@ -96,6 +96,9 @@ pub struct Sources {
     mirror: bool,
     /// The sources a change made in a mirror, for its owner to take.
     changed: Option<Vec<SourceSetting>>,
+    /// A call wrote to one of the folders (published into it): its owner
+    /// reads them again, as their contents changed under its view.
+    written: bool,
     /// Where the person's own library is created when they have no folder
     /// that takes writes (`<data dir>/My library`); `None`: nowhere.
     personal: Option<PathBuf>,
@@ -124,6 +127,7 @@ impl Sources {
             unavailable: None,
             mirror: false,
             changed: None,
+            written: false,
             personal: None,
         };
         sources.rescan();
@@ -170,6 +174,17 @@ impl Sources {
     /// The sources a change made in a mirror, once: its owner keeps them.
     pub fn take_changed(&mut self) -> Option<Vec<SourceSetting>> {
         self.changed.take()
+    }
+
+    /// A folder was written to (a publish into it).
+    pub(crate) fn wrote(&mut self) {
+        self.written = true;
+    }
+
+    /// Whether a folder was written to since the last asking, once: its
+    /// owner reads its folders again.
+    pub fn take_written(&mut self) -> bool {
+        std::mem::take(&mut self.written)
     }
 
     pub fn settings(&self) -> &UserSettings {

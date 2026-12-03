@@ -868,6 +868,11 @@ impl App {
             // The mirror holds these already.
             self.assistant.mirrored = Some(self.sources.generation());
         }
+        // A call published into a folder: the browser reads its folders
+        // again, so its entries show what the folder now holds.
+        if self.assistant.session.sources_mut().take_written() {
+            self.sources.rescan();
+        }
     }
 
     /// The run's held `project.new`, answered once the person's question
