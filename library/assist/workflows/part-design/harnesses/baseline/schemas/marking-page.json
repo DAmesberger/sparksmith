@@ -2,6 +2,7 @@
   "help": "The page that shows the part's marking.",
   "fields": {
     "document": {"type": "text", "help": "The datasheet's title, as its outline is headed", "optional": true},
-    "page": {"type": "integer", "help": "The page that shows the marking; 0 when none does"}
+    "page": {"type": "integer", "help": "The page that shows the marking; 0 when none does"},
+    "quote": {"type": "text", "help": "The words printed on that page that name the marking (a heading, a table title, a column), exactly as printed; empty with page 0", "optional": true}
   }
 }

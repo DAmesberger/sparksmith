@@ -3029,8 +3029,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 what if what.starts_with("mark-") => {
                     marking::modelled(&mut state, what, &answers, said)
                 }
-                "rules" => rules::modelled(&mut state, &answers, said),
-                "dev-read" => devmodes::modelled(&mut state, &answers, said),
+                "rules" => rules::modelled(&mut state, &answers, &handles, said),
+                "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
                     Some(text) => match pins::edit_params(&state, text) {
@@ -3083,6 +3083,18 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             let entry = state.open.remove(at);
             if entry.what == "mark-check" {
                 let requests = marking::answered(&mut state, &action);
+                return Ok((state, requests));
+            }
+            if entry.what == "mark-confirm" {
+                #[derive(Default, Deserialize)]
+                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                struct Chosen {
+                    #[serde(default)]
+                    value: String,
+                }
+                let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+                let requests = marking::confirmed(&mut state, &chosen.value);
+                state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
             if entry.what.starts_with("pub-") {
