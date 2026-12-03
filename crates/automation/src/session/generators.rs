@@ -379,9 +379,36 @@ impl Session {
         Ok((generate, module.bundle, made))
     }
 
+    /// `params` made ready on this session's engine (a fork, on a thread
+    /// that is not the host's): the module's answer and the part's model,
+    /// the slow part of `library.generate_part`, for
+    /// [`Session::take_prepared`] on the host's session.
+    pub fn prepare_generate(&self, params: &GeneratePartParams) -> Result<Prepared> {
+        Ok(Prepared {
+            key: prepared_key(params)?,
+            revision: self.engine.revision(),
+            generate: self.generate_request(params.clone())?,
+        })
+    }
+
+    /// Keep `prepared` for the next `library.generate_part`: a call with
+    /// the same parameters at the revision it was made at uses it instead
+    /// of running the module and building the model again. Any other call
+    /// makes its own, as before.
+    pub fn take_prepared(&mut self, prepared: Prepared) {
+        self.prepared = Some(prepared);
+    }
+
     pub(super) fn generate_part(&mut self, params: GeneratePartParams) -> Result<Value> {
         let expected_revision = params.expected_revision;
-        let generate = self.generate_request(params)?;
+        let ready = self.prepared.take().filter(|p| {
+            p.revision == self.engine.revision()
+                && prepared_key(&params).is_ok_and(|key| key == p.key)
+        });
+        let generate = match ready {
+            Some(prepared) => prepared.generate,
+            None => self.generate_request(params)?,
+        };
         let operation = Operation::Library(LibraryCommand::Generate(Box::new(generate)));
         self.ensure_generators();
         let mut reply = self.apply(expected_revision, operation)?;
@@ -818,6 +845,22 @@ fn state(
         (Some((_, shipped)), Some(own)) if shipped < own => "shipped_older",
         (Some(_), _) => "current",
     }
+}
+
+/// A `library.generate_part` made ready off the host's thread
+/// ([`Session::prepare_generate`]): its parameters' key, the revision it
+/// was made at, and the request ready to apply.
+#[derive(Clone, Debug)]
+pub struct Prepared {
+    key: String,
+    /// The engine's revision it was made at.
+    pub revision: u64,
+    generate: Generate,
+}
+
+/// The parameters of a `library.generate_part` as one text.
+fn prepared_key(params: &GeneratePartParams) -> Result<String> {
+    Ok(serde_json::to_string(params)?)
 }
 
 #[cfg(test)]

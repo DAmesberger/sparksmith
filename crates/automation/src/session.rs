@@ -1397,6 +1397,10 @@ pub struct Session {
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
+    /// A `library.generate_part` prepared off the host's thread
+    /// ([`Session::prepare_generate`]), taken by the call with the same
+    /// parameters at the same revision.
+    prepared: Option<generators::Prepared>,
 }
 
 /// A test fixture, never in the product: a session on the core's fixture
@@ -1450,6 +1454,7 @@ impl Session {
             descriptions: std::sync::OnceLock::new(),
             online: None,
             seen: rebase::Seen::default(),
+            prepared: None,
         }
     }
     /// A session without a project of its own, for a host that only lends
