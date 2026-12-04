@@ -384,7 +384,10 @@ pub fn replied(state: &mut State, what: &str, view: &str, refusal: Option<String
             ask(state, "mode-pins", Phase::Modes)
         }
         ("mode-pins", None) => {
-            let pins = crate::pins::rows_read(view);
+            let pins = match crate::pins::rows_read(view) {
+                Ok(pins) => pins,
+                Err(why) => return crate::unreadable(state, why),
+            };
             if let Some(per) = crate::pins::pins_fit(&pins) {
                 // More than the state keeps at once: fewer rows a chunk.
                 state.modes.per = per;

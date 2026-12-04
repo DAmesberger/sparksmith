@@ -1759,16 +1759,14 @@ pub fn rows_call(state: &State, id: u32, from: u32, to: u32) -> Request {
 }
 
 /// The rows `assist.pinout_rows` answered with.
-pub fn rows_read(view: &str) -> Vec<Pin> {
+pub fn rows_read(view: &str) -> Result<Vec<Pin>, String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Rows {
         #[serde(rename = "/rows", default)]
         rows: Vec<Pin>,
     }
-    codec::read::<Rows>(view.as_bytes(), limits::EVENT_BYTES)
-        .unwrap_or_default()
-        .rows
+    crate::decoded::<Rows>(view, "the pinout's rows").map(|read| read.rows)
 }
 
 /// The rows `from` to `to` (1-based, inclusive) of a table of `terminals`
