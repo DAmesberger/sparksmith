@@ -14,10 +14,24 @@ use sparksmith_generator_sdk::step::serde::de::{self, IgnoredAny, MapAccess, Vis
 use sparksmith_generator_sdk::step::serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// A length as printed, in nanometres: a number with up to six decimals
-/// and a unit (mm, µm or um, mil, in); a bare number is millimetres. None
-/// when it does not read.
+/// and a unit (mm, µm or um, mil, in); a bare number is millimetres. A
+/// nominal with its tolerance (`22±0.2`, `3.5 ± 0.15 mm`) is its nominal,
+/// in the unit printed after either. None when it does not read.
 pub fn length_nm(text: &str) -> Option<i64> {
     let text = text.trim();
+    if let Some((nominal, tolerance)) = text.split_once('±') {
+        let nominal = nominal.trim();
+        let unit_after = tolerance
+            .trim()
+            .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+            .trim();
+        // The nominal's own unit, else the one after the tolerance.
+        return if nominal.ends_with(|c: char| c.is_ascii_digit()) && !unit_after.is_empty() {
+            length_nm(&format!("{nominal} {unit_after}"))
+        } else {
+            length_nm(nominal)
+        };
+    }
     let split = text
         .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
         .unwrap_or(text.len());
@@ -404,6 +418,10 @@ mod tests {
         assert_eq!(length_nm("114 mil"), Some(2_895_600));
         assert_eq!(length_nm("0.1 in"), Some(2_540_000));
         assert_eq!(length_nm("450 µm"), Some(450_000));
+        // A nominal with its tolerance, as a module's drawing prints it.
+        assert_eq!(length_nm("22±0.2"), Some(22_000_000));
+        assert_eq!(length_nm("3.5 ± 0.15 mm"), Some(3_500_000));
+        assert_eq!(length_nm("30 mm ±0.2 mm"), Some(30_000_000));
         assert_eq!(length_nm("wide"), None);
         assert_eq!(length_nm("3 cm"), None);
     }

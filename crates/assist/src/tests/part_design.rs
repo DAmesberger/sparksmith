@@ -3316,3 +3316,274 @@ fn a_part_whose_pins_pass_the_state_bound_goes_through_every_stage() -> Fallible
     }
     Ok(())
 }
+
+/// A module's datasheet prints no package code (the ESP32-S31-WROOM-3).
+/// The model says so ("none"); the code is recorded unverified, and the
+/// part number names the module preset by its leading declared name. The
+/// drawing's values, printed with their tolerances, are read as their
+/// nominals and held to the preset: agreeing, the generator stands.
+#[test]
+fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_drawing() -> Fallible {
+    let module = |id: &str, height: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {"width": "22±0.2 mm", "length": "30±0.2 mm", "height": height},
+                "stated": {}}),
+        )
+    };
+    let decisions = |height: &str| -> Fallible<(Ran, Session)> {
+        let dir = tempfile::tempdir()?;
+        let mut session = profiled_session();
+        let ran = run(
+            datasheet(&dir, "MODULE")?,
+            "Espressif ESP32-S31-WROOM-3-N16R32V",
+            vec![
+                pages("a1", 2),
+                says("a2", "package", json!({"code": "none", "terminals": 0})),
+                module("a3", height),
+            ],
+            &mut session,
+        )?;
+        Ok((ran, session))
+    };
+    let (ran, _) = decisions("3.5±0.15 mm")?;
+    let code = ran
+        .outcome
+        .ledger
+        .get("package/code")
+        .ok_or("no code decision")?;
+    assert_eq!(code.status, Status::Unverified, "{}", ran.record);
+    assert_eq!(code.answer.as_ref().ok_or("unanswered")?.value, "none");
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        answer.value, "module/module-esp32-s31-wroom-3",
+        "{}",
+        ran.record
+    );
+    assert_eq!(generator.status, Status::Settled, "{}", answer.why);
+    assert!(
+        answer.why.contains("the drawing's values agree"),
+        "{}",
+        answer.why
+    );
+    // The generator was given the nominals.
+    assert!(
+        ran.record.contains(r#"\"height\":3500000"#)
+            && ran.record.contains(r#"\"width\":22000000"#),
+        "{}",
+        ran.record
+    );
+    // A drawing whose height differs from the preset's: the match stays
+    // unverified, naming the difference.
+    let (ran, _) = decisions("3.2 mm")?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(generator.status, Status::Unverified, "{}", answer.why);
+    assert!(
+        answer
+            .why
+            .contains("height: the drawing 3.2 mm, the preset 3.5 mm"),
+        "{}",
+        answer.why
+    );
+    Ok(())
+}
+
+/// The ESP32-S31 module's pin table prints GND as one row on dozens of
+/// pads ("1, 2, 26, 47, 48, 72~90, 92~99"). Made up at that scale: an
+/// LQFP-144 whose pins 105 to 144 are one GND row "105~144", 40 pads. The
+/// row stays one row, the engine numbers it on each pad, and the table
+/// ends at its 105th row though the package has 144 terminals: the pins
+/// are applied whole.
+#[test]
+fn a_row_printed_on_many_pads_lands_whole_and_the_table_ends_at_its_last_row() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exl144.pdf");
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=104 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    table.push_str("105~144 GND P ");
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &table,
+            &format!(
+                "PACKAGE OUTLINE LQFP-144 144 LEADS 0.5 MM PITCH BODY 20 MM BY 20 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION EXL-144PGEQ LQFP-144 TRAY {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    let ground = json!({"number": "105~144", "name": "GND", "type": "P",
+        "functions": [{"label": "GND", "direction": "power_input"}]});
+    let mut session = profiled_session();
+    let replies = vec![
+        says(
+            "a1",
+            "find-pages",
+            json!({"document": "exl144.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+        ),
+        package_shape("a2", "LQFP-144", 144, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 144, "pitch": {"value": 0.5}}}),
+        ),
+        says("unused", "pin-table", json!({})),
+        says("unused", "pin-defaults", json!({})),
+        says("unused", "device-modes", json!({})),
+        says("unused", "pin-rules", json!({})),
+        says("unused", "marking-page", json!({})),
+    ];
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        n += 1;
+        let id = format!("r{n}");
+        if let Some((from, to)) = rows_asked(body) {
+            // The table's rows: 104 IO rows, then the one GND row; none
+            // past it.
+            let rows: Vec<Value> = (from..=to)
+                .filter(|row| *row <= 105)
+                .map(|row| {
+                    if row == 105 {
+                        ground.clone()
+                    } else {
+                        exl_row(row)
+                    }
+                })
+                .collect();
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": rows, "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXL-144PGEQ",
+        replies,
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    // The count: every one of the 144 terminals numbered once.
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    let answer = table.answer.as_ref().ok_or("unanswered")?;
+    assert!(
+        answer.verified.iter().any(|v| v.by == "pin-count" && v.ok),
+        "{answer:?}"
+    );
+    Ok(())
+}
+
+/// One row whose functions alone pass what an edit carries (32 functions
+/// with long labels on FB): it is never refused for its size. The row goes
+/// in with the functions that fit, and the rest are added to it in further
+/// edits sized by the wire; the pins are applied with all of them.
+#[test]
+fn a_row_too_large_for_one_edit_goes_in_several_never_refused() -> Fallible {
+    let long = |k: usize| {
+        format!(
+            "FB_FUNCTION_{k:02}_{}",
+            "WITH_A_VERY_LONG_PRINTED_NAME_".repeat(6)
+        )
+    };
+    // 32 functions (a pin's most), each with a long label and a mux code
+    // (at most 16 bytes), whose edit passes the 8 KB an edit carries. The
+    // later stages keep each label too, so they stay within the state.
+    let functions: Vec<Value> = (0..32)
+        .map(|k| {
+            json!({
+                "label": long(k),
+                "direction": "bidirectional",
+                "mux": format!("AF{k:02}_PA6_MUXSEL"),
+            })
+        })
+        .collect();
+    let big = pins_with("p1", |rows| {
+        rows[5] = json!({"number": "6", "name": "FB", "type": "I/O", "functions": functions});
+    });
+    // Whatever rows are asked for: the chunk of six is too large, then its
+    // halves, down to FB alone.
+    let rows = big["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .and_then(|a| serde_json::from_str::<Value>(a).ok())
+        .map(|a| a["params"]["result"]["pins"].clone())
+        .ok_or("the rows")?;
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let (from, to) = rows_asked(body)?;
+        n += 1;
+        let asked: Vec<Value> = (from..=to)
+            .filter_map(|row| rows.get(row as usize - 1).cloned())
+            .collect();
+        Some(says(
+            &format!("b{n}"),
+            "pin-table",
+            json!({"pins": asked, "peripherals": []}),
+        ))
+    });
+    let ran = pins_run_as(
+        Chooser {
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I/O",
+        vec![says("unused", "pin-table", json!({}))],
+        &mut profiled_session(),
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    assert!(
+        ran.record
+            .contains(r#""params":"{\"functions\":[{\"function\""#),
+        "no edit added functions to the row\n{}",
+        ran.record
+    );
+    assert!(
+        ran.outcome
+            .ledger
+            .get(&format!("pin/6/function/{}/direction", long(31)))
+            .is_some()
+    );
+    Ok(())
+}
