@@ -10,7 +10,6 @@ A module part made from its datasheets: unreviewed drafts, nothing here is publi
 
 - `run1/`: the project a live Claude API run (`claude-opus-5-5`) produced from the same datasheets. Its pinout rows carry no source pages, so the review check (`library.review_check`) refuses its report. [docs/datasheet-assistant-run1.md](../../docs/datasheet-assistant-run1.md) compares it with the drafts above; `sparksmith review-diff run1/esp32-s31-wroom-3.sparksmith esp32-s31-wroom-3.sparksmith run1 reference` lists the differences.
 
-
 ## CAD cross-check
 
 Espressif publishes a footprint and a STEP model of the module for use in other tools. They were used like a datasheet, as a dimension source, and recorded as sources `ESPFP` and `ESPSTEP` in the review. They are not redistributed here: their licence is CC-BY-SA 4.0, and `cargo xtask clean-room` rejects EDA-format files.
