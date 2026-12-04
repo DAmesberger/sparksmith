@@ -3316,3 +3316,85 @@ fn a_part_whose_pins_pass_the_state_bound_goes_through_every_stage() -> Fallible
     }
     Ok(())
 }
+
+/// A module's datasheet prints no package code (the ESP32-S31-WROOM-3).
+/// The model says so ("none"); the code is recorded unverified, and the
+/// part number names the module preset by its leading declared name. The
+/// drawing's values, printed with their tolerances, are read as their
+/// nominals and held to the preset: agreeing, the generator stands.
+#[test]
+fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_drawing() -> Fallible {
+    let module = |id: &str, height: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {"width": "22±0.2 mm", "length": "30±0.2 mm", "height": height},
+                "stated": {}}),
+        )
+    };
+    let decisions = |height: &str| -> Fallible<(Ran, Session)> {
+        let dir = tempfile::tempdir()?;
+        let mut session = profiled_session();
+        let ran = run(
+            datasheet(&dir, "MODULE")?,
+            "Espressif ESP32-S31-WROOM-3-N16R32V",
+            vec![
+                pages("a1", 2),
+                says("a2", "package", json!({"code": "none", "terminals": 0})),
+                module("a3", height),
+            ],
+            &mut session,
+        )?;
+        Ok((ran, session))
+    };
+    let (ran, _) = decisions("3.5±0.15 mm")?;
+    let code = ran
+        .outcome
+        .ledger
+        .get("package/code")
+        .ok_or("no code decision")?;
+    assert_eq!(code.status, Status::Unverified, "{}", ran.record);
+    assert_eq!(code.answer.as_ref().ok_or("unanswered")?.value, "none");
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        answer.value, "module/module-esp32-s31-wroom-3",
+        "{}",
+        ran.record
+    );
+    assert_eq!(generator.status, Status::Settled, "{}", answer.why);
+    assert!(
+        answer.why.contains("the drawing's values agree"),
+        "{}",
+        answer.why
+    );
+    // The generator was given the nominals.
+    assert!(
+        ran.record.contains(r#"\"height\":3500000"#)
+            && ran.record.contains(r#"\"width\":22000000"#),
+        "{}",
+        ran.record
+    );
+    // A drawing whose height differs from the preset's: the match stays
+    // unverified, naming the difference.
+    let (ran, _) = decisions("3.2 mm")?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(generator.status, Status::Unverified, "{}", answer.why);
+    assert!(
+        answer
+            .why
+            .contains("height: the drawing 3.2 mm, the preset 3.5 mm"),
+        "{}",
+        answer.why
+    );
+    Ok(())
+}

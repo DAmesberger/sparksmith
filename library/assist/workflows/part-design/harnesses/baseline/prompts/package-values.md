@@ -9,7 +9,7 @@ The generator's parameters a drawing can state, with the preset's values:
 
 Give two things.
 
-In `params`: by the parameter's key, each value the drawing or the land pattern states, as the page prints it. A length is text with its unit, such as "2.90 mm" or "114 mil". A length the drawing prints as a range is its least and greatest as printed: {"min": "2.75 mm", "max": "3.05 mm"}. A whole number is a number; a choice is its key. Do no arithmetic: no unit conversion, no middles of ranges.
+In `params`: by the parameter's key, each value the drawing or the land pattern states, as the page prints it. A length is text with its unit, such as "2.90 mm" or "114 mil". A length the drawing prints as a range is its least and greatest as printed: {"min": "2.75 mm", "max": "3.05 mm"}. A length printed with its tolerance is given as printed, with the unit the drawing states: "22±0.2 mm". A whole number is a number; a choice is its key. Do no arithmetic: no unit conversion, no middles of ranges.
 
 In `stated`: what the land pattern itself states, in millimetres as printed, so the made lands can be held to it. It is exactly this shape, each field left out when the land pattern does not state it: {"count": 5, "pitch": {"value": 0.95}, "row_span": {"value": 2.6}, "pad": {"width": 0.6, "length": 1.1}, "exposed_pad": {"width": 1.7, "length": 1.7}}. `count` is the terminal lands, an exposed pad not counted; `row_span` is the centre distance of two opposite rows; `pad` is one terminal land.
 

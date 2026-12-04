@@ -116,6 +116,80 @@ pub const FROM_SCRATCH: &str = "none";
 /// The fitting generators a card shows at once; the card says how many
 /// more fit and offers the next ones. None is ever dropped.
 const CHOICES_SHOWN: usize = 12;
+/// A preset found by the part number alone, held to the drawing: each
+/// length the model read off it against the preset's own. Settled when at
+/// least one agrees and none differs; unverified, naming each difference,
+/// otherwise. None for a preset the package code chose.
+fn held_to_drawing(state: &State) -> Option<Decision> {
+    if !state.code_none || state.generator.is_empty() {
+        return None;
+    }
+    let mut agree = Vec::new();
+    let mut differ = Vec::new();
+    for (key, own) in &state.preset_lengths {
+        if let Some(lengths::Param::Whole(read)) = state.read_params.get(key) {
+            if read == own {
+                agree.push(format!("{key} {} mm", values::mm(*own)));
+            } else {
+                differ.push(format!(
+                    "{key}: the drawing {} mm, the preset {} mm",
+                    values::mm(*read),
+                    values::mm(*own)
+                ));
+            }
+        }
+    }
+    let held = !agree.is_empty() && differ.is_empty();
+    let why = if held {
+        format!(
+            "One preset's declared name leads the part number {}; the drawing's values agree with it: {}.",
+            part_number(&state.part),
+            agree.join(", ")
+        )
+    } else if differ.is_empty() {
+        format!(
+            "One preset's declared name leads the part number {}; no value read off the drawing could hold it.",
+            part_number(&state.part)
+        )
+    } else {
+        format!(
+            "One preset's declared name leads the part number {}, but the drawing differs: {}.",
+            part_number(&state.part),
+            differ.join("; ")
+        )
+    };
+    let choice = Choice {
+        generator: state.generator.clone(),
+        preset: state.preset.clone(),
+    }
+    .value();
+    Some(generator_decision(
+        state,
+        Some(answer(
+            &choice,
+            "check:library.match_generators",
+            pins::cut(why),
+            vec![verified(
+                "held-to-drawing",
+                held,
+                &pins::cut(differ.join("; ")),
+            )],
+            if held {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+        )),
+        if held {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    ))
+}
+
+/// The package code the model gives when the pages print none.
+const NO_CODE: &str = "none";
 /// The candidate that shows the next page of fitting generators.
 const MORE_CHOICES: &str = "more";
 /// The longest text of a length the model may give (`0.95mm`).
@@ -353,6 +427,13 @@ pub struct State {
     pub pitch: String,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
+    /// The pages print no package code (a module): the generator is found
+    /// by the part number.
+    #[serde(default)]
+    pub code_none: bool,
+    /// The chosen preset's own lengths, in nanometres, by key.
+    #[serde(default)]
+    pub preset_lengths: BTreeMap<String, i64>,
     /// Which page of [`CHOICES_SHOWN`] choices the card shows.
     #[serde(default)]
     pub choice_page: u32,
@@ -627,7 +708,11 @@ const DESCRIBED: [&str; 8] = [
 
 /// The generator's parameters a drawing states, listed for the values
 /// request, and which are lengths: from the view of [`DESCRIBED`].
-fn described(view: &str) -> Result<(String, Vec<String>), String> {
+/// What [`described`] reads of a generator: the parameter list for the
+/// values request, which keys are lengths, and the preset's own lengths.
+type Described = (String, Vec<String>, BTreeMap<String, i64>);
+
+fn described(view: &str) -> Result<Described, String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct View {
@@ -661,7 +746,17 @@ fn described(view: &str) -> Result<(String, Vec<String>), String> {
     };
     // The preset asked for is the one with its values.
     let preset = presets.into_iter().next().unwrap_or_default();
-    Ok(lengths::listed(&keys, &labels, &kinds, &preset))
+    let (list, lengths) = lengths::listed(&keys, &labels, &kinds, &preset);
+    // Its lengths, to hold a preset found by the part number to the
+    // drawing's values.
+    let own = lengths
+        .iter()
+        .filter_map(|key| {
+            let value = preset.get(key)?.0.parse::<i64>().ok()?;
+            Some((key.clone(), value))
+        })
+        .collect();
+    Ok((list, lengths, own))
 }
 
 /// The drawing's and the land pattern's pages, as `assist.document_text`
@@ -816,7 +911,12 @@ fn request_for(state: &State, entry: &Open) -> Request {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Known<'a> {
-                package: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                package: Option<&'a str>,
+                /// With no package code: the part number, whose leading
+                /// declared name names the preset.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                part_number: Option<&'a str>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 terminals: Option<u32>,
                 #[serde(skip_serializing_if = "Option::is_none")]
@@ -825,7 +925,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
             call(
                 "library.match_generators",
                 json(&Known {
-                    package: &state.code,
+                    package: (!state.code_none).then_some(state.code.as_str()),
+                    part_number: state.code_none.then_some(part_number(&state.part)),
                     terminals: (state.terminals > 0).then_some(state.terminals),
                     pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
                 }),
@@ -1376,10 +1477,17 @@ fn decided(
     why: String,
     confidence: Confidence,
 ) -> Vec<Request> {
+    // A preset found by the part number alone stays unverified until the
+    // drawing's values are held to it ([`held_to_drawing`]).
+    let status = if state.code_none && by.starts_with("check:") && choice != FROM_SCRATCH {
+        Status::Unverified
+    } else {
+        Status::Settled
+    };
     let settled = generator_decision(
         state,
         Some(answer(choice, by, why, Vec::new(), confidence)),
-        Status::Settled,
+        status,
     );
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
@@ -1903,6 +2011,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 terminals: 0,
                 pitch: String::new(),
                 choices: Vec::new(),
+                code_none: false,
+                preset_lengths: BTreeMap::new(),
                 choice_page: 0,
                 generator: String::new(),
                 preset: String::new(),
@@ -2430,7 +2540,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 _ => String::new(),
                             };
                             state.read_params = params;
-                            ask(&mut state, "stated", Phase::Checking)
+                            let mut requests: Vec<Request> = held_to_drawing(&state)
+                                .map(|decision| Request::Record {
+                                    decisions: vec![decision],
+                                })
+                                .into_iter()
+                                .collect();
+                            requests.extend(ask(&mut state, "stated", Phase::Checking));
+                            requests
                         }
                     }
                 }
@@ -2758,22 +2875,46 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             "The presets could not be read whole, so none is taken.".into(),
                             Confidence::Low,
                         ),
-                        (true, 0) => decided(
-                            &mut state,
-                            FROM_SCRATCH,
-                            "check:library.match_generators",
-                            "No preset carries this package's code with its terminal count and pitch.".into(),
-                            Confidence::Medium,
-                        ),
+                        (true, 0) => {
+                            let why = if state.code_none {
+                                format!(
+                                    "No preset's declared name leads the part number {}, and the pages print no package code.",
+                                    part_number(&state.part)
+                                )
+                            } else {
+                                "No preset carries this package's code with its terminal count and pitch.".into()
+                            };
+                            decided(
+                                &mut state,
+                                FROM_SCRATCH,
+                                "check:library.match_generators",
+                                why,
+                                Confidence::Medium,
+                            )
+                        }
                         (true, 1) => {
                             let choice = state.choices[0].value();
+                            let (why, confidence) = if state.code_none {
+                                (
+                                    format!(
+                                        "One preset's declared name leads the part number {}; it is held to the drawing's values next.",
+                                        part_number(&state.part)
+                                    ),
+                                    Confidence::Medium,
+                                )
+                            } else {
+                                (
+                                    "One preset carries this package's code with its terminal count and pitch."
+                                        .into(),
+                                    Confidence::High,
+                                )
+                            };
                             decided(
                                 &mut state,
                                 &choice,
                                 "check:library.match_generators",
-                                "One preset carries this package's code with its terminal count and pitch."
-                                    .into(),
-                                Confidence::High,
+                                why,
+                                confidence,
                             )
                         }
                         _ => ask(&mut state, "choose", Phase::Choosing),
@@ -2781,9 +2922,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("describe", None) => {
                     state.described = handle;
-                    let (list, lengths) = described(&view)?;
+                    let (list, lengths, own) = described(&view)?;
                     state.param_list = list;
                     state.lengths = lengths;
+                    state.preset_lengths = own;
                     ask(&mut state, "values-pages", Phase::Describing)
                 }
                 ("values-pages", refusal) => {
@@ -3120,6 +3262,51 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             limit,
                             "Give the pitch as a number with its unit, for example 0.95mm.".into(),
                         ),
+                        // No package code printed: said so, unverified (the
+                        // page cannot show an absence), and the generator is
+                        // found by the part number.
+                        Some(package) if package.code.trim().eq_ignore_ascii_case(NO_CODE) => {
+                            state.code = NO_CODE.into();
+                            state.code_none = true;
+                            state.terminals = package.terminals;
+                            state.pitch = package.pitch.trim().to_string();
+                            let mut none = decision(
+                                "package/code",
+                                KIND_CODE,
+                                format!("Which package has {}?", state.part),
+                                answer(
+                                    NO_CODE,
+                                    "model",
+                                    format!(
+                                        "Pages {} print no package code; the generator is found by the part number.",
+                                        pages_to_read(&state.pages)
+                                    ),
+                                    vec![verified(
+                                        "written-on-page",
+                                        false,
+                                        "the pages print no package code, which no page can show",
+                                    )],
+                                    Confidence::Low,
+                                ),
+                                Status::Unverified,
+                            );
+                            none.candidates = vec![Candidate {
+                                value: NO_CODE.into(),
+                                title: "No package code printed".into(),
+                                evidence: vec![Evidence {
+                                    source: Source::Document,
+                                    reference: state.pages.document.clone(),
+                                    page: state.pages.drawing,
+                                    location: "package drawing".into(),
+                                    quote: String::new(),
+                                }],
+                            }];
+                            let mut requests = vec![Request::Record {
+                                decisions: vec![none],
+                            }];
+                            requests.extend(ask(&mut state, "match", Phase::Matching));
+                            requests
+                        }
                         Some(package) if !package.code.trim().is_empty() => {
                             state.code = package.code.trim().to_string();
                             state.terminals = package.terminals;
