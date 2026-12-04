@@ -27,4 +27,4 @@ mod values;
 mod zones;
 
 pub use import::{ImportError, Imported, PadRecord, Setup, import, import_into};
-pub use report::Report;
+pub use report::{Fidelity, Report};

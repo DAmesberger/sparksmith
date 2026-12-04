@@ -497,3 +497,76 @@ fn an_image_shows_the_picture_the_runs_blob_holds() -> Fallible {
     assert_eq!(held_name.as_deref(), Some("mark.png"));
     Ok(())
 }
+
+/// A cell the plugin filled by handle (`{"$ref", "at"}`, as the KiCad
+/// import's datasheet links are) shows what the run held there once the run
+/// is read back, as every finished run is: here a link, named by its column
+/// and host. The record keeps the handle; the run's kept blobs fill it in.
+#[test]
+fn a_cell_holding_a_handle_shows_what_the_run_held_there() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let layout = r#"{"format": 1, "name": "sheets", "title": "Datasheets",
+        "parts": [{"part": "table", "id": "sheets", "at": "/rows", "key": "part", "columns": [
+            {"id": "part", "title": "Part", "kind": "text"},
+            {"id": "link", "title": "Link in the file", "kind": "link"}]}]}"#;
+    std::fs::write(
+        dir.path().join(ITEMS_FILE),
+        json!({"title": "KiCad import", "layouts": {"sheets": layout}}).to_string(),
+    )?;
+    let item = Request::Item {
+        id: 1,
+        layout: "sheets".into(),
+        data: json!({"rows": [{"part": "J1 Pads",
+            "link": {"$ref": "blob:2", "at": "/parts/0/datasheet_url"}}]})
+        .to_string(),
+        waits: Waits::No,
+        place: "chat".into(),
+    };
+    let record = serde_json::to_string(&row(1, Event::Resume, vec![item]))? + "\n";
+    std::fs::write(dir.path().join(RECORD_FILE), record)?;
+    std::fs::write(
+        dir.path().join(RUN_FILE),
+        json!({"on": {}, "run": {"blobs": {"next": 3, "held": {
+            "blob:2": {"parts": [{"datasheet_url": "https://docs.example.com/exp2.pdf"}]}}}}})
+        .to_string(),
+    )?;
+    let mut blocks = RunBlocks::default();
+    let key = blocks.add(RunBlock::from_folder(dir.path())?);
+    if let Some(block) = blocks.get_mut(key) {
+        block.folded = Some(false);
+    }
+    let ctx = egui::Context::default();
+    sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+    ctx.enable_accesskit();
+    let engine = sparksmith_core::Engine::default();
+    let input = || egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(900.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    crate::test_frame::run(&ctx, input(), |ui| blocks.show_key(ui, key, &engine));
+    let out = crate::test_frame::run(&ctx, input(), |ui| blocks.show_key(ui, key, &engine));
+    let nodes: Vec<(egui::accesskit::Role, String)> = out
+        .platform_output
+        .accesskit_update
+        .map(|u| {
+            u.nodes
+                .iter()
+                .map(|(_, n)| (n.role(), n.label().unwrap_or_default().to_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let links: Vec<&str> = nodes
+        .iter()
+        .filter(|(role, _)| *role == egui::accesskit::Role::Link)
+        .map(|(_, name)| name.as_str())
+        .collect();
+    assert_eq!(links, ["Link in the file: docs.example.com"], "{nodes:?}");
+    assert!(
+        !nodes.iter().any(|(_, name)| name.contains("$ref")),
+        "no handle is shown: {nodes:?}"
+    );
+    Ok(())
+}

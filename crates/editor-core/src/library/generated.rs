@@ -920,12 +920,25 @@ pub fn module_changed(name: &str, recorded: ContentHash, actual: ContentHash) ->
     ))
 }
 
-/// Compare what the module made now (`generated`, from the check's
-/// module and request) with the record and the stored revisions: the
-/// module's bytes must still hash to the recorded hash, the result hash
-/// must equal the recorded one, and the stored revisions must equal the
-/// expansion exactly. Each refusal names both hashes.
-pub fn compare(library: &Library, check: &Check<'_>, generated: &Generated) -> Result<()> {
+/// A generated part as stored and as its generator makes it now: the
+/// definitions the project holds for it, and what [`expansion`] builds
+/// from the generation, in the same order.
+#[derive(Clone, Debug)]
+pub struct Expansion {
+    /// The part in words, for refusals.
+    pub name: String,
+    pub stored: Vec<(DefinitionRef, Definition)>,
+    pub expected: Vec<(DefinitionRef, Definition)>,
+}
+
+/// What the module made now (`generated`, from the check's module and
+/// request) as the stored part should be, beside what is stored. Refused
+/// when the module's bytes no longer hash to the recorded hash, the result
+/// hash is not the recorded one, the model is not the generation's or the
+/// generator makes objects the recorded key map does not name. The one
+/// builder of the expected side: [`compare`] holds the stored part to it,
+/// and a host that regenerates a stale stored part writes it.
+pub fn expansion(library: &Library, check: &Check<'_>, generated: &Generated) -> Result<Expansion> {
     let part = check.part;
     let name = describe(library, part);
     let actual = check.module.data.hash();
@@ -1004,15 +1017,27 @@ pub fn compare(library: &Library, check: &Check<'_>, generated: &Generated) -> R
         );
         set_marking(&mut expected, component.marking.as_deref());
     }
-    // The pin-1 polarity is the host's reading of the generation (its
-    // pin-1 terminal and `pin1…` graphics), not the module's output: the
-    // stored one stands, so a part made before the host read it opens as
-    // it was made.
-    for ((_, wanted), (_, kept)) in expected.iter_mut().zip(stored.iter()) {
-        if let (Definition::Footprint(wanted), Definition::Footprint(kept)) = (wanted, kept) {
-            wanted.polarity.clone_from(&kept.polarity);
-        }
-    }
+    Ok(Expansion {
+        name,
+        stored,
+        expected,
+    })
+}
+
+/// Compare what the module made now (`generated`, from the check's
+/// module and request) with the record and the stored revisions: the
+/// module's bytes must still hash to the recorded hash, the result hash
+/// must equal the recorded one, and the stored revisions must equal the
+/// expansion exactly ([`expansion`]). Each refusal names both hashes.
+pub fn compare(library: &Library, check: &Check<'_>, generated: &Generated) -> Result<()> {
+    let Expansion {
+        name,
+        stored,
+        expected,
+    } = expansion(library, check, generated)?;
+    // The pin-1 polarity is compared like the rest: the expansion reads it
+    // from the generation as the host does when it makes the part, so a
+    // stale, hand-edited or wrong one is refused.
     if stored != expected {
         return Err(Error::Invalid(format!(
             "generated.expansion_changed: {name} stored in this project differs from what its generator makes from the recorded parameters: the stored part hashes to sha256 {}, the generator's expansion to sha256 {}. The project was not opened.",

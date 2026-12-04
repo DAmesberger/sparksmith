@@ -180,6 +180,9 @@ struct CaseRow {
     code: String,
     title: String,
     count: usize,
+    /// Whether what it counts was not imported (the engine or a bound
+    /// refused it): an import with any is partial.
+    refused: bool,
 }
 
 /// `library.match_generators`: what is known of a package; any may be left
@@ -366,6 +369,7 @@ fn cases(report: &sparksmith_kicad::Report) -> Vec<CaseRow> {
             code: row.code.to_owned(),
             title: row.title.to_owned(),
             count: row.count,
+            refused: row.fidelity == sparksmith_kicad::Fidelity::Refused,
         })
         .collect()
 }
@@ -731,7 +735,11 @@ impl Session {
                             .report
                             .details()
                             .iter()
-                            .find(|d| &d.footprint == first && d.path.contains("library part"))
+                            .find(|d| {
+                                &d.footprint == first
+                                    && d.placeholder
+                                        == Some(sparksmith_kicad::report::Placeholder::LibraryPartRefused)
+                            })
                             .map(|d| d.path.clone())
                     })
                     .flatten();

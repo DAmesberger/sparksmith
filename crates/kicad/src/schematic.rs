@@ -182,22 +182,34 @@ pub struct Schematic {
     pub sheets: Vec<FlatSheet>,
 }
 
+/// Largest coordinate magnitude a schematic holds: a million millimetres.
+const MAX_NM: Nm = 1_000_000_000_000;
+
+/// A decimal millimetre length as whole nanometres, read as the board's
+/// lengths are ([`crate::board::length`]): `nan`, `inf` and anything not
+/// a number are refused, naming `what`.
 fn nm(text: Option<&str>, what: &'static str) -> Result<Nm> {
-    let v: f64 = text
-        .and_then(|t| t.parse().ok())
-        .filter(|v: &f64| v.is_finite() && v.abs() < 1e6)
-        .ok_or(SchematicError::Value(what))?;
-    Ok((v * 1e6).round() as Nm)
+    let text = text.ok_or(SchematicError::Value(what))?;
+    crate::board::length(text, what)
+        .ok()
+        .filter(|v| v.abs() < MAX_NM)
+        .ok_or(SchematicError::Value(what))
 }
 
 fn point(node: &Node, first: usize, what: &'static str) -> Result<PointNm> {
     Ok([nm(node.arg(first), what)?, nm(node.arg(first + 1), what)?])
 }
 
+/// `(at x y [angle])`, read as the board's are ([`crate::board::at`]): a
+/// coordinate or angle that is no finite number (`nan`, `inf`) is
+/// refused, naming `what`, never taken as 0. A NaN angle would move every
+/// pin of the symbol to its origin and join what the file keeps apart.
 fn at(node: &Node, what: &'static str) -> Result<(PointNm, f64)> {
-    let at = node.child("at").ok_or(SchematicError::Value(what))?;
-    let angle = at.arg(2).and_then(|a| a.parse().ok()).unwrap_or(0.0);
-    Ok((point(at, 0, what)?, angle))
+    let (p, angle) = crate::board::at(node, what).map_err(|_| SchematicError::Value(what))?;
+    if p.iter().any(|v| v.abs() >= MAX_NM) {
+        return Err(SchematicError::Value(what));
+    }
+    Ok((p, angle))
 }
 
 fn property<'a>(node: &'a Node, name: &str) -> Option<&'a str> {

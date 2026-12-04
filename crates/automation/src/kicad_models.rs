@@ -155,7 +155,7 @@ impl Provider for Models<'_> {
                         reason: format!(
                             "{note}; the chosen library part could not be placed: {why}"
                         ),
-                        placeholder: None,
+                        placeholder: Some(Placeholder::LibraryPartRefused),
                     },
                 };
                 return Ok(Outcome {

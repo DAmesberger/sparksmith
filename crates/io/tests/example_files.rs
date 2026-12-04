@@ -35,8 +35,14 @@ fn an_example_opens_and_saves_byte_for_byte() -> Fallible {
     Ok(())
 }
 
-/// Rewrite stored-format fixtures without assigning the module template a
-/// manufacturing identity. The dev board is authored by its command replay.
+/// The one way to refresh the stored examples and the IO golden when they
+/// go stale (`SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-io --test
+/// example_files regenerate_stored_project_fixtures -- --ignored`): each is
+/// written again through the project writer by
+/// [`sparksmith_io::generated::regenerate`], its generated parts as their
+/// embedded generators make them now and nothing else changed, then read
+/// back with the check on. No module template is given a manufacturing
+/// identity. The dev board is authored by its command replay, not here.
 #[test]
 #[ignore = "writes the component examples and IO golden through the project writer"]
 fn regenerate_stored_project_fixtures() -> Fallible {
@@ -46,8 +52,8 @@ fn regenerate_stored_project_fixtures() -> Fallible {
     let golden =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/format/demo.sparksmith");
     for path in examples().into_iter().skip(1).chain([golden]) {
-        let file = sparksmith_io::read_project(&path)?;
-        sparksmith_io::write_project(&path, &file)?;
+        let rewritten = sparksmith_io::generated::regenerate(&path)?;
+        eprintln!("{}: {rewritten:?}", path.display());
     }
     Ok(())
 }
