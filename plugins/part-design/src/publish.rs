@@ -44,18 +44,15 @@ pub const MAKER_LAYOUT: &str = "maker";
 const MAX_MAKER: usize = 128;
 /// The model's prompt and answer schema for the maker.
 const MAKER_PROMPT: &str = "maker";
-/// How often the model is asked for the maker before the person is. A
-/// constant, not a policy: the state, which a step bounds, keeps nothing
-/// of the maker until it is asked for.
-const MAKER_ATTEMPTS: u32 = 3;
 
 /// The maker the model reads off the pages, while its page is checked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 #[serde(deny_unknown_fields)]
 pub struct MakerRead {
-    /// This attempt (of [`MAKER_ATTEMPTS`]). Empty fields are left out of
-    /// the state, which a step bounds.
+    /// The attempts the policy gives (`part.manufacturer`), and this one.
+    /// Empty fields are left out of the state, which a step bounds.
+    pub attempts: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attempt: u32,
     /// Why the last answer was refused, for the next request.
@@ -75,9 +72,11 @@ fn is_zero(n: &u32) -> bool {
 }
 
 impl MakerRead {
-    /// Not asked for yet: the state leaves it out.
-    pub fn idle(&self) -> bool {
-        *self == Self::default()
+    pub fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
     }
 }
 /// The decision kinds of this step, as the manifest declares them.
@@ -537,11 +536,12 @@ fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
 }
 
 /// The model's maker refused (`why`): asked again with the words while the
-/// attempts last ([`MAKER_ATTEMPTS`]), then the person names it on the card.
+/// policy's attempts last (`part.manufacturer`), then the person names it
+/// on the card.
 fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
     let maker = &mut state.maker;
     maker.note = crate::pins::cut(why);
-    if maker.attempt < MAKER_ATTEMPTS {
+    if maker.attempt < maker.attempts {
         maker.attempt += 1;
         return ask(state, "pub-maker-read", Phase::Manufacturer);
     }

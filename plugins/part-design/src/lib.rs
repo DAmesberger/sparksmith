@@ -764,7 +764,7 @@ pub struct State {
     pub number_best: [u32; 2],
     /// The maker the model reads off the pages, when the part's name holds
     /// none ([`publish::MakerRead`]).
-    #[serde(default, skip_serializing_if = "publish::MakerRead::idle")]
+    #[serde(default)]
     pub maker: publish::MakerRead,
 }
 
@@ -2256,7 +2256,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 table_header: Vec::new(),
                 number_search: 0,
                 number_best: [0, 0],
-                maker: publish::MakerRead::default(),
+                maker: publish::MakerRead::new(attempts(publish::KIND_MAKER)),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
