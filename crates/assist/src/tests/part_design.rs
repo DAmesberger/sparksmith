@@ -3431,6 +3431,53 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
     Ok(())
 }
 
+/// A check with nothing to check holds nothing. The drawing read gives the
+/// module's height alone and states no land value: the preset the part
+/// number names is not held without the body's width and length, and the
+/// lands are unchecked, not a match. Both stay open for the person.
+#[test]
+fn a_drawing_that_states_nothing_holds_nothing() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "MODULE")?,
+        "Espressif ESP32-S31-WROOM-3-N16R32V",
+        vec![
+            pages("a1", 2),
+            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says(
+                "a3",
+                "package-values",
+                json!({"params": {"height": "3.5±0.15 mm"}, "stated": {}}),
+            ),
+        ],
+        &mut session,
+    )?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(generator.status, Status::Unverified, "{}", answer.why);
+    assert!(
+        answer
+            .why
+            .contains("the drawing's width and length could not be read"),
+        "{}",
+        answer.why
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(values.status, Status::Unverified, "{}", ran.record);
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["lands"], "unchecked", "{result}");
+    Ok(())
+}
+
 /// The ESP32-S31 module's pin table prints GND as one row on dozens of
 /// pads ("1, 2, 26, 47, 48, 72~90, 92~99"). Made up at that scale: an
 /// LQFP-144 whose pins 105 to 144 are one GND row "105~144", 40 pads. The

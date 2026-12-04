@@ -575,3 +575,30 @@ fn a_number_that_differs_only_in_a_leading_zero_is_named_a_likely_pair() -> Fall
     );
     Ok(())
 }
+
+/// A comparison with nothing to compare never passes: the lands with no
+/// value stated, pin rows with no numbers against a package with no
+/// terminals, and copper with no lands on either side. Each is told as
+/// nothing compared, so a caller asks rather than takes it as held.
+#[test]
+fn a_comparison_with_nothing_given_does_not_pass() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let footprint = qfn(&mut session)?;
+    let held = call(
+        &mut session,
+        "library.compare_lands",
+        json!({"footprint": {"revision": footprint}, "stated": {}}),
+    );
+    assert_eq!(held["result"]["ok"], false, "{held}");
+    assert!(rows(&held)?.is_empty(), "{held}");
+    let empty = sparksmith_core::library::PackageDefinition::default();
+    let pins = numbers::compare("none", std::iter::empty(), &empty);
+    assert!(!pins.ok, "{pins:?}");
+    assert!(
+        pins.words.iter().any(|w| w.contains("nothing is compared")),
+        "{pins:?}"
+    );
+    let copper = crate::kicad_models::compare_copper(&[], &[]);
+    assert!(!copper.identical, "{:?}", copper.differences);
+    Ok(())
+}

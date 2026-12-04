@@ -139,12 +139,30 @@ fn held_to_drawing(state: &State) -> Option<Decision> {
             }
         }
     }
-    let held = !agree.is_empty() && differ.is_empty();
+    // A body is held by its outline: where the preset has a width and a
+    // length, both must be read off the drawing and agree; else at least
+    // one value.
+    let outline: Vec<&str> = ["width", "length"]
+        .into_iter()
+        .filter(|key| state.preset_lengths.contains_key(*key))
+        .collect();
+    let unread: Vec<&str> = outline
+        .iter()
+        .filter(|key| !matches!(state.read_params.get(**key), Some(lengths::Param::Whole(_))))
+        .copied()
+        .collect();
+    let held = !agree.is_empty() && differ.is_empty() && unread.is_empty();
     let why = if held {
         format!(
             "One preset's declared name leads the part number {}; the drawing's values agree with it: {}.",
             part_number(&state.part),
             agree.join(", ")
+        )
+    } else if differ.is_empty() && !unread.is_empty() {
+        format!(
+            "One preset's declared name leads the part number {}; the drawing's {} could not be read to hold it, so it is unchecked.",
+            part_number(&state.part),
+            unread.join(" and ")
         )
     } else if differ.is_empty() {
         format!(
@@ -1706,7 +1724,8 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     let (printed, on_page) = match state.on_page.as_str() {
         _ if state.values.is_empty() => (false, "no values were read off the page".into()),
         "found" => (true, String::new()),
-        "none" | "" => (true, "the answer states no length".into()),
+        // No length stated bears nothing out: unverified, not checked.
+        "none" | "" => (false, "the answer states no length".into()),
         "missing" => (false, state.not_printed.join("; ")),
         _ => (false, state.unchecked.join("; ")),
     };
@@ -3130,7 +3149,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|(_, words)| words.as_str())
                         .collect();
                     let told = differing.join("; ");
-                    if compared.ok {
+                    if compared.oks.is_empty() {
+                        // Nothing stated holds nothing: the lands are
+                        // unchecked, and the person is asked.
+                        made(
+                            &mut state,
+                            "unchecked",
+                            false,
+                            "the land pattern's page stated no value to hold the lands to",
+                        )
+                    } else if compared.ok {
                         made(&mut state, "match", true, "")
                     } else if state.ask_lands {
                         // The person sees what differs beside the land
