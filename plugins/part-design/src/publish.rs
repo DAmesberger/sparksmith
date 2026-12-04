@@ -44,29 +44,40 @@ pub const MAKER_LAYOUT: &str = "maker";
 const MAX_MAKER: usize = 128;
 /// The model's prompt and answer schema for the maker.
 const MAKER_PROMPT: &str = "maker";
+/// How often the model is asked for the maker before the person is. A
+/// constant, not a policy: the state, which a step bounds, keeps nothing
+/// of the maker until it is asked for.
+const MAKER_ATTEMPTS: u32 = 3;
 
 /// The maker the model reads off the pages, while its page is checked.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 #[serde(deny_unknown_fields)]
 pub struct MakerRead {
-    /// The attempts the policy gives (`part.manufacturer`), and this one.
-    pub attempts: u32,
+    /// This attempt (of [`MAKER_ATTEMPTS`]). Empty fields are left out of
+    /// the state, which a step bounds.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub attempt: u32,
     /// Why the last answer was refused, for the next request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
     /// The answer in hand: the maker, its page and the words printed there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub page: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub quote: String,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 impl MakerRead {
-    pub fn new(attempts: u32) -> Self {
-        Self {
-            attempts,
-            ..Self::default()
-        }
+    /// Not asked for yet: the state leaves it out.
+    pub fn idle(&self) -> bool {
+        *self == Self::default()
     }
 }
 /// The decision kinds of this step, as the manifest declares them.
@@ -526,11 +537,11 @@ fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
 }
 
 /// The model's maker refused (`why`): asked again with the words while the
-/// policy's attempts last, then the person names it on the card.
+/// attempts last ([`MAKER_ATTEMPTS`]), then the person names it on the card.
 fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
     let maker = &mut state.maker;
     maker.note = crate::pins::cut(why);
-    if maker.attempt < maker.attempts {
+    if maker.attempt < MAKER_ATTEMPTS {
         maker.attempt += 1;
         return ask(state, "pub-maker-read", Phase::Manufacturer);
     }

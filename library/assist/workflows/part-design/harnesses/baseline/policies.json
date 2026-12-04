@@ -52,12 +52,6 @@
       "unverified": "ask",
       "attempts": 3
     },
-    "part.manufacturer": {
-      "methods": [{"rule": "name-words"}, {"model": {"prompt": "maker", "schema": "maker"}}, "person"],
-      "pass": ["printed-on-page"],
-      "unverified": "ask",
-      "attempts": 3
-    },
     "marking.text": {
       "methods": [
         {"rule": "marking-heading"},

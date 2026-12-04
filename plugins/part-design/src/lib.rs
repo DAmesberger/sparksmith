@@ -635,10 +635,34 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
-    /// How many rows the chunk's answer gave: fewer than asked, and the
-    /// pin table has ended.
+    /// How many of the package's terminals the rows written so far number,
+    /// as the engine counts them after each edit: once they reach the
+    /// package's count, the pin table has ended.
     #[serde(default)]
-    pub chunk_given: u32,
+    pub numbered: u32,
+    /// The attempts on the chunk being read (from 1).
+    #[serde(default)]
+    pub chunk_attempt: u32,
+    /// The pin-table answers this table has taken, retries and rereads
+    /// together, held to [`pins::table_bound`].
+    #[serde(default)]
+    pub table_asks: u32,
+    /// Why the table was given up part way (a chunk whose attempts ran
+    /// out): the rows written stay, and this goes to the person.
+    #[serde(default)]
+    pub gave_up: String,
+    /// The last row written, as the table prints it (`SD_D3 (30)`): the
+    /// next chunk is asked for the rows that follow it. Empty at the start.
+    #[serde(default)]
+    pub after_row: String,
+    /// The last row of the chunk being read, which becomes
+    /// [`after_row`](Self::after_row) once the chunk is written.
+    #[serde(default)]
+    pub after_next: String,
+    /// Two answers for one row or one number that disagree (another
+    /// name): never taken silently, they go to the person.
+    #[serde(default)]
+    pub conflicts: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -740,7 +764,7 @@ pub struct State {
     pub number_best: [u32; 2],
     /// The maker the model reads off the pages, when the part's name holds
     /// none ([`publish::MakerRead`]).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "publish::MakerRead::idle")]
     pub maker: publish::MakerRead,
 }
 
@@ -2168,7 +2192,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_cited: 0,
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
-                chunk_given: 0,
+                numbered: 0,
+                chunk_attempt: 0,
+                table_asks: 0,
+                gave_up: String::new(),
+                after_row: String::new(),
+                after_next: String::new(),
+                conflicts: String::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -2226,7 +2256,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 table_header: Vec::new(),
                 number_search: 0,
                 number_best: [0, 0],
-                maker: publish::MakerRead::new(attempts(publish::KIND_MAKER)),
+                maker: publish::MakerRead::default(),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -2502,7 +2532,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     &pins::cut(format!("the import was refused: {}", refusal.message)),
                 ),
                 ("pin-preview", Some(refusal)) => {
-                    pins::refused(&mut state, refusal.message.clone())
+                    pins::recount(&mut state, refusal.message.clone())
                 }
                 ("pin-preview", None) => {
                     #[derive(Default, Deserialize)]
@@ -2526,7 +2556,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|f| (f.code, f.message))
                         .collect();
                     match pins::previewed(&findings) {
-                        Some(why) => pins::refused(&mut state, why),
+                        Some(why) => pins::recount(&mut state, why),
                         // The rows the rules left open go to the vote.
                         None if !state.doubt.is_empty() && state.vote_samples > 0 => {
                             ask(&mut state, "pin-vote", Phase::PinVote)
@@ -2592,6 +2622,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         state.pin_doc = edited.handle;
                     }
                     state.pin_edit.clear();
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
+                    pins::note_renamed(&mut state, &view);
                     // A row too large for one edit: its other functions next,
                     // read again from the answer.
                     if state.pin_more == 0 {
@@ -2624,6 +2658,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 ),
                 ("pin-more", None) => {
                     state.pin_edit.clear();
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
+                    pins::note_renamed(&mut state, &view);
                     state.pin_more_sent = state.pin_more_sent.saturating_add(1);
                     if state.pin_more_sent > state.pin_more {
                         pins::written(&mut state)
@@ -2631,7 +2669,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ask(&mut state, "pin-reread", Phase::PinEdit)
                     }
                 }
-                ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
+                ("pin-count", Some(refusal)) => pins::recount(&mut state, refusal.message.clone()),
                 ("pin-count", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2640,21 +2678,44 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ok: bool,
                         #[serde(rename = "/terminals", default)]
                         terminals: u32,
+                        #[serde(rename = "/missing", default)]
+                        missing: Vec<String>,
+                        #[serde(rename = "/duplicated", default)]
+                        duplicated: Vec<pins::Duplicated>,
                         #[serde(rename = "/words", default)]
                         words: Vec<String>,
                     }
                     let counted: Counted = crate::decoded(&view, "the engine's reply")?;
-                    if counted.ok {
+                    // A number two rows of other names give: a conflict.
+                    for twice in &counted.duplicated {
+                        if let Some(conflict) = pins::named_twice(twice) {
+                            pins::add_conflict(&mut state, &conflict);
+                        }
+                    }
+                    if !state.conflicts.is_empty() {
+                        // Reading again cannot settle which answer stands:
+                        // the person does.
+                        pins::conflicted(&mut state)
+                    } else if counted.ok {
                         // The package's own count, where the model gave none.
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
                         }
                         ask(&mut state, "pin-draft", Phase::PinPreview)
                     } else {
-                        pins::refused(
+                        // What is still open first, so it survives a cut note.
+                        let open = if counted.missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "Terminals with no row yet: {}. ",
+                                pins::runs(&counted.missing)
+                            )
+                        };
+                        pins::recount(
                             &mut state,
                             format!(
-                                "The rows do not number the package's terminals: {}",
+                                "{open}The rows do not number the package's terminals: {}",
                                 counted.words.join(" ")
                             ),
                         )
@@ -3533,7 +3594,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 "pub-maker-read" => publish::maker_modelled(&mut state, &answers, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
-                "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                "pins" => match pins::counted_answer(&mut state, &answers) {
                     // No rows past the first chunk: the table has ended.
                     Some(text) if pins::past_the_end(&state, text) => {
                         ask(&mut state, "pin-count", Phase::PinCount)
@@ -3564,7 +3625,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.pin_more_sent = 0;
                             state.pin_kept = kept;
                             state.pin_more = more;
-                            state.chunk_given = u32::try_from(seen.len()).unwrap_or(u32::MAX);
+                            state.after_next = pins::row_words(seen.last());
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }

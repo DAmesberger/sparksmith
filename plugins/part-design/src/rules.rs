@@ -129,7 +129,7 @@ pub struct Rule {
     /// Why it was refused (by its page or by the engine), in those words,
     /// once the model's attempts are spent or the person had accepted it:
     /// it is never written, and the rules item shows it as a finding.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub refused: String,
 }
 
@@ -192,7 +192,7 @@ pub struct Rules {
     pub pins: Vec<crate::pins::Pin>,
     /// Over the chunks so far: each refused rule with the engine's words
     /// (`label: why`), for the stage's sentence on the run's summary.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
 }
 

@@ -106,6 +106,40 @@ fn sha256(parts: &[&[u8]]) -> String {
 /// a run that goes round for ever: the event without what the host
 /// numbers afresh each time (handles, the revision, what a model request
 /// used). `None` for an event that answers no single request.
+/// `event` with every text in it in Unicode NFC. Unchanged when it already
+/// is, which is nearly always: the round trip is taken only otherwise.
+pub(crate) fn nfc_event(event: Event) -> Result<Event, String> {
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+    fn all_nfc(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(s) => is_nfc(s),
+            serde_json::Value::Array(items) => items.iter().all(all_nfc),
+            serde_json::Value::Object(map) => map.iter().all(|(k, v)| is_nfc(k) && all_nfc(v)),
+            _ => true,
+        }
+    }
+    fn to_nfc(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(s) => serde_json::Value::String(s.nfc().collect()),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(to_nfc).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k.nfc().collect(), to_nfc(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    let value = serde_json::to_value(&event).map_err(|e| e.to_string())?;
+    if all_nfc(&value) {
+        return Ok(event);
+    }
+    serde_json::from_value(to_nfc(value))
+        .map_err(|e| format!("The event could not be put in Unicode NFC: {e}"))
+}
+
 fn seen_as(event: &Event) -> Option<String> {
     let seen = match event {
         Event::Reply {
@@ -194,6 +228,10 @@ impl Run {
     /// not delivered and answers no requests. An error ends the run: the
     /// plugin broke a rule or a bound, or refused the step.
     pub fn deliver(&mut self, stepper: &dyn Stepper, event: Event) -> Result<Vec<Request>, String> {
+        // The step wire carries text in Unicode NFC only; a datasheet's
+        // page text or a model's answer may not be (an ohm sign, U+2126,
+        // for the Greek capital omega), so the event is made NFC first.
+        let event = nfc_event(event)?;
         if self.ended.is_some() || !self.awaited(&event)? {
             return Ok(Vec::new());
         }

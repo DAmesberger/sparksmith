@@ -1472,3 +1472,32 @@ fn a_row_printed_with_many_numbers_is_one_row_on_each() -> TestResult {
     assert!(bad.to_string().contains("90~72"), "{bad}");
     Ok(())
 }
+
+/// A row given again under another name is not replaced silently: the
+/// edit's reply names it, for the caller to settle; given again under
+/// its own name, it is not named.
+#[test]
+fn a_row_replaced_under_another_name_is_named() -> TestResult {
+    let mut session = Session::fixture(Engine::default());
+    let pin = |name: &str| {
+        json!({"row": "r26", "name": name, "number": {"MODULE": "26"},
+        "class": "electrical", "functions": [{"label": name}]})
+    };
+    let first = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "new": true,
+        "variants": [{"name": "MODULE", "terminal_count": 99}],
+        "pins": [pin("IO26")]}}));
+    assert_eq!(first["ok"], true, "{first}");
+    let handle = first["result"]["handle"].clone();
+    let same = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle.clone(), "pins": [pin("IO26")]}}));
+    assert!(same["result"]["renamed"].is_null(), "{same}");
+    let other = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle, "pins": [pin("GND")]}}));
+    assert_eq!(
+        other["result"]["renamed"],
+        json!(["r26: IO26, now GND"]),
+        "{other}"
+    );
+    Ok(())
+}

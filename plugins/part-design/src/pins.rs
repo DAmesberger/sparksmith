@@ -159,6 +159,87 @@ fn one() -> u32 {
     1
 }
 
+/// Where an edit's reply says how many terminals the working document's
+/// rows number (its one variant's count).
+pub const NUMBERED: &str = "/document/variants/*/numbered";
+
+/// The rows an edit's reply says it replaced under another name: each a
+/// conflict between two answers for one row, kept for the person.
+pub fn note_renamed(state: &mut State, view: &str) {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Renamed {
+        #[serde(rename = "/renamed", default)]
+        renamed: Vec<String>,
+    }
+    let Ok(read) = codec::read::<Renamed>(view.as_bytes(), limits::EVENT_BYTES) else {
+        return;
+    };
+    for row in read.renamed {
+        add_conflict(state, &format!("row {row}"));
+    }
+}
+
+/// A number the count says two or more rows give, with their names.
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Duplicated {
+    #[serde(default)]
+    number: String,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// A number given by rows of other names (pin 26 as GND and as IO26), in
+/// words; None when the rows share a name (one row given twice).
+pub fn named_twice(twice: &Duplicated) -> Option<String> {
+    let first = twice.names.first()?.trim();
+    twice
+        .names
+        .iter()
+        .any(|name| !name.trim().eq_ignore_ascii_case(first))
+        .then(|| format!("pin {} in rows {}", twice.number, twice.names.join(" and ")))
+}
+
+/// Two answers disagree on a row or a number: the rows written stay, and
+/// the person settles which stands; the table is not read again.
+pub fn conflicted(state: &mut State) -> Vec<Request> {
+    let why = cut(format!(
+        "Conflicting rows, for the person to settle: {}.",
+        state.conflicts
+    ));
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    requests.extend(finish(state, "partial", &why));
+    requests
+}
+
+/// One conflict more, the list held to the bound of a note.
+pub fn add_conflict(state: &mut State, conflict: &str) {
+    if state.conflicts.len() >= limits::NAME_BYTES {
+        return;
+    }
+    if !state.conflicts.is_empty() {
+        state.conflicts.push_str("; ");
+    }
+    state.conflicts.push_str(conflict);
+}
+
+/// The count `NUMBERED` reads off an edit's reply view, when it is there.
+pub fn numbered_of(view: &str) -> Option<u32> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Numbered {
+        #[serde(rename = "/document/variants/*/numbered", default)]
+        numbered: Vec<u64>,
+    }
+    let read: Numbered = codec::read(view.as_bytes(), limits::EVENT_BYTES).ok()?;
+    read.numbered
+        .first()
+        .map(|n| u32::try_from(*n).unwrap_or(u32::MAX))
+}
+
 /// The model's answer for one chunk.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -244,11 +325,39 @@ fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
 
 /// A row key the working document keeps (`r12`, `rA3`).
 pub(crate) fn row_key(number: &str) -> String {
-    let kept: String = number
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+    // A row is keyed by its lowest number, however its numbers are
+    // spelled ("1, 2, 26, 72~90" and "1, 2, 26, 72 ~90" are one row): a row
+    // given again replaces itself instead of adding a second. Numbers that
+    // are not all digits (A3) key by the first, as printed.
+    let firsts: Vec<&str> = number
+        .split([',', ';'])
+        .filter_map(|token| token.split(['~', '-']).next())
+        .map(str::trim)
+        .filter(|first| !first.is_empty())
         .collect();
+    let lowest = firsts
+        .iter()
+        .map(|first| first.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|all| all.into_iter().min());
+    let kept: String = match lowest {
+        Some(lowest) => lowest.to_string(),
+        None => firsts
+            .first()
+            .copied()
+            .unwrap_or(number)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect(),
+    };
     format!("r{kept}")
+}
+
+/// A row as the next chunk names it: its name and its numbers, as printed
+/// (`SD_D3 (30)`); empty for none.
+pub fn row_words(row: Option<&Seen>) -> String {
+    row.map(|row| cut(format!("{} ({})", row.name, row.number)))
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Serialize)]
@@ -995,6 +1104,14 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 id,
                 prompt: "pin-table".into(),
                 values: crate::text_map(&[
+                    (
+                        "after",
+                        if state.after_row.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", the rows that follow the row {}", state.after_row)
+                        },
+                    ),
                     ("attempt", state.attempt.to_string()),
                     ("from", from.to_string()),
                     ("note", state.note.clone()),
@@ -1123,14 +1240,22 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.pin_text.clone(),
             want: vec!["/text".into()],
         },
-        "pin-edit" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-edit" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED, "/renamed"],
+        ),
         // The answer of a row too large for one edit, read again whole.
         "pin-reread" => Request::Data {
             id,
             file: state.pin_answer.clone(),
             want: vec![String::new()],
         },
-        "pin-more" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-more" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED, "/renamed"],
+        ),
         "pin-count" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1162,7 +1287,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                     },
                     variant: &state.code,
                 }),
-                &["/ok", "/terminals", "/words"],
+                &["/duplicated", "/missing", "/ok", "/terminals", "/words"],
             )
         }
         // The made package's terminal count: an empty pinout compared with
@@ -1259,6 +1384,13 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.attempt = 1;
     state.note.clear();
     state.chunk = 0;
+    state.numbered = 0;
+    state.after_row.clear();
+    state.after_next.clear();
+    state.conflicts.clear();
+    state.chunk_attempt = 1;
+    state.table_asks = 0;
+    state.gave_up.clear();
     // The pins are held to the made package's own count; the one read off
     // the pages (none for a module, or a wrong one) is kept to say so.
     state.count_said = state.terminals;
@@ -1281,21 +1413,100 @@ pub fn count_finding(state: &State) -> Option<String> {
 /// made and the pins unread.
 pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     state.note = why.clone();
-    if state.attempt < state.attempts_pins {
+    // The chunk is asked again on its own; the rows already written stay.
+    if state.chunk_attempt < state.attempts_pins && state.table_asks < table_bound(state) {
+        state.chunk_attempt += 1;
+        return ask(state, "pins", Phase::Pins);
+    }
+    // The chunk's attempts, or the table's, are spent: what is written
+    // stays, and the count names what is still missing for the person.
+    let (from, _) = rows_span(state);
+    state.gave_up = cut(format!("rows from {from} could not be read: {why}"));
+    ask(state, "pin-count", Phase::PinCount)
+}
+
+/// Terminal designations as runs: `102-144, 150` when they are numbers,
+/// else as given, comma-separated.
+pub fn runs(designations: &[String]) -> String {
+    let numbers: Option<Vec<u32>> = designations.iter().map(|d| d.trim().parse().ok()).collect();
+    let Some(mut numbers) = numbers else {
+        return designations.join(", ");
+    };
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < numbers.len() {
+        let first = numbers[at];
+        let mut last = first;
+        while at + 1 < numbers.len() && numbers[at + 1] == last + 1 {
+            at += 1;
+            last = numbers[at];
+        }
+        out.push(if last > first {
+            format!("{first}-{last}")
+        } else {
+            first.to_string()
+        });
+        at += 1;
+    }
+    out.join(", ")
+}
+
+/// A pin-table answer, counted toward the table's bound: the first
+/// sample's text, unless it is empty.
+pub fn counted_answer<'a>(state: &mut State, answers: &'a [String]) -> Option<&'a String> {
+    state.table_asks = state.table_asks.saturating_add(1);
+    answers.first().filter(|text| !text.is_empty())
+}
+
+/// The most pin-table answers one table may take, its retries and its
+/// rereads together: a table never retries without end, chunk by chunk.
+pub fn table_bound(state: &State) -> u32 {
+    16 + state.terminals / 2
+}
+
+/// The whole table did not hold (its count, or the preview): it is read
+/// again from its first row while the attempts and the table's bound
+/// allow; else the rows written stay and the person is told what is open.
+pub fn recount(state: &mut State, why: String) -> Vec<Request> {
+    state.note = why.clone();
+    if state.gave_up.is_empty()
+        && state.attempt < state.attempts_pins
+        && state.table_asks < table_bound(state)
+    {
         state.attempt += 1;
         state.chunk = 0;
+        state.chunk_attempt = 1;
+        state.numbered = 0;
+        state.after_row.clear();
+        state.after_next.clear();
+        state.conflicts.clear();
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
         state.split.clear();
         state.said.clear();
-        ask(state, "pins", Phase::Pins)
-    } else {
-        let mut requests = vec![Request::Record {
-            decisions: vec![pins_decision(state, false, &why)],
-        }];
-        requests.extend(finish(state, "unread", &why));
-        requests
+        return ask(state, "pins", Phase::Pins);
     }
+    // What is open (the count's missing terminals) leads, then why the
+    // reading stopped.
+    let why = match (state.gave_up.is_empty(), why.split_once(". ")) {
+        (true, _) => why,
+        (false, Some((open, rest))) if open.starts_with("Terminals with no row yet") => {
+            format!("{open}. The {}. {rest}", state.gave_up)
+        }
+        (false, _) => format!("The {}. {why}", state.gave_up),
+    };
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    let pins = if state.pin_doc.is_empty() {
+        "unread"
+    } else {
+        "partial"
+    };
+    requests.extend(finish(state, pins, &why));
+    requests
 }
 
 /// An answer of no rows for a chunk after the first: the pin table has no
@@ -1310,13 +1521,19 @@ pub fn past_the_end(state: &State, answer: &str) -> bool {
 /// A chunk was written: the next chunk, filled as the last one measured,
 /// or the count once every row is in.
 pub fn written(state: &mut State) -> Vec<Request> {
-    let (from, to) = rows_span(state);
-    // Fewer rows than asked: the table has ended (a row on many pads
-    // leaves fewer rows than terminals).
-    let short = state.chunk_given < to.saturating_sub(from) + 1;
+    let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
-    if state.chunk < state.terminals && !short {
+    // The next chunk starts its own attempts, with no reason from the last.
+    state.chunk_attempt = 1;
+    state.note.clear();
+    state.after_row = core::mem::take(&mut state.after_next);
+    // The table has ended once its rows number every terminal (a row on
+    // many pads leaves fewer rows than terminals), or at the last row the
+    // count allows. A chunk with fewer rows than asked does not end it: the
+    // model leaves out pins an earlier row already numbers.
+    let counted = state.terminals > 0 && state.numbered >= state.terminals;
+    if state.chunk < state.terminals && !counted {
         ask(state, "pins", Phase::Pins)
     } else {
         ask(state, "pin-count", Phase::PinCount)
@@ -1418,6 +1635,13 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
             format!(
                 "Its {} pins are read and numbered as the package; they are not applied: {why}",
                 state.terminals
+            ),
+        )
+    } else if pins == "partial" {
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "Its pins are read in part, the rows read kept in the pinout for the person to finish: {why}"
             ),
         )
     } else {
