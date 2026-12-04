@@ -88,21 +88,11 @@ fn image_part(image: &super::Image) -> Value {
 }
 
 /// One document as a content part.
-fn document_part(title: &str, context: &str, source: &DocumentSource) -> Result<Value> {
-    Ok(match source {
-        DocumentSource::Text { text } => json!({"type": "text", "text": format!(
-            "<document title={title:?} note={context:?}>\n{text}\n</document>"
-        )}),
-        DocumentSource::Pdf { data } => json!({"type": "file", "file": {
-            "filename": title,
-            "file_data": format!("data:application/pdf;base64,{data}"),
-        }}),
-        DocumentSource::Url { .. } => {
-            return Err(Error::Unsupported(
-                "this endpoint cannot fetch a datasheet by URL; give a local file".into(),
-            ));
-        }
-    })
+fn document_part(title: &str, context: &str, source: &DocumentSource) -> Value {
+    let DocumentSource::Text { text } = source;
+    json!({"type": "text", "text": format!(
+        "<document title={title:?} note={context:?}>\n{text}\n</document>"
+    )})
 }
 
 /// A user turn's wire messages: tool results first, as the protocol needs,
@@ -138,7 +128,7 @@ fn user_messages(content: &[Part], out: &mut Vec<Value>) -> Result<()> {
                 title,
                 context,
                 source,
-            } => parts.push(document_part(title, context, source)?),
+            } => parts.push(document_part(title, context, source)),
             Part::Reasoning { .. } | Part::ToolCall { .. } | Part::Opaque { .. } => {}
         }
     }
@@ -1121,24 +1111,6 @@ mod tests {
         );
         assert_eq!(wire[5]["content"][0]["text"], "Next.");
         Ok(())
-    }
-
-    #[test]
-    fn a_url_document_says_why_it_cannot_be_sent() {
-        let messages = [Message {
-            role: Role::User,
-            content: vec![Part::Document {
-                title: "x".into(),
-                context: "c".into(),
-                source: DocumentSource::Url {
-                    url: "https://x/y.pdf".into(),
-                },
-            }],
-        }];
-        assert!(matches!(
-            wire_messages("S", &messages),
-            Err(Error::Unsupported(_))
-        ));
     }
 
     fn empty_request<'a>() -> ModelRequest<'a> {

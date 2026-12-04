@@ -55,10 +55,6 @@ pub struct Image {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DocumentSource {
-    /// The PDF itself, base64 encoded (models that read PDFs natively).
-    Pdf { data: String },
-    /// A URL the provider fetches (models that read PDFs natively).
-    Url { url: String },
     /// Text taken from the PDF on this computer.
     Text { text: String },
 }

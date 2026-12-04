@@ -203,7 +203,17 @@ fn anthropic(responses: Vec<Value>) -> Fallible<AnthropicBackend<ScriptedWire>> 
 /// The shipped default run: the default model on the Messages API with its
 /// run profile and the shipped base prompt.
 fn shipped_config() -> Fallible<RunConfig> {
-    Ok(RunConfig::shipped_default(&crate::AssistLibrary::locate()?)?)
+    let mut config = RunConfig::shipped_default(&crate::AssistLibrary::locate()?)?;
+    // The step runner's fixture names its own harness profile.
+    config.harnesses.user_folder = Some(fixture_harnesses());
+    Ok(config)
+}
+
+/// The harness profiles of the step runner's fixture (`datasheet`), not
+/// shipped.
+pub(crate) fn fixture_harnesses() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/harness")
 }
 
 /// The bodies the Messages backend posted.
@@ -364,7 +374,7 @@ fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
 }
 
 #[test]
-fn pages_are_counted_for_the_estimate() -> Fallible {
+fn pages_are_counted_by_their_page_objects() -> Fallible {
     let dir = tempfile::tempdir()?;
     let Datasheet::File(path) = datasheet(&dir)? else {
         return Err("a file".into());
@@ -374,11 +384,6 @@ fn pages_are_counted_for_the_estimate() -> Fallible {
         2,
         "two pages, not the page tree"
     );
-    let prepared = documents::prepare(
-        &[Datasheet::File(path)],
-        &shipped_config()?.profile.capabilities,
-    )?;
-    assert_eq!(prepared.tokens, 2 * TOKENS_PER_PAGE);
     Ok(())
 }
 

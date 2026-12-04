@@ -13,7 +13,7 @@ fn local(name: &str) -> EndpointSetting {
         capabilities: Some(Declared {
             tool_calling: true,
             vision: true,
-            native_pdf: false,
+            dropped_native_pdf: None,
             context_tokens: 65_536,
             output_tokens: None,
         }),
@@ -217,7 +217,7 @@ fn an_endpoint_gives_the_model_as_declared() -> Fallible {
     let p = e.model_profile()?;
     assert_eq!(p.provider, Provider::OpenAiCompatible);
     assert_eq!(p.capabilities.context_tokens, 65_536);
-    assert!(p.capabilities.vision && !p.capabilities.native_pdf);
+    assert!(p.capabilities.vision);
     if let Some(c) = &mut e.capabilities {
         c.output_tokens = Some(4_000);
     }
@@ -345,5 +345,33 @@ fn network_waits_are_the_persons_or_the_shipped_ones() -> Fallible {
     assert!(bad.check().is_err_and(|why| why.contains("index")));
     std::fs::write(&path, "not settings")?;
     assert_eq!(network(Some(dir.path()))?, shipped);
+    Ok(())
+}
+
+/// A file saved while Settings › AI had "Reads PDFs itself" still opens:
+/// the value is read and dropped, and the next save leaves it out.
+#[test]
+fn an_earlier_reads_pdfs_itself_setting_is_read_and_dropped() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = user_file(dir.path());
+    let settings = AssistSettings {
+        endpoints: vec![local("Local")],
+        ..AssistSettings::default()
+    };
+    write(&path, &settings)?;
+    let mut raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+    raw.pointer_mut("/endpoints/0/capabilities")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or("the endpoint's capabilities")?
+        .insert("native_pdf".into(), serde_json::json!(true));
+    std::fs::write(&path, serde_json::to_string_pretty(&raw)?)?;
+    let opened = read(&path)?;
+    let endpoint = opened.endpoints.first().ok_or("the endpoint")?;
+    let profile = endpoint.model_profile()?;
+    assert!(profile.capabilities.vision && profile.capabilities.tool_calling);
+    assert_eq!(profile.capabilities.context_tokens, 65_536);
+    write(&path, &opened)?;
+    let saved = std::fs::read_to_string(&path)?;
+    assert!(!saved.contains("native_pdf"), "{saved}");
     Ok(())
 }

@@ -1354,7 +1354,6 @@ fn endpoint_form(
         );
         kit::check_row(ui, "Can use tools", &mut c.tool_calling);
         kit::check_row(ui, "Reads images", &mut c.vision);
-        kit::check_row(ui, "Reads PDFs itself", &mut c.native_pdf);
         let mut own = c.output_tokens.is_some();
         if kit::check_row(ui, "Set the output limit", &mut own) {
             c.output_tokens = own.then_some(32_000.min(*OUTPUT_RANGE.end()));
