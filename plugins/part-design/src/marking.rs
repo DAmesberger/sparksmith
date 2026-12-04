@@ -535,18 +535,8 @@ pub fn on_page(text: &str, quote: &str) -> bool {
     if quote.contains(char::is_whitespace) {
         return written(text, quote);
     }
-    !quote.is_empty()
-        && text
-            .split_whitespace()
-            .map(|token| {
-                token.trim_matches(|c: char| {
-                    matches!(
-                        c,
-                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '"' | '\''
-                    )
-                })
-            })
-            .any(|token| token.eq_ignore_ascii_case(quote))
+    // The words as every page check reads them ([`crate::modes::stated`]).
+    crate::modes::stated(text, quote)
 }
 
 /// The parts the page does not print, each as the model gave it.

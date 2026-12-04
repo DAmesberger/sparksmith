@@ -549,16 +549,9 @@ fn wide_role(state: &State, peripherals: &[Peripheral]) -> Option<String> {
 /// Whether `word` is printed on the page as a word of its own (a cell of a
 /// table), whatever the case: `IN` is not found in `PIN`.
 pub fn printed(text: &str, word: &str) -> bool {
-    let word = word.trim();
-    !word.is_empty()
-        && text
-            .split_whitespace()
-            .map(|token| {
-                token.trim_matches(|c: char| {
-                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
-                })
-            })
-            .any(|token| token.eq_ignore_ascii_case(word))
+    // The words as every page check reads them ([`crate::modes::stated`]):
+    // a type "I/O" is the words I and O one after the other.
+    crate::modes::stated(text, word)
 }
 
 /// A type the table prints for no pin (a dash), which no map needs.

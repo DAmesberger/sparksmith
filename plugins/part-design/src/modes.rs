@@ -724,13 +724,21 @@ fn judge(
     }
 }
 
-/// The words of `text`, lower case, without the punctuation that bounds
-/// a table cell (as the pins' page check reads a page).
+/// The words of `text`, lower case: split at white space and at "/" (two
+/// names printed "IO54/MTDO" are two words; a type "I/O" is the words I
+/// and O, found as such), each without the punctuation that bounds a table
+/// cell or a quoted name. Every word check of the pages reads them so
+/// ([`stated`]).
 fn words(text: &str) -> Vec<String> {
-    text.split_whitespace()
+    text.split(|c: char| c.is_whitespace() || c == '/')
         .map(|token| {
             token
-                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '"' | '\''
+                    )
+                })
                 .to_ascii_lowercase()
         })
         .filter(|token| !token.is_empty())
@@ -1216,6 +1224,29 @@ mod tests {
         assert!(!stated(page, ""));
         assert!(same("Weak Pull-Up", "weak pull-up"));
         assert!(!same("pull-up", "weak pull-up"));
+    }
+
+    /// Names a page prints joined by "/" are words of their own, and so is
+    /// a name in a list or in brackets; still whole words only, never part
+    /// of one. A type printed "I/O" is still found as "I/O".
+    #[test]
+    fn names_joined_by_a_slash_are_words_of_their_own() {
+        let page =
+            "IO54/MTDO 64 I/O/T. JTAG pins refer to MTDI, MTCK, MTMS, and MTDO. GPIO36 (VDD_SPI)";
+        for name in [
+            "IO54", "MTDO", "MTDI", "MTMS", "VDD_SPI", "GPIO36", "I/O", "I/O/T",
+        ] {
+            assert!(stated(page, name), "{name}");
+        }
+        assert!(stated(page, "IO54/MTDO"));
+        for part in ["IO5", "MTD", "GPIO3", "IO"] {
+            assert!(!stated(page, part), "{part} is part of a word");
+        }
+        // The pins' and the marking's checks read words the same way.
+        assert!(crate::pins::printed(page, "MTDO"));
+        assert!(crate::pins::printed(page, "I/O"));
+        assert!(!crate::pins::printed(page, "IO5"));
+        assert!(crate::marking::on_page(page, "IO54"));
     }
 
     /// The reading judged against `page` (page 1) and the reset phrases.
