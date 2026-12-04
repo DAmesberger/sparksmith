@@ -126,6 +126,11 @@ pub struct Rule {
     /// empty for a rule the model read here.
     #[serde(default)]
     pub mode: String,
+    /// Why it was refused (by its page or by the engine), in those words,
+    /// once the model's attempts are spent or the person had accepted it:
+    /// it is never written, and the rules item shows it as a finding.
+    #[serde(default)]
+    pub refused: String,
 }
 
 impl Rule {
@@ -185,6 +190,10 @@ pub struct Rules {
     /// The pins of the chunk in hand, as the working pinout gives them.
     #[serde(default)]
     pub pins: Vec<crate::pins::Pin>,
+    /// Over the chunks so far: each refused rule with the engine's words
+    /// (`label: why`), for the stage's sentence on the run's summary.
+    #[serde(default)]
+    pub refused: Vec<String>,
 }
 
 impl Rules {
@@ -207,6 +216,7 @@ pub fn start(state: &mut State) -> Vec<Request> {
     rules.next_per = rules.per;
     rules.applied = 0;
     rules.left = 0;
+    rules.refused.clear();
     if state.pins != "applied" || state.pin_doc.is_empty() {
         return finish(state, "not reached", "the pins were not applied.");
     }
@@ -546,13 +556,49 @@ fn cited_pages(rules: &[Rule]) -> String {
 }
 
 /// The rules to write: sourced ones until the person decides, then the
-/// ones the person accepted.
+/// ones the person accepted; never one that was refused.
 fn written_rules(rules: &Rules) -> impl Iterator<Item = &Rule> {
     let by_person = rules.by_person;
     rules
         .rules
         .iter()
+        .filter(|r| r.refused.is_empty())
         .filter(move |r| if by_person { r.accepted } else { r.sourced() })
+}
+
+/// Whether `why` names the rule `label` as a word of its own (so
+/// `exclusion_IO3_IO6` is not found in `exclusion_IO3_IO6_2`).
+fn names_rule(why: &str, label: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    why.match_indices(label).any(|(at, _)| {
+        let before = why.get(..at).and_then(|s| s.chars().next_back());
+        let after = why.get(at + label.len()..).and_then(|s| s.chars().next());
+        !before.is_some_and(part) && !after.is_some_and(part)
+    })
+}
+
+/// The rules refused in `why` (by their page or the engine): those it names, or every rule
+/// in hand when it names none. Each keeps the words and is written no
+/// more. How many were marked.
+fn mark_refused(rules: &mut Rules, why: &str) -> usize {
+    let in_hand: Vec<String> = written_rules(rules).map(|r| r.label.clone()).collect();
+    let named: Vec<String> = in_hand
+        .iter()
+        .filter(|label| names_rule(why, label))
+        .cloned()
+        .collect();
+    let marked = if named.is_empty() { in_hand } else { named };
+    let words = crate::pins::cut(why.trim().to_string());
+    for rule in rules.rules.iter_mut().filter(|r| marked.contains(&r.label)) {
+        rule.refused = words.clone();
+        rule.accepted = false;
+    }
+    for label in &marked {
+        rules
+            .refused
+            .push(crate::pins::cut(format!("{label}: {words}")));
+    }
+    marked.len()
 }
 
 /// The selections that set `rule` off: its trigger on its pin, or the
@@ -1194,10 +1240,15 @@ pub fn replied(
             if !wrong.is_empty() {
                 return refused(state, wrong.join(" "));
             }
-            // Rules without a source wait for the person.
+            // Rules without a source wait for the person; so does a chunk
+            // with a refused rule, which the item names.
             if !state.rules.by_person
                 && state.rules.ask
-                && state.rules.rules.iter().any(|r| !r.sourced())
+                && state
+                    .rules
+                    .rules
+                    .iter()
+                    .any(|r| !r.sourced() || !r.refused.is_empty())
             {
                 return to_person(state);
             }
@@ -1210,10 +1261,11 @@ pub fn replied(
             state.rules.written.clear();
             advance(state)
         }
-        ("rule-apply", Some(refusal)) => chunk_done(
+        // Refused at the last step: the rules it names are findings, and
+        // the person sees them (an accepted rule never vanishes unsaid).
+        ("rule-apply", Some(refusal)) => refused(
             state,
-            "refused",
-            &format!("the rules were not applied: {}", refusal.message),
+            format!("the rules were not applied: {}", refusal.message),
         ),
         _ => Vec::new(),
     }
@@ -1276,18 +1328,22 @@ fn refused(state: &mut State, why: String) -> Vec<Request> {
         requests.extend(chunk_done(state, "refused", &why));
         return requests;
     }
-    if rules.by_person {
-        return chunk_done(
-            state,
-            "refused",
-            &format!("the person's rules were refused: {why}"),
-        );
-    }
-    if rules.attempt < rules.attempts {
+    // The model reads the engine's words (which name a terminal's real
+    // functions) while its attempts last.
+    if !rules.by_person && rules.attempt < rules.attempts {
         rules.attempt += 1;
         return crate::ask(state, "rules", Phase::Rules);
     }
-    if rules.ask && !rules.rules.is_empty() {
+    // Out of attempts, or the person's rules: what was refused is
+    // never offered or written; it stays a finding, named. The rest is
+    // checked again without it, and the person sees both. The model is
+    // asked no more for this chunk, so the findings stand.
+    rules.by_person = false;
+    rules.attempt = rules.attempts;
+    if mark_refused(rules, &why) > 0 && written_rules(&state.rules).next().is_some() {
+        return crate::ask(state, "rule-edit", Phase::Rules);
+    }
+    if state.rules.ask && !state.rules.rules.is_empty() {
         return to_person(state);
     }
     let mut requests = crate::pins::records(decisions(state));
@@ -1340,12 +1396,17 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     }
     let answer: Answered = decode!(state, values, "the person's answer");
     // A sourced rule stands unless removed; one without a source only
-    // when accepted.
+    // when accepted; one refused never.
     for rule in &mut state.rules.rules {
-        rule.accepted = rule.sourced();
+        rule.accepted = rule.sourced() && rule.refused.is_empty();
     }
     for cell in &answer.cells {
-        let Some(at) = state.rules.rules.iter().position(|r| r.label == cell.row) else {
+        let Some(at) = state
+            .rules
+            .rules
+            .iter()
+            .position(|r| r.label == cell.row && r.refused.is_empty())
+        else {
             continue;
         };
         let template = state
@@ -1409,6 +1470,22 @@ fn check_data(state: &State) -> String {
     }
     let rules = &state.rules;
     let first = rules.rules.iter().find(|r| r.sourced());
+    // The refused rules, named first: they are not offered.
+    let refused: Vec<&str> = rules
+        .rules
+        .iter()
+        .filter(|r| !r.refused.is_empty())
+        .map(|r| r.label.as_str())
+        .collect();
+    let summary = if refused.is_empty() {
+        rules.note.clone()
+    } else {
+        crate::pins::cut(format!(
+            "Not written, refused: {}. {}",
+            refused.join(", "),
+            rules.note
+        ))
+    };
     json(&Check {
         rows: rules
             .rules
@@ -1421,14 +1498,24 @@ fn check_data(state: &State) -> String {
                 } else {
                     "person, no source".into()
                 },
-                cases: if r.negative.is_empty() {
+                cases: if !r.refused.is_empty() {
+                    format!("refused: {}", r.refused)
+                } else if r.negative.is_empty() {
                     String::new()
                 } else {
                     format!("nothing selected: {}; used: {}", r.negative, r.positive)
                 },
                 message: &r.row.message,
-                choice: if r.sourced() { ACCEPT } else { "" },
-                state: if r.sourced() && cases_wrong(state, r).is_none() {
+                choice: if !r.refused.is_empty() {
+                    ""
+                } else if r.sourced() || r.accepted {
+                    ACCEPT
+                } else {
+                    ""
+                },
+                state: if !r.refused.is_empty() {
+                    "refused"
+                } else if r.sourced() && cases_wrong(state, r).is_none() {
                     "ok"
                 } else {
                     "check"
@@ -1442,7 +1529,7 @@ fn check_data(state: &State) -> String {
             location: "Pin restrictions".into(),
             quote: first.map_or(String::new(), |r| r.row.quote.clone()),
         },
-        summary: &rules.note,
+        summary: &summary,
         title: "The pin rules",
     })
 }
@@ -1468,6 +1555,9 @@ fn decisions(state: &State) -> Vec<Decision> {
             if !rule.negative.is_empty() {
                 checks.push(verified("cases", cases_wrong(state, rule).is_none(), ""));
             }
+            if !rule.refused.is_empty() {
+                checks.push(verified("engine", false, &rule.refused));
+            }
             decision(
                 &format!("rules/{}", rule.label),
                 KIND_RULE,
@@ -1479,7 +1569,9 @@ fn decisions(state: &State) -> Vec<Decision> {
                         "none".into()
                     },
                     by,
-                    if !rule.mode.is_empty() {
+                    if !rule.refused.is_empty() {
+                        crate::pins::cut(format!("Refused, not written: {}", rule.refused))
+                    } else if !rule.mode.is_empty() {
                         crate::pins::cut(format!(
                             "From {}, page {}: {}",
                             rule.mode, rule.row.page, rule.row.quote
@@ -1512,18 +1604,35 @@ fn finish(state: &mut State, status: &str, why: &str) -> Vec<Request> {
     state.rules.status = status.into();
     state.rules.why = crate::pins::cut(why.to_string());
     let count = state.rules.applied;
-    let (stage, reason) = match status {
-        "applied" => (crate::STATUS_DONE, format!("{count} rule(s) applied.")),
-        "none" => (
-            crate::STATUS_DONE,
-            "The datasheet states no restriction on the pins.".to_string(),
-        ),
-        "not reached" => (crate::STATUS_NOT_REACHED, why.to_string()),
-        _ if count > 0 => (
+    // A refused rule, accepted or not, is named on the summary.
+    let refused = (!state.rules.refused.is_empty()).then(|| {
+        crate::pins::cut(format!(
+            "Refused, not written: {}.",
+            state.rules.refused.join("; ")
+        ))
+    });
+    let (stage, reason) = match (status, &refused) {
+        (_, Some(refused)) if status != "not reached" => (
             crate::STATUS_OPEN,
-            format!("{count} rule(s) applied; not written: {why}"),
+            if count > 0 {
+                format!("{count} rule(s) applied. {refused}")
+            } else {
+                refused.clone()
+            },
         ),
-        _ => (crate::STATUS_OPEN, format!("Not written: {why}")),
+        _ => match status {
+            "applied" => (crate::STATUS_DONE, format!("{count} rule(s) applied.")),
+            "none" => (
+                crate::STATUS_DONE,
+                "The datasheet states no restriction on the pins.".to_string(),
+            ),
+            "not reached" => (crate::STATUS_NOT_REACHED, why.to_string()),
+            _ if count > 0 => (
+                crate::STATUS_OPEN,
+                format!("{count} rule(s) applied; not written: {why}"),
+            ),
+            _ => (crate::STATUS_OPEN, format!("Not written: {why}")),
+        },
     };
     crate::report(state, Stage::Rules.name(), stage, &reason);
     state.open.clear();

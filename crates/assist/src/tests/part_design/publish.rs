@@ -708,3 +708,95 @@ fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallib
     assert!(again.sent.is_empty() && again.pins_sent.is_empty());
     Ok(())
 }
+
+/// A part named by its number alone (as in the second M2 demo,
+/// "TLV75733PDBVR"): the title page names its maker in its copyright
+/// line, and that is the manufacturer's candidate, citing the page. The
+/// run publishes; it never ends unpublished for want of a maker.
+#[test]
+fn a_maker_the_datasheet_names_is_found_there_and_cited() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let sheet = datasheet_with(
+        &dir,
+        "SOT-23-6",
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I \
+         COPYRIGHT 2026 EXEMPLAR DEVICES INCORPORATED",
+    )?;
+    let ran = made(sheet, "EXR-6DBVR", Chooser::default(), &mut session)?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let maker = ran
+        .outcome
+        .ledger
+        .get("part/manufacturer")
+        .ok_or("no manufacturer decision")?;
+    let first = maker.candidates.first().ok_or("no candidate")?;
+    assert_eq!(first.value, "EXEMPLAR DEVICES", "{maker:?}");
+    assert_eq!(first.evidence[0].page, 1, "{maker:?}");
+    assert!(
+        first.evidence[0]
+            .quote
+            .contains("EXEMPLAR DEVICES INCORPORATED"),
+        "{maker:?}"
+    );
+    assert_eq!(
+        answered(&ran, "part/manufacturer").map(|(value, by, _)| (value, by)),
+        Some(("EXEMPLAR DEVICES".into(), "person".into()))
+    );
+    assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
+    Ok(())
+}
+
+/// Neither the name nor the pages name a maker: the person is asked on
+/// the maker card, and the part is published with the manufacturer they
+/// name. Keeping the drafts there ends the run unpublished, as chosen.
+#[test]
+fn no_maker_on_the_name_or_the_pages_asks_the_person() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"fields": {"manufacturer": "Exemplar"}})],
+        ..Chooser::default()
+    };
+    let ran = made(
+        datasheet(&dir, "SOT-23-6")?,
+        "EXR-6DBVR",
+        person,
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let (layout, shown) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "maker")
+        .ok_or("the maker card was not shown")?;
+    assert_eq!(layout, "maker");
+    assert_eq!(shown["title"], "Who makes EXR-6DBVR?", "{shown}");
+    assert_eq!(
+        answered(&ran, "part/manufacturer").map(|(value, by, _)| (value, by)),
+        Some(("Exemplar".into(), "person".into()))
+    );
+    assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
+
+    // Kept as drafts on the card: unpublished, as the person chose.
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["leave"],
+        ..Chooser::default()
+    };
+    let ran = made(
+        datasheet(&dir, "SOT-23-6")?,
+        "EXR-6DBVR",
+        person,
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{card}\n{}", ran.record);
+    assert!(found(&mut session, "EXR-6DBVR").is_empty());
+    Ok(())
+}

@@ -420,3 +420,124 @@ fn modes_and_rules_past_one_answer_are_read_in_chunks_of_rows() -> Fallible {
     }
     Ok(())
 }
+
+/// The pin table of the second M2 demo's mistake, made up: the page
+/// prints a function by another name ("TX") than the pinout gives
+/// it (`U0TXD`).
+const NAMED_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 IO3 I/O U0TXD 4 NC - 5 OUT O 6 IO6 I/O U0RXD \
+     PIN NOTES U0TXD (TX) ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER.";
+
+/// The exclusion with `tx` for IO3's function, quoting the page.
+fn named_exclusion(tx: &str) -> Value {
+    json!({"template": "exclusion", "pins": ["IO3", "IO6"], "functions": [tx, "U0RXD"],
+           "message": "U0TXD and U0RXD cannot be used together.",
+           "quote": "U0TXD (TX) ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", "page": 1})
+}
+
+/// A stage's (status, reason) in the run's result.
+fn stage_of(ran: &Ran, name: &str) -> Fallible<(String, String)> {
+    let (_, result) = result(&ran.outcome)?;
+    let found = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == name)
+        .ok_or(format!("no {name} stage in {result}"))?;
+    Ok((
+        found["status"].as_str().unwrap_or_default().to_owned(),
+        found["reason"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// A rule naming a function the pinout does not have goes back with the
+/// engine's refusal, which names the terminal's real functions; the model
+/// names the right one, and the rule is written.
+#[test]
+fn a_rule_naming_a_wrong_function_is_asked_again_with_the_real_names() -> Fallible {
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        Chooser::default(),
+        NAMED_TABLE,
+        vec![
+            io_pins("p1"),
+            rules("r1", json!([named_exclusion("TX")])),
+            rules("r2", json!([named_exclusion("U0TXD")])),
+        ],
+        &mut session,
+    )?;
+    let sent = rules_sent(&ran);
+    assert_eq!(sent.len(), 2, "{}", ran.record);
+    assert!(
+        sent[1].contains("has no function ‘TX’. Its functions: ‘IO3’, ‘U0TXD’."),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    let (status, reason) = stage_of(&ran, "rules")?;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("done", "1 rule(s) applied.")
+    );
+    Ok(())
+}
+
+/// A rule the engine refuses on every attempt is never offered as one to
+/// write: the rules item shows it as a finding, named with the engine's
+/// words, and accepting it writes nothing. The stage's sentence on the
+/// summary names it.
+#[test]
+fn a_rule_that_stays_wrong_is_a_finding_on_the_card_and_the_summary() -> Fallible {
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"row": "exclusion_IO3_IO6", "column": "choice", "value": "accept"}]})],
+        ..Chooser::default()
+    };
+    let wrong = || json!([named_exclusion("TX")]);
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        NAMED_TABLE,
+        vec![
+            io_pins("p1"),
+            rules("r1", wrong()),
+            rules("r2", wrong()),
+            rules("r3", wrong()),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(rules_sent(&ran).len(), 3, "{}", ran.record);
+    let shown = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "rules")
+        .ok_or("the rules item was not shown")?;
+    let row = &shown.1["rows"][0];
+    assert_eq!(row["rule"], "exclusion_IO3_IO6", "{}", shown.1);
+    assert_eq!(row["state"], "refused", "{}", shown.1);
+    assert_eq!(row["choice"], "", "not offered to write: {}", shown.1);
+    assert!(
+        row["cases"]
+            .as_str()
+            .is_some_and(|c| c.contains("has no function ‘TX’")),
+        "{}",
+        shown.1
+    );
+    assert!(
+        shown.1["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Not written, refused: exclusion_IO3_IO6")),
+        "{}",
+        shown.1
+    );
+    assert!(written_rules(&session).is_empty(), "{}", ran.record);
+    let (status, reason) = stage_of(&ran, "rules")?;
+    assert_eq!(status, "open", "{reason}");
+    assert!(
+        reason.contains("Refused, not written: exclusion_IO3_IO6")
+            && reason.contains("has no function ‘TX’"),
+        "{reason}"
+    );
+    Ok(())
+}

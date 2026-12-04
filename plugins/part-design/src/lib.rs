@@ -3613,6 +3613,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }
+            if entry.what == "pub-maker-name" {
+                let requests = publish::named(&mut state, &action, &values);
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
             if entry.what.starts_with("pub-") {
                 let requests = publish::answered(&mut state, &entry.what, &values);
                 state.open.sort_by_key(|o| o.id);

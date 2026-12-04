@@ -5,9 +5,13 @@
 //! 1. **The part number and the manufacturer**, decisions with evidence
 //!    like every other value: the runs of words of the part's name that the
 //!    ordering table (else the title page) prints are the part number's
-//!    candidates; the runs of the rest that the pages print are the
+//!    candidates; the runs of the rest that the pages print, and the maker
+//!    the pages name (a copyright line, or a name before its company form,
+//!    "Texas Instruments Incorporated"), each citing its page, are the
 //!    manufacturer's. A name is never split by guess: the person confirms
-//!    each on the decision card, the printed ones offered first.
+//!    each on the decision card, the printed ones offered first. When
+//!    neither the name nor the pages give a maker, the person names it on
+//!    a card ([`MAKER_LAYOUT`]); the run never ends unpublished unasked.
 //! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
 //!    the made component, with the confirmed part number.
 //! 3. **Checks**: `component.check` of the Part's draft, which is
@@ -27,8 +31,30 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status,
+    Candidate, Confidence, Decision, Evidence, Outcome, PLACE_CHAT, Refusal, Request, Source,
+    Status, Waits,
 };
+
+/// The card that asks the person who makes the part
+/// (`data/items/maker.json`), when neither its name nor its pages say.
+pub const MAKER_LAYOUT: &str = "maker";
+/// The longest manufacturer name the person may give.
+const MAX_MAKER: usize = 128;
+/// The words a company's name ends with, as a page prints them: the maker
+/// is the words before one. Matched without case or end punctuation.
+const COMPANY_FORMS: &[&str] = &[
+    "incorporated",
+    "inc",
+    "corporation",
+    "corp",
+    "ltd",
+    "limited",
+    "gmbh",
+    "llc",
+    "plc",
+    "ag",
+    "co",
+];
 
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
@@ -330,7 +356,8 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
 }
 
 /// The manufacturer's decision: each run of the rest of the name that the
-/// pages read print; the rest as typed when they print none of it.
+/// pages read print; then the maker the pages name ([`makers_printed`]);
+/// the rest as typed when they print none of it.
 fn maker_decision(state: &State, text: &str) -> Decision {
     let rest = rest_of(&state.part, &state.mpn);
     let pages = pages_of(text);
@@ -343,6 +370,20 @@ fn maker_decision(state: &State, text: &str) -> Decision {
             value: run,
         })
         .collect();
+    for (maker, page, quote) in makers_printed(text) {
+        if candidates.len() >= MAX_CANDIDATES
+            || candidates
+                .iter()
+                .any(|c| c.value.to_lowercase() == maker.to_lowercase())
+        {
+            continue;
+        }
+        candidates.push(Candidate {
+            title: crate::pins::cut(format!("{maker}, as page {page} names its maker")),
+            evidence: vec![on_page(state, page, "the maker's name", &quote)],
+            value: maker,
+        });
+    }
     let typed = rest.join(" ");
     if !typed.is_empty() && !candidates.iter().any(|c| c.value == typed) {
         candidates.push(Candidate {
@@ -367,6 +408,115 @@ fn maker_decision(state: &State, text: &str) -> Decision {
     }
 }
 
+/// The makers the pages of `text` name, most named first: the words after
+/// a copyright mark and its years ("Copyright © 2023 Texas Instruments
+/// Incorporated"), and the capitalised words before a company form
+/// ([`COMPANY_FORMS`]). Each with the first page that names it and the
+/// words it was read from. A run of words with a digit is no maker.
+pub fn makers_printed(text: &str) -> Vec<(String, u32, String)> {
+    /// The most words of a maker's name.
+    const WORDS: usize = 4;
+    let bare = |token: &str| {
+        token
+            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '.' | '®' | '™'))
+            .to_string()
+    };
+    let capital = |token: &str| bare(token).chars().next().is_some_and(char::is_uppercase);
+    let form = |token: &str| COMPANY_FORMS.contains(&bare(token).to_lowercase().as_str());
+    let mark = |token: &str| {
+        bare(token).to_lowercase() == "copyright"
+            || token.contains('©')
+            || token.eq_ignore_ascii_case("(c)")
+    };
+    let year = |token: &str| {
+        let t = bare(token);
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–'))
+    };
+    let mut found: Vec<(String, u32, String, u32)> = Vec::new();
+    let mut add = |name: Vec<String>, page: u32, quote: String| {
+        if name.is_empty() || name.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())) {
+            return;
+        }
+        let name = name.join(" ");
+        match found
+            .iter_mut()
+            .find(|(n, ..)| n.to_lowercase() == name.to_lowercase())
+        {
+            Some(seen) => seen.3 += 1,
+            None => found.push((name, page, quote, 1)),
+        }
+    };
+    let mut page = 0u32;
+    let mut lines: Vec<(u32, Vec<&str>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            page = number;
+            continue;
+        }
+        lines.push((page, line.split_whitespace().collect()));
+    }
+    for (page, tokens) in &lines {
+        for (at, token) in tokens.iter().enumerate() {
+            // After a copyright mark: its years, then the name up to its
+            // company form or the end of the sentence.
+            if mark(token) && (at == 0 || !mark(tokens[at - 1])) {
+                let mut next = at + 1;
+                while next < tokens.len() && (mark(tokens[next]) || year(tokens[next])) {
+                    next += 1;
+                }
+                let mut name = Vec::new();
+                while next < tokens.len() && name.len() < WORDS {
+                    let t = tokens[next];
+                    if form(t) || !capital(t) || bare(t).to_lowercase() == "all" {
+                        break;
+                    }
+                    name.push(bare(t));
+                    next += 1;
+                    if t.ends_with(',') || t.ends_with('.') {
+                        break;
+                    }
+                }
+                // The quote takes the company form too, as printed.
+                let end = if next < tokens.len() && form(tokens[next]) {
+                    next + 1
+                } else {
+                    next
+                };
+                if next > at + 1 {
+                    add(name, *page, tokens[at..end].join(" "));
+                }
+            }
+            // Before a company form: the capitalised words that lead to it.
+            if form(token) && at > 0 {
+                let mut from = at;
+                while from > 0 && at - from < WORDS {
+                    let t = tokens[from - 1];
+                    if !capital(t) || mark(t) || year(t) || t.ends_with('.') {
+                        break;
+                    }
+                    from -= 1;
+                }
+                if from < at {
+                    let name = tokens[from..at].iter().map(|t| bare(t)).collect();
+                    add(name, *page, tokens[from..=at].join(" "));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|f| core::cmp::Reverse(f.3));
+    found
+        .into_iter()
+        .map(|(name, page, quote, _)| (name, page, crate::pins::cut(quote)))
+        .collect()
+}
+
 /// The words of `part` around the part number `mpn`, in order.
 fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     let words: Vec<&str> = part.split_whitespace().collect();
@@ -382,6 +532,60 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
             .collect(),
         None => words,
     }
+}
+
+/// The person's answer on the maker card: the manufacturer they name is
+/// the decision's answer, theirs; keeping the drafts ends the run
+/// unpublished, as they chose.
+pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fields {
+        #[serde(default)]
+        manufacturer: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Named {
+        #[serde(default)]
+        fields: Fields,
+    }
+    if action != crate::APPLY {
+        state.asking = None;
+        return unpublished(
+            state,
+            "the person kept it as drafts, naming no manufacturer",
+        );
+    }
+    let named: Named = decode!(state, values, "the person's answer");
+    let maker = named.fields.manufacturer.trim().to_string();
+    // Nothing named, or too long: the card is shown again.
+    if maker.is_empty() || maker.len() > MAX_MAKER {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    let mpn = state.mpn.clone();
+    let mut decided = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/manufacturer".into(),
+        kind: KIND_MAKER.into(),
+        question: crate::pins::cut(format!("Who makes {mpn}?")),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    decided.answer = Some(answer(
+        &maker,
+        "person",
+        "Named by the person: the name and the pages read name no manufacturer.".into(),
+        vec![verified("person", true, "")],
+        Confidence::High,
+    ));
+    decided.status = Status::Settled;
+    state.manufacturer = maker;
+    let mut requests = vec![Request::Record {
+        decisions: vec![decided],
+    }];
+    requests.extend(ask(state, "pub-part", Phase::PartDraft));
+    requests
 }
 
 /// No page looked at prints a run of the part's name: the run ends
@@ -599,6 +803,34 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-name" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Values {
+                manufacturer: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Card {
+                title: String,
+                summary: String,
+                values: Values,
+            }
+            Request::Item {
+                id,
+                layout: MAKER_LAYOUT.into(),
+                data: json(&Card {
+                    title: crate::pins::cut(format!("Who makes {}?", state.mpn)),
+                    summary: crate::pins::cut(format!(
+                        "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
+                        name_pages(state)
+                    )),
+                    values: Values { manufacturer: "" },
+                }),
+                waits: Waits::Once,
+                place: PLACE_CHAT.into(),
+            }
+        }
         "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
             id,
             decision: state.asking.clone()?,
@@ -1050,11 +1282,13 @@ pub fn replied(
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
-            let none = format!(
-                "the part's name gives no manufacturer besides {}; name the manufacturer in it",
-                state.mpn
-            );
-            put(state, "pub-maker", Phase::Manufacturer, decision, &none)
+            // Neither the name nor the pages say who makes it: the person
+            // is asked, never left with an unpublished part.
+            if decision.candidates.is_empty() {
+                state.asking = Some(decision);
+                return ask(state, "pub-maker-name", Phase::Manufacturer);
+            }
+            put(state, "pub-maker", Phase::Manufacturer, decision, "")
         }
         "pub-part" => {
             #[derive(Default, Deserialize)]
