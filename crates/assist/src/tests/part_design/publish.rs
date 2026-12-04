@@ -347,6 +347,132 @@ fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible 
     Ok(())
 }
 
+/// The ordering table's header line.
+const HEADER: &str = "ORDERABLE DEVICE PACKAGE PINS PACKING QTY";
+
+/// A table row of the orderable number `number`.
+fn row(number: &str) -> String {
+    format!("{number} SOT-23-6 6 TAPE AND REEL 3000")
+}
+
+/// A datasheet of a pin table and a package drawing, then the pages
+/// `after`, each its lines.
+fn long_ordering(dir: &Path, after: &[Vec<String>]) -> Fallible<String> {
+    let path = dir.join("nwx.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    let mut pages = vec![
+        words(
+            "NORTHWIND MICRO EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+            "PIN 1 IN PIN 2 GND PIN 3 EN ",
+        ),
+        words(
+            "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+            "ALL DIMENSIONS IN MILLIMETRES ",
+        ),
+    ];
+    pages.extend(after.iter().map(|lines| lines.join("\n")));
+    let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+    std::fs::write(&path, crate::fixtures::text_pdf(&pages))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+/// A page of the ordering table: its title on the first, the header, and
+/// a row of each of `numbers`.
+fn table_page(title: &str, numbers: &[&str]) -> Vec<String> {
+    let mut lines = vec![title.to_owned(), HEADER.to_owned()];
+    lines.extend(numbers.iter().map(|n| row(n)));
+    lines
+}
+
+/// The ordering table is followed to its end by its structure, however
+/// many pages it runs over: here six, each repeating the header, the
+/// part's row on the last (page 8). No count of pages stops the search;
+/// the table does.
+#[test]
+fn a_part_number_on_the_ordering_table_s_sixth_page_is_found_there() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut after = vec![table_page(
+        "PACKAGING INFORMATION",
+        &["NWX7701A", "NWX7702A"],
+    )];
+    for numbers in [
+        ["NWX7703A", "NWX7704A"],
+        ["NWX7705A", "NWX7706A"],
+        ["NWX7707A", "NWX7708A"],
+        ["NWX7709A", "NWX7710A"],
+        ["NWX7728A", "NWX7733A"],
+    ] {
+        after.push(table_page("PACKAGING INFORMATION (CONTINUED)", &numbers));
+    }
+    after.push(vec![
+        "REVISION HISTORY".into(),
+        "REV A FIRST RELEASE".into(),
+    ]);
+    let sheet = long_ordering(dir.path(), &after)?;
+    let mut session = profiled_session();
+    let ran = made(
+        sheet,
+        "Northwind Micro NWX7733A",
+        Chooser::default(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let number = ran.outcome.ledger.get("part/number").ok_or("no number")?;
+    assert_eq!(number.candidates[0].evidence[0].page, 8);
+    Ok(())
+}
+
+/// Past the ordering table's end the number is searched in the whole
+/// document, and a hit ranks by where it stands. A later application note
+/// that names the number in prose never wins: with nothing else, no
+/// number is taken. A package-option addendum that prints it in a row of
+/// the table's columns is taken, and over the note.
+#[test]
+fn a_mention_in_prose_never_wins_over_a_row_and_is_never_taken_alone() -> Fallible {
+    let note = vec![
+        "APPLICATION NOTE".to_owned(),
+        "THE NWX7733A IN A BUCK CONVERTER".to_owned(),
+    ];
+    let history = vec![
+        "REVISION HISTORY".to_owned(),
+        "REV A FIRST RELEASE".to_owned(),
+    ];
+    let table = table_page("PACKAGING INFORMATION", &["NWX7709A", "NWX7710A"]);
+    for (addendum, page) in [(false, None), (true, Some(6))] {
+        let dir = tempfile::tempdir()?;
+        let mut after = vec![table.clone(), history.clone(), note.clone()];
+        if addendum {
+            after.push(table_page("PACKAGE OPTION ADDENDUM", &["NWX7733A"]));
+        }
+        let sheet = long_ordering(dir.path(), &after)?;
+        let mut session = profiled_session();
+        let ran = made(
+            sheet,
+            "Northwind Micro NWX7733A",
+            Chooser::default(),
+            &mut session,
+        )?;
+        let found = ran
+            .outcome
+            .ledger
+            .get("part/number")
+            .and_then(|d| d.candidates.first())
+            .map(|c| c.evidence[0].page);
+        assert_eq!(found, page, "addendum {addendum}: {}", ran.record);
+        if page.is_none() {
+            let (_, card) = result(&ran.outcome)?;
+            let publish = card["stages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| s["stage"] == "publish")
+                .ok_or("no publish stage")?;
+            assert_eq!(publish["status"], "open", "{card}");
+        }
+    }
+    Ok(())
+}
 /// A session whose person has one library folder, `My parts`, that takes
 /// writes, in `dir`: the folder.
 fn with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf)> {
@@ -458,6 +584,112 @@ fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() ->
         "expected_revision": revision}}));
     assert_eq!(started["ok"], true, "{started}");
     assert!(session.engine().project().library.components.is_empty());
+    let again = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    assert!(again.sent.is_empty() && again.pins_sent.is_empty());
+    Ok(())
+}
+
+/// A session on fresh settings: no library folder at all, and the
+/// person's own library to be created at `<dir>/data/My library`.
+fn fresh(dir: &Path) -> Fallible<(Session, PathBuf)> {
+    let mut engine = sparksmith_core::Engine::profiled()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.join("config"),
+        cache: dir.join("cache"),
+    };
+    let personal = dir.join("data").join("My library");
+    let session = Session::with_sources(
+        engine,
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?
+            .with_personal(Some(personal.clone())),
+    );
+    Ok((session, personal))
+}
+
+/// A fresh install has no library folder. The first part published
+/// creates the person's own library, on their yes on the card (and the
+/// app's Allow once for the folder and the write): it is made where the
+/// host says, listed as a source that takes writes, and the part is
+/// published into it. A second run, in a new project, finds it there.
+#[test]
+fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, personal) = fresh(&dir.path().join("person"))?;
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        Chooser {
+            allows: vec!["library.source.create", "library.publish_to_folder"],
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let publish = card["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == "publish")
+        .ok_or("no publish stage")?;
+    assert!(
+        publish["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("My library, which this run created at")),
+        "{card}"
+    );
+    // The card named the place, and the person's yes is in the ledger
+    // with what the write did.
+    let decided = ran
+        .outcome
+        .ledger
+        .get("part/folder")
+        .ok_or("no folder decision")?;
+    assert!(
+        decided.question.contains(&personal.display().to_string()),
+        "{}",
+        decided.question
+    );
+    let answer = decided.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.value, "create");
+    assert!(
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "folder-written" && v.ok)
+    );
+    // A source that takes writes, holding the part.
+    let sources = session.dispatch(json!({"command": "library.sources", "params": {}}));
+    let listed = sources["result"]["sources"]
+        .as_array()
+        .ok_or("sources")?
+        .clone();
+    assert_eq!(listed.len(), 1, "{sources}");
+    assert_eq!(listed[0]["writable"], true);
+    assert_eq!(listed[0]["name"], "My library");
+    assert!(std::fs::read_dir(personal.join("lineages"))?.count() > 0);
+
+    // A new project: the second run finds the part at step 0.
+    let revision = session.engine().revision();
+    let started = session.dispatch(json!({"command": "project.new", "params": {
+        "expected_revision": revision}}));
+    assert_eq!(started["ok"], true, "{started}");
     let again = run_as(
         &bundle()?,
         Chooser::default(),

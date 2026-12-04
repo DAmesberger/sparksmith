@@ -45,6 +45,11 @@ pub const KIND_FOLDER: &str = "part.folder";
 /// the part in this project only.
 pub const FOLDER: &str = "folder";
 pub const HERE: &str = "here";
+/// The folder card's value that creates the person's own library and
+/// publishes there.
+pub const CREATE: &str = "create";
+/// The name of the person's own library (the host's `PERSONAL_LIBRARY`).
+const PERSONAL: &str = "My library";
 /// Lineage ids the folder preview is given: more than a Part's closure has.
 const PREVIEW_LINEAGES: usize = 64;
 
@@ -60,27 +65,151 @@ fn number_page(state: &State) -> u32 {
     }
 }
 
-/// Pages an ordering table may run on past its first: a datasheet lists
-/// its orderable numbers over several pages, and the part's row may be on
-/// any of them.
-const ORDERING_PAGES: u32 = 4;
-
-/// The last page the part number is looked for on: the ordering table's
-/// first page and the pages after it, within the document.
-fn last_number_page(state: &State) -> u32 {
+/// The last page of the document: the ordering table is followed to its
+/// end, and the whole document searched after it, bounded by nothing
+/// else. Without an ordering table only the title page is read.
+fn last_page(state: &State) -> u32 {
     let first = number_page(state);
     if state.pages.ordering == 0 {
         return first;
     }
-    let pages = state
+    state
         .sheets
         .iter()
         .find(|s| s.title == state.pages.document)
-        .map_or(first, |s| s.pages);
-    first
-        .saturating_add(ORDERING_PAGES - 1)
-        .min(pages)
+        .map_or(first, |s| s.pages)
         .max(first)
+}
+
+/// The words of each line of `page` of `text` ([`word`]).
+fn lines_of(text: &str, page: u32) -> Vec<Vec<String>> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            on = number == page;
+            continue;
+        }
+        if on {
+            let words: Vec<String> = line
+                .split_whitespace()
+                .map(word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !words.is_empty() {
+                out.push(words);
+            }
+        }
+    }
+    out
+}
+
+/// What kind of value a word is: a number (`n`), a code of letters and
+/// digits (`c`: a part number, a package) or a word of letters (`w`).
+fn class(word: &str) -> char {
+    let digits = word.chars().any(|c| c.is_ascii_digit());
+    let letters = word.chars().any(char::is_alphabetic);
+    match (digits, letters) {
+        (true, true) => 'c',
+        (true, false) => 'n',
+        _ => 'w',
+    }
+}
+
+/// A line's shape: its words' kinds in order, a run of words as one (a
+/// packing called "tape and reel" or "tube" is one column).
+pub(crate) fn shape(line: &[String]) -> String {
+    let mut out = String::new();
+    for w in line {
+        let c = class(w);
+        if !(c == 'w' && out.ends_with('w')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The ordering table on its first page: the shape most of its rows share
+/// (at least two lines, each with a code: an orderable number) and the
+/// line above the first of them, its header. `None` when the page holds
+/// no such rows (its text is not laid out as lines).
+fn table_of(lines: &[Vec<String>]) -> Option<(String, Vec<String>)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in lines.iter().filter(|l| l.len() >= 2) {
+        let s = shape(line);
+        if !s.contains('c') {
+            continue;
+        }
+        match counts.iter_mut().find(|(k, _)| *k == s) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((s, 1)),
+        }
+    }
+    let (rows, _) = counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .max_by_key(|(_, n)| *n)?;
+    let first = lines.iter().position(|l| shape(l) == rows)?;
+    let header = first
+        .checked_sub(1)
+        .and_then(|k| lines.get(k))
+        .cloned()
+        .unwrap_or_default();
+    Some((rows, header))
+}
+
+/// Whether the page of `lines` carries the ordering table on: it repeats
+/// its header line, or holds a row of its shape.
+fn continues(lines: &[Vec<String>], state: &State) -> bool {
+    !state.table_rows.is_empty()
+        && lines.iter().any(|l| {
+            (!state.table_header.is_empty() && *l == state.table_header)
+                || shape(l) == state.table_rows
+        })
+}
+
+/// How a page prints the part number `run` (its words), at its best: 2 in
+/// a row of the ordering table's shape; 1 as a value among values (a code
+/// or a number beside it, as in a table's row); 0 in prose (words on both
+/// sides, as an application note names a part). `None`: not printed.
+pub(crate) fn rank(lines: &[Vec<String>], run: &[String], rows: &str) -> Option<u32> {
+    let mut best = None;
+    for line in lines {
+        let Some(at) = (0..line.len()).find(|&k| line[k..].starts_with(run)) else {
+            continue;
+        };
+        let rank = if !rows.is_empty() && shape(line) == rows {
+            2
+        } else {
+            let before = at.checked_sub(1).and_then(|k| line.get(k));
+            let after = line.get(at + run.len());
+            let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
+            u32::from(value(before) || value(after))
+        };
+        best = best.max(Some(rank));
+    }
+    best
+}
+
+/// The best rank `page` of `text` prints one of `decision`'s numbers at:
+/// its runs with a digit, as [`number_decision`] holds a part number has
+/// (the maker's name, printed on the title page, is no hit).
+fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
+    let lines = lines_of(text, page);
+    decision
+        .candidates
+        .iter()
+        .filter(|c| c.value.chars().any(|c| c.is_ascii_digit()))
+        .filter_map(|c| {
+            let run: Vec<String> = c.value.split_whitespace().map(word).collect();
+            rank(&lines, &run, rows)
+        })
+        .max()
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -378,6 +507,44 @@ fn folder_decision(state: &State) -> Decision {
     }
 }
 
+/// Creating the person's own library, where the host says, and publishing
+/// the part there: asked when they have no folder that takes writes.
+fn create_decision(state: &State) -> Decision {
+    let location = Evidence {
+        source: Source::Check,
+        reference: "library.sources".into(),
+        page: 0,
+        location: state.personal.clone(),
+        quote: "no library folder that takes writes".into(),
+    };
+    Decision {
+        id: "part/folder".into(),
+        kind: KIND_FOLDER.into(),
+        question: crate::pins::cut(format!(
+            "You have no library folder that takes writes. Create your library {} at {} and publish {} there, so later runs in any project find it?",
+            state.folder[1], state.personal, state.mpn
+        )),
+        candidates: vec![
+            Candidate {
+                value: CREATE.into(),
+                title: crate::pins::cut(format!(
+                    "Create {} at {} and publish it there",
+                    state.folder[1], state.personal
+                )),
+                evidence: vec![location.clone()],
+            },
+            Candidate {
+                value: HERE.into(),
+                title: "Keep it in this project only; a run in another project makes it again"
+                    .into(),
+                evidence: vec![location],
+            },
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
 /// End made: published in the project, and `folder` says where else.
 fn finished(state: &mut State, folder: &str) -> Vec<Request> {
     let published = crate::pins::cut(format!(
@@ -574,7 +741,21 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         }
         // The person's library folders, to offer the part to one that
         // takes writes.
-        "pub-sources" => call("library.sources", "{}".into(), &["/sources"], false),
+        "pub-sources" => call(
+            "library.sources",
+            "{}".into(),
+            &["/sources", "/personal"],
+            false,
+        ),
+        // The person's own library, on their yes: the host makes it where it
+        // keeps it (or adds back the one already there); the run names no
+        // path.
+        "pub-create" => call(
+            "library.source.create",
+            alloc::format!("{{\"personal\":true,\"name\":{}}}", json(&state.folder[1])),
+            &["/created/library"],
+            false,
+        ),
         // What publishing the Part to that folder would write: the impact
         // preview the app's Promote card shows. The core takes the ids of
         // lineages new to the folder as given; the preview's are numbered
@@ -763,6 +944,16 @@ pub fn replied(
         let why = match what {
             // A following page that cannot be read ends the search there.
             "pub-more" => return number_none(state),
+            // A folder already where their own library goes: added back.
+            "pub-create" => {
+                return finished(
+                    state,
+                    &format!(
+                        "your library could not be made ({}), so a run in another project makes it again",
+                        refusal.message
+                    ),
+                );
+            }
             // Published in the project already: only the folder is not.
             "pub-sources" | "pub-preview" | "pub-folder-write" => {
                 return finished(
@@ -796,16 +987,65 @@ pub fn replied(
                 state.number_page = number_page(state);
             }
             let text: Text = decode!(state, view, "the engine's reply");
-            let decision = number_decision(state, &text.text, state.number_page);
-            if !decision.candidates.is_empty() {
-                return put(state, "pub-number", Phase::PartNumber, decision, "");
+            let page = state.number_page;
+            let lines = lines_of(&text.text, page);
+            let decision = number_decision(state, &text.text, page);
+            match state.number_search {
+                // Following the ordering table: the number is taken where
+                // the table prints it.
+                0 => {
+                    if page == number_page(state)
+                        && let Some((rows, header)) = table_of(&lines)
+                    {
+                        state.table_rows = rows;
+                        state.table_header = header;
+                    }
+                    // A page is the table's when it is its first, or carries it
+                    // on: repeats its header or holds its rows. The table ends
+                    // at the first page that does neither.
+                    let in_table = page == number_page(state) || continues(&lines, state);
+                    if in_table && !decision.candidates.is_empty() {
+                        return put(state, "pub-number", Phase::PartNumber, decision, "");
+                    }
+                    if in_table && !state.table_rows.is_empty() && page < last_page(state) {
+                        let next = page + 1;
+                        state.number_page = next;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    // Not in the table as followed (or its structure could
+                    // not be read): the whole document is searched.
+                    if state.pages.ordering == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 1;
+                    state.number_best = [0, 0];
+                    state.number_page = 1;
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // Searching the whole document: each page's best hit ranked,
+                // a row of the table's shape above a value among values; a
+                // mention in prose is never taken.
+                1 => {
+                    if let Some(rank) = page_rank(&text.text, page, &decision, &state.table_rows)
+                        && rank > 0
+                        && (state.number_best[0] == 0 || rank > state.number_best[1])
+                    {
+                        state.number_best = [page, rank];
+                    }
+                    if page < last_page(state) {
+                        state.number_page = page + 1;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    if state.number_best[0] == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 2;
+                    state.number_page = state.number_best[0];
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // The best hit's page, read again: the number as it prints it.
+                _ => put(state, "pub-number", Phase::PartNumber, decision, ""),
             }
-            // Not on this page: the ordering table may go on over the next.
-            if state.number_page < last_number_page(state) {
-                state.number_page += 1;
-                return ask(state, "pub-more", Phase::PartNumber);
-            }
-            number_none(state)
         }
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
@@ -933,6 +1173,8 @@ pub fn replied(
             struct Sources {
                 #[serde(rename = "/sources", default)]
                 sources: Vec<Folder>,
+                #[serde(rename = "/personal", default)]
+                personal: Option<String>,
             }
             let sources: Sources = decode!(state, view, "the engine's reply");
             // The first ready folder that takes writes, as the app's
@@ -946,11 +1188,44 @@ pub fn replied(
                     state.folder = [folder.library, folder.name];
                     ask(state, "pub-preview", Phase::Publish)
                 }
-                None => finished(
-                    state,
-                    "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
-                ),
+                // None: their own library, made where the host says, on their
+                // yes.
+                None => match sources.personal.filter(|p| !p.is_empty()) {
+                    Some(personal) => {
+                        state.personal = personal;
+                        state.folder = [String::new(), PERSONAL.into()];
+                        state.asking = Some(create_decision(state));
+                        ask(state, "pub-folder", Phase::Publish)
+                    }
+                    None => finished(
+                        state,
+                        "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
+                    ),
+                },
             }
+        }
+        "pub-create" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Made {
+                #[serde(rename = "/created/library", default)]
+                created: String,
+                #[serde(rename = "/added/library", default)]
+                added: String,
+            }
+            let made: Made = decode!(state, view, "the engine's reply");
+            state.folder[0] = if made.created.is_empty() {
+                made.added
+            } else {
+                made.created
+            };
+            if state.folder[0].is_empty() {
+                return finished(
+                    state,
+                    "your library was made but names no library, so nothing was written to it",
+                );
+            }
+            ask(state, "pub-preview", Phase::Publish)
         }
         "pub-preview" => {
             #[derive(Default, Deserialize)]
@@ -967,6 +1242,10 @@ pub fn replied(
                 preview.origins.len(),
                 preview.used.len()
             );
+            // Their yes to creating their library covers publishing there.
+            if state.creating {
+                return ask(state, "pub-folder-write", Phase::Publish);
+            }
             let decision = folder_decision(state);
             state.asking = Some(decision);
             ask(state, "pub-folder", Phase::Publish)
@@ -986,9 +1265,25 @@ pub fn replied(
                 written.records.len(),
                 written.unchanged.len()
             );
-            let mut decision = folder_decision(state);
+            let (mut decision, chosen) = if state.creating {
+                (create_decision(state), CREATE)
+            } else {
+                (folder_decision(state), FOLDER)
+            };
+            if state.creating {
+                // What the card did not know yet: what the write would make.
+                for candidate in &mut decision.candidates {
+                    candidate.evidence.push(Evidence {
+                        source: Source::Check,
+                        reference: "library.promote_preview".into(),
+                        page: 0,
+                        location: state.folder[1].clone(),
+                        quote: state.folder_preview.clone(),
+                    });
+                }
+            }
             decision.answer = Some(answer(
-                FOLDER,
+                chosen,
                 "person",
                 "Chosen by the person.".into(),
                 vec![verified("folder-written", true, &what)],
@@ -998,7 +1293,14 @@ pub fn replied(
             let mut requests = vec![Request::Record {
                 decisions: vec![decision],
             }];
-            let folder = state.folder[1].clone();
+            let folder = if state.creating {
+                format!(
+                    "{}, which this run created at {}",
+                    state.folder[1], state.personal
+                )
+            } else {
+                state.folder[1].clone()
+            };
             requests.extend(finished(
                 state,
                 &format!("and in your library folder {folder} ({what}), where a run in any project finds it"),
@@ -1036,6 +1338,10 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         state.asking = None;
         if taken.value == FOLDER {
             return ask(state, "pub-folder-write", Phase::Publish);
+        }
+        if taken.value == CREATE {
+            state.creating = true;
+            return ask(state, "pub-create", Phase::Publish);
         }
         let mut kept = asked.clone();
         kept.answer = Some(answer(

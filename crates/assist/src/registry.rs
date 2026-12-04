@@ -176,16 +176,55 @@ impl Reply {
     }
 }
 
-fn get_err(error: ureq::Error, silence: Silence) -> String {
+/// Why a registry call failed: the registry could not be reached (offline:
+/// the mirror answers instead), or anything else. The kind is set where
+/// the call fails, never read back from the words.
+#[derive(Debug)]
+enum Failed {
+    Unreachable(String),
+    Other(String),
+}
+
+impl Failed {
+    fn map(self, f: impl FnOnce(&str) -> String) -> Self {
+        match self {
+            Self::Unreachable(m) => Self::Unreachable(f(&m)),
+            Self::Other(m) => Self::Other(f(&m)),
+        }
+    }
+}
+
+impl From<String> for Failed {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for Failed {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+impl From<Failed> for String {
+    fn from(failed: Failed) -> Self {
+        match failed {
+            Failed::Unreachable(m) | Failed::Other(m) => m,
+        }
+    }
+}
+
+fn get_err(error: ureq::Error, silence: Silence) -> Failed {
     match error {
-        error if http::silent(&error) => {
-            format!("the registry did not answer. {}", silence.why(REGISTRY))
-        }
-        ureq::Error::BodyExceedsLimit(limit) => {
-            format!("the registry's reply is larger than {limit} bytes: refused")
-        }
+        error if http::silent(&error) => Failed::Unreachable(format!(
+            "the registry did not answer. {}",
+            silence.why(REGISTRY)
+        )),
+        ureq::Error::BodyExceedsLimit(limit) => Failed::Other(format!(
+            "the registry's reply is larger than {limit} bytes: refused"
+        )),
         // Anything else on the way (no route, refused, closed): offline.
-        other => format!("the registry cannot be reached ({other})"),
+        other => Failed::Unreachable(format!("the registry cannot be reached ({other})")),
     }
 }
 
@@ -271,13 +310,6 @@ fn exchange(
     Ok((status, retry_after, bytes))
 }
 
-/// Whether a failure means the registry is unreachable (offline), rather
-/// than a refusal it sent.
-fn unreachable(message: &str) -> bool {
-    message.starts_with("the registry cannot be reached")
-        || message.starts_with("the registry did not answer")
-}
-
 impl RegistryClient {
     /// A client of the registry at `url` (checked as Settings checks it),
     /// mirroring under `cache` (the user cache directory) when given.
@@ -346,7 +378,7 @@ impl RegistryClient {
 
     /// Check the destination before constructing or sending the HTTP
     /// request, which runs on a thread of its own ([`crate::http`]).
-    fn send(&self, request: Request<'_>, route: &Route, silence: Silence) -> Result<Reply, String> {
+    fn send(&self, request: Request<'_>, route: &Route, silence: Silence) -> Result<Reply, Failed> {
         let url = self.request_url(request, route)?;
         let limit = route.max_reply();
         let sent = Sent::from(request);
@@ -357,11 +389,13 @@ impl RegistryClient {
             Next::Step(answer) => {
                 running.done();
                 let (status, retry_after, bytes) =
-                    answer.map_err(|e| request.clean(&get_err(e, silence)))?;
+                    answer.map_err(|e| get_err(e, silence).map(|m| request.clean(m)))?;
                 Ok(Reply::received(request, status, retry_after, bytes))
             }
-            Next::Cancelled => Err(STOPPED.into()),
-            Next::Gone => Err("the registry cannot be reached (no answer)".into()),
+            Next::Cancelled => Err(Failed::Other(STOPPED.into())),
+            Next::Gone => Err(Failed::Unreachable(
+                "the registry cannot be reached (no answer)".into(),
+            )),
         }
     }
 
@@ -384,30 +418,30 @@ impl RegistryClient {
     /// A public read: never with the sign-in. Searching and the index
     /// need no account, so a 401 here is the server closed to the public
     /// (a password in front of it), not a missing sign-in.
-    fn get(&self, route: &Route, silence: Silence) -> Result<Vec<u8>, String> {
+    fn get(&self, route: &Route, silence: Silence) -> Result<Vec<u8>, Failed> {
         let reply = self.send(Request::Read(None), route, silence)?;
         if reply.status == 401 {
             return Err(format!(
                 "{} is not open to the public: it asked for a password to search, which needs no account. Use another online library, or wait until this one opens",
                 self.host
-            ));
+            ).into());
         }
         if reply.status >= 300 {
-            return Err(self.refusal(&reply));
+            return Err(self.refusal(&reply).into());
         }
         Ok(reply.bytes)
     }
 
     /// A download of part data: with the sign-in's token when there is
     /// one. A token the registry refuses is forgotten.
-    fn download(&self, route: &Route, silence: Silence) -> Result<Vec<u8>, String> {
+    fn download(&self, route: &Route, silence: Silence) -> Result<Vec<u8>, Failed> {
         let token = self.token();
         let reply = self.send(Request::Read(token.as_ref()), route, silence)?;
         if reply.status >= 300 {
             if reply.status == 401 && token.is_some() {
                 self.token_refused();
             }
-            return Err(self.refusal(&reply));
+            return Err(self.refusal(&reply).into());
         }
         Ok(reply.bytes)
     }
@@ -418,11 +452,11 @@ impl RegistryClient {
     pub fn sync(&self) -> Result<Arc<Synced>, String> {
         match self.fetch_sync(MAX_CATALOG_BYTES) {
             Ok(synced) => Ok(self.keep(synced)),
-            Err(error) if unreachable(&error) => match self.mirrored()? {
+            Err(Failed::Unreachable(error)) => match self.mirrored()? {
                 Some(synced) => Ok(self.keep(synced)),
                 None => Err(error),
             },
-            Err(error) => Err(error),
+            Err(Failed::Other(error)) => Err(error),
         }
     }
 
@@ -443,7 +477,7 @@ impl RegistryClient {
         }
     }
 
-    fn fetch_sync(&self, limit: u64) -> Result<Synced, String> {
+    fn fetch_sync(&self, limit: u64) -> Result<Synced, Failed> {
         let silence = self.silence(|n| n.index);
         let index =
             wire::decode_index(&self.get(&Route::Index, silence)?).map_err(|e| e.to_string())?;
@@ -530,10 +564,10 @@ impl RegistryClient {
                     took_us: wire.took_us,
                 })
             }
-            Err(error) if unreachable(&error) => self
+            Err(Failed::Unreachable(error)) => self
                 .offline_search(text, limit, offset)
                 .map_err(|offline| if offline.is_empty() { error } else { offline }),
-            Err(error) => Err(error),
+            Err(Failed::Other(error)) => Err(error),
         }
     }
 

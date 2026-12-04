@@ -1345,7 +1345,13 @@ fn check_request(project: &Project, request: &RouteRequest) -> Result<()> {
 pub struct ImportedCopper {
     pub tracks: usize,
     pub vias: usize,
-    pub refused_tracks: Vec<(RouteRequest, Error)>,
+    /// Each refused track with the core's reason and its kind, decided
+    /// where the check failed (never read back from the reason's words).
+    pub refused_tracks: Vec<(
+        RouteRequest,
+        Error,
+        crate::model::import_review::TrackRefusal,
+    )>,
     pub refused_vias: Vec<(ViaRequest, Error)>,
 }
 
@@ -1365,8 +1371,8 @@ pub fn import_copper(
     let nets: BTreeSet<Id> = project.nets.iter().map(|net| net.id).collect();
     let mut out = ImportedCopper::default();
     for request in tracks {
-        if let Err(why) = check_held(project, &request, &nets) {
-            out.refused_tracks.push((request, why));
+        if let Err((why, kind)) = check_held(project, &request, &nets) {
+            out.refused_tracks.push((request, why, kind));
             continue;
         }
         let id = project.allocate()?;
@@ -1393,20 +1399,38 @@ pub fn import_copper(
 }
 
 /// Whether the document can hold the track `request` asks for, whatever
-/// the rules say of it.
-fn check_held(project: &Project, request: &RouteRequest, nets: &BTreeSet<Id>) -> Result<()> {
-    check_track_shape(request)?;
+/// the rules say of it; if not, why and the kind of refusal.
+fn check_held(
+    project: &Project,
+    request: &RouteRequest,
+    nets: &BTreeSet<Id>,
+) -> std::result::Result<(), (Error, crate::model::import_review::TrackRefusal)> {
+    use crate::model::import_review::TrackRefusal;
+    let refuse = |why: &str, kind| Err((Error::Invalid(why.into()), kind));
+    if !request.width.is_finite() || !(0.05..=5.0).contains(&request.width) {
+        return refuse("track width must be 0.05–5 mm", TrackRefusal::Width);
+    }
+    check_track_shape(request).map_err(|why| (why, TrackRefusal::Other))?;
     if !nets.contains(&request.net) {
-        return Err(Error::NotFound("unknown electrical net".into()));
+        return Err((
+            Error::NotFound("unknown electrical net".into()),
+            TrackRefusal::Other,
+        ));
     }
     if !project.stackup.has(request.layer) {
-        return invalid("track lies on a copper layer the stackup lacks");
+        return refuse(
+            "track lies on a copper layer the stackup lacks",
+            TrackRefusal::Other,
+        );
     }
     if ![request.start, request.end]
         .into_iter()
         .all(in_working_area)
     {
-        return invalid("track copper must lie inside the working area");
+        return refuse(
+            "track copper must lie inside the working area",
+            TrackRefusal::OutsideBoard,
+        );
     }
     Ok(())
 }

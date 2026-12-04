@@ -155,7 +155,7 @@ impl Provider for Models<'_> {
                         reason: format!(
                             "{note}; the chosen library part could not be placed: {why}"
                         ),
-                        placeholder: None,
+                        placeholder: Some(Placeholder::LibraryPartRefused),
                     },
                 };
                 return Ok(Outcome {
@@ -336,6 +336,10 @@ pub(crate) fn compare_copper(footprint: &[Pad], source: &[Pad]) -> Comparison {
         {
             differences.push(format!("footprint pad {} is not in the source", pad.number));
         }
+    }
+    // No copper on either side compares nothing: never identical.
+    if source.is_empty() || footprint.is_empty() {
+        differences.push("there are no lands to compare".to_owned());
     }
     Comparison {
         identical: differences.is_empty(),

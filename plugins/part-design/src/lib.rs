@@ -116,6 +116,98 @@ pub const FROM_SCRATCH: &str = "none";
 /// The fitting generators a card shows at once; the card says how many
 /// more fit and offers the next ones. None is ever dropped.
 const CHOICES_SHOWN: usize = 12;
+/// A preset found by the part number alone, held to the drawing: each
+/// length the model read off it against the preset's own. Settled when at
+/// least one agrees and none differs; unverified, naming each difference,
+/// otherwise. None for a preset the package code chose.
+fn held_to_drawing(state: &State) -> Option<Decision> {
+    if !state.code_none || state.generator.is_empty() {
+        return None;
+    }
+    let mut agree = Vec::new();
+    let mut differ = Vec::new();
+    for (key, own) in &state.preset_lengths {
+        if let Some(lengths::Param::Whole(read)) = state.read_params.get(key) {
+            if read == own {
+                agree.push(format!("{key} {} mm", values::mm(*own)));
+            } else {
+                differ.push(format!(
+                    "{key}: the drawing {} mm, the preset {} mm",
+                    values::mm(*read),
+                    values::mm(*own)
+                ));
+            }
+        }
+    }
+    // A body is held by its outline: where the preset has a width and a
+    // length, both must be read off the drawing and agree; else at least
+    // one value.
+    let outline: Vec<&str> = ["width", "length"]
+        .into_iter()
+        .filter(|key| state.preset_lengths.contains_key(*key))
+        .collect();
+    let unread: Vec<&str> = outline
+        .iter()
+        .filter(|key| !matches!(state.read_params.get(**key), Some(lengths::Param::Whole(_))))
+        .copied()
+        .collect();
+    let held = !agree.is_empty() && differ.is_empty() && unread.is_empty();
+    let why = if held {
+        format!(
+            "One preset's declared name leads the part number {}; the drawing's values agree with it: {}.",
+            part_number(&state.part),
+            agree.join(", ")
+        )
+    } else if differ.is_empty() && !unread.is_empty() {
+        format!(
+            "One preset's declared name leads the part number {}; the drawing's {} could not be read to hold it, so it is unchecked.",
+            part_number(&state.part),
+            unread.join(" and ")
+        )
+    } else if differ.is_empty() {
+        format!(
+            "One preset's declared name leads the part number {}; no value read off the drawing could hold it.",
+            part_number(&state.part)
+        )
+    } else {
+        format!(
+            "One preset's declared name leads the part number {}, but the drawing differs: {}.",
+            part_number(&state.part),
+            differ.join("; ")
+        )
+    };
+    let choice = Choice {
+        generator: state.generator.clone(),
+        preset: state.preset.clone(),
+    }
+    .value();
+    Some(generator_decision(
+        state,
+        Some(answer(
+            &choice,
+            "check:library.match_generators",
+            pins::cut(why),
+            vec![verified(
+                "held-to-drawing",
+                held,
+                &pins::cut(differ.join("; ")),
+            )],
+            if held {
+                Confidence::High
+            } else {
+                Confidence::Low
+            },
+        )),
+        if held {
+            Status::Settled
+        } else {
+            Status::Unverified
+        },
+    ))
+}
+
+/// The package code the model gives when the pages print none.
+const NO_CODE: &str = "none";
 /// The candidate that shows the next page of fitting generators.
 const MORE_CHOICES: &str = "more";
 /// The longest text of a length the model may give (`0.95mm`).
@@ -259,7 +351,12 @@ pub struct Open {
 #[serde(deny_unknown_fields)]
 pub struct Pages {
     pub document: String,
+    /// The pin table's first page.
     pub pin_table: u32,
+    /// Its last page, when it runs on over the next pages; 0 when it fits
+    /// on its first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pin_table_last: u32,
     pub drawing: u32,
     pub land_pattern: u32,
     pub ordering: u32,
@@ -283,7 +380,34 @@ pub struct FunctionTable {
     pub page: u32,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The most pages a pin table may run over.
+pub const MAX_PIN_TABLE_PAGES: u32 = 8;
+
 impl Pages {
+    /// The pin table's pages as `document_text` takes them: `14`, or
+    /// `14-15` for a table that runs on.
+    pub fn pin_pages(&self) -> String {
+        if self.pin_table_last > self.pin_table {
+            format!("{}-{}", self.pin_table, self.pin_table_last)
+        } else {
+            self.pin_table.to_string()
+        }
+    }
+
+    /// The same in words: `page 14`, or `pages 14 to 15`.
+    pub fn pin_pages_words(&self) -> String {
+        if self.pin_table_last > self.pin_table {
+            format!("pages {} to {}", self.pin_table, self.pin_table_last)
+        } else {
+            format!("page {}", self.pin_table)
+        }
+    }
+
     /// The function tables' pages by document, in order: each document
     /// once, with its pages as `document_text` takes them (`23, 25`).
     pub fn function_reads(&self) -> Vec<(String, String)> {
@@ -353,6 +477,13 @@ pub struct State {
     pub pitch: String,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
+    /// The pages print no package code (a module): the generator is found
+    /// by the part number.
+    #[serde(default)]
+    pub code_none: bool,
+    /// The chosen preset's own lengths, in nanometres, by key.
+    #[serde(default)]
+    pub preset_lengths: BTreeMap<String, i64>,
     /// Which page of [`CHOICES_SHOWN`] choices the card shows.
     #[serde(default)]
     pub choice_page: u32,
@@ -439,6 +570,24 @@ pub struct State {
     /// The parameters of the next `assist.pinout_edit`, while it is out.
     #[serde(default)]
     pub pin_edit: String,
+    /// A row too large for one edit: the handle of the model's answer it
+    /// came in, read again for each edit that adds the rest of its
+    /// functions (the functions themselves would pass the state's bound).
+    #[serde(default)]
+    pub pin_answer: String,
+    /// The terminal count read off the pages (0: none), kept when the
+    /// pins are held to the made package's own count.
+    #[serde(default)]
+    pub count_said: u32,
+    /// How many of that row's functions the first edit carried.
+    #[serde(default)]
+    pub pin_kept: u32,
+    /// The edits that add the row's other functions: how many there are,
+    /// and how many have been written.
+    #[serde(default)]
+    pub pin_more: u32,
+    #[serde(default)]
+    pub pin_more_sent: u32,
     /// The pin table's rows read and written so far: the next chunk
     /// starts after this row.
     #[serde(default)]
@@ -486,6 +635,34 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
+    /// How many of the package's terminals the rows written so far number,
+    /// as the engine counts them after each edit: once they reach the
+    /// package's count, the pin table has ended.
+    #[serde(default)]
+    pub numbered: u32,
+    /// The attempts on the chunk being read (from 1).
+    #[serde(default)]
+    pub chunk_attempt: u32,
+    /// The pin-table answers this table has taken, retries and rereads
+    /// together, held to [`pins::table_bound`].
+    #[serde(default)]
+    pub table_asks: u32,
+    /// Why the table was given up part way (a chunk whose attempts ran
+    /// out): the rows written stay, and this goes to the person.
+    #[serde(default)]
+    pub gave_up: String,
+    /// The last row written, as the table prints it (`SD_D3 (30)`): the
+    /// next chunk is asked for the rows that follow it. Empty at the start.
+    #[serde(default)]
+    pub after_row: String,
+    /// The last row of the chunk being read, which becomes
+    /// [`after_row`](Self::after_row) once the chunk is written.
+    #[serde(default)]
+    pub after_next: String,
+    /// Two answers for one row or one number that disagree (another
+    /// name): never taken silently, they go to the person.
+    #[serde(default)]
+    pub conflicts: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -555,6 +732,13 @@ pub struct State {
     pub folder: [String; 2],
     #[serde(default)]
     pub folder_preview: String,
+    /// Where the person's own library is created when they have no folder
+    /// that takes writes, and whether this run is creating it (their yes
+    /// on the card covers the publish there too).
+    #[serde(default)]
+    pub personal: String,
+    #[serde(default)]
+    pub creating: bool,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -562,6 +746,22 @@ pub struct State {
     /// first, then each after it.
     #[serde(default)]
     pub number_page: u32,
+    /// The ordering table as its first page shows it: the shape its rows
+    /// share ([`publish::shape`]) and the header line above them, for
+    /// following it onto the next pages.
+    #[serde(default)]
+    pub table_rows: String,
+    #[serde(default)]
+    pub table_header: Vec<String>,
+    /// How the part number is being looked for: following the table (0),
+    /// searching the whole document (1), or reading again the page of the
+    /// best hit (2).
+    #[serde(default)]
+    pub number_search: u8,
+    /// The whole-document search's best hit so far: its page and rank
+    /// ([`publish::rank`]); page 0 for none.
+    #[serde(default)]
+    pub number_best: [u32; 2],
 }
 
 /// A reply, an answer or a child's result the plugin reads, decoded; or
@@ -627,7 +827,11 @@ const DESCRIBED: [&str; 8] = [
 
 /// The generator's parameters a drawing states, listed for the values
 /// request, and which are lengths: from the view of [`DESCRIBED`].
-fn described(view: &str) -> Result<(String, Vec<String>), String> {
+/// What [`described`] reads of a generator: the parameter list for the
+/// values request, which keys are lengths, and the preset's own lengths.
+type Described = (String, Vec<String>, BTreeMap<String, i64>);
+
+fn described(view: &str) -> Result<Described, String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct View {
@@ -661,7 +865,17 @@ fn described(view: &str) -> Result<(String, Vec<String>), String> {
     };
     // The preset asked for is the one with its values.
     let preset = presets.into_iter().next().unwrap_or_default();
-    Ok(lengths::listed(&keys, &labels, &kinds, &preset))
+    let (list, lengths) = lengths::listed(&keys, &labels, &kinds, &preset);
+    // Its lengths, to hold a preset found by the part number to the
+    // drawing's values.
+    let own = lengths
+        .iter()
+        .filter_map(|key| {
+            let value = preset.get(key)?.0.parse::<i64>().ok()?;
+            Some((key.clone(), value))
+        })
+        .collect();
+    Ok((list, lengths, own))
 }
 
 /// The drawing's and the land pattern's pages, as `assist.document_text`
@@ -816,7 +1030,12 @@ fn request_for(state: &State, entry: &Open) -> Request {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
             struct Known<'a> {
-                package: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                package: Option<&'a str>,
+                /// With no package code: the part number, whose leading
+                /// declared name names the preset.
+                #[serde(skip_serializing_if = "Option::is_none")]
+                part_number: Option<&'a str>,
                 #[serde(skip_serializing_if = "Option::is_none")]
                 terminals: Option<u32>,
                 #[serde(skip_serializing_if = "Option::is_none")]
@@ -825,7 +1044,8 @@ fn request_for(state: &State, entry: &Open) -> Request {
             call(
                 "library.match_generators",
                 json(&Known {
-                    package: &state.code,
+                    package: (!state.code_none).then_some(state.code.as_str()),
+                    part_number: state.code_none.then_some(part_number(&state.part)),
                     terminals: (state.terminals > 0).then_some(state.terminals),
                     pitch: (!state.pitch.is_empty()).then_some(state.pitch.as_str()),
                 }),
@@ -1187,7 +1407,8 @@ fn ended(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
         #[serde(rename = "/decisions/*/status", default)]
         status: Vec<Status>,
     }
-    let read: Statuses = decode!(state, view, "the ledger's statuses");
+    // A ledger that does not read is not "no questions open".
+    let read: Statuses = decode!(state, view, "the ledger");
     let open = read.status.iter().filter(|s| **s == Status::Open).count();
     let Some(ending) = state.ending.take() else {
         return Vec::new();
@@ -1375,10 +1596,17 @@ fn decided(
     why: String,
     confidence: Confidence,
 ) -> Vec<Request> {
+    // A preset found by the part number alone stays unverified until the
+    // drawing's values are held to it ([`held_to_drawing`]).
+    let status = if state.code_none && by.starts_with("check:") && choice != FROM_SCRATCH {
+        Status::Unverified
+    } else {
+        Status::Settled
+    };
     let settled = generator_decision(
         state,
         Some(answer(choice, by, why, Vec::new(), confidence)),
-        Status::Settled,
+        status,
     );
     let mut requests = vec![Request::Record {
         decisions: vec![settled],
@@ -1568,7 +1796,8 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     let (printed, on_page) = match state.on_page.as_str() {
         _ if state.values.is_empty() => (false, "no values were read off the page".into()),
         "found" => (true, String::new()),
-        "none" | "" => (true, "the answer states no length".into()),
+        // No length stated bears nothing out: unverified, not checked.
+        "none" | "" => (false, "the answer states no length".into()),
         "missing" => (false, state.not_printed.join("; ")),
         _ => (false, state.unchecked.join("; ")),
     };
@@ -1902,6 +2131,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 terminals: 0,
                 pitch: String::new(),
                 choices: Vec::new(),
+                code_none: false,
+                preset_lengths: BTreeMap::new(),
                 choice_page: 0,
                 generator: String::new(),
                 preset: String::new(),
@@ -1937,6 +2168,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_text: String::new(),
                 pin_doc: String::new(),
                 pin_edit: String::new(),
+                pin_answer: String::new(),
+                count_said: 0,
+                pin_kept: 0,
+                pin_more: 0,
+                pin_more_sent: 0,
                 chunk: 0,
                 rows_per: 0,
                 next_per: 0,
@@ -1952,6 +2188,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_cited: 0,
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
+                numbered: 0,
+                chunk_attempt: 0,
+                table_asks: 0,
+                gave_up: String::new(),
+                after_row: String::new(),
+                after_next: String::new(),
+                conflicts: String::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -1995,6 +2238,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 published_part: [0, 0],
                 folder: Default::default(),
                 folder_preview: String::new(),
+                personal: String::new(),
+                creating: false,
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies
@@ -2003,6 +2248,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .is_some_and(|policy| policy.unverified == "ask"),
                 ),
                 number_page: 0,
+                table_rows: String::new(),
+                table_header: Vec::new(),
+                number_search: 0,
+                number_best: [0, 0],
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -2147,6 +2396,31 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                     }
                 }
+                ("pin-terminals", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Count {
+                        #[serde(rename = "/terminals", default)]
+                        terminals: u32,
+                    }
+                    // The made package's count when the engine gives one;
+                    // else the pages'.
+                    if refusal.is_none() {
+                        let count: Count = crate::decoded(&view, "the engine's reply")?;
+                        if count.terminals > 0 {
+                            state.terminals = count.terminals;
+                        }
+                    }
+                    if state.terminals == 0 {
+                        pins::finish(
+                            &mut state,
+                            "unread",
+                            "The made package's terminals could not be counted, so the pin table cannot be read against them.",
+                        )
+                    } else {
+                        ask(&mut state, "pin-read", Phase::PinText)
+                    }
+                }
                 ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
                 ("pin-read", None) => {
                     state.pin_text = handle;
@@ -2253,7 +2527,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     &pins::cut(format!("the import was refused: {}", refusal.message)),
                 ),
                 ("pin-preview", Some(refusal)) => {
-                    pins::refused(&mut state, refusal.message.clone())
+                    pins::recount(&mut state, refusal.message.clone())
                 }
                 ("pin-preview", None) => {
                     #[derive(Default, Deserialize)]
@@ -2277,7 +2551,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|f| (f.code, f.message))
                         .collect();
                     match pins::previewed(&findings) {
-                        Some(why) => pins::refused(&mut state, why),
+                        Some(why) => pins::recount(&mut state, why),
                         // The rows the rules left open go to the vote.
                         None if !state.doubt.is_empty() && state.vote_samples > 0 => {
                             ask(&mut state, "pin-vote", Phase::PinVote)
@@ -2343,9 +2617,54 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         state.pin_doc = edited.handle;
                     }
                     state.pin_edit.clear();
-                    pins::written(&mut state)
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
+                    pins::note_renamed(&mut state, &view);
+                    // A row too large for one edit: its other functions next,
+                    // read again from the answer.
+                    if state.pin_more == 0 {
+                        pins::written(&mut state)
+                    } else {
+                        state.pin_more_sent = 1;
+                        ask(&mut state, "pin-reread", Phase::PinEdit)
+                    }
                 }
-                ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
+                ("pin-reread", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows could not be read again: {}", refusal.message),
+                ),
+                // Edit 0 is the row with the functions that fit; the rest add.
+                ("pin-reread", None) => match pins::more_params(&state, &view, cut) {
+                    Ok(params) => {
+                        state.pin_edit = params;
+                        let next = if state.pin_more_sent == 0 {
+                            "pin-edit"
+                        } else {
+                            "pin-more"
+                        };
+                        ask(&mut state, next, Phase::PinEdit)
+                    }
+                    Err(why) => pins::refused(&mut state, why),
+                },
+                ("pin-more", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows do not make a pinout: {}", refusal.message),
+                ),
+                ("pin-more", None) => {
+                    state.pin_edit.clear();
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
+                    pins::note_renamed(&mut state, &view);
+                    state.pin_more_sent = state.pin_more_sent.saturating_add(1);
+                    if state.pin_more_sent > state.pin_more {
+                        pins::written(&mut state)
+                    } else {
+                        ask(&mut state, "pin-reread", Phase::PinEdit)
+                    }
+                }
+                ("pin-count", Some(refusal)) => pins::recount(&mut state, refusal.message.clone()),
                 ("pin-count", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2354,21 +2673,44 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ok: bool,
                         #[serde(rename = "/terminals", default)]
                         terminals: u32,
+                        #[serde(rename = "/missing", default)]
+                        missing: Vec<String>,
+                        #[serde(rename = "/duplicated", default)]
+                        duplicated: Vec<pins::Duplicated>,
                         #[serde(rename = "/words", default)]
                         words: Vec<String>,
                     }
                     let counted: Counted = crate::decoded(&view, "the engine's reply")?;
-                    if counted.ok {
+                    // A number two rows of other names give: a conflict.
+                    for twice in &counted.duplicated {
+                        if let Some(conflict) = pins::named_twice(twice) {
+                            pins::add_conflict(&mut state, &conflict);
+                        }
+                    }
+                    if !state.conflicts.is_empty() {
+                        // Reading again cannot settle which answer stands:
+                        // the person does.
+                        pins::conflicted(&mut state)
+                    } else if counted.ok {
                         // The package's own count, where the model gave none.
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
                         }
                         ask(&mut state, "pin-draft", Phase::PinPreview)
                     } else {
-                        pins::refused(
+                        // What is still open first, so it survives a cut note.
+                        let open = if counted.missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "Terminals with no row yet: {}. ",
+                                pins::runs(&counted.missing)
+                            )
+                        };
+                        pins::recount(
                             &mut state,
                             format!(
-                                "The rows do not number the package's terminals: {}",
+                                "{open}The rows do not number the package's terminals: {}",
                                 counted.words.join(" ")
                             ),
                         )
@@ -2429,7 +2771,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 _ => String::new(),
                             };
                             state.read_params = params;
-                            ask(&mut state, "stated", Phase::Checking)
+                            let mut requests: Vec<Request> = held_to_drawing(&state)
+                                .map(|decision| Request::Record {
+                                    decisions: vec![decision],
+                                })
+                                .into_iter()
+                                .collect();
+                            requests.extend(ask(&mut state, "stated", Phase::Checking));
+                            requests
                         }
                     }
                 }
@@ -2757,22 +3106,46 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             "The presets could not be read whole, so none is taken.".into(),
                             Confidence::Low,
                         ),
-                        (true, 0) => decided(
-                            &mut state,
-                            FROM_SCRATCH,
-                            "check:library.match_generators",
-                            "No preset carries this package's code with its terminal count and pitch.".into(),
-                            Confidence::Medium,
-                        ),
+                        (true, 0) => {
+                            let why = if state.code_none {
+                                format!(
+                                    "No preset's declared name leads the part number {}, and the pages print no package code.",
+                                    part_number(&state.part)
+                                )
+                            } else {
+                                "No preset carries this package's code with its terminal count and pitch.".into()
+                            };
+                            decided(
+                                &mut state,
+                                FROM_SCRATCH,
+                                "check:library.match_generators",
+                                why,
+                                Confidence::Medium,
+                            )
+                        }
                         (true, 1) => {
                             let choice = state.choices[0].value();
+                            let (why, confidence) = if state.code_none {
+                                (
+                                    format!(
+                                        "One preset's declared name leads the part number {}; it is held to the drawing's values next.",
+                                        part_number(&state.part)
+                                    ),
+                                    Confidence::Medium,
+                                )
+                            } else {
+                                (
+                                    "One preset carries this package's code with its terminal count and pitch."
+                                        .into(),
+                                    Confidence::High,
+                                )
+                            };
                             decided(
                                 &mut state,
                                 &choice,
                                 "check:library.match_generators",
-                                "One preset carries this package's code with its terminal count and pitch."
-                                    .into(),
-                                Confidence::High,
+                                why,
+                                confidence,
                             )
                         }
                         _ => ask(&mut state, "choose", Phase::Choosing),
@@ -2780,9 +3153,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 ("describe", None) => {
                     state.described = handle;
-                    let (list, lengths) = described(&view)?;
+                    let (list, lengths, own) = described(&view)?;
                     state.param_list = list;
                     state.lengths = lengths;
+                    state.preset_lengths = own;
                     ask(&mut state, "values-pages", Phase::Describing)
                 }
                 ("values-pages", refusal) => {
@@ -2888,7 +3262,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|(_, words)| words.as_str())
                         .collect();
                     let told = differing.join("; ");
-                    if compared.ok {
+                    if compared.oks.is_empty() {
+                        // Nothing stated holds nothing: the lands are
+                        // unchecked, and the person is asked.
+                        made(
+                            &mut state,
+                            "unchecked",
+                            false,
+                            "the land pattern's page stated no value to hold the lands to",
+                        )
+                    } else if compared.ok {
                         made(&mut state, "match", true, "")
                     } else if state.ask_lands {
                         // The person sees what differs beside the land
@@ -2962,6 +3345,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     struct Found {
                         document: String,
                         pin_table: u32,
+                        #[serde(default)]
+                        pin_table_last: Option<u32>,
                         drawing: u32,
                         #[serde(default)]
                         land_pattern: Option<u32>,
@@ -2991,6 +3376,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
+                                // A last page that is the first says nothing more.
+                                pin_table_last: found
+                                    .pin_table_last
+                                    .filter(|last| *last != found.pin_table)
+                                    .unwrap_or(0),
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
                                 ordering: found.ordering.unwrap_or(0),
@@ -3033,6 +3423,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 )),
                                 Some(count) => [
                                     ("pin_table", pages.pin_table, true),
+                                    ("pin_table_last", pages.pin_table_last, false),
                                     ("drawing", pages.drawing, true),
                                     ("land_pattern", pages.land_pattern, false),
                                     ("ordering", pages.ordering, false),
@@ -3047,6 +3438,24 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     )
                                 }),
                             };
+                            // The pin table's pages run forward, and not past
+                            // what one read takes.
+                            let problem = problem.or_else(|| {
+                                let (first, last) = (pages.pin_table, pages.pin_table_last);
+                                if last == 0 {
+                                    None
+                                } else if last < first {
+                                    Some(format!(
+                                        "pin_table_last is page {last}, before the pin table's first page {first}; give the last page the table runs onto, or leave it out."
+                                    ))
+                                } else if last - first + 1 > MAX_PIN_TABLE_PAGES {
+                                    Some(format!(
+                                        "The pin table runs from page {first} to {last}, more than {MAX_PIN_TABLE_PAGES} pages; give the pages of the pin table alone."
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
                             // Each function table a page of a document given.
                             let problem = problem.or_else(|| {
                                 pages.function_tables.iter().find_map(|table| {
@@ -3119,6 +3528,51 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             limit,
                             "Give the pitch as a number with its unit, for example 0.95mm.".into(),
                         ),
+                        // No package code printed: said so, unverified (the
+                        // page cannot show an absence), and the generator is
+                        // found by the part number.
+                        Some(package) if package.code.trim().eq_ignore_ascii_case(NO_CODE) => {
+                            state.code = NO_CODE.into();
+                            state.code_none = true;
+                            state.terminals = package.terminals;
+                            state.pitch = package.pitch.trim().to_string();
+                            let mut none = decision(
+                                "package/code",
+                                KIND_CODE,
+                                format!("Which package has {}?", state.part),
+                                answer(
+                                    NO_CODE,
+                                    "model",
+                                    format!(
+                                        "Pages {} print no package code; the generator is found by the part number.",
+                                        pages_to_read(&state.pages)
+                                    ),
+                                    vec![verified(
+                                        "written-on-page",
+                                        false,
+                                        "the pages print no package code, which no page can show",
+                                    )],
+                                    Confidence::Low,
+                                ),
+                                Status::Unverified,
+                            );
+                            none.candidates = vec![Candidate {
+                                value: NO_CODE.into(),
+                                title: "No package code printed".into(),
+                                evidence: vec![Evidence {
+                                    source: Source::Document,
+                                    reference: state.pages.document.clone(),
+                                    page: state.pages.drawing,
+                                    location: "package drawing".into(),
+                                    quote: String::new(),
+                                }],
+                            }];
+                            let mut requests = vec![Request::Record {
+                                decisions: vec![none],
+                            }];
+                            requests.extend(ask(&mut state, "match", Phase::Matching));
+                            requests
+                        }
                         Some(package) if !package.code.trim().is_empty() => {
                             state.code = package.code.trim().to_string();
                             state.terminals = package.terminals;
@@ -3134,17 +3588,38 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 "rules" => rules::modelled(&mut state, &answers, &handles, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
-                "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                "pins" => match pins::counted_answer(&mut state, &answers) {
+                    // No rows past the first chunk: the table has ended.
+                    Some(text) if pins::past_the_end(&state, text) => {
+                        ask(&mut state, "pin-count", Phase::PinCount)
+                    }
                     Some(text) => match pins::edit_params(&state, text) {
                         // The rows make an edit the wire cannot carry: fewer
                         // rows a chunk.
-                        Ok((params, _)) if params.len() > pins::EDIT_BYTES => pins::too_large(
+                        Ok(edit) if edit.params.len() > pins::EDIT_BYTES => pins::too_large(
                             &mut state,
                             "makes an edit larger than a request carries",
                         ),
-                        Ok((params, seen)) => {
+                        Ok(pins::Edited {
+                            params,
+                            kept,
+                            more,
+                            seen,
+                        }) => {
                             pins::measured(&mut state, text.len(), params.len(), seen.len());
-                            state.pin_edit = params;
+                            // A split row's edits are made when they go out,
+                            // from the answer read again: its text would pass
+                            // the state's bound beside the rows' own.
+                            state.pin_edit = if more > 0 { String::new() } else { params };
+                            state.pin_answer = if more > 0 {
+                                handles.first().cloned().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            state.pin_more_sent = 0;
+                            state.pin_kept = kept;
+                            state.pin_more = more;
+                            state.after_next = pins::row_words(seen.last());
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }

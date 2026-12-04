@@ -827,6 +827,22 @@ impl Presets {
         // decides only among the presets the geometry leaves: a preset it
         // names that does not fit otherwise (the 3-lead SOT-23 for a code
         // "SOT-23" with five terminals) rules out none of the others.
+        // The part number names a preset by the longest of its declared
+        // names that leads the number, ending where a part ends
+        // (`ESP32-S31-WROOM-3` leads `ESP32-S31-WROOM-3-N16R32V`; of that
+        // and `WROOM-3`, the longer). Without a code it decides among the
+        // presets that fit; with one, it is said.
+        let by_mpn = |candidate: &Candidate| -> usize {
+            ask.mpn.map_or(0, |mpn| {
+                candidate
+                    .names
+                    .iter()
+                    .filter(|n| names_apart(mpn, n))
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0)
+            })
+        };
         let mut out = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             super::check_cancelled()?;
@@ -834,7 +850,14 @@ impl Presets {
             let mut why = Vec::new();
             if let Some(terminals) = ask.terminals {
                 let n = candidate.lands.len();
-                if n != terminals {
+                if n != terminals && by_mpn(candidate) > 0 {
+                    // A count read off the pages decides only among the
+                    // presets nothing names: one the part number names
+                    // keeps its own, and the pins are held to it later.
+                    why.push(format!(
+                        "{n} lands, not the {terminals} asked; the part number names it, so its own count stands"
+                    ));
+                } else if n != terminals {
                     fits = false;
                     why.push(format!("{n} lands, not {terminals}"));
                 }
@@ -875,12 +898,6 @@ impl Presets {
                     },
                 }
             }
-            if let Some(mpn) = ask.mpn {
-                let asked = plain(mpn);
-                if candidate.names.iter().any(|n| asked.contains(n.as_str())) {
-                    why.push("the part number names it".to_owned());
-                }
-            }
             out.push((
                 Assessed {
                     name: candidate.name.clone(),
@@ -900,6 +917,13 @@ impl Presets {
             .iter()
             .zip(&out)
             .any(|(candidate, (assessed, _))| assessed.fits && named(candidate));
+        let longest = candidates
+            .iter()
+            .zip(&out)
+            .filter(|(_, (assessed, _))| assessed.fits)
+            .map(|(candidate, _)| by_mpn(candidate))
+            .max()
+            .unwrap_or(0);
         let mut out: Vec<(bool, Assessed)> = candidates
             .iter()
             .zip(out)
@@ -915,11 +939,28 @@ impl Presets {
                     };
                     why.insert(0, said);
                 }
+                if let Some(mpn) = ask.mpn {
+                    let length = by_mpn(candidate);
+                    if ask.package.is_none() && longest > 0 {
+                        if length == longest {
+                            why.insert(0, format!("named by the part number {mpn}"));
+                        } else {
+                            assessed.fits = false;
+                            why.insert(0, format!("not named by the part number {mpn}"));
+                        }
+                    } else if length > 0 {
+                        why.push("the part number names it".to_owned());
+                    }
+                }
                 if why.is_empty() {
                     why.push("nothing asked rules it out".to_owned());
                 }
                 assessed.why = why.join("; ");
-                (named(candidate), assessed)
+                (
+                    named(candidate)
+                        || (ask.package.is_none() && longest > 0 && by_mpn(candidate) == longest),
+                    assessed,
+                )
             })
             .collect();
         // The rows in the order every caller shows them: the presets the
@@ -930,7 +971,9 @@ impl Presets {
         // Without lands, what is asked chooses only when exactly one preset
         // fits it; several are never picked between silently.
         let chosen = match (ask.pads, &chosen) {
-            (None, Err(_)) if ask.package.is_some() || ask.terminals.is_some() => {
+            (None, Err(_))
+                if ask.package.is_some() || ask.terminals.is_some() || ask.mpn.is_some() =>
+            {
                 let fitting: Vec<&Assessed> = out.iter().filter(|a| a.fits).collect();
                 match fitting.as_slice() {
                     [one] => Ok(one.name.clone()),

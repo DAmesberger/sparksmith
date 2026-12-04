@@ -1450,3 +1450,54 @@ fn pinout_rows_give_a_run_of_the_working_document_in_order() {
         assert_eq!(refused["error"]["code"], "assist.pinout_rows", "{refused}");
     }
 }
+
+/// A pin row printed with many numbers (a module's GND on 32 pads) stays
+/// one row of the working document, its numbers each a pad.
+#[test]
+fn a_row_printed_with_many_numbers_is_one_row_on_each() -> TestResult {
+    let mut session = Session::fixture(Engine::default());
+    let reply = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "new": true,
+        "variants": [{"name": "MODULE", "terminal_count": 99}],
+        "pins": [{"row": "r1", "name": "GND", "number": {"MODULE": "1, 2, 26, 47, 48, 72~90, 92~99"},
+            "class": "electrical", "functions": [{"label": "GND"}]}]}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let summary = &reply["result"]["document"];
+    assert_eq!(summary["pins"], 1, "{reply}");
+    assert_eq!(summary["variants"]["MODULE"]["numbered"], 32, "{reply}");
+    let bad = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": reply["result"]["handle"].clone(),
+        "pins": [{"row": "r2", "name": "VDD", "number": {"MODULE": "3, 90~72"}}]}}));
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(bad.to_string().contains("90~72"), "{bad}");
+    Ok(())
+}
+
+/// A row given again under another name is not replaced silently: the
+/// edit's reply names it, for the caller to settle; given again under
+/// its own name, it is not named.
+#[test]
+fn a_row_replaced_under_another_name_is_named() -> TestResult {
+    let mut session = Session::fixture(Engine::default());
+    let pin = |name: &str| {
+        json!({"row": "r26", "name": name, "number": {"MODULE": "26"},
+        "class": "electrical", "functions": [{"label": name}]})
+    };
+    let first = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "new": true,
+        "variants": [{"name": "MODULE", "terminal_count": 99}],
+        "pins": [pin("IO26")]}}));
+    assert_eq!(first["ok"], true, "{first}");
+    let handle = first["result"]["handle"].clone();
+    let same = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle.clone(), "pins": [pin("IO26")]}}));
+    assert!(same["result"]["renamed"].is_null(), "{same}");
+    let other = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle, "pins": [pin("GND")]}}));
+    assert_eq!(
+        other["result"]["renamed"],
+        json!(["r26: IO26, now GND"]),
+        "{other}"
+    );
+    Ok(())
+}

@@ -182,17 +182,12 @@ fn the_shipped_index_stays_under_one_kib() -> Fallible {
     Ok(())
 }
 
-/// A host with the shipped workflow's modules and entries, and `view`.
+/// A host with this program's modules and entries, and `view`.
 struct Fake;
 
 impl Catalog for Fake {
     fn module_version(&self, id: &str) -> Option<(u16, u16)> {
-        match id {
-            "library" => Some((6, 0)),
-            "generators" => Some((4, 0)),
-            "assist" => Some((2, 0)),
-            _ => None,
-        }
+        HostCatalog.module_version(id)
     }
 
     fn entry(&self, name: &str) -> Option<(String, Class)> {
@@ -209,10 +204,14 @@ fn availability_names_versions_entries_and_reach() -> Fallible {
     let mut workflow = shipped()?;
     assert_eq!(workflow.availability(&Fake), Vec::<String>::new());
     workflow.needs[0].major = 2;
+    let needed = workflow.needs[0].minor;
     workflow.reach.insert("library".into(), Class::Read);
     let why = workflow.availability(&Fake);
+    let (major, minor) = HostCatalog.module_version("library").ok_or("no library")?;
     assert!(
-        why.contains(&"needs library 2.0; this host has library 6.0".to_owned()),
+        why.contains(&format!(
+            "needs library 2.{needed}; this host has library {major}.{minor}"
+        )),
         "{why:?}"
     );
     assert!(

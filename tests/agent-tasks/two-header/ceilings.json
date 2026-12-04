@@ -1,9 +1,9 @@
 {
-  "model_request_bytes": 60074,
-  "estimated_prompt_tokens": 18951,
-  "visible_reply_bytes": 3182,
+  "model_request_bytes": 61084,
+  "estimated_prompt_tokens": 19288,
+  "visible_reply_bytes": 3176,
   "saved_path": {
-    "visible": 138,
-    "prompt": 142
+    "visible": 132,
+    "prompt": 136
   }
 }

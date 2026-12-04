@@ -52,7 +52,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "library",
-        (6, 3),
+        (6, 5),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
@@ -82,7 +82,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "assist",
-        (2, 4),
+        (2, 5),
         "Assistant",
         "Documents attached to an assistant run, its working pinout documents, its workflows and their cards in the chat, and its questions to the person.",
     ),
@@ -100,7 +100,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "kicad",
-        (1, 2),
+        (1, 3),
         "KiCad",
         "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
     ),

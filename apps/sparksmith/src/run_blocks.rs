@@ -209,10 +209,20 @@ impl RunBlock {
                 serde_json::from_value(row).map_err(|e| format!("{RECORD_FILE}: {e}"))?;
             block.apply(&row);
         }
+        let run = read(RUN_FILE)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        // What the run held by handle, put into each item as the live run
+        // showed it: the record keeps the data as the plugin wrote it.
+        if let Some(blobs) = run.as_ref().and_then(|run| {
+            serde_json::from_value::<sparksmith_assist::engine::Blobs>(run["run"]["blobs"].clone())
+                .ok()
+        }) {
+            block.put_held(&blobs);
+        }
         // The kept run says how it ended when its rows were cut short.
         if block.ended.is_none()
-            && let Ok(text) = read(RUN_FILE)
-            && let Ok(run) = serde_json::from_str::<Value>(&text)
+            && let Some(run) = run
             && let Ok(ended) = serde_json::from_value::<sparksmith_assist::engine::Ended>(
                 run["run"]["ended"].clone(),
             )
@@ -223,6 +233,18 @@ impl RunBlock {
             });
         }
         Ok(block)
+    }
+
+    /// Each item's data with what the run held by handle put in (a
+    /// `{"$ref": handle, "at"?: pointer}` object), for every item and
+    /// every kind of cell. A handle the run no longer holds leaves the item
+    /// as the plugin wrote it.
+    fn put_held(&mut self, blobs: &sparksmith_assist::engine::Blobs) {
+        for item in self.items.values_mut() {
+            if let Ok(data) = blobs.resolve(&item.data, &Value::Null) {
+                item.data = data;
+            }
+        }
     }
 
     /// One row of the record: the event the step was given, then what it
