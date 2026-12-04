@@ -4160,16 +4160,20 @@ fn a_row_too_large_for_one_edit_goes_in_several_never_refused() -> Fallible {
             .get(&format!("pin/6/function/{}/direction", long(31)))
             .is_some()
     );
-    // The state's peak, against the same run with short labels: a stage
-    // past its use keeps none of its pins, so the long labels stay under
-    // the step's bound with room to spare.
+    // The state does not grow with the labels: each stage keeps its pins
+    // only while it works on them, so the same run with short labels peaks
+    // within a small fixed margin, both well under the step's bound.
     let short = fb_run(&|k: usize| format!("F{k:02}"))?;
     let (long_peak, short_peak) = (peak_state(&ran.record), peak_state(&short.record));
     eprintln!("PEAK long {long_peak} short {short_peak}");
     assert!(long_peak > 0 && short_peak > 0, "no state size recorded");
     assert!(
-        long_peak + 2 * 1024 <= 24 * 1024,
-        "{long_peak} bytes of state (short labels: {short_peak}) leave less than 2 KiB under the bound"
+        long_peak <= short_peak + 2 * 1024,
+        "long labels keep {long_peak} bytes of state, short ones {short_peak}"
+    );
+    assert!(
+        long_peak + 8 * 1024 <= 24 * 1024,
+        "{long_peak} bytes of state leave less than 8 KiB under the bound"
     );
     Ok(())
 }
