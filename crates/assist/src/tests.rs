@@ -1299,11 +1299,13 @@ fn what_an_interrupted_run_left_is_never_completed_by_another() -> Fallible {
     Ok(())
 }
 
-/// The chat reaches the person's library folders, as a part design run
-/// does: it lists them (with where their own library is made), and making
-/// their own library or publishing a part to a folder asks the person,
-/// never refused as out of reach. With their Allow, My library is made
-/// where the host keeps it and listed as a folder that takes writes.
+/// The chat reaches no settings but the two a part needs to go to the
+/// person's library: it lists their library folders (with where their own
+/// library is made), and making their own library or publishing to a
+/// folder asks them. Every other library setting (adding, removing or
+/// turning a folder off, any folder at a path, the online account) stays
+/// out of its reach. With their Allow, My library is made where the host
+/// keeps it and listed as a folder that takes writes.
 #[test]
 fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fallible {
     let reach = crate::chat::ChatLibrary::locate()?.reach;
@@ -1330,8 +1332,7 @@ fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fal
         personal.display().to_string(),
         "{listed}"
     );
-    let create = json!({"name": "library.source.create",
-        "params": {"personal": true, "name": "My library"}});
+    let create = json!({"name": "library.source.personal", "params": {"name": "My library"}});
     let publish = json!({"name": "library.publish_to_folder", "params": {
         "library": "0123456789abcdef0123456789abcdef",
         "root": {"kind": "part", "id": 1, "revision": 1}},
@@ -1343,6 +1344,29 @@ fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fal
             reply["error"]["code"], "gate.needs_person",
             "{call}: {reply}"
         );
+    }
+    let path = personal.display().to_string();
+    for (tool, call) in [
+        (
+            "act",
+            json!({"name": "library.source.remove", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.enable", "params": {"path": path, "enabled": false}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.add", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.create", "params": {"path": path, "name": "Elsewhere"}}),
+        ),
+        ("query", query("library.account", json!({}))),
+    ] {
+        let reply = verb_as(&mut session, &reach, tool, call.clone());
+        assert_eq!(reply["error"]["code"], "gate.reach", "{call}: {reply}");
     }
     assert!(!personal.exists());
     // Their Allow makes it.

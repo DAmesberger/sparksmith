@@ -337,8 +337,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // kicad.read, kicad.compare_copper, kicad.build, library.match_generators;
     // then library.compare_lands and library.value_on_page.
     // then library.compare_pins; then library.explain_rules and library.rule_sweep;
-    // then assist.review_report; then assist.pinout_rows.
-    assert_eq!(catalog.len(), 82);
+    // then assist.review_report; then assist.pinout_rows; then
+    // library.source.personal.
+    assert_eq!(catalog.len(), 83);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -1030,6 +1031,7 @@ fn every_document_changing_request_requires_an_expected_revision() {
         "project.export_fabrication",
         "library.source.add",
         "library.source.create",
+        "library.source.personal",
         "library.source.remove",
         "library.source.enable",
         "library.favourite",

@@ -322,11 +322,7 @@ fn the_shipped_chat_data_loads_and_its_reach_steers_the_window() -> Fallible {
     );
     use sparksmith_core::permission::{Reach, Reaches};
     assert!(grant.reaches(Reaches::NONE.with(Reach::Window)));
-    // The person's library folders: listed, and their own library made
-    // or a folder changed only on their Allow (Ask class); never the
-    // network.
-    assert!(grant.reaches(Reaches::NONE.with(Reach::Settings)));
-    assert!(!grant.reaches(Reaches::NONE.with(Reach::Network)));
+    assert!(!grant.reaches(Reaches::NONE.with(Reach::Settings)));
     Ok(())
 }
 

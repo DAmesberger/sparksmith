@@ -2,5 +2,5 @@
  {"id":"datasheet-to-body","version":"1.2","digest":"sha256:db3d0853b0a7b94ef17de7c4bcfb3c23613cf4f4dddb819ba19411ffddf71a5c","folder":"library/assist/workflows/datasheet-to-body"},
  {"id":"datasheet-to-component","version":"1.2","digest":"sha256:fd9dcc08984796d51572c2a8a96f94bccf35cbf0d209f64de46137abdd55e509","folder":"library/assist/workflows/datasheet-to-component"},
  {"id":"kicad-import","version":"0.8","digest":"sha256:afa4b62d2c96390fd0cd8b4633090a303826bc7bbeb00f210f594298f18d007e","folder":"library/assist/workflows/kicad-import"},
- {"id":"part-design","version":"0.16","digest":"sha256:0e15549a8c8780376ca8330b26267c664f9fa9589a8103de0d3a6207fd1a919b","folder":"library/assist/workflows/part-design"}
+ {"id":"part-design","version":"0.17","digest":"sha256:a61dd2e341b868657f081e0fdec61f649b7ce9837761b92c6e6682515349927d","folder":"library/assist/workflows/part-design"}
 ]}

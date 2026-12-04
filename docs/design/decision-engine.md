@@ -553,7 +553,7 @@ A plugin's run reaches every class under the app's grant: `read` and `edit` dire
 | The window beyond three entries (`view.context`, `view.open`, `view.select`): the camera, the layers shown, the active tool, a highlight that is not a selection | Never needed by an agent | Entries in `view`, each a minor of the module |
 | The app's own commands (the palette's list) | They live in the app's tables (`apps/sparksmith/src/commands.rs:812`), not in the catalog. Design commands all have entries; window commands (zoom to fit, open a panel) do not | The `view` entries above. A plugin never opens a dialog: programmatic calls never do |
 | A file of its own kind written to disk | `files` has three entries (new, open, save); fabrication and 3D exports have their own ask entries | One ask entry that writes a plugin's export through the person's Allow |
-| Settings other than the library folders, and the network | The chat and a run reach the person's library folders (`settings` reach: listing them, and on the person's Allow making their own library or changing a folder, each Ask class); no other setting is an entry. The network is the host's, through the `url` Ask | Nothing: it stays so |
+| Settings and the network | Outside reach by design; the network is the host's, through the `url` Ask | Nothing: it stays so |
 | Data of its own that outlives a run | A run has its state and its record, nothing else | A small settings store per plugin, per person and per project, as two entries |
 | Acting when nobody started it | A run is its caller's; a resident run has no caller. `Principal::Plugin` is not built (`gate.rs:178-188`) | That principal, with its own grant in Settings |
 

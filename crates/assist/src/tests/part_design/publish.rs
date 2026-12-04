@@ -636,7 +636,7 @@ fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallib
         sheet.clone(),
         "Exemplar EXR-6DBVR",
         Chooser {
-            allows: vec!["library.source.create", "library.publish_to_folder"],
+            allows: vec!["library.source.personal", "library.publish_to_folder"],
             ..Chooser::default()
         },
         &mut session,
@@ -740,7 +740,7 @@ fn holds(folder: &Path) -> bool {
 fn my_library_is_offered_beside_a_folder_that_takes_writes_and_the_person_picks() -> Fallible {
     let dir = tempfile::tempdir()?;
     let sheet = datasheet(&dir, "SOT-23-6")?;
-    let allows = vec!["library.source.create", "library.publish_to_folder"];
+    let allows = vec!["library.source.personal", "library.publish_to_folder"];
 
     // The first choice, My library: made, and the part is there alone.
     let (mut session, personal, folder) = fresh_with_a_folder(&dir.path().join("a"))?;
@@ -827,7 +827,7 @@ fn a_part_already_published_here_is_offered_to_a_library_folder() -> Fallible {
     let again = run_as(
         &bundle()?,
         Chooser {
-            allows: vec!["library.source.create", "library.publish_to_folder"],
+            allows: vec!["library.source.personal", "library.publish_to_folder"],
             ..Chooser::default()
         },
         sheet,

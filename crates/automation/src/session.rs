@@ -233,6 +233,13 @@ pub struct SourceCreateParams {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct SourcePersonalParams {
+    /// Its display name.
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SourceEnableParams {
     pub path: FilePath,
     pub enabled: bool,
@@ -403,6 +410,10 @@ pub enum Request {
     /// Create an empty library folder and add it as a writable source.
     #[serde(rename = "library.source.create")]
     SourceCreate(SourceCreateParams),
+    /// Make the person's own library, My library, where the host keeps it
+    /// (`personal` in `library.sources`), or add it back if it is there.
+    #[serde(rename = "library.source.personal")]
+    SourcePersonal(SourcePersonalParams),
     /// Remove a source from the settings; the folder is untouched.
     #[serde(rename = "library.source.remove")]
     SourceRemove(PathParams),
@@ -643,6 +654,7 @@ declare_requests! {
     Sources "library.sources" Read "List library folders" [in library, link, reach(Settings)],
     SourceAdd "library.source.add" Ask "Add a library folder" [in library, reach(Settings)],
     SourceCreate "library.source.create" Ask "Create a library folder" [in library, reach(Settings)],
+    SourcePersonal "library.source.personal" Ask "Make your own library" [in library, reach(Settings), since(6, 5)],
     SourceRemove "library.source.remove" Ask "Remove a library folder" [in library, reach(Settings)],
     SourceEnable "library.source.enable" Ask "Turn a library folder on or off" [in library, reach(Settings)],
     Account "library.account" Read "Online library sign-in" [in library, reach(Settings), since(3, 14)],
@@ -937,6 +949,11 @@ impl Request {
                 SourceCreate,
                 "Create an empty library folder and add it as a writable source.",
                 "Create an empty library folder and add it as a writable source, at path, or with personal the person's own library where the host keeps it (library.sources' personal; added back if a library is there). Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
+            ),
+            entry!(
+                SourcePersonal,
+                "Make the person's own library, My library, and add it as a writable source.",
+                "Make the person's own library, My library, where the host keeps it (library.sources' personal), and add it as a writable source; added back if it is there already. It names no path. Then library.publish_to_folder publishes a part there.",
             ),
             entry!(
                 SourceRemove,
@@ -1980,6 +1997,10 @@ impl Session {
                         .into());
                     }
                 };
+                return Ok(json!({"created": created, "sources": self.sources.list()}));
+            }
+            Request::SourcePersonal(params) => {
+                let created = self.sources.personal_library(&params.name)?;
                 return Ok(json!({"created": created, "sources": self.sources.list()}));
             }
             Request::SourceRemove(params) => {

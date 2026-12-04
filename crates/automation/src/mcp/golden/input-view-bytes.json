@@ -215,6 +215,7 @@
   "library.source.add": 730,
   "library.source.create": 978,
   "library.source.enable": 583,
+  "library.source.personal": 589,
   "library.source.remove": 574,
   "library.sources": 460,
   "library.standard_fields": 665,

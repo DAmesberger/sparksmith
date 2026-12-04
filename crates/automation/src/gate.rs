@@ -84,6 +84,13 @@ pub struct Grant {
     /// A path a call names is the folders' to judge, not this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reach: Option<Vec<Reach>>,
+    /// Entries this grant reaches whatever they declare touching: a
+    /// profile's narrow exceptions to `reach` (the chat lists the library
+    /// folders and makes the person's own library, without reaching the
+    /// rest of their settings). Each still stands at its module's ceiling
+    /// and its own class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
 }
 
 /// Every declared module up to Ask: what a run's flags allow.
@@ -109,6 +116,7 @@ impl Grant {
             folders: folders.into_iter().collect(),
             modules: every_module(),
             reach: None,
+            entries: Vec::new(),
         }
     }
 
@@ -132,6 +140,7 @@ impl Grant {
             folders: folders.into_iter().collect(),
             modules,
             reach: None,
+            entries: Vec::new(),
         }
     }
 
@@ -155,6 +164,13 @@ impl Grant {
         self.reach
             .as_ref()
             .is_none_or(|allowed| reaches.iter().all(|r| allowed.contains(&r)))
+    }
+
+    /// Whether the entry `name`, declaring it touches `reaches`, is within
+    /// this grant's reach: named among its [`Self::entries`], or every
+    /// reach it declares allowed.
+    pub fn reaches_entry(&self, name: &str, reaches: Reaches) -> bool {
+        self.entries.iter().any(|e| e == name) || self.reaches(reaches)
     }
 
     /// This grant held to `ceiling` as well: each module at the lower of
@@ -344,7 +360,10 @@ pub fn decide_entries(
             ),
         ));
     }
-    if let Some(subject) = subjects.iter().find(|s| !grant.reaches(s.reach)) {
+    if let Some(subject) = subjects
+        .iter()
+        .find(|s| !grant.reaches_entry(s.name, s.reach))
+    {
         return Decision::Refuse(beyond_reach(subject, grant));
     }
     for subject in subjects {

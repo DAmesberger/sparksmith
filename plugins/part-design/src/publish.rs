@@ -735,8 +735,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         // keeps it (or adds back the one already there); the run names no
         // path.
         "pub-create" => call(
-            "library.source.create",
-            alloc::format!("{{\"personal\":true,\"name\":{}}}", json(&state.folder[1])),
+            "library.source.personal",
+            alloc::format!("{{\"name\":{}}}", json(&state.folder[1])),
             &["/created/library"],
             false,
         ),
