@@ -18,6 +18,7 @@ fn row(n: u64, event: Event, requests: Vec<Request>) -> StepRow {
         n,
         event,
         state_sha256: String::new(),
+        state_bytes: 0,
         requests,
         fuel: 0,
         ms: 0.0,
