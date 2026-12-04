@@ -88,11 +88,21 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let picked = self
-                    .picks
-                    .iter()
-                    .find(|(id, _)| *id == decision.id)
-                    .map(|(_, value)| (*value).to_owned());
+                // A decision's picks in order: each but the last is taken
+                // once (a card shown again takes the next).
+                let at = self.picks.iter().position(|(id, _)| *id == decision.id);
+                let picked = at.map(|at| {
+                    let value = self.picks[at].1.to_owned();
+                    if self
+                        .picks
+                        .iter()
+                        .skip(at + 1)
+                        .any(|(id, _)| *id == decision.id)
+                    {
+                        self.picks.remove(at);
+                    }
+                    value
+                });
                 let first = picked.or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
@@ -2464,6 +2474,133 @@ fn an_answer_cut_off_at_the_output_limit_is_told_so_on_the_next_attempt() -> Fal
     Ok(())
 }
 
+/// Audit finding 5: the values item told counts from lengths by the
+/// parameter's name (…count, …pins, …rows), so `leads_s`, a count, was
+/// shown in mm and a typed 3 became 3 mm. The generator declares each
+/// parameter's type: a count is shown and taken as it is.
+#[test]
+fn a_count_whose_name_says_nothing_is_shown_and_taken_as_a_count() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let with_leads = |id: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {"leads_s": 3, "leads_n": 3, "lead_thickness": "0.3 mm",
+                    "body_width": "1.6 mm", "span": "2.8 mm", "foot_length": "0.45 mm"},
+                "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+        )
+    };
+    let person = Chooser {
+        picks: vec![("package/values", "edit")],
+        acts: vec!["values", "make"],
+        values: vec![json!({"cells": [
+            {"part": "values", "row": "leads_s", "column": "value", "value": "3"},
+            {"part": "values", "row": "lead_thickness", "column": "value", "value": "0.1"}]})],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            with_leads("a3"),
+            with_leads("a4"),
+            with_leads("a5"),
+        ],
+        &mut session,
+    )?;
+    let first = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "values")
+        .map(|(_, data)| data.clone())
+        .ok_or_else(|| format!("no values item\n{}", ran.record))?;
+    let row = |param: &str| {
+        first["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["param"] == param))
+            .map(|r| (r["value"].clone(), r["unit"].clone()))
+    };
+    assert_eq!(row("leads_s"), Some((json!("3"), json!(""))), "{first}");
+    assert_eq!(
+        row("lead_thickness"),
+        Some((json!("0.3"), json!("mm"))),
+        "{first}"
+    );
+    // Made with three leads, not 3 mm of them.
+    assert!(ran.record.contains(r#"\"leads_s\":3,"#), "{}", ran.record);
+    assert!(
+        !ran.record.contains(r#"\"leads_s\":3000000"#),
+        "{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// Audit finding 9: the generator card offered at most twelve fitting
+/// presets and dropped the rest unsaid. Every fitting preset is kept: the
+/// card shows twelve, says how many more fit, and shows the next ones.
+#[test]
+fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // A code no preset declares, with no count or pitch: every preset
+    // fits, far more than one card shows.
+    let unnamed = says("a2", "package", json!({"code": "XQZ-77", "terminals": 0}));
+    let person = Chooser {
+        picks: vec![("package/generator", "more"), ("package/generator", "none")],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "XQZ-77")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), unnamed],
+        &mut session,
+    )?;
+    let cards: Vec<Value> = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|row| row["requests"].as_array().cloned().unwrap_or_default())
+        .filter(|r| r["decide"]["decision"]["id"] == "package/generator")
+        .map(|r| r["decide"]["decision"].clone())
+        .collect();
+    assert!(cards.len() >= 2, "{}", ran.record);
+    let values = |card: &Value| -> Vec<String> {
+        card["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["value"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (first, second) = (values(&cards[0]), values(&cards[1]));
+    // Twelve presets, the next page, and none.
+    assert_eq!(first.len(), 14, "{first:?}");
+    assert_eq!(first[12], "more");
+    let more = &cards[0]["candidates"][12]["title"];
+    assert!(
+        more.as_str()
+            .is_some_and(|t| t.contains("more presets fit: show the next")),
+        "{more}"
+    );
+    // The second card shows other presets than the first.
+    assert!(
+        second
+            .iter()
+            .all(|v| v == "more" || v == "none" || !first.contains(v)),
+        "{second:?}"
+    );
+    Ok(())
+}
+
 /// The decision of the first card the run asked the person about with id
 /// `id`, as its record has it.
 fn decided(ran: &Ran, id: &str) -> Fallible<Value> {
@@ -2883,6 +3020,38 @@ impl sparksmith_automation::front::Asker for Unasked {
     }
 }
 
+thread_local! {
+    /// The entry whose replies [`AsTheApp`] garbles on this thread.
+    static GARBLED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Audit finding 2: a reply the plugin cannot decode was read as its
+/// type's default, and an empty preview reads as "no findings": the check
+/// passed open. Garbled preview replies now end the run, naming the
+/// codec's error; never as nothing found.
+#[test]
+fn a_preview_reply_that_does_not_read_fails_the_run_not_the_check() -> Fallible {
+    GARBLED.with(|g| g.set(Some("assist.pinout_preview")));
+    let ran = pins_run(vec![pin_rows("p1")]);
+    GARBLED.with(|g| g.set(None));
+    let ran = ran?;
+    // The step refuses (the run fails with its words), or a stage ends the
+    // run as failed: either way, saying the reply does not read.
+    let why = match &ran.outcome.end {
+        End::Failed(why) => why.clone(),
+        End::Ended(ended) if ended.outcome == Outcome::Failed => ended.summary.clone(),
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    assert!(why.contains("the engine's reply does not read as"), "{why}");
+    assert!(
+        ran.outcome
+            .ledger
+            .get("pins/table")
+            .is_none_or(|d| d.status != Status::Settled)
+    );
+    Ok(())
+}
+
 /// A session as the window's desk for a plugin run.
 struct AsTheApp<'a> {
     session: &'a mut Session,
@@ -2909,7 +3078,14 @@ impl crate::desk::Desk for AsTheApp<'_> {
         params: Value,
     ) -> Value {
         let mut asker = Unasked(self.unasked.clone());
-        crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params)
+        let mut reply =
+            crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params);
+        // A test may garble one entry's replies: what the plugin reads of
+        // them then does not decode.
+        if GARBLED.with(|g| g.get() == Some(entry)) && reply["ok"] == true {
+            reply["result"]["findings"] = json!("garbled");
+        }
+        reply
     }
 
     fn rehearse(

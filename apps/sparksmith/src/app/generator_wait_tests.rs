@@ -9,7 +9,7 @@ use sparksmith_core::library::generated::GeneratorScope;
 /// The window on its own runtime, and a command that makes a part, not yet
 /// made there.
 fn window() -> Fallible<(Ax, Operation)> {
-    let mut ax = Ax::new(Workspace::Schematic)?;
+    let ax = Ax::new(Workspace::Schematic)?;
     let request = MakeRequest {
         generator: "chip".into(),
         preset: Some("resistor-0603".into()),
@@ -18,9 +18,11 @@ fn window() -> Fallible<(Ax, Operation)> {
         values: Vec::new(),
     };
     let into = generators::Into::Part(GeneratorScope::Component);
-    let operation = generators::command(&ax.app.engine, &request, into)?;
-    let runtime = ax.app.generators.runtime.clone();
-    ax.app.engine.set_generators(runtime);
+    // The operation is made on a fork with a pool of its own, so the
+    // window's runtime has no answer for it yet and the command waits.
+    let mut fork = ax.app.engine.fork();
+    fork.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let operation = generators::command(&fork, &request, into)?;
     Ok((ax, operation))
 }
 

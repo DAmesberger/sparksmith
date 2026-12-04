@@ -479,6 +479,13 @@ impl Assistant {
         actions
     }
 
+    /// Whether the chat's own scroll (a reveal, a step brought into view)
+    /// is still on its way to its target.
+    #[cfg(test)]
+    pub(crate) fn scrolling(&self) -> bool {
+        self.steer.is_some()
+    }
+
     /// After the transcript's frame: whether it follows its end, from how
     /// its offset moved and who moved it. `drawn` is where a thing the
     /// chat scrolls to was drawn this frame.

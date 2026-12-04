@@ -459,9 +459,11 @@ fn the_model_tests_boards_build_through_the_entries_as_imported() -> Fallible {
 }
 
 /// The live demo's input (TLV757P): the model gave the package as
-/// "SOT-23 (DBV)" with five terminals on 0.95 mm. The vendor code in
-/// brackets and the family name without its pin-count suffix still name
-/// the SOT-23-5 preset, which is the one that fits.
+/// "SOT-23 (DBV)" with five terminals on 0.95 mm. Its part "SOT-23" leads
+/// the SOT-23-5 preset's declared alias "SOT-23-5", ending where a part
+/// ends, so it names that family; with five terminals the SOT-23-5 preset
+/// fits (audit finding 6: names as declared, no pin-count suffix made up,
+/// no substring).
 #[test]
 fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible {
     let mut session = Session::fixture(Engine::default());
@@ -478,6 +480,16 @@ fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible
         .filter_map(|r| r["preset"].as_str())
         .collect();
     assert!(fitting.contains(&"tabbed-sot-23-5"), "{matched}");
+    let sot = rows
+        .iter()
+        .find(|r| r["preset"] == "tabbed-sot-23-5")
+        .ok_or("the SOT-23-5 row")?;
+    assert!(
+        sot["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("named SOT-23 (DBV)")),
+        "{sot}"
+    );
     match fitting.as_slice() {
         [one] => assert_eq!(
             matched["chosen"].as_str().map(|c| c.ends_with(one)),
@@ -726,6 +738,102 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
     assert!(
         project.library.component(kept).is_some(),
         "the part published before the build is in the built project"
+    );
+    Ok(())
+}
+
+/// Audit finding 6: a code names a preset only by a name the generator
+/// declares, whole, or as its leading run ending where a part ends.
+/// "SOT-23-5" names the SOT-23-5 preset; "SOT-23" names the SOT-23 family
+/// (SOT-23-5, SOT-23-6) and no other shape. Without a terminal count the
+/// family's variants on 0.95 mm stay for the person, and a 0.95 mm part of
+/// another family is ruled out by the name.
+#[test]
+fn a_code_names_a_preset_by_a_declared_name_whole_not_by_a_part_of_one() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let mut row = |package: &str| -> Fallible<serde_json::Value> {
+        let matched = session.execute(Request::MatchGenerators(MatchParams {
+            package: Some(package.into()),
+            terminals: Some(5),
+            pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+            ..MatchParams::default()
+        }))?;
+        Ok(matched["presets"]
+            .as_array()
+            .ok_or("presets")?
+            .iter()
+            .find(|r| r["preset"] == "tabbed-sot-23-5")
+            .cloned()
+            .ok_or("the SOT-23-5 row")?)
+    };
+    let alias = row("SOT-23-5")?;
+    assert_eq!(alias["fits"], true, "{alias}");
+    assert!(
+        alias["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("named SOT-23-5")),
+        "{alias}"
+    );
+    let part = row("SOT-23")?;
+    assert_eq!(part["fits"], true, "{part}");
+    assert!(
+        part["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("named SOT-23")),
+        "{part}"
+    );
+    // Without a terminal count, "SOT-23" picks no variant: the 5- and
+    // 6-lead presets on 0.95 mm both fit, and the person chooses; a 0.95 mm
+    // DFN, of no SOT-23 name, is ruled out by the name.
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23".into()),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let fitting: Vec<&str> = matched["presets"]
+        .as_array()
+        .ok_or("presets")?
+        .iter()
+        .filter(|r| r["fits"] == true)
+        .filter_map(|r| r["preset"].as_str())
+        .collect();
+    for preset in ["tabbed-sot-23-5", "tabbed-sot-23-6"] {
+        assert!(fitting.contains(&preset), "{preset}: {fitting:?}");
+    }
+    assert!(
+        fitting.iter().all(|p| p.starts_with("tabbed-sot-23")),
+        "{fitting:?}"
+    );
+    assert!(matched["chosen"].is_null(), "{matched}");
+    Ok(())
+}
+
+/// The engine orders the rows for every caller: the presets the code names
+/// first (whole or by a leading run), then those that fit. "SOT-23 (DBV)"
+/// with no terminal count puts the SOT-23-5 and SOT-23-6 presets ahead of
+/// every other row, and every fitting row ahead of every other.
+#[test]
+fn the_presets_a_code_names_come_first_in_the_reply() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23 (DBV)".into()),
+        ..MatchParams::default()
+    }))?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    let at = |preset: &str| rows.iter().position(|r| r["preset"] == preset);
+    let (five, six) = (
+        at("tabbed-sot-23-5").ok_or("no SOT-23-5 row")?,
+        at("tabbed-sot-23-6").ok_or("no SOT-23-6 row")?,
+    );
+    let named = rows
+        .iter()
+        .take_while(|r| r["why"].as_str().is_some_and(|w| w.starts_with("named ")))
+        .count();
+    assert!(five < named && six < named, "{matched}");
+    let fitting = rows.iter().take_while(|r| r["fits"] == true).count();
+    assert!(
+        rows.iter().skip(fitting).all(|r| r["fits"] == false),
+        "{matched}"
     );
     Ok(())
 }

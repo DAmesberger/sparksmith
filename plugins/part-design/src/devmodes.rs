@@ -693,14 +693,16 @@ pub fn replied(
     view: &str,
     refusal: Option<Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     match (what, refusal) {
         ("dev-text", None) => {
             state.devices.text = handle;
             crate::ask(state, "dev-pins", Phase::Devices)
         }
         ("dev-pins", None) => {
-            let pins = crate::pins::rows_read(view);
+            let pins = match crate::pins::rows_read(view) {
+                Ok(pins) => pins,
+                Err(why) => return crate::unreadable(state, why),
+            };
             if let Some(per) = crate::pins::pins_fit(&pins) {
                 // More than the state keeps at once: fewer rows a chunk.
                 state.devices.per = per;
@@ -726,7 +728,7 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
             let pages = crate::rules::sections(&page.text);
@@ -769,7 +771,7 @@ pub fn replied(
                 #[serde(rename = "/findings", default)]
                 findings: Vec<Finding>,
             }
-            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let found: Found = decode!(state, view, "the engine's reply");
             let broken: Vec<String> = found
                 .findings
                 .into_iter()

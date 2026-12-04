@@ -1483,7 +1483,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         state.said.clear();
         return finish(state, "read", "the person left them unapplied.");
     }
-    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let answer: Answered = decode!(state, values, "the person's answer");
     let mut split = core::mem::take(&mut state.split);
     state.said.clear();
     for cell in answer.cells.iter().filter(|c| c.column == "direction") {
@@ -1759,16 +1759,14 @@ pub fn rows_call(state: &State, id: u32, from: u32, to: u32) -> Request {
 }
 
 /// The rows `assist.pinout_rows` answered with.
-pub fn rows_read(view: &str) -> Vec<Pin> {
+pub fn rows_read(view: &str) -> Result<Vec<Pin>, String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Rows {
         #[serde(rename = "/rows", default)]
         rows: Vec<Pin>,
     }
-    codec::read::<Rows>(view.as_bytes(), limits::EVENT_BYTES)
-        .unwrap_or_default()
-        .rows
+    crate::decoded::<Rows>(view, "the pinout's rows").map(|read| read.rows)
 }
 
 /// The rows `from` to `to` (1-based, inclusive) of a table of `terminals`

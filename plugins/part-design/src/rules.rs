@@ -939,7 +939,6 @@ pub fn replied(
     view: &str,
     refusal: Option<Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     match (what, refusal) {
         ("rule-templates", refusal) => {
             #[derive(Default, Deserialize)]
@@ -949,7 +948,7 @@ pub fn replied(
                 templates: BTreeMap<String, Template>,
             }
             if refusal.is_none() {
-                let read: Read = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                let read: Read = decode!(state, view, "the engine's reply");
                 state.rules.templates = read.templates;
             }
             if state.rules.templates.is_empty() {
@@ -965,7 +964,10 @@ pub fn replied(
             read(state)
         }
         ("rule-pins", None) => {
-            let pins = crate::pins::rows_read(view);
+            let pins = match crate::pins::rows_read(view) {
+                Ok(pins) => pins,
+                Err(why) => return crate::unreadable(state, why),
+            };
             if let Some(per) = crate::pins::pins_fit(&pins) {
                 // More than the state keeps at once: fewer rows a chunk.
                 state.rules.per = per;
@@ -996,7 +998,7 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
             let pages = sections(&page.text);
@@ -1047,7 +1049,7 @@ pub fn replied(
                     ),
                 );
             }
-            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let found: Found = decode!(state, view, "the engine's reply");
             let failed: Vec<String> = found
                 .findings
                 .into_iter()
@@ -1081,7 +1083,7 @@ pub fn replied(
                 rules: Vec<Explained>,
             }
             let read: Read = match &refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Read::default(),
             };
             let said = |label: &str| {
@@ -1150,7 +1152,7 @@ pub fn replied(
                     format!("The rules could not be swept: {}", refusal.message),
                 );
             }
-            let read: Read = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let read: Read = decode!(state, view, "the engine's reply");
             let mut wrong = Vec::new();
             for blocks in &read.rules {
                 let Some(rule) = state
@@ -1336,7 +1338,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         requests.extend(chunk_done(state, "left", "the person wrote no rule."));
         return requests;
     }
-    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let answer: Answered = decode!(state, values, "the person's answer");
     // A sourced rule stands unless removed; one without a source only
     // when accepted.
     for rule in &mut state.rules.rules {
