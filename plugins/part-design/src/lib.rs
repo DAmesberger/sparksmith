@@ -520,6 +520,20 @@ pub struct State {
     /// The parameters of the next `assist.pinout_edit`, while it is out.
     #[serde(default)]
     pub pin_edit: String,
+    /// A row too large for one edit: the handle of the model's answer it
+    /// came in, read again for each edit that adds the rest of its
+    /// functions (the functions themselves would pass the state's bound).
+    #[serde(default)]
+    pub pin_answer: String,
+    /// How many of that row's functions the first edit carried.
+    #[serde(default)]
+    pub pin_kept: u32,
+    /// The edits that add the row's other functions: how many there are,
+    /// and how many have been written.
+    #[serde(default)]
+    pub pin_more: u32,
+    #[serde(default)]
+    pub pin_more_sent: u32,
     /// The pin table's rows read and written so far: the next chunk
     /// starts after this row.
     #[serde(default)]
@@ -567,6 +581,10 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
+    /// How many rows the chunk's answer gave: fewer than asked, and the
+    /// pin table has ended.
+    #[serde(default)]
+    pub chunk_given: u32,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -2055,6 +2073,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_text: String::new(),
                 pin_doc: String::new(),
                 pin_edit: String::new(),
+                pin_answer: String::new(),
+                pin_kept: 0,
+                pin_more: 0,
+                pin_more_sent: 0,
                 chunk: 0,
                 rows_per: 0,
                 next_per: 0,
@@ -2070,6 +2092,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_cited: 0,
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
+                chunk_given: 0,
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -2265,6 +2288,27 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             }
                             requests
                         }
+                    }
+                }
+                ("pin-terminals", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Count {
+                        #[serde(rename = "/terminals", default)]
+                        terminals: u32,
+                    }
+                    if refusal.is_none() {
+                        let count: Count = crate::decoded(&view, "the engine's reply")?;
+                        state.terminals = count.terminals;
+                    }
+                    if state.terminals == 0 {
+                        pins::finish(
+                            &mut state,
+                            "unread",
+                            "The made package's terminals could not be counted, so the pin table cannot be read against them.",
+                        )
+                    } else {
+                        ask(&mut state, "pin-read", Phase::PinText)
                     }
                 }
                 ("pin-read", Some(refusal)) => pins::finish(&mut state, "unread", &refusal.message),
@@ -2463,7 +2507,44 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         state.pin_doc = edited.handle;
                     }
                     state.pin_edit.clear();
-                    pins::written(&mut state)
+                    // A row too large for one edit: its other functions next,
+                    // read again from the answer.
+                    if state.pin_more == 0 {
+                        pins::written(&mut state)
+                    } else {
+                        state.pin_more_sent = 1;
+                        ask(&mut state, "pin-reread", Phase::PinEdit)
+                    }
+                }
+                ("pin-reread", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows could not be read again: {}", refusal.message),
+                ),
+                // Edit 0 is the row with the functions that fit; the rest add.
+                ("pin-reread", None) => match pins::more_params(&state, &view, cut) {
+                    Ok(params) => {
+                        state.pin_edit = params;
+                        let next = if state.pin_more_sent == 0 {
+                            "pin-edit"
+                        } else {
+                            "pin-more"
+                        };
+                        ask(&mut state, next, Phase::PinEdit)
+                    }
+                    Err(why) => pins::refused(&mut state, why),
+                },
+                ("pin-more", Some(refusal)) => pins::refused(
+                    &mut state,
+                    format!("The rows do not make a pinout: {}", refusal.message),
+                ),
+                ("pin-more", None) => {
+                    state.pin_edit.clear();
+                    state.pin_more_sent = state.pin_more_sent.saturating_add(1);
+                    if state.pin_more_sent > state.pin_more {
+                        pins::written(&mut state)
+                    } else {
+                        ask(&mut state, "pin-reread", Phase::PinEdit)
+                    }
                 }
                 ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
                 ("pin-count", None) => {
@@ -3332,16 +3413,37 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                    // No rows past the first chunk: the table has ended.
+                    Some(text) if pins::past_the_end(&state, text) => {
+                        ask(&mut state, "pin-count", Phase::PinCount)
+                    }
                     Some(text) => match pins::edit_params(&state, text) {
                         // The rows make an edit the wire cannot carry: fewer
                         // rows a chunk.
-                        Ok((params, _)) if params.len() > pins::EDIT_BYTES => pins::too_large(
+                        Ok(edit) if edit.params.len() > pins::EDIT_BYTES => pins::too_large(
                             &mut state,
                             "makes an edit larger than a request carries",
                         ),
-                        Ok((params, seen)) => {
+                        Ok(pins::Edited {
+                            params,
+                            kept,
+                            more,
+                            seen,
+                        }) => {
                             pins::measured(&mut state, text.len(), params.len(), seen.len());
-                            state.pin_edit = params;
+                            // A split row's edits are made when they go out,
+                            // from the answer read again: its text would pass
+                            // the state's bound beside the rows' own.
+                            state.pin_edit = if more > 0 { String::new() } else { params };
+                            state.pin_answer = if more > 0 {
+                                handles.first().cloned().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            state.pin_more_sent = 0;
+                            state.pin_kept = kept;
+                            state.pin_more = more;
+                            state.chunk_given = u32::try_from(seen.len()).unwrap_or(u32::MAX);
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }
