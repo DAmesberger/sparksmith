@@ -187,10 +187,11 @@ fn question(state: &State) -> String {
     )
 }
 
-/// The pages read: the pin table's and those the outlines give for the
-/// modes, each once, as the document-text entry takes them.
+/// The pages read: every page of the pin table (a table that runs on keeps
+/// its notes on its last) and those the outlines give for the modes, each
+/// once, as the document-text entry takes them.
 pub fn pages(state: &State) -> Vec<u32> {
-    let mut pages = vec![state.pages.pin_table];
+    let mut pages = state.pages.pin_page_list();
     pages.extend(state.pages.modes.iter().copied());
     pages.sort_unstable();
     pages.dedup();

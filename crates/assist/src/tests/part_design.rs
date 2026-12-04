@@ -3478,6 +3478,111 @@ fn a_drawing_that_states_nothing_holds_nothing() -> Fallible {
     Ok(())
 }
 
+/// The live ESP32-S31 run made the part but could not publish it: the
+/// module generator draws one terminal per pad (99), the pin table's GND
+/// row stands on 32 of them, and the import kept one terminal for the row
+/// while the symbol and the binding still named the other 31. Now the
+/// import maps every pad of the row to its one terminal and draws the
+/// symbol again from the terminals: the check is clean and the part
+/// publishes.
+#[test]
+fn a_module_whose_ground_row_spans_many_pads_publishes() -> Fallible {
+    let ground: Vec<u32> = [1, 2, 26, 47, 48]
+        .into_iter()
+        .chain(72..=90)
+        .chain(92..=99)
+        .collect();
+    let mut rows: Vec<Value> = vec![json!({"number": "1, 2, 26, 47, 48, 72~90, 92~99",
+        "name": "GND", "type": "P",
+        "functions": [{"label": "GND", "direction": "power_input"}]})];
+    let mut table =
+        String::from("MODULE PIN TABLE NAME PIN NO TYPE GND 1, 2, 26, 47, 48, 72~90, 92~99 P ");
+    for n in (3..=99).filter(|n| !ground.contains(n)) {
+        rows.push(
+            json!({"number": n.to_string(), "name": format!("IO{n}"), "type": "I/O",
+            "functions": [{"label": format!("GPIO{n}"), "direction": "bidirectional"}]}),
+        );
+        table.push_str(&format!("IO{n} {n} I/O "));
+    }
+    assert_eq!(rows.len(), 68);
+    let dir = tempfile::tempdir()?;
+    let sheet = datasheet_ordering(&dir, "MODULE", &table, "ESP32-S31-WROOM-3")?;
+    let mut session = profiled_session();
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        n += 1;
+        let id = format!("m{n}");
+        if let Some((from, to)) = rows_asked(body) {
+            let asked: Vec<Value> = rows
+                .iter()
+                .skip(from as usize - 1)
+                .take((to + 1).saturating_sub(from) as usize)
+                .cloned()
+                .collect();
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": asked, "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        sheet,
+        "Espressif ESP32-S31-WROOM-3",
+        vec![
+            pages("a1", 2),
+            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says(
+                "a3",
+                "package-values",
+                json!({"params": {"width": "22±0.2 mm", "length": "30±0.2 mm",
+                    "height": "3.5±0.15 mm"}, "stated": {}}),
+            ),
+            says("unused", "pin-table", json!({})),
+            says("unused", "pin-defaults", json!({})),
+            says("unused", "device-modes", json!({})),
+            says("unused", "pin-rules", json!({})),
+            says("unused", "marking-page", json!({})),
+        ],
+        &mut session,
+    )?;
+    let (_, card) = result(&ran.outcome)?;
+    assert_eq!(card["pins"], "applied", "{card}\n{}", ran.record);
+    let End::Ended(ended) = &ran.outcome.end else {
+        return Err(format!("the run did not end: {card}").into());
+    };
+    // Published; the lands stay one open question (the drawing states no
+    // land value to hold them to).
+    assert!(
+        ended
+            .summary
+            .starts_with("Made and published Espressif ESP32-S31-WROOM-3"),
+        "{}\n{card}",
+        ended.summary
+    );
+    assert_eq!(card["lands"], "unchecked", "{card}");
+    Ok(())
+}
+
 /// The ESP32-S31 module's pin table prints GND as one row on dozens of
 /// pads ("1, 2, 26, 47, 48, 72~90, 92~99"). Made up at that scale: an
 /// LQFP-144 whose pins 105 to 144 are one GND row "105~144", 40 pads. The
@@ -4006,6 +4111,25 @@ fn a_pin_table_over_two_pages_is_read_whole() -> Fallible {
         "{answer:?}"
     );
     assert!(answer.why.contains("pages 1 to 2"), "{}", answer.why);
+    // The later stages read the table's pages too: the device modes read
+    // both (a table's notes are often on its last page), and the defaults
+    // name both.
+    assert!(
+        ran.record.contains(r#"\"pages\":\"1, 2\""#),
+        "the device modes did not read both pages\n{}",
+        ran.record
+    );
+    let defaults = ran
+        .outcome
+        .ledger
+        .get("pin/defaults")
+        .and_then(|d| d.answer.as_ref())
+        .ok_or("no defaults decision")?;
+    assert!(
+        defaults.why.starts_with("Pages 1 to 2 state"),
+        "{}",
+        defaults.why
+    );
     Ok(())
 }
 
