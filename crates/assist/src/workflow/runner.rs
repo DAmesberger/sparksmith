@@ -42,7 +42,7 @@ use crate::documents;
 use crate::model::record::WorkflowMark;
 use crate::model::{Budget, Message, ModelBackend, Part, Role};
 use crate::report::{self, RunFacts};
-use crate::run::{self, Conversation, Driver, Finish, Finished, RunConfig, ToolContext};
+use crate::run::{self, Conversation, Driver, Finished, RunConfig, ToolContext};
 use crate::usage::Tally;
 use crate::{Datasheet, Error, Event, Result, Stop};
 use serde_json::{Map, Value, json};
@@ -237,7 +237,6 @@ pub fn run_workflow(
             turn: None,
             legacy,
             facts: Vec::new(),
-            finish: Finish::StepResult,
             pages: None,
         },
         given: run.inputs,

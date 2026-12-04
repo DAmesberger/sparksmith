@@ -150,17 +150,6 @@ pub(crate) fn tally_facts(facts: &mut RunFacts, tally: &crate::usage::Tally) {
     facts.answer_chars = tally.answer_chars;
 }
 
-pub(crate) fn finish_facts(
-    facts: &mut RunFacts,
-    tally: &crate::usage::Tally,
-    stop: &crate::Stop,
-    session: &sparksmith_automation::Session,
-) {
-    tally_facts(facts, tally);
-    facts.stop = stop.to_string();
-    session_facts(facts, session);
-}
-
 /// What `session` holds after a run: its pins, its rules over their
 /// samples, its drafts and their findings.
 pub(crate) fn session_facts(facts: &mut RunFacts, session: &sparksmith_automation::Session) {

@@ -25,7 +25,7 @@ use crate::documents;
 use crate::harness::HarnessProfile;
 use crate::model::{DocumentSource, Message, ModelBackend, Part, Role, ToolSpec};
 use crate::report::{self, RunFacts};
-use crate::run::{self, Conversation, Driver, Finish, Finished, RunConfig, ToolContext};
+use crate::run::{self, Conversation, Driver, Finished, RunConfig, ToolContext};
 use crate::usage::Tally;
 use crate::workflow::plugin::Standing;
 use crate::workflow::{HostCatalog, InputType, Output};
@@ -364,7 +364,6 @@ impl AppHost<'_> {
                 turn: self.turn.clone(),
                 legacy: self.legacy,
                 facts: std::mem::take(&mut self.document_facts),
-                finish: Finish::StepResult,
                 pages: self.pages.take(),
             };
             let person = &mut *self.person;

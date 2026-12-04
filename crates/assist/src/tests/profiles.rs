@@ -74,7 +74,7 @@ fn a_call_that_succeeds_between_refusals_starts_the_count_again() -> Fallible {
 fn claude_runs_with_the_base_prompt_and_every_tool() -> Fallible {
     let config = shipped_config()?;
     assert_eq!(config.run_profile.name, "claude");
-    let mut backend = anthropic(step_script()?)?;
+    let mut backend = anthropic(script()?)?;
     let mut session = profiled_session();
     let (outcome, _) = converse_with(&config, &mut backend, &mut session)?;
     assert_eq!(outcome.facts.run_profile, "claude");

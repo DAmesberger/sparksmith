@@ -49,14 +49,14 @@ fn assert_same(whole: &Outcome, streamed: &Outcome) {
 
 #[test]
 fn a_streamed_run_grades_as_the_whole_one_on_both_wire_formats() -> Fallible {
-    let messages = step_script()?;
+    let messages = script()?;
     let streams = messages.iter().map(fixtures::messages).collect();
     let [(whole, _), (streamed, log)] = both(&shipped_config()?, messages, streams, false)?;
     assert_eq!(streamed.stop, Stop::Answered, "{log:?}");
     assert_same(&whole, &streamed);
 
     let config = local_config(131_072)?;
-    let chats = chat_script(&step_script()?);
+    let chats = chat_script(&script()?);
     let streams = chats.iter().map(fixtures::chat).collect();
     let [(whole, _), (streamed, log)] = both(&config, chats, streams, true)?;
     assert_eq!(streamed.stop, Stop::Answered, "{log:?}");
@@ -66,7 +66,7 @@ fn a_streamed_run_grades_as_the_whole_one_on_both_wire_formats() -> Fallible {
 
 #[test]
 fn the_chat_gets_deltas_rows_and_the_meter_in_order() -> Fallible {
-    let messages = step_script()?;
+    let messages = script()?;
     let n = messages.len();
     let streams = messages.iter().map(fixtures::messages).collect();
     let mut backend = anthropic(streams)?;
@@ -150,7 +150,7 @@ fn the_chat_gets_deltas_rows_and_the_meter_in_order() -> Fallible {
 
 #[test]
 fn stop_between_chunks_ends_the_run_with_nothing_run() -> Fallible {
-    let streams: Vec<Value> = step_script()?.iter().map(fixtures::messages).collect();
+    let streams: Vec<Value> = script()?.iter().map(fixtures::messages).collect();
     let mut backend = anthropic(streams)?;
     let mut session = profiled_session();
     let before = session.engine().revision();
