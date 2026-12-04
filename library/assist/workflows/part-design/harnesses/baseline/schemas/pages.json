@@ -2,7 +2,8 @@
   "help": "The pages of one datasheet.",
   "fields": {
     "document": {"type": "text", "help": "The datasheet's title, as its outline is headed"},
-    "pin_table": {"type": "integer", "help": "The page of the pin table"},
+    "pin_table": {"type": "integer", "help": "The first page of the pin table"},
+    "pin_table_last": {"type": "integer", "help": "The last page of the pin table, when it runs on over the next pages (continued on the next page); left out when it fits on its first page", "optional": true},
     "drawing": {"type": "integer", "help": "The page of the package's mechanical drawing"},
     "land_pattern": {"type": "integer", "help": "The page of the recommended land pattern", "optional": true},
     "ordering": {"type": "integer", "help": "The page of the ordering table", "optional": true},

@@ -3332,7 +3332,7 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
                 "stated": {}}),
         )
     };
-    let decisions = |height: &str| -> Fallible<(Ran, Session)> {
+    let decisions_said = |height: &str, terminals: u32| -> Fallible<(Ran, Session)> {
         let dir = tempfile::tempdir()?;
         let mut session = profiled_session();
         let ran = run(
@@ -3340,13 +3340,18 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
             "Espressif ESP32-S31-WROOM-3-N16R32V",
             vec![
                 pages("a1", 2),
-                says("a2", "package", json!({"code": "none", "terminals": 0})),
+                says(
+                    "a2",
+                    "package",
+                    json!({"code": "none", "terminals": terminals}),
+                ),
                 module("a3", height),
             ],
             &mut session,
         )?;
         Ok((ran, session))
     };
+    let decisions = |height: &str| decisions_said(height, 0);
     let (ran, _) = decisions("3.5±0.15 mm")?;
     let code = ran
         .outcome
@@ -3396,6 +3401,80 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
         "{}",
         answer.why
     );
+    // The model miscounts the terminals (40; the module has 99): the preset
+    // the part number names is still the one, and the pins are held to the
+    // made package's count, the pages' one said as a finding.
+    let (ran, _) = decisions_said("3.5±0.15 mm", 40)?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        answer.value, "module/module-esp32-s31-wroom-3",
+        "{}",
+        ran.record
+    );
+    let pins = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    let pins = pins.answer.as_ref().ok_or("unanswered")?;
+    assert!(
+        pins.verified.iter().any(|v| v.by == "package-count"
+            && v.note.contains("40 terminals is not the made package's 99")),
+        "{:?}",
+        pins.verified
+    );
+    Ok(())
+}
+
+/// A check with nothing to check holds nothing. The drawing read gives the
+/// module's height alone and states no land value: the preset the part
+/// number names is not held without the body's width and length, and the
+/// lands are unchecked, not a match. Both stay open for the person.
+#[test]
+fn a_drawing_that_states_nothing_holds_nothing() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "MODULE")?,
+        "Espressif ESP32-S31-WROOM-3-N16R32V",
+        vec![
+            pages("a1", 2),
+            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says(
+                "a3",
+                "package-values",
+                json!({"params": {"height": "3.5±0.15 mm"}, "stated": {}}),
+            ),
+        ],
+        &mut session,
+    )?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(generator.status, Status::Unverified, "{}", answer.why);
+    assert!(
+        answer
+            .why
+            .contains("the drawing's width and length could not be read"),
+        "{}",
+        answer.why
+    );
+    let values = ran
+        .outcome
+        .ledger
+        .get("package/values")
+        .ok_or("no values decision")?;
+    assert_eq!(values.status, Status::Unverified, "{}", ran.record);
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["lands"], "unchecked", "{result}");
     Ok(())
 }
 
@@ -3512,6 +3591,120 @@ fn a_row_printed_on_many_pads_lands_whole_and_the_table_ends_at_its_last_row() -
         answer.verified.iter().any(|v| v.by == "pin-count" && v.ok),
         "{answer:?}"
     );
+    Ok(())
+}
+
+/// A pin table that runs on over the next page (the ESP32-S31's Table 3-1,
+/// pins 1 to 30 on page 14, the rest "continued" on page 15). The pages
+/// answer gives its first and last page; both are read as one text, so the
+/// rows printed on the second page are held to it like the first's, and
+/// every one of the 144 terminals is numbered.
+#[test]
+fn a_pin_table_over_two_pages_is_read_whole() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exl144.pdf");
+    let mut first = String::from("EXL-144 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=72 {
+        first.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    first.push_str("CONTINUED ON NEXT PAGE");
+    let mut second = String::from("PIN TABLE CONTINUED FROM PREVIOUS PAGE PIN NAME TYPE ");
+    for n in 73..=144 {
+        second.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &first,
+            &second,
+            &format!(
+                "PACKAGE OUTLINE LQFP-144 144 LEADS 0.5 MM PITCH BODY 20 MM BY 20 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION EXL-144PGEQ LQFP-144 TRAY {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let replies = vec![
+        says(
+            "a1",
+            "find-pages",
+            json!({"document": "exl144.pdf", "pin_table": 1, "pin_table_last": 2,
+                "drawing": 3, "ordering": 4}),
+        ),
+        package_shape("a2", "LQFP-144", 144, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 144, "pitch": {"value": 0.5}}}),
+        ),
+        says("unused", "pin-table", json!({})),
+        says("unused", "pin-defaults", json!({})),
+        says("unused", "device-modes", json!({})),
+        says("unused", "pin-rules", json!({})),
+        says("unused", "marking-page", json!({})),
+    ];
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        n += 1;
+        let id = format!("r{n}");
+        if let Some((from, to)) = rows_asked(body) {
+            let rows: Vec<Value> = (from..=to).filter(|row| *row <= 144).map(exl_row).collect();
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": rows, "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXL-144PGEQ",
+        replies,
+        &mut session,
+    )?;
+    // Both pages read as the table's text.
+    assert!(
+        ran.record.contains(r#"\"pages\":\"1-2\""#),
+        "the table's pages were not read together\n{}",
+        ran.record
+    );
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    let answer = table.answer.as_ref().ok_or("unanswered")?;
+    assert!(
+        answer.verified.iter().any(|v| v.by == "pin-count" && v.ok),
+        "{answer:?}"
+    );
+    assert!(answer.why.contains("pages 1 to 2"), "{}", answer.why);
     Ok(())
 }
 

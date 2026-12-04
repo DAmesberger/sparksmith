@@ -193,7 +193,14 @@ pub fn compare<'a>(
         words.push(format!("Row ‘{row}’ gives no number in {variant}."));
     }
     let terminals = package.terminals.len();
-    if words.is_empty() {
+    // No terminals and no numbers compare nothing: never a match.
+    let empty = terminals == 0 && numbers == 0;
+    if empty {
+        words.push(
+            "The package has no terminals and the rows give no numbers: nothing is compared."
+                .to_owned(),
+        );
+    } else if words.is_empty() {
         words.push(format!(
             "{numbered_rows} rows number all {terminals} terminals of the package once each."
         ));
@@ -209,7 +216,8 @@ pub fn compare<'a>(
         words.push(format!("And {more} more; the lists hold every one."));
     }
     NumbersCompared {
-        ok: missing.is_empty()
+        ok: !empty
+            && missing.is_empty()
             && extra.is_empty()
             && duplicated.is_empty()
             && unnumbered.is_empty(),

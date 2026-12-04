@@ -827,6 +827,22 @@ impl Presets {
         // decides only among the presets the geometry leaves: a preset it
         // names that does not fit otherwise (the 3-lead SOT-23 for a code
         // "SOT-23" with five terminals) rules out none of the others.
+        // The part number names a preset by the longest of its declared
+        // names that leads the number, ending where a part ends
+        // (`ESP32-S31-WROOM-3` leads `ESP32-S31-WROOM-3-N16R32V`; of that
+        // and `WROOM-3`, the longer). Without a code it decides among the
+        // presets that fit; with one, it is said.
+        let by_mpn = |candidate: &Candidate| -> usize {
+            ask.mpn.map_or(0, |mpn| {
+                candidate
+                    .names
+                    .iter()
+                    .filter(|n| names_apart(mpn, n))
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0)
+            })
+        };
         let mut out = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             super::check_cancelled()?;
@@ -834,7 +850,14 @@ impl Presets {
             let mut why = Vec::new();
             if let Some(terminals) = ask.terminals {
                 let n = candidate.lands.len();
-                if n != terminals {
+                if n != terminals && by_mpn(candidate) > 0 {
+                    // A count read off the pages decides only among the
+                    // presets nothing names: one the part number names
+                    // keeps its own, and the pins are held to it later.
+                    why.push(format!(
+                        "{n} lands, not the {terminals} asked; the part number names it, so its own count stands"
+                    ));
+                } else if n != terminals {
                     fits = false;
                     why.push(format!("{n} lands, not {terminals}"));
                 }
@@ -894,22 +917,6 @@ impl Presets {
             .iter()
             .zip(&out)
             .any(|(candidate, (assessed, _))| assessed.fits && named(candidate));
-        // The part number names a preset by the longest of its declared
-        // names that leads the number, ending where a part ends
-        // (`ESP32-S31-WROOM-3` leads `ESP32-S31-WROOM-3-N16R32V`; of that
-        // and `WROOM-3`, the longer). Without a code it decides among the
-        // presets that fit; with one, it is said.
-        let by_mpn = |candidate: &Candidate| -> usize {
-            ask.mpn.map_or(0, |mpn| {
-                candidate
-                    .names
-                    .iter()
-                    .filter(|n| names_apart(mpn, n))
-                    .map(String::len)
-                    .max()
-                    .unwrap_or(0)
-            })
-        };
         let longest = candidates
             .iter()
             .zip(&out)

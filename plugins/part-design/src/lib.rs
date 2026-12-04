@@ -139,12 +139,30 @@ fn held_to_drawing(state: &State) -> Option<Decision> {
             }
         }
     }
-    let held = !agree.is_empty() && differ.is_empty();
+    // A body is held by its outline: where the preset has a width and a
+    // length, both must be read off the drawing and agree; else at least
+    // one value.
+    let outline: Vec<&str> = ["width", "length"]
+        .into_iter()
+        .filter(|key| state.preset_lengths.contains_key(*key))
+        .collect();
+    let unread: Vec<&str> = outline
+        .iter()
+        .filter(|key| !matches!(state.read_params.get(**key), Some(lengths::Param::Whole(_))))
+        .copied()
+        .collect();
+    let held = !agree.is_empty() && differ.is_empty() && unread.is_empty();
     let why = if held {
         format!(
             "One preset's declared name leads the part number {}; the drawing's values agree with it: {}.",
             part_number(&state.part),
             agree.join(", ")
+        )
+    } else if differ.is_empty() && !unread.is_empty() {
+        format!(
+            "One preset's declared name leads the part number {}; the drawing's {} could not be read to hold it, so it is unchecked.",
+            part_number(&state.part),
+            unread.join(" and ")
         )
     } else if differ.is_empty() {
         format!(
@@ -333,7 +351,12 @@ pub struct Open {
 #[serde(deny_unknown_fields)]
 pub struct Pages {
     pub document: String,
+    /// The pin table's first page.
     pub pin_table: u32,
+    /// Its last page, when it runs on over the next pages; 0 when it fits
+    /// on its first.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub pin_table_last: u32,
     pub drawing: u32,
     pub land_pattern: u32,
     pub ordering: u32,
@@ -357,7 +380,34 @@ pub struct FunctionTable {
     pub page: u32,
 }
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// The most pages a pin table may run over.
+pub const MAX_PIN_TABLE_PAGES: u32 = 8;
+
 impl Pages {
+    /// The pin table's pages as `document_text` takes them: `14`, or
+    /// `14-15` for a table that runs on.
+    pub fn pin_pages(&self) -> String {
+        if self.pin_table_last > self.pin_table {
+            format!("{}-{}", self.pin_table, self.pin_table_last)
+        } else {
+            self.pin_table.to_string()
+        }
+    }
+
+    /// The same in words: `page 14`, or `pages 14 to 15`.
+    pub fn pin_pages_words(&self) -> String {
+        if self.pin_table_last > self.pin_table {
+            format!("pages {} to {}", self.pin_table, self.pin_table_last)
+        } else {
+            format!("page {}", self.pin_table)
+        }
+    }
+
     /// The function tables' pages by document, in order: each document
     /// once, with its pages as `document_text` takes them (`23, 25`).
     pub fn function_reads(&self) -> Vec<(String, String)> {
@@ -525,6 +575,10 @@ pub struct State {
     /// functions (the functions themselves would pass the state's bound).
     #[serde(default)]
     pub pin_answer: String,
+    /// The terminal count read off the pages (0: none), kept when the
+    /// pins are held to the made package's own count.
+    #[serde(default)]
+    pub count_said: u32,
     /// How many of that row's functions the first edit carried.
     #[serde(default)]
     pub pin_kept: u32,
@@ -1718,7 +1772,8 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
     let (printed, on_page) = match state.on_page.as_str() {
         _ if state.values.is_empty() => (false, "no values were read off the page".into()),
         "found" => (true, String::new()),
-        "none" | "" => (true, "the answer states no length".into()),
+        // No length stated bears nothing out: unverified, not checked.
+        "none" | "" => (false, "the answer states no length".into()),
         "missing" => (false, state.not_printed.join("; ")),
         _ => (false, state.unchecked.join("; ")),
     };
@@ -2090,6 +2145,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_doc: String::new(),
                 pin_edit: String::new(),
                 pin_answer: String::new(),
+                count_said: 0,
                 pin_kept: 0,
                 pin_more: 0,
                 pin_more_sent: 0,
@@ -2317,9 +2373,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/terminals", default)]
                         terminals: u32,
                     }
+                    // The made package's count when the engine gives one;
+                    // else the pages'.
                     if refusal.is_none() {
                         let count: Count = crate::decoded(&view, "the engine's reply")?;
-                        state.terminals = count.terminals;
+                        if count.terminals > 0 {
+                            state.terminals = count.terminals;
+                        }
                     }
                     if state.terminals == 0 {
                         pins::finish(
@@ -3141,7 +3201,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|(_, words)| words.as_str())
                         .collect();
                     let told = differing.join("; ");
-                    if compared.ok {
+                    if compared.oks.is_empty() {
+                        // Nothing stated holds nothing: the lands are
+                        // unchecked, and the person is asked.
+                        made(
+                            &mut state,
+                            "unchecked",
+                            false,
+                            "the land pattern's page stated no value to hold the lands to",
+                        )
+                    } else if compared.ok {
                         made(&mut state, "match", true, "")
                     } else if state.ask_lands {
                         // The person sees what differs beside the land
@@ -3215,6 +3284,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     struct Found {
                         document: String,
                         pin_table: u32,
+                        #[serde(default)]
+                        pin_table_last: Option<u32>,
                         drawing: u32,
                         #[serde(default)]
                         land_pattern: Option<u32>,
@@ -3244,6 +3315,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             let pages = Pages {
                                 document,
                                 pin_table: found.pin_table,
+                                // A last page that is the first says nothing more.
+                                pin_table_last: found
+                                    .pin_table_last
+                                    .filter(|last| *last != found.pin_table)
+                                    .unwrap_or(0),
                                 drawing: found.drawing,
                                 land_pattern: found.land_pattern.unwrap_or(0),
                                 ordering: found.ordering.unwrap_or(0),
@@ -3286,6 +3362,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 )),
                                 Some(count) => [
                                     ("pin_table", pages.pin_table, true),
+                                    ("pin_table_last", pages.pin_table_last, false),
                                     ("drawing", pages.drawing, true),
                                     ("land_pattern", pages.land_pattern, false),
                                     ("ordering", pages.ordering, false),
@@ -3300,6 +3377,24 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                     )
                                 }),
                             };
+                            // The pin table's pages run forward, and not past
+                            // what one read takes.
+                            let problem = problem.or_else(|| {
+                                let (first, last) = (pages.pin_table, pages.pin_table_last);
+                                if last == 0 {
+                                    None
+                                } else if last < first {
+                                    Some(format!(
+                                        "pin_table_last is page {last}, before the pin table's first page {first}; give the last page the table runs onto, or leave it out."
+                                    ))
+                                } else if last - first + 1 > MAX_PIN_TABLE_PAGES {
+                                    Some(format!(
+                                        "The pin table runs from page {first} to {last}, more than {MAX_PIN_TABLE_PAGES} pages; give the pages of the pin table alone."
+                                    ))
+                                } else {
+                                    None
+                                }
+                            });
                             // Each function table a page of a document given.
                             let problem = problem.or_else(|| {
                                 pages.function_tables.iter().find_map(|table| {
