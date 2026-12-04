@@ -5,13 +5,15 @@
 //! 1. **The part number and the manufacturer**, decisions with evidence
 //!    like every other value: the runs of words of the part's name that the
 //!    ordering table (else the title page) prints are the part number's
-//!    candidates; the runs of the rest that the pages print, and the maker
-//!    the pages name (a copyright line, or a name before its company form,
-//!    "Texas Instruments Incorporated"), each citing its page, are the
+//!    candidates; the runs of the rest that the pages print are the
 //!    manufacturer's. A name is never split by guess: the person confirms
-//!    each on the decision card, the printed ones offered first. When
-//!    neither the name nor the pages give a maker, the person names it on
-//!    a card ([`MAKER_LAYOUT`]); the run never ends unpublished unasked.
+//!    each on the decision card, the printed ones offered first. A name
+//!    with no maker in it: the model reads the maker off the cover and
+//!    ordering pages, citing a page and the words printed there, and the
+//!    words are held to that page ([`MakerRead`]); what is not printed
+//!    there goes back to the model. When it finds none, or its attempts
+//!    are spent, the person names the maker on a card ([`MAKER_LAYOUT`]):
+//!    the run never ends unpublished unasked.
 //! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
 //!    the made component, with the confirmed part number.
 //! 3. **Checks**: `component.check` of the Part's draft, which is
@@ -38,24 +40,35 @@ use sparksmith_generator_sdk::step::wire::{
 /// The card that asks the person who makes the part
 /// (`data/items/maker.json`), when neither its name nor its pages say.
 pub const MAKER_LAYOUT: &str = "maker";
-/// The longest manufacturer name the person may give.
+/// The longest manufacturer name the person or the model may give.
 const MAX_MAKER: usize = 128;
-/// The words a company's name ends with, as a page prints them: the maker
-/// is the words before one. Matched without case or end punctuation.
-const COMPANY_FORMS: &[&str] = &[
-    "incorporated",
-    "inc",
-    "corporation",
-    "corp",
-    "ltd",
-    "limited",
-    "gmbh",
-    "llc",
-    "plc",
-    "ag",
-    "co",
-];
+/// The model's prompt and answer schema for the maker.
+const MAKER_PROMPT: &str = "maker";
 
+/// The maker the model reads off the pages, while its page is checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct MakerRead {
+    /// The attempts the policy gives (`part.manufacturer`), and this one.
+    pub attempts: u32,
+    pub attempt: u32,
+    /// Why the last answer was refused, for the next request.
+    pub note: String,
+    /// The answer in hand: the maker, its page and the words printed there.
+    pub name: String,
+    pub page: u32,
+    pub quote: String,
+}
+
+impl MakerRead {
+    pub fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
+    }
+}
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
 pub const KIND_MAKER: &str = "part.manufacturer";
@@ -356,8 +369,7 @@ fn number_decision(state: &State, text: &str, page: u32) -> Decision {
 }
 
 /// The manufacturer's decision: each run of the rest of the name that the
-/// pages read print; then the maker the pages name ([`makers_printed`]);
-/// the rest as typed when they print none of it.
+/// pages read print; the rest as typed when they print none of it.
 fn maker_decision(state: &State, text: &str) -> Decision {
     let rest = rest_of(&state.part, &state.mpn);
     let pages = pages_of(text);
@@ -370,20 +382,6 @@ fn maker_decision(state: &State, text: &str) -> Decision {
             value: run,
         })
         .collect();
-    for (maker, page, quote) in makers_printed(text) {
-        if candidates.len() >= MAX_CANDIDATES
-            || candidates
-                .iter()
-                .any(|c| c.value.to_lowercase() == maker.to_lowercase())
-        {
-            continue;
-        }
-        candidates.push(Candidate {
-            title: crate::pins::cut(format!("{maker}, as page {page} names its maker")),
-            evidence: vec![on_page(state, page, "the maker's name", &quote)],
-            value: maker,
-        });
-    }
     let typed = rest.join(" ");
     if !typed.is_empty() && !candidates.iter().any(|c| c.value == typed) {
         candidates.push(Candidate {
@@ -408,115 +406,6 @@ fn maker_decision(state: &State, text: &str) -> Decision {
     }
 }
 
-/// The makers the pages of `text` name, most named first: the words after
-/// a copyright mark and its years ("Copyright © 2023 Texas Instruments
-/// Incorporated"), and the capitalised words before a company form
-/// ([`COMPANY_FORMS`]). Each with the first page that names it and the
-/// words it was read from. A run of words with a digit is no maker.
-pub fn makers_printed(text: &str) -> Vec<(String, u32, String)> {
-    /// The most words of a maker's name.
-    const WORDS: usize = 4;
-    let bare = |token: &str| {
-        token
-            .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '.' | '®' | '™'))
-            .to_string()
-    };
-    let capital = |token: &str| bare(token).chars().next().is_some_and(char::is_uppercase);
-    let form = |token: &str| COMPANY_FORMS.contains(&bare(token).to_lowercase().as_str());
-    let mark = |token: &str| {
-        bare(token).to_lowercase() == "copyright"
-            || token.contains('©')
-            || token.eq_ignore_ascii_case("(c)")
-    };
-    let year = |token: &str| {
-        let t = bare(token);
-        !t.is_empty()
-            && t.chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–'))
-    };
-    let mut found: Vec<(String, u32, String, u32)> = Vec::new();
-    let mut add = |name: Vec<String>, page: u32, quote: String| {
-        if name.is_empty() || name.iter().any(|w| w.chars().any(|c| c.is_ascii_digit())) {
-            return;
-        }
-        let name = name.join(" ");
-        match found
-            .iter_mut()
-            .find(|(n, ..)| n.to_lowercase() == name.to_lowercase())
-        {
-            Some(seen) => seen.3 += 1,
-            None => found.push((name, page, quote, 1)),
-        }
-    };
-    let mut page = 0u32;
-    let mut lines: Vec<(u32, Vec<&str>)> = Vec::new();
-    for line in text.lines() {
-        if let Some(number) = line
-            .trim()
-            .strip_prefix("=== page ")
-            .and_then(|rest| rest.strip_suffix(" ==="))
-            .and_then(|n| n.trim().parse::<u32>().ok())
-        {
-            page = number;
-            continue;
-        }
-        lines.push((page, line.split_whitespace().collect()));
-    }
-    for (page, tokens) in &lines {
-        for (at, token) in tokens.iter().enumerate() {
-            // After a copyright mark: its years, then the name up to its
-            // company form or the end of the sentence.
-            if mark(token) && (at == 0 || !mark(tokens[at - 1])) {
-                let mut next = at + 1;
-                while next < tokens.len() && (mark(tokens[next]) || year(tokens[next])) {
-                    next += 1;
-                }
-                let mut name = Vec::new();
-                while next < tokens.len() && name.len() < WORDS {
-                    let t = tokens[next];
-                    if form(t) || !capital(t) || bare(t).to_lowercase() == "all" {
-                        break;
-                    }
-                    name.push(bare(t));
-                    next += 1;
-                    if t.ends_with(',') || t.ends_with('.') {
-                        break;
-                    }
-                }
-                // The quote takes the company form too, as printed.
-                let end = if next < tokens.len() && form(tokens[next]) {
-                    next + 1
-                } else {
-                    next
-                };
-                if next > at + 1 {
-                    add(name, *page, tokens[at..end].join(" "));
-                }
-            }
-            // Before a company form: the capitalised words that lead to it.
-            if form(token) && at > 0 {
-                let mut from = at;
-                while from > 0 && at - from < WORDS {
-                    let t = tokens[from - 1];
-                    if !capital(t) || mark(t) || year(t) || t.ends_with('.') {
-                        break;
-                    }
-                    from -= 1;
-                }
-                if from < at {
-                    let name = tokens[from..at].iter().map(|t| bare(t)).collect();
-                    add(name, *page, tokens[from..=at].join(" "));
-                }
-            }
-        }
-    }
-    found.sort_by_key(|f| core::cmp::Reverse(f.3));
-    found
-        .into_iter()
-        .map(|(name, page, quote, _)| (name, page, crate::pins::cut(quote)))
-        .collect()
-}
-
 /// The words of `part` around the part number `mpn`, in order.
 fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     let words: Vec<&str> = part.split_whitespace().collect();
@@ -532,6 +421,120 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
             .collect(),
         None => words,
     }
+}
+
+/// The model's answer for the maker (`pub-maker-read`): a maker with its
+/// page and quote is held to the page; none found asks the person; an
+/// answer that does not read goes back while the attempts last.
+pub fn maker_modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Read {
+        #[serde(default)]
+        maker: String,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        quote: String,
+    }
+    let Some(read) = answers.first().and_then(|text| {
+        sparksmith_generator_sdk::abi::codec::read::<Read>(
+            text.as_bytes(),
+            sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+        )
+        .ok()
+    }) else {
+        return maker_refused(state, said);
+    };
+    let name = read.maker.trim();
+    // The pages name no maker: the person is asked.
+    if name.is_empty() || read.page == 0 {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    if name.len() > MAX_MAKER || read.quote.trim().is_empty() {
+        return maker_refused(
+            state,
+            format!(
+                "give the maker's name as printed (at most {MAX_MAKER} characters), its page and the words on that page that name it, exactly as printed."
+            ),
+        );
+    }
+    state.maker.name = name.to_string();
+    state.maker.page = read.page;
+    state.maker.quote = read.quote.trim().to_string();
+    ask(state, "pub-maker-cite", Phase::Manufacturer)
+}
+
+/// Why the model's maker is not borne out by the pages read: its page is
+/// not one of them, its quote is not printed on it, or the quote does not
+/// name the maker. None when it is.
+pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
+    let maker = &state.maker;
+    let pages = pages_of(text);
+    let Some((_, words)) = pages.iter().find(|(page, _)| *page == maker.page) else {
+        return Some(format!(
+            "page {} is not one of the pages read ({}); cite one of them.",
+            maker.page,
+            name_pages(state)
+        ));
+    };
+    let quote: Vec<String> = maker
+        .quote
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(words, &quote) {
+        return Some(format!(
+            "page {} does not print \"{}\"; quote the words that name the maker exactly as that page prints them.",
+            maker.page, maker.quote
+        ));
+    }
+    let name: Vec<String> = maker
+        .name
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(&quote, &name) {
+        return Some(format!(
+            "the quote \"{}\" does not name \"{}\"; give the maker as the quote prints it.",
+            maker.quote, maker.name
+        ));
+    }
+    None
+}
+
+/// The model's maker held to its page: borne out, it is the decision's
+/// candidate, citing the page, for the person to confirm; else back to the
+/// model while the attempts last.
+fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
+    if let Some(why) = maker_unborne(state, text) {
+        return maker_refused(state, why);
+    }
+    let maker = state.maker.clone();
+    let mut decision = state
+        .asking
+        .take()
+        .unwrap_or_else(|| maker_decision(state, ""));
+    decision.candidates = vec![Candidate {
+        title: crate::pins::cut(format!("{}, as page {} prints it", maker.name, maker.page)),
+        evidence: vec![on_page(state, maker.page, "the maker's name", &maker.quote)],
+        value: maker.name,
+    }];
+    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+}
+
+/// The model's maker refused (`why`): asked again with the words while the
+/// policy's attempts last, then the person names it on the card.
+fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
+    let maker = &mut state.maker;
+    maker.note = crate::pins::cut(why);
+    if maker.attempt < maker.attempts {
+        maker.attempt += 1;
+        return ask(state, "pub-maker-read", Phase::Manufacturer);
+    }
+    ask(state, "pub-maker-name", Phase::Manufacturer)
 }
 
 /// The person's answer on the maker card: the manufacturer they name is
@@ -803,6 +806,26 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-read" => Request::Model {
+            id,
+            prompt: MAKER_PROMPT.into(),
+            values: crate::text_map(&[
+                ("attempt", state.maker.attempt.to_string()),
+                ("note", state.maker.note.clone()),
+                ("part", state.part.clone()),
+                ("number", state.mpn.clone()),
+                ("pages", name_pages(state)),
+            ]),
+            context: vec![state.name_text.clone()],
+            schema: MAKER_PROMPT.into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "pub-maker-cite" => Request::Data {
+            id,
+            file: state.name_text.clone(),
+            want: vec!["/text".into()],
+        },
         "pub-maker-name" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -821,10 +844,18 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 layout: MAKER_LAYOUT.into(),
                 data: json(&Card {
                     title: crate::pins::cut(format!("Who makes {}?", state.mpn)),
-                    summary: crate::pins::cut(format!(
-                        "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
-                        name_pages(state)
-                    )),
+                    summary: crate::pins::cut(if state.maker.note.is_empty() {
+                        format!(
+                            "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state)
+                        )
+                    } else {
+                        format!(
+                            "The manufacturer read off pages {} was not borne out by them: {} Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state),
+                            state.maker.note
+                        )
+                    }),
                     values: Values { manufacturer: "" },
                 }),
                 waits: Waits::Once,
@@ -1282,13 +1313,19 @@ pub fn replied(
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
-            // Neither the name nor the pages say who makes it: the person
-            // is asked, never left with an unpublished part.
+            // The name holds no maker: the model reads it off the pages.
             if decision.candidates.is_empty() {
                 state.asking = Some(decision);
-                return ask(state, "pub-maker-name", Phase::Manufacturer);
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
             }
             put(state, "pub-maker", Phase::Manufacturer, decision, "")
+        }
+        // The pages again, for the model's quote.
+        "pub-maker-cite" => {
+            let text: Text = decode!(state, view, "the engine's reply");
+            maker_cited(state, &text.text)
         }
         "pub-part" => {
             #[derive(Default, Deserialize)]
