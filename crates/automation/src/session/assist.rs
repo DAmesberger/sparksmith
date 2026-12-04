@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sparksmith_core::functions::MAX_FUNCTIONS;
 use sparksmith_core::library::pinout::{
-    MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS, PinoutAccept,
-    PinoutTarget,
+    MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS,
+    MAX_ROW_NUMBERS, PinoutAccept, PinoutTarget,
 };
 use sparksmith_core::{LibraryCommand, Operation, Query};
 use std::collections::BTreeMap;
@@ -945,7 +945,11 @@ fn edit(
     )?;
     changes.insert("peripherals added", a);
     changes.insert("peripherals replaced", r);
-    let (a, r) = upsert(doc, "pins", "row", params.pins, MAX_PINOUT_PINS)?;
+    let mut pins = params.pins;
+    for pin in &mut pins {
+        printed_numbers(pin)?;
+    }
+    let (a, r) = upsert(doc, "pins", "row", pins, MAX_PINOUT_PINS)?;
     changes.insert("pins added", a);
     changes.insert("pins replaced", r);
     let (a, r) = upsert(doc, "rules", "label", params.rules, MAX_PINOUT_RULES)?;
@@ -967,6 +971,82 @@ fn edit(
     changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
+}
+
+/// A row's numbers as the table prints them, one row still: a variant's
+/// number given as text that lists several (`"1, 2, 26, 72~90"`) becomes
+/// the list of each, ranges expanded, so the row is one terminal on every
+/// pad it names. A malformed range refuses the edit, naming it.
+fn printed_numbers(pin: &mut Map<String, Value>) -> std::result::Result<(), String> {
+    let Some(Value::Object(numbers)) = pin.get_mut("number") else {
+        return Ok(());
+    };
+    for value in numbers.values_mut() {
+        let Value::String(text) = value else {
+            continue;
+        };
+        let each = expand_numbers(text)?;
+        if each.len() > 1 {
+            *value = Value::Array(each.into_iter().map(Value::String).collect());
+        }
+    }
+    Ok(())
+}
+
+/// The pin numbers `text` prints: a list separated by commas or
+/// semicolons, each a number or a range `A~B` or `A-B` of numbers with
+/// the same letters before them (`72~90`, `A1-A4`). A `-` between other
+/// things is part of one number (`EP-1`). A range that does not read, runs
+/// backwards, mixes letters, or names more than [`MAX_ROW_NUMBERS`]
+/// numbers is refused with its words.
+pub(crate) fn expand_numbers(text: &str) -> std::result::Result<Vec<String>, String> {
+    // A number's letters and its count (`A12` → ("A", 12)).
+    fn split(token: &str) -> Option<(&str, u32)> {
+        let at = token.find(|c: char| c.is_ascii_digit())?;
+        let (letters, digits) = token.split_at(at);
+        if letters.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((letters, digits.parse().ok()?))
+    }
+    let mut out = Vec::new();
+    for token in text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let ranged = token.split_once('~').or_else(|| {
+            token
+                .split_once('-')
+                .filter(|(a, b)| split(a.trim()).is_some() && split(b.trim()).is_some())
+        });
+        let Some((a, b)) = ranged else {
+            out.push(token.to_owned());
+            continue;
+        };
+        let bad =
+            || format!("the pin numbers \"{token}\" are not a range of numbers such as 72~90");
+        let ((la, from), (lb, to)) = (
+            split(a.trim()).ok_or_else(bad)?,
+            split(b.trim()).ok_or_else(bad)?,
+        );
+        if la != lb || to < from {
+            return Err(bad());
+        }
+        let count = usize::try_from(to - from + 1).unwrap_or(usize::MAX);
+        if out.len().saturating_add(count) > MAX_ROW_NUMBERS {
+            return Err(format!(
+                "the pin numbers \"{text}\" name more than {MAX_ROW_NUMBERS} pins in one row"
+            ));
+        }
+        out.extend((from..=to).map(|n| format!("{la}{n}")));
+    }
+    if out.len() > MAX_ROW_NUMBERS {
+        return Err(format!(
+            "the pin numbers \"{text}\" name more than {MAX_ROW_NUMBERS} pins in one row"
+        ));
+    }
+    Ok(out)
 }
 
 /// Take each function out of its row: the row must be in the document,
@@ -1383,6 +1463,33 @@ pub fn compact_plan(plan: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module's pin table prints one GND row for 32 pads: a list with
+    /// ranges in "~" or "-". Each is a number of the one row; a range that
+    /// does not read is refused with its words.
+    #[test]
+    fn a_rows_printed_numbers_expand_lists_and_ranges() {
+        let gnd = expand_numbers("1, 2, 26, 47, 48, 72~90, 92~99");
+        let mut expected: Vec<String> = ["1", "2", "26", "47", "48"].map(String::from).to_vec();
+        expected.extend((72..=90).map(|n| n.to_string()));
+        expected.extend((92..=99).map(|n| n.to_string()));
+        assert_eq!(gnd, Ok(expected));
+        assert_eq!(
+            expand_numbers("A1-A4; B2"),
+            Ok(["A1", "A2", "A3", "A4", "B2"].map(String::from).to_vec())
+        );
+        // One number stays one, a dash in a name included.
+        assert_eq!(expand_numbers("12"), Ok(vec!["12".to_owned()]));
+        assert_eq!(expand_numbers("EP-1"), Ok(vec!["EP-1".to_owned()]));
+        // Malformed ranges, each named.
+        for bad in ["72~", "90~72", "A1~B4", "~5"] {
+            let why = expand_numbers(&format!("1, {bad}"))
+                .err()
+                .unwrap_or_default();
+            assert!(why.contains(&format!("\"{bad}\"")), "{bad}: {why}");
+        }
+        assert!(expand_numbers("1~1000").is_err());
+    }
 
     #[test]
     fn page_lists_read_ranges_and_refuse_nonsense() {
