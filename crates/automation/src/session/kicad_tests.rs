@@ -837,3 +837,60 @@ fn the_presets_a_code_names_come_first_in_the_reply() -> Fallible {
     );
     Ok(())
 }
+
+/// A module's datasheet prints no package code. Its part number names the
+/// preset by the longest declared name that leads it, ending where a part
+/// ends: "ESP32-S31-WROOM-3" leads "ESP32-S31-WROOM-3-N16R32V". Where two
+/// presets' names both start the number, the one that ends at a separator
+/// and is the longer decides: "ESP32-S3-WROOM-1U-N8" is the 1U, not the
+/// WROOM-1 whose name it runs on past. A number no declared name leads
+/// names nothing, and decides nothing.
+#[test]
+fn a_part_number_names_a_preset_by_its_longest_leading_declared_name() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let mut asked = |mpn: &str| -> Fallible<serde_json::Value> {
+        Ok(session.execute(Request::MatchGenerators(MatchParams {
+            part_number: Some(mpn.into()),
+            ..MatchParams::default()
+        }))?)
+    };
+    let matched = asked("ESP32-S31-WROOM-3-N16R32V")?;
+    assert_eq!(
+        matched["chosen"].as_str(),
+        Some("module/module-esp32-s31-wroom-3"),
+        "{matched}"
+    );
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    assert_eq!(rows[0]["preset"], "module-esp32-s31-wroom-3", "{matched}");
+    assert!(
+        rows[0]["why"]
+            .as_str()
+            .is_some_and(|w| w.starts_with("named by the part number")),
+        "{matched}"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r["fits"] == true).count(),
+        1,
+        "{matched}"
+    );
+    let one_u = asked("ESP32-S3-WROOM-1U-N8")?;
+    assert_eq!(
+        one_u["chosen"].as_str(),
+        Some("module/module-esp32-s3-wroom-1u"),
+        "{one_u}"
+    );
+    // A number no declared name leads: nothing is named, nothing chosen.
+    let unknown = asked("QX-9000-B")?;
+    assert!(unknown["chosen"].is_null(), "{unknown}");
+    assert!(
+        unknown["presets"]
+            .as_array()
+            .ok_or("presets")?
+            .iter()
+            .all(|r| !r["why"]
+                .as_str()
+                .is_some_and(|w| w.contains("named by the part number"))),
+        "{unknown}"
+    );
+    Ok(())
+}
