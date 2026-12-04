@@ -326,7 +326,7 @@
   {"name":"library.use_part_file","class":"edit","schema":"0c9c07c7bf83b70d","reply":"c1bfead10427500e","fields":[["builtin","428293de17850c2e"],["expected_revision","9295ea67127970c6"],["licence","428293de17850c2e"],["name","428293de17850c2e"],["package","dd016f7f1c3e2ab4"],["path","428293de17850c2e"],["redistribution","f8cdd37b92f07225"],["values","2905ffaa50c97ef9"]],"required":["expected_revision","package"]},
   {"name":"project.export_native","class":"ask","schema":"ee897275b361b97f","reply":"4f9e6b9016f5e366","fields":[["path","f186891b5656c9ae"],["tier","f68f07ffbe12713d"],["write_anyway","e3ce44acd037492c"]],"required":["path"]}
  ]},
- {"id": "assist", "version": "2.5", "digest": "sha256:a17db2513bb55fd0083c4e289d912efbee47de21cf928ca1a1db2ba2b337daad", "entries": [
+ {"id": "assist", "version": "2.6", "digest": "sha256:27f63328cca9aef1149affe14956ac27098c012d405b9566a07cd1672bfbf1f3", "entries": [
   {"name":"assist.ask","class":"show","schema":"1e55c84494331d45","reply":"58cd53a0bb1ef171","fields":[["questions","3cbc3ab2a32b7ee2"],["title","428293de17850c2e"],["why","428293de17850c2e"]],"required":["questions"]},
   {"name":"assist.document_page","class":"read","schema":"f4a74bbffa04b3c9","reply":"385a3732a57542f8","fields":[["document","40bd5b57f4261fe2"],["page","bb9a2e7fd64c1bc0"]],"required":["page"]},
   {"name":"assist.document_text","class":"read","schema":"e25142077f5a6f5b","reply":"d32421fd9a61009c","fields":[["document","40bd5b57f4261fe2"],["outline","e3ce44acd037492c"],["pages","40bd5b57f4261fe2"]],"required":[]},
@@ -336,7 +336,7 @@
   {"name":"assist.pinout_rows","class":"read","schema":"368e942410b0ba4a","reply":"5d89ded02e5de651","fields":[["count","2edcfeee1addbd20"],["from","2edcfeee1addbd20"],["handle","40bd5b57f4261fe2"]],"required":["count","from"]},
   {"name":"assist.review_report","class":"read","schema":"c7122b0bf7029f56","reply":"e2e9d8c58e97b981","fields":[["ledger","e755aed4bf335a94"],["part","f186891b5656c9ae"],["summary","12a58c6f6b36f1bf"]],"required":["ledger","part"]},
   {"name":"assist.step_result","class":"read","schema":"62d1f9b0c9d2a315","reply":"31d6ccf2478bfa30","fields":[["result","3239974ff60fabf0"],["step","f186891b5656c9ae"]],"required":["result","step"]},
-  {"name":"assist.workflows","class":"read","schema":"d2a6eaec77fd86c3","reply":"36514c0f59ea770e","fields":[["limit","178b2cc08ce4e9d4"],["text","428293de17850c2e"],["unavailable","90c3f0cfcf6ff8f0"]],"required":[]}
+  {"name":"assist.workflows","class":"read","schema":"d2a6eaec77fd86c3","reply":"ae55df4ba7903f04","fields":[["limit","178b2cc08ce4e9d4"],["text","428293de17850c2e"],["unavailable","90c3f0cfcf6ff8f0"]],"required":[]}
  ]},
  {"id": "help", "version": "1.1", "digest": "sha256:0cb2daced10c40220b99e6f06671c7cdb8fdf41cbd952935220a1b53638fec08", "entries": [
   {"name":"help.search","class":"read","schema":"1f140fc7181dbb28","reply":"d82c8847b89a7767","fields":[["kinds","74f398496713266b"],["limit","726129b43889f18b"],["text","f186891b5656c9ae"]],"required":["text"]},
