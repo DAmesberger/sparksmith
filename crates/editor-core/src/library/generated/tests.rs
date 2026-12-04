@@ -1638,3 +1638,46 @@ fn an_open_drain_terminal_keeps_its_drive() -> TestResult {
     assert_eq!(first.drive, crate::functions::Drive::OpenDrain);
     Ok(())
 }
+
+/// The stored pin-1 polarity is held to the generation like every other
+/// field: one that differs from what the host reads of the generation
+/// (stale, edited by hand, or wrong) is refused on load, never carried.
+#[test]
+fn a_stored_pin1_polarity_other_than_the_generation_s_is_refused() -> TestResult {
+    let mut engine = engine();
+    generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    let file = engine.to_file();
+    verify(&file.project.library, &mut run)?;
+    let footprint = file
+        .project
+        .library
+        .footprints
+        .first()
+        .ok_or("no footprint")?;
+    // The stored polarity changed: set when the generation has none, else
+    // moved to another pad.
+    let mut edited = file.clone();
+    let stored = &mut edited
+        .project
+        .library
+        .footprints
+        .first_mut()
+        .ok_or("no footprint")?
+        .definition;
+    let other = footprint.definition.pads.last().ok_or("no pad")?.id;
+    stored.polarity = match &footprint.definition.polarity {
+        None => Some(crate::library::graphics::Polarity {
+            pad: other,
+            markers: Vec::new(),
+        }),
+        Some(_) => None,
+    };
+    let error = verify(&edited.project.library, &mut run)
+        .err()
+        .ok_or("a changed polarity was accepted")?;
+    assert_eq!(error.rule(), Some("generated.expansion_changed"), "{error}");
+    Ok(())
+}

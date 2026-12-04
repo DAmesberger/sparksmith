@@ -832,3 +832,23 @@ fn a_hierarchy_is_collected_by_reference() -> Fallible<()> {
     );
     Ok(())
 }
+
+/// An angle that is no finite number (`nan`, `inf`) is refused, naming
+/// where it stands, as the board's are: it is never read as 0, which would
+/// put the symbol's pins where the file does not have them and join what
+/// it keeps apart. A finite angle reads as given.
+#[test]
+fn a_nan_or_infinite_angle_is_refused_with_its_place() -> Fallible<()> {
+    use sparksmith_kicad::schematic::{SchematicError, read_file};
+    for angle in ["nan", "NaN", "inf", "-inf"] {
+        let text = sheet(&[("R1", &format!("100 50 {angle}"))], "");
+        match read_file(text.as_bytes()) {
+            Err(SchematicError::Value(what)) => assert_eq!(what, "symbol/at", "{angle}"),
+            other => return Err(format!("{angle}: {other:?}").into()),
+        }
+    }
+    let text = sheet(&[("R1", "100 50 90")], "");
+    let read = read_file(text.as_bytes())?;
+    assert_eq!(read.symbols[0].angle, 90.0);
+    Ok(())
+}

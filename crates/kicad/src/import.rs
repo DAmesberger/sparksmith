@@ -672,13 +672,22 @@ pub fn import_into(
                     }
                     parts.insert(key.clone(), made);
                 }
-                if let Some(Some(part)) = parts.get(&key) {
-                    let _ = session.apply(
+                if let Some(Some(part)) = parts.get(&key)
+                    && let Err(error) = session.apply(
                         "instance.assign_part",
                         Operation::Instance(InstanceCommand::AssignPart {
                             instances: vec![*instance],
                             part: Some(*part),
                         }),
+                    )
+                {
+                    // Not dropped: the instance has no part, which the bill of
+                    // materials shows.
+                    report.add_detail(
+                        Case::PartAssignRefused,
+                        &fp.reference,
+                        "",
+                        &crate::sheets::reason(&error),
                     );
                 }
             }

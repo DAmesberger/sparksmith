@@ -28,7 +28,7 @@ use sparksmith_core::layout::{LayoutCommand, RouteRequest, ViaRequest};
 use sparksmith_core::model::LabelKind;
 use sparksmith_core::model::import_review::{
     DisagreementKind, MAX_DISAGREEMENTS, MAX_REFUSED_TRACKS, MAX_TERMINALS, NetDisagreement,
-    RefusedTrack, TrackRefusal,
+    RefusedTrack,
 };
 use sparksmith_core::schematic::SchematicCommand;
 use sparksmith_core::{CopperLayer, Endpoint, Id, Operation, TerminalId, ViaSpan};
@@ -553,7 +553,7 @@ fn add(
         sparksmith_core::layout::outside_board(project).len(),
     );
     let mut refused = Vec::new();
-    for (track, why) in &added.refused_tracks {
+    for (track, why, kind) in &added.refused_tracks {
         let why = why.to_string();
         report.refused_copper(RefusedCopper::track(
             project.net_name(track.net),
@@ -573,7 +573,7 @@ fn add(
                 layer: track.layer,
                 start,
                 end,
-                reason: reason_kind(&why),
+                reason: *kind,
             });
         }
     }
@@ -585,17 +585,6 @@ fn add(
         ));
     }
     Ok(refused)
-}
-
-/// The kind of a refusal, without the names the core's message may carry.
-fn reason_kind(reason: &str) -> TrackRefusal {
-    if reason.contains("inside the working area") {
-        TrackRefusal::OutsideBoard
-    } else if reason.contains("width") {
-        TrackRefusal::Width
-    } else {
-        TrackRefusal::Other
-    }
 }
 
 #[cfg(test)]

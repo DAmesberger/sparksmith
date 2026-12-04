@@ -8,7 +8,7 @@
 //!
 //! The token is a [`Secret`]: never written to a file, a log, an error or
 //! a recording. The device code that can be exchanged for it is one too.
-use super::{RegistryClient, Reply, Request, unreachable};
+use super::{Failed, RegistryClient, Reply, Request};
 use crate::model::Secret;
 use crate::model::keys::{Keychain, Store};
 use sparksmith_automation::session::online::{OnlineAccount, SignOut};
@@ -346,6 +346,12 @@ impl RegistryClient {
     /// Poll a sign-in code once (`POST /v1/device/token`). Approved, the
     /// token goes to the keychain before this returns.
     pub fn poll_sign_in(&self, code: &DeviceCode) -> Result<Poll, String> {
+        self.poll(code).map_err(String::from)
+    }
+
+    /// [`Self::poll_sign_in`], with why it failed: a registry that cannot
+    /// be reached for a moment is polled again.
+    fn poll(&self, code: &DeviceCode) -> Result<Poll, Failed> {
         let reply = self.send(
             Request::Poll(&code.device_code),
             &Route::DeviceToken,
@@ -377,7 +383,7 @@ impl RegistryClient {
             DevicePoll::SlowDown => Ok(Poll::SlowDown),
             DevicePoll::Expired => Ok(Poll::Expired),
             DevicePoll::Denied => Ok(Poll::Denied),
-            DevicePoll::Refused => Err(self.refusal(&reply)),
+            DevicePoll::Refused => Err(self.refusal(&reply).into()),
         }
     }
 
@@ -403,15 +409,15 @@ impl RegistryClient {
                 return Err(SIGN_IN_CANCELLED.into());
             }
             waited = waited.saturating_add(interval);
-            match self.poll_sign_in(code) {
+            match self.poll(code) {
                 Ok(Poll::Pending) => {}
                 Ok(Poll::SlowDown) => interval = interval.saturating_add(SLOW_DOWN),
                 Ok(Poll::Approved(account)) => return Ok(account),
                 Ok(Poll::Expired) => return Err(SIGN_IN_EXPIRED.into()),
                 Ok(Poll::Denied) => return Err(SIGN_IN_DENIED.into()),
                 Err(_) if cancel.load(Ordering::SeqCst) => return Err(SIGN_IN_CANCELLED.into()),
-                Err(error) if unreachable(&error) => {}
-                Err(error) => return Err(error),
+                Err(Failed::Unreachable(_)) => {}
+                Err(error) => return Err(error.into()),
             }
         }
     }
@@ -433,7 +439,7 @@ impl RegistryClient {
             // 401: the registry already does not know it.
             Ok(reply) if reply.status < 300 || reply.status == 401 => (true, None),
             Ok(reply) => (false, Some(self.refusal(&reply))),
-            Err(error) => (false, Some(error)),
+            Err(error) => (false, Some(error.into())),
         };
         self.forget()?;
         Ok(SignOut {
