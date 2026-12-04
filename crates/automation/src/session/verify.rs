@@ -383,6 +383,8 @@ struct NumberedVariant {
 struct NumberedPin {
     row: String,
     #[serde(default)]
+    name: String,
+    #[serde(default)]
     number: BTreeMap<String, PinNumbers>,
 }
 
@@ -463,8 +465,8 @@ impl Session {
         let rows = document
             .pins
             .iter()
-            .map(|p| (p.row.as_str(), p.number.get(&variant)));
-        Ok(serde_json::to_value(numbers::compare(
+            .map(|p| (p.row.as_str(), p.number.get(&variant), p.name.as_str()));
+        Ok(serde_json::to_value(numbers::compare_named(
             &variant, rows, &package,
         ))?)
     }

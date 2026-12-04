@@ -651,6 +651,18 @@ pub struct State {
     /// out): the rows written stay, and this goes to the person.
     #[serde(default)]
     pub gave_up: String,
+    /// The last row written, as the table prints it (`SD_D3 (30)`): the
+    /// next chunk is asked for the rows that follow it. Empty at the start.
+    #[serde(default)]
+    pub after_row: String,
+    /// The last row of the chunk being read, which becomes
+    /// [`after_row`](Self::after_row) once the chunk is written.
+    #[serde(default)]
+    pub after_next: String,
+    /// Two answers for one row or one number that disagree (another
+    /// name): never taken silently, they go to the person.
+    #[serde(default)]
+    pub conflicts: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -2180,6 +2192,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 chunk_attempt: 0,
                 table_asks: 0,
                 gave_up: String::new(),
+                after_row: String::new(),
+                after_next: String::new(),
+                conflicts: String::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -2605,6 +2620,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     if let Some(numbered) = pins::numbered_of(&view) {
                         state.numbered = numbered;
                     }
+                    pins::note_renamed(&mut state, &view);
                     // A row too large for one edit: its other functions next,
                     // read again from the answer.
                     if state.pin_more == 0 {
@@ -2640,6 +2656,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     if let Some(numbered) = pins::numbered_of(&view) {
                         state.numbered = numbered;
                     }
+                    pins::note_renamed(&mut state, &view);
                     state.pin_more_sent = state.pin_more_sent.saturating_add(1);
                     if state.pin_more_sent > state.pin_more {
                         pins::written(&mut state)
@@ -2658,11 +2675,23 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         terminals: u32,
                         #[serde(rename = "/missing", default)]
                         missing: Vec<String>,
+                        #[serde(rename = "/duplicated", default)]
+                        duplicated: Vec<pins::Duplicated>,
                         #[serde(rename = "/words", default)]
                         words: Vec<String>,
                     }
                     let counted: Counted = crate::decoded(&view, "the engine's reply")?;
-                    if counted.ok {
+                    // A number two rows of other names give: a conflict.
+                    for twice in &counted.duplicated {
+                        if let Some(conflict) = pins::named_twice(twice) {
+                            pins::add_conflict(&mut state, &conflict);
+                        }
+                    }
+                    if !state.conflicts.is_empty() {
+                        // Reading again cannot settle which answer stands:
+                        // the person does.
+                        pins::conflicted(&mut state)
+                    } else if counted.ok {
                         // The package's own count, where the model gave none.
                         if state.terminals == 0 {
                             state.terminals = counted.terminals;
@@ -3590,6 +3619,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.pin_more_sent = 0;
                             state.pin_kept = kept;
                             state.pin_more = more;
+                            state.after_next = pins::row_words(seen.last());
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }

@@ -3807,6 +3807,94 @@ fn a_chunk_that_never_reads_leaves_the_rest_to_the_person() -> Fallible {
     Ok(())
 }
 
+/// The live ESP32-S31 run gave the GND row again in later chunks, once as
+/// "72~90" and once as "72 ~90": two row keys, the same numbers twice. A
+/// row is keyed by its lowest number, so given again in any spelling it
+/// replaces itself; and each chunk after the first is asked for the rows
+/// that follow the last row written, by its printed name and numbers.
+#[test]
+fn a_row_given_again_in_another_spelling_stays_one_row() -> Fallible {
+    let in_ground = |n: u32| matches!(n, 1 | 47 | 48 | 72..=90);
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE 1, 47, 48, 72~90 GND P ");
+    for n in (2..=144).filter(|n| !in_ground(*n)) {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    let mut given = 0;
+    let ran = exl144_run(&table, move |from, to| {
+        // Every chunk repeats the GND row, its range spelled two ways.
+        given += 1;
+        let spelled = if given % 2 == 0 {
+            "1, 47, 48, 72 ~90"
+        } else {
+            "1, 47, 48, 72~90"
+        };
+        let mut rows = vec![json!({"number": spelled, "name": "GND", "type": "P",
+            "functions": [{"label": "GND", "direction": "power_input"}]})];
+        rows.extend(
+            (from..=to.min(144))
+                .filter(|n| *n > 1 && !in_ground(*n))
+                .map(exl_row),
+        );
+        Some(json!({"pins": rows, "peripherals": []}))
+    })?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    // A later chunk names the row it follows.
+    assert!(
+        ran.record
+            .contains(r#"\"after\":\", the rows that follow the row "#),
+        "no chunk was anchored to the row before it\n{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// One number in two rows of other names (pin 26 printed in the GND row
+/// and given again as its own row IO25) is a conflict: never the last
+/// answer taken silently. The rows stay, the pins end partial, and the
+/// person is told which pin and which rows disagree.
+#[test]
+fn a_number_in_two_rows_of_other_names_goes_to_the_person() -> Fallible {
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE 1, 26 GND P ");
+    for n in 2..=144 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    let ran = exl144_run(&table, |from, to| {
+        let mut rows = Vec::new();
+        for n in from..=to.min(144) {
+            if n == 1 {
+                rows.push(json!({"number": "1, 26", "name": "GND", "type": "P",
+                    "functions": [{"label": "GND", "direction": "power_input"}]}));
+            } else {
+                // Pin 26 given as its own row too: IO25.
+                rows.push(exl_row(n));
+            }
+        }
+        Some(json!({"pins": rows, "peripherals": []}))
+    })?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "partial", "{result}\n{}", ran.record);
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    assert_eq!(table.status, Status::Unverified);
+    let answer = table.answer.as_ref().ok_or("unanswered")?;
+    let note = answer
+        .verified
+        .iter()
+        .find(|v| v.by == "pin-count")
+        .ok_or("no count")?
+        .note
+        .clone();
+    assert!(
+        note.contains("pin 26 in rows GND and IO25"),
+        "the conflict was not named: {note}"
+    );
+    Ok(())
+}
+
 /// A pin table that runs on over the next page (the ESP32-S31's Table 3-1,
 /// pins 1 to 30 on page 14, the rest "continued" on page 15). The pages
 /// answer gives its first and last page; both are read as one text, so the
