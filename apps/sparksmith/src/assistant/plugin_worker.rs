@@ -330,11 +330,11 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../library/assist/workflows/datasheet-to-component");
-        for (root, version) in [("shipped", "1.2"), ("user", "1.3")] {
+        for (root, version) in [("shipped", "1.3"), ("user", "1.4")] {
             let to = temp.path().join(root).join("datasheet-to-component");
             std::fs::create_dir_all(&to)?;
             let manifest = std::fs::read_to_string(from.join("workflow.json"))?
-                .replace("\"1.2\"", &format!("\"{version}\""));
+                .replace("\"1.3\"", &format!("\"{version}\""));
             std::fs::write(to.join("workflow.json"), manifest)?;
             std::fs::copy(from.join("method.md"), to.join("method.md"))?;
         }
@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(
             note,
             format!(
-                "Your copy, version 1.3 in place of the shipped 1.2, from {}",
+                "Your copy, version 1.4 in place of the shipped 1.3, from {}",
                 loaded.folder.display()
             )
         );
