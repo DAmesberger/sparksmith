@@ -261,6 +261,10 @@ pub struct Finding {
     pub code: String,
     pub title: String,
     pub count: u64,
+    /// Which finding this is: a hash of its code, its subject (the part it
+    /// names, or none) and its whole text, before the title was clipped.
+    /// Two rows are one finding only when it matches.
+    pub id: String,
 }
 
 /// What the plugin remembers: what is open and the small facts of each
@@ -855,18 +859,53 @@ fn datasheets_data(state: &State) -> String {
     })
 }
 
-/// The rows of a findings table, keyed by their title: findings in the same
-/// words are one row, their counts summed, in the order first seen. (A code
-/// repeats, once per part it names; a clipped title may too.)
-fn distinct(findings: &[Finding]) -> Vec<Finding> {
-    let mut rows: Vec<Finding> = Vec::with_capacity(findings.len());
-    for f in findings {
-        match rows.iter_mut().find(|r| r.title == f.title) {
-            Some(row) => row.count = row.count.saturating_add(f.count),
-            None => rows.push(f.clone()),
+/// Add a finding to `list`, a findings table keyed by its shown title. A
+/// finding is one by its code, its subject (the part it names, or none) and
+/// its whole `text`: met again, its count grows. Another finding whose title
+/// clipped to `max` bytes reads as one already listed is told apart by a
+/// number, so no two rows share a title. At most [`MAX_FINDINGS`].
+fn add_finding(
+    list: &mut Vec<Finding>,
+    code: &str,
+    subject: &str,
+    text: &str,
+    count: u64,
+    max: usize,
+) {
+    let id = finding_id(code, subject, text);
+    if let Some(known) = list.iter_mut().find(|f| f.id == id) {
+        known.count = known.count.saturating_add(count);
+        return;
+    }
+    if list.len() >= MAX_FINDINGS {
+        return;
+    }
+    let mut title = clip_to(text, max);
+    let mut n = 2;
+    while list.iter().any(|f| f.title == title) {
+        let mark = format!(" ({n})");
+        title = format!("{}{mark}", clip_to(text, max.saturating_sub(mark.len())));
+        n += 1;
+    }
+    list.push(Finding {
+        code: clip(code),
+        title,
+        count,
+        id,
+    });
+}
+
+/// A finding's identity: FNV-1a over its code, subject and whole text, as
+/// hex. Not a security hash: it only tells findings apart within one run.
+fn finding_id(code: &str, subject: &str, text: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [code, subject, text] {
+        for byte in part.bytes().chain(core::iter::once(0x1f)) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
     }
-    rows
+    format!("{hash:016x}")
 }
 
 fn findings_data(title: &str, findings: &[Finding]) -> String {
@@ -875,13 +914,12 @@ fn findings_data(title: &str, findings: &[Finding]) -> String {
     struct Data<'a> {
         title: String,
         summary: &'a str,
-        rows: Vec<Finding>,
+        rows: &'a [Finding],
     }
-    let rows = distinct(findings);
     json(&Data {
-        title: format!("{title} ─ {}", rows.len()),
+        title: format!("{title} ─ {}", findings.len()),
         summary: "Listed, never corrected: the schematic wins, and Issues keeps each.",
-        rows,
+        rows: findings,
     })
 }
 
@@ -1446,20 +1484,31 @@ fn next_compare(state: &mut State, from: usize) -> Vec<Request> {
             .map(make_decision)
             .collect(),
     }];
-    let differs: Vec<Finding> = state
+    let differs: Vec<(String, String, u64)> = state
         .parts
         .iter()
         .filter(|p| p.copper == "differs")
-        .map(|p| Finding {
-            code: "copper.differs".into(),
-            title: format!(
-                "{} {}: the built copper differs from the file's",
-                p.first, p.value
-            ),
-            count: u64::from(p.uses),
+        .map(|p| {
+            (
+                p.first.clone(),
+                format!(
+                    "{} {}: the built copper differs from the file's",
+                    p.first, p.value
+                ),
+                u64::from(p.uses),
+            )
         })
         .collect();
-    state.after.extend(differs);
+    for (subject, text, count) in differs {
+        add_finding(
+            &mut state.after,
+            "copper.differs",
+            &subject,
+            &text,
+            count,
+            MAX_TEXT,
+        );
+    }
     state.after.truncate(MAX_FINDINGS);
     if !state.after.is_empty() {
         let entry = open(state, "built", 0);
@@ -1727,18 +1776,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             }
                         })
                         .collect();
-                    state.findings = read
-                        .codes
-                        .iter()
-                        .zip(&read.titles)
-                        .zip(&read.counts)
-                        .take(MAX_FINDINGS)
-                        .map(|((code, title), count)| Finding {
-                            code: clip(code),
-                            title: clip(title),
-                            count: *count,
-                        })
-                        .collect();
+                    state.findings = Vec::new();
+                    for ((code, title), count) in
+                        read.codes.iter().zip(&read.titles).zip(&read.counts)
+                    {
+                        add_finding(&mut state.findings, code, "", title, *count, MAX_TEXT);
+                    }
                     next_part(&mut state, 0)
                 }
                 (what @ ("lookup" | "relookup"), refusal) => {
@@ -2008,18 +2051,12 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         .filter_map(|(p, f)| f.as_ref().map(|f| (*p, f.id, f.revision)))
                         .filter(|(p, _, _)| state.parts.iter().any(|x| x.index == *p))
                         .collect();
-                    state.after = built
-                        .codes
-                        .iter()
-                        .zip(&built.titles)
-                        .zip(&built.counts)
-                        .take(MAX_FINDINGS)
-                        .map(|((code, title), count)| Finding {
-                            code: clip(code),
-                            title: clip(title),
-                            count: *count,
-                        })
-                        .collect();
+                    state.after = Vec::new();
+                    for ((code, title), count) in
+                        built.codes.iter().zip(&built.titles).zip(&built.counts)
+                    {
+                        add_finding(&mut state.after, code, "", title, *count, MAX_TEXT);
+                    }
                     state.summary = clip(&built.summary);
                     state.refused = built
                         .counts
@@ -2045,13 +2082,19 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                             .unwrap_or_else(|| "the library part could not be placed".into());
                         p.standing = Standing::Open;
                         p.fetch_note = clip_to(&why, MAX_NOTE);
-                        if state.after.len() < MAX_FINDINGS {
-                            state.after.push(Finding {
-                                code: "library-not-placed".into(),
-                                title: clip_to(&format!("{} {}: {why}", p.first, p.mpn), MAX_NOTE),
-                                count: u64::from(p.uses),
-                            });
-                        }
+                        let (subject, text, count) = (
+                            p.first.clone(),
+                            format!("{} {}: {why}", p.first, p.mpn),
+                            u64::from(p.uses),
+                        );
+                        add_finding(
+                            &mut state.after,
+                            "library-not-placed",
+                            &subject,
+                            &text,
+                            count,
+                            MAX_NOTE,
+                        );
                     }
                     // The build released the read: compare against a new one.
                     ask(&mut state, "reread", 0, Phase::Rereading)
@@ -2204,32 +2247,36 @@ export_plugin!(KicadImport);
 mod tests {
     use super::*;
 
-    /// A findings table is keyed by its title: findings in the same words
-    /// (a code met on several parts can be) are one row, counts summed,
-    /// so no two rows share a key.
+    /// A findings table is keyed by its shown title. A finding is one by its
+    /// code, subject and whole text: met again, it is one row, counts summed.
+    /// Two findings whose texts differ only past the clip point, or name
+    /// other parts in the same words, stay two rows with titles of their own.
     #[test]
-    fn findings_rows_are_one_per_title() -> Result<(), String> {
-        let f = |code: &str, title: &str, count| Finding {
-            code: code.into(),
-            title: title.into(),
-            count,
-        };
-        let data = findings_data(
-            "What the build found",
-            &[
-                f(
-                    "copper.differs",
-                    "R1 10k: the built copper differs from the file's",
-                    2,
-                ),
-                f("library-not-placed", "U1 EXW-6: not placed", 1),
-                f(
-                    "copper.differs",
-                    "R1 10k: the built copper differs from the file's",
-                    3,
-                ),
-            ],
+    fn findings_are_one_row_each_by_their_whole_text_and_subject() -> Result<(), String> {
+        let mut list = Vec::new();
+        let same = "R1 10k: the built copper differs from the file's";
+        add_finding(&mut list, "copper.differs", "R1", same, 2, MAX_TEXT);
+        add_finding(&mut list, "copper.differs", "R1", same, 3, MAX_TEXT);
+        assert_eq!(list.len(), 1, "{list:?}");
+        assert_eq!(list[0].count, 5);
+        // The same words about another part: another finding.
+        add_finding(&mut list, "copper.differs", "R2", same, 1, MAX_TEXT);
+        // Two texts alike for longer than the clip, then different.
+        let long = "x".repeat(MAX_TEXT);
+        let (a, b) = (format!("{long} first"), format!("{long} second"));
+        add_finding(&mut list, "board.note", "", &a, 1, MAX_TEXT);
+        add_finding(&mut list, "board.note", "", &b, 1, MAX_TEXT);
+        assert_eq!(list.len(), 4, "{list:?}");
+        let mut titles: Vec<&str> = list.iter().map(|f| f.title.as_str()).collect();
+        assert!(titles.iter().all(|t| t.len() <= MAX_TEXT), "{titles:?}");
+        titles.sort_unstable();
+        titles.dedup();
+        assert_eq!(
+            titles.len(),
+            4,
+            "every row has a title of its own: {list:?}"
         );
+        // The table shows them as listed, its title counting the rows.
         #[derive(Deserialize, Serialize)]
         #[serde(crate = "sparksmith_generator_sdk::step::serde")]
         struct Data {
@@ -2237,11 +2284,13 @@ mod tests {
             summary: String,
             rows: Vec<Finding>,
         }
-        let data: Data = codec::decode(data.as_bytes(), 1 << 16).map_err(|e| e.to_string())?;
-        assert_eq!(data.rows.len(), 2, "{:?}", data.rows);
-        assert_eq!(data.rows[0].count, 5);
-        assert_eq!(data.rows[1].code, "library-not-placed");
-        assert_eq!(data.title, "What the build found ─ 2");
+        let data: Data = codec::decode(
+            findings_data("What the build found", &list).as_bytes(),
+            1 << 16,
+        )
+        .map_err(|e| e.to_string())?;
+        assert_eq!(data.rows, list);
+        assert_eq!(data.title, "What the build found ─ 4");
         Ok(())
     }
 
