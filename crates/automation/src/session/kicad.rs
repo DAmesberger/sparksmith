@@ -28,6 +28,8 @@ pub const MAX_HELD_BYTES: usize = 64 << 20;
 const MAX_NAME: usize = 256;
 /// The parts one build may name.
 const MAX_CHOICES: usize = 10_000;
+/// The undo step a build into the open project makes.
+const IMPORT_STEP: &str = "Import a KiCad project";
 /// The lands one match may give.
 const MAX_LANDS: usize = 4_096;
 
@@ -608,6 +610,7 @@ impl Session {
         // nothing but its library and drafts (what this run's parts made)
         // changed since: they stay where they are. Any other unsaved work
         // is refused, never discarded.
+        self.engine.check_revision(params.expected_revision)?;
         let fill = self.started_untouched();
         self.host_allows(!fill)?;
         if params.parts.len() > MAX_CHOICES {
@@ -741,15 +744,24 @@ impl Session {
                 }
             })
             .collect();
-        self.engine.replace_document(built.engine.to_file())?;
-        self.path = None;
+        if fill {
+            // Built on a fork of the run's project: what it made lands as
+            // one edit at the caller's revision, which one undo takes back,
+            // and refused, never overwritten, if the project moved since.
+            // The project stays the run's, unsaved.
+            self.engine
+                .adopt_built(params.expected_revision, built.engine, IMPORT_STEP)?;
+        } else {
+            self.engine.replace_document(built.engine.to_file())?;
+            self.path = None;
+            self.disk = None;
+            self.unsaved = None;
+            self.host_changed(super::FileChange::New {
+                revision: self.engine.revision(),
+            });
+        }
         self.started = None;
-        self.disk = None;
-        self.unsaved = None;
         self.kicad.held.retain(|(h, _)| *h != params.source);
-        self.host_changed(super::FileChange::New {
-            revision: self.engine.revision(),
-        });
         Ok(serde_json::to_value(BuildReply {
             revision: self.engine.revision(),
             report: cases(&built.report),
