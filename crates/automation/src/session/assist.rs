@@ -100,6 +100,10 @@ struct EncodedImage {
 pub(super) struct PinoutEditReply {
     handle: String,
     changed: BTreeMap<&'static str, usize>,
+    /// Rows this edit replaced under another name (`r26: IO26, now GND`):
+    /// two answers for one row that disagree, for the caller to settle.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    renamed: Vec<String>,
     document: DocumentSummary,
 }
 
@@ -657,7 +661,8 @@ impl Session {
         } else {
             std::mem::take(&mut working.pinout)
         };
-        let changes = edit(&mut doc, params).map_err(|why| {
+        let mut renamed = Vec::new();
+        let changes = edit(&mut doc, params, &mut renamed).map_err(|why| {
             refused(
                 "assist.pinout_edit",
                 format!("{why}; the working document is unchanged"),
@@ -669,6 +674,7 @@ impl Session {
         Ok(serde_json::to_value(PinoutEditReply {
             handle,
             changed: changes,
+            renamed,
             document: summary,
         })?)
     }
@@ -916,9 +922,29 @@ fn page_list(text: &str) -> std::result::Result<Vec<u32>, String> {
 }
 
 /// Apply `params`' changes to `doc`; the change counts, or why not.
+/// The rows of `pins` that replace a row of `doc` under another name, each
+/// as `row: old name, now new name`.
+fn renamed_rows(doc: &Map<String, Value>, pins: &[Map<String, Value>]) -> Vec<String> {
+    let held = doc.get("pins").and_then(Value::as_array);
+    pins.iter()
+        .filter_map(|pin| {
+            let row = pin.get("row")?.as_str()?;
+            let now = pin.get("name")?.as_str()?;
+            let was = held?
+                .iter()
+                .find(|p| p["row"].as_str() == Some(row))?
+                .get("name")?
+                .as_str()?;
+            (!was.trim().eq_ignore_ascii_case(now.trim()))
+                .then(|| format!("{row}: {was}, now {now}"))
+        })
+        .collect()
+}
+
 fn edit(
     doc: &mut Map<String, Value>,
     params: PinoutEditParams,
+    renamed: &mut Vec<String>,
 ) -> std::result::Result<BTreeMap<&'static str, usize>, String> {
     let mut changes = BTreeMap::new();
     if let Some(format) = params.format {
@@ -949,6 +975,7 @@ fn edit(
     for pin in &mut pins {
         printed_numbers(pin)?;
     }
+    renamed.extend(renamed_rows(doc, &pins));
     let (a, r) = upsert(doc, "pins", "row", pins, MAX_PINOUT_PINS)?;
     changes.insert("pins added", a);
     changes.insert("pins replaced", r);

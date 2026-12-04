@@ -989,3 +989,41 @@ fn a_module_on_another_step_wire_is_refused_by_name_and_field() -> Fallible {
     }
     Ok(())
 }
+
+/// A datasheet page with an ohm sign (U+2126) is not Unicode NFC, which the
+/// step wire requires, and the live ESP32-S31 run failed writing the step
+/// that carried that page's text. The host hands a plugin every text in
+/// NFC: the ohm sign becomes the Greek capital omega it is equivalent to.
+#[test]
+fn an_event_s_text_reaches_the_plugin_in_nfc() -> Fallible {
+    let page = "\u{2022} 50 \u{2126} impedance";
+    let event = sparksmith_generator_abi::step::Event::Reply {
+        id: 1,
+        handle: "blob:1".into(),
+        view: json!({"/text": page}).to_string(),
+        cut: false,
+        revision: None,
+        refusal: None,
+    };
+    let made = run::nfc_event(event)?;
+    let sparksmith_generator_abi::step::Event::Reply { view, .. } = &made else {
+        return Err("not a reply".into());
+    };
+    assert!(
+        view.contains('\u{03A9}') && !view.contains('\u{2126}'),
+        "{view}"
+    );
+    // The step can now be written.
+    sparksmith_generator_abi::step::invoke("", &made).map_err(|e| e.to_string())?;
+    // A text already in NFC is left as it is.
+    let plain = sparksmith_generator_abi::step::Event::Reply {
+        id: 2,
+        handle: "blob:2".into(),
+        view: json!({"/text": "\u{03A9}"}).to_string(),
+        cut: false,
+        revision: None,
+        refusal: None,
+    };
+    assert_eq!(run::nfc_event(plain.clone())?, plain);
+    Ok(())
+}
