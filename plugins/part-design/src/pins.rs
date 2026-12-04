@@ -471,8 +471,8 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     }
     (!missing.is_empty()).then(|| {
         format!(
-            "Not printed on page {} as given: {}. Give each name and type exactly as the pin table prints them.",
-            state.pages.pin_table,
+            "Not printed on {} as given: {}. Give each name and type exactly as the pin table prints them.",
+            state.pages.pin_pages_words(),
             missing.join(", ")
         )
     })
@@ -551,8 +551,10 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             value: row.name.clone(),
             by: "model".into(),
             why: cut(format!(
-                "Read off page {} of {}; type {} as printed.",
-                state.pages.pin_table, state.pages.document, row.code
+                "Read off {} of {}; type {} as printed.",
+                state.pages.pin_pages_words(),
+                state.pages.document,
+                row.code
             )),
             verified: vec![verified("on-page", true, "")],
             confidence: Confidence::Medium,
@@ -602,8 +604,12 @@ pub fn direction_decisions(
                     value: direction.clone(),
                     by: by.into(),
                     why: cut(format!(
-                        "Pin {} ({}) is printed as type {} on page {} of {}.",
-                        row.number, row.name, row.code, state.pages.pin_table, state.pages.document
+                        "Pin {} ({}) is printed as type {} on {} of {}.",
+                        row.number,
+                        row.name,
+                        row.code,
+                        state.pages.pin_pages_words(),
+                        state.pages.document
                     )),
                     verified: checks.clone(),
                     confidence: match (by, ok) {
@@ -961,7 +967,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             "assist.document_text",
             crate::text_map(&[
                 ("document", state.pages.document.clone()),
-                ("pages", state.pages.pin_table.to_string()),
+                ("pages", state.pages.pin_pages()),
             ]),
             &[],
         ),
@@ -1345,8 +1351,9 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
             value: state.pin_doc.clone(),
             by: "model".into(),
             why: format!(
-                "Read off page {} of {}.",
-                state.pages.pin_table, state.pages.document
+                "Read off {} of {}.",
+                state.pages.pin_pages_words(),
+                state.pages.document
             ),
             verified: {
                 let mut checks = if ok {
@@ -1686,9 +1693,9 @@ fn check_data(state: &State) -> String {
     json(&Check {
         title: cut(format!("Pins of {} to check", state.part)),
         summary: cut(format!(
-            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as page {} gives it, then apply the pins to the made part.",
+            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as {} gives it, then apply the pins to the made part.",
             state.split.len(),
-            state.pages.pin_table
+            state.pages.pin_pages_words()
         )),
         package: format!("draft:{}", state.component_draft),
         rows,
@@ -1759,8 +1766,9 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         ) {
             if let Some(answer) = made.answer.as_mut() {
                 answer.why = cut(format!(
-                    "Set by the person from page {} of {}.",
-                    state.pages.pin_table, state.pages.document
+                    "Set by the person from {} of {}.",
+                    state.pages.pin_pages_words(),
+                    state.pages.document
                 ));
             }
             decisions.push(made);
