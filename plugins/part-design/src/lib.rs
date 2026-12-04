@@ -1447,14 +1447,25 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     let from = after
         .and_then(|done| STAGES.iter().position(|s| *s == done))
         .map_or(0, |at| at + 1);
-    // Past the rules, no later stage reads the pins' stages' chunks: what
-    // they kept of the pins (names, functions, rows read) leaves the state.
-    let rules_at = STAGES.iter().position(|s| *s == Stage::Rules);
-    if rules_at.is_some_and(|at| from > at) {
+    // A stage that has ended keeps none of its chunk: what it read of the
+    // pins (names, functions) and of the model leaves the state, since no
+    // later stage reads it (the rules from the device modes are made and
+    // applied within that stage).
+    let past = |stage: Stage| {
+        STAGES
+            .iter()
+            .position(|s| *s == stage)
+            .is_some_and(|at| from > at)
+    };
+    if past(Stage::Modes) {
         state.modes.pins.clear();
+    }
+    if past(Stage::Devices) {
         state.devices.pins.clear();
         state.devices.modes.clear();
         state.devices.added.clear();
+    }
+    if past(Stage::Rules) {
         state.rules.pins.clear();
         state.rules.rules.clear();
     }
