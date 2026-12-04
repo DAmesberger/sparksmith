@@ -1187,7 +1187,8 @@ fn ended(state: &mut State, view: &str, cut: bool) -> Vec<Request> {
         #[serde(rename = "/decisions/*/status", default)]
         status: Vec<Status>,
     }
-    let read: Statuses = decode!(state, view, "the ledger's statuses");
+    // A ledger that does not read is not "no questions open".
+    let read: Statuses = decode!(state, view, "the ledger");
     let open = read.status.iter().filter(|s| **s == Status::Open).count();
     let Some(ending) = state.ending.take() else {
         return Vec::new();
