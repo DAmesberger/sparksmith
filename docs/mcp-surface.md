@@ -2,7 +2,6 @@
 
 **Status:** approved 9 November 2026; M0 was a spike; M2, P1, P2 and the cut-over (extension slice S3, which is P9 here) are built (see the as-built sections). Estimates are agent hours. The server this design replaced is deleted; `sparksmith mcp` and `mcp --live` serve this one (`crates/automation/src/mcp.rs`). Related: [assistant panel](assistant-panel.md), [LLM integration](llm-integration.md), [live MCP](development.md#live-mcp).
 
-
 **Founder decisions this follows (9 November 2026):**
 - MCP `2026-07-28` only, with no older protocols, no handshake fallback and no compatibility path.
 - Rethink the surface for the new protocol instead of porting the old one, and use what it offers.
@@ -495,7 +494,6 @@ Slice S3 of the [extension ABI design](design/extension-abi-design.md#51-slices)
 - **The window's file.** `WINDOW_ONLY` is gone. The window's grant (`live::grant`) is every module but `files`, so `project.new`, `project.open` and `project.save` are refused with `gate.module` by the one gate, saying to ask the person. Letting an agent use the window's own File prompts is S5.
 - **Person-owned steps.** Live, what asks waits for the window's Allow, as before. Headless, nobody can be asked: the refusal is `gate.needs_person` (formerly `gate.cannot_ask`), which says to run it in the window over `mcp --live` or in a mode that allows it. The impact-review step (`person: review`) still runs as its class allows; reviews come with plans (S4/P5).
 - **Prompts.** `prompts/list` and `prompts/get` serve one prompt per shipped workflow (`datasheet_to_body`, `kicad_import`, `part_design`), each its `method.md` with the inputs as arguments, cached `public` for a day. A method names verbs and entries (`query` `library.generators`, `query` `library.review_check`).
-
 - **Instructions.** Headless MCP serves the shared method in `library/assist/method.md`. Chat includes that file before its window guidance and board playbook. Help indexes it directly as `guide/agent-method`. Live MCP appends `library/assist/mcp-live.md`. The measured instructions take 1,052 bytes headless and 1,293 bytes live. Both fit the MCP instruction budgets.
 - **Generators.** Nothing is hidden any more: `library.generators`, `library.generate` and `library.generate_part` are found and called like any other entry (`generators_are_found_and_called`).
 - **Module versions.** Every module starts at `1.0` (decision 12), recorded in `surface.lock`.

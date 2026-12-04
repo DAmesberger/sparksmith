@@ -2,13 +2,11 @@
 
 A module part made from its datasheets: unreviewed drafts, nothing here is published.
 
-
 - `esp32-s31-wroom-3.sparksmith`: the project of drafts (component with 99 pins, IO MUX/LP/analog functions and eight Rhai pin rules; symbol; the LGA module package with its antenna keep-out; footprint; binding; and the module body's part file as a Model draft).
 - `esp32-s31-wroom-3.review.md` / `.review.json`: the review report: every value with its datasheet page and table or figure, confidence and open questions.
 - `marking.json`: the module's display-only marking, as `library.set_marking` takes it: the shield label etched on the can (`can_top`, laser etch on metal) as an artwork template: Espressif's mark named by id (`espressif-logo`, drawn where the parts library's artwork is installed, else left out) over the module name, as Espressif's module cover drawings lay it out; a QR code of the instance's designator, and the designator in white silkscreen on the board beyond the can (`pcb_top`). The `.sparksmith` file carries it on the component draft; after the file is rewritten, apply it again with `SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-automation write_the_example_marking -- --ignored`.
 - **3D body.** The package's model is the built-in part file `library/parts/esp32-s31-wroom-3.solidcraft` ([part files](../../docs/part-files.md)): an ordinary parametric SolidCraft design, built at the values the drawing gives (`width`, `length`, `board_thickness`, `can_width`, `can_length`, `can_height`). Its marking surfaces (`can_top`, `pcb_top`, …) are the file's `marking-*` construction planes. It builds exactly what the module builder built before (110 bodies, bounding boxes and volumes equal). After the file is rewritten, the switch is applied with `SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-automation write_the_example_part_file -- --ignored`, before the marking.
 - `wroom3.replay.jsonl`: the tool calls that made the drafts. The binding test (`crates/assist/src/tests/wroom3_binding.rs`) reads its pinout and generator inputs.
-
 
 - `run1/`: the project a live Claude API run (`claude-opus-5-5`) produced from the same datasheets. Its pinout rows carry no source pages, so the review check (`library.review_check`) refuses its report. [docs/datasheet-assistant-run1.md](../../docs/datasheet-assistant-run1.md) compares it with the drafts above; `sparksmith review-diff run1/esp32-s31-wroom-3.sparksmith esp32-s31-wroom-3.sparksmith run1 reference` lists the differences.
 
@@ -33,6 +31,5 @@ What they settle:
 - **Antenna keep-out.** Confirmed: a keep-out over the 22 × 6 mm antenna area that excludes tracks, vias, pads, pours and parts.
 
 The drafts were already right. Only the review changed: the confidences, the sources and the open questions.
-
 
 Provenance: the values come from Espressif's public documentation (ESP32-S31-WROOM-3 & -3U datasheet v0.7, ESP32-S31 series datasheet v0.5, ESP32-S31 hardware design guidelines v0.3, all pre-release), downloaded from documentation.espressif.com. Espressif's own published footprint and STEP model were used afterwards to check the dimensions ([above](#cad-cross-check)). No EDA tool's library data was used. The replay was written from those datasheets by the agent that built the assistant, because no API key was available; it is not a recording of a Claude API run and its usage figures are zero. The PDFs are not redistributed here.
