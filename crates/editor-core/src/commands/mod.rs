@@ -137,9 +137,12 @@ pub enum Outcome {
         fit: crate::library::package_fit::LeadFit,
         applied: bool,
     },
-    /// `library.draft_closure`: the new drafts, component first.
+    /// `library.draft_closure`: the new drafts, component first, and the
+    /// lineages of the set that had a draft already, kept as they are.
     DraftsCreated {
         ids: Vec<DefinitionId>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        kept: Vec<DefinitionId>,
     },
     /// `library.edit_copy`: the copied component revision, what the import
     /// appended or reused, and the lineages it drafted.

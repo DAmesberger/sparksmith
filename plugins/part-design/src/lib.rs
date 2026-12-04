@@ -727,6 +727,14 @@ pub struct State {
     /// makes nothing and offers it to a library folder.
     #[serde(default)]
     pub reused: bool,
+    /// The made part's drafts found already, which the person was asked
+    /// about (`part/drafts`).
+    #[serde(default)]
+    pub drafts_kept: Vec<u64>,
+    /// The drafts this run's closure added beside them, dropped again if
+    /// the person stops.
+    #[serde(default)]
+    pub drafts_created: Vec<u64>,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -1214,7 +1222,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
             rules::request(state, what, entry.id, entry.sheet)
                 .unwrap_or(Request::Close { id: entry.id })
         }
-        what if what.starts_with("pin") => {
+        what if what.starts_with("pin") || what.starts_with("drafts-") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
         "values-edit" => values::item(state, entry.id),
@@ -2237,6 +2245,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 folders: Vec::new(),
                 folder_choice: String::new(),
                 reused: false,
+                drafts_kept: Vec::new(),
+                drafts_created: Vec::new(),
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies
@@ -2516,19 +2526,70 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     }
                     ask(&mut state, "pins", Phase::Pins)
                 }
+                // Dropped and drafted again as one step: on from the new
+                // component draft.
+                ("drafts-discard", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Redrafted {
+                        #[serde(rename = "/outcomes/*/ids", default)]
+                        ids: Vec<Vec<u64>>,
+                    }
+                    let redrafted: Redrafted = crate::decoded(&view, "the engine's reply")?;
+                    state.component_draft = redrafted
+                        .ids
+                        .last()
+                        .and_then(|ids| ids.first().copied())
+                        .unwrap_or(state.root_id);
+                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                }
+                (what @ ("drafts-discard" | "drafts-undo"), Some(refusal)) => {
+                    let why = pins::cut(format!(
+                        "the made part could not be drafted ({what}): {}",
+                        refusal.message
+                    ));
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![pins::pins_decision(&state, false, &why)],
+                    }];
+                    requests.extend(pins::finish(&mut state, "unread", &why));
+                    requests
+                }
                 // The made part drafted: the pins are previewed onto its
-                // component draft. Nothing new drafted means its lineages
-                // have drafts already, under the same ids.
+                // component draft. Drafts it had already (an earlier run's, or
+                // the person's edits) are never gone on with silently: the
+                // person chooses first.
                 ("pin-draft", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Drafted {
                         #[serde(rename = "/outcome/ids", default)]
                         ids: Vec<u64>,
+                        #[serde(rename = "/outcome/kept", default)]
+                        kept: Vec<u64>,
                     }
                     let drafted: Drafted = crate::decoded(&view, "the engine's reply")?;
                     state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
-                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                    if drafted.kept.is_empty() {
+                        ask(&mut state, "pin-preview", Phase::PinPreview)
+                    } else {
+                        state.drafts_kept = drafted.kept;
+                        state.drafts_created = drafted.ids;
+                        state.asking = Some(pins::drafts_decision(&state));
+                        ask(&mut state, "drafts-ask", Phase::PinPreview)
+                    }
+                }
+                // Stopped: what this run drafted is dropped again; the run
+                // ends with the drafts as they were.
+                ("drafts-undo", None) => {
+                    let summary = format!("Stopped: {} has drafts, kept as they are.", state.part);
+                    let result = result(&state, "", "", "");
+                    end(
+                        &mut state,
+                        Phase::Cancelled,
+                        Outcome::Cancelled,
+                        summary,
+                        result,
+                    )
                 }
                 ("pin-draft", Some(refusal)) => {
                     let why = pins::cut(format!(
@@ -3675,6 +3736,56 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
                 let requests = marking::confirmed(&mut state, &chosen.value);
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "drafts-ask" {
+                #[derive(Default, Deserialize)]
+                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                struct Chosen {
+                    #[serde(default)]
+                    value: String,
+                }
+                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
+                let mut decided = pins::drafts_decision(&state);
+                decided.answer = Some(answer(
+                    &chosen.value,
+                    "person",
+                    "Chosen by the person.".into(),
+                    Vec::new(),
+                    Confidence::High,
+                ));
+                decided.status = Status::Settled;
+                state.asking = None;
+                let mut requests = vec![Request::Record {
+                    decisions: vec![decided],
+                }];
+                match chosen.value.as_str() {
+                    pins::DRAFTS_DISCARD => {
+                        requests.extend(ask(&mut state, "drafts-discard", Phase::PinPreview));
+                    }
+                    // On with the drafts as drafted: the pins next.
+                    pins::DRAFTS_CONTINUE => {
+                        requests.extend(ask(&mut state, "pin-preview", Phase::PinPreview));
+                    }
+                    // Stop: what this run drafted beside theirs is dropped
+                    // again, then the run ends.
+                    _ if !state.drafts_created.is_empty() => {
+                        requests.extend(ask(&mut state, "drafts-undo", Phase::PinPreview));
+                    }
+                    _ => {
+                        let summary =
+                            format!("Stopped: {} has drafts, kept as they are.", state.part);
+                        let result = result(&state, "", "", "");
+                        requests.extend(end(
+                            &mut state,
+                            Phase::Cancelled,
+                            Outcome::Cancelled,
+                            summary,
+                            result,
+                        ));
+                    }
+                }
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }

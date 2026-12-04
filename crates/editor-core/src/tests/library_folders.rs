@@ -1856,7 +1856,7 @@ fn draft_closure_drafts_the_working_set_in_one_step() -> Result<()> {
             Operation::Library(LibraryCommand::DraftClosure { component }),
         )
     };
-    let Outcome::DraftsCreated { ids } = close(&mut engine)? else {
+    let Outcome::DraftsCreated { ids, .. } = close(&mut engine)? else {
         return Err(Error::Invalid("drafts".into()));
     };
     assert_eq!(ids.first(), Some(&component.id));
@@ -1891,7 +1891,7 @@ fn draft_closure_drafts_the_working_set_in_one_step() -> Result<()> {
     assert!(published.is_ok(), "{published:?}");
     engine.undo()?;
     let drafted_at = engine.revision();
-    let Outcome::DraftsCreated { ids: none } = close(&mut engine)? else {
+    let Outcome::DraftsCreated { ids: none, .. } = close(&mut engine)? else {
         return Err(Error::Invalid("drafts".into()));
     };
     assert!(none.is_empty());

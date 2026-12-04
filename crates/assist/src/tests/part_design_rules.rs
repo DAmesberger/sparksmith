@@ -420,3 +420,112 @@ fn modes_and_rules_past_one_answer_are_read_in_chunks_of_rows() -> Fallible {
     }
     Ok(())
 }
+
+/// A session where an earlier run made the part, wrote its pin rule and
+/// ended unpublished (no maker in its name), its drafts kept: what a second
+/// run on the same part meets.
+fn drafts_left(dir: &tempfile::TempDir) -> Fallible<(Session, String)> {
+    let mut session = profiled_session();
+    let sheet = datasheet_with(dir, "SOT-23-6", RULES_TABLE)?;
+    let mut first = vec![
+        pages("a1", 2),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+        io_pins("p1"),
+    ];
+    first.push(rules("r1", json!([stated()])));
+    let one = run_as(
+        &bundle()?,
+        Chooser::default(),
+        sheet.clone(),
+        "EXR-6DBVR",
+        first,
+        &mut session,
+    )?;
+    let (outcome, _) = result(&one.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{}", one.record);
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    assert!(!session.engine().drafts().items.is_empty());
+    Ok((session, sheet))
+}
+
+/// The second run, as `person` answers.
+fn again(session: &mut Session, sheet: String, person: Chooser) -> Fallible<Ran> {
+    let replies = vec![
+        pages("b1", 2),
+        package("b2", "SOT-23-6"),
+        values("b3", 0.95),
+        io_pins("q1"),
+        rules("s1", json!([])),
+    ];
+    run_as(
+        &bundle()?,
+        person,
+        sheet,
+        "Exemplar EXR-6DBVR",
+        replies,
+        session,
+    )
+}
+
+/// Drafts another run left (or the person's edits) are never gone on with
+/// silently: the person is asked first. Discarding them drops them and
+/// drafts the part from its published revision in one step, and the run
+/// goes on from there; stopping changes nothing.
+#[test]
+fn drafts_a_part_has_already_are_the_person_s_to_discard_or_keep() -> Fallible {
+    let dir = tempfile::tempdir()?;
+
+    // Discard: asked, dropped and drafted again as one edit, published.
+    let (mut session, sheet) = drafts_left(&dir)?;
+    let ran = again(&mut session, sheet, Chooser::default())?;
+    assert_eq!(
+        ran.person.shown.first().map(String::as_str),
+        Some("part/drafts"),
+        "{}",
+        ran.record
+    );
+    let card = ran
+        .outcome
+        .ledger
+        .get("part/drafts")
+        .ok_or("no drafts card")?;
+    let offered: Vec<&str> = card.candidates.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(offered, ["discard", "continue", "stop"]);
+    assert!(card.candidates[0].title.contains("start from revision 1"));
+    assert_eq!(
+        card.answer.as_ref().map(|a| a.value.as_str()),
+        Some("discard")
+    );
+    // One apply_all holds the discards and the new closure: one undo step.
+    let batches: Vec<&str> = ran
+        .record
+        .lines()
+        .filter(|l| l.contains("project.apply_all") && l.contains("library.discard_draft"))
+        .collect();
+    assert_eq!(batches.len(), 1, "{}", ran.record);
+    assert!(batches[0].contains("library.draft_closure"));
+    let (outcome, _) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{}", ran.record);
+    assert!(
+        written_rules(&session).is_empty(),
+        "the earlier rule is gone"
+    );
+
+    // Stop: nothing changes; the drafts and their rule stay, unpublished.
+    let (mut session, sheet) = drafts_left(&dir)?;
+    let before = session.engine().drafts().items.clone();
+    let ran = again(
+        &mut session,
+        sheet,
+        Chooser {
+            picks: vec![("part/drafts", "stop")],
+            ..Chooser::default()
+        },
+    )?;
+    let (outcome, _) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Cancelled, "{}", ran.record);
+    assert_eq!(session.engine().drafts().items, before);
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    Ok(())
+}
