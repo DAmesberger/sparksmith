@@ -832,18 +832,33 @@ fn datasheets_data(state: &State) -> String {
     })
 }
 
+/// The rows of a findings table, keyed by their title: findings in the same
+/// words are one row, their counts summed, in the order first seen. (A code
+/// repeats, once per part it names; a clipped title may too.)
+fn distinct(findings: &[Finding]) -> Vec<Finding> {
+    let mut rows: Vec<Finding> = Vec::with_capacity(findings.len());
+    for f in findings {
+        match rows.iter_mut().find(|r| r.title == f.title) {
+            Some(row) => row.count = row.count.saturating_add(f.count),
+            None => rows.push(f.clone()),
+        }
+    }
+    rows
+}
+
 fn findings_data(title: &str, findings: &[Finding]) -> String {
     #[derive(Serialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct Data<'a> {
         title: String,
         summary: &'a str,
-        rows: &'a [Finding],
+        rows: Vec<Finding>,
     }
+    let rows = distinct(findings);
     json(&Data {
-        title: format!("{title} ─ {}", findings.len()),
+        title: format!("{title} ─ {}", rows.len()),
         summary: "Listed, never corrected: the schematic wins, and Issues keeps each.",
-        rows: findings,
+        rows,
     })
 }
 
@@ -2157,6 +2172,47 @@ export_plugin!(KicadImport);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A findings table is keyed by its title: findings in the same words
+    /// (a code met on several parts can be) are one row, counts summed,
+    /// so no two rows share a key.
+    #[test]
+    fn findings_rows_are_one_per_title() -> Result<(), String> {
+        let f = |code: &str, title: &str, count| Finding {
+            code: code.into(),
+            title: title.into(),
+            count,
+        };
+        let data = findings_data(
+            "What the build found",
+            &[
+                f(
+                    "copper.differs",
+                    "R1 10k: the built copper differs from the file's",
+                    2,
+                ),
+                f("library-not-placed", "U1 EXW-6: not placed", 1),
+                f(
+                    "copper.differs",
+                    "R1 10k: the built copper differs from the file's",
+                    3,
+                ),
+            ],
+        );
+        #[derive(Deserialize, Serialize)]
+        #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+        struct Data {
+            title: String,
+            summary: String,
+            rows: Vec<Finding>,
+        }
+        let data: Data = codec::decode(data.as_bytes(), 1 << 16).map_err(|e| e.to_string())?;
+        assert_eq!(data.rows.len(), 2, "{:?}", data.rows);
+        assert_eq!(data.rows[0].count, 5);
+        assert_eq!(data.rows[1].code, "library-not-placed");
+        assert_eq!(data.title, "What the build found ─ 2");
+        Ok(())
+    }
 
     #[test]
     fn a_long_text_is_clipped_on_a_character_boundary() {
