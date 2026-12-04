@@ -494,8 +494,9 @@ fn with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf)> {
 }
 
 /// Published once, never made again: the published part goes to the
-/// person's library folder too, after the folder's impact preview and on
-/// the person's word, with what the write did in the ledger. A run in a
+/// person's library folder too, on their word on the folder card, after
+/// the folder's impact preview, with the preview and what the write did
+/// in the ledger. A run in a
 /// new project, whose own library is empty, finds it there and makes
 /// nothing.
 #[test]
@@ -539,8 +540,8 @@ fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() ->
             .is_some_and(|r| r.contains("in your library folder My parts")),
         "{card}"
     );
-    // The folder card showed the preview; the person's answer and what
-    // the write did are in the ledger.
+    // The person picked the folder; the preview of that folder and what
+    // the write did are in the ledger with their answer.
     let decided = ran
         .outcome
         .ledger
@@ -549,7 +550,7 @@ fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() ->
     let preview = decided
         .candidates
         .iter()
-        .find(|c| c.value == "folder")
+        .find(|c| c.value == "folder:0")
         .and_then(|c| {
             c.evidence
                 .iter()
@@ -561,7 +562,7 @@ fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() ->
     let answer = decided.answer.as_ref().ok_or("unanswered")?;
     assert_eq!(
         (answer.value.as_str(), answer.by.as_str()),
-        ("folder", "person")
+        ("folder:0", "person")
     );
     let written = answer
         .verified
@@ -654,17 +655,22 @@ fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallib
             .is_some_and(|r| r.contains("My library, which this run created at")),
         "{card}"
     );
-    // The card named the place, and the person's yes is in the ledger
-    // with what the write did.
+    // The card named the place on its choice to create the library, and
+    // the person's yes is in the ledger with what the write did.
     let decided = ran
         .outcome
         .ledger
         .get("part/folder")
         .ok_or("no folder decision")?;
+    let create = decided
+        .candidates
+        .iter()
+        .find(|c| c.value == "create")
+        .ok_or("no choice to create the library")?;
     assert!(
-        decided.question.contains(&personal.display().to_string()),
+        create.title.contains(&personal.display().to_string()),
         "{}",
-        decided.question
+        create.title
     );
     let answer = decided.answer.as_ref().ok_or("unanswered")?;
     assert_eq!(answer.value, "create");
@@ -706,5 +712,154 @@ fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallib
         again.record
     );
     assert!(again.sent.is_empty() && again.pins_sent.is_empty());
+    Ok(())
+}
+
+/// A person on fresh settings with one folder of their own, `My parts`,
+/// that takes writes: the folder, and where their own library is made.
+fn fresh_with_a_folder(dir: &Path) -> Fallible<(Session, PathBuf, PathBuf)> {
+    let (mut session, personal) = fresh(dir)?;
+    let folder = dir.join("my-parts");
+    let created = session.dispatch(json!({"command": "library.source.create", "params": {
+        "path": folder.display().to_string(), "name": "My parts"}}));
+    assert_eq!(created["ok"], true, "{created}");
+    Ok((session, personal, folder))
+}
+
+/// Whether `folder` holds any lineage.
+fn holds(folder: &Path) -> bool {
+    std::fs::read_dir(folder.join("lineages")).is_ok_and(|mut d| d.next().is_some())
+}
+
+/// The folder card offers the person's own library even when another
+/// folder takes writes, and the person picks: creating My library is
+/// offered first (made on their yes), then each folder, then keeping the
+/// part in this project. Their pick is where the part goes, and only
+/// there.
+#[test]
+fn my_library_is_offered_beside_a_folder_that_takes_writes_and_the_person_picks() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    let allows = vec!["library.source.create", "library.publish_to_folder"];
+
+    // The first choice, My library: made, and the part is there alone.
+    let (mut session, personal, folder) = fresh_with_a_folder(&dir.path().join("a"))?;
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        Chooser {
+            allows: allows.clone(),
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let decided = ran
+        .outcome
+        .ledger
+        .get("part/folder")
+        .ok_or("no folder decision")?;
+    let offered: Vec<&str> = decided
+        .candidates
+        .iter()
+        .map(|c| c.value.as_str())
+        .collect();
+    assert_eq!(offered, ["create", "folder:0", "here"], "{}", ran.record);
+    assert!(decided.candidates[0].title.contains("My library"));
+    assert_eq!(decided.candidates[1].title, "Publish it to My parts");
+    assert_eq!(
+        decided.answer.as_ref().map(|a| a.value.as_str()),
+        Some("create")
+    );
+    assert!(holds(&personal), "My library holds the part");
+    assert!(!holds(&folder), "My parts was not chosen");
+
+    // The folder instead: the part goes there, and My library is not made.
+    let (mut session, personal, folder) = fresh_with_a_folder(&dir.path().join("b"))?;
+    let ran = made(
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Chooser {
+            allows,
+            picks: vec![("part/folder", "folder:0")],
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert!(holds(&folder), "My parts holds the part");
+    assert!(!personal.exists(), "My library was not made");
+
+    // Once made, My library is a folder like the others, offered first.
+    let sources = session.dispatch(json!({"command": "library.sources", "params": {}}));
+    assert_eq!(
+        sources["result"]["sources"].as_array().map(Vec::len),
+        Some(1),
+        "{sources}"
+    );
+    Ok(())
+}
+
+/// A part already published in this project is not made again, and is not
+/// a dead end either: the run offers it to a library folder on the same
+/// card, asking the model nothing, and publishes it where the person picks.
+#[test]
+fn a_part_already_published_here_is_offered_to_a_library_folder() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let (mut session, personal) = fresh(&dir.path().join("person"))?;
+    let sheet = datasheet(&dir, "SOT-23-6")?;
+    // Published in the project only: the person kept it out of a folder.
+    let ran = made(
+        sheet.clone(),
+        "Exemplar EXR-6DBVR",
+        Chooser {
+            picks: vec![("part/folder", "here")],
+            ..Chooser::default()
+        },
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert!(!personal.exists());
+    let components = session.engine().project().library.components.len();
+
+    // Again on the same part: found here, offered to their library.
+    let again = run_as(
+        &bundle()?,
+        Chooser {
+            allows: vec!["library.source.create", "library.publish_to_folder"],
+            ..Chooser::default()
+        },
+        sheet,
+        "Exemplar EXR-6DBVR",
+        Vec::new(),
+        &mut session,
+    )?;
+    let (outcome, card) = result(&again.outcome)?;
+    assert_eq!(
+        (outcome, card["path"].as_str()),
+        (Outcome::Made, Some("reused")),
+        "{}",
+        again.record
+    );
+    assert!(again.sent.is_empty() && again.pins_sent.is_empty());
+    let cards: Vec<&str> = again.person.shown.iter().map(String::as_str).collect();
+    assert_eq!(cards, ["part/folder"], "{}", again.record);
+    let End::Ended(ended) = &again.outcome.end else {
+        return Err("the run did not end".into());
+    };
+    assert!(
+        ended
+            .summary
+            .starts_with("EXR-6DBVR is already in this project; in your library folder My library"),
+        "{}",
+        ended.summary
+    );
+    assert!(holds(&personal), "My library holds the part");
+    assert_eq!(
+        session.engine().project().library.components.len(),
+        components,
+        "nothing was made"
+    );
     Ok(())
 }

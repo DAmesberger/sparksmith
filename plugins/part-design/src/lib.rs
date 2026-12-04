@@ -715,6 +715,18 @@ pub struct State {
     pub personal: String,
     #[serde(default)]
     pub creating: bool,
+    /// The library folders the folder card offers (library id and name):
+    /// the person's own library first when it exists, then every other
+    /// ready folder that takes writes.
+    #[serde(default)]
+    pub folders: Vec<[String; 2]>,
+    /// The folder card's answer, recorded once the write says what it did.
+    #[serde(default)]
+    pub folder_choice: String,
+    /// The part was found published in this project already: the run
+    /// makes nothing and offers it to a library folder.
+    #[serde(default)]
+    pub reused: bool,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -940,6 +952,18 @@ fn request_for(state: &State, entry: &Open) -> Request {
             "library.search",
             text_map(&[("query", part_number(&state.part).to_string())]),
             &["/result/results/*/entry/mpn"],
+        ),
+        // The part found, as a Part published in this project: what a
+        // library folder can be given. Every hit is a project Part, so each
+        // has its number, lineage and revision.
+        "lookup-here" => call(
+            "library.search",
+            text_map(&[("query", format!("{} src:project kind:part", state.mpn))]),
+            &[
+                "/result/results/*/entry/mpn",
+                "/result/results/*/entry/lineage",
+                "/result/results/*/entry/revision",
+            ],
         ),
         "outline" => {
             let title = state
@@ -2210,6 +2234,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 folder_preview: String::new(),
                 personal: String::new(),
                 creating: false,
+                folders: Vec::new(),
+                folder_choice: String::new(),
+                reused: false,
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies
@@ -2291,6 +2318,50 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 (what, refusal) if what.starts_with("dev-") => {
                     devmodes::replied(&mut state, what, handle, &view, refusal)
                 }
+                ("lookup-here", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Here {
+                        #[serde(rename = "/result/results/*/entry/mpn", default)]
+                        mpns: Vec<String>,
+                        #[serde(rename = "/result/results/*/entry/lineage", default)]
+                        lineages: Vec<u64>,
+                        #[serde(rename = "/result/results/*/entry/revision", default)]
+                        revisions: Vec<u64>,
+                    }
+                    let here: Here = match refusal {
+                        None => crate::decoded(&view, "the engine's reply")?,
+                        Some(_) => Here::default(),
+                    };
+                    // Published Parts only (a draft has no revision): the
+                    // three lists are one row each, else none is trusted.
+                    let aligned = here.mpns.len() == here.lineages.len()
+                        && here.mpns.len() == here.revisions.len();
+                    let row = here
+                        .mpns
+                        .iter()
+                        .zip(&here.lineages)
+                        .zip(&here.revisions)
+                        .find(|((mpn, _), _)| **mpn == state.mpn)
+                        .filter(|_| aligned)
+                        .map(|((_, lineage), revision)| [*lineage, *revision]);
+                    match row {
+                        Some(part) => {
+                            state.reused = true;
+                            state.published_part = part;
+                            ask(&mut state, "pub-sources", Phase::Publish)
+                        }
+                        // In a library folder, or not published here: as
+                        // found, nothing to give a folder from this project.
+                        None => {
+                            let mpn = state.mpn.clone();
+                            let summary =
+                                format!("{mpn} is already in your library. Nothing was made.");
+                            let result = text_map(&[("mpn", mpn), ("path", "reused".into())]);
+                            end(&mut state, Phase::Done, Outcome::Made, summary, result)
+                        }
+                    }
+                }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
                     #[derive(Default, Deserialize)]
@@ -2323,19 +2394,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 ),
                                 Status::Settled,
                             );
-                            let summary =
-                                format!("{mpn} is already in your library. Nothing was made.");
-                            let result = text_map(&[("mpn", mpn), ("path", "reused".into())]);
+                            // Nothing is made. Whether this project has it
+                            // published decides what is offered next.
+                            state.mpn = mpn;
                             let mut requests = vec![Request::Record {
                                 decisions: vec![found],
                             }];
-                            requests.extend(end(
-                                &mut state,
-                                Phase::Done,
-                                Outcome::Made,
-                                summary,
-                                result,
-                            ));
+                            requests.extend(ask(&mut state, "lookup-here", Phase::Lookup));
                             requests
                         }
                         None => {

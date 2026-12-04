@@ -216,11 +216,12 @@ pub struct SourceAddParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceCreateParams {
-    /// A new folder, or an empty existing one.
+    /// A new or empty folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FilePath")]
     pub path: Option<FilePath>,
-    /// Instead of `path`: the person's own library (library.sources).
+    /// Instead of `path`: make the person's own library, My library, where
+    /// the host keeps it.
     #[serde(default)]
     pub personal: bool,
     /// Its display name.
