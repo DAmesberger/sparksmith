@@ -26,5 +26,5 @@ pub mod translate;
 mod values;
 mod zones;
 
-pub use import::{ImportError, Imported, PadRecord, Setup, import};
+pub use import::{ImportError, Imported, PadRecord, Setup, import, import_into};
 pub use report::Report;

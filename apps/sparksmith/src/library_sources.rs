@@ -931,6 +931,25 @@ impl LibrarySources {
         self.generation
     }
 
+    /// The settings and directories, for the assistant session's mirror of
+    /// the person's sources (`Sources::mirror`): this browser is the one
+    /// writer of the settings.
+    pub fn mirrored(&self) -> (Option<UserDirs>, UserSettings) {
+        (self.dirs.clone(), self.settings.clone())
+    }
+
+    /// Keep the sources a run changed on that mirror (a folder it created
+    /// or added, with the same folder calls as Create and Add): saved and
+    /// read again here, as the person's own change is.
+    pub fn adopt_sources(&mut self, sources: Vec<SourceSetting>) {
+        if self.settings.sources == sources {
+            return;
+        }
+        self.settings.sources = sources;
+        self.persist();
+        self.rescan();
+    }
+
     #[cfg(test)]
     pub fn problem(&self) -> Option<&str> {
         self.problem.as_deref()

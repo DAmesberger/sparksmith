@@ -88,30 +88,39 @@ pub(super) fn place(
         );
     }
     let [x, y, _] = fit.placement.translation_nm;
-    let bundle = project_bundle(
-        source,
-        DefinitionRef {
-            kind: DefinitionKind::Component,
-            id: component.id,
-            revision: component.revision,
-        },
-        &published.meta.name,
-    )
-    .map_err(|e| e.to_string())?;
-    let mut staged = engine.fork();
-    let outcome = staged
-        .apply(
-            staged.revision(),
-            Operation::Library(LibraryCommand::Import {
-                bundle: Box::new(bundle),
-            }),
+    // The project holds the part already (a run's own part, built into
+    // the run's project): it is placed as it is, never copied again.
+    let (staged, root) = if engine.project().library.component(component).is_some() {
+        (engine.fork(), component)
+    } else {
+        let bundle = project_bundle(
+            source,
+            DefinitionRef {
+                kind: DefinitionKind::Component,
+                id: component.id,
+                revision: component.revision,
+            },
+            &published.meta.name,
         )
         .map_err(|e| e.to_string())?;
-    let Outcome::Imported { report } = outcome else {
-        return Err("library.import imported nothing".into());
+        let mut staged = engine.fork();
+        let outcome = staged
+            .apply(
+                staged.revision(),
+                Operation::Library(LibraryCommand::Import {
+                    bundle: Box::new(bundle),
+                }),
+            )
+            .map_err(|e| e.to_string())?;
+        let Outcome::Imported { report } = outcome else {
+            return Err("library.import imported nothing".into());
+        };
+        (
+            staged,
+            ComponentRef::new(report.root.id, report.root.revision),
+        )
     };
     let library = &staged.project().library;
-    let root = ComponentRef::new(report.root.id, report.root.revision);
     let copied = library
         .component(root)
         .ok_or("the imported component is missing")?;

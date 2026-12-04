@@ -709,36 +709,137 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
     assert!(why.contains("unsaved changes"), "{why}");
     assert_eq!(engine.project().name, "The person's", "the edit is kept");
 
-    // Started by this session, its library the only change: filled, and
-    // what the library gained is in the built project.
+    // Started by this session, its library and drafts the only change
+    // (what a run's parts make, one left a draft): filled, not replaced.
+    // The published part and the draft stay, the draft by its own id, and
+    // what the import adds takes ids of the project's own allocator.
     let saved = host(Some(engine.revision()));
     let (_, changes) = session.lend_file(&mut engine, &saved, new);
     let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
         return Err(format!("a new project: {changes:?}").into());
     };
-    let (built, _) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
+    let (built, filled) = session.lend_file(&mut engine, &host(Some(revision)), |s| {
         let made = s.dispatch(
             serde_json::json!({"command": "library.generate_part", "params": {
             "generator": "chip", "scope": "component", "preset": "resistor-0603",
             "params": {}, "expected_revision": s.engine().revision()}}),
         );
         assert_eq!(made["ok"], true, "{made}");
-        let published = s.engine().project().library.components.last().cloned();
+        let published = s
+            .engine()
+            .project()
+            .library
+            .components
+            .last()
+            .cloned()
+            .ok_or("a published part")?;
+        let published_at = s.engine().revision();
+        let operation = serde_json::to_value(sparksmith_core::Operation::Library(
+            sparksmith_core::LibraryCommand::DraftFrom {
+                revision: sparksmith_core::DefinitionRef {
+                    kind: sparksmith_core::DefinitionKind::Component,
+                    id: published.id,
+                    revision: published.revision,
+                },
+            },
+        ))?;
+        let drafted = s.dispatch(serde_json::json!({"command": "project.apply", "params": {
+            "expected_revision": s.engine().revision(), "operation": operation}}));
+        assert_eq!(drafted["ok"], true, "{drafted}");
+        let drafts: Vec<_> = s.engine().drafts().items.iter().map(|d| d.id).collect();
+        assert!(!drafts.is_empty(), "a draft was made");
         let reply = read(s, "board")?;
-        Fallible::Ok((
-            published.ok_or("a published part")?,
-            build(s, &handle(&reply)?, Vec::new())?,
-        ))
+        // At a revision the project has moved on from (before the draft):
+        // refused as stale, nothing changed.
+        let now = s.engine().document().clone();
+        let stale = s.execute(Request::KicadBuild(BuildParams {
+            expected_revision: published_at,
+            source: handle(&reply)?,
+            parts: Vec::new(),
+            profile: None,
+        }));
+        let why = stale.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(why.contains("stale") || why.contains("Stale"), "{why}");
+        assert_eq!(*s.engine().document(), now, "a stale build changes nothing");
+        Fallible::Ok((published, drafts, build(s, &handle(&reply)?, Vec::new())?))
     });
-    let (published, built) = built?;
+    let (published, drafts, built) = built?;
     assert!(built["revision"].is_u64(), "{built}");
+    // A fill is an edit of the run's project, not another document.
+    assert!(filled.is_empty(), "no file change: {filled:?}");
     let project = engine.project();
     assert!(project.instance_by_designator("U1").is_some());
     let kept = sparksmith_core::ComponentRef::new(published.id, published.revision);
+    let kept_part = kept;
     assert!(
         project.library.component(kept).is_some(),
         "the part published before the build is in the built project"
     );
+    let kept: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
+    assert_eq!(kept, drafts, "the draft is kept, by its own id");
+    // Ids the import gave are the project's own: none is a draft's.
+    assert!(
+        project
+            .instances
+            .iter()
+            .all(|i| !drafts.iter().any(|d| d.0 == i.id)),
+        "no placed part took a draft's id"
+    );
+    // One undo takes the whole import back, to the run's project as it
+    // was: its part and draft, nothing of the file's. Redo brings it again.
+    let filled_doc = engine.document().clone();
+    engine.undo_at(engine.revision())?;
+    assert!(engine.project().instance_by_designator("U1").is_none());
+    assert!(
+        engine.project().instances.is_empty(),
+        "nothing of the file's"
+    );
+    let back: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
+    assert_eq!(back, drafts, "the draft is there before the import too");
+    assert!(engine.project().library.component(kept_part).is_some());
+    engine.redo_at(engine.revision())?;
+    assert_eq!(
+        *engine.document(),
+        filled_doc,
+        "redo brings the import back"
+    );
+    Ok(())
+}
+
+/// A build lands what its fork made only if the project did not move
+/// meanwhile: one that moved while the fork was built refuses it, as stale,
+/// and keeps its own change; it is never overwritten.
+#[test]
+fn a_built_fork_is_refused_when_the_project_moved_meanwhile() -> Fallible {
+    let rename = |name: &str| {
+        sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject { name: name.into() },
+        )
+    };
+    let mut engine = sparksmith_core::Engine::default();
+    let at = engine.revision();
+    let mut fork = engine.fork();
+    fork.apply(fork.revision(), rename("Built"))?;
+    // The project moves while the fork is being built.
+    engine.apply(at, rename("The person's"))?;
+    let moved = engine.document().clone();
+    let refused = engine.adopt_built(at, fork, "Import a KiCad project");
+    assert!(
+        matches!(refused, Err(sparksmith_core::Error::Stale { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(*engine.document(), moved, "the project's change is kept");
+    // Unmoved, it lands as one step: one undo takes it back.
+    let mut engine = sparksmith_core::Engine::default();
+    let at = engine.revision();
+    let mut fork = engine.fork();
+    fork.apply(fork.revision(), rename("Built"))?;
+    fork.apply(fork.revision(), rename("Built twice"))?;
+    let before = engine.document().clone();
+    engine.adopt_built(at, fork, "Import a KiCad project")?;
+    assert_eq!(engine.project().name, "Built twice");
+    engine.undo_at(engine.revision())?;
+    assert_eq!(*engine.document(), before, "one undo takes all of it back");
     Ok(())
 }
 
