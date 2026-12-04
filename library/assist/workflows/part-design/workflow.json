@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.16",
+  "version": "0.17",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -11,9 +11,9 @@
   ],
   "needs": [
     {"module": "project", "major": 11, "minor": 0},
-    {"module": "library", "major": 6, "minor": 1},
+    {"module": "library", "major": 6, "minor": 5},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 2, "minor": 4}
+    {"module": "assist", "major": 2, "minor": 5}
   ],
   "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {

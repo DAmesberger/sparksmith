@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "datasheet-to-component",
-  "version": "1.2",
+  "version": "1.3",
   "harness_profile": "datasheet",
   "title": "Datasheet → component",
   "summary": "Draft a component, symbol, package, footprint, binding and 3D model from manufacturer datasheets, every value cited, for you to review and publish.",
@@ -12,9 +12,13 @@
   ],
   "offer_when": [{"attachment": "application/pdf"}],
   "needs": [
-    {"module": "library", "major": 6, "minor": 0},
-    {"module": "generators", "major": 4, "minor": 0},
-    {"module": "assist", "major": 2, "minor": 0}
+    {"module": "library", "major": 6, "minor": 5},
+    {"module": "generators", "major": 4, "minor": 1},
+    {"module": "assist", "major": 2, "minor": 5},
+    {"module": "project", "major": 11, "minor": 0},
+    {"module": "files", "major": 3, "minor": 0},
+    {"module": "model3d", "major": 5, "minor": 0},
+    {"module": "view", "major": 2, "minor": 0}
   ],
   "reach": {"project": "read", "library": "edit", "generators": "edit", "assist": "edit", "view": "show"},
   "inputs": {

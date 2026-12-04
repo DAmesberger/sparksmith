@@ -52,7 +52,7 @@ fn step_mut<'a>(value: &'a mut Value, id: &str) -> Option<&'a mut Value> {
 fn the_shipped_datasheet_workflow_passes_its_check() -> Fallible {
     let workflow = shipped()?;
     assert_eq!(workflow.id, DATASHEET);
-    assert_eq!(workflow.version(), Some((1, 2)));
+    assert_eq!(workflow.version(), Some((1, 3)));
     assert_eq!(workflow.harness_profile.as_deref(), Some("datasheet"));
     assert_eq!(
         workflow.offer_when,
@@ -173,21 +173,16 @@ fn the_shipped_index_stays_under_one_kib() -> Fallible {
     let workflow = shipped()?;
     let index = index(&[&workflow]);
     assert!(index.len() < 1024, "{} bytes: {index}", index.len());
-    assert!(index.starts_with("datasheet-to-component v1.2: "));
+    assert!(index.starts_with("datasheet-to-component v1.3: "));
     Ok(())
 }
 
-/// A host with the shipped workflow's modules and entries, and `view`.
+/// A host with this program's modules and entries, and `view`.
 struct Fake;
 
 impl Catalog for Fake {
     fn module_version(&self, id: &str) -> Option<(u16, u16)> {
-        match id {
-            "library" => Some((6, 0)),
-            "generators" => Some((4, 0)),
-            "assist" => Some((2, 0)),
-            _ => None,
-        }
+        HostCatalog.module_version(id)
     }
 
     fn entry(&self, name: &str) -> Option<(String, Class)> {
@@ -206,8 +201,11 @@ fn availability_names_versions_entries_and_reach() -> Fallible {
     workflow.needs[0].major = 2;
     workflow.reach.insert("library".into(), Class::Read);
     let why = workflow.availability(&Fake);
+    let (major, minor) = HostCatalog.module_version("library").ok_or("no library")?;
     assert!(
-        why.contains(&"needs library 2.0; this host has library 6.0".to_owned()),
+        why.contains(&format!(
+            "needs library 2.5; this host has library {major}.{minor}"
+        )),
         "{why:?}"
     );
     assert!(
@@ -253,9 +251,9 @@ fn a_folder_loads_with_its_digest_and_a_user_workflow_replaces_a_shipped_one() -
         loaded.digest
     );
 
-    // The user's copy, version 1.3, takes the shipped one's place; a
+    // The user's copy, version 1.4, takes the shipped one's place; a
     // broken folder is listed with the reason.
-    copy_folder(&theirs, DATASHEET, &text.replace("\"1.2\"", "\"1.3\""))?;
+    copy_folder(&theirs, DATASHEET, &text.replace("\"1.3\"", "\"1.4\""))?;
     copy_folder(&theirs, "broken", "{\"format\": 2}")?;
     let listed = load::list(Some(&ours), Some(&theirs), &Fake);
     let ids: Vec<&str> = listed.iter().map(|l| l.id.as_str()).collect();
@@ -271,12 +269,12 @@ fn a_folder_loads_with_its_digest_and_a_user_workflow_replaces_a_shipped_one() -
     assert!(user.available(), "{:?}", user.why_not);
     assert_eq!(
         user.loaded.as_ref().map(|l| l.workflow.version.as_str()),
-        Some("1.3")
+        Some("1.4")
     );
     assert_eq!(
         user.replaces.as_deref(),
-        Some("1.2"),
-        "named: in place of the shipped 1.2"
+        Some("1.3"),
+        "named: in place of the shipped 1.3"
     );
     Ok(())
 }
@@ -855,7 +853,7 @@ fn an_offer_names_the_inputs_still_missing() -> Fallible {
     inputs.insert("datasheets".into(), json!(["tlv757p.pdf"]));
     let one = Offer::check(&listed, DATASHEET, inputs, "A PDF was dropped")?;
     assert_eq!(one.missing, ["part"]);
-    assert_eq!(one.version, "1.2");
+    assert_eq!(one.version, "1.3");
     let long = "x".repeat(401);
     let Err(why) = Offer::check(&listed, DATASHEET, serde_json::Map::new(), &long) else {
         return Err("a long why was taken".into());
@@ -927,11 +925,11 @@ fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallib
             .ok_or("not listed")?;
         Ok(one)
     };
-    for (version, older) in [("1.1", true), ("1.2", false)] {
+    for (version, older) in [("1.2", true), ("1.3", false)] {
         let copy = copy_folder(
             &theirs,
             DATASHEET,
-            &text.replace("\"1.2\"", &format!("\"{version}\"")),
+            &text.replace("\"1.3\"", &format!("\"{version}\"")),
         )?;
         let listed = load::list(Some(&ours), Some(&theirs), &Fake);
         let one = shipped_one(&listed)?;
@@ -945,7 +943,7 @@ fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallib
         assert!(
             unused.contains(&format!("Your copy in {}", copy.display()))
                 && unused.contains(&format!(
-                    "is version {version}, not newer than the shipped 1.2"
+                    "is version {version}, not newer than the shipped 1.3"
                 ))
                 && unused.ends_with("the shipped one runs."),
             "{version} (older: {older}): {unused}"

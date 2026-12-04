@@ -213,7 +213,7 @@ fn run() -> Result<()> {
         _ => Err(
             "usage: cargo xtask agent-bench ARGS | package [--out DIR] | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
-             | surface --check | --update | workflows --check | --update | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
+             | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
                 .into(),
         ),
     }
@@ -259,15 +259,23 @@ fn surface(args: &[String]) -> Result<()> {
 
 /// `cargo xtask workflows --check | --update`: every shipped workflow and
 /// plugin bundle against the committed `library/assist/workflows/versions.lock`
-/// (its version and the digest of every file in its folder). A bundle whose
-/// files changed without a newer version fails; `--update` records the lock
-/// once the versions are right. The check is the automation crate's test
+/// (its version, the digest of every file in its folder, and the surface
+/// entries it calls with their schema and reply digests). A bundle whose
+/// files changed without a newer version fails, and so does one calling an
+/// entry that changed while its `needs` lags the entry's module;
+/// `--update` records the lock once both hold, `--reviewed ID,…` recording
+/// that those bundles do not use what changed. The check is the automation crate's test
 /// `workflow::lock::tests::the_lock_holds`.
 fn workflows(args: &[String]) -> Result<()> {
-    let update = match args {
-        [flag] if flag == "--check" => false,
-        [flag] if flag == "--update" => true,
-        _ => return Err("usage: cargo xtask workflows --check | --update".into()),
+    let (update, reviewed) = match args {
+        [flag] if flag == "--check" => (false, None),
+        [flag] if flag == "--update" => (true, None),
+        [flag, reviewed, ids] if flag == "--update" && reviewed == "--reviewed" => {
+            (true, Some(ids.clone()))
+        }
+        _ => {
+            return Err("usage: cargo xtask workflows --check | --update [--reviewed ID,…]".into());
+        }
     };
     let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     command
@@ -286,6 +294,11 @@ fn workflows(args: &[String]) -> Result<()> {
         .current_dir(root()?);
     if update {
         command.env("SPARKSMITH_WORKFLOWS_UPDATE", "1");
+    }
+    if let Some(ids) = reviewed {
+        // The bundles whose authors recorded that they do not use what
+        // changed in the entries they call.
+        command.env("SPARKSMITH_WORKFLOWS_REVIEWED", ids);
     }
     let status = command.status()?;
     if !status.success() {

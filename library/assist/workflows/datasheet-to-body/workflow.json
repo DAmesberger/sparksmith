@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "datasheet-to-body",
-  "version": "1.2",
+  "version": "1.3",
   "harness_profile": "compact",
   "title": "Datasheet → 3D body",
   "summary": "Give a placed part a 3D body recreated by a generator from the datasheet's drawing, fitted to the footprint it keeps, every value cited.",
@@ -11,9 +11,10 @@
     "recreate the 3D body of LS1 from its drawing"
   ],
   "needs": [
-    {"module": "library", "major": 6, "minor": 0},
-    {"module": "generators", "major": 4, "minor": 0},
-    {"module": "assist", "major": 2, "minor": 0}
+    {"module": "library", "major": 6, "minor": 5},
+    {"module": "generators", "major": 4, "minor": 1},
+    {"module": "assist", "major": 2, "minor": 5},
+    {"module": "view", "major": 2, "minor": 0}
   ],
   "reach": {"project": "read", "library": "read", "generators": "edit", "assist": "edit", "view": "show"},
   "inputs": {
