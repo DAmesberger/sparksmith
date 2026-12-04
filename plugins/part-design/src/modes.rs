@@ -556,7 +556,12 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
         );
         return again(state, why);
     }
-    match judge(page, &state.modes.reset, state.pages.pin_table, &read) {
+    match judge(
+        page,
+        &state.modes.reset,
+        &state.pages.pin_pages_words(),
+        &read,
+    ) {
         Err(why) => again(state, why),
         Ok(rows) if rows.is_empty() => {
             // These rows state no default: nothing to write.
@@ -621,8 +626,8 @@ fn advance(state: &mut State) -> Vec<Request> {
                 value: "none stated".into(),
                 by: "model".into(),
                 why: crate::pins::cut(format!(
-                    "Page {} states no default or reset state for any pin.",
-                    state.pages.pin_table
+                    "{} no default or reset state for any pin.",
+                    state.pages.pin_pages_state()
                 )),
                 verified: Vec::new(),
                 confidence: Confidence::Low,
@@ -672,7 +677,7 @@ fn advance(state: &mut State) -> Vec<Request> {
 fn judge(
     page: &str,
     reset: &[String],
-    pin_table: u32,
+    pin_pages: &str,
     read: &[Read],
 ) -> Result<Vec<Stated>, String> {
     let mut rows: Vec<Stated> = Vec::new();
@@ -712,8 +717,8 @@ fn judge(
         Ok(rows)
     } else {
         Err(format!(
-            "Not printed on page {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
-            pin_table,
+            "Not printed on {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
+            pin_pages,
             missing.join(", ")
         ))
     }
@@ -736,6 +741,15 @@ fn words(text: &str) -> Vec<String> {
 pub fn stated(page: &str, phrase: &str) -> bool {
     let (page, phrase) = (words(page), words(phrase));
     !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
+}
+
+/// `text` with its first letter capital (`pages 14 to 15` → `Pages 14 to 15`).
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Whether two phrases are the same words, whatever the case.
@@ -773,18 +787,22 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             };
             let why = if row.by == "person" {
                 format!(
-                    "Chosen by the person; read {} (page {} prints {}).",
-                    row.read, state.pages.pin_table, row.printed
+                    "Chosen by the person; read {} ({} prints {}).",
+                    row.read,
+                    state.pages.pin_pages_words(),
+                    row.printed
                 )
             } else if row.default.is_empty() {
                 format!(
-                    "Page {} prints {} for it: a state at reset, no function.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it: a state at reset, no function.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             } else {
                 format!(
-                    "Page {} prints {} for it.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             };
             // The person's choice is held to the engine, not to the page.
@@ -1098,8 +1116,8 @@ fn ask_data(state: &State) -> String {
         title: crate::pins::cut(format!("Default functions of {}", state.part)),
         summary: crate::pins::cut(if refused.is_empty() {
             format!(
-                "These defaults are not written: {why} Choose each pin's default as page {} gives it, or leave them open.",
-                state.pages.pin_table
+                "These defaults are not written: {why} Choose each pin's default as {} gives it, or leave them open.",
+                state.pages.pin_pages_words()
             )
         } else {
             format!("The engine refuses these choices: {refused} Choose again, or leave them open.")
@@ -1203,7 +1221,7 @@ mod tests {
     /// The reading judged against `page` (page 1) and the reset phrases.
     fn judged(page: &str, reset: &[&str], rows: &[Read]) -> Result<Vec<Stated>, String> {
         let reset: Vec<String> = reset.iter().map(|s| (*s).to_string()).collect();
-        judge(page, &reset, 1, rows)
+        judge(page, &reset, "page 1", rows)
     }
 
     fn read(number: &str, printed: &str, default: &str) -> Read {

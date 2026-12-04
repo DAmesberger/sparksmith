@@ -380,7 +380,7 @@ pub fn request(state: &State, what: &str, id: u32, sheet: u32) -> Option<Request
                 ("attempt", rules.attempt.to_string()),
                 ("note", rules.note.clone()),
                 ("part", state.part.clone()),
-                ("page", state.pages.pin_table.to_string()),
+                ("pages", state.pages.pin_pages_words()),
                 ("templates", template_list(&offered(&rules.templates))),
                 ("from", span(state).0.to_string()),
                 ("to", span(state).1.to_string()),

@@ -399,6 +399,24 @@ impl Pages {
         }
     }
 
+    /// Each page of the pin table, first to last.
+    pub fn pin_page_list(&self) -> Vec<u32> {
+        if self.pin_table == 0 {
+            return Vec::new();
+        }
+        (self.pin_table..=self.pin_table_last.max(self.pin_table)).collect()
+    }
+
+    /// [`Self::pin_pages_words`] at the start of a sentence, with the verb
+    /// that agrees: `Page 14 states`, `Pages 14 to 15 state`.
+    pub fn pin_pages_state(&self) -> String {
+        if self.pin_table_last > self.pin_table {
+            format!("Pages {} to {} state", self.pin_table, self.pin_table_last)
+        } else {
+            format!("Page {} states", self.pin_table)
+        }
+    }
+
     /// The same in words: `page 14`, or `pages 14 to 15`.
     pub fn pin_pages_words(&self) -> String {
         if self.pin_table_last > self.pin_table {
