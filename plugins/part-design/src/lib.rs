@@ -591,7 +591,7 @@ pub struct State {
     /// A row too large for one edit: the handle of the model's answer it
     /// came in, read again for each edit that adds the rest of its
     /// functions (the functions themselves would pass the state's bound).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub pin_answer: String,
     /// The terminal count read off the pages (0: none), kept when the
     /// pins are held to the made package's own count.
@@ -667,19 +667,19 @@ pub struct State {
     pub table_asks: u32,
     /// Why the table was given up part way (a chunk whose attempts ran
     /// out): the rows written stay, and this goes to the person.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub gave_up: String,
     /// The last row written, as the table prints it (`SD_D3 (30)`): the
     /// next chunk is asked for the rows that follow it. Empty at the start.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after_row: String,
     /// The last row of the chunk being read, which becomes
     /// [`after_row`](Self::after_row) once the chunk is written.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub after_next: String,
     /// Two answers for one row or one number that disagree (another
     /// name): never taken silently, they go to the person.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub conflicts: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
@@ -1447,6 +1447,17 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     let from = after
         .and_then(|done| STAGES.iter().position(|s| *s == done))
         .map_or(0, |at| at + 1);
+    // Past the rules, no later stage reads the pins' stages' chunks: what
+    // they kept of the pins (names, functions, rows read) leaves the state.
+    let rules_at = STAGES.iter().position(|s| *s == Stage::Rules);
+    if rules_at.is_some_and(|at| from > at) {
+        state.modes.pins.clear();
+        state.devices.pins.clear();
+        state.devices.modes.clear();
+        state.devices.added.clear();
+        state.rules.pins.clear();
+        state.rules.rules.clear();
+    }
     for stage in STAGES.iter().skip(from) {
         match stage {
             Stage::Modes => return modes::start(state),

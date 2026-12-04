@@ -4145,13 +4145,53 @@ fn a_row_too_large_for_one_edit_goes_in_several_never_refused() -> Fallible {
             "WITH_A_VERY_LONG_PRINTED_NAME_".repeat(6)
         )
     };
-    // 32 functions (a pin's most), each with a long label and a mux code
-    // (at most 16 bytes), whose edit passes the 8 KB an edit carries. The
-    // later stages keep each label too, so they stay within the state.
+    let ran = fb_run(&long)?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    assert!(
+        ran.record
+            .contains(r#""params":"{\"functions\":[{\"function\""#),
+        "no edit added functions to the row\n{}",
+        ran.record
+    );
+    assert!(
+        ran.outcome
+            .ledger
+            .get(&format!("pin/6/function/{}/direction", long(31)))
+            .is_some()
+    );
+    // The state's peak, against the same run with short labels: a stage
+    // past its use keeps none of its pins, so the long labels stay under
+    // the step's bound with room to spare.
+    let short = fb_run(&|k: usize| format!("F{k:02}"))?;
+    let (long_peak, short_peak) = (peak_state(&ran.record), peak_state(&short.record));
+    eprintln!("PEAK long {long_peak} short {short_peak}");
+    assert!(long_peak > 0 && short_peak > 0, "no state size recorded");
+    assert!(
+        long_peak + 2 * 1024 <= 24 * 1024,
+        "{long_peak} bytes of state (short labels: {short_peak}) leave less than 2 KiB under the bound"
+    );
+    Ok(())
+}
+
+/// The largest state the run's steps kept, from its record.
+fn peak_state(record: &str) -> usize {
+    record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|row| row["state_bytes"].as_u64())
+        .max()
+        .unwrap_or(0) as usize
+}
+
+/// The EXR-6 run whose FB row has 32 functions labelled `label(k)`, each
+/// with a mux code; with long labels its edit passes the 8 KB an edit
+/// carries.
+fn fb_run(label: &dyn Fn(usize) -> String) -> Fallible<Ran> {
     let functions: Vec<Value> = (0..32)
         .map(|k| {
             json!({
-                "label": long(k),
+                "label": label(k),
                 "direction": "bidirectional",
                 "mux": format!("AF{k:02}_PA6_MUXSEL"),
             })
@@ -4189,19 +4229,5 @@ fn a_row_too_large_for_one_edit_goes_in_several_never_refused() -> Fallible {
         vec![says("unused", "pin-table", json!({}))],
         &mut profiled_session(),
     )?;
-    let (_, result) = result(&ran.outcome)?;
-    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
-    assert!(
-        ran.record
-            .contains(r#""params":"{\"functions\":[{\"function\""#),
-        "no edit added functions to the row\n{}",
-        ran.record
-    );
-    assert!(
-        ran.outcome
-            .ledger
-            .get(&format!("pin/6/function/{}/direction", long(31)))
-            .is_some()
-    );
-    Ok(())
+    Ok(ran)
 }
