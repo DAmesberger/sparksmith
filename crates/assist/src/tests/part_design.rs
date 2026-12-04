@@ -3332,7 +3332,7 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
                 "stated": {}}),
         )
     };
-    let decisions = |height: &str| -> Fallible<(Ran, Session)> {
+    let decisions_said = |height: &str, terminals: u32| -> Fallible<(Ran, Session)> {
         let dir = tempfile::tempdir()?;
         let mut session = profiled_session();
         let ran = run(
@@ -3340,13 +3340,18 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
             "Espressif ESP32-S31-WROOM-3-N16R32V",
             vec![
                 pages("a1", 2),
-                says("a2", "package", json!({"code": "none", "terminals": 0})),
+                says(
+                    "a2",
+                    "package",
+                    json!({"code": "none", "terminals": terminals}),
+                ),
                 module("a3", height),
             ],
             &mut session,
         )?;
         Ok((ran, session))
     };
+    let decisions = |height: &str| decisions_said(height, 0);
     let (ran, _) = decisions("3.5±0.15 mm")?;
     let code = ran
         .outcome
@@ -3395,6 +3400,33 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
             .contains("height: the drawing 3.2 mm, the preset 3.5 mm"),
         "{}",
         answer.why
+    );
+    // The model miscounts the terminals (40; the module has 99): the preset
+    // the part number names is still the one, and the pins are held to the
+    // made package's count, the pages' one said as a finding.
+    let (ran, _) = decisions_said("3.5±0.15 mm", 40)?;
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or("no generator decision")?;
+    let answer = generator.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        answer.value, "module/module-esp32-s31-wroom-3",
+        "{}",
+        ran.record
+    );
+    let pins = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    let pins = pins.answer.as_ref().ok_or("unanswered")?;
+    assert!(
+        pins.verified.iter().any(|v| v.by == "package-count"
+            && v.note.contains("40 terminals is not the made package's 99")),
+        "{:?}",
+        pins.verified
     );
     Ok(())
 }

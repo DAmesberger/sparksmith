@@ -525,6 +525,10 @@ pub struct State {
     /// functions (the functions themselves would pass the state's bound).
     #[serde(default)]
     pub pin_answer: String,
+    /// The terminal count read off the pages (0: none), kept when the
+    /// pins are held to the made package's own count.
+    #[serde(default)]
+    pub count_said: u32,
     /// How many of that row's functions the first edit carried.
     #[serde(default)]
     pub pin_kept: u32,
@@ -2074,6 +2078,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 pin_doc: String::new(),
                 pin_edit: String::new(),
                 pin_answer: String::new(),
+                count_said: 0,
                 pin_kept: 0,
                 pin_more: 0,
                 pin_more_sent: 0,
@@ -2297,9 +2302,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/terminals", default)]
                         terminals: u32,
                     }
+                    // The made package's count when the engine gives one;
+                    // else the pages'.
                     if refusal.is_none() {
                         let count: Count = crate::decoded(&view, "the engine's reply")?;
-                        state.terminals = count.terminals;
+                        if count.terminals > 0 {
+                            state.terminals = count.terminals;
+                        }
                     }
                     if state.terminals == 0 {
                         pins::finish(

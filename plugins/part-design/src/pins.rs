@@ -1253,11 +1253,21 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.attempt = 1;
     state.note.clear();
     state.chunk = 0;
-    if state.terminals == 0 {
-        // The pages gave no count (a module): the made package's own.
-        return ask(state, "pin-terminals", Phase::PinText);
-    }
-    ask(state, "pin-read", Phase::PinText)
+    // The pins are held to the made package's own count; the one read off
+    // the pages (none for a module, or a wrong one) is kept to say so.
+    state.count_said = state.terminals;
+    ask(state, "pin-terminals", Phase::PinText)
+}
+
+/// The pages' count, when it is not the made package's: a finding the pin
+/// check settles against the package.
+pub fn count_finding(state: &State) -> Option<String> {
+    (state.count_said > 0 && state.count_said != state.terminals).then(|| {
+        format!(
+            "The pages' count of {} terminals is not the made package's {}; the pins are held to the package's.",
+            state.count_said, state.terminals
+        )
+    })
 }
 
 /// The rows the model gave did not hold: ask again with the reason while
@@ -1338,14 +1348,20 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
                 "Read off page {} of {}.",
                 state.pages.pin_table, state.pages.document
             ),
-            verified: if ok {
-                vec![
-                    verified("pin-count", true, ""),
-                    verified("role-capacity", true, ""),
-                    verified("pin-preview", true, ""),
-                ]
-            } else {
-                vec![verified("pin-count", false, &cut(note.to_string()))]
+            verified: {
+                let mut checks = if ok {
+                    vec![
+                        verified("pin-count", true, ""),
+                        verified("role-capacity", true, ""),
+                        verified("pin-preview", true, ""),
+                    ]
+                } else {
+                    vec![verified("pin-count", false, &cut(note.to_string()))]
+                };
+                if let Some(finding) = count_finding(state) {
+                    checks.push(verified("package-count", ok, &finding));
+                }
+                checks
             },
             confidence: if ok {
                 Confidence::Medium

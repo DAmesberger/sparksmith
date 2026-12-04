@@ -995,3 +995,50 @@ fn a_part_number_names_a_preset_by_its_longest_leading_declared_name() -> Fallib
     );
     Ok(())
 }
+
+/// A count read off the pages decides only among presets nothing names. A
+/// model said the ESP32-S31-WROOM-3 has 40 terminals (it has 99): the preset
+/// its part number names is still chosen, with the disagreement said, and
+/// the 40-terminal connectors and headers do not take its place.
+#[test]
+fn a_count_never_rules_out_the_preset_the_part_number_names() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        part_number: Some("ESP32-S31-WROOM-3".into()),
+        terminals: Some(40),
+        ..MatchParams::default()
+    }))?;
+    assert_eq!(
+        matched["chosen"].as_str(),
+        Some("module/module-esp32-s31-wroom-3"),
+        "{matched}"
+    );
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    assert_eq!(rows[0]["preset"], "module-esp32-s31-wroom-3", "{matched}");
+    assert!(
+        rows[0]["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("not the 40 asked")),
+        "{matched}"
+    );
+    assert_eq!(
+        rows.iter().filter(|r| r["fits"] == true).count(),
+        1,
+        "{matched}"
+    );
+    // Nothing named: the count still decides.
+    let unnamed = session.execute(Request::MatchGenerators(MatchParams {
+        part_number: Some("QX-9000-B".into()),
+        terminals: Some(40),
+        ..MatchParams::default()
+    }))?;
+    let rows = unnamed["presets"].as_array().ok_or("presets")?;
+    assert!(
+        rows.iter()
+            .filter(|r| r["fits"] == true)
+            .all(|r| r["preset"] != "module-esp32-s31-wroom-3"),
+        "{unnamed}"
+    );
+    assert!(rows.iter().any(|r| r["fits"] == true), "{unnamed}");
+    Ok(())
+}
