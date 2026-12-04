@@ -81,48 +81,248 @@ impl Surface {
     }
 }
 
-/// The surface entries `folder`'s files name, with each one's fingerprint
-/// now: what the bundle calls, whether from its module or as text in its
-/// prompts and method. In text a name counts whole (not part of a longer
-/// one). A module's string constants sit packed against each other with
-/// nothing between them, so in a file that is not text any occurrence
-/// counts: that can only count a call too many, never miss one.
-pub fn calls(folder: &Path, surface: &Surface) -> Result<BTreeMap<String, String>, String> {
+/// The surface entries a bundle calls, each with its fingerprint now. Its
+/// text files (manifest, method, prompts, policies) name an entry as a
+/// whole name (not part of a longer one). Its module is read from the
+/// plugin's source (`source`, `plugins/<id>/src`), which the generators
+/// and bundle checks tie the shipped module to: each quoted entry name
+/// there is a call. A name built at run time cannot be read, so it fails,
+/// naming the file: a literal that is the start of an entry name or a
+/// format of one, or a `Request::Call` whose entry is not a literal (nor a
+/// closure's name that every use gives as a literal). A file that is not
+/// text, in a bundle without source, fails the same way.
+pub fn calls(
+    folder: &Path,
+    source: Option<&Path>,
+    surface: &Surface,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut found = BTreeMap::new();
+    let mut add = |name: &str| {
+        if let Some((_, fingerprint)) = surface.entry(name) {
+            found.insert(name.to_owned(), fingerprint);
+        }
+    };
     let mut files = Vec::new();
     walk(folder, folder, 0, &mut files)?;
-    let mut found = BTreeMap::new();
-    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
     for relative in &files {
-        let bytes = std::fs::read(folder.join(relative))
-            .map_err(|e| format!("{}: {e}", folder.join(relative).display()))?;
-        let text = std::str::from_utf8(&bytes).is_ok();
+        let path = folder.join(relative);
+        let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            if source.is_some() {
+                continue;
+            }
+            return Err(format!(
+                "{}: not text, and the bundle has no plugin source to read its calls from",
+                path.display()
+            ));
+        };
         for module in &surface.modules {
             for entry in &module.entries {
-                let name = entry.name.as_bytes();
-                let named = bytes.windows(name.len()).enumerate().any(|(at, window)| {
-                    window == name
-                        && (!text
-                            || (at == 0 || !part(bytes[at - 1]))
-                                && match bytes.get(at + name.len()) {
-                                    // A name ends at a dot only where a sentence
-                                    // does: `entry.` then a space or the end.
-                                    Some(b'.') => {
-                                        bytes.get(at + name.len() + 1).is_none_or(|b| !part(*b))
-                                    }
-                                    Some(b) => !part(*b),
-                                    None => true,
-                                })
-                });
-                if named {
-                    found.insert(
-                        entry.name.clone(),
-                        format!("{}:{}", entry.schema, entry.reply),
-                    );
+                if names_whole(text, &entry.name) {
+                    add(&entry.name);
                 }
             }
         }
     }
+    let Some(source) = source else {
+        return Ok(found);
+    };
+    let prefixes: Vec<&str> = surface
+        .modules
+        .iter()
+        .flat_map(|m| &m.entries)
+        .filter_map(|e| e.name.split_once('.').map(|(p, _)| p))
+        .collect();
+    let mut files = Vec::new();
+    walk(source, source, 0, &mut files)?;
+    for relative in files
+        .iter()
+        .filter(|r| r.extension().is_some_and(|e| e == "rs"))
+    {
+        let path = source.join(relative);
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for literal in literals(&text) {
+            if surface.entry(&literal).is_some() {
+                add(&literal);
+                continue;
+            }
+            let entryish = literal
+                .split_once('.')
+                .is_some_and(|(p, _)| prefixes.contains(&p));
+            let partial = surface
+                .modules
+                .iter()
+                .flat_map(|m| &m.entries)
+                .any(|e| e.name.starts_with(&literal));
+            if entryish && (partial || literal.contains('{')) {
+                return Err(format!(
+                    "{}: \"{literal}\" builds an entry name at run time; name each entry whole, as a literal, so the lock can read what the bundle calls",
+                    path.display()
+                ));
+            }
+        }
+        if let Some(why) = unread_entry(&text) {
+            return Err(format!("{}: {why}", path.display()));
+        }
+    }
     Ok(found)
+}
+
+/// Whether `text` names `name` whole: not inside a longer name, a dot
+/// ending it only where a sentence does (`entry.` then a space or the end).
+fn names_whole(text: &str, name: &str) -> bool {
+    let bytes = text.as_bytes();
+    let part = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'.';
+    text.match_indices(name).any(|(at, _)| {
+        (at == 0 || !part(bytes[at - 1]))
+            && match bytes.get(at + name.len()) {
+                Some(b'.') => bytes.get(at + name.len() + 1).is_none_or(|b| !part(*b)),
+                Some(b) => !part(*b),
+                None => true,
+            }
+    })
+}
+
+/// The string literals of Rust source, comments and character literals
+/// left out; escapes kept as written but for `\"`.
+fn literals(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let ident = |at: usize| at > 0 && (b[at - 1].is_ascii_alphanumeric() || b[at - 1] == b'_');
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                i = src[i + 2..]
+                    .find("*/")
+                    .map_or(b.len(), |end| i + 2 + end + 2);
+            }
+            b'\'' => {
+                // A character literal, or a lifetime (skipped one byte).
+                let rest = &src[i + 1..];
+                // `close` is where the closing quote sits in `rest`.
+                let close = if let Some(escaped) = rest.strip_prefix('\\') {
+                    // Past the escaped character, which may be a quote.
+                    escaped
+                        .get(1..)
+                        .and_then(|s| s.find('\''))
+                        .map(|end| end + 2)
+                } else {
+                    rest.chars()
+                        .next()
+                        .map(char::len_utf8)
+                        .filter(|n| rest[*n..].starts_with('\''))
+                };
+                i += close.map_or(1, |n| n + 2);
+            }
+            b'r' if !ident(i) && matches!(b.get(i + 1), Some(b'"' | b'#')) => {
+                let hashes = b[i + 1..].iter().take_while(|c| **c == b'#').count();
+                if b.get(i + 1 + hashes) != Some(&b'"') {
+                    i += 1;
+                    continue;
+                }
+                let start = i + 2 + hashes;
+                let close = format!("\"{}", "#".repeat(hashes));
+                let end = src[start..].find(&close).map_or(b.len(), |n| start + n);
+                out.push(src[start..end].to_owned());
+                i = end + close.len();
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut end = start;
+                while end < b.len() && b[end] != b'"' {
+                    end += if b[end] == b'\\' { 2 } else { 1 };
+                }
+                let end = end.min(b.len());
+                out.push(src[start..end].replace("\\\"", "\""));
+                i = end + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// Why a `Request::Call` in `src` names its entry some way the source does
+/// not show whole: its `entry` is neither a literal nor the parameter of
+/// the closure it is the body of, whose every use gives a literal first.
+/// A `Request::Call { .. }` pattern names nothing.
+fn unread_entry(src: &str) -> Option<String> {
+    for (at, _) in src.match_indices("Request::Call") {
+        let rest = &src[at..];
+        let body = rest.find('{').and_then(|open| {
+            let mut depth = 0;
+            rest[open..].char_indices().find_map(|(n, c)| {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                (depth == 0).then(|| &rest[open + 1..open + n])
+            })
+        })?;
+        if body.contains("..") {
+            continue;
+        }
+        let value =
+            body.split(',')
+                .map(str::trim)
+                .find_map(|field| match field.split_once(':') {
+                    Some((name, value)) if name.trim() == "entry" => Some(value.trim()),
+                    None if field == "entry" => Some("entry"),
+                    _ => None,
+                })?;
+        if value.starts_with('"') {
+            continue;
+        }
+        let name = value
+            .strip_suffix(".into()")
+            .or_else(|| value.strip_suffix(".to_owned()"))
+            .or_else(|| value.strip_suffix(".to_string()"))
+            .unwrap_or(value);
+        // `let call = |name: &str, …| Request::Call { …, entry: name.into(), … }`
+        let head = src[..at].trim_end();
+        let closure = head.rfind('|').and_then(|close| {
+            let open = head[..close].rfind('|')?;
+            let first = head[open + 1..close]
+                .split(',')
+                .next()?
+                .split(':')
+                .next()?
+                .trim();
+            (first == name).then_some(open)
+        });
+        let called = closure.and_then(|open| {
+            let before = head[..open].trim_end().strip_suffix('=')?.trim_end();
+            let binding = before
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()?;
+            (!binding.is_empty()).then_some(binding)
+        });
+        let Some(binding) = called else {
+            return Some(format!(
+                "a Request::Call names its entry as `{value}`, which the source does not show whole; give it as a literal"
+            ));
+        };
+        let unliteral = src.match_indices(&format!("{binding}(")).find(|(n, _)| {
+            let before = src[..*n].chars().next_back();
+            !before.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                && !src[n + binding.len() + 1..].trim_start().starts_with('"')
+        });
+        if let Some((n, _)) = unliteral {
+            let line = src[..n].matches('\n').count() + 1;
+            return Some(format!(
+                "line {line}: `{binding}(` names its entry by something other than a literal; give it as a literal"
+            ));
+        }
+    }
+    None
 }
 
 /// What the lock asks of each bundle's declared `needs` against the entries
@@ -342,12 +542,16 @@ mod tests {
                 .to_string_lossy()
                 .replace('\\', "/");
             needs.insert(workflow.id.clone(), workflow.needs.clone());
+            // A plugin's module is read from its source.
+            let source = root.join("plugins").join(&workflow.id).join("src");
+            let source = source.is_dir().then_some(source);
+            let calls = calls(&folder, source.as_deref(), surface)?;
             out.push(Locked {
                 id: workflow.id,
                 version: workflow.version,
                 digest: bundle_digest(&folder)?,
                 folder: relative,
-                calls: calls(&folder, surface)?,
+                calls,
             });
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -521,37 +725,85 @@ mod tests {
     /// A bundle's calls are the entry names its files hold whole, not
     /// part of a longer name.
     #[test]
-    fn a_bundle_calls_the_entries_its_text_names_whole_and_its_module_names_at_all() -> Fallible {
+    fn the_literals_of_source_leave_out_comments_and_characters() {
+        let src =
+            "'\\\\'\"a\" '\\''\"b\" '\"' \"c\\\"d\" // \"e\"\n/* \"f\" */ r#\"g\"h\"# &'static str";
+        assert_eq!(literals(src), ["a", "b", "c\"d", "g\"h"]);
+    }
+
+    #[test]
+    fn a_bundle_calls_what_its_text_names_whole_and_its_source_names_as_literals() -> Fallible {
         let temp = tempfile::tempdir()?;
+        let (bundle, source) = (temp.path().join("bundle"), temp.path().join("src"));
+        std::fs::create_dir_all(&bundle)?;
+        std::fs::create_dir_all(&source)?;
         std::fs::write(
-            temp.path().join("method.md"),
+            bundle.join("method.md"),
             "Call assist.pinout_edit, then library.edit_copy.",
         )?;
         let surface = Surface {
             modules: vec![SurfaceModule {
                 id: "x".into(),
                 version: "1.0".into(),
-                entries: ["assist.pinout_edit", "library.edit", "library.edit_copy"]
-                    .iter()
-                    .map(|name| SurfaceEntry {
-                        name: (*name).into(),
-                        schema: "s".into(),
-                        reply: "r".into(),
-                    })
-                    .collect(),
+                entries: [
+                    "assist.pinout_edit",
+                    "library.edit",
+                    "library.edit_copy",
+                    "kicad.build",
+                ]
+                .iter()
+                .map(|name| SurfaceEntry {
+                    name: (*name).into(),
+                    schema: "s".into(),
+                    reply: "r".into(),
+                })
+                .collect(),
             }],
         };
-        let found: Vec<String> = calls(temp.path(), &surface)?.into_keys().collect();
+        let found: Vec<String> = calls(&bundle, None, &surface)?.into_keys().collect();
         assert_eq!(found, ["assist.pinout_edit", "library.edit_copy"]);
-        // A module's constants run into each other; any occurrence there
-        // is a call (`library.edit` too, as a prefix of `library.edit_copy`).
-        std::fs::remove_file(temp.path().join("method.md"))?;
-        std::fs::write(
-            temp.path().join("x.wasm"),
-            b"\x00\x08library.edit_copyWhat the read did\xff",
-        )?;
-        let found: Vec<String> = calls(temp.path(), &surface)?.into_keys().collect();
-        assert_eq!(found, ["library.edit", "library.edit_copy"]);
+
+        // A module is read from its source, never from its bytes.
+        std::fs::write(bundle.join("x.wasm"), b"\x00\x08kicad.buildWhat\xff")?;
+        let without = calls(&bundle, None, &surface).err().unwrap_or_default();
+        assert!(without.contains("x.wasm: not text"), "{without}");
+        let lib = source.join("lib.rs");
+        let plugin = r#"
+            // "library.edit" in a comment is not a call.
+            let call = |name: &str, params: String| Request::Call {
+                id: 1,
+                entry: name.into(),
+                params,
+            };
+            let quotes = ('"', '\'', '\\');
+            call("kicad.build", json(&Build { source: "a" }));
+            if let Request::Call { entry, .. } = request {}
+        "#;
+        std::fs::write(&lib, plugin)?;
+        let found: Vec<String> = calls(&bundle, Some(&source), &surface)?
+            .into_keys()
+            .collect();
+        assert_eq!(
+            found,
+            ["assist.pinout_edit", "kicad.build", "library.edit_copy"]
+        );
+
+        // A name built at run time fails, naming the file.
+        for built in [
+            plugin.replace("\"kicad.build\"", "&format!(\"library.{op}\")"),
+            plugin.replace("\"kicad.build\"", "&[\"library.edit\", \"_copy\"].concat()"),
+            plugin.replace("\"kicad.build\"", "&op"),
+            plugin.replace("name.into()", "format!(\"{m}.{name}\")"),
+        ] {
+            std::fs::write(&lib, &built)?;
+            let why = calls(&bundle, Some(&source), &surface)
+                .err()
+                .unwrap_or_default();
+            assert!(
+                why.starts_with(&lib.display().to_string()),
+                "{built}: {why}"
+            );
+        }
         Ok(())
     }
 
