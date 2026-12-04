@@ -159,6 +159,24 @@ fn one() -> u32 {
     1
 }
 
+/// Where an edit's reply says how many terminals the working document's
+/// rows number (its one variant's count).
+pub const NUMBERED: &str = "/document/variants/*/numbered";
+
+/// The count `NUMBERED` reads off an edit's reply view, when it is there.
+pub fn numbered_of(view: &str) -> Option<u32> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Numbered {
+        #[serde(rename = "/document/variants/*/numbered", default)]
+        numbered: Vec<u64>,
+    }
+    let read: Numbered = codec::read(view.as_bytes(), limits::EVENT_BYTES).ok()?;
+    read.numbered
+        .first()
+        .map(|n| u32::try_from(*n).unwrap_or(u32::MAX))
+}
+
 /// The model's answer for one chunk.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1123,14 +1141,22 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.pin_text.clone(),
             want: vec!["/text".into()],
         },
-        "pin-edit" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-edit" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED],
+        ),
         // The answer of a row too large for one edit, read again whole.
         "pin-reread" => Request::Data {
             id,
             file: state.pin_answer.clone(),
             want: vec![String::new()],
         },
-        "pin-more" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-more" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED],
+        ),
         "pin-count" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1259,6 +1285,7 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.attempt = 1;
     state.note.clear();
     state.chunk = 0;
+    state.numbered = 0;
     // The pins are held to the made package's own count; the one read off
     // the pages (none for a module, or a wrong one) is kept to say so.
     state.count_said = state.terminals;
@@ -1284,6 +1311,7 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     if state.attempt < state.attempts_pins {
         state.attempt += 1;
         state.chunk = 0;
+        state.numbered = 0;
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
         state.split.clear();
@@ -1310,13 +1338,15 @@ pub fn past_the_end(state: &State, answer: &str) -> bool {
 /// A chunk was written: the next chunk, filled as the last one measured,
 /// or the count once every row is in.
 pub fn written(state: &mut State) -> Vec<Request> {
-    let (from, to) = rows_span(state);
-    // Fewer rows than asked: the table has ended (a row on many pads
-    // leaves fewer rows than terminals).
-    let short = state.chunk_given < to.saturating_sub(from) + 1;
+    let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
-    if state.chunk < state.terminals && !short {
+    // The table has ended once its rows number every terminal (a row on
+    // many pads leaves fewer rows than terminals), or at the last row the
+    // count allows. A chunk with fewer rows than asked does not end it: the
+    // model leaves out pins an earlier row already numbers.
+    let counted = state.terminals > 0 && state.numbered >= state.terminals;
+    if state.chunk < state.terminals && !counted {
         ask(state, "pins", Phase::Pins)
     } else {
         ask(state, "pin-count", Phase::PinCount)

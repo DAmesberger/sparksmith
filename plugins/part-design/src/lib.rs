@@ -635,10 +635,11 @@ pub struct State {
     /// The rows of the chunk being checked against its page.
     #[serde(default)]
     pub chunk_rows: Vec<pins::Seen>,
-    /// How many rows the chunk's answer gave: fewer than asked, and the
-    /// pin table has ended.
+    /// How many of the package's terminals the rows written so far number,
+    /// as the engine counts them after each edit: once they reach the
+    /// package's count, the pin table has ended.
     #[serde(default)]
-    pub chunk_given: u32,
+    pub numbered: u32,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -2164,7 +2165,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_cited: 0,
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
-                chunk_given: 0,
+                numbered: 0,
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -2587,6 +2588,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         state.pin_doc = edited.handle;
                     }
                     state.pin_edit.clear();
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
                     // A row too large for one edit: its other functions next,
                     // read again from the answer.
                     if state.pin_more == 0 {
@@ -2619,6 +2623,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 ),
                 ("pin-more", None) => {
                     state.pin_edit.clear();
+                    if let Some(numbered) = pins::numbered_of(&view) {
+                        state.numbered = numbered;
+                    }
                     state.pin_more_sent = state.pin_more_sent.saturating_add(1);
                     if state.pin_more_sent > state.pin_more {
                         pins::written(&mut state)
@@ -3558,7 +3565,6 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.pin_more_sent = 0;
                             state.pin_kept = kept;
                             state.pin_more = more;
-                            state.chunk_given = u32::try_from(seen.len()).unwrap_or(u32::MAX);
                             state.chunk_rows = seen;
                             ask(&mut state, "pin-cite", Phase::PinCite)
                         }
