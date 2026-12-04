@@ -3713,6 +3713,100 @@ fn a_chunk_shorter_than_asked_does_not_end_the_table() -> Fallible {
     Ok(())
 }
 
+/// A plain EXL-144 table: rows 1 to 144, each its own pin.
+fn exl144_plain() -> String {
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=144 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    table
+}
+
+/// Rows `from` to `to` of the plain EXL-144 table, the first `bad` of
+/// them given a direction no table allows (an answer the plugin refuses).
+fn exl144_rows(from: u32, to: u32, bad: bool) -> Value {
+    let rows: Vec<Value> = (from..=to.min(144))
+        .map(|n| {
+            let mut row = exl_row(n);
+            if bad && n == from {
+                row["functions"][0]["direction"] = json!("sideways");
+            }
+            row
+        })
+        .collect();
+    json!({"pins": rows, "peripherals": []})
+}
+
+/// In the live ESP32-S31 run one malformed answer, 14 chunks in, started
+/// the whole table again from its first row. Now a refused chunk is asked
+/// again on its own: the rows written before it stay, and the table is
+/// never read again from the first row.
+#[test]
+fn a_refused_chunk_is_asked_again_alone() -> Fallible {
+    let mut refused_once = false;
+    let ran = exl144_run(&exl144_plain(), move |from, to| {
+        let bad = from > 40 && !refused_once;
+        refused_once |= bad;
+        Some(exl144_rows(from, to, bad))
+    })?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    // The rows asked, in order: they never go back once a chunk is written
+    // (a chunk too large is asked again in halves from the same row).
+    let asked: Vec<u32> = ran
+        .record
+        .split(r#""prompt":"pin-table","values":"{"#)
+        .skip(1)
+        .filter_map(|ask| {
+            let from = ask.split_once(r#"\"from\":\""#)?.1;
+            from.split('\\').next()?.parse().ok()
+        })
+        .collect();
+    assert!(asked.len() > 2, "{asked:?}");
+    assert!(
+        asked.windows(2).all(|w| w[1] >= w[0]),
+        "the table was read again from an earlier row: {asked:?}"
+    );
+    Ok(())
+}
+
+/// A part of the table that never reads: the chunk's attempts run out.
+/// The rows written before it stay in the pinout, and the person is told
+/// which rows could not be read and which terminals are still missing;
+/// the run never retries without end.
+#[test]
+fn a_chunk_that_never_reads_leaves_the_rest_to_the_person() -> Fallible {
+    let ran = exl144_run(&exl144_plain(), |from, to| {
+        Some(exl144_rows(from, to, from > 100))
+    })?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "partial", "{result}\n{}", ran.record);
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pins decision")?;
+    assert_eq!(table.status, Status::Unverified);
+    let answer = table.answer.as_ref().ok_or("unanswered")?;
+    assert!(!answer.value.is_empty(), "the rows written were not kept");
+    let note = answer
+        .verified
+        .iter()
+        .find(|v| v.by == "pin-count")
+        .ok_or("no count")?
+        .note
+        .clone();
+    // What is open leads: the terminals still without a row, as runs.
+    assert!(note.starts_with("Terminals with no row yet: "), "{note}");
+    assert!(note.contains("-144."), "{note}");
+    assert!(note.contains("could not be read"), "{note}");
+    // Bounded: the asks for the table stay within its bound.
+    let asks = ran.record.matches(r#""prompt":"pin-table""#).count();
+    assert!(asks > 0, "no pin-table asks counted");
+    assert!(asks <= 16 + 144 / 2, "{asks} asks");
+    Ok(())
+}
+
 /// A pin table that runs on over the next page (the ESP32-S31's Table 3-1,
 /// pins 1 to 30 on page 14, the rest "continued" on page 15). The pages
 /// answer gives its first and last page; both are read as one text, so the

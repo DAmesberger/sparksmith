@@ -1188,7 +1188,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                     },
                     variant: &state.code,
                 }),
-                &["/ok", "/terminals", "/words"],
+                &["/missing", "/ok", "/terminals", "/words"],
             )
         }
         // The made package's terminal count: an empty pinout compared with
@@ -1286,6 +1286,9 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.note.clear();
     state.chunk = 0;
     state.numbered = 0;
+    state.chunk_attempt = 1;
+    state.table_asks = 0;
+    state.gave_up.clear();
     // The pins are held to the made package's own count; the one read off
     // the pages (none for a module, or a wrong one) is kept to say so.
     state.count_said = state.terminals;
@@ -1308,22 +1311,97 @@ pub fn count_finding(state: &State) -> Option<String> {
 /// made and the pins unread.
 pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     state.note = why.clone();
-    if state.attempt < state.attempts_pins {
+    // The chunk is asked again on its own; the rows already written stay.
+    if state.chunk_attempt < state.attempts_pins && state.table_asks < table_bound(state) {
+        state.chunk_attempt += 1;
+        return ask(state, "pins", Phase::Pins);
+    }
+    // The chunk's attempts, or the table's, are spent: what is written
+    // stays, and the count names what is still missing for the person.
+    let (from, _) = rows_span(state);
+    state.gave_up = cut(format!("rows from {from} could not be read: {why}"));
+    ask(state, "pin-count", Phase::PinCount)
+}
+
+/// Terminal designations as runs: `102-144, 150` when they are numbers,
+/// else as given, comma-separated.
+pub fn runs(designations: &[String]) -> String {
+    let numbers: Option<Vec<u32>> = designations.iter().map(|d| d.trim().parse().ok()).collect();
+    let Some(mut numbers) = numbers else {
+        return designations.join(", ");
+    };
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < numbers.len() {
+        let first = numbers[at];
+        let mut last = first;
+        while at + 1 < numbers.len() && numbers[at + 1] == last + 1 {
+            at += 1;
+            last = numbers[at];
+        }
+        out.push(if last > first {
+            format!("{first}-{last}")
+        } else {
+            first.to_string()
+        });
+        at += 1;
+    }
+    out.join(", ")
+}
+
+/// A pin-table answer, counted toward the table's bound: the first
+/// sample's text, unless it is empty.
+pub fn counted_answer<'a>(state: &mut State, answers: &'a [String]) -> Option<&'a String> {
+    state.table_asks = state.table_asks.saturating_add(1);
+    answers.first().filter(|text| !text.is_empty())
+}
+
+/// The most pin-table answers one table may take, its retries and its
+/// rereads together: a table never retries without end, chunk by chunk.
+pub fn table_bound(state: &State) -> u32 {
+    16 + state.terminals / 2
+}
+
+/// The whole table did not hold (its count, or the preview): it is read
+/// again from its first row while the attempts and the table's bound
+/// allow; else the rows written stay and the person is told what is open.
+pub fn recount(state: &mut State, why: String) -> Vec<Request> {
+    state.note = why.clone();
+    if state.gave_up.is_empty()
+        && state.attempt < state.attempts_pins
+        && state.table_asks < table_bound(state)
+    {
         state.attempt += 1;
         state.chunk = 0;
+        state.chunk_attempt = 1;
         state.numbered = 0;
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
         state.split.clear();
         state.said.clear();
-        ask(state, "pins", Phase::Pins)
-    } else {
-        let mut requests = vec![Request::Record {
-            decisions: vec![pins_decision(state, false, &why)],
-        }];
-        requests.extend(finish(state, "unread", &why));
-        requests
+        return ask(state, "pins", Phase::Pins);
     }
+    // What is open (the count's missing terminals) leads, then why the
+    // reading stopped.
+    let why = match (state.gave_up.is_empty(), why.split_once(". ")) {
+        (true, _) => why,
+        (false, Some((open, rest))) if open.starts_with("Terminals with no row yet") => {
+            format!("{open}. The {}. {rest}", state.gave_up)
+        }
+        (false, _) => format!("The {}. {why}", state.gave_up),
+    };
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    let pins = if state.pin_doc.is_empty() {
+        "unread"
+    } else {
+        "partial"
+    };
+    requests.extend(finish(state, pins, &why));
+    requests
 }
 
 /// An answer of no rows for a chunk after the first: the pin table has no
@@ -1341,6 +1419,9 @@ pub fn written(state: &mut State) -> Vec<Request> {
     let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
+    // The next chunk starts its own attempts, with no reason from the last.
+    state.chunk_attempt = 1;
+    state.note.clear();
     // The table has ended once its rows number every terminal (a row on
     // many pads leaves fewer rows than terminals), or at the last row the
     // count allows. A chunk with fewer rows than asked does not end it: the
@@ -1448,6 +1529,13 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
             format!(
                 "Its {} pins are read and numbered as the package; they are not applied: {why}",
                 state.terminals
+            ),
+        )
+    } else if pins == "partial" {
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "Its pins are read in part, the rows read kept in the pinout for the person to finish: {why}"
             ),
         )
     } else {

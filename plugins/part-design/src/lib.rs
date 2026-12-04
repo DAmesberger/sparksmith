@@ -640,6 +640,17 @@ pub struct State {
     /// package's count, the pin table has ended.
     #[serde(default)]
     pub numbered: u32,
+    /// The attempts on the chunk being read (from 1).
+    #[serde(default)]
+    pub chunk_attempt: u32,
+    /// The pin-table answers this table has taken, retries and rereads
+    /// together, held to [`pins::table_bound`].
+    #[serde(default)]
+    pub table_asks: u32,
+    /// Why the table was given up part way (a chunk whose attempts ran
+    /// out): the rows written stay, and this goes to the person.
+    #[serde(default)]
+    pub gave_up: String,
     /// The bundle's role-kind map (`data/maps/role-kinds.json`), once read.
     #[serde(default)]
     pub role_kinds: BTreeMap<String, pins::RoleKind>,
@@ -2166,6 +2177,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 fn_found: Vec::new(),
                 chunk_rows: Vec::new(),
                 numbered: 0,
+                chunk_attempt: 0,
+                table_asks: 0,
+                gave_up: String::new(),
                 role_kinds: BTreeMap::new(),
                 component_draft: 0,
                 doubt: Vec::new(),
@@ -2498,7 +2512,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     &pins::cut(format!("the import was refused: {}", refusal.message)),
                 ),
                 ("pin-preview", Some(refusal)) => {
-                    pins::refused(&mut state, refusal.message.clone())
+                    pins::recount(&mut state, refusal.message.clone())
                 }
                 ("pin-preview", None) => {
                     #[derive(Default, Deserialize)]
@@ -2522,7 +2536,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .map(|f| (f.code, f.message))
                         .collect();
                     match pins::previewed(&findings) {
-                        Some(why) => pins::refused(&mut state, why),
+                        Some(why) => pins::recount(&mut state, why),
                         // The rows the rules left open go to the vote.
                         None if !state.doubt.is_empty() && state.vote_samples > 0 => {
                             ask(&mut state, "pin-vote", Phase::PinVote)
@@ -2633,7 +2647,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ask(&mut state, "pin-reread", Phase::PinEdit)
                     }
                 }
-                ("pin-count", Some(refusal)) => pins::refused(&mut state, refusal.message.clone()),
+                ("pin-count", Some(refusal)) => pins::recount(&mut state, refusal.message.clone()),
                 ("pin-count", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -2642,6 +2656,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ok: bool,
                         #[serde(rename = "/terminals", default)]
                         terminals: u32,
+                        #[serde(rename = "/missing", default)]
+                        missing: Vec<String>,
                         #[serde(rename = "/words", default)]
                         words: Vec<String>,
                     }
@@ -2653,10 +2669,19 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                         ask(&mut state, "pin-draft", Phase::PinPreview)
                     } else {
-                        pins::refused(
+                        // What is still open first, so it survives a cut note.
+                        let open = if counted.missing.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "Terminals with no row yet: {}. ",
+                                pins::runs(&counted.missing)
+                            )
+                        };
+                        pins::recount(
                             &mut state,
                             format!(
-                                "The rows do not number the package's terminals: {}",
+                                "{open}The rows do not number the package's terminals: {}",
                                 counted.words.join(" ")
                             ),
                         )
@@ -3534,7 +3559,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 "rules" => rules::modelled(&mut state, &answers, &handles, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
-                "pins" => match answers.first().filter(|text| !text.is_empty()) {
+                "pins" => match pins::counted_answer(&mut state, &answers) {
                     // No rows past the first chunk: the table has ended.
                     Some(text) if pins::past_the_end(&state, text) => {
                         ask(&mut state, "pin-count", Phase::PinCount)
