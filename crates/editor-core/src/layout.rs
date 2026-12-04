@@ -1599,6 +1599,11 @@ pub fn validate(project: &Project) -> Result<()> {
         return invalid("board dimensions must be 5–1000 mm");
     }
     instances::text::check(project)?;
+    // What the add and edit commands check of a text, a file is held to
+    // when it is read (its id is in the global allocation check).
+    for text in project.board_texts.iter() {
+        text.check()?;
+    }
     let mut placed = BTreeSet::new();
     for placement in &project.placements {
         let Some(instance) = project

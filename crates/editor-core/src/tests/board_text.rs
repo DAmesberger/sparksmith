@@ -263,3 +263,69 @@ fn small_board_text_and_text_past_the_edge_are_reported() -> Fallible {
     assert_eq!(outside.objects, [ObjectRef::BoardText { id }]);
     Ok(())
 }
+
+/// Codebase audit 2026-12-03, finding 1: a file's board texts are held to
+/// the same rules as the commands' when it is opened. Two texts sharing an
+/// id (deleting one would delete both), an id of zero or one past the
+/// allocation, and a text the add command refuses (blank, too long) are each
+/// refused by the decode, naming the rule; the file as written opens.
+#[test]
+fn a_file_with_board_texts_the_commands_refuse_is_refused_when_opened() -> Fallible {
+    let mut engine = Engine::showcase()?;
+    let at = middle(&engine);
+    add(&mut engine, spec("Sensor node rev A", at, 1.0, Layer::Top)?)?;
+    add(&mut engine, spec("Bottom note", at, 1.0, Layer::Bottom)?)?;
+    let value = serde_json::to_value(engine.to_file())?;
+    let texts = value["project"]["board_texts"]
+        .as_array()
+        .ok_or("the file has its board texts")?
+        .clone();
+    assert!(texts.len() >= 2, "{texts:?}");
+    let decode = |texts: Vec<serde_json::Value>| -> Fallible<crate::Result<_>> {
+        let mut file = value.clone();
+        file["project"]["board_texts"] = serde_json::Value::Array(texts);
+        Ok(crate::format::decode(&serde_json::to_vec(&file)?))
+    };
+    decode(texts.clone())??;
+    let next_id = value["project"]["next_id"]
+        .as_u64()
+        .ok_or("the file has its next id")?;
+    let with = |k: usize, key: &str, v: serde_json::Value| {
+        let mut changed = texts.clone();
+        changed[k][key] = v;
+        changed
+    };
+    let first_id = texts[0]["id"].clone();
+    for (what, changed, says) in [
+        (
+            "two texts with one id",
+            with(1, "id", first_id),
+            "invalid global identity allocation",
+        ),
+        (
+            "an id of zero",
+            with(0, "id", 0.into()),
+            "invalid global identity allocation",
+        ),
+        (
+            "an id past the allocation",
+            with(0, "id", next_id.into()),
+            "invalid global identity allocation",
+        ),
+        ("blank text", with(0, "text", " ".into()), "text.invalid"),
+        (
+            "text past 256 bytes",
+            with(0, "text", "x".repeat(257).into()),
+            "text.invalid",
+        ),
+    ] {
+        let refused = decode(changed)?;
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| format!("{e:?}").contains(says)),
+            "{what}: {refused:?}"
+        );
+    }
+    Ok(())
+}

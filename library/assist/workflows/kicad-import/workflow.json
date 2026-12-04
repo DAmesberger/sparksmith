@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "kicad-import",
-  "version": "0.6",
+  "version": "0.7",
   "title": "KiCad import",
   "summary": "Bring a KiCad project in as real parts and a board: each part made by a generator and held to the file's copper, the open ones listed.",
   "intents": [
@@ -37,7 +37,7 @@
   },
   "module": {
     "file": "kicad-import.wasm",
-    "sha256": "e8c47db6f242b19b7650e153f5b384c5c0298811280cec18299f45120dc40e9a"
+    "sha256": "74b2b7b3c3a201281da5a45cac45d236a81cb364b62cd49abe72b2b0a8d7ca4a"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},

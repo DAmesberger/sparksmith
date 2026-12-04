@@ -13,6 +13,7 @@ mod command_dispatch;
 mod command_palette;
 mod generator_wait;
 pub(crate) mod help_sheet;
+mod run_calls;
 
 mod key_reveal;
 mod list_prefs;
@@ -100,6 +101,12 @@ pub struct App {
     scene: SceneController,
     /// Stale copper fills refill off the UI thread.
     fills: crate::fill_worker::FillWorker,
+    /// A plugin run's call whose request is being made ready off the UI
+    /// thread ([`run_calls`]).
+    preparing: Option<run_calls::Preparing>,
+    /// A test's hold on that work.
+    #[cfg(test)]
+    pub(crate) hold_prepare: Option<std::sync::Arc<run_calls::Hold>>,
     sheet_work: Option<SheetWork>,
     /// What waits for a generator, which runs off the UI thread.
     generators: generator_wait::GeneratorWait,
@@ -378,6 +385,9 @@ impl App {
             opening: engine.opening(),
             scene: SceneController::new(ctx.clone(), viewport),
             fills: crate::fill_worker::FillWorker::start(ctx.clone()),
+            preparing: None,
+            #[cfg(test)]
+            hold_prepare: None,
             sheet_work: None,
             generators,
             files,
@@ -1489,6 +1499,7 @@ impl App {
             pcb,
             scene,
             sheet_work,
+            preparing,
             generators,
             sources,
             live,
@@ -1503,6 +1514,8 @@ impl App {
             ctx,
             // Tied to the opening, epoch or revision themselves.
             fills: _,
+            #[cfg(test)]
+                hold_prepare: _,
             files: _,
             help: _,
             undo_revision: _,
@@ -1552,6 +1565,8 @@ impl App {
         live.document_opened();
         // A sheet being expanded for the old document is cancelled.
         *sheet_work = None;
+        // A call made ready for the old document is not this one's.
+        *preparing = None;
         generators.stop();
         *pending_import = None;
         *browser_component = None;

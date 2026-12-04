@@ -148,6 +148,7 @@ fn import_with(
     presets: &mut crate::kicad_models::presets::Presets,
 ) -> Result<KicadImport, String> {
     build(
+        None,
         &read(source)?,
         profile,
         runtime.map(|runtime| runtime()),
@@ -258,8 +259,11 @@ pub enum Choice {
 pub type Choices = std::collections::BTreeMap<usize, Choice>;
 
 /// Build the project `source` holds into a new project on `profile`, each
-/// part made as `choices` say. Today's import is this with no choices.
+/// part made as `choices` say, or into `start`: a new project already begun
+/// (the run's), which keeps what it holds. Today's import is this with no
+/// choices.
 pub(crate) fn build(
+    start: Option<sparksmith_core::Engine>,
     source: &Source,
     profile: &sparksmith_core::rules::RuleProfile,
     runtime: Option<
@@ -275,7 +279,9 @@ pub(crate) fn build(
         .map(|runtime| crate::kicad_models::Models::new(folder, runtime, presets))
         .transpose()?
         .map(|m| m.with_choices(choices.clone()).with_library(library));
-    let imported = sparksmith_kicad::import::import_with_models(
+    let engine = start.unwrap_or_else(|| sparksmith_core::Engine::new(&defaults.board));
+    let imported = sparksmith_kicad::import::import_into(
+        engine,
         &source.bytes,
         &sparksmith_kicad::Setup {
             board: &defaults.board,

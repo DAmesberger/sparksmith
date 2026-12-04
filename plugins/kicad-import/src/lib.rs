@@ -308,6 +308,29 @@ pub struct State {
     pub progress: u32,
 }
 
+/// A reply, an answer or a child's result the plugin reads, decoded; or
+/// the step refused with the codec's words. A reply that does not read
+/// is never taken as an empty one: an empty preview would read as "no
+/// findings" and pass a check it did not make.
+pub(crate) fn decoded<T: sparksmith_generator_sdk::step::serde::de::DeserializeOwned>(
+    text: &str,
+    what: &str,
+) -> Result<T, String> {
+    codec::read(
+        text.as_bytes(),
+        sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+    )
+    .map_err(|e| {
+        format!(
+            "{what} does not read as {}: {e}",
+            core::any::type_name::<T>()
+                .rsplit("::")
+                .next()
+                .unwrap_or("its shape")
+        )
+    })
+}
+
 fn json<T: Serialize>(value: &T) -> String {
     codec::encode(value)
         .ok()
@@ -1147,7 +1170,15 @@ fn child_ended(
         #[serde(default)]
         error: String,
     }
-    let made: Made = codec::read(result.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    // A result that does not read is this part's failure, with the
+    // codec's words: not "ended without publishing".
+    let made: Made = match crate::decoded(result, "the child run's result") {
+        Ok(made) => made,
+        Err(why) => Made {
+            error: why,
+            ..Made::default()
+        },
+    };
     let at = position(state, index);
     let Some(p) = state.parts.get_mut(at) else {
         return Vec::new();
@@ -1574,7 +1605,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         text: String,
                     }
                     let text: Text = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Text::default(),
                     };
                     let title = state
@@ -1768,7 +1799,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         revision: Option<u64>,
                     }
                     let h: Hits = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Hits::default(),
                     };
                     let rows = [
@@ -1889,7 +1920,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         names: Vec<String>,
                     }
                     let matched: Matched = match refusal {
-                        None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                        None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Matched::default(),
                     };
                     let fitting: Vec<String> = matched
@@ -1969,7 +2000,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         #[serde(rename = "/summary", default)]
                         summary: String,
                     }
-                    let built: Built = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let built: Built = crate::decoded(&view, "the engine's reply")?;
                     state.built = built
                         .part
                         .iter()
@@ -2032,7 +2063,7 @@ pub fn step(state: Option<State>, event: Event) -> Result<(State, Vec<Request>),
                         #[serde(rename = "/handle", default)]
                         handle: String,
                     }
-                    let again: Again = codec::read(view.as_bytes(), limit).unwrap_or_default();
+                    let again: Again = crate::decoded(&view, "the engine's reply")?;
                     state.source = again.handle;
                     next_compare(&mut state, 0)
                 }

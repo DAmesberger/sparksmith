@@ -608,10 +608,12 @@ impl Session {
     /// `kicad.build`: the project read under `source`, built as the new
     /// project of this session; the read is released.
     pub(super) fn kicad_build(&mut self, params: BuildParams) -> Result<Value> {
-        // The project this session started is filled while nothing but its
-        // library (what this run's parts published) changed since; any
-        // other unsaved work is refused, never discarded.
-        self.host_allows(!self.started_untouched())?;
+        // The project this session started is filled, not replaced, while
+        // nothing but its library and drafts (what this run's parts made)
+        // changed since: they stay where they are. Any other unsaved work
+        // is refused, never discarded.
+        let fill = self.started_untouched();
+        self.host_allows(!fill)?;
         if params.parts.len() > MAX_CHOICES {
             return Err(refused(
                 "kicad.build",
@@ -672,6 +674,7 @@ impl Session {
             .cloned()
             .unwrap_or_else(super::generators::session_runtime);
         let built = kicad_import::build(
+            fill.then(|| self.engine.fork()),
             &source,
             &profile,
             Some(runtime),
@@ -711,12 +714,15 @@ impl Session {
                             None => g.from.generator.clone(),
                         })
                 });
+                // Placed from a library: a copy an origin names, or the chosen
+                // part itself, which the run's project already holds.
                 let library = instance.is_some_and(|i| {
                     project
                         .library
                         .origins
                         .iter()
                         .any(|o| o.local.id == i.component.id)
+                        || matches!(choices.get(&part), Some(Choice::Library(c)) if c.id == i.component.id)
                 });
                 let chosen = matches!(choices.get(&part), Some(Choice::Library(_)));
                 let refused = (chosen && !library)

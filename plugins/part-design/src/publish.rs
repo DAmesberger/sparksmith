@@ -25,10 +25,9 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status, limits,
+    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status,
 };
 
 /// The decision kinds of this step, as the manifest declares them.
@@ -46,6 +45,11 @@ pub const KIND_FOLDER: &str = "part.folder";
 /// the part in this project only.
 pub const FOLDER: &str = "folder";
 pub const HERE: &str = "here";
+/// The folder card's value that creates the person's own library and
+/// publishes there.
+pub const CREATE: &str = "create";
+/// The name of the person's own library (the host's `PERSONAL_LIBRARY`).
+const PERSONAL: &str = "My library";
 /// Lineage ids the folder preview is given: more than a Part's closure has.
 const PREVIEW_LINEAGES: usize = 64;
 
@@ -503,6 +507,44 @@ fn folder_decision(state: &State) -> Decision {
     }
 }
 
+/// Creating the person's own library, where the host says, and publishing
+/// the part there: asked when they have no folder that takes writes.
+fn create_decision(state: &State) -> Decision {
+    let location = Evidence {
+        source: Source::Check,
+        reference: "library.sources".into(),
+        page: 0,
+        location: state.personal.clone(),
+        quote: "no library folder that takes writes".into(),
+    };
+    Decision {
+        id: "part/folder".into(),
+        kind: KIND_FOLDER.into(),
+        question: crate::pins::cut(format!(
+            "You have no library folder that takes writes. Create your library {} at {} and publish {} there, so later runs in any project find it?",
+            state.folder[1], state.personal, state.mpn
+        )),
+        candidates: vec![
+            Candidate {
+                value: CREATE.into(),
+                title: crate::pins::cut(format!(
+                    "Create {} at {} and publish it there",
+                    state.folder[1], state.personal
+                )),
+                evidence: vec![location.clone()],
+            },
+            Candidate {
+                value: HERE.into(),
+                title: "Keep it in this project only; a run in another project makes it again"
+                    .into(),
+                evidence: vec![location],
+            },
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
 /// End made: published in the project, and `folder` says where else.
 fn finished(state: &mut State, folder: &str) -> Vec<Request> {
     let published = crate::pins::cut(format!(
@@ -517,7 +559,8 @@ fn finished(state: &mut State, folder: &str) -> Vec<Request> {
         crate::STATUS_DONE,
         &format!("{published}."),
     );
-    let summary = crate::summary_line(state, Outcome::Made);
+    // The summary is written as the run ends, with the open count.
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Made, summary, result)
@@ -698,7 +741,21 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         }
         // The person's library folders, to offer the part to one that
         // takes writes.
-        "pub-sources" => call("library.sources", "{}".into(), &["/sources"], false),
+        "pub-sources" => call(
+            "library.sources",
+            "{}".into(),
+            &["/sources", "/personal"],
+            false,
+        ),
+        // The person's own library, on their yes: the host makes it where it
+        // keeps it (or adds back the one already there); the run names no
+        // path.
+        "pub-create" => call(
+            "library.source.create",
+            alloc::format!("{{\"personal\":true,\"name\":{}}}", json(&state.folder[1])),
+            &["/created/library"],
+            false,
+        ),
         // What publishing the Part to that folder would write: the impact
         // preview the app's Promote card shows. The core takes the ids of
         // lineages new to the folder as given; the preview's are numbered
@@ -785,7 +842,7 @@ fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
         crate::STATUS_OPEN,
         &format!("Not published: {}.", why.trim_end_matches('.')),
     );
-    let summary = crate::summary_line(state, Outcome::Partial);
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
@@ -883,11 +940,20 @@ pub fn replied(
     view: &str,
     refusal: Option<&Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     if let Some(refusal) = refusal {
         let why = match what {
             // A following page that cannot be read ends the search there.
             "pub-more" => return number_none(state),
+            // A folder already where their own library goes: added back.
+            "pub-create" => {
+                return finished(
+                    state,
+                    &format!(
+                        "your library could not be made ({}), so a run in another project makes it again",
+                        refusal.message
+                    ),
+                );
+            }
             // Published in the project already: only the folder is not.
             "pub-sources" | "pub-preview" | "pub-folder-write" => {
                 return finished(
@@ -920,7 +986,7 @@ pub fn replied(
                 state.name_text = handle;
                 state.number_page = number_page(state);
             }
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let text: Text = decode!(state, view, "the engine's reply");
             let page = state.number_page;
             let lines = lines_of(&text.text, page);
             let decision = number_decision(state, &text.text, page);
@@ -982,7 +1048,7 @@ pub fn replied(
             }
         }
         "pub-reread" => {
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
             let none = format!(
                 "the part's name gives no manufacturer besides {}; name the manufacturer in it",
@@ -997,12 +1063,12 @@ pub fn replied(
                 #[serde(rename = "/outcome/id", default)]
                 id: u64,
             }
-            let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let drafted: Drafted = decode!(state, view, "the engine's reply");
             state.part_draft = drafted.id;
             ask(state, "pub-check", Phase::Checks)
         }
         "pub-check" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             state.publish_with = checked.with.clone();
             state.publishing = checked.makes();
             state.blocked = checked.blocked.clone();
@@ -1016,7 +1082,7 @@ pub fn replied(
             }
         }
         "pub-blocked" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             let why = crate::pins::cut(format!(
                 "a draft it is published with cannot publish: {}",
                 checked.blocking()
@@ -1036,7 +1102,7 @@ pub fn replied(
                 #[serde(rename = "/problems", default)]
                 problems: Vec<String>,
             }
-            let reviewed: Reviewed = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let reviewed: Reviewed = decode!(state, view, "the engine's reply");
             if reviewed.accepted {
                 // The preview is the publish set's check: what one publish
                 // makes, and that it passes the rules the publish applies.
@@ -1067,7 +1133,7 @@ pub fn replied(
                 #[serde(rename = "/outcome/revisions/*/revision", default)]
                 revisions: Vec<u64>,
             }
-            let published: Published = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let published: Published = decode!(state, view, "the engine's reply");
             // The made component's new revision: what a parent run places.
             state.published_revision = published
                 .kinds
@@ -1107,8 +1173,10 @@ pub fn replied(
             struct Sources {
                 #[serde(rename = "/sources", default)]
                 sources: Vec<Folder>,
+                #[serde(rename = "/personal", default)]
+                personal: Option<String>,
             }
-            let sources: Sources = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let sources: Sources = decode!(state, view, "the engine's reply");
             // The first ready folder that takes writes, as the app's
             // Promote card proposes.
             match sources
@@ -1120,11 +1188,44 @@ pub fn replied(
                     state.folder = [folder.library, folder.name];
                     ask(state, "pub-preview", Phase::Publish)
                 }
-                None => finished(
-                    state,
-                    "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
-                ),
+                // None: their own library, made where the host says, on their
+                // yes.
+                None => match sources.personal.filter(|p| !p.is_empty()) {
+                    Some(personal) => {
+                        state.personal = personal;
+                        state.folder = [String::new(), PERSONAL.into()];
+                        state.asking = Some(create_decision(state));
+                        ask(state, "pub-folder", Phase::Publish)
+                    }
+                    None => finished(
+                        state,
+                        "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
+                    ),
+                },
             }
+        }
+        "pub-create" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Made {
+                #[serde(rename = "/created/library", default)]
+                created: String,
+                #[serde(rename = "/added/library", default)]
+                added: String,
+            }
+            let made: Made = decode!(state, view, "the engine's reply");
+            state.folder[0] = if made.created.is_empty() {
+                made.added
+            } else {
+                made.created
+            };
+            if state.folder[0].is_empty() {
+                return finished(
+                    state,
+                    "your library was made but names no library, so nothing was written to it",
+                );
+            }
+            ask(state, "pub-preview", Phase::Publish)
         }
         "pub-preview" => {
             #[derive(Default, Deserialize)]
@@ -1135,12 +1236,16 @@ pub fn replied(
                 #[serde(rename = "/result/origins/*/direction", default)]
                 origins: Vec<String>,
             }
-            let preview: Preview = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let preview: Preview = decode!(state, view, "the engine's reply");
             state.folder_preview = format!(
                 "{} revisions, {} of them new to the folder",
                 preview.origins.len(),
                 preview.used.len()
             );
+            // Their yes to creating their library covers publishing there.
+            if state.creating {
+                return ask(state, "pub-folder-write", Phase::Publish);
+            }
             let decision = folder_decision(state);
             state.asking = Some(decision);
             ask(state, "pub-folder", Phase::Publish)
@@ -1154,15 +1259,31 @@ pub fn replied(
                 #[serde(rename = "/written/unchanged", default)]
                 unchanged: Vec<String>,
             }
-            let written: Written = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let written: Written = decode!(state, view, "the engine's reply");
             let what = format!(
                 "{} records written, {} the folder held unchanged",
                 written.records.len(),
                 written.unchanged.len()
             );
-            let mut decision = folder_decision(state);
+            let (mut decision, chosen) = if state.creating {
+                (create_decision(state), CREATE)
+            } else {
+                (folder_decision(state), FOLDER)
+            };
+            if state.creating {
+                // What the card did not know yet: what the write would make.
+                for candidate in &mut decision.candidates {
+                    candidate.evidence.push(Evidence {
+                        source: Source::Check,
+                        reference: "library.promote_preview".into(),
+                        page: 0,
+                        location: state.folder[1].clone(),
+                        quote: state.folder_preview.clone(),
+                    });
+                }
+            }
             decision.answer = Some(answer(
-                FOLDER,
+                chosen,
                 "person",
                 "Chosen by the person.".into(),
                 vec![verified("folder-written", true, &what)],
@@ -1172,7 +1293,14 @@ pub fn replied(
             let mut requests = vec![Request::Record {
                 decisions: vec![decision],
             }];
-            let folder = state.folder[1].clone();
+            let folder = if state.creating {
+                format!(
+                    "{}, which this run created at {}",
+                    state.folder[1], state.personal
+                )
+            } else {
+                state.folder[1].clone()
+            };
             requests.extend(finished(
                 state,
                 &format!("and in your library folder {folder} ({what}), where a run in any project finds it"),
@@ -1191,7 +1319,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         #[serde(default)]
         value: String,
     }
-    let chosen: Chosen = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let chosen: Chosen = decode!(state, values, "the person's answer");
     let Some(asked) = state.asking.clone() else {
         return Vec::new();
     };
@@ -1210,6 +1338,10 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         state.asking = None;
         if taken.value == FOLDER {
             return ask(state, "pub-folder-write", Phase::Publish);
+        }
+        if taken.value == CREATE {
+            state.creating = true;
+            return ask(state, "pub-create", Phase::Publish);
         }
         let mut kept = asked.clone();
         kept.answer = Some(answer(

@@ -856,3 +856,49 @@ fn the_instructions_name_no_never_class_command() -> Fallible {
     }
     Ok(())
 }
+
+/// A path longer than a request may name is refused when the request is
+/// read, naming the limit, before the gate looks at the disk once per
+/// part (a 4 MiB `/a/a/…` from a model or a datasheet would hold the
+/// window's thread for long in live mode).
+#[test]
+fn a_path_longer_than_the_limit_is_refused_at_once_naming_it() -> Fallible {
+    let allowed = tempfile::tempdir()?;
+    let session = Session::default();
+    let policy = Grant::new(Mode::AllowAll, [allowed.path().to_path_buf()]);
+    let check = |path: &str| {
+        session.check_request(
+            &policy,
+            &json!({"command": "project.save", "params": {"path": path}}),
+        )
+    };
+    let long = format!("{}/a.sparksmith", "/a".repeat(2 * 1024 * 1024));
+    let started = std::time::Instant::now();
+    let Decision::Refuse(refusal) = check(&long) else {
+        return Err("a 4 MiB path was not refused".into());
+    };
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "it took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        refusal.message.contains("a path is at most 4096 bytes"),
+        "{refusal:?}"
+    );
+    // Within the bytes, too many parts.
+    let deep = format!("{}/a.sparksmith", "/a".repeat(300));
+    let Decision::Refuse(refusal) = check(&deep) else {
+        return Err("a 301-part path was not refused".into());
+    };
+    assert!(
+        refusal.message.contains("a path has at most 256 parts"),
+        "{refusal:?}"
+    );
+    // A path within both is weighed as before.
+    let fine = allowed.path().join("board.sparksmith");
+    assert!(matches!(check(&fine.display().to_string()), Decision::Run));
+    // And the gate's own walk gives nothing for an over-long path.
+    assert_eq!(real_path(Path::new(&long)), None);
+    Ok(())
+}

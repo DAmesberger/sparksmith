@@ -109,8 +109,9 @@ impl Ax {
         workspace: Workspace,
         sources: LibrarySources,
     ) -> Fallible<Self> {
-        let mut engine = engine;
-        engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+        // The window installs its own generator runtime (`App::with_parts`,
+        // GeneratorWait): calls are held while their module runs, as people
+        // get it; under test over an isolated pool.
         // The icons the window installs at startup (`App::new`), once per
         // process; without them a test's frames draw none.
         sparksmith_ui::icon_svg::install();

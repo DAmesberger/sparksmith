@@ -740,6 +740,7 @@ impl App {
             // Edits follow the person's rule too: the gate asks about each.
             grant.mode = sparksmith_automation::Mode::AskEveryTime;
         }
+        self.mirror_sources();
         let from = (self.engine.revision(), self.engine.document().clone());
         let _ = self.generators.take_met();
         let (mut window, engine, assistant) = self.window_for_assistant(busy);
@@ -791,6 +792,8 @@ impl App {
                 )
             }
         });
+        // A folder the call created or added: the library browser keeps it.
+        self.adopt_sources();
         // It met a running generator or online request: it waits for it and
         // runs again.
         if self.generators.take_met() && self.engine.revision() == from.0 {
@@ -832,6 +835,43 @@ impl App {
             _ => {
                 let _ = request.reply.send(reply);
             }
+        }
+    }
+
+    /// The assistant session's library sources: a mirror of the library
+    /// browser's, made again when the browser's change. The browser is the
+    /// one writer of the person's settings.
+    pub(super) fn mirror_sources(&mut self) {
+        let generation = self.sources.generation();
+        if self.assistant.mirrored == Some(generation) {
+            return;
+        }
+        let (dirs, settings) = self.sources.mirrored();
+        let personal = self
+            .assistant
+            .data_dir
+            .clone()
+            .or_else(|| sparksmith_io::settings::UserDirs::data_from_env().ok())
+            .map(|data| data.join(sparksmith_automation::session::sources::PERSONAL_LIBRARY));
+        self.assistant.session.set_sources(
+            sparksmith_automation::session::sources::Sources::mirror(dirs, settings)
+                .with_personal(personal),
+        );
+        self.assistant.mirrored = Some(generation);
+    }
+
+    /// What a call changed in the mirrored sources (a folder it created or
+    /// added), kept and saved by the library browser.
+    pub(super) fn adopt_sources(&mut self) {
+        if let Some(sources) = self.assistant.session.sources_mut().take_changed() {
+            self.sources.adopt_sources(sources);
+            // The mirror holds these already.
+            self.assistant.mirrored = Some(self.sources.generation());
+        }
+        // A call published into a folder: the browser reads its folders
+        // again, so its entries show what the folder now holds.
+        if self.assistant.session.sources_mut().take_written() {
+            self.sources.rescan();
         }
     }
 

@@ -169,12 +169,12 @@ fn a_rule_without_a_source_is_written_only_when_the_person_accepts_it() -> Falli
         .find(|(layout, _)| layout == "rules")
         .ok_or("the rules item was not shown")?;
     assert_eq!(
-        shown.1["rows"][1]["source"], "person, no source",
+        shown.1["rows"][0]["source"], "person, no source",
         "{}",
         shown.1
     );
     assert_eq!(
-        shown.1["rows"][1]["choice"], "",
+        shown.1["rows"][0]["choice"], "",
         "unanswered until the person says"
     );
     let mut written = written_rules(&session);
@@ -324,5 +324,99 @@ fn only_the_rules_the_person_changed_are_the_persons() -> Fallible {
     let accepted = rule("rules/reserved_IO6")?;
     assert_eq!(accepted.by, "person", "{accepted:?}");
     assert!(accepted.person, "{accepted:?}");
+    Ok(())
+}
+
+/// The EXR-6 whose notes state a boot mode for each of IO3 and IO6.
+const TWO_MODES_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 IO3 I/O U0TXD 4 NC - 5 OUT O 6 IO6 I/O U0RXD \
+     PIN NOTES IO3 LOW AT RESET SELECTS DOWNLOAD BOOT. IO6 HIGH AT RESET SELECTS SPI BOOT. \
+     U0TXD ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER.";
+
+/// An answer larger than the run can read at once: `count` copies of
+/// `row` under `field`, each with a long message or quote.
+fn too_large(id: &str, step: &str, field: &str, row: Value, count: usize) -> Value {
+    let mut answer = serde_json::Map::new();
+    answer.insert(field.into(), Value::Array(vec![row; count]));
+    says(id, step, Value::Object(answer))
+}
+
+/// No fixed cap on the rules or the device modes: what one answer cannot
+/// carry is read in chunks of pin-table rows, sized like the pin table's.
+/// The first answer for rows 1 to 6 is too large, so rows 1 to 3 are asked,
+/// then 4 to 6 (sized on what 1 to 3 took). The device modes of each chunk
+/// give that chunk's strapping rule, each from its own decision and page,
+/// and the model's exclusion is read in the rules' first chunk.
+#[test]
+fn modes_and_rules_past_one_answer_are_read_in_chunks_of_rows() -> Fallible {
+    let long = "A".repeat(400);
+    let mode = |pin: &str, mode: &str, state: &str, quote: &str| {
+        json!({"mode": mode, "kind": "strapping", "pin": pin, "state": state,
+               "quote": quote, "page": 1})
+    };
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        Chooser::default(),
+        TWO_MODES_TABLE,
+        vec![
+            io_pins("p1"),
+            too_large(
+                "m0",
+                "device-modes",
+                "modes",
+                mode("IO3", "Download Boot", "low", &long),
+                80,
+            ),
+            says(
+                "m1",
+                "device-modes",
+                json!({"modes": [mode("IO3", "Download Boot", "low",
+                    "IO3 LOW AT RESET SELECTS DOWNLOAD BOOT")]}),
+            ),
+            says(
+                "m2",
+                "device-modes",
+                json!({"modes": [mode("IO6", "SPI Boot", "high",
+                    "IO6 HIGH AT RESET SELECTS SPI BOOT")]}),
+            ),
+            too_large(
+                "r0",
+                "pin-rules",
+                "rules",
+                json!({"template": "exclusion", "pins": ["IO3", "IO6"],
+                    "functions": ["U0TXD", "U0RXD"], "message": long, "quote": "", "page": 0}),
+                80,
+            ),
+            rules("r1", json!([stated()])),
+            rules("r2", json!([])),
+        ],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    for (sent, what) in [(&ran.devices_sent, "modes"), (&ran.rules_sent, "rules")] {
+        assert_eq!(sent.len(), 3, "{what}\n{}", ran.record);
+        assert!(sent[0].contains("rows 1 to 6"), "{what}: {}", sent[0]);
+        assert!(sent[1].contains("rows 1 to 3"), "{what}: {}", sent[1]);
+        assert!(sent[2].contains("rows 4 to 6"), "{what}: {}", sent[2]);
+    }
+    let mut written = written_rules(&session);
+    written.sort();
+    assert_eq!(
+        written,
+        ["exclusion_IO3_IO6", "strapping_IO3", "strapping_IO6"],
+        "{}",
+        ran.record
+    );
+    for (rule, mode) in [
+        ("rules/strapping_IO3", "pin/IO3/mode/download_boot"),
+        ("rules/strapping_IO6", "pin/IO6/mode/spi_boot"),
+    ] {
+        let decision = ran.outcome.ledger.get(rule).ok_or(rule)?;
+        assert_eq!(decision.status, Status::Settled, "{rule}\n{}", ran.record);
+        let why = &decision.answer.as_ref().ok_or(rule)?.why;
+        assert!(why.starts_with(&format!("From {mode}, page 1:")), "{why}");
+        let held = ran.outcome.ledger.get(mode).ok_or(mode)?;
+        assert_eq!(held.status, Status::Settled, "{mode}");
+    }
     Ok(())
 }

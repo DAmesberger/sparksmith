@@ -403,6 +403,7 @@ fn the_reads_kept_are_the_ones_that_answer_from_the_session() {
             "assist.document_text",
             "assist.document_page",
             "assist.pinout_edit",
+            "assist.pinout_rows",
             "assist.pinout_preview",
             "assist.workflows",
             "assist.step_result",

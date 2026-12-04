@@ -832,7 +832,12 @@ pub(crate) fn converse(
             ));
         }
         if calls.is_empty() {
-            if was_cut || nudges < MAX_NUDGES {
+            // A step whose only call is its answer, answered in text (the
+            // answer written out instead of called): one more request, told
+            // to make the call.
+            let answered_in_text = !was_cut && retry_refused_answer > 0;
+            answer_refused |= answered_in_text;
+            if was_cut || nudges < MAX_NUDGES || answered_in_text {
                 nudges += 1;
                 let text = if was_cut {
                     "Your reply was cut off at the output limit. Continue with smaller steps (pin rows in chunks of at most 40 with assist.pinout_edit)."
@@ -840,6 +845,9 @@ pub(crate) fn converse(
                     match finish {
                         Finish::Report => {
                             "Continue with the tools; finish with query library.review_check."
+                        }
+                        Finish::StepResult if answered_in_text => {
+                            "An answer written as text is not read: send it by calling query assist.step_result with {\"step\": …, \"result\": …}."
                         }
                         Finish::StepResult => {
                             "Continue with the tools; finish with query assist.step_result."

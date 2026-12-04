@@ -88,11 +88,21 @@ impl Person for Chooser {
         match shown {
             Shown::Decision { id, decision, .. } => {
                 self.shown.push(decision.id.clone());
-                let picked = self
-                    .picks
-                    .iter()
-                    .find(|(id, _)| *id == decision.id)
-                    .map(|(_, value)| (*value).to_owned());
+                // A decision's picks in order: each but the last is taken
+                // once (a card shown again takes the next).
+                let at = self.picks.iter().position(|(id, _)| *id == decision.id);
+                let picked = at.map(|at| {
+                    let value = self.picks[at].1.to_owned();
+                    if self
+                        .picks
+                        .iter()
+                        .skip(at + 1)
+                        .any(|(id, _)| *id == decision.id)
+                    {
+                        self.picks.remove(at);
+                    }
+                    value
+                });
                 let first = picked.or_else(|| decision.candidates.first().map(|c| c.value.clone()));
                 self.asked.push((
                     *id,
@@ -326,7 +336,7 @@ fn run_as(
     // And the device modes'.
     let (devices_sent, sent): (Vec<String>, Vec<String>) = sent
         .into_iter()
-        .partition(|text| text.contains("For each pin in each mode the pages describe"));
+        .partition(|text| text.contains("in each mode the pages describe"));
     let record =
         std::fs::read_to_string(keep.path().join(crate::engine::RECORD_FILE)).unwrap_or_default();
     let measure = std::fs::read_to_string(keep.path().join(crate::engine::measure::MEASURE_FILE))
@@ -2389,6 +2399,46 @@ fn a_call_the_step_does_not_offer_gets_one_more_request() -> Fallible {
     Ok(())
 }
 
+/// The TLV757P rerun's pin defaults: the model wrote its (right) answer
+/// out as text instead of calling. In a step whose only call is its
+/// answer, that gets the one more request, told to make the call.
+#[test]
+fn an_answer_written_as_text_gets_one_more_request_to_call() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let text = json!({"id": "a2", "object": "chat.completion", "model": "local-27b",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {
+            "role": "assistant",
+            "content": "{\"step\": \"package\", \"result\": {\"code\": \"SOT-23-6\"}}"}}],
+        "usage": {"prompt_tokens": 2_000, "completion_tokens": 100}});
+    let ran = run(
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            text,
+            package("a3", "SOT-23-6"),
+            values("a4", 0.95),
+        ],
+        &mut session,
+    )?;
+    let told = ran
+        .sent
+        .iter()
+        .find(|t| t.contains("An answer written as text is not read"))
+        .ok_or_else(|| format!("no request carried the nudge\n{}", ran.record))?;
+    assert!(told.contains("query assist.step_result"), "{told}");
+    let row = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|row| row["record"] == "model" && row["prompt"] == "package")
+        .ok_or("no package row")?;
+    assert_eq!(row["usage"]["requests"], 2, "{row}");
+    assert_eq!(row["refusals"], json!([]), "{row}");
+    Ok(())
+}
+
 /// A reply that stops at the output limit while still reasoning: no call.
 fn cut_off(id: &str) -> Value {
     json!({"id": id, "object": "chat.completion", "model": "local-27b",
@@ -2421,6 +2471,133 @@ fn an_answer_cut_off_at_the_output_limit_is_told_so_on_the_next_attempt() -> Fal
         .find(|text| text.contains("cut off at the output limit (16384 tokens)"))
         .ok_or_else(|| format!("no request told the cause\n{}", ran.record))?;
     assert!(!again.contains("cap reached"), "{again}");
+    Ok(())
+}
+
+/// Audit finding 5: the values item told counts from lengths by the
+/// parameter's name (…count, …pins, …rows), so `leads_s`, a count, was
+/// shown in mm and a typed 3 became 3 mm. The generator declares each
+/// parameter's type: a count is shown and taken as it is.
+#[test]
+fn a_count_whose_name_says_nothing_is_shown_and_taken_as_a_count() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let with_leads = |id: &str| {
+        says(
+            id,
+            "package-values",
+            json!({"params": {"leads_s": 3, "leads_n": 3, "lead_thickness": "0.3 mm",
+                    "body_width": "1.6 mm", "span": "2.8 mm", "foot_length": "0.45 mm"},
+                "stated": {"count": 6, "pitch": {"value": 0.95}}}),
+        )
+    };
+    let person = Chooser {
+        picks: vec![("package/values", "edit")],
+        acts: vec!["values", "make"],
+        values: vec![json!({"cells": [
+            {"part": "values", "row": "leads_s", "column": "value", "value": "3"},
+            {"part": "values", "row": "lead_thickness", "column": "value", "value": "0.1"}]})],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            with_leads("a3"),
+            with_leads("a4"),
+            with_leads("a5"),
+        ],
+        &mut session,
+    )?;
+    let first = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "values")
+        .map(|(_, data)| data.clone())
+        .ok_or_else(|| format!("no values item\n{}", ran.record))?;
+    let row = |param: &str| {
+        first["rows"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|r| r["param"] == param))
+            .map(|r| (r["value"].clone(), r["unit"].clone()))
+    };
+    assert_eq!(row("leads_s"), Some((json!("3"), json!(""))), "{first}");
+    assert_eq!(
+        row("lead_thickness"),
+        Some((json!("0.3"), json!("mm"))),
+        "{first}"
+    );
+    // Made with three leads, not 3 mm of them.
+    assert!(ran.record.contains(r#"\"leads_s\":3,"#), "{}", ran.record);
+    assert!(
+        !ran.record.contains(r#"\"leads_s\":3000000"#),
+        "{}",
+        ran.record
+    );
+    Ok(())
+}
+
+/// Audit finding 9: the generator card offered at most twelve fitting
+/// presets and dropped the rest unsaid. Every fitting preset is kept: the
+/// card shows twelve, says how many more fit, and shows the next ones.
+#[test]
+fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    // A code no preset declares, with no count or pitch: every preset
+    // fits, far more than one card shows.
+    let unnamed = says("a2", "package", json!({"code": "XQZ-77", "terminals": 0}));
+    let person = Chooser {
+        picks: vec![("package/generator", "more"), ("package/generator", "none")],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "XQZ-77")?,
+        "Exemplar EXR-6DBVR",
+        vec![pages("a1", 2), unnamed],
+        &mut session,
+    )?;
+    let cards: Vec<Value> = ran
+        .record
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .flat_map(|row| row["requests"].as_array().cloned().unwrap_or_default())
+        .filter(|r| r["decide"]["decision"]["id"] == "package/generator")
+        .map(|r| r["decide"]["decision"].clone())
+        .collect();
+    assert!(cards.len() >= 2, "{}", ran.record);
+    let values = |card: &Value| -> Vec<String> {
+        card["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c["value"].as_str().map(str::to_owned))
+            .collect()
+    };
+    let (first, second) = (values(&cards[0]), values(&cards[1]));
+    // Twelve presets, the next page, and none.
+    assert_eq!(first.len(), 14, "{first:?}");
+    assert_eq!(first[12], "more");
+    let more = &cards[0]["candidates"][12]["title"];
+    assert!(
+        more.as_str()
+            .is_some_and(|t| t.contains("more presets fit: show the next")),
+        "{more}"
+    );
+    // The second card shows other presets than the first.
+    assert!(
+        second
+            .iter()
+            .all(|v| v == "more" || v == "none" || !first.contains(v)),
+        "{second:?}"
+    );
     Ok(())
 }
 
@@ -2843,6 +3020,38 @@ impl sparksmith_automation::front::Asker for Unasked {
     }
 }
 
+thread_local! {
+    /// The entry whose replies [`AsTheApp`] garbles on this thread.
+    static GARBLED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Audit finding 2: a reply the plugin cannot decode was read as its
+/// type's default, and an empty preview reads as "no findings": the check
+/// passed open. Garbled preview replies now end the run, naming the
+/// codec's error; never as nothing found.
+#[test]
+fn a_preview_reply_that_does_not_read_fails_the_run_not_the_check() -> Fallible {
+    GARBLED.with(|g| g.set(Some("assist.pinout_preview")));
+    let ran = pins_run(vec![pin_rows("p1")]);
+    GARBLED.with(|g| g.set(None));
+    let ran = ran?;
+    // The step refuses (the run fails with its words), or a stage ends the
+    // run as failed: either way, saying the reply does not read.
+    let why = match &ran.outcome.end {
+        End::Failed(why) => why.clone(),
+        End::Ended(ended) if ended.outcome == Outcome::Failed => ended.summary.clone(),
+        other => return Err(format!("{other:?}\n{}", ran.record).into()),
+    };
+    assert!(why.contains("the engine's reply does not read as"), "{why}");
+    assert!(
+        ran.outcome
+            .ledger
+            .get("pins/table")
+            .is_none_or(|d| d.status != Status::Settled)
+    );
+    Ok(())
+}
+
 /// A session as the window's desk for a plugin run.
 struct AsTheApp<'a> {
     session: &'a mut Session,
@@ -2869,7 +3078,14 @@ impl crate::desk::Desk for AsTheApp<'_> {
         params: Value,
     ) -> Value {
         let mut asker = Unasked(self.unasked.clone());
-        crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params)
+        let mut reply =
+            crate::desk::call_on(self.session, grant, turn, None, &mut asker, entry, params);
+        // A test may garble one entry's replies: what the plugin reads of
+        // them then does not decode.
+        if GARBLED.with(|g| g.get() == Some(entry)) && reply["ok"] == true {
+            reply["result"]["findings"] = json!("garbled");
+        }
+        reply
     }
 
     fn rehearse(
@@ -2936,3 +3152,167 @@ mod rules;
 
 #[path = "part_design_devmodes.rs"]
 mod devmodes;
+
+/// EXL-144, made up at the scale of a large MCU: 144 IO pins in an
+/// LQFP-144, each with the EXQ-48's seven long-named functions.
+fn exl_row(n: u32) -> Value {
+    let mut row = exq_row(n.min(48));
+    let k = n - 1;
+    row["number"] = json!(n.to_string());
+    row["name"] = json!(format!("IO{k}"));
+    if let Some(functions) = row["functions"].as_array_mut() {
+        for (at, function) in functions.iter_mut().enumerate() {
+            function["label"] = json!(format!("F{at}_PIN{k}_WITH_A_LONG_FUNCTION_NAME"));
+        }
+    }
+    row
+}
+
+/// The rows `A to B` a request of the later stages asks for, by its text.
+fn later_rows(body: &Value) -> Option<(u32, u32)> {
+    let text = body["messages"].to_string();
+    let at = text.rfind("rows ")?;
+    let rest = &text[at + 5..];
+    let (from, rest) = rest.split_once(" to ")?;
+    let to = rest.split_whitespace().next()?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+/// The state must not grow with the pin count. EXL-144's function labels
+/// alone are past the step's 24 KiB, so a stage that kept each pin's
+/// labels (as the defaults and the device modes did) could not run on it.
+/// Every stage now reads the pins of the chunk of rows it is on from the
+/// working pinout (`assist.pinout_rows`) and keeps only those: the run goes
+/// through the pins, their defaults, the device modes and the rules to the
+/// marking and its end, every stage reported.
+#[test]
+fn a_part_whose_pins_pass_the_state_bound_goes_through_every_stage() -> Fallible {
+    let labels: usize = (1..=144)
+        .map(|n| {
+            exl_row(n)["functions"].as_array().map_or(0, |fs| {
+                fs.iter().map(|f| f["label"].to_string().len()).sum()
+            })
+        })
+        .sum();
+    assert!(
+        labels > sparksmith_generator_abi::step::limits::STATE_BYTES,
+        "the fixture's labels ({labels} bytes) must pass the state bound"
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exl144.pdf");
+    let mut table = String::from("EXL-144 PIN TABLE PIN NAME TYPE ");
+    for n in 1..=144 {
+        table.push_str(&format!("{n} IO{} I/O ", n - 1));
+    }
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &table,
+            &format!(
+                "PACKAGE OUTLINE LQFP-144 144 LEADS 0.5 MM PITCH BODY 20 MM BY 20 MM {}",
+                "ALL DIMENSIONS IN MILLIMETRES ".repeat(14)
+            ),
+            &format!(
+                "ORDERING INFORMATION EXL-144PGEQ LQFP-144 TRAY {}",
+                "ORDERABLE PART NUMBERS ".repeat(14)
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let replies = vec![
+        says(
+            "a1",
+            "find-pages",
+            json!({"document": "exl144.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
+        ),
+        package_shape("a2", "LQFP-144", 144, "0.5mm"),
+        says(
+            "a3",
+            "package-values",
+            json!({"params": {}, "stated": {"count": 144, "pitch": {"value": 0.5}}}),
+        ),
+        // Marks the run as scripting its own later stages.
+        says("unused", "pin-table", json!({})),
+        says("unused", "pin-defaults", json!({})),
+        says("unused", "device-modes", json!({})),
+        says("unused", "pin-rules", json!({})),
+        says("unused", "marking-page", json!({})),
+    ];
+    let mut n = 0;
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        let text = body["messages"].to_string();
+        n += 1;
+        let id = format!("r{n}");
+        if let Some((from, to)) = rows_asked(body) {
+            return Some(says(
+                &id,
+                "pin-table",
+                json!({"pins": (from..=to).map(exl_row).collect::<Vec<_>>(), "peripherals": []}),
+            ));
+        }
+        if text.contains("Find the page that shows the part's marking") {
+            // No page of this datasheet shows the marking.
+            return Some(says(&id, "marking-page", json!({"page": 0})));
+        }
+        later_rows(body)?;
+        if text.contains("default or reset state") {
+            Some(says(&id, "pin-defaults", json!({"defaults": []})))
+        } else if text.contains("in each mode the pages describe") {
+            Some(says(&id, "device-modes", json!({"modes": []})))
+        } else if text.contains("List each restriction the datasheet states") {
+            Some(says(&id, "pin-rules", json!({"rules": []})))
+        } else {
+            None
+        }
+    });
+    let ran = run_as(
+        &bundle()?,
+        Chooser {
+            acts: vec!["keep"],
+            respond: Some(respond),
+            ..Chooser::default()
+        },
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXL-144PGEQ",
+        replies,
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    let stages: Vec<(String, String)> = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["stage"].as_str().unwrap_or_default().to_owned(),
+                s["status"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    for stage in ["defaults", "modes", "rules", "marking"] {
+        assert!(
+            stages
+                .iter()
+                .any(|(s, status)| s == stage && status != "failed"),
+            "{stage}: {stages:?}\n{}",
+            ran.record
+        );
+    }
+    // Each later stage went through the pin table a chunk of rows at a
+    // time, each chunk's pins within the state's share for them, to the
+    // last row.
+    for sent in [&ran.modes_sent, &ran.devices_sent, &ran.rules_sent] {
+        assert!(sent.len() >= 4, "{}", ran.record);
+        assert!(
+            sent.iter()
+                .any(|s| s.contains("rows 1 to ") && !s.contains("rows 1 to 144 ")),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|s| s.contains(" to 144 of the pin table")),
+            "{sent:?}"
+        );
+    }
+    Ok(())
+}
