@@ -217,11 +217,15 @@ pub struct SourceAddParams {
 #[serde(deny_unknown_fields)]
 pub struct SourceCreateParams {
     /// A new folder, or an empty existing one.
-    pub path: FilePath,
-    /// The library's display name, stored in its manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FilePath")]
+    pub path: Option<FilePath>,
+    /// Instead of `path`: the person's own library (library.sources).
+    #[serde(default)]
+    pub personal: bool,
+    /// Its display name.
     pub name: String,
-    /// The library id; drawn at random when omitted. A recorded session
-    /// passes the one it recorded, so its replay reproduces the folder.
+    /// Drawn at random when omitted.
     #[serde(default)]
     pub library: Option<LibraryId>,
 }
@@ -931,7 +935,7 @@ impl Request {
             entry!(
                 SourceCreate,
                 "Create an empty library folder and add it as a writable source.",
-                "Create an empty library folder and add it as a writable source. Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
+                "Create an empty library folder and add it as a writable source, at path, or with personal the person's own library where the host keeps it (library.sources' personal; added back if a library is there). Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
             ),
             entry!(
                 SourceRemove,
@@ -1475,6 +1479,15 @@ impl Session {
     pub fn sources(&self) -> &sources::Sources {
         &self.sources
     }
+    /// The library sources, to take what a change in a mirror made
+    /// ([`sources::Sources::take_changed`]).
+    pub fn sources_mut(&mut self) -> &mut sources::Sources {
+        &mut self.sources
+    }
+    /// Replace the library sources: a host's mirror of the person's.
+    pub fn set_sources(&mut self, sources: sources::Sources) {
+        self.sources = sources;
+    }
     pub fn engine(&self) -> &Engine {
         &self.engine
     }
@@ -1558,7 +1571,7 @@ impl Session {
         }
         if hosting.busy {
             return refuse(
-                "The window is opening, saving or asking about a file; try again once it is done.",
+                "The window is asking about a file, or opening or saving one: answer the question open in the window, then ask again.",
             );
         }
         if replaces && hosting.kept.is_none_or(|kept| !self.engine.still_at(kept)) {
@@ -1577,7 +1590,8 @@ impl Session {
     }
 
     /// Whether the open project is the one this session started, changed
-    /// in nothing but its library (and the ids its publishes took) since.
+    /// in nothing but its library, its drafts and the ids they took since:
+    /// what a run's own parts make, which a build into it keeps.
     fn started_untouched(&self) -> bool {
         let Some(started) = &self.started else {
             return false;
@@ -1586,7 +1600,7 @@ impl Session {
         let mut project = (*now.project).clone();
         project.library = started.project.library.clone();
         project.next_id = started.project.next_id;
-        project == *started.project && now.drafts == started.drafts
+        project == *started.project
     }
 
     fn host_changed(&mut self, change: FileChange) {
@@ -1949,12 +1963,21 @@ impl Session {
                 return Ok(json!({"added": added, "sources": self.sources.list()}));
             }
             Request::SourceCreate(params) => {
-                let created = match params.library {
-                    Some(library) => {
+                let created = match (&params.path, params.personal, params.library) {
+                    (None, true, None) => self.sources.personal_library(&params.name)?,
+                    (Some(path), false, Some(library)) => {
                         self.sources
-                            .create_as(Path::new(&params.path), &params.name, library)?
+                            .create_as(Path::new(path), &params.name, library)?
                     }
-                    None => self.sources.create(Path::new(&params.path), &params.name)?,
+                    (Some(path), false, None) => {
+                        self.sources.create(Path::new(path), &params.name)?
+                    }
+                    _ => {
+                        return Err(sparksmith_core::Error::Invalid(
+                            "give a path, or personal: true without a path or library id".into(),
+                        )
+                        .into());
+                    }
                 };
                 return Ok(json!({"created": created, "sources": self.sources.list()}));
             }
@@ -2333,7 +2356,14 @@ impl Session {
     }
 
     fn list_sources(&self) -> Result<Value> {
-        Ok(json!({"sources": self.sources.list()}))
+        let mut reply = json!({"sources": self.sources.list()});
+        // `personal`: where the person's own library would be created when
+        // they have no folder that takes writes; left out where the host
+        // keeps none, so the reply grows no field.
+        if let Some(personal) = self.sources.personal() {
+            reply["personal"] = json!(personal.display().to_string());
+        }
+        Ok(reply)
     }
 
     /// `library.publish_to_folder`: the three promote steps. The revision is
@@ -2376,6 +2406,7 @@ impl Session {
         });
         let mut reply = self.apply(params.expected_revision, operation)?;
         self.sources.rescan();
+        self.sources.wrote();
         reply["written"] = json!({
             "records": written.written,
             "unchanged": written.unchanged,
@@ -2504,7 +2535,8 @@ pub fn publish_library(session: &mut Session, path: &str, name: &str) -> Result<
         }))
         .collect();
     let created = session.execute(Request::SourceCreate(SourceCreateParams {
-        path: path.into(),
+        path: Some(path.into()),
+        personal: false,
         name: name.into(),
         library: None,
     }))?;

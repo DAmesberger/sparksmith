@@ -555,6 +555,13 @@ pub struct State {
     pub folder: [String; 2],
     #[serde(default)]
     pub folder_preview: String,
+    /// Where the person's own library is created when they have no folder
+    /// that takes writes, and whether this run is creating it (their yes
+    /// on the card covers the publish there too).
+    #[serde(default)]
+    pub personal: String,
+    #[serde(default)]
+    pub creating: bool,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -1996,6 +2003,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 published_part: [0, 0],
                 folder: Default::default(),
                 folder_preview: String::new(),
+                personal: String::new(),
+                creating: false,
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies

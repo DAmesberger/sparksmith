@@ -709,8 +709,10 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
     assert!(why.contains("unsaved changes"), "{why}");
     assert_eq!(engine.project().name, "The person's", "the edit is kept");
 
-    // Started by this session, its library the only change: filled, and
-    // what the library gained is in the built project.
+    // Started by this session, its library and drafts the only change
+    // (what a run's parts make, one left a draft): filled, not replaced.
+    // The published part and the draft stay, the draft by its own id, and
+    // what the import adds takes ids of the project's own allocator.
     let saved = host(Some(engine.revision()));
     let (_, changes) = session.lend_file(&mut engine, &saved, new);
     let Some(crate::session::FileChange::New { revision }) = changes.last().cloned() else {
@@ -723,14 +725,32 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
             "params": {}, "expected_revision": s.engine().revision()}}),
         );
         assert_eq!(made["ok"], true, "{made}");
-        let published = s.engine().project().library.components.last().cloned();
+        let published = s
+            .engine()
+            .project()
+            .library
+            .components
+            .last()
+            .cloned()
+            .ok_or("a published part")?;
+        let operation = serde_json::to_value(sparksmith_core::Operation::Library(
+            sparksmith_core::LibraryCommand::DraftFrom {
+                revision: sparksmith_core::DefinitionRef {
+                    kind: sparksmith_core::DefinitionKind::Component,
+                    id: published.id,
+                    revision: published.revision,
+                },
+            },
+        ))?;
+        let drafted = s.dispatch(serde_json::json!({"command": "project.apply", "params": {
+            "expected_revision": s.engine().revision(), "operation": operation}}));
+        assert_eq!(drafted["ok"], true, "{drafted}");
+        let drafts: Vec<_> = s.engine().drafts().items.iter().map(|d| d.id).collect();
+        assert!(!drafts.is_empty(), "a draft was made");
         let reply = read(s, "board")?;
-        Fallible::Ok((
-            published.ok_or("a published part")?,
-            build(s, &handle(&reply)?, Vec::new())?,
-        ))
+        Fallible::Ok((published, drafts, build(s, &handle(&reply)?, Vec::new())?))
     });
-    let (published, built) = built?;
+    let (published, drafts, built) = built?;
     assert!(built["revision"].is_u64(), "{built}");
     let project = engine.project();
     assert!(project.instance_by_designator("U1").is_some());
@@ -738,6 +758,16 @@ fn a_build_fills_only_the_project_this_session_started() -> Fallible {
     assert!(
         project.library.component(kept).is_some(),
         "the part published before the build is in the built project"
+    );
+    let kept: Vec<_> = engine.drafts().items.iter().map(|d| d.id).collect();
+    assert_eq!(kept, drafts, "the draft is kept, by its own id");
+    // Ids the import gave are the project's own: none is a draft's.
+    assert!(
+        project
+            .instances
+            .iter()
+            .all(|i| !drafts.iter().any(|d| d.0 == i.id)),
+        "no placed part took a draft's id"
     );
     Ok(())
 }

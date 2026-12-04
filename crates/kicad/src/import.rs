@@ -149,6 +149,20 @@ pub fn import(bytes: &[u8], setup: &Setup<'_>) -> Result<Imported, ImportError> 
 pub fn import_with_models(
     bytes: &[u8],
     setup: &Setup<'_>,
+    models: Option<&mut dyn crate::models::Provider>,
+) -> Result<Imported, ImportError> {
+    import_into(Engine::new(setup.board), bytes, setup, models)
+}
+
+/// [`import_with_models`] into `engine`, a new project already begun (a
+/// run's, holding the parts and drafts its own steps made) instead of a
+/// fresh one: what the file holds is added to it, and what it holds stays.
+/// Every object the import makes takes its id from the project's own
+/// allocator, so none can collide with one already there.
+pub fn import_into(
+    engine: Engine,
+    bytes: &[u8],
+    setup: &Setup<'_>,
     mut models: Option<&mut dyn crate::models::Provider>,
 ) -> Result<Imported, ImportError> {
     let mut report = Report::default();
@@ -177,7 +191,7 @@ pub fn import_with_models(
     report.counts.footprints = board.footprints.len();
     report.counts.footprints_back = board.footprints.iter().filter(|f| f.back).count();
     report.add_n(Case::BoardObjects, board.other.values().sum());
-    let mut engine = Engine::new(setup.board);
+    let mut engine = engine;
     // The host's context, current on the importing thread, is the
     // imported project's.
     if let Ok(context) = sparksmith_core::library::standards::Context::current() {
