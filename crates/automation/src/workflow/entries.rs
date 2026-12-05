@@ -70,6 +70,10 @@ pub struct InputSummary {
     #[serde(rename = "type")]
     pub ty: InputType,
     pub title: String,
+    /// What the input holds, as the workflow says (a part's name: its
+    /// maker and its complete part number).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub help: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
 }
@@ -82,7 +86,8 @@ pub struct InputSummary {
 pub struct OfferParams {
     /// The workflow's id.
     pub workflow: String,
-    /// Inputs already known, by name; each is checked against its input.
+    /// Inputs already known, by name, in the person's words; each is
+    /// checked against its input.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub inputs: Map<String, Value>,
     /// One sentence on why it fits, shown on the card.

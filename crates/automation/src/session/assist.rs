@@ -1424,6 +1424,7 @@ fn summarise(listed: &Listed) -> WorkflowSummary {
                         name: name.clone(),
                         ty: input.ty,
                         title: input.title.clone(),
+                        help: input.help.clone(),
                         optional: input.optional,
                     })
                     .collect(),

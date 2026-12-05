@@ -834,6 +834,25 @@ fn the_host_lists_its_workflows_through_assist_workflows() -> Fallible {
     assert_eq!(first["id"], "datasheet-to-component");
     assert_eq!(first["source"], "shipped");
     assert!(first.get("why_not").is_none(), "{first}");
+    // Each input with its help: part design's part name is the maker and
+    // the complete part number, so a model fills it with both.
+    let part = listed["result"]["workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| w["id"] == "part-design")
+        .and_then(|w| w["inputs"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|i| i["name"] == "part")
+        .cloned()
+        .ok_or("part design's part input")?;
+    assert!(
+        part["help"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("The manufacturer and the complete part number")),
+        "{part}"
+    );
     Ok(())
 }
 
