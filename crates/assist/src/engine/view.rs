@@ -6,9 +6,20 @@ use sparksmith_generator_abi::codec;
 
 /// `value` with every number that is not an integer as text in its
 /// shortest decimal form (`1.68`), so no float reaches a module. A float
-/// that is a whole number in range becomes that integer.
+/// that is a whole number in range becomes that integer. Every text (and
+/// key) is in Unicode NFC, which the wire carries only: a datasheet page
+/// printing an ohm sign (U+2126) reads as the Greek capital omega.
 pub fn canonical(value: &Value) -> Value {
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+    let nfc = |text: &str| -> String {
+        if is_nfc(text) {
+            text.to_owned()
+        } else {
+            text.nfc().collect()
+        }
+    };
     match value {
+        Value::String(text) => Value::String(nfc(text)),
         Value::Number(n) if n.is_i64() || n.is_u64() => value.clone(),
         Value::Number(n) => match n.as_f64() {
             // Whole and exactly representable: the integer it is.
@@ -27,7 +38,7 @@ pub fn canonical(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(key, value)| (key.clone(), canonical(value)))
+                .map(|(key, value)| (nfc(key), canonical(value)))
                 .collect(),
         ),
         other => other.clone(),
@@ -187,6 +198,20 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The live ESP32-S31 run failed reading its marking page: page 66
+    /// prints an ohm sign (U+2126), and the view of the page's text could
+    /// not be written ("a text value is not in Unicode normal form C"), so
+    /// the run ended failed. Every view is NFC: the omega it stands for.
+    #[test]
+    fn a_view_of_text_not_in_nfc_is_given_in_nfc() -> Result<(), String> {
+        let page = json!({"text": "\u{2022} 50 \u{2126} impedance", "\u{2126}": 1});
+        let (seen, cut) = view(&page, &["/text".into(), "/\u{2126}".into()], 4096)?;
+        assert!(!cut);
+        assert!(seen.contains("50 \u{03A9} impedance"), "{seen}");
+        assert!(!seen.contains('\u{2126}'), "{seen}");
+        Ok(())
+    }
 
     /// A view is held to the bound as an event carries it, a string with
     /// its quotes escaped: JSON text full of quotes takes more than its own
