@@ -829,6 +829,24 @@ impl FileUi {
         let (since, path) = &self.access;
         Some(activity_text(work, path, self.now - since))
     }
+    /// Where a quit stands ([`crate::system_quit`]): the window closes,
+    /// the quit goes on (its question, the save it led to, or the recovery
+    /// copy's removal), or none goes on.
+    pub fn quitting(&self) -> crate::system_quit::Quitting {
+        use crate::system_quit::Quitting;
+        if self.closed {
+            return Quitting::Closed;
+        }
+        let flight = self.controller.flight.as_ref().is_some_and(|f| {
+            f.kind == Kind::Close || matches!(f.continuation, Some(Transition::Close))
+        });
+        if self.close_pending || flight || matches!(self.controller.prompt, Some(Transition::Close))
+        {
+            Quitting::Asking
+        } else {
+            Quitting::No
+        }
+    }
     pub fn prompting(&self) -> bool {
         self.controller.prompt.is_some() || self.not_saved.is_some() || !self.recoveries.is_empty()
     }
@@ -933,10 +951,11 @@ impl FileUi {
         self.clear_recovery(false);
     }
 
-    /// The app is ending without a Save or Don't Save answer (Dock › Quit,
-    /// a logout): write unsaved work to this session's recovery snapshot,
-    /// so the next launch offers it. It is written here and not on the file
-    /// worker, so no save or open holds it up, and waited for until
+    /// The app is ending without a Save or Don't Save answer (a signal, or a
+    /// system quit that did not ask): write unsaved work to this session's
+    /// recovery snapshot, so the next launch offers it. It is written here
+    /// and not on the file worker, so no save or open holds it up, and
+    /// waited for until
     /// it is there, however long that takes.
     /// `say` is told what it waits for. Whether there was work to keep.
     pub fn keep_for_recovery(&mut self, say: &mut dyn FnMut(&str)) -> Outcome<bool> {

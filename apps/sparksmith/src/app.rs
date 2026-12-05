@@ -155,6 +155,9 @@ pub struct App {
     /// cancelling its review undoes that import (see `review_closed`).
     pending_import: Option<PendingImport>,
     closing: bool,
+    /// A system quit (macOS Dock › Quit, a logout) waiting for the
+    /// person's answer to the unsaved-work question.
+    system_quit: crate::system_quit::Pending,
     /// Input time of the current frame, for status messages.
     now: f64,
     /// Time from opening the PCB 3D view to its first frame.
@@ -246,6 +249,8 @@ impl App {
         }
         // Files opened from Finder wake the UI (src/open_documents.rs).
         crate::open_documents::set_ui(&cc.egui_ctx);
+        // A system quit wakes the UI too (src/system_quit.rs).
+        crate::system_quit::set_ui(&cc.egui_ctx);
         let sources = LibrarySources::from_env(&cc.egui_ctx);
         // The user's keymap over the defaults; what cannot apply is
         // reported and kept.
@@ -416,6 +421,7 @@ impl App {
             parts_height: chrome::PARTS_HEIGHT,
             pending_import: None,
             closing: false,
+            system_quit: Default::default(),
             now: 0.0,
             open_timing: open_timing::OpenTiming::default(),
             window_seen: None,
@@ -1539,6 +1545,7 @@ impl App {
             parts_band: _,
             parts_height: _,
             closing: _,
+            system_quit: _,
             now: _,
             open_timing: _,
             window_seen: _,
@@ -1641,6 +1648,7 @@ impl App {
                 }
                 Effect::Close => {
                     self.closing = true;
+                    crate::system_quit::closing();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -1649,6 +1657,20 @@ impl App {
             self.say(level, status);
         }
         self.opened_documents();
+        self.system_quit();
+    }
+
+    /// A quit the system asks for (macOS Dock › Quit, a logout or a
+    /// shutdown) takes the app's own quit, as ⌘Q does: the unsaved-work
+    /// question, then the system is told whether the app ends
+    /// ([`crate::system_quit`]).
+    fn system_quit(&mut self) {
+        if crate::system_quit::take_request() && self.system_quit.asked() {
+            self.files.request(file_ui::Action::Close);
+        }
+        if let Some(terminate) = self.system_quit.follow(self.files.quitting()) {
+            crate::system_quit::reply(terminate);
+        }
     }
 
     /// Files opened from Finder or the Dock go through File › Open's path,
@@ -2239,9 +2261,10 @@ impl eframe::App for App {
         self.steps.next(raw, ctx.text_edit_focused());
     }
 
-    /// The app ends without asking only when the system ends it (Dock ›
-    /// Quit on macOS, a logout): unsaved work then goes to this session's
-    /// recovery snapshot, which the next launch offers to restore.
+    /// The app ends without asking only when something other than a quit
+    /// ends it (a signal, a system quit on a platform that does not ask, a
+    /// quit macOS forces): unsaved work then goes to this session's recovery
+    /// snapshot, which the next launch offers to restore.
     /// It is waited for until it is written; a signal ends the app at once,
     /// this wait included.
     fn on_exit(&mut self) {
@@ -2424,7 +2447,7 @@ mod font_tests {
         let ctx = egui::Context::default();
         fonts::setup_bundled_fonts(&ctx);
         let frame = |ctx: &egui::Context| {
-            crate::test_frame::run(&ctx, Default::default(), |_| {});
+            crate::test_frame::run(ctx, Default::default(), |_| {});
         };
         frame(&ctx);
         let draws = |ctx: &egui::Context, font: &egui::FontId| {

@@ -1,0 +1,13 @@
+#!/bin/sh
+# The C compiler for the Apple target in `nix develop .#macos` (a type check of the macOS code
+# on Linux): zig cc, which carries its own macOS headers, so build scripts' C compiles without an
+# Apple SDK. cc-rs passes clang's target spelling (--target=arm64-apple-macosx), which zig does
+# not take; zig's own name for the target is given instead.
+for arg; do
+  shift
+  case "$arg" in
+    --target=*) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target aarch64-macos "$@"
