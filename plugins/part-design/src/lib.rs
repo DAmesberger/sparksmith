@@ -757,6 +757,26 @@ pub struct State {
     pub personal: String,
     #[serde(default)]
     pub creating: bool,
+    /// The library folders the folder card offers (library id and name):
+    /// the person's own library first when it exists, then every other
+    /// ready folder that takes writes.
+    #[serde(default)]
+    pub folders: Vec<[String; 2]>,
+    /// The folder card's answer, recorded once the write says what it did.
+    #[serde(default)]
+    pub folder_choice: String,
+    /// The part was found published in this project already: the run
+    /// makes nothing and offers it to a library folder.
+    #[serde(default)]
+    pub reused: bool,
+    /// The made part's drafts found already, which the person was asked
+    /// about (`part/drafts`).
+    #[serde(default)]
+    pub drafts_kept: Vec<u64>,
+    /// The drafts this run's closure added beside them, dropped again if
+    /// the person stops.
+    #[serde(default)]
+    pub drafts_created: Vec<u64>,
     /// The pin-rule stage's own state.
     #[serde(default)]
     pub rules: rules::Rules,
@@ -986,6 +1006,18 @@ fn request_for(state: &State, entry: &Open) -> Request {
             "library.search",
             text_map(&[("query", part_number(&state.part).to_string())]),
             &["/result/results/*/entry/mpn"],
+        ),
+        // The part found, as a Part published in this project: what a
+        // library folder can be given. Every hit is a project Part, so each
+        // has its number, lineage and revision.
+        "lookup-here" => call(
+            "library.search",
+            text_map(&[("query", format!("{} src:project kind:part", state.mpn))]),
+            &[
+                "/result/results/*/entry/mpn",
+                "/result/results/*/entry/lineage",
+                "/result/results/*/entry/revision",
+            ],
         ),
         "outline" => {
             let title = state
@@ -1236,7 +1268,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
             rules::request(state, what, entry.id, entry.sheet)
                 .unwrap_or(Request::Close { id: entry.id })
         }
-        what if what.starts_with("pin") => {
+        what if what.starts_with("pin") || what.starts_with("drafts-") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
         "values-edit" => values::item(state, entry.id),
@@ -2284,6 +2316,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 folder_preview: String::new(),
                 personal: String::new(),
                 creating: false,
+                folders: Vec::new(),
+                folder_choice: String::new(),
+                reused: false,
+                drafts_kept: Vec::new(),
+                drafts_created: Vec::new(),
                 rules: rules::Rules::new(
                     attempts(rules::KIND_RULE),
                     policies
@@ -2366,6 +2403,50 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 (what, refusal) if what.starts_with("dev-") => {
                     devmodes::replied(&mut state, what, handle, &view, refusal)
                 }
+                ("lookup-here", refusal) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Here {
+                        #[serde(rename = "/result/results/*/entry/mpn", default)]
+                        mpns: Vec<String>,
+                        #[serde(rename = "/result/results/*/entry/lineage", default)]
+                        lineages: Vec<u64>,
+                        #[serde(rename = "/result/results/*/entry/revision", default)]
+                        revisions: Vec<u64>,
+                    }
+                    let here: Here = match refusal {
+                        None => crate::decoded(&view, "the engine's reply")?,
+                        Some(_) => Here::default(),
+                    };
+                    // Published Parts only (a draft has no revision): the
+                    // three lists are one row each, else none is trusted.
+                    let aligned = here.mpns.len() == here.lineages.len()
+                        && here.mpns.len() == here.revisions.len();
+                    let row = here
+                        .mpns
+                        .iter()
+                        .zip(&here.lineages)
+                        .zip(&here.revisions)
+                        .find(|((mpn, _), _)| **mpn == state.mpn)
+                        .filter(|_| aligned)
+                        .map(|((_, lineage), revision)| [*lineage, *revision]);
+                    match row {
+                        Some(part) => {
+                            state.reused = true;
+                            state.published_part = part;
+                            ask(&mut state, "pub-sources", Phase::Publish)
+                        }
+                        // In a library folder, or not published here: as
+                        // found, nothing to give a folder from this project.
+                        None => {
+                            let mpn = state.mpn.clone();
+                            let summary =
+                                format!("{mpn} is already in your library. Nothing was made.");
+                            let result = text_map(&[("mpn", mpn), ("path", "reused".into())]);
+                            end(&mut state, Phase::Done, Outcome::Made, summary, result)
+                        }
+                    }
+                }
                 ("lookup", refusal) => {
                     // A library that cannot be searched holds no such part.
                     #[derive(Default, Deserialize)]
@@ -2398,19 +2479,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 ),
                                 Status::Settled,
                             );
-                            let summary =
-                                format!("{mpn} is already in your library. Nothing was made.");
-                            let result = text_map(&[("mpn", mpn), ("path", "reused".into())]);
+                            // Nothing is made. Whether this project has it
+                            // published decides what is offered next.
+                            state.mpn = mpn;
                             let mut requests = vec![Request::Record {
                                 decisions: vec![found],
                             }];
-                            requests.extend(end(
-                                &mut state,
-                                Phase::Done,
-                                Outcome::Made,
-                                summary,
-                                result,
-                            ));
+                            requests.extend(ask(&mut state, "lookup-here", Phase::Lookup));
                             requests
                         }
                         None => {
@@ -2526,19 +2601,70 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     }
                     ask(&mut state, "pins", Phase::Pins)
                 }
+                // Dropped and drafted again as one step: on from the new
+                // component draft.
+                ("drafts-discard", None) => {
+                    #[derive(Default, Deserialize)]
+                    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                    struct Redrafted {
+                        #[serde(rename = "/outcomes/*/ids", default)]
+                        ids: Vec<Vec<u64>>,
+                    }
+                    let redrafted: Redrafted = crate::decoded(&view, "the engine's reply")?;
+                    state.component_draft = redrafted
+                        .ids
+                        .last()
+                        .and_then(|ids| ids.first().copied())
+                        .unwrap_or(state.root_id);
+                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                }
+                (what @ ("drafts-discard" | "drafts-undo"), Some(refusal)) => {
+                    let why = pins::cut(format!(
+                        "the made part could not be drafted ({what}): {}",
+                        refusal.message
+                    ));
+                    let mut requests = vec![Request::Record {
+                        decisions: vec![pins::pins_decision(&state, false, &why)],
+                    }];
+                    requests.extend(pins::finish(&mut state, "unread", &why));
+                    requests
+                }
                 // The made part drafted: the pins are previewed onto its
-                // component draft. Nothing new drafted means its lineages
-                // have drafts already, under the same ids.
+                // component draft. Drafts it had already (an earlier run's, or
+                // the person's edits) are never gone on with silently: the
+                // person chooses first.
                 ("pin-draft", None) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Drafted {
                         #[serde(rename = "/outcome/ids", default)]
                         ids: Vec<u64>,
+                        #[serde(rename = "/outcome/kept", default)]
+                        kept: Vec<u64>,
                     }
                     let drafted: Drafted = crate::decoded(&view, "the engine's reply")?;
                     state.component_draft = drafted.ids.first().copied().unwrap_or(state.root_id);
-                    ask(&mut state, "pin-preview", Phase::PinPreview)
+                    if drafted.kept.is_empty() {
+                        ask(&mut state, "pin-preview", Phase::PinPreview)
+                    } else {
+                        state.drafts_kept = drafted.kept;
+                        state.drafts_created = drafted.ids;
+                        state.asking = Some(pins::drafts_decision(&state));
+                        ask(&mut state, "drafts-ask", Phase::PinPreview)
+                    }
+                }
+                // Stopped: what this run drafted is dropped again; the run
+                // ends with the drafts as they were.
+                ("drafts-undo", None) => {
+                    let summary = format!("Stopped: {} has drafts, kept as they are.", state.part);
+                    let result = result(&state, "", "", "");
+                    end(
+                        &mut state,
+                        Phase::Cancelled,
+                        Outcome::Cancelled,
+                        summary,
+                        result,
+                    )
                 }
                 ("pin-draft", Some(refusal)) => {
                     let why = pins::cut(format!(
@@ -3722,6 +3848,56 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             }
             if entry.what == "pub-maker-name" {
                 let requests = publish::named(&mut state, &action, &values);
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "drafts-ask" {
+                #[derive(Default, Deserialize)]
+                #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+                struct Chosen {
+                    #[serde(default)]
+                    value: String,
+                }
+                let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
+                let mut decided = pins::drafts_decision(&state);
+                decided.answer = Some(answer(
+                    &chosen.value,
+                    "person",
+                    "Chosen by the person.".into(),
+                    Vec::new(),
+                    Confidence::High,
+                ));
+                decided.status = Status::Settled;
+                state.asking = None;
+                let mut requests = vec![Request::Record {
+                    decisions: vec![decided],
+                }];
+                match chosen.value.as_str() {
+                    pins::DRAFTS_DISCARD => {
+                        requests.extend(ask(&mut state, "drafts-discard", Phase::PinPreview));
+                    }
+                    // On with the drafts as drafted: the pins next.
+                    pins::DRAFTS_CONTINUE => {
+                        requests.extend(ask(&mut state, "pin-preview", Phase::PinPreview));
+                    }
+                    // Stop: what this run drafted beside theirs is dropped
+                    // again, then the run ends.
+                    _ if !state.drafts_created.is_empty() => {
+                        requests.extend(ask(&mut state, "drafts-undo", Phase::PinPreview));
+                    }
+                    _ => {
+                        let summary =
+                            format!("Stopped: {} has drafts, kept as they are.", state.part);
+                        let result = result(&state, "", "", "");
+                        requests.extend(end(
+                            &mut state,
+                            Phase::Cancelled,
+                            Outcome::Cancelled,
+                            summary,
+                            result,
+                        ));
+                    }
+                }
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }

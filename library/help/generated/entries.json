@@ -3073,6 +3073,20 @@
     }
   },
   {
+    "id": "entry/library.source.personal",
+    "title": "Make your own library",
+    "summary": "Make the person's own library, My library, and add it as a writable source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "92c2e30151865925",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.source.remove",
     "title": "Remove a library folder",
     "summary": "Remove a library source from the settings; the folder stays untouched.",

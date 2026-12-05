@@ -586,7 +586,7 @@ pub fn draft_closure(engine: &mut Engine, component: ComponentRef) -> Result<usi
         engine.revision(),
         Operation::Library(LibraryCommand::DraftClosure { component }),
     )? {
-        sparksmith_core::Outcome::DraftsCreated { ids } => Ok(ids.len()),
+        sparksmith_core::Outcome::DraftsCreated { ids, .. } => Ok(ids.len()),
         _ => Err(Error::Invalid(
             "library.draft_closure returned an unexpected outcome".into(),
         )),

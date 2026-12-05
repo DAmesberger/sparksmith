@@ -1006,7 +1006,10 @@ fn draft_part_id(
     Ok(id)
 }
 
-fn draft_closure(document: &mut Document, component: ComponentRef) -> Result<Vec<DefinitionId>> {
+fn draft_closure(
+    document: &mut Document,
+    component: ComponentRef,
+) -> Result<(Vec<DefinitionId>, Vec<DefinitionId>)> {
     let library = &document.project.library;
     let body = &library
         .component(component)
@@ -1031,8 +1034,10 @@ fn draft_closure(document: &mut Document, component: ComponentRef) -> Result<Vec
         }
     }
     let mut drafted = Vec::new();
+    let mut kept = Vec::new();
     for revision in wanted.iter().copied() {
         if document.drafts.get(revision.id).is_some() {
+            kept.push(revision.id);
             continue;
         }
         let (meta, mut definition) = document
@@ -1056,7 +1061,7 @@ fn draft_closure(document: &mut Document, component: ComponentRef) -> Result<Vec
         drafted.push(revision.id);
     }
     pin_pending(document, &wanted);
-    Ok(drafted)
+    Ok((drafted, kept))
 }
 
 /// The working set's drafts naming each other's pending revisions: a
@@ -1156,8 +1161,8 @@ pub(crate) fn apply_library(
             Ok(Outcome::DraftCreated { id: revision.id })
         }
         LibraryCommand::DraftClosure { component } => {
-            let ids = draft_closure(document, component)?;
-            Ok(Outcome::DraftsCreated { ids })
+            let (ids, kept) = draft_closure(document, component)?;
+            Ok(Outcome::DraftsCreated { ids, kept })
         }
         LibraryCommand::DraftPart {
             component,
@@ -1182,7 +1187,7 @@ pub(crate) fn apply_library(
                     ));
                 }
             };
-            let drafted = draft_closure(document, component)?;
+            let (drafted, _) = draft_closure(document, component)?;
             Ok(Outcome::Copied {
                 component,
                 import: report,
