@@ -314,6 +314,9 @@ fn run_as(
         &mut person,
         &AtomicBool::new(false),
     )?;
+    if keep.path().join(crate::engine::RUN_FILE).exists() {
+        crate::tests::well_under_the_run_limits(keep.path())?;
+    }
     // The package's requests, and apart from them the pin defaults', the
     // pin table's and the marking's.
     let (modes_sent, rest): (Vec<String>, Vec<String>) = backend

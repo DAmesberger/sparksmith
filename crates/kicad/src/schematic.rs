@@ -34,6 +34,8 @@ pub const MAX_WIRES: usize = 50_000;
 pub enum SchematicError {
     Syntax(sexpr::ParseError),
     NotASchematic,
+    /// A schematic file version outside [`VERSIONS`].
+    Version(u32),
     /// A sheet file the hierarchy names is missing.
     Missing,
     Limit(&'static str),
@@ -45,6 +47,12 @@ impl std::fmt::Display for SchematicError {
         match self {
             Self::Syntax(e) => write!(f, "kicad.schematic_syntax: {e}"),
             Self::NotASchematic => write!(f, "kicad.not_a_schematic"),
+            Self::Version(v) => write!(
+                f,
+                "kicad.schematic_version: schematic file version {v} is not supported (accepted {}–{})",
+                VERSIONS.start(),
+                VERSIONS.end()
+            ),
             Self::Missing => write!(f, "kicad.schematic_missing: a sheet file is missing"),
             Self::Limit(what) => write!(f, "kicad.schematic_limit: {what}"),
             Self::Value(what) => write!(f, "kicad.schematic_value: {what}"),
@@ -55,6 +63,14 @@ impl std::fmt::Display for SchematicError {
 impl std::error::Error for SchematicError {}
 
 type Result<T> = std::result::Result<T, SchematicError>;
+
+/// Schematic file versions accepted: those of KiCad 7 to KiCad 9, as boards
+/// ([`crate::board::VERSIONS`]). KiCad's public developer documentation
+/// ("Maintaining Export for Older Versions") names no KiCad 9 schematic
+/// version, but names 20250922 as the first schematic format that can store
+/// variants, which KiCad 9 cannot: the range ends just before it. KiCad 6
+/// and older files, and every newer one, are refused naming their version.
+pub const VERSIONS: std::ops::RangeInclusive<u32> = 20221018..=20250921;
 
 /// The schematic files of a project: the root's name and every file's
 /// bytes by its name in the project folder ([`sheet_names`]; [`collect`]
@@ -342,6 +358,14 @@ pub fn read_file(bytes: &[u8]) -> Result<SheetFile> {
     let root = sexpr::parse(bytes).map_err(SchematicError::Syntax)?;
     if root.head() != Some("kicad_sch") {
         return Err(SchematicError::NotASchematic);
+    }
+    let version = root
+        .child("version")
+        .and_then(|v| v.arg(0))
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or(SchematicError::Value("kicad_sch/version"))?;
+    if !VERSIONS.contains(&version) {
+        return Err(SchematicError::Version(version));
     }
     let mut out = SheetFile {
         uuid: root

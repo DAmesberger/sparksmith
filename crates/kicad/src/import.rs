@@ -226,8 +226,10 @@ pub fn import_into(
     // part's symbol.
     let schematic = match setup.schematic.map(crate::schematic::read) {
         Some(Ok(schematic)) => Some(schematic),
-        Some(Err(_)) => {
-            report.add(Case::SchematicUnreadable);
+        // Unread, and why in its words (a version outside the range names
+        // it): the board is drawn without it, its pins labelled.
+        Some(Err(why)) => {
+            report.add_detail(Case::SchematicUnreadable, "", "", &why.to_string());
             None
         }
         None => None,
