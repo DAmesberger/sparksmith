@@ -110,19 +110,20 @@ impl Blobs {
 
 /// The run's decisions, in the order they were first recorded. A decision
 /// recorded again replaces the one of its id, in place, with one
-/// exception: a settled decision is never recorded open again by the run
-/// (a later chunk, another attempt), only by the person reopening it
-/// ([`Ledger::record`]).
+/// exception: a settled decision is replaced only by another settled one
+/// or by the person's answer, never by a weaker reading of the run (a
+/// later chunk, another attempt) ([`Ledger::record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     decisions: Vec<Decision>,
 }
 
 impl Ledger {
-    /// Record `decisions`, each replacing the one of its id. An open
-    /// decision does not replace a settled one unless the person reopens
-    /// it (it carries an answer of theirs): what a run settled stays
-    /// settled whatever a later part of the run records.
+    /// Record `decisions`, each replacing the one of its id. Nothing below
+    /// settled (open, unverified, waiting) replaces a settled decision;
+    /// only another settled one or the person's answer (reopening it, or
+    /// answering it anew) does: what a run settled stays settled whatever
+    /// a later part of the run records.
     pub fn record(&mut self, decisions: &[Decision]) {
         for decision in decisions {
             match self.decisions.iter_mut().find(|d| d.id == decision.id) {
@@ -147,11 +148,11 @@ impl Ledger {
     }
 }
 
-/// Whether `new` may take the place of `held`: not when it would record a
-/// settled decision open again, unless the person reopens it.
+/// Whether `new` may take the place of `held`: a settled decision only
+/// gives way to another settled one or to the person's answer.
 fn replaces(held: &Decision, new: &Decision) -> bool {
-    let reopened = new.answer.as_ref().is_some_and(|a| a.by == "person");
-    !(held.status == Status::Settled && new.status == Status::Open && !reopened)
+    let by_person = new.answer.as_ref().is_some_and(|a| a.by == "person");
+    held.status != Status::Settled || new.status == Status::Settled || by_person
 }
 
 #[cfg(test)]
@@ -198,7 +199,7 @@ mod tests {
     }
 
     #[test]
-    fn a_settled_decision_is_not_recorded_open_again_unless_the_person_reopens_it() {
+    fn a_settled_decision_gives_way_only_to_a_settled_one_or_the_person() {
         let mut ledger = Ledger::default();
         ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Settled)]);
         // A later chunk of the run records it open: kept settled.
@@ -207,11 +208,25 @@ mod tests {
             ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
             Some(Status::Settled)
         );
-        // Anything but open still replaces it.
-        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Unverified)]);
+        // Nor unverified, nor waiting for the person: a weaker reading of
+        // the run never demotes it.
+        for weaker in [Status::Unverified, Status::Person] {
+            ledger.record(&[decision("pin/IO60/mode/spi_boot", weaker)]);
+            assert_eq!(
+                ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
+                Some(Status::Settled),
+                "{weaker:?}"
+            );
+        }
+        // Another settled reading replaces it.
+        let mut again = decision("pin/IO60/mode/spi_boot", Status::Settled);
+        again.question = "Again?".into();
+        ledger.record(&[again]);
         assert_eq!(
-            ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
-            Some(Status::Unverified)
+            ledger
+                .get("pin/IO60/mode/spi_boot")
+                .map(|d| d.question.as_str()),
+            Some("Again?")
         );
         // The person reopens a settled one: their answer, open.
         ledger.record(&[decision("pins/table", Status::Settled)]);
