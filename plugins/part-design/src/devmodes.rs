@@ -165,6 +165,7 @@ impl Work {
     fn clear_rows(&mut self) {
         self.header_named.clear();
         self.rows.clear();
+        self.ignored.clear();
     }
 }
 
@@ -219,6 +220,10 @@ pub struct Work {
     /// or given up ([`crate::rows`]).
     #[serde(default, skip_serializing_if = "crate::rows::Judged::is_empty")]
     pub rows: crate::rows::Judged<Mode>,
+    /// The word to the model about rows it gave outside the chunk, which
+    /// are dropped ([`crate::rows::ignored`]); empty when none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ignored: String,
 }
 
 /// The pins are written and their defaults decided: on to the modes, or
@@ -378,14 +383,20 @@ pub fn modelled(
     // Rows already held or given up are not read again; each other row is
     // judged on its own once its pages are in hand (`dev-cite`).
     let known = state.devices.rows.settled(Mode::id);
-    let read = Read {
-        modes: read
-            .modes
-            .into_iter()
-            .filter(|mode| !known.contains(&mode.id()))
-            .collect(),
-    };
     let (from, to) = span(state);
+    // A row of a pin outside the chunk is another chunk's: dropped, with
+    // one word to the model, never judged, sent back or counted.
+    let (modes, outside): (Vec<Mode>, Vec<Mode>) = read
+        .modes
+        .into_iter()
+        .filter(|mode| !known.contains(&mode.id()))
+        .partition(|mode| pin(state, &mode.pin).is_some());
+    let names: Vec<String> = outside
+        .iter()
+        .map(|m| format!("{} in {}", m.pin.trim(), m.mode))
+        .collect();
+    state.devices.ignored = crate::rows::ignored(from, to, &names).unwrap_or_default();
+    let read = Read { modes };
     let held = json(&read.modes).len();
     if held > crate::rules::HELD_BYTES {
         return too_large(state, "holds more than the run can keep at once");
@@ -434,7 +445,11 @@ fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
     state.devices.header_named.extend(by_page);
     if let Some(note) = ledger.note() {
         state.devices.rows = ledger;
-        state.devices.note = crate::pins::cut(note);
+        state.devices.note = crate::pins::cut(
+            format!("{} {note}", state.devices.ignored)
+                .trim()
+                .to_string(),
+        );
         return crate::ask(state, "dev-read", Phase::Devices);
     }
     // None sent back: the rows kept are the chunk's; those given up are

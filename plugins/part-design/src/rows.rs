@@ -156,6 +156,19 @@ impl<T: Clone> Judged<T> {
     }
 }
 
+/// The one word to the model about rows it gave outside the chunk asked
+/// for, rows `from` to `to` of the pin table, named in `names`: they are
+/// another chunk's, so they are dropped, not judged, sent back or counted.
+/// None when there are none.
+pub fn ignored(from: u32, to: u32, names: &[String]) -> Option<String> {
+    (!names.is_empty()).then(|| {
+        format!(
+            "Rows outside rows {from} to {to} are ignored: {}.",
+            names.join("; ")
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -546,6 +546,21 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
     for row in &mut state.modes.rows {
         row.page = printed_page(&pages, &row.printed);
     }
+    // A pin outside the chunk is another chunk's: dropped, with one word
+    // to the model should it be asked again, never a refusal of the rest.
+    let (from, to) = span(state);
+    let (inside, outside): (Vec<Stated>, Vec<Stated>) = core::mem::take(&mut state.modes.rows)
+        .into_iter()
+        .partition(|s| {
+            let row = crate::pins::row_key(s.number.trim());
+            state.modes.pins.iter().any(|p| p.row == row)
+        });
+    state.modes.rows = inside;
+    let names: Vec<String> = outside
+        .iter()
+        .map(|s| format!("pin {}", s.number.trim()))
+        .collect();
+    let ignored = crate::rows::ignored(from, to, &names);
     let read: Vec<Read> = state
         .modes
         .rows
@@ -556,29 +571,16 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
             default: s.default.clone(),
         })
         .collect();
-    let (from, to) = span(state);
-    let elsewhere: Vec<&str> = read
-        .iter()
-        .map(|r| r.number.trim())
-        .filter(|number| {
-            let row = crate::pins::row_key(number);
-            !state.modes.pins.iter().any(|p| p.row == row)
-        })
-        .collect();
-    if !elsewhere.is_empty() {
-        let why = format!(
-            "Give only the pins in rows {from} to {to} of the pin table: pin {} is not one of them.",
-            elsewhere.join(", ")
-        );
-        return again(state, why);
-    }
     match judge(
         page,
         &state.modes.reset,
         &state.pages.pin_pages_words(),
         &read,
     ) {
-        Err(why) => again(state, why),
+        Err(why) => match ignored {
+            Some(ignored) => again(state, format!("{ignored} {why}")),
+            None => again(state, why),
+        },
         Ok(rows) if rows.is_empty() => {
             // These rows state no default: nothing to write.
             state.modes.rows.clear();
@@ -588,8 +590,25 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
             for row in &mut rows {
                 row.page = printed_page(&pages, &row.printed);
             }
+            let unnamed: Vec<String> = rows
+                .iter()
+                .filter(|r| r.by == "model" && r.default.is_empty())
+                .map(|r| format!("pin {} (the table prints {})", r.number, r.printed))
+                .collect();
             state.modes.rows = rows;
-            ask(state, "mode-edit", Phase::Modes)
+            if unnamed.is_empty() {
+                return ask(state, "mode-edit", Phase::Modes);
+            }
+            // A "no default" for words that name no known state at reset:
+            // the person confirms it, with "None: a state at reset" among
+            // the pin's functions. The model is not asked again.
+            give_up(
+                state,
+                &format!(
+                    "The model reads no default for {}, words that name no state at reset it knows.",
+                    unnamed.join(", ")
+                ),
+            )
         }
     }
 }
@@ -716,9 +735,11 @@ fn judge(
             // A state at reset: the pin has no default, whatever was named.
             (String::new(), "rule:reset-state-map")
         } else if default.is_empty() {
-            return Err(format!(
-                "For pin {number} the table prints {printed}: name the function those words select, among the functions you gave the pin."
-            ));
+            // No default, as the model reads it: a typed answer like any
+            // other, never pressed into a function. The words are no state
+            // the reset map knows, so it is the person's to confirm
+            // ([`judged`]).
+            (String::new(), "model")
         } else if same(default, printed) {
             (default.to_string(), "rule:printed-label")
         } else {
@@ -1374,24 +1395,26 @@ mod tests {
     }
 
     #[test]
-    fn words_not_on_the_page_and_unknown_phrases_without_a_function_go_back() {
+    fn words_not_on_the_page_go_back_and_unknown_words_without_a_function_are_no_default() {
         let off = judged("PIN 4 IO4 Hi-Z", &["Hi-Z"], &[read("4", "Tristate", "")]);
         assert!(
             off.as_ref()
                 .is_err_and(|why| why.contains("Not printed on page 1 as given: pin 4's Tristate")),
             "{off:?}"
         );
-        // Words the map does not know name no function the model gave: the
-        // pin is the model's, never a guess from a near match.
-        let open = judged(
+        // Words the map does not know, with no function: the model's "no
+        // default", a typed answer kept as it is (the person confirms it),
+        // never pressed into a function nor guessed from a near match.
+        let none = judged(
             "PIN 4 IO4 Floating-ish",
             &["Hi-Z", "floating"],
             &[read("4", "Floating-ish", "")],
         );
         assert!(
-            open.as_ref()
-                .is_err_and(|why| why.contains("name the function")),
-            "{open:?}"
+            none.as_ref().is_ok_and(|rows| rows.len() == 1
+                && rows[0].default.is_empty()
+                && rows[0].by == "model"),
+            "{none:?}"
         );
         let twice = judged(
             "PIN 4 Hi-Z",
