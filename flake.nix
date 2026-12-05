@@ -35,6 +35,9 @@
       # `cfg(windows)` code.
       windowsTarget = "x86_64-pc-windows-gnu";
 
+      # The Apple target `cargo check` uses on Linux for the macOS-only code.
+      macosTarget = "aarch64-apple-darwin";
+
       # Linux only (adapted from Solidcraft's flake): winit dlopens Wayland/X11, wgpu
       # loads EGL/Vulkan and rfd reaches the desktop portal through libdbus. macOS
       # uses AppKit and Metal and needs none of these.
@@ -123,6 +126,32 @@
             export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
             export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
             echo "sparksmith: $(rustc --version) for ${windowsTarget}; run cargo xtask windows-check"
+          '';
+        };
+        # A type check of the macOS code (`cfg(target_os = "macos")`) on Linux: the same
+        # toolchain with the Apple target. It checks; it links nothing and runs nothing.
+        macos = pkgs.mkShell {
+          name = "sparksmith-macos";
+          packages = [
+            ((pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml).override {
+              targets = [ macosTarget ];
+            })
+            pkgs.git
+            pkgs.sccache
+            # A C compiler for the Apple target with its own macOS headers, for the C that
+            # some dependencies' build scripts compile (no Apple SDK on Linux).
+            pkgs.zig
+          ];
+          CC_aarch64_apple_darwin = "cc-apple";
+          AR_aarch64_apple_darwin = "ar-apple";
+          shellHook = ''
+            export PATH="$PWD/tools/macos-check:$PATH"
+            export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-target/nix-macos}"
+            export RUSTC_WRAPPER="''${RUSTC_WRAPPER-sccache}"
+            export SCCACHE_SERVER_PORT="''${SCCACHE_SERVER_PORT:-4256}"
+            export SCCACHE_DIR="''${SCCACHE_DIR:-$HOME/.cache/sparksmith-sccache}"
+            export SCCACHE_CACHE_SIZE="''${SCCACHE_CACHE_SIZE:-60G}"
+            echo "sparksmith: $(rustc --version) for ${macosTarget}"
           '';
         };
       });

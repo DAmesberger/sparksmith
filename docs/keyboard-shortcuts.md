@@ -37,7 +37,7 @@ While the Route tool is armed, its keys shadow these:
 
 While the schematic's Wire tool is armed, F flips the elbow instead of fitting the view, A switches arc corners instead of rounding a picked wire corner, and Esc ends the wire in progress before it cancels the tool. R, Route's own key, has no meaning inside Route mode and arms Route again. While the Tune tool is armed, F flips the meander's side instead of fitting the view. The Fill tool's Esc drops its outline first. The board shape's F is Fillet.
 
-**Quit** (`app.quit`, ⌘Q) is a registry command like the others, so it can be rebound. It makes the same request as the window's close button: unsaved work asks Save, Don't Save or Cancel first. Close Window (`window.close`, ⌘W) makes the same request, since Sparksmith has one window. egui's built-in quit key, which closed the window without asking, is turned off. Dock › Quit and logout still end the app without a prompt, keeping unsaved work for recovery.
+**Quit** (`app.quit`, ⌘Q) is a registry command like the others, so it can be rebound. It makes the same request as the window's close button: unsaved work asks Save, Don't Save or Cancel first. Close Window (`window.close`, ⌘W) makes the same request, since Sparksmith has one window. egui's built-in quit key, which closed the window without asking, is turned off. On macOS, Dock › Quit, a logout and a shutdown ask the same question ([editor evidence](editor-evidence.md#remaining-release-work); not yet run on a Mac).
 
 ## Menus
 
