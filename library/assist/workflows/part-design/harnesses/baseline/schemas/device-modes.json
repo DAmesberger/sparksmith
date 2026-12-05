@@ -3,7 +3,7 @@
   "fields": {
     "modes": {
       "type": "list",
-      "help": "One object per pin and mode: mode (its name as printed), kind (strapping or debug), pin (its name as the pin table gives it), state (the level or function, exactly as printed), quote (the words that state it, as printed) and page; an empty list when the pages state no mode"
+      "help": "One object per pin and mode: mode (its name as printed), kind (strapping or debug), pin (its name as the pin table gives it), state (the level or function, exactly as printed), quote (one or more passages, each exactly as printed, as a list) and page; an empty list when the pages state no mode"
     }
   }
 }

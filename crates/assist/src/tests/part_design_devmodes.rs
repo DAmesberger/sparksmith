@@ -247,7 +247,8 @@ fn a_mode_row_not_on_its_page_goes_back() -> Fallible {
     ])?;
     assert_eq!(ran.devices_sent.len(), 2, "{}", ran.record);
     assert!(
-        ran.devices_sent[1].contains("IO0 in Download Boot: the quote is not printed on page 4."),
+        ran.devices_sent[1]
+            .contains("IO0 in Download Boot: the quote is not printed on page 4 as given."),
         "{}",
         ran.devices_sent[1]
     );
@@ -375,6 +376,111 @@ fn a_mode_named_by_the_pins_function_or_its_tables_column_is_held() -> Fallible 
             .any(|v| v.by == "pin-in-quote" && !v.ok && v.note.contains("its page does")),
         "{:?}",
         answer.verified
+    );
+    Ok(())
+}
+
+/// A JTAG row as two passages, each printed on page 4 though not side by
+/// side: the heading that names the mode and the sentence that names the
+/// pin and its function.
+fn jtag_passages() -> Value {
+    json!({"mode": "JTAG", "kind": "debug", "pin": "IO0", "state": "TCK",
+           "quote": ["JTAG DEBUG", "IO0 CARRIES TCK IN JTAG MODE"], "page": 4})
+}
+
+/// The ESP32-S31 desktop run joined passages with marks of its own
+/// (" | ", " — ", "..."), and one such row refused its whole chunk, the
+/// good rows with it. Now each row is judged on its own: the good row is
+/// written at once, only the bad one goes back, with why (to give
+/// separate passages), and the answer that gives it as a list of passages
+/// is held. The marks are never parsed.
+#[test]
+fn a_bad_row_goes_back_alone_and_passages_hold_where_a_joined_quote_does_not() -> Fallible {
+    let mut joined = jtag_passages();
+    joined["quote"] = json!("JTAG DEBUG | IO0 CARRIES TCK IN JTAG MODE");
+    let (ran, _) = modes_run(vec![
+        modes("m1", json!([download_low(), joined])),
+        // Only the row sent back, now as passages.
+        modes("m2", json!([jtag_passages()])),
+    ])?;
+    assert_eq!(ran.devices_sent.len(), 2, "{}", ran.record);
+    let again = &ran.devices_sent[1];
+    assert!(
+        again.contains(
+            "IO0 in JTAG: the quote is not printed on page 4 as given. Give the quote as a list of passages"
+        ),
+        "{again}"
+    );
+    assert!(
+        !again.contains("Download Boot:"),
+        "the good row went back: {again}"
+    );
+    for id in ["pin/IO0/mode/download_boot", "pin/IO0/mode/jtag"] {
+        let decision = ran
+            .outcome
+            .ledger
+            .get(id)
+            .ok_or_else(|| format!("no {id}\n{}", ran.record))?;
+        assert_eq!(decision.status, Status::Settled, "{id}\n{}", ran.record);
+    }
+    let jtag = ran
+        .outcome
+        .ledger
+        .get("pin/IO0/mode/jtag")
+        .ok_or("no JTAG decision")?;
+    assert_eq!(
+        jtag.candidates[0].evidence[0].quote,
+        "JTAG DEBUG \u{2026} IO0 CARRIES TCK IN JTAG MODE"
+    );
+    assert_eq!(
+        stage(&ran, "modes")?,
+        (
+            "done".into(),
+            "2 pin state(s) read; 1 tied state(s) added as functions.".into()
+        )
+    );
+    Ok(())
+}
+
+/// Attempts count per row: a row that never holds is left open, with why,
+/// after its own three answers; its good neighbour, held at the first, is
+/// written all the same.
+#[test]
+fn a_row_that_never_holds_is_left_open_alone_after_its_attempts() -> Fallible {
+    let mut joined = jtag_passages();
+    joined["quote"] = json!("JTAG DEBUG \u{2014} IO0 CARRIES TCK IN JTAG MODE");
+    let (ran, _) = modes_run(vec![
+        modes("m1", json!([download_low(), joined.clone()])),
+        modes("m2", json!([joined.clone()])),
+        modes("m3", json!([joined])),
+    ])?;
+    assert_eq!(ran.devices_sent.len(), 3, "{}", ran.record);
+    let boot = ran
+        .outcome
+        .ledger
+        .get("pin/IO0/mode/download_boot")
+        .ok_or_else(|| format!("no boot decision\n{}", ran.record))?;
+    assert_eq!(boot.status, Status::Settled, "{}", ran.record);
+    let jtag = ran
+        .outcome
+        .ledger
+        .get("pin/IO0/mode/jtag")
+        .ok_or_else(|| format!("no JTAG decision\n{}", ran.record))?;
+    assert_eq!(jtag.status, Status::Open, "{}", ran.record);
+    assert!(jtag.answer.is_none());
+    assert!(
+        jtag.question
+            .contains("Not written: IO0 in JTAG: the quote is not printed on page 4"),
+        "{}",
+        jtag.question
+    );
+    let (status, reason) = stage(&ran, "modes")?;
+    assert_eq!(status, "open", "{reason}");
+    assert!(
+        reason.starts_with(
+            "1 pin state(s) read; 1 tied state(s) added as functions; not written: IO0 in JTAG"
+        ),
+        "{reason}"
     );
     Ok(())
 }

@@ -59,8 +59,75 @@ pub struct Mode {
     pub kind: String,
     pub pin: String,
     pub state: String,
-    pub quote: String,
+    pub quote: Passages,
     pub page: u32,
+}
+
+/// The words that state a row: one or more passages, each exactly as its
+/// page prints it (a table's heading and its row are two). Given as one
+/// text, it is one passage.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(transparent)]
+pub struct Passages(pub Vec<String>);
+
+impl<'de> Deserialize<'de> for Passages {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: sparksmith_generator_sdk::step::serde::Deserializer<'de>,
+    {
+        use sparksmith_generator_sdk::step::serde::de::{self, SeqAccess, Visitor};
+        // A visitor of its own, not an untagged enum: that buffers the
+        // value, floats included, and a plugin may hold no floating point.
+        struct OneOrMore;
+        impl<'de> Visitor<'de> for OneOrMore {
+            type Value = Passages;
+            fn expecting(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                f.write_str("a passage, or a list of passages")
+            }
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Passages, E> {
+                Ok(Passages(vec![text.to_string()]))
+            }
+            fn visit_string<E: de::Error>(self, text: String) -> Result<Passages, E> {
+                Ok(Passages(vec![text]))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Passages, A::Error> {
+                let mut list = Vec::new();
+                while let Some(passage) = seq.next_element::<String>()? {
+                    list.push(passage);
+                }
+                Ok(Passages(list))
+            }
+        }
+        deserializer.deserialize_any(OneOrMore)
+    }
+}
+
+impl Passages {
+    /// The passages with words, trimmed.
+    fn each(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|p| p.trim()).filter(|p| !p.is_empty())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.each().next().is_none()
+    }
+
+    /// The passages as one text for a person, set apart by " … ".
+    pub fn text(&self) -> String {
+        self.each().collect::<Vec<_>>().join(" \u{2026} ")
+    }
+
+    /// Whether every passage is printed on `page`, as a passage of its own.
+    pub fn printed_on(&self, page: &str) -> bool {
+        !self.is_empty() && self.each().all(|passage| written(page, passage))
+    }
+}
+
+impl core::fmt::Display for Passages {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.text())
+    }
 }
 
 impl Mode {
@@ -89,6 +156,18 @@ impl Mode {
 pub struct Added {
     pub row: String,
     pub label: String,
+}
+
+impl Work {
+    /// A new chunk: none of the last one's rows, held, sent back or given
+    /// up, and no attempts counted.
+    fn clear_rows(&mut self) {
+        self.header_named.clear();
+        self.kept.clear();
+        self.pending.clear();
+        self.dropped.clear();
+        self.tries.clear();
+    }
 }
 
 /// The step's own state ([`State::devices`]).
@@ -143,6 +222,19 @@ pub struct Work {
     /// it): written, but left for the person to confirm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub header_named: Vec<String>,
+    /// The chunk's rows held so far: a row that holds stays, whatever its
+    /// neighbours do.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<Mode>,
+    /// The rows sent back to the model, each with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<(Mode, String)>,
+    /// The rows whose attempts ran out, each with why: left open.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<(Mode, String)>,
+    /// The attempts each row of the chunk has had, by its id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tries: BTreeMap<String, u32>,
 }
 
 /// The pins are written and their defaults decided: on to the modes, or
@@ -152,6 +244,7 @@ pub fn start(state: &mut State) -> Vec<Request> {
     work.attempt = 1;
     work.note.clear();
     work.from = 1;
+    work.clear_rows();
     work.per = crate::pins::CHUNK;
     work.next_per = work.per;
     work.read = 0;
@@ -473,13 +566,23 @@ pub fn modelled(
     else {
         return again(state, said);
     };
-    if let Some(why) = shape(&read.modes) {
-        return again(state, why);
-    }
+    // Rows already held or given up are not read again; each other row is
+    // judged on its own once its pages are in hand (`dev-cite`).
+    let known: Vec<String> = state
+        .devices
+        .kept
+        .iter()
+        .chain(state.devices.dropped.iter().map(|(m, _)| m))
+        .map(Mode::id)
+        .collect();
+    let read = Read {
+        modes: read
+            .modes
+            .into_iter()
+            .filter(|mode| !known.contains(&mode.id()))
+            .collect(),
+    };
     let (from, to) = span(state);
-    if let Some(why) = outside(state, &read.modes, from, to) {
-        return again(state, why);
-    }
     let held = json(&read.modes).len();
     if held > crate::rules::HELD_BYTES {
         return too_large(state, "holds more than the run can keep at once");
@@ -493,7 +596,7 @@ pub fn modelled(
             (json(&state.devices.pins).len(), crate::pins::PINS_BYTES),
         ],
     );
-    if read.modes.is_empty() {
+    if read.modes.is_empty() && state.devices.kept.is_empty() && state.devices.pending.is_empty() {
         // These rows take no mode: on to the next.
         state.devices.modes.clear();
         return advance(state);
@@ -502,21 +605,92 @@ pub fn modelled(
     crate::ask(state, "dev-cite", Phase::Devices)
 }
 
-/// Why the rows do not belong to the chunk of rows `from` to `to` (their
-/// pins are not among its pins, as the working pinout gives them); None
-/// when they all do.
-fn outside(state: &State, modes: &[Mode], from: u32, to: u32) -> Option<String> {
-    let wrong: Vec<String> = modes
-        .iter()
-        .filter(|mode| pin(state, &mode.pin).is_none())
-        .map(|mode| format!("{} in {}", mode.pin.trim(), mode.mode))
-        .collect();
-    (!wrong.is_empty()).then(|| {
-        format!(
-            "Give only the pins in rows {from} to {to} of the pin table, named as it names them: {} is not one of them.",
-            wrong.join("; ")
-        )
-    })
+/// The rows just read, each judged on its own against `pages`: those that
+/// hold are kept; those that do not go back to the model with why, each
+/// with an attempt of its own, until it has had the policy's attempts and
+/// is left open. A row sent back that the answer leaves out has had an
+/// attempt too. Once none is pending, the rows kept go on.
+fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
+    let rows = core::mem::take(&mut state.devices.modes);
+    let mut sent_back: Vec<(Mode, String)> = Vec::new();
+    for (at, mode) in rows.iter().enumerate() {
+        let earlier: Vec<&Mode> = state.devices.kept.iter().chain(rows[..at].iter()).collect();
+        match row_why(state, mode, &earlier, pages) {
+            None => {
+                if by_page(state, mode, pages) {
+                    state.devices.header_named.push(mode.id());
+                }
+                state.devices.kept.push(mode.clone());
+            }
+            Some(why) => sent_back.push((mode.clone(), why)),
+        }
+    }
+    // A row sent back before that this answer did not give again.
+    let given: Vec<String> = rows.iter().map(Mode::id).collect();
+    for (mode, _) in core::mem::take(&mut state.devices.pending) {
+        if !given.contains(&mode.id()) {
+            let why = format!(
+                "{} in {}: not given again; give it, or leave it out only if the pages do not bear it out.",
+                mode.pin.trim(),
+                mode.mode
+            );
+            sent_back.push((mode, why));
+        }
+    }
+    let limit = state.devices.attempts.max(1);
+    for (mode, why) in sent_back {
+        let tries = state.devices.tries.entry(mode.id()).or_insert(1);
+        *tries = tries.saturating_add(1);
+        if *tries > limit {
+            state.devices.dropped.push((mode, why));
+        } else {
+            state.devices.pending.push((mode, why));
+        }
+    }
+    if !state.devices.pending.is_empty() {
+        let whys: Vec<&str> = state
+            .devices
+            .pending
+            .iter()
+            .map(|(_, why)| why.as_str())
+            .collect();
+        state.devices.note = crate::pins::cut(format!(
+            "{} The other rows hold and are kept: give these rows again.",
+            whys.join(" ")
+        ));
+        return crate::ask(state, "dev-read", Phase::Devices);
+    }
+    // None pending: the rows kept are the chunk's; those given up are left
+    // open, each with why.
+    state.devices.modes = core::mem::take(&mut state.devices.kept);
+    state.devices.note.clear();
+    let dropped = core::mem::take(&mut state.devices.dropped);
+    let mut requests = Vec::new();
+    if !dropped.is_empty() {
+        let open: Vec<Decision> = dropped
+            .iter()
+            .flat_map(|(mode, why)| decisions_of(state, core::slice::from_ref(mode), false, why))
+            .collect();
+        requests.extend(crate::pins::records(open));
+        let work = &mut state.devices;
+        work.open = work.open.saturating_add(1);
+        work.why = crate::pins::cut(
+            dropped
+                .iter()
+                .map(|(_, why)| why.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+    }
+    if state.devices.modes.is_empty() {
+        requests.extend(advance(state));
+    } else if tied(state).is_empty() && state.devices.added.is_empty() {
+        // Nothing to add: the pin table lists every state.
+        requests.extend(settled(state));
+    } else {
+        requests.extend(crate::ask(state, "dev-edit", Phase::Devices));
+    }
+    requests
 }
 
 /// The chunk in hand is too large for the wire (`what`): asked again over
@@ -530,6 +704,7 @@ fn too_large(state: &mut State, what: &str) -> Vec<Request> {
         work.next_per = work.per;
         work.attempt = 1;
         work.note.clear();
+        work.clear_rows();
         return crate::ask(state, "dev-pins", Phase::Devices);
     }
     give_up(state, &format!("the modes of row {from} alone {what}."))
@@ -548,6 +723,7 @@ fn advance(state: &mut State) -> Vec<Request> {
     work.modes.clear();
     work.added.clear();
     work.held = false;
+    work.clear_rows();
     if to < state.terminals {
         work.from = to + 1;
         work.per = work.next_per.max(1);
@@ -605,40 +781,48 @@ fn advance(state: &mut State) -> Vec<Request> {
 }
 
 /// What is wrong with the rows' shape, in words for the model; None when
-/// nothing.
-pub fn shape(modes: &[Mode]) -> Option<String> {
-    for (at, mode) in modes.iter().enumerate() {
-        let n = at + 1;
-        if !KINDS.contains(&mode.kind.as_str()) {
-            return Some(format!(
-                "Row {n}: \"{}\" is not a kind; give {}.",
-                mode.kind,
-                KINDS.join(" or ")
-            ));
-        }
-        if [&mode.mode, &mode.pin, &mode.state, &mode.quote]
-            .iter()
-            .any(|text| text.trim().is_empty())
-            || mode.page == 0
-        {
-            return Some(format!(
-                "Row {n}: give the mode, the pin, its state, and the words and page that state it."
-            ));
-        }
-        if let Some(bad) = [&mode.pin, &mode.state]
-            .into_iter()
-            .find(|name| !crate::rules::plain(name))
-        {
-            return Some(format!(
-                "Row {n}: \"{bad}\" is not a name as the datasheet prints it."
-            ));
-        }
-        if modes[..at].iter().any(|m| m.id() == mode.id()) {
-            return Some(format!(
-                "Row {n}: {} in {} is given twice. Give each pin once per mode.",
-                mode.pin, mode.mode
-            ));
-        }
+/// nothing (each row's [`shape_why`], numbered).
+#[cfg(test)]
+fn shape(modes: &[Mode]) -> Option<String> {
+    modes.iter().enumerate().find_map(|(at, mode)| {
+        let earlier: Vec<&Mode> = modes[..at].iter().collect();
+        shape_why(mode, &earlier).map(|why| format!("Row {}: {why}", at + 1))
+    })
+}
+
+/// What is wrong with one row's shape (given `earlier`, the rows before it
+/// and those already held), in words for the model; None when nothing.
+fn shape_why(mode: &Mode, earlier: &[&Mode]) -> Option<String> {
+    if !KINDS.contains(&mode.kind.as_str()) {
+        return Some(format!(
+            "\"{}\" is not a kind; give {}.",
+            mode.kind,
+            KINDS.join(" or ")
+        ));
+    }
+    if [&mode.mode, &mode.pin, &mode.state]
+        .iter()
+        .any(|text| text.trim().is_empty())
+        || mode.quote.is_empty()
+        || mode.page == 0
+    {
+        return Some(
+            "give the mode, the pin, its state, and the words and page that state it.".into(),
+        );
+    }
+    if let Some(bad) = [&mode.pin, &mode.state]
+        .into_iter()
+        .find(|name| !crate::rules::plain(name))
+    {
+        return Some(format!(
+            "\"{bad}\" is not a name as the datasheet prints it."
+        ));
+    }
+    if earlier.iter().any(|m| m.id() == mode.id()) {
+        return Some(format!(
+            "{} in {} is given twice. Give each pin once per mode.",
+            mode.pin, mode.mode
+        ));
     }
     None
 }
@@ -654,79 +838,82 @@ fn named_in(text: &str, pin: &crate::pins::Pin) -> bool {
             .any(|label| crate::modes::stated(text, label))
 }
 
-/// The modes held only by their page naming the pin (the quote, a table
-/// row, does not): their ids, written but left for the person.
-pub fn header_named(state: &State, pages: &BTreeMap<u32, String>) -> Vec<String> {
-    state
-        .devices
-        .modes
-        .iter()
-        .filter(|mode| {
-            crate::devmodes::pin(state, mode.pin.trim()).is_some_and(|held| {
-                !named_in(&mode.quote, held)
-                    && pages
-                        .get(&mode.page)
-                        .is_some_and(|page| named_in(page, held))
-            })
-        })
-        .map(Mode::id)
-        .collect()
+/// Whether `mode` holds only by its page naming the pin (the quote, a
+/// table's row, does not): written, but left for the person.
+fn by_page(state: &State, mode: &Mode, pages: &BTreeMap<u32, String>) -> bool {
+    crate::devmodes::pin(state, mode.pin.trim()).is_some_and(|held| {
+        !named_in(&mode.quote.text(), held)
+            && pages
+                .get(&mode.page)
+                .is_some_and(|page| named_in(page, held))
+    })
 }
 
-/// Why the rows do not hold on the pages read, in words for the model;
-/// None when they do.
-pub fn unheld(state: &State, pages: &BTreeMap<u32, String>) -> Option<String> {
-    let read = page_list(state);
-    let mut why = Vec::new();
-    for mode in &state.devices.modes {
-        let pin = mode.pin.trim();
-        let Some(held) = crate::devmodes::pin(state, pin) else {
-            why.push(format!("{pin} is not a pin name the pin table gives."));
-            continue;
-        };
-        let Some(page) = pages.get(&mode.page) else {
-            why.push(format!(
-                "{pin} in {}: page {} was not read; give one of pages {read}.",
-                mode.mode, mode.page
-            ));
-            continue;
-        };
-        if !written(page, &mode.quote) {
-            why.push(format!(
-                "{pin} in {}: the quote is not printed on page {}.",
-                mode.mode, mode.page
-            ));
-        } else if !crate::modes::stated(&mode.quote, &mode.state) {
-            why.push(format!(
-                "{pin} in {}: the quote does not give the state {} as a word of its own.",
-                mode.mode, mode.state
-            ));
-        } else if !named_in(&mode.quote, held) && !named_in(page, held) {
-            // The pin may be named by its name or by any of its functions
-            // (IO36 as GPIO36, IO54 as MTDO), in the quote or, for a table
-            // row under a column that names it, on its page.
-            why.push(format!(
-                "{pin} in {}: neither the quote nor page {} names {pin} or one of its functions ({}).",
-                mode.mode,
-                mode.page,
-                held.functions.join(", ")
-            ));
-        } else if !crate::modes::stated(page, &mode.mode) {
-            why.push(format!(
-                "The mode {} is not printed on page {}.",
-                mode.mode, mode.page
-            ));
-        }
-        if mode.kind == DEBUG && !held.functions.iter().any(|l| l == mode.state.trim()) {
-            why.push(format!(
-                "{pin} in {}: {} is not one of its functions ({}); a debug row names the function the pin carries.",
-                mode.mode,
-                mode.state,
-                held.functions.join(", ")
-            ));
-        }
+/// Why one row does not hold, in words for the model; None when it holds.
+/// Its shape (given `earlier`: the rows before it and those already held),
+/// its pin among the chunk's, its passages printed on its page, naming the
+/// pin and stating its state. Each row is judged on its own: one that does
+/// not hold never takes its neighbours with it.
+fn row_why(
+    state: &State,
+    mode: &Mode,
+    earlier: &[&Mode],
+    pages: &BTreeMap<u32, String>,
+) -> Option<String> {
+    let pin = mode.pin.trim();
+    let row = format!("{pin} in {}", mode.mode);
+    if let Some(why) = shape_why(mode, earlier) {
+        return Some(format!("{row}: {why}"));
     }
-    (!why.is_empty()).then(|| why.join(" "))
+    let Some(held) = crate::devmodes::pin(state, pin) else {
+        let (from, to) = span(state);
+        return Some(format!(
+            "{row}: give only the pins in rows {from} to {to} of the pin table, named as it names them; {pin} is not one of them."
+        ));
+    };
+    let Some(page) = pages.get(&mode.page) else {
+        return Some(format!(
+            "{row}: page {} was not read; give one of pages {}.",
+            mode.page,
+            page_list(state)
+        ));
+    };
+    if !mode.quote.printed_on(page) {
+        return Some(format!(
+            "{row}: the quote is not printed on page {} as given. Give the quote as a list of passages, each exactly as the page prints it, never joined with marks of your own.",
+            mode.page
+        ));
+    }
+    if !crate::modes::stated(&mode.quote.text(), &mode.state) {
+        return Some(format!(
+            "{row}: the quote does not give the state {} as a word of its own.",
+            mode.state
+        ));
+    }
+    // The pin may be named by its name or by any of its functions (IO36
+    // as GPIO36, IO54 as MTDO), in the quote or, for a table row under a
+    // column that names it, on its page.
+    if !named_in(&mode.quote.text(), held) && !named_in(page, held) {
+        return Some(format!(
+            "{row}: neither the quote nor page {} names {pin} or one of its functions ({}).",
+            mode.page,
+            held.functions.join(", ")
+        ));
+    }
+    if !crate::modes::stated(page, &mode.mode) {
+        return Some(format!(
+            "{row}: the mode {} is not printed on page {}.",
+            mode.mode, mode.page
+        ));
+    }
+    if mode.kind == DEBUG && !held.functions.iter().any(|l| l == mode.state.trim()) {
+        return Some(format!(
+            "{row}: {} is not one of its functions ({}); a debug row names the function the pin carries.",
+            mode.state,
+            held.functions.join(", ")
+        ));
+    }
+    None
 }
 
 /// A call or a data read answered.
@@ -776,15 +963,7 @@ pub fn replied(
                 Some(_) => Page::default(),
             };
             let pages = crate::rules::sections(&page.text);
-            state.devices.header_named = header_named(state, &pages);
-            match unheld(state, &pages) {
-                Some(why) => again(state, why),
-                None if tied(state).is_empty() && state.devices.added.is_empty() => {
-                    // Nothing to add: the pin table lists every state.
-                    settled(state)
-                }
-                None => crate::ask(state, "dev-edit", Phase::Devices),
-            }
+            judged(state, &pages)
         }
         ("dev-edit", Some(refusal)) => again(
             state,
@@ -929,9 +1108,12 @@ fn handed_on(
 /// `pin/<pin>/mode/<mode>` for each row: held, settled with its page;
 /// else open, unanswered, with what was read as the candidate.
 fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
-    state
-        .devices
-        .modes
+    decisions_of(state, &state.devices.modes, held, note)
+}
+
+/// [`decisions`] for `modes`.
+fn decisions_of(state: &State, modes: &[Mode], held: bool, note: &str) -> Vec<Decision> {
+    modes
         .iter()
         .map(|mode| {
             let added = pin(state, &mode.pin).is_some_and(|p| {
@@ -1014,7 +1196,7 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
                     reference: state.pages.document.clone(),
                     page: mode.page,
                     location: "device modes".into(),
-                    quote: crate::pins::cut(mode.quote.clone()),
+                    quote: crate::pins::cut(mode.quote.text()),
                 }],
             }];
             made
@@ -1032,9 +1214,31 @@ mod tests {
             kind: kind.into(),
             pin: pin.into(),
             state: state.into(),
-            quote: format!("{pin} {state} Download Boot"),
+            quote: Passages(vec![format!("{pin} {state} Download Boot")]),
             page: 3,
         }
+    }
+
+    #[test]
+    fn a_quote_is_one_passage_or_a_list_each_printed_on_its_page() {
+        let one: Mode = codec::read(
+            br#"{"kind":"debug","mode":"JTAG","page":4,"pin":"IO0","quote":"IO0 CARRIES TCK","state":"TCK"}"#,
+            4096,
+        )
+        .unwrap_or_default();
+        assert_eq!(one.quote, Passages(vec!["IO0 CARRIES TCK".into()]));
+        let two: Mode = codec::read(
+            br#"{"kind":"debug","mode":"JTAG","page":4,"pin":"IO0","quote":["JTAG DEBUG","IO0 CARRIES TCK"],"state":"TCK"}"#,
+            4096,
+        )
+        .unwrap_or_default();
+        assert_eq!(two.quote.text(), "JTAG DEBUG \u{2026} IO0 CARRIES TCK");
+        let page = "JTAG DEBUG MODE. IN IT IO0 CARRIES TCK.";
+        assert!(two.quote.printed_on(page));
+        // Joined with a mark of the model's own: not printed as given.
+        let joined = Passages(vec!["JTAG DEBUG | IO0 CARRIES TCK".into()]);
+        assert!(!joined.printed_on(page));
+        assert!(!Passages(vec![" ".into()]).printed_on(page));
     }
 
     #[test]

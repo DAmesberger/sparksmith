@@ -153,6 +153,15 @@ pub struct Stated {
     /// default): the correction shows as a changed value.
     #[serde(default)]
     pub read: String,
+    /// The page of the pin table that prints `printed` (the table may run
+    /// over several); 0 when not found, cited as the table's first page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One pin as the model reads it.
@@ -522,6 +531,7 @@ pub fn modeled(
             default: read.default,
             by: String::new(),
             read: String::new(),
+            page: 0,
         })
         .collect();
     ask(state, "mode-page", Phase::Modes)
@@ -568,7 +578,11 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
             state.modes.rows.clear();
             advance(state)
         }
-        Ok(rows) => {
+        Ok(mut rows) => {
+            let pages = crate::rules::sections(page);
+            for row in &mut rows {
+                row.page = printed_page(&pages, &row.printed);
+            }
             state.modes.rows = rows;
             ask(state, "mode-edit", Phase::Modes)
         }
@@ -711,6 +725,7 @@ fn judge(
             default,
             by: by.to_string(),
             read: String::new(),
+            page: 0,
         });
     }
     if missing.is_empty() {
@@ -774,11 +789,29 @@ fn question(state: &State) -> String {
 }
 
 /// The pin table's page, with what it prints for a pin.
-fn evidence(state: &State, quote: &str) -> Evidence {
+/// The first page of `pages` that prints `printed`; 0 when none does.
+fn printed_page(pages: &BTreeMap<u32, String>, printed: &str) -> u32 {
+    let printed = printed.trim();
+    if printed.is_empty() {
+        return 0;
+    }
+    pages
+        .iter()
+        .find(|(_, text)| crate::written(text, printed))
+        .map_or(0, |(n, _)| *n)
+}
+
+/// Where `row` is printed: its own page of the pin table, else the
+/// table's first.
+fn evidence(pages: &crate::Pages, row: Option<&Stated>) -> Evidence {
+    let quote = row.map_or("", |r| r.printed.as_str());
     Evidence {
         source: Source::Document,
-        reference: state.pages.document.clone(),
-        page: state.pages.pin_table,
+        reference: pages.document.clone(),
+        page: row
+            .map(|r| r.page)
+            .filter(|p| *p != 0)
+            .unwrap_or(pages.pin_table),
         location: "pin table".into(),
         quote: quote.into(),
     }
@@ -868,7 +901,7 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             made.candidates = vec![Candidate {
                 value: read,
                 title: crate::pins::cut(format!("{} (printed {})", row.number, row.printed)),
-                evidence: vec![evidence(state, &row.printed)],
+                evidence: vec![evidence(&state.pages, Some(row))],
             }];
             made
         })
@@ -1085,7 +1118,7 @@ fn ask_data(state: &State) -> String {
                             label.clone()
                         },
                         evidence: if read {
-                            vec![evidence(state, &row.printed)]
+                            vec![evidence(&state.pages, Some(row))]
                         } else {
                             Vec::new()
                         },
@@ -1101,7 +1134,7 @@ fn ask_data(state: &State) -> String {
                     "None: a state at reset".into()
                 },
                 evidence: if row.default.is_empty() {
-                    vec![evidence(state, &row.printed)]
+                    vec![evidence(&state.pages, Some(row))]
                 } else {
                     Vec::new()
                 },
@@ -1131,10 +1164,7 @@ fn ask_data(state: &State) -> String {
             format!("The engine refuses these choices: {refused} Choose again, or leave them open.")
         }),
         pins,
-        source: evidence(
-            state,
-            state.modes.shown.first().map_or("", |r| r.printed.as_str()),
-        ),
+        source: evidence(&state.pages, state.modes.shown.first()),
     })
 }
 
@@ -1193,6 +1223,7 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
                 } else {
                     row.default.clone()
                 },
+                page: row.page,
             }),
             None => left.push(row.clone()),
         }
@@ -1212,6 +1243,34 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_default_is_cited_on_the_page_of_the_pin_table_that_prints_it() {
+        // A pin table on pages 14 and 15; the note for IO36 is on 15.
+        let text = "=== page 14 ===\n45 IO36 I/O GPIO36\n=== page 15 ===\nNote: IO36 is pulled up internally within the module.\n";
+        let pages = crate::rules::sections(text);
+        let note = "IO36 is pulled up internally within the module";
+        assert_eq!(printed_page(&pages, note), 15);
+        assert_eq!(printed_page(&pages, "GPIO36"), 14);
+        assert_eq!(printed_page(&pages, "not on any page"), 0);
+
+        let pages = crate::Pages {
+            pin_table: 14,
+            pin_table_last: 15,
+            ..crate::Pages::default()
+        };
+        let row = Stated {
+            number: "45".into(),
+            printed: note.into(),
+            page: 15,
+            ..Stated::default()
+        };
+        assert_eq!(evidence(&pages, Some(&row)).page, 15);
+        // Not found: the table's first page, as before.
+        let unknown = Stated { page: 0, ..row };
+        assert_eq!(evidence(&pages, Some(&unknown)).page, 14);
+        assert_eq!(evidence(&pages, None).page, 14);
+    }
 
     #[test]
     fn a_phrase_is_found_as_whole_words_in_order() {
