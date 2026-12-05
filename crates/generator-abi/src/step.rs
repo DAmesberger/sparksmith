@@ -90,6 +90,8 @@ pub struct Host {
 
 /// Why a call or a model request gave no answer: the engine's one error
 /// (`code`, `message`), or where a model's answer broke against its schema.
+/// A call's `code` is the rule the refusal names when it names one (a
+/// generator's own `param.*`), else the error's code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Refusal {

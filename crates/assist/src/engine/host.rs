@@ -582,8 +582,14 @@ fn envelope(reply: Value) -> std::result::Result<Value, Refusal> {
         return Ok(reply["result"].clone());
     }
     let error = &reply["error"];
+    // The most specific code the engine gave: the rule a refusal names
+    // (a generator's own `param.*`, a check's), else its class
+    // (`invalid_input`, `live.busy`).
     Err(refused(
-        error["code"].as_str().unwrap_or("host.error"),
+        error["rule"]
+            .as_str()
+            .or(error["code"].as_str())
+            .unwrap_or("host.error"),
         match error["message"].as_str() {
             Some(message) => message.to_owned(),
             None => error.to_string(),
