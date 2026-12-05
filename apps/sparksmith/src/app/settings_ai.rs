@@ -4,8 +4,9 @@
 //! hosted model one API key field, the model and Test connection. Then,
 //! folded: **Advanced** (every connection, with server addresses,
 //! declared capabilities and agent commands), the permissions per
-//! kind of action, a model run's limits, the run profiles and the
-//! workflows. There are no per-turn caps on edits or calls.
+//! kind of action, a model run's limits and the run profiles. There are
+//! no per-turn caps on edits or calls. The workflows and each plugin's run
+//! limits are Settings › Plugins (`settings_plugins.rs`), on the same file.
 //!
 //! What is set here is the person's `<config>/assist/settings.json`
 //! (`sparksmith_assist::settings`), written at once and checked first; the
@@ -18,7 +19,7 @@
 //! (`sparksmith_assist::model::check_connection`). An agent is
 //! configuration only: nothing here starts it. Profiles are files: a
 //! built-in one is copied to edit, and the text is checked when it is
-//! saved. Workflows are listed read-only, with why one can't run.
+//! saved.
 use crate::kit;
 use sparksmith_assist::AssistLibrary;
 use sparksmith_assist::http::Silence;
@@ -28,7 +29,7 @@ use sparksmith_assist::settings::{
     self as stored, AgentSetting, AssistSettings, CONTEXT_RANGE, EndpointSetting, Network,
     OUTPUT_RANGE, ProfileEntry, ProfileSource, Rule, Shipped, Wait, Wire,
 };
-use sparksmith_assist::workflow::{self, HostCatalog, Listed, Source, load};
+use sparksmith_assist::workflow::{self, HostCatalog, Listed, load};
 use sparksmith_automation::cancel::Cancel;
 use sparksmith_ui::{ui_kit, ui_kit::Button};
 use std::collections::BTreeSet;
@@ -563,6 +564,12 @@ impl AiPage {
         state.commit(next)
     }
 
+    /// Settings › Plugins: the installed workflows and each plugin's run
+    /// limits.
+    pub fn plugins(&mut self, ui: &mut egui::Ui) {
+        plugins_page::plugins(ui, self.state())
+    }
+
     /// The page, in the Settings window's AI section.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let keyring = self.keyring;
@@ -583,7 +590,6 @@ impl AiPage {
                     "Fix or remove that file to change these settings",
                     "Nothing is saved over a file that can't be read.",
                 );
-                workflows(ui, state);
                 return;
             }
         };
@@ -635,7 +641,6 @@ impl AiPage {
             Some(profile_count),
             |ui| profiles(ui, state),
         );
-        workflows(ui, state);
         self.connected |= connected;
     }
 }
@@ -1804,64 +1809,8 @@ fn models(profile: &sparksmith_assist::profile::RunProfile) -> String {
     }
 }
 
-fn workflows(ui: &mut egui::Ui, state: &mut State) {
-    let count = state.workflows.len();
-    let show_all = state.show_all.contains("workflows");
-    let mut more = false;
-    kit::section(
-        ui,
-        "settings-ai-workflows",
-        "Workflows",
-        false,
-        Some(count),
-        |ui| {
-            if count == 0 {
-                kit::note(ui, "No workflow is installed.");
-            }
-            let max = if show_all { count } else { kit::LIST_MAX_ROWS };
-            more = kit::list_frame(ui, count, max, |ui, index| {
-                if let Some(listed) = state.workflows.get(index) {
-                    let (title, status) = workflow_row(listed);
-                    kit::value_row(ui, &title, &status);
-                }
-            })
-            .show_all;
-            kit::hint(
-                ui,
-                "Read only: workflows are files in the library or your config folder",
-                "Yours are in <config>/assist/workflows/<id>/. One takes the place of a shipped one of the same id only when its version is newer, and says so; a folder of only harnesses/ adds them to the shipped one.",
-            );
-        },
-    );
-    if more {
-        state.show_all.insert("workflows");
-    }
-}
-
-/// A workflow's title with its version, and where it comes from and
-/// whether it can run here, or why not.
-fn workflow_row(listed: &Listed) -> (String, String) {
-    let source = match (listed.source, &listed.replaces) {
-        (Source::Shipped, _) => "Shipped".to_owned(),
-        (Source::User, Some(shipped)) => format!("Yours, in place of the shipped {shipped}"),
-        (Source::User, None) => "Yours".to_owned(),
-    };
-    let title = match &listed.loaded {
-        Some(l) => format!("{} v{}", l.workflow.title, l.workflow.version),
-        None => listed.id.clone(),
-    };
-    let mut status = if listed.available() {
-        format!("{source} · available")
-    } else {
-        format!("{source} · unavailable: {}", listed.why_not.join("; "))
-    };
-    // A copy of the person's that is not used is named beside the shipped one.
-    if let Some(unused) = &listed.unused {
-        status.push_str(" · ");
-        status.push_str(unused);
-    }
-    (title, status)
-}
+#[path = "settings_plugins.rs"]
+mod plugins_page;
 
 #[cfg(test)]
 #[path = "settings_ai_tests.rs"]

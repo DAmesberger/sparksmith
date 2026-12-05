@@ -265,10 +265,14 @@ pub const NOT_STORED: &str = "Not stored: this text is invalid, so the document 
 pub fn not_stored(response: Response) -> Response {
     response.on_hover_text(NOT_STORED)
 }
-
+/// Units written directly after the number ("45°", or none); others take a space ("6 mm").
 /// Units written directly after the number ("45°"); others take a space ("6 mm").
 fn unit_gap(unit: &str) -> &'static str {
-    if matches!(unit, "°" | "%") { "" } else { " " }
+    if matches!(unit, "" | "°" | "%") {
+        ""
+    } else {
+        " "
+    }
 }
 
 /// Format a number without trailing zeros, at most four decimals.

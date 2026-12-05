@@ -46,7 +46,8 @@ fn plugin_run_id(key: u64) -> String {
 
 /// The run's model configuration: the run profile Settings › AI's model
 /// selects (shipped or the person's own), the person's limits as `budget`
-/// (the runner holds a budget the workflow declares within them).
+/// (the runner holds a budget the workflow declares within them), and the
+/// plugin run limits the person set in Settings › Plugins, read now.
 fn run_config(
     profile: ModelProfile,
     budget: Budget,
@@ -57,6 +58,12 @@ fn run_config(
     let mut config =
         RunConfig::new(&shipped, profile, None, folder.as_deref()).map_err(|e| e.to_string())?;
     config.budget = budget;
+    if let Some(dir) = config_dir {
+        let file = sparksmith_assist::settings::user_file(dir);
+        config.plugins = sparksmith_assist::settings::read(&file)
+            .map_err(|e| e.to_string())?
+            .plugins;
+    }
     Ok(config)
 }
 

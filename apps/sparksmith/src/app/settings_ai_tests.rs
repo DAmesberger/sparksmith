@@ -153,7 +153,7 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
             "PERMISSIONS",
             "RUN LIMITS",
             "PROFILES",
-            "WORKFLOWS",
+            "PLUGINS",
         ] {
             assert!(
                 ax.texts.iter().any(|t| t == caption),
@@ -216,7 +216,7 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
         assert!(ax.has(Role::Label, "Model requests"), "{}", ax.dump());
         let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
         assert_eq!(saved.limits.map(|l| l.minutes), Some(45));
-        unfold(&mut ax, "Workflows")?;
+        scroll_to(&mut ax, Role::Label, "Content kept")?;
         assert!(
             ax.texts
                 .iter()
@@ -873,7 +873,7 @@ fn shipped_and_copy(
     Ok(user.join("test-step-runner"))
 }
 
-/// Settings › AI names the person's copy of a shipped workflow either
+/// Settings › Plugins names the person's copy of a shipped workflow either
 /// way: one not newer as not used, beside the shipped one that runs; a
 /// newer one as theirs, in place of the shipped version.
 #[test]
@@ -882,7 +882,7 @@ fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
     let (shipped, user) = (temp.path().join("shipped"), temp.path().join("user"));
     let copy = shipped_and_copy(&shipped, &user, "1.1")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
-    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    let (title, status) = plugins_page::row(listed.first().ok_or("none listed")?);
     assert!(title.ends_with(" v1.2"), "{title}");
     assert!(
         status.starts_with("Shipped · ")
@@ -894,11 +894,61 @@ fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
     );
     shipped_and_copy(&shipped, &user, "1.3")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
-    let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
+    let (title, status) = plugins_page::row(listed.first().ok_or("none listed")?);
     assert!(title.ends_with(" v1.3"), "{title}");
     assert!(
-        status.starts_with("Yours, in place of the shipped 1.2 · "),
+        status.starts_with(&format!(
+            "Yours, from {}, in place of the shipped 1.2 · ",
+            copy.display()
+        )),
         "{status}"
     );
+    Ok(())
+}
+
+/// Settings › Plugins, by clicking: each plugin's limits start at the
+/// defaults; a step limit typed is saved for that plugin at once, by its
+/// id, and is what its next run reads; one out of range says the bounds in
+/// words and is not saved. A workflow that is not a plugin has no limits.
+#[test]
+fn a_plugins_limits_are_set_in_settings_and_out_of_range_is_refused() -> Fallible {
+    let mut ax = settings_at(LARGE)?;
+    let file = stored::user_file(&ax.dir.path().join("config"));
+    // Shipped, by id: datasheet-to-body (steps, no module), kicad-import,
+    // part-design.
+    assert!(
+        ax.texts.iter().any(|t| t.starts_with("Datasheet")),
+        "{:?}",
+        ax.texts
+    );
+    assert_eq!(ax.all(Role::TextInput, "Steps").len(), 2, "{}", ax.dump());
+    assert_eq!(ax.all(Role::TextInput, "Content kept").len(), 2);
+    assert!(stored::read(&file)?.plugins.is_empty(), "the defaults");
+
+    let steps = scroll_to(&mut ax, Role::TextInput, "Steps")?;
+    ax.click_at(steps.center());
+    ax.command_key(egui::Key::A);
+    ax.type_text("2500");
+    ax.settle();
+    let saved = stored::read(&file)?;
+    assert_eq!(saved.plugin_limits("kicad-import").steps, 2_500);
+    assert_eq!(
+        saved.plugin_limits("part-design"),
+        sparksmith_assist::settings::PluginLimits::default()
+    );
+    assert_eq!(saved.plugins.len(), 1, "{:?}", saved.plugins);
+
+    ax.command_key(egui::Key::A);
+    ax.type_text("50");
+    ax.settle();
+    assert!(
+        ax.texts.iter().any(|t| t == "Enter 100 to 1000000"),
+        "{:?}",
+        ax.texts
+            .iter()
+            .filter(|t| t.contains("Enter") || t.contains("100"))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(stored::read(&file)?, saved, "out of range is not saved");
     Ok(())
 }

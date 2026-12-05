@@ -1146,15 +1146,16 @@ pub(crate) fn well_under_the_run_limits(keep: &std::path::Path) -> Fallible {
     }
     let kept: Kept = serde_json::from_slice(&std::fs::read(keep.join(crate::engine::RUN_FILE))?)?;
     let (steps, bytes) = (kept.run.steps(), kept.run.blobs.bytes());
+    let limits = crate::settings::PluginLimits::default();
     assert!(
-        steps < crate::engine::MAX_STEPS / 10,
+        steps < limits.steps / 10,
         "{steps} steps, the limit {}",
-        crate::engine::MAX_STEPS
+        limits.steps
     );
     assert!(
-        bytes < crate::engine::MAX_BLOB_BYTES / 10,
+        bytes < limits.content_bytes() / 10,
         "{bytes} bytes kept, the limit {}",
-        crate::engine::MAX_BLOB_BYTES
+        limits.content_bytes()
     );
     Ok(())
 }

@@ -15,12 +15,13 @@ use crate::model::{
 };
 use crate::profile::{AssistLibrary, ReachProfile, RunProfile};
 use crate::report::{RequestFacts, RunFacts};
+use crate::settings::PluginLimits;
 use crate::usage::Tally;
 use crate::verbs;
 use crate::{CallState, Error, Event, Result, Stop, legacy};
 use serde_json::{Value, json};
 use sparksmith_automation::Grant;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -53,6 +54,9 @@ pub struct RunConfig {
     /// What the run may reach: the catalog filter whose modules are the
     /// grant the gate holds every call to ([`ReachProfile`]).
     pub reach: ReachProfile,
+    /// The plugin run limits the person set, by plugin id (Settings ›
+    /// Plugins); a plugin not here runs under the defaults.
+    pub plugins: BTreeMap<String, PluginLimits>,
 }
 
 impl RunConfig {
@@ -78,7 +82,13 @@ impl RunConfig {
             base_prompt: shipped.system.clone(),
             budget: Budget::default(),
             reach: shipped.reach.clone(),
+            plugins: BTreeMap::new(),
         })
+    }
+
+    /// The limits plugin `id`'s runs are held to.
+    pub fn plugin_limits(&self, id: &str) -> PluginLimits {
+        self.plugins.get(id).copied().unwrap_or_default()
     }
 
     /// A workflow step resolves its profile before opening a turn. An

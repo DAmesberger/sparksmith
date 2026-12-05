@@ -523,7 +523,65 @@ pub fn run_budget(limits: Option<&Limits>) -> Budget {
     limits.map(Limits::budget).unwrap_or_default()
 }
 
-/// A person's Settings › AI, as stored.
+/// The most steps a plugin run takes unless the person sets another. The
+/// largest runs measured on 5 December 2026 took 99 (part design, the m2f
+/// run) and 41 (the KiCad import of the 60-part board).
+pub const PLUGIN_STEPS: u64 = 10_000;
+/// The steps the person may set: from about the largest run measured to a
+/// hundred times the default.
+pub const PLUGIN_STEPS_RANGE: (u64, u64) = (100, 1_000_000);
+/// The most MiB of content (replies, answers, files read, as JSON) a plugin
+/// run keeps unless the person sets another. The largest measured: 0.94 MB
+/// (part design, the m2f run) and 0.71 MB (the 60-part KiCad import).
+pub const PLUGIN_CONTENT_MIB: u64 = 64;
+/// The MiB the person may set: from about the largest run measured to
+/// 1 GiB, which a run holds in memory.
+pub const PLUGIN_CONTENT_MIB_RANGE: (u64, u64) = (1, 1024);
+/// Plugins with limits of the person's own kept.
+pub const MAX_PLUGIN_LIMITS: usize = 256;
+
+/// The limits of one plugin's runs (Settings › Plugins): the person's, by
+/// the plugin's id. A plugin never sets them: neither its manifest nor its
+/// harness policies reach them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginLimits {
+    /// The most steps one run takes; past them it ends failed, naming the
+    /// limit.
+    pub steps: u64,
+    /// The most MiB of content one run keeps; past them it ends failed,
+    /// naming the limit.
+    pub content_mib: u64,
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            steps: PLUGIN_STEPS,
+            content_mib: PLUGIN_CONTENT_MIB,
+        }
+    }
+}
+
+impl PluginLimits {
+    pub fn check(&self) -> std::result::Result<(), String> {
+        let ((s0, s1), (c0, c1)) = (PLUGIN_STEPS_RANGE, PLUGIN_CONTENT_MIB_RANGE);
+        if !(s0..=s1).contains(&self.steps) {
+            return Err(format!("a plugin's steps must be {s0} to {s1}"));
+        }
+        if !(c0..=c1).contains(&self.content_mib) {
+            return Err(format!("a plugin's content must be {c0} to {c1} MiB"));
+        }
+        Ok(())
+    }
+
+    /// The content limit in bytes.
+    pub fn content_bytes(&self) -> u64 {
+        self.content_mib.saturating_mul(1024 * 1024)
+    }
+}
+
+/// A person's Settings › AI and Settings › Plugins, as stored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AssistSettings {
@@ -544,6 +602,10 @@ pub struct AssistSettings {
     /// None: the shipped ones.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,
+    /// Plugin run limits the person set, by plugin id (Settings ›
+    /// Plugins); a plugin not here runs under [`PluginLimits::default`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugins: BTreeMap<String, PluginLimits>,
 }
 
 impl Default for AssistSettings {
@@ -556,6 +618,7 @@ impl Default for AssistSettings {
             permissions: None,
             limits: None,
             network: None,
+            plugins: BTreeMap::new(),
         }
     }
 }
@@ -597,6 +660,17 @@ impl AssistSettings {
         if let Some(network) = &self.network {
             network.check()?;
         }
+        if self.plugins.len() > MAX_PLUGIN_LIMITS {
+            return Err(format!(
+                "limits of at most {MAX_PLUGIN_LIMITS} plugins are kept"
+            ));
+        }
+        for (id, limits) in &self.plugins {
+            if !crate::workflow::valid_workflow_id(id) {
+                return Err(format!("{id:?} is not a plugin id"));
+            }
+            limits.check().map_err(|why| format!("{id}: {why}"))?;
+        }
         Ok(())
     }
 
@@ -623,6 +697,11 @@ impl AssistSettings {
 
     pub fn permissions_or(&self, shipped: &Shipped) -> Permissions {
         self.permissions.unwrap_or(shipped.permissions)
+    }
+
+    /// The limits plugin `id` runs under: the person's, else the default.
+    pub fn plugin_limits(&self, id: &str) -> PluginLimits {
+        self.plugins.get(id).copied().unwrap_or_default()
     }
 
     /// A name for a new connection from `base` not taken yet.

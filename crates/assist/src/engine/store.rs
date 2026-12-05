@@ -56,8 +56,8 @@ impl Blobs {
         handle
     }
 
-    /// The bytes held, as JSON ([`crate::engine::MAX_BLOB_BYTES`]
-    /// bounds them).
+    /// The bytes held, as JSON (the plugin's content limit bounds them,
+    /// [`crate::settings::PluginLimits`]).
     pub fn bytes(&self) -> u64 {
         self.bytes
     }

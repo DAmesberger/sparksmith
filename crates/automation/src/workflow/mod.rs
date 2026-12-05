@@ -1810,6 +1810,12 @@ fn text_rule_optional(out: &mut Vec<Problem>, at: &str, text: &str, max: usize) 
     }
 }
 
+/// A workflow id: lowercase `a–z`, `0–9` and `-`, 1 to 64 bytes, starting
+/// with a letter.
+pub fn valid_workflow_id(id: &str) -> bool {
+    valid_id(id, false)
+}
+
 /// Lowercase `a–z`, `0–9` and `-` (with `wide`, also `_` and `.`), 1 to
 /// [`MAX_ID`] bytes, starting with a letter.
 fn valid_id(id: &str, wide: bool) -> bool {
