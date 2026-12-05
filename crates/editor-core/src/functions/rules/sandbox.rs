@@ -134,18 +134,35 @@ impl ViewIndex {
         }
     }
 
-    /// A function a terminal declares, matched without case.
+    /// A function a terminal declares, matched without case. A refusal
+    /// names the functions it does declare (the first [`NAMED`]), so the
+    /// rule's author can name one.
     pub(super) fn declares(&self, terminal: &ViewTerminal, function: &str) -> Result<(), String> {
+        /// The most of a terminal's functions a refusal names.
+        const NAMED: usize = 12;
         let wanted = fold(function);
         if terminal.functions.iter().any(|f| fold(f) == wanted) {
-            Ok(())
-        } else {
-            Err(format!(
-                "Terminal ‘{}’ has no function ‘{}’.",
-                terminal.name.trim(),
-                function.trim()
-            ))
+            return Ok(());
         }
+        let declared = match terminal.functions.as_slice() {
+            [] => "It declares no function.".to_owned(),
+            all => {
+                let mut named: Vec<String> = all
+                    .iter()
+                    .take(NAMED)
+                    .map(|f| format!("‘{}’", f.trim()))
+                    .collect();
+                if all.len() > NAMED {
+                    named.push(format!("and {} more", all.len() - NAMED));
+                }
+                format!("Its functions: {}.", named.join(", "))
+            }
+        };
+        Err(format!(
+            "Terminal ‘{}’ has no function ‘{}’. {declared}",
+            terminal.name.trim(),
+            function.trim()
+        ))
     }
 
     /// `"TERM.function"`: tries each dot from the right, so terminal names

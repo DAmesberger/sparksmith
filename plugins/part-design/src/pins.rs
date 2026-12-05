@@ -1056,6 +1056,79 @@ fn chunk_edit(
 }
 
 /// The request of an open pin step.
+/// The decision kind of the made part's drafts found already.
+pub const KIND_DRAFTS: &str = "part.drafts";
+/// The drafts card's values: drop them and start from the published
+/// revision, go on with them, or stop with them kept.
+pub const DRAFTS_DISCARD: &str = "discard";
+pub const DRAFTS_CONTINUE: &str = "continue";
+pub const DRAFTS_STOP: &str = "stop";
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Exact {
+    id: u64,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Closure {
+    component: Exact,
+}
+
+/// The made part's working set to draft (`library.draft_closure`).
+fn closure(state: &State) -> Closure {
+    Closure {
+        component: Exact {
+            id: state.root_id,
+            revision: state.root_revision,
+        },
+    }
+}
+
+/// The made part has drafts already: an earlier run left them, or the
+/// person edited it. Going on would apply this run's pins over them, so
+/// the person chooses.
+pub fn drafts_decision(state: &State) -> crate::Decision {
+    let found = Evidence {
+        source: Source::Check,
+        reference: "library.draft_closure".into(),
+        page: 0,
+        location: format!("{} drafts", state.drafts_kept.len()),
+        quote: "drafts the part has already".into(),
+    };
+    let candidate = |value: &str, title: String| Candidate {
+        value: value.into(),
+        title: cut(title),
+        evidence: vec![found.clone()],
+    };
+    crate::Decision {
+        id: "part/drafts".into(),
+        kind: KIND_DRAFTS.into(),
+        question: cut(format!(
+            "{} has unpublished drafts: an earlier run left them, or you edited it. What should this run do with them?",
+            state.part
+        )),
+        candidates: vec![
+            candidate(
+                DRAFTS_DISCARD,
+                format!(
+                    "Discard them and start from revision {}",
+                    state.root_revision
+                ),
+            ),
+            candidate(
+                DRAFTS_CONTINUE,
+                "Continue on them; this run applies its pins and rules over them".into(),
+            ),
+            candidate(DRAFTS_STOP, "Stop; the drafts stay as they are".into()),
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
 pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     let call = |entry: &str, params: String, want: &[&str]| Request::Call {
         id,
@@ -1193,27 +1266,80 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: ROLE_MAP.into(),
             want: vec!["/kinds".into()],
         },
-        "pin-draft" => {
+        // The made part drafted, and the drafts it had already (an earlier
+        // run left them, or the person's edits), kept as they are.
+        "pin-draft" => call(
+            "library.draft_closure",
+            json(&closure(state)),
+            &["/outcome/ids", "/outcome/kept"],
+        ),
+        "drafts-ask" => Request::Decide {
+            id,
+            decision: state.asking.clone()?,
+            recommended: DRAFTS_DISCARD.into(),
+        },
+        // The person chose to start again: the drafts are dropped and the
+        // part drafted from its published revision, as one undo step. Or
+        // they stopped: only the drafts this run added are dropped, so
+        // theirs stay exactly as they were.
+        "drafts-discard" | "drafts-undo" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Exact {
+            struct Discard {
                 id: u64,
-                revision: u64,
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Closure {
-                component: Exact,
+            #[serde(untagged)]
+            enum Params {
+                Discard(Discard),
+                Closure(Closure),
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Command {
+                command: &'static str,
+                params: Params,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Operation {
+                editor: &'static str,
+                operation: Command,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct ApplyAll {
+                expected_revision: u64,
+                operations: Vec<Operation>,
+            }
+            let library = |command, params| Operation {
+                editor: "Library",
+                operation: Command { command, params },
+            };
+            let undo = what == "drafts-undo";
+            let dropped = if undo {
+                &state.drafts_created
+            } else {
+                &state.drafts_kept
+            };
+            let mut operations: Vec<Operation> = dropped
+                .iter()
+                .map(|&id| library("library.discard_draft", Params::Discard(Discard { id })))
+                .collect();
+            if !undo {
+                operations.push(library(
+                    "library.draft_closure",
+                    Params::Closure(closure(state)),
+                ));
             }
             call(
-                "library.draft_closure",
-                json(&Closure {
-                    component: Exact {
-                        id: state.root_id,
-                        revision: state.root_revision,
-                    },
+                "project.apply_all",
+                json(&ApplyAll {
+                    expected_revision: state.revision,
+                    operations,
                 }),
-                &["/outcome/ids"],
+                &["/outcomes/*/ids"],
             )
         }
         "pin-preview" => call(

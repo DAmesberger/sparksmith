@@ -420,3 +420,249 @@ fn modes_and_rules_past_one_answer_are_read_in_chunks_of_rows() -> Fallible {
     }
     Ok(())
 }
+
+/// The pin table of the second M2 demo's mistake, made up: the page
+/// prints a function by another name ("TX") than the pinout gives
+/// it (`U0TXD`).
+const NAMED_TABLE: &str = "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 IO3 I/O U0TXD 4 NC - 5 OUT O 6 IO6 I/O U0RXD \
+     PIN NOTES U0TXD (TX) ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER.";
+
+/// The exclusion with `tx` for IO3's function, quoting the page.
+fn named_exclusion(tx: &str) -> Value {
+    json!({"template": "exclusion", "pins": ["IO3", "IO6"], "functions": [tx, "U0RXD"],
+           "message": "U0TXD and U0RXD cannot be used together.",
+           "quote": "U0TXD (TX) ON IO3 AND U0RXD ON IO6 CANNOT BE USED TOGETHER", "page": 1})
+}
+
+/// A stage's (status, reason) in the run's result.
+fn stage_of(ran: &Ran, name: &str) -> Fallible<(String, String)> {
+    let (_, result) = result(&ran.outcome)?;
+    let found = result["stages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|s| s["stage"] == name)
+        .ok_or(format!("no {name} stage in {result}"))?;
+    Ok((
+        found["status"].as_str().unwrap_or_default().to_owned(),
+        found["reason"].as_str().unwrap_or_default().to_owned(),
+    ))
+}
+
+/// A rule naming a function the pinout does not have goes back with the
+/// engine's refusal, which names the terminal's real functions; the model
+/// names the right one, and the rule is written.
+#[test]
+fn a_rule_naming_a_wrong_function_is_asked_again_with_the_real_names() -> Fallible {
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        Chooser::default(),
+        NAMED_TABLE,
+        vec![
+            io_pins("p1"),
+            rules("r1", json!([named_exclusion("TX")])),
+            rules("r2", json!([named_exclusion("U0TXD")])),
+        ],
+        &mut session,
+    )?;
+    let sent = rules_sent(&ran);
+    assert_eq!(sent.len(), 2, "{}", ran.record);
+    assert!(
+        sent[1].contains("has no function ‘TX’. Its functions: ‘IO3’, ‘U0TXD’."),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    let (status, reason) = stage_of(&ran, "rules")?;
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("done", "1 rule(s) applied.")
+    );
+    Ok(())
+}
+
+/// A rule the engine refuses on every attempt is never offered as one to
+/// write: the rules item shows it as a finding, named with the engine's
+/// words, and accepting it writes nothing. The stage's sentence on the
+/// summary names it.
+#[test]
+fn a_rule_that_stays_wrong_is_a_finding_on_the_card_and_the_summary() -> Fallible {
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"row": "exclusion_IO3_IO6", "column": "choice", "value": "accept"}]})],
+        ..Chooser::default()
+    };
+    let wrong = || json!([named_exclusion("TX")]);
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        person,
+        NAMED_TABLE,
+        vec![
+            io_pins("p1"),
+            rules("r1", wrong()),
+            rules("r2", wrong()),
+            rules("r3", wrong()),
+        ],
+        &mut session,
+    )?;
+    assert_eq!(rules_sent(&ran).len(), 3, "{}", ran.record);
+    let shown = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "rules")
+        .ok_or("the rules item was not shown")?;
+    let row = &shown.1["rows"][0];
+    assert_eq!(row["rule"], "exclusion_IO3_IO6", "{}", shown.1);
+    assert_eq!(row["state"], "refused", "{}", shown.1);
+    assert_eq!(row["choice"], "", "not offered to write: {}", shown.1);
+    assert!(
+        row["cases"]
+            .as_str()
+            .is_some_and(|c| c.contains("has no function ‘TX’")),
+        "{}",
+        shown.1
+    );
+    assert!(
+        shown.1["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Not written, refused: exclusion_IO3_IO6")),
+        "{}",
+        shown.1
+    );
+    assert!(written_rules(&session).is_empty(), "{}", ran.record);
+    let (status, reason) = stage_of(&ran, "rules")?;
+    assert_eq!(status, "open", "{reason}");
+    assert!(
+        reason.contains("Refused, not written: exclusion_IO3_IO6")
+            && reason.contains("has no function ‘TX’"),
+        "{reason}"
+    );
+    Ok(())
+}
+
+/// A session where an earlier run made the part, wrote its pin rule and
+/// ended unpublished (no maker in its name), its drafts kept: what a second
+/// run on the same part meets.
+fn drafts_left(dir: &tempfile::TempDir) -> Fallible<(Session, String)> {
+    let mut session = profiled_session();
+    let sheet = datasheet_with(dir, "SOT-23-6", RULES_TABLE)?;
+    let mut first = vec![
+        pages("a1", 2),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+        io_pins("p1"),
+    ];
+    first.push(rules("r1", json!([stated()])));
+    // The pages name no maker, and the person leaves the maker card.
+    let mut maker = Some(says(
+        "m1",
+        "maker",
+        json!({"maker": "", "page": 0, "quote": ""}),
+    ));
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        if !body.to_string().contains("Find the company that makes") {
+            return None;
+        }
+        maker.take()
+    });
+    let one = run_as(
+        &bundle()?,
+        Chooser {
+            respond: Some(respond),
+            acts: vec!["leave"],
+            ..Chooser::default()
+        },
+        sheet.clone(),
+        "EXR-6DBVR",
+        first,
+        &mut session,
+    )?;
+    let (outcome, _) = result(&one.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{}", one.record);
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    assert!(!session.engine().drafts().items.is_empty());
+    Ok((session, sheet))
+}
+
+/// The second run, as `person` answers.
+fn again(session: &mut Session, sheet: String, person: Chooser) -> Fallible<Ran> {
+    let replies = vec![
+        pages("b1", 2),
+        package("b2", "SOT-23-6"),
+        values("b3", 0.95),
+        io_pins("q1"),
+        rules("s1", json!([])),
+    ];
+    run_as(
+        &bundle()?,
+        person,
+        sheet,
+        "Exemplar EXR-6DBVR",
+        replies,
+        session,
+    )
+}
+
+/// Drafts another run left (or the person's edits) are never gone on with
+/// silently: the person is asked first. Discarding them drops them and
+/// drafts the part from its published revision in one step, and the run
+/// goes on from there; stopping changes nothing.
+#[test]
+fn drafts_a_part_has_already_are_the_person_s_to_discard_or_keep() -> Fallible {
+    let dir = tempfile::tempdir()?;
+
+    // Discard: asked, dropped and drafted again as one edit, published.
+    let (mut session, sheet) = drafts_left(&dir)?;
+    let ran = again(&mut session, sheet, Chooser::default())?;
+    assert_eq!(
+        ran.person.shown.first().map(String::as_str),
+        Some("part/drafts"),
+        "{}",
+        ran.record
+    );
+    let card = ran
+        .outcome
+        .ledger
+        .get("part/drafts")
+        .ok_or("no drafts card")?;
+    let offered: Vec<&str> = card.candidates.iter().map(|c| c.value.as_str()).collect();
+    assert_eq!(offered, ["discard", "continue", "stop"]);
+    assert!(card.candidates[0].title.contains("start from revision 1"));
+    assert_eq!(
+        card.answer.as_ref().map(|a| a.value.as_str()),
+        Some("discard")
+    );
+    // One apply_all holds the discards and the new closure: one undo step.
+    let batches: Vec<&str> = ran
+        .record
+        .lines()
+        .filter(|l| l.contains("project.apply_all") && l.contains("library.discard_draft"))
+        .collect();
+    assert_eq!(batches.len(), 1, "{}", ran.record);
+    assert!(batches[0].contains("library.draft_closure"));
+    let (outcome, _) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{}", ran.record);
+    assert!(
+        written_rules(&session).is_empty(),
+        "the earlier rule is gone"
+    );
+
+    // Stop: nothing changes; the drafts and their rule stay, unpublished.
+    let (mut session, sheet) = drafts_left(&dir)?;
+    let before = session.engine().drafts().items.clone();
+    let ran = again(
+        &mut session,
+        sheet,
+        Chooser {
+            picks: vec![("part/drafts", "stop")],
+            ..Chooser::default()
+        },
+    )?;
+    let (outcome, _) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Cancelled, "{}", ran.record);
+    assert_eq!(session.engine().drafts().items, before);
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    Ok(())
+}

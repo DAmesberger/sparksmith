@@ -111,7 +111,8 @@ impl Calls for Agent<'_> {
     }
 
     fn reaches(&self, entry: &EntryMeta) -> bool {
-        self.grant.reaches(metadata::declared_reach(&entry.name))
+        self.grant
+            .reaches_entry(&entry.name, metadata::declared_reach(&entry.name))
             && self
                 .grant
                 .modules

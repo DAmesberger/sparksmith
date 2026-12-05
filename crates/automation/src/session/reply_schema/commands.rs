@@ -97,7 +97,7 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             r
         }
         Sources | SourceRemove | SourceEnable | Rescan => object(&[("sources", sources(cx))], &[]),
-        SourceAdd | SourceCreate => {
+        SourceAdd | SourceCreate | SourcePersonal => {
             let key = if key == SourceAdd { "added" } else { "created" };
             object(
                 &[(key, cx.typed::<SourceInfo>()), ("sources", sources(cx))],
