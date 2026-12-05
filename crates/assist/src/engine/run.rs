@@ -10,6 +10,17 @@ use sparksmith_generator_abi::step::{Event, Outcome, Output, Request, Waits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+/// The most steps one run may take. The largest runs measured on
+/// 5 December 2026 took 99 (part design, the m2f run) and 41 (the KiCad
+/// import of the 60-part board); a part of ten times the pins stays well
+/// under. Past it the run ends failed, naming the limit.
+pub const MAX_STEPS: u64 = 10_000;
+/// The most bytes of content (replies, answers, files read, as JSON) one
+/// run may keep behind handles. The largest measured: 0.94 MB (part
+/// design, the m2f run) and 0.71 MB (the KiCad import of the 60-part
+/// board). Past it the run ends failed, naming the limit.
+pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
 /// What one step returned and took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stepped {
@@ -246,6 +257,18 @@ impl Run {
             | Event::Answer { id, .. } => Some(*id),
             _ => None,
         };
+        if self.steps >= MAX_STEPS {
+            return Err(format!(
+                "The run took {MAX_STEPS} steps, the most one run may take, so it was stopped."
+            ));
+        }
+        if self.blobs.bytes() > MAX_BLOB_BYTES {
+            return Err(format!(
+                "The run keeps {} MiB of replies, answers and files, more than the {} MiB one run may keep, so it was stopped.",
+                self.blobs.bytes().div_ceil(1024 * 1024),
+                MAX_BLOB_BYTES / (1024 * 1024)
+            ));
+        }
         if let Some(seen) = seen_as(&event)
             && !self
                 .met

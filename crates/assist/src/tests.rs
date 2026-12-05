@@ -1130,3 +1130,26 @@ fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fal
     );
     Ok(())
 }
+
+/// The run kept in `keep` stays under a tenth of each of a run's limits
+/// (steps and the content it keeps): the test runs are as large as real
+/// ones, so the limits leave them a wide margin.
+pub(crate) fn well_under_the_run_limits(keep: &std::path::Path) -> Fallible {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        run: crate::engine::Run,
+    }
+    let kept: Kept = serde_json::from_slice(&std::fs::read(keep.join(crate::engine::RUN_FILE))?)?;
+    let (steps, bytes) = (kept.run.steps(), kept.run.blobs.bytes());
+    assert!(
+        steps < crate::engine::MAX_STEPS / 10,
+        "{steps} steps, the limit {}",
+        crate::engine::MAX_STEPS
+    );
+    assert!(
+        bytes < crate::engine::MAX_BLOB_BYTES / 10,
+        "{bytes} bytes kept, the limit {}",
+        crate::engine::MAX_BLOB_BYTES
+    );
+    Ok(())
+}

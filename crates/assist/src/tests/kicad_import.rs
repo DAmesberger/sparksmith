@@ -125,6 +125,7 @@ fn run_with(
         &mut person,
         &AtomicBool::new(false),
     )?;
+    crate::tests::well_under_the_run_limits(keep.path())?;
     let sent = backend
         .wire
         .posts
