@@ -13,9 +13,37 @@ const BLOB: &str = "blob:";
 /// Content the host keeps under handles: replies, model answers, files
 /// read. A handle is text the plugin passes back and never reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "KeptBlobs")]
 pub struct Blobs {
     next: u64,
     held: BTreeMap<String, Value>,
+    /// The bytes held, as JSON: counted as each is kept, and again when a
+    /// kept run is read back.
+    #[serde(skip_serializing)]
+    bytes: u64,
+}
+
+/// [`Blobs`] as a kept run holds them: its bytes are counted again.
+#[derive(Deserialize)]
+struct KeptBlobs {
+    next: u64,
+    held: BTreeMap<String, Value>,
+}
+
+impl From<KeptBlobs> for Blobs {
+    fn from(kept: KeptBlobs) -> Self {
+        let bytes = kept.held.values().map(json_bytes).sum();
+        Self {
+            next: kept.next,
+            held: kept.held,
+            bytes,
+        }
+    }
+}
+
+/// The bytes `value` takes as JSON.
+fn json_bytes(value: &Value) -> u64 {
+    serde_json::to_string(value).map_or(0, |text| text.len() as u64)
 }
 
 impl Blobs {
@@ -23,8 +51,15 @@ impl Blobs {
     pub fn put(&mut self, value: Value) -> String {
         self.next += 1;
         let handle = format!("{BLOB}{}", self.next);
+        self.bytes = self.bytes.saturating_add(json_bytes(&value));
         self.held.insert(handle.clone(), value);
         handle
+    }
+
+    /// The bytes held, as JSON ([`crate::engine::MAX_BLOB_BYTES`]
+    /// bounds them).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn get(&self, handle: &str) -> Option<&Value> {
