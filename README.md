@@ -110,7 +110,7 @@ Open the PCB workspace, press **D** to switch between layout and 3D, and **Ctrl+
 
 - [Development](docs/development.md): build, checks, crate layout, command line, JSON lines and MCP.
 - [Architecture and product plan](docs/sparksmith-plan.md), and the [component model](docs/component-model.md).
-- [MCP and AI integration](docs/llm-integration.md), including [live MCP](docs/development.md#live-mcp) and the [datasheet assistant](docs/datasheet-assistant.md).
+- [MCP and AI integration](docs/llm-integration.md), including [live MCP](docs/development.md#live-mcp) and [plugins in the AI flow](docs/design/decision-engine.md), such as part design.
 - [Keyboard shortcuts](docs/keyboard-shortcuts.md), [push-and-shove routing](docs/push-and-shove.md), [high-speed routing](docs/high-speed-routing.md), [fabrication output](docs/fabrication-output.md).
 
 ## Licence and attribution

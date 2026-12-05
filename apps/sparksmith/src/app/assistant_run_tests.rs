@@ -90,10 +90,15 @@ fn script(after: Vec<ModelReply>) -> Vec<ModelReply> {
 }
 
 /// The demo project on the Component workspace at `window`, its chat on
-/// `replies`.
+/// `replies`, with the step runner's fixture workflow
+/// (`test-step-runner`) as its only workflow.
 pub(super) fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> {
     let mut ax = Ax::new(Workspace::Part)?;
     ax.window = window;
+    ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
+        crate::workflow_cards::tests::fixture(),
+        Some(ax.dir.path().join("conversation")),
+    );
     let script = Arc::new(Mutex::new(VecDeque::from(replies)));
     ax.app.assistant.model = Some(ChatModel {
         profile: ModelProfile::openai_compatible("scripted", 131_072),
@@ -358,7 +363,7 @@ fn offer_reply() -> ModelReply {
             id: "offer".into(),
             name: "show".into(),
             input: json!({"name": "assist.offer", "params": {
-                "workflow": "datasheet-to-component",
+                "workflow": "test-step-runner",
                 "inputs": {"part": "EXR-22"},
                 "why": "You named the part and attached its datasheet."}}),
             malformed: None,

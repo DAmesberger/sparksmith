@@ -226,7 +226,7 @@ fn unknown_objects_and_misplaced_fields_change_nothing() -> Fallible {
 fn an_offer_shows_the_workflow_card_in_the_window() -> Fallible {
     let mut session = Session::new(Engine::demo()?);
     let revision = session.engine().revision();
-    let offer = json!({"workflow": "datasheet-to-component",
+    let offer = json!({"workflow": "part-design",
         "inputs": {"part": "TLV75733PDBVR"}, "why": "You attached a datasheet."});
 
     let Err(error) = run(&mut session, None, call("assist.offer", offer.clone())) else {
@@ -257,18 +257,18 @@ fn an_offer_shows_the_workflow_card_in_the_window() -> Fallible {
     let [card] = window.offers.as_slice() else {
         return Err(format!("{:?}", window.offers).into());
     };
-    assert_eq!(card.title, "Datasheet → component");
+    assert_eq!(card.title, "Part design");
     assert_eq!(card.why, "You attached a datasheet.");
     assert_eq!(card.inputs["part"], "TLV75733PDBVR");
 
     for (params, says) in [
         (json!({"workflow": "make-coffee", "why": ""}), "no workflow"),
         (
-            json!({"workflow": "datasheet-to-component", "inputs": {"colour": "red"}, "why": ""}),
+            json!({"workflow": "part-design", "inputs": {"colour": "red"}, "why": ""}),
             "not an input",
         ),
         (
-            json!({"workflow": "datasheet-to-component", "inputs": {"part": 7}, "why": ""}),
+            json!({"workflow": "part-design", "inputs": {"part": 7}, "why": ""}),
             "inputs/part",
         ),
     ] {

@@ -420,7 +420,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("w.jsonl");
         let mark = WorkflowMark {
-            id: "datasheet-to-component".into(),
+            id: "test-step-runner".into(),
             version: "1.0".into(),
             digest: "sha256:00".into(),
         };

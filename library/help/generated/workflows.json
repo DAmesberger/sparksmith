@@ -14,20 +14,6 @@
     ]
   },
   {
-    "id": "workflow/datasheet-to-component",
-    "title": "Datasheet → component",
-    "summary": "Draft a component, symbol, package, footprint, binding and 3D model from manufacturer datasheets, every value cited, for you to review and publish.",
-    "since": "0.1.0",
-    "facts": {
-      "kind": "workflow"
-    },
-    "keywords": [
-      "make a part from this datasheet",
-      "create the component for this part number",
-      "add this chip to my library"
-    ]
-  },
-  {
     "id": "workflow/kicad-import",
     "title": "KiCad import",
     "summary": "Bring a KiCad project in as real parts and a board: each part made by a generator and held to the file's copper, the open ones listed.",

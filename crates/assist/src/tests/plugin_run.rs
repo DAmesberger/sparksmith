@@ -34,7 +34,7 @@ fn plugin(dir: &Path, edit: impl FnOnce(&mut Value)) -> Fallible<Bundle> {
         .map(|b| format!("{b:02x}"))
         .collect();
     let mut manifest: Value = serde_json::from_str(&std::fs::read_to_string(
-        root.join("library/assist/workflows/datasheet-to-component/workflow.json"),
+        root.join("crates/automation/tests/fixtures/workflows/test-step-runner/workflow.json"),
     )?)?;
     for field in ["steps", "outputs", "harness_profile"] {
         if let Some(map) = manifest.as_object_mut() {

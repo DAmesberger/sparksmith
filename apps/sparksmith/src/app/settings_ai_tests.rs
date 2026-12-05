@@ -218,9 +218,9 @@ fn the_first_screen_is_connection_and_the_rest_is_folded() -> Fallible {
         assert_eq!(saved.limits.map(|l| l.minutes), Some(45));
         unfold(&mut ax, "Workflows")?;
         assert!(
-            ax.texts.iter().any(|t| {
-                t.starts_with("Datasheet → component v") || t == "datasheet-to-component"
-            }),
+            ax.texts
+                .iter()
+                .any(|t| { t.starts_with("Part design v") || t == "part-design" }),
             "{:?}",
             ax.texts
         );
@@ -857,20 +857,20 @@ fn shipped_and_copy(
     version: &str,
 ) -> Fallible<std::path::PathBuf> {
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../library/assist/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     for (root, edit) in [(shipped, None), (user, Some(version))] {
-        let to = root.join("datasheet-to-component");
+        let to = root.join("test-step-runner");
         std::fs::create_dir_all(&to)?;
         for name in ["workflow.json", "method.md"] {
             let text = std::fs::read_to_string(from.join(name))?;
             let text = match edit {
-                Some(v) if name == "workflow.json" => text.replace("\"1.3\"", &format!("\"{v}\"")),
+                Some(v) if name == "workflow.json" => text.replace("\"1.2\"", &format!("\"{v}\"")),
                 _ => text,
             };
             std::fs::write(to.join(name), text)?;
         }
     }
-    Ok(user.join("datasheet-to-component"))
+    Ok(user.join("test-step-runner"))
 }
 
 /// Settings › AI names the person's copy of a shipped workflow either
@@ -883,21 +883,21 @@ fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
     let copy = shipped_and_copy(&shipped, &user, "1.1")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
     let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
-    assert!(title.ends_with(" v1.3"), "{title}");
+    assert!(title.ends_with(" v1.2"), "{title}");
     assert!(
         status.starts_with("Shipped · ")
             && status.contains(&format!(
-                "Your copy in {} is version 1.1, not newer than the shipped 1.3: the shipped one runs.",
+                "Your copy in {} is version 1.1, not newer than the shipped 1.2: the shipped one runs.",
                 copy.display()
             )),
         "{status}"
     );
-    shipped_and_copy(&shipped, &user, "1.4")?;
+    shipped_and_copy(&shipped, &user, "1.3")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
     let (title, status) = workflow_row(listed.first().ok_or("none listed")?);
-    assert!(title.ends_with(" v1.4"), "{title}");
+    assert!(title.ends_with(" v1.3"), "{title}");
     assert!(
-        status.starts_with("Yours, in place of the shipped 1.3 · "),
+        status.starts_with("Yours, in place of the shipped 1.2 · "),
         "{status}"
     );
     Ok(())

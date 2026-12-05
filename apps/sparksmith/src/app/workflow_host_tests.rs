@@ -11,13 +11,25 @@ fn offers(ax: &Ax) -> usize {
     ax.app.workflow_cards.offers()
 }
 
+/// A window whose workflows are the shipped ones and the retired datasheet
+/// workflow, the step runner's fixture: the palette and the `/` menu are
+/// tested on its title.
+fn with_fixture(workspace: Workspace) -> Fallible<Ax> {
+    let mut ax = Ax::new(workspace)?;
+    ax.app.workflow_cards = crate::workflow_cards::WorkflowCards::with(
+        crate::workflow_cards::tests::with_fixture(),
+        Some(ax.dir.path().join("conversation")),
+    );
+    Ok(ax)
+}
+
 /// ⌘P, "datasheet component", Enter: the palette's entry for the workflow,
 /// made from its data, shows its card. ("datasheet" alone also names the
 /// datasheet-to-body workflow, which sorts first by title.)
 #[test]
 fn the_palette_offers_a_workflow_by_its_title() -> Fallible {
     for size in [egui::vec2(1024.0, 640.0), egui::vec2(1920.0, 1080.0)] {
-        let mut ax = Ax::new(Workspace::Pcb)?;
+        let mut ax = with_fixture(Workspace::Pcb)?;
         ax.window = size;
         ax.app.palette.open();
         ax.settle();
@@ -40,10 +52,10 @@ fn the_palette_offers_a_workflow_by_its_title() -> Fallible {
     Ok(())
 }
 
-/// A PDF dropped on the window offers the datasheet workflow; a file no
-/// workflow takes is said in a toast.
+/// A PDF dropped on the window offers part design, the only shipped
+/// workflow that takes one; a file no workflow takes is said in a toast.
 #[test]
-fn a_pdf_dropped_on_the_window_offers_the_datasheet_workflow() -> Fallible {
+fn a_pdf_dropped_on_the_window_offers_part_design() -> Fallible {
     let mut ax = Ax::new(Workspace::Part)?;
     let pdf = ax.dir.path().join("tlv757p.pdf");
     std::fs::write(&pdf, b"%PDF-1.7\n1 0 obj << /Type /Page >> endobj\n")?;
@@ -55,6 +67,7 @@ fn a_pdf_dropped_on_the_window_offers_the_datasheet_workflow() -> Fallible {
     ax.drop_files(vec![dropped(&pdf), dropped(&text)]);
     ax.settle();
     assert_eq!(offers(&ax), 1);
+    ax.find(Role::Label, "Part design")?;
     // Read off the UI thread for its pages, then shown on the card.
     ax.until("the dropped PDF is read", |ax| {
         ax.find(Role::Button, "tlv757p.pdf · 1 page · 1 KB ⌄")
@@ -75,7 +88,7 @@ fn the_window_shows_an_offer_in_the_chat() -> Fallible {
     let listed = crate::workflow_cards::tests::shipped();
     let offer = sparksmith_assist::workflow::Offer::check(
         &listed,
-        "datasheet-to-component",
+        "part-design",
         serde_json::Map::new(),
         "You asked for a part.",
     )?;
@@ -106,7 +119,7 @@ impl egui::DroppedFile for Dropped {
 /// one's card in the transcript and clears the composer.
 #[test]
 fn the_slash_menu_in_the_composer_offers_a_workflow() -> Fallible {
-    let mut ax = Ax::new(Workspace::Pcb)?;
+    let mut ax = with_fixture(Workspace::Pcb)?;
     ax.key_with(Key::A, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
     ax.ctx
         .memory_mut(|m| m.request_focus(crate::assistant::Assistant::composer_id()));

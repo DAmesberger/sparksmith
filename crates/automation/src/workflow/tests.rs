@@ -1,5 +1,5 @@
-//! The workflow contract: the shipped datasheet workflow passes its load
-//! check, and every rule refuses a broken file naming the field.
+//! The workflow contract: the step runner's fixture workflow
+//! (`test-step-runner`) passes its load check, and every rule refuses a broken file naming the field.
 use super::control::{Control, ControlCard};
 use super::load::{self, Catalog, HostCatalog, Source};
 use super::*;
@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 type Fallible = std::result::Result<(), Box<dyn std::error::Error>>;
 
-const DATASHEET: &str = "datasheet-to-component";
+const DATASHEET: &str = "test-step-runner";
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -18,13 +18,18 @@ fn shipped_folder() -> PathBuf {
     repo().join("library/assist/workflows")
 }
 
+/// The step runner's fixture workflow (`test-step-runner`).
+fn fixture_folder() -> PathBuf {
+    repo().join("crates/automation/tests/fixtures/workflows")
+}
+
 fn shipped_text() -> Result<String, std::io::Error> {
-    std::fs::read_to_string(shipped_folder().join(DATASHEET).join(WORKFLOW_FILE))
+    std::fs::read_to_string(fixture_folder().join(DATASHEET).join(WORKFLOW_FILE))
 }
 
 /// The shipped workflow's method text.
 fn method_text() -> Result<String, std::io::Error> {
-    std::fs::read_to_string(shipped_folder().join(DATASHEET).join(METHOD_FILE))
+    std::fs::read_to_string(fixture_folder().join(DATASHEET).join(METHOD_FILE))
 }
 
 fn shipped() -> Result<Workflow, Box<dyn std::error::Error>> {
@@ -52,7 +57,7 @@ fn step_mut<'a>(value: &'a mut Value, id: &str) -> Option<&'a mut Value> {
 fn the_shipped_datasheet_workflow_passes_its_check() -> Fallible {
     let workflow = shipped()?;
     assert_eq!(workflow.id, DATASHEET);
-    assert_eq!(workflow.version(), Some((1, 3)));
+    assert_eq!(workflow.version(), Some((1, 2)));
     assert_eq!(workflow.harness_profile.as_deref(), Some("datasheet"));
     assert_eq!(
         workflow.offer_when,
@@ -108,15 +113,15 @@ fn harness_profiles_are_named_at_the_workflow_or_model_step() -> Fallible {
 }
 
 #[test]
-fn the_shipped_workflow_is_available_here() -> Fallible {
+fn the_fixture_workflow_is_available_here() -> Fallible {
     // Its folder loads (its method beside it) and this host meets its
     // needs. The result card's view.open is left off a host without it,
     // not a reason.
-    let listed = load::list(Some(&shipped_folder()), None, &HostCatalog);
+    let listed = load::list(Some(&fixture_folder()), None, &HostCatalog);
     let ours = listed
         .iter()
         .find(|l| l.id == DATASHEET)
-        .ok_or("the shipped workflow is listed")?;
+        .ok_or("the fixture workflow is listed")?;
     assert_eq!(ours.why_not, Vec::<String>::new());
     assert!(ours.available());
     Ok(())
@@ -173,7 +178,7 @@ fn the_shipped_index_stays_under_one_kib() -> Fallible {
     let workflow = shipped()?;
     let index = index(&[&workflow]);
     assert!(index.len() < 1024, "{} bytes: {index}", index.len());
-    assert!(index.starts_with("datasheet-to-component v1.3: "));
+    assert!(index.starts_with("test-step-runner v1.2: "));
     Ok(())
 }
 
@@ -199,12 +204,13 @@ fn availability_names_versions_entries_and_reach() -> Fallible {
     let mut workflow = shipped()?;
     assert_eq!(workflow.availability(&Fake), Vec::<String>::new());
     workflow.needs[0].major = 2;
+    let needed = workflow.needs[0].minor;
     workflow.reach.insert("library".into(), Class::Read);
     let why = workflow.availability(&Fake);
     let (major, minor) = HostCatalog.module_version("library").ok_or("no library")?;
     assert!(
         why.contains(&format!(
-            "needs library 2.5; this host has library {major}.{minor}"
+            "needs library 2.{needed}; this host has library {major}.{minor}"
         )),
         "{why:?}"
     );
@@ -251,9 +257,9 @@ fn a_folder_loads_with_its_digest_and_a_user_workflow_replaces_a_shipped_one() -
         loaded.digest
     );
 
-    // The user's copy, version 1.4, takes the shipped one's place; a
+    // The user's copy, version 1.3, takes the shipped one's place; a
     // broken folder is listed with the reason.
-    copy_folder(&theirs, DATASHEET, &text.replace("\"1.3\"", "\"1.4\""))?;
+    copy_folder(&theirs, DATASHEET, &text.replace("\"1.2\"", "\"1.3\""))?;
     copy_folder(&theirs, "broken", "{\"format\": 2}")?;
     let listed = load::list(Some(&ours), Some(&theirs), &Fake);
     let ids: Vec<&str> = listed.iter().map(|l| l.id.as_str()).collect();
@@ -269,12 +275,12 @@ fn a_folder_loads_with_its_digest_and_a_user_workflow_replaces_a_shipped_one() -
     assert!(user.available(), "{:?}", user.why_not);
     assert_eq!(
         user.loaded.as_ref().map(|l| l.workflow.version.as_str()),
-        Some("1.4")
+        Some("1.3")
     );
     assert_eq!(
         user.replaces.as_deref(),
-        Some("1.3"),
-        "named: in place of the shipped 1.3"
+        Some("1.2"),
+        "named: in place of the shipped 1.2"
     );
     Ok(())
 }
@@ -288,7 +294,7 @@ fn a_folder_is_refused_when_its_name_method_or_headings_do_not_fit() -> Fallible
         .err()
         .unwrap_or_default();
     assert!(
-        why.contains("the folder must be named datasheet-to-component"),
+        why.contains("the folder must be named test-step-runner"),
         "{why}"
     );
 
@@ -694,16 +700,17 @@ fn heading_anchors_follow_github() {
     assert_eq!(anchors, ["find-a-generator-step-3", "the-review-report"]);
 }
 
-/// `offer_when` matches structured signals only: a dropped PDF offers the
-/// datasheet workflow and fills its files input; another type, a
-/// workspace it does not name, or an issue offers nothing.
+/// `offer_when` matches structured signals only: a dropped PDF offers
+/// part design (the step runner's fixture the same way) and
+/// fills its files input; another type, a workspace it does not name, or
+/// an issue offers nothing.
 #[test]
 fn signals_offer_the_workflows_that_name_them() -> Fallible {
     let listed = load::list(Some(&shipped_folder()), None, &HostCatalog);
     let pdf = Signal::Attachment("application/pdf".into());
     let offered = offer::offered_on(&listed, &pdf);
     let ids: Vec<&str> = offered.iter().map(|l| l.workflow.id.as_str()).collect();
-    assert_eq!(ids, [DATASHEET]);
+    assert_eq!(ids, ["part-design"]);
     assert!(shipped()?.offered_on(&Signal::Attachment("Application/PDF".into())));
     for other in [
         Signal::Attachment("image/png".into()),
@@ -846,14 +853,14 @@ fn no_shipped_workflow_declares_a_limit() -> Fallible {
 /// will still ask for, in the order its input steps ask.
 #[test]
 fn an_offer_names_the_inputs_still_missing() -> Fallible {
-    let listed = load::list(Some(&shipped_folder()), None, &HostCatalog);
+    let listed = load::list(Some(&fixture_folder()), None, &HostCatalog);
     let none = Offer::check(&listed, DATASHEET, serde_json::Map::new(), "")?;
     assert_eq!(none.missing, ["datasheets", "part"]);
     let mut inputs = serde_json::Map::new();
     inputs.insert("datasheets".into(), json!(["tlv757p.pdf"]));
     let one = Offer::check(&listed, DATASHEET, inputs, "A PDF was dropped")?;
     assert_eq!(one.missing, ["part"]);
-    assert_eq!(one.version, "1.3");
+    assert_eq!(one.version, "1.2");
     let long = "x".repeat(401);
     let Err(why) = Offer::check(&listed, DATASHEET, serde_json::Map::new(), &long) else {
         return Err("a long why was taken".into());
@@ -863,7 +870,7 @@ fn an_offer_names_the_inputs_still_missing() -> Fallible {
 }
 
 /// The body workflow passes its check, is available here, offers itself on
-/// no signal (a dropped PDF stays the datasheet workflow's) and its method
+/// no signal (a dropped PDF offers part design) and its method
 /// lists its steps' entries in their order.
 #[test]
 fn the_shipped_body_workflow_passes_its_check_and_follows_its_method() -> Fallible {
@@ -925,11 +932,11 @@ fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallib
             .ok_or("not listed")?;
         Ok(one)
     };
-    for (version, older) in [("1.2", true), ("1.3", false)] {
+    for (version, older) in [("1.1", true), ("1.2", false)] {
         let copy = copy_folder(
             &theirs,
             DATASHEET,
-            &text.replace("\"1.3\"", &format!("\"{version}\"")),
+            &text.replace("\"1.2\"", &format!("\"{version}\"")),
         )?;
         let listed = load::list(Some(&ours), Some(&theirs), &Fake);
         let one = shipped_one(&listed)?;
@@ -943,7 +950,7 @@ fn a_copy_that_is_not_newer_never_beats_the_shipped_one_and_is_named() -> Fallib
         assert!(
             unused.contains(&format!("Your copy in {}", copy.display()))
                 && unused.contains(&format!(
-                    "is version {version}, not newer than the shipped 1.3"
+                    "is version {version}, not newer than the shipped 1.2"
                 ))
                 && unused.ends_with("the shipped one runs."),
             "{version} (older: {older}): {unused}"
@@ -1001,5 +1008,56 @@ fn the_library_ships_the_part_and_kicad_plugins() -> Fallible {
             .collect();
         assert_eq!(manifest["module"]["sha256"], sha.as_str(), "{id}");
     }
+    Ok(())
+}
+
+/// A retired workflow no longer ships, and a person's copy of it, which
+/// no shipped one outranks, does not run as their own: it is listed as
+/// unavailable, naming its folder and what replaced it.
+#[test]
+fn a_persons_copy_of_a_retired_workflow_does_not_run_and_says_why() -> Fallible {
+    let shipped = load::list(Some(&shipped_folder()), None, &HostCatalog);
+    for (id, _) in load::RETIRED {
+        assert!(shipped.iter().all(|l| l.id != *id), "{id} still ships");
+    }
+    let temp = tempfile::tempdir()?;
+    // The retired workflow's id on a copy of the fixture.
+    const RETIRED: &str = "datasheet-to-component";
+    let copy = copy_folder(
+        temp.path(),
+        RETIRED,
+        &shipped_text()?.replace(&format!("\"{DATASHEET}\""), &format!("\"{RETIRED}\"")),
+    )?;
+    let listed = load::list(Some(&shipped_folder()), Some(temp.path()), &HostCatalog);
+    let theirs = listed
+        .iter()
+        .find(|l| l.id == RETIRED)
+        .ok_or("the copy is listed")?;
+    assert_eq!(theirs.source, Source::User);
+    assert!(!theirs.available());
+    assert!(
+        load::available(&listed)
+            .iter()
+            .all(|l| l.workflow.id != RETIRED)
+    );
+    let why = theirs.why_not.first().cloned().unwrap_or_default();
+    assert!(
+        why.starts_with(
+            "This workflow was retired. Part design makes a part from its datasheets now."
+        ) && why.contains(&format!("Your copy in {} does not run.", copy.display())),
+        "{why}"
+    );
+    // A person's own workflow under another id still runs.
+    let own = copy_folder(
+        temp.path(),
+        "my-part",
+        &shipped_text()?.replace("\"test-step-runner\"", "\"my-part\""),
+    )?;
+    let listed = load::list(Some(&shipped_folder()), Some(temp.path()), &HostCatalog);
+    let mine = listed
+        .iter()
+        .find(|l| l.id == "my-part")
+        .ok_or(format!("{} is listed", own.display()))?;
+    assert!(mine.available(), "{:?}", mine.why_not);
     Ok(())
 }

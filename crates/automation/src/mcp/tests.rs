@@ -95,15 +95,7 @@ fn rmcp_client_discovers_and_lists_at_2026_07_28() -> Fallible<()> {
         assert_eq!(code(unknown)?, ErrorCode::INVALID_PARAMS);
         let prompts = client.list_prompts(None).await?;
         let names: Vec<&str> = prompts.prompts.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "datasheet_to_body",
-                "datasheet_to_component",
-                "kicad_import",
-                "part_design"
-            ]
-        );
+        assert_eq!(names, ["datasheet_to_body", "kicad_import", "part_design"]);
         assert_eq!(prompts.cache_scope, Some(CacheScope::Public));
         let resources = client.list_resources(None).await?;
         assert_eq!(resources.resources.len(), 1);
@@ -323,10 +315,7 @@ fn the_wire_matches_the_golden_transcript() -> Fallible<()> {
     assert_eq!(list["cacheScope"], "public");
     assert_eq!(list["_meta"][SERVER_INFO]["name"], NAME);
     assert_eq!(reply(17)["result"], *list, "the list is the same each time");
-    assert_eq!(
-        reply(8)["result"]["prompts"][1]["name"],
-        "datasheet_to_component"
-    );
+    assert_eq!(reply(8)["result"]["prompts"][1]["name"], "kicad_import");
     assert_eq!(reply(9)["result"]["resources"][0]["uri"], help::INDEX);
     assert!(discover["capabilities"]["resources"].is_object());
     assert!(discover["capabilities"]["completions"].is_object());
@@ -583,18 +572,18 @@ fn the_datasheet_prompt_serves_the_method() -> Fallible<()> {
     let mut arguments = rmcp::model::JsonObject::new();
     arguments.insert("part".into(), json!("EXM-48"));
     arguments.insert("datasheets".into(), json!("/data/exm48.pdf\n\n"));
-    let prompt = prompts::get(&workflows, "datasheet_to_component", Some(&arguments))?;
+    let prompt = prompts::get(&workflows, "test_step_runner", Some(&arguments))?;
     let text = serde_json::to_value(&prompt.messages)?.to_string();
     assert!(text.contains("Part name: EXM-48"), "{text}");
     assert!(text.contains("- /data/exm48.pdf"), "{text}");
     assert!(prompts::get(&workflows, "explain", None).is_err());
     let mut missing = rmcp::model::JsonObject::new();
     missing.insert("part".into(), json!("EXM-48"));
-    assert!(prompts::get(&workflows, "datasheet_to_component", Some(&missing)).is_err());
+    assert!(prompts::get(&workflows, "test_step_runner", Some(&missing)).is_err());
 
     let skill = &workflows
         .iter()
-        .find(|w| w.workflow.id == "datasheet-to-component")
+        .find(|w| w.workflow.id == "test-step-runner")
         .ok_or("the datasheet workflow")?
         .method;
     for tool in [

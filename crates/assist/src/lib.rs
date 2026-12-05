@@ -58,7 +58,7 @@ use workflow::control::Gauge;
 
 pub use documents::{MAX_DATASHEET_BYTES, TOKENS_PER_PAGE, pdf_pages};
 pub use profile::AssistLibrary;
-pub use run::{MAX_RESULT_CHARS, RunConfig, run};
+pub use run::{MAX_RESULT_CHARS, RunConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -102,16 +102,6 @@ impl Datasheet {
             Self::File(PathBuf::from(text))
         }
     }
-}
-
-/// What to build.
-#[derive(Clone, Debug)]
-pub struct Goal {
-    /// The part name the drafts take.
-    pub name: String,
-    pub datasheets: Vec<Datasheet>,
-    /// Extra instructions (variant, package, what to include).
-    pub notes: String,
 }
 
 /// Progress of a run, in the order it happens: what the chat draws

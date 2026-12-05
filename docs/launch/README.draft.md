@@ -156,14 +156,7 @@ cargo run --locked --profile ci -p sparksmith-cli -- stdio showcase.sparksmith
 {"command":"project.query","params":{"query":"library.search","params":{"query":"res>=10k pkg:0603","limit":10}}}
 ```
 
-To draft a component from datasheets (needs an Anthropic API key, held in memory only):
-
-```sh
-ANTHROPIC_API_KEY=… cargo run --locked --profile ci -p sparksmith-cli -- design-part \
-  --datasheet PART.pdf --name PART --out part.sparksmith   # drafts + PART.review.md; publishes nothing
-```
-
-The desktop runs the same workflow in the assistant: **Create from datasheet…** on the Component
+To make a part from its datasheets, use part design in the desktop's assistant: **Create from datasheet…** on the Component
 start page, or a PDF dropped on the window.
 
 ## Architecture
