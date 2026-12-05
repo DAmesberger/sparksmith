@@ -7,23 +7,23 @@
 //! The model reads the pin table's page and the pages the outlines give
 //! for the modes, and answers typed rows: the mode, its kind (`strapping`:
 //! the pin's level at reset selects the mode; `debug`: the pin carries a
-//! debug function in it), the pin, the state or function it takes, and the
-//! words and page that state it. Every row is then held, before anything
-//! is written:
+//! debug function in it), the pin, its state, typed, and the words and
+//! page that state it. A strapping state is a level, `high` or `low`, or
+//! `dont-care` (the mode does not read the pin); a debug state is one of
+//! the pin's own functions. The state as printed (`1`, `Any value`) is
+//! kept beside it. Each row is held on its own, before anything is
+//! written:
 //!
 //! - the pin is one the pin table gives;
-//! - the quote is printed on the page it cites and names the pin and the
-//!   state as whole words, and the mode is printed on that page;
-//! - a debug function is one of the pin's functions;
-//! - a tied state the pin table does not list is added to the pin as a
-//!   function of its own (`assist.pinout_edit`'s `functions`), so the
-//!   designer can choose the mode; the engine refuses a pin that is not
-//!   there or a function it has;
-//! - the preview of the document with them breaks no rule and no default.
+//! - every passage of the quote is printed on the page it cites; the
+//!   state as printed and the pin are words of the passages (or the pin
+//!   is named on the page, for a table row under its column), and the
+//!   mode is printed on that page;
+//! - a debug function is one of the pin's functions.
 //!
-//! A refusal goes back to the model in the checker's words while the
-//! policy allows; then what this step added is taken out again and the
-//! modes stay open, with why. Each row held is a `pin.mode` decision; the
+//! Nothing is added to the pin: a level is not a function. A row that does
+//! not hold goes back to the model with why while its attempts last, then
+//! stays open, with why ([`crate::rows`]). Each row held is a `pin.mode` decision; the
 //! pin rules take their strapping and debug rules from these and nowhere
 //! else ([`crate::rules`]).
 use crate::{Phase, Request, Stage, State, answer, decision, json, text_map, verified, written};
@@ -47,9 +47,12 @@ pub const PROMPT: &str = "device-modes";
 pub const STRAPPING: &str = "strapping";
 pub const DEBUG: &str = "debug";
 pub const KINDS: [&str; 2] = [STRAPPING, DEBUG];
-/// A tied state added as a function: the pin is read at reset.
-const TIED_DIRECTION: &str = "input";
-const TIED_SIGNAL: &str = "digital";
+/// The states of a strapping row: the level the mode needs, or none (the
+/// mode does not read the pin).
+pub const HIGH: &str = "high";
+pub const LOW: &str = "low";
+pub const DONT_CARE: &str = "dont-care";
+pub const LEVELS: [&str; 3] = [HIGH, LOW, DONT_CARE];
 
 /// One pin's state in one mode, as read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,7 +61,13 @@ pub struct Mode {
     pub mode: String,
     pub kind: String,
     pub pin: String,
+    /// Typed: for strapping, one of [`LEVELS`]; for debug, one of the
+    /// pin's functions.
     pub state: String,
+    /// The state exactly as the page prints it (`1`, `low`, `Any value`,
+    /// `MTCK`): a word of the quote's passages.
+    #[serde(default)]
+    pub printed: String,
     pub quote: Passages,
     pub page: u32,
 }
@@ -150,14 +159,6 @@ impl Mode {
     }
 }
 
-/// A function this step added to a row of the working pinout.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(crate = "sparksmith_generator_sdk::step::serde")]
-pub struct Added {
-    pub row: String,
-    pub label: String,
-}
-
 impl Work {
     /// A new chunk: none of the last one's rows, held, sent back or given
     /// up, and no attempts counted.
@@ -190,10 +191,7 @@ pub struct Work {
     /// The modes as read; once held, as written.
     #[serde(default)]
     pub modes: Vec<Mode>,
-    /// The functions this step added to the working pinout.
-    #[serde(default)]
-    pub added: Vec<Added>,
-    /// The modes in hand are held and applied: their rules are made.
+    /// The modes in hand are held: their rules are made.
     #[serde(default)]
     pub held: bool,
     /// The chunk of pin-table rows in hand (its first row and how many it
@@ -204,12 +202,10 @@ pub struct Work {
     pub per: u32,
     #[serde(default)]
     pub next_per: u32,
-    /// Over the chunks so far: the pin states held, the tied states added,
-    /// and the chunks left open, with the last one's why.
+    /// Over the chunks so far: the pin states held, and the chunks left
+    /// open, with the last one's why.
     #[serde(default)]
     pub read: u32,
-    #[serde(default)]
-    pub tied: u32,
     #[serde(default)]
     pub open: u32,
     #[serde(default)]
@@ -236,7 +232,6 @@ pub fn start(state: &mut State) -> Vec<Request> {
     work.per = crate::pins::CHUNK;
     work.next_per = work.per;
     work.read = 0;
-    work.tied = 0;
     work.open = 0;
     work.why.clear();
     if state.pins != "applied" || state.pin_doc.is_empty() {
@@ -354,182 +349,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: work.text.clone(),
             want: vec!["/text".into()],
         },
-        "dev-edit" | "dev-clear" => call(
-            "assist.pinout_edit",
-            edit_params(state, what == "dev-clear"),
-            &["/handle"],
-        ),
-        "dev-preview" => {
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Target {
-                target: &'static str,
-                id: u64,
-            }
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Preview<'a> {
-                handle: &'a str,
-                target: Target,
-            }
-            call(
-                "assist.pinout_preview",
-                json(&Preview {
-                    handle: &state.pin_doc,
-                    target: Target {
-                        target: "draft",
-                        id: state.component_draft,
-                    },
-                }),
-                &["/findings"],
-            )
-        }
-        "dev-apply" => {
-            #[derive(Serialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Apply<'a> {
-                handle: &'a str,
-                expected_revision: u64,
-            }
-            call(
-                "assist.pinout_apply",
-                json(&Apply {
-                    handle: &state.pin_doc,
-                    expected_revision: state.revision,
-                }),
-                &[],
-            )
-        }
         _ => return None,
     })
-}
-
-/// The tied states the modes name that the pin table does not list, each
-/// pin and state once: what the working pinout must hold.
-fn tied(state: &State) -> Vec<Added> {
-    let mut out: Vec<Added> = Vec::new();
-    for mode in &state.devices.modes {
-        if mode.kind != STRAPPING {
-            continue;
-        }
-        let Some(pin) = pin(state, &mode.pin) else {
-            continue;
-        };
-        let label = mode.state.trim();
-        let listed = pin.functions.iter().any(|l| l == label);
-        let row = pin.row.clone();
-        if !listed && !out.iter().any(|a| a.row == row && a.label == label) {
-            out.push(Added {
-                row,
-                label: label.to_string(),
-            });
-        }
-    }
-    out
-}
-
-/// `assist.pinout_edit` adding the tied states not yet added and taking
-/// out those added before that no row names now; for `clear`, taking out
-/// all this step added.
-fn edit_params(state: &State, clear: bool) -> String {
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Function<'a> {
-        label: &'a str,
-        direction: &'static str,
-        signal: &'static str,
-    }
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Add<'a> {
-        row: &'a str,
-        function: Function<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Take<'a> {
-        row: &'a str,
-        label: &'a str,
-    }
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Patch<'a> {
-        row: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        default: Option<&'a str>,
-    }
-    #[derive(Serialize)]
-    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-    struct Edit<'a> {
-        handle: &'a str,
-        functions: Vec<Add<'a>>,
-        remove_functions: Vec<Take<'a>>,
-        defaults: Vec<Patch<'a>>,
-    }
-    let wanted = if clear { Vec::new() } else { tied(state) };
-    let added = &state.devices.added;
-    let functions = wanted
-        .iter()
-        .filter(|w| !added.contains(w))
-        .map(|w| Add {
-            row: &w.row,
-            function: Function {
-                label: &w.label,
-                direction: TIED_DIRECTION,
-                signal: TIED_SIGNAL,
-            },
-        })
-        .collect();
-    let remove_functions = added
-        .iter()
-        .filter(|a| !wanted.contains(a))
-        .map(|a| Take {
-            row: &a.row,
-            label: &a.label,
-        })
-        .collect();
-    // A pin with one function always takes it; with a tied state beside
-    // it, that function is made its default (as the pins are written), so
-    // nothing changes for a design that does not choose the mode. Without
-    // the tied state again, the default goes with it.
-    let only = |row: &str| -> Option<&str> {
-        state
-            .devices
-            .pins
-            .iter()
-            .find(|p| p.row == row)
-            .and_then(|p| match p.functions.as_slice() {
-                [only] => Some(only.as_str()),
-                _ => None,
-            })
-    };
-    let mut defaults: Vec<Patch<'_>> = Vec::new();
-    for a in wanted.iter().chain(added.iter()) {
-        let kept = wanted.iter().any(|w| w.row == a.row);
-        if let Some(function) = only(&a.row)
-            && !state.modes.written.contains(&a.row)
-            && !defaults.iter().any(|d| d.row == a.row)
-        {
-            defaults.push(Patch {
-                row: &a.row,
-                default: kept.then_some(function),
-            });
-        }
-    }
-    json(&Edit {
-        handle: &state.pin_doc,
-        functions,
-        remove_functions,
-        defaults,
-    })
-}
-
-/// The function of a pin of the chunk that the pin table gives one.
-fn only_function<'s>(state: &'s State, name: &str) -> Option<&'s str> {
-    match pin(state, name).map(|p| p.functions.as_slice()) {
-        Some([only]) => Some(only.as_str()),
-        _ => None,
-    }
 }
 
 /// The model's rows, read: their shape first, then each held to its page.
@@ -640,11 +461,8 @@ fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
     }
     if state.devices.modes.is_empty() {
         requests.extend(advance(state));
-    } else if tied(state).is_empty() && state.devices.added.is_empty() {
-        // Nothing to add: the pin table lists every state.
-        requests.extend(settled(state));
     } else {
-        requests.extend(crate::ask(state, "dev-edit", Phase::Devices));
+        requests.extend(settled(state));
     }
     requests
 }
@@ -677,7 +495,6 @@ fn advance(state: &mut State) -> Vec<Request> {
     let (_, to) = span(state);
     let work = &mut state.devices;
     work.modes.clear();
-    work.added.clear();
     work.held = false;
     work.clear_rows();
     if to < state.terminals {
@@ -715,23 +532,21 @@ fn advance(state: &mut State) -> Vec<Request> {
             "The datasheet states no device mode.",
         );
     }
-    let (read, tied, open) = (work.read, work.tied, work.open);
+    let (read, open) = (work.read, work.open);
     let why = crate::pins::cut(work.why.clone());
     if open == 0 {
         handed_on(
             state,
             Vec::new(),
             crate::STATUS_DONE,
-            &format!("{read} pin state(s) read; {tied} tied state(s) added as functions."),
+            &format!("{read} pin state(s) read."),
         )
     } else {
         handed_on(
             state,
             Vec::new(),
             crate::STATUS_OPEN,
-            &format!(
-                "{read} pin state(s) read; {tied} tied state(s) added as functions; not written: {why}"
-            ),
+            &format!("{read} pin state(s) read; not written: {why}"),
         )
     }
 }
@@ -756,14 +571,14 @@ fn shape_why(mode: &Mode, earlier: &[&Mode]) -> Option<String> {
             KINDS.join(" or ")
         ));
     }
-    if [&mode.mode, &mode.pin, &mode.state]
+    if [&mode.mode, &mode.pin, &mode.state, &mode.printed]
         .iter()
         .any(|text| text.trim().is_empty())
         || mode.quote.is_empty()
         || mode.page == 0
     {
         return Some(
-            "give the mode, the pin, its state, and the words and page that state it.".into(),
+            "give the mode, the pin, its state, the state as printed, and the words and page that state it.".into(),
         );
     }
     if let Some(bad) = [&mode.pin, &mode.state]
@@ -772,6 +587,17 @@ fn shape_why(mode: &Mode, earlier: &[&Mode]) -> Option<String> {
     {
         return Some(format!(
             "\"{bad}\" is not a name as the datasheet prints it."
+        ));
+    }
+    // A strapping state is typed: the level, or none; never the printed
+    // words, which go in `printed`.
+    if mode.kind == STRAPPING && !LEVELS.contains(&mode.state.trim()) {
+        return Some(format!(
+            "{} in {}: a strapping state is {}, not \"{}\"; give the printed words in printed.",
+            mode.pin.trim(),
+            mode.mode,
+            LEVELS.join(", "),
+            mode.state.trim()
         ));
     }
     if earlier.iter().any(|m| m.id() == mode.id()) {
@@ -840,10 +666,10 @@ fn row_why(
             mode.page
         ));
     }
-    if !crate::modes::stated(&mode.quote.text(), &mode.state) {
+    if !crate::modes::stated(&mode.quote.text(), &mode.printed) {
         return Some(format!(
-            "{row}: the quote does not give the state {} as a word of its own.",
-            mode.state
+            "{row}: the quote does not give the state as printed, {}, as a word of its own.",
+            mode.printed.trim()
         ));
     }
     // The pin may be named by its name or by any of its functions (IO36
@@ -921,64 +747,6 @@ pub fn replied(
             let pages = crate::rules::sections(&page.text);
             judged(state, &pages)
         }
-        ("dev-edit", Some(refusal)) => again(
-            state,
-            format!(
-                "The engine refused the tied states: {}. Name each pin as the pin table gives it.",
-                refusal.message
-            ),
-        ),
-        ("dev-edit", None) => {
-            state.devices.added = tied(state);
-            crate::ask(state, "dev-preview", Phase::Devices)
-        }
-        ("dev-preview", Some(refusal)) => give_up(
-            state,
-            &format!("the preview was refused: {}", refusal.message),
-        ),
-        ("dev-preview", None) => {
-            #[derive(Default, Deserialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Finding {
-                #[serde(default)]
-                code: String,
-                #[serde(default)]
-                message: String,
-            }
-            #[derive(Default, Deserialize)]
-            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Found {
-                #[serde(rename = "/findings", default)]
-                findings: Vec<Finding>,
-            }
-            let found: Found = decode!(state, view, "the engine's reply");
-            let broken: Vec<String> = found
-                .findings
-                .into_iter()
-                .filter(|f| crate::modes::BROKEN.contains(&f.code.as_str()))
-                .map(|f| f.message)
-                .collect();
-            if broken.is_empty() {
-                crate::ask(state, "dev-apply", Phase::Devices)
-            } else {
-                again(
-                    state,
-                    format!(
-                        "With these states the part breaks its own rules: {}",
-                        broken.join(" ")
-                    ),
-                )
-            }
-        }
-        ("dev-apply", Some(refusal)) => give_up(
-            state,
-            &format!("the import was refused: {}", refusal.message),
-        ),
-        ("dev-apply", None) => settled(state),
-        ("dev-clear", _) => {
-            state.devices.added.clear();
-            unsettled(state)
-        }
         _ => Vec::new(),
     }
 }
@@ -995,14 +763,10 @@ fn again(state: &mut State, why: String) -> Vec<Request> {
     }
 }
 
-/// Nothing is written: what this step added is taken out first.
+/// Nothing is written: the modes stay open with why.
 fn give_up(state: &mut State, why: &str) -> Vec<Request> {
     state.devices.note = crate::pins::cut(why.to_string());
-    if state.devices.added.is_empty() {
-        unsettled(state)
-    } else {
-        crate::ask(state, "dev-clear", Phase::Devices)
-    }
+    unsettled(state)
 }
 
 /// The modes stay open with why, and the run goes on.
@@ -1041,9 +805,6 @@ fn settled(state: &mut State) -> Vec<Request> {
     work.read = work
         .read
         .saturating_add(u32::try_from(work.modes.len()).unwrap_or(u32::MAX));
-    work.tied = work
-        .tied
-        .saturating_add(u32::try_from(work.added.len()).unwrap_or(u32::MAX));
     // The chunk's strapping and debug rules, made from these decisions.
     requests.extend(crate::rules::mode_rules(state));
     requests
@@ -1072,26 +833,15 @@ fn decisions_of(state: &State, modes: &[Mode], held: bool, note: &str) -> Vec<De
     modes
         .iter()
         .map(|mode| {
-            let added = pin(state, &mode.pin).is_some_and(|p| {
-                state
-                    .devices
-                    .added
-                    .iter()
-                    .any(|a| a.label == mode.state.trim() && a.row == p.row)
-            });
-            let kept = only_function(state, &mode.pin).filter(|_| added);
-            let why = if let Some(kept) = kept {
-                format!(
-                    "Page {} states it: {}. The pin table does not list {}: added as a function of {}, which keeps {kept}, its only function before, as its default.",
-                    mode.page, mode.quote, mode.state, mode.pin
-                )
-            } else if added {
-                format!(
-                    "Page {} states it: {}. The pin table does not list {}: added as a function of {}.",
-                    mode.page, mode.quote, mode.state, mode.pin
-                )
-            } else {
-                format!("Page {} states it: {}", mode.page, mode.quote)
+            let why = match mode.state.trim() {
+                DONT_CARE => format!(
+                    "Page {} states it: {} ({} as printed: the mode does not read the pin; no rule).",
+                    mode.page, mode.quote, mode.printed.trim()
+                ),
+                _ => format!(
+                    "Page {} states it: {} ({} as printed).",
+                    mode.page, mode.quote, mode.printed.trim()
+                ),
             };
             let question = if held {
                 format!(
@@ -1170,9 +920,31 @@ mod tests {
             kind: kind.into(),
             pin: pin.into(),
             state: state.into(),
+            printed: state.into(),
             quote: Passages(vec![format!("{pin} {state} Download Boot")]),
             page: 3,
         }
+    }
+
+    #[test]
+    fn a_strapping_state_is_typed_a_level_or_none_never_the_printed_words() {
+        for level in LEVELS {
+            assert_eq!(shape(&[mode("strapping", "IO60", level)]), None, "{level}");
+        }
+        // As printed in Table 4-3 (1, 0, Any value): refused, naming the
+        // typed states; the printed words belong in printed.
+        for printed in ["1", "0", "Any value"] {
+            assert!(
+                shape(&[mode("strapping", "IO60", printed)])
+                    .is_some_and(|w| w.contains("a strapping state is high, low, dont-care")),
+                "{printed}"
+            );
+        }
+        // A debug state is a function name, not a level.
+        assert_eq!(shape(&[mode("debug", "IO54", "MTDO")]), None);
+        let mut unprinted = mode("strapping", "IO60", "high");
+        unprinted.printed.clear();
+        assert!(shape(&[unprinted]).is_some_and(|w| w.contains("the state as printed")));
     }
 
     #[test]
