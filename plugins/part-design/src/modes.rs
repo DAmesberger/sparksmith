@@ -1,5 +1,5 @@
 //! Step 2 of the flow, the pin modes (`docs/design/decision-engine.md`
-//! §7.1): which function each pin takes when nothing is selected, its
+//! Â§7.1): which function each pin takes when nothing is selected, its
 //! default. It runs after the pins are applied to the made part's draft
 //! ([`crate::next`]); with pins that were not applied it is not reached,
 //! and says so.
@@ -46,7 +46,7 @@ pub const PROMPT: &str = "pin-defaults";
 /// The layout of the item that asks the person for the defaults left open
 /// (`data/items/defaults.json`).
 pub const LAYOUT: &str = "defaults";
-/// The item's answering part, once per pin (`default/0`, `default/1`, …).
+/// The item's answering part, once per pin (`default/0`, `default/1`, â¦).
 const CHOICE: &str = "default";
 /// The option for no default: a state at reset.
 const NO_DEFAULT: &str = "";
@@ -766,7 +766,7 @@ pub fn stated(page: &str, phrase: &str) -> bool {
     !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
 }
 
-/// `text` with its first letter capital (`pages 14 to 15` → `Pages 14 to 15`).
+/// `text` with its first letter capital (`pages 14 to 15` â `Pages 14 to 15`).
 fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -801,18 +801,30 @@ fn printed_page(pages: &BTreeMap<u32, String>, printed: &str) -> u32 {
         .map_or(0, |(n, _)| *n)
 }
 
-/// Where `row` is printed: its own page of the pin table, else the
-/// table's first.
+/// Where `row` is printed: its own page of the pin table; else, for a
+/// table over several pages, the whole range ("pp. 14–15 pin table",
+/// no one page), never a page that may not print it.
 fn evidence(pages: &crate::Pages, row: Option<&Stated>) -> Evidence {
     let quote = row.map_or("", |r| r.printed.as_str());
+    let found = row.map_or(0, |r| r.page);
+    let (page, location) = if found != 0 {
+        (found, "pin table".to_string())
+    } else if pages.pin_table_last > pages.pin_table {
+        (
+            0,
+            format!(
+                "pp. {}\u{2013}{} pin table",
+                pages.pin_table, pages.pin_table_last
+            ),
+        )
+    } else {
+        (pages.pin_table, "pin table".to_string())
+    };
     Evidence {
         source: Source::Document,
         reference: pages.document.clone(),
-        page: row
-            .map(|r| r.page)
-            .filter(|p| *p != 0)
-            .unwrap_or(pages.pin_table),
-        location: "pin table".into(),
+        page,
+        location,
         quote: quote.into(),
     }
 }
@@ -1266,10 +1278,20 @@ mod tests {
             ..Stated::default()
         };
         assert_eq!(evidence(&pages, Some(&row)).page, 15);
-        // Not found: the table's first page, as before.
+        // Not found: the whole range, no one page that may not print it.
         let unknown = Stated { page: 0, ..row };
-        assert_eq!(evidence(&pages, Some(&unknown)).page, 14);
-        assert_eq!(evidence(&pages, None).page, 14);
+        for cited in [evidence(&pages, Some(&unknown)), evidence(&pages, None)] {
+            assert_eq!(
+                (cited.page, cited.location.as_str()),
+                (0, "pp. 14\u{2013}15 pin table")
+            );
+        }
+        // A table on one page: that page.
+        let one = crate::Pages {
+            pin_table: 14,
+            ..crate::Pages::default()
+        };
+        assert_eq!(evidence(&one, Some(&unknown)).page, 14);
     }
 
     #[test]

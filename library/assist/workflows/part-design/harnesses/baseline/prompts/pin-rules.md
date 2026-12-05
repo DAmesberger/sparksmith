@@ -10,7 +10,7 @@ List each restriction the datasheet states on the pins as one rule, filled into 
 - `message`: what the designer is told, in a sentence.
 - `quote` and `page`: the datasheet's words that state the restriction, exactly as printed, and their page. A restriction the datasheet does not state: leave the quote empty and the page 0; the person decides on it.
 
-Give no rule the datasheet does not bear out. Give an empty list when it states none.
+Give no rule the datasheet does not bear out. Give an empty list when it states none. When some rules are sent back with why, give those again, corrected; the rules that held are kept.
 
 {{note}}
 
