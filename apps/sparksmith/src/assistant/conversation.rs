@@ -21,6 +21,9 @@ pub enum State {
     Running,
     /// A turn waits for the person's Allow or Deny.
     Waiting,
+    /// A plugin run waits for the window, which asks the person a question
+    /// (or opens or saves a file); it goes on by itself once answered.
+    Window,
     /// The person stopped the last turn.
     Stopped,
     /// The last turn ended early, and why (a limit, a failed request).
@@ -35,13 +38,14 @@ impl State {
             Self::Idle => "Ready",
             Self::Running => "Working…",
             Self::Waiting => "Waiting for you",
+            Self::Window => "Waiting for you to answer the window's question",
             Self::Stopped => "Stopped",
             Self::Error(_) => "Stopped early",
         }
     }
 
     pub fn busy(&self) -> bool {
-        matches!(self, Self::Running | Self::Waiting)
+        matches!(self, Self::Running | Self::Waiting | Self::Window)
     }
 }
 

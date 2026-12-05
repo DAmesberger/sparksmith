@@ -571,3 +571,18 @@ fn a_cell_holding_a_handle_shows_what_the_run_held_there() -> Fallible {
     );
     Ok(())
 }
+
+/// While a call of the run waits for the window, the block's line says so
+/// from the run's state, and goes back to running once the window is free.
+#[test]
+fn a_run_waiting_for_the_window_says_so_and_goes_on() {
+    let mut block = RunBlock::new("Part design");
+    assert_eq!(block.line(), "running");
+    block.window = Some("A file operation or file question is open in the window".into());
+    assert_eq!(
+        block.line(),
+        "waiting for you to answer the window's question"
+    );
+    block.window = None;
+    assert_eq!(block.line(), "running");
+}

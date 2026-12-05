@@ -1970,14 +1970,52 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
 /// A reply that does not read ends the run as failed, naming the codec's
 /// words: never taken as an empty reply.
 pub(crate) fn unreadable(state: &mut State, why: String) -> Vec<Request> {
+    let stage = stage_of(state.phase);
+    failed(state, stage, &why)
+}
+
+/// The stage a phase belongs to, whose line a failure's reason goes on.
+fn stage_of(phase: Phase) -> &'static str {
+    match phase {
+        Phase::PinText
+        | Phase::Pins
+        | Phase::PinCite
+        | Phase::PinEdit
+        | Phase::PinCount
+        | Phase::PinPreview
+        | Phase::PinVote
+        | Phase::PinCheck
+        | Phase::PinFix
+        | Phase::PinApply => STAGE_PINS,
+        Phase::Modes => Stage::Modes.name(),
+        Phase::Devices => Stage::Devices.name(),
+        Phase::Rules => Stage::Rules.name(),
+        Phase::Marking => Stage::Marking.name(),
+        Phase::PartNumber
+        | Phase::Manufacturer
+        | Phase::PartDraft
+        | Phase::Checks
+        | Phase::Review
+        | Phase::Publish => Stage::Publish.name(),
+        _ => STAGE_PACKAGE,
+    }
+}
+
+/// End failed. The reason, which may be a refusal's, the codec's or the
+/// model's words, goes on `stage`'s line, which is text. The summary is a
+/// name (at most [`limits::NAME_BYTES`]): fixed words and the part's name
+/// only, never outside text.
+pub(crate) fn failed(state: &mut State, stage: &str, why: &str) -> Vec<Request> {
+    report(state, stage, STATUS_FAILED, why);
+    let summary = cut_to(
+        &format!(
+            "{}: the {stage} stage failed; its line says why.",
+            state.part
+        ),
+        limits::NAME_BYTES,
+    );
     let result = result(state, "", "", "");
-    end(
-        state,
-        Phase::Failed,
-        Outcome::Failed,
-        format!("{}: {why}", state.part),
-        result,
-    )
+    end(state, Phase::Failed, Outcome::Failed, summary, result)
 }
 
 fn refused(state: &mut State, what: &str, phase: Phase, limit: u32, why: String) -> Vec<Request> {
@@ -1986,14 +2024,7 @@ fn refused(state: &mut State, what: &str, phase: Phase, limit: u32, why: String)
         state.attempt += 1;
         ask(state, what, phase)
     } else {
-        let result = result(state, "", "", "");
-        end(
-            state,
-            Phase::Failed,
-            Outcome::Failed,
-            format!("{}: {why}", state.part),
-            result,
-        )
+        failed(state, STAGE_PACKAGE, &why)
     }
 }
 
@@ -2656,7 +2687,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 // Stopped: what this run drafted is dropped again; the run
                 // ends with the drafts as they were.
                 ("drafts-undo", None) => {
-                    let summary = format!("Stopped: {} has drafts, kept as they are.", state.part);
+                    let summary = pins::cut(format!(
+                        "Stopped: {} has drafts, kept as they are.",
+                        state.part
+                    ));
                     let result = result(&state, "", "", "");
                     end(
                         &mut state,
@@ -2887,14 +2921,27 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         )
                     }
                 }
-                ("make", Some(refusal)) => {
-                    // The generator's own words go back to the model.
+                // The generator's own typed refusal of the values (`param.*`): its
+                // words go back to the model, then to the person on the values
+                // card.
+                ("make", Some(refusal)) if refusal.code.starts_with("param.") => {
                     state.values_by_generator = true;
                     values_refused(
                         &mut state,
                         format!("The generator refused these values: {}", refusal.message),
                     )
                 }
+                // Any other refusal is not about the values: no choice of
+                // values answers it. The run ends with it in its own words on
+                // the package's line.
+                ("make", Some(refusal)) => failed(
+                    &mut state,
+                    STAGE_PACKAGE,
+                    &format!(
+                        "Making the package was refused ({}): {}",
+                        refusal.code, refusal.message
+                    ),
+                ),
                 ("match", Some(refusal)) => {
                     // The engine could not read what the model gave of the
                     // package: its words go back to the model.
@@ -3129,13 +3176,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     modes::replied(&mut state, what, &view, refusal.map(|r| r.message))
                 }
                 (what, Some(refusal)) => {
-                    let result = result(&state, "", "", "");
-                    end(
+                    let stage = stage_of(state.phase);
+                    failed(
                         &mut state,
-                        Phase::Failed,
-                        Outcome::Failed,
-                        format!("The {what} step was refused: {}", refusal.message),
-                        result,
+                        stage,
+                        &format!("The {what} step was refused: {}", refusal.message),
                     )
                 }
                 ("outline", None) => {
@@ -3886,8 +3931,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         requests.extend(ask(&mut state, "drafts-undo", Phase::PinPreview));
                     }
                     _ => {
-                        let summary =
-                            format!("Stopped: {} has drafts, kept as they are.", state.part);
+                        let summary = pins::cut(format!(
+                            "Stopped: {} has drafts, kept as they are.",
+                            state.part
+                        ));
                         let result = result(&state, "", "", "");
                         requests.extend(end(
                             &mut state,
@@ -4234,6 +4281,72 @@ mod tests {
         };
         assert!(summary.len() <= limits::NAME_BYTES);
         assert!(result.contains("\"stages\":[{\"reason\""), "{result}");
+        Ok(())
+    }
+
+    /// Only the generator's own typed refusal of the values (`param.*`)
+    /// reaches the values card. Any other refusal of the package's making
+    /// (the window busy, out of reach) ends the run with its words on the
+    /// package's line. No refusal text becomes the summary, which is a
+    /// name, however long the refusal and the part's name.
+    #[test]
+    fn a_refusal_not_the_generator_s_is_never_a_values_card_or_a_name() -> Result<(), String> {
+        let long = "the window is busy with something ".repeat(12);
+        for code in ["param.out_of_range", "gate.reach", "live.busy"] {
+            let mut state = started(&"Exemplar EXR-6DBVR ".repeat(40))?;
+            // Attempts spent, with the `ask` policy: a values refusal goes to
+            // the person now.
+            state.attempt = state.attempts_values;
+            state.ask_lands = true;
+            let entry = open(&mut state, "make", 0);
+            let (state, requests) = step(
+                Some(state),
+                Event::Reply {
+                    id: entry.id,
+                    handle: String::new(),
+                    view: String::new(),
+                    cut: false,
+                    revision: None,
+                    refusal: Some(sparksmith_generator_sdk::step::wire::Refusal {
+                        code: code.into(),
+                        message: format!("Refused library.generate_part: {long}"),
+                    }),
+                },
+            )?;
+            let values_card = requests.iter().any(
+                |r| matches!(r, Request::Decide { decision, .. } if decision.kind == KIND_VALUES),
+            );
+            let generator_s = code.starts_with("param.");
+            assert!(values_card || !generator_s, "{code}: {requests:?}");
+            if !generator_s {
+                assert!(!values_card, "{code} became a values card");
+                let package = state
+                    .stages
+                    .iter()
+                    .find(|s| s.stage == STAGE_PACKAGE)
+                    .ok_or("no package line")?;
+                assert_eq!(package.status, STATUS_FAILED);
+                assert!(package.reason.contains(code), "{}", package.reason);
+            }
+            for request in &requests {
+                if let Request::Done { summary, .. } = request {
+                    assert!(
+                        summary.len() <= limits::NAME_BYTES,
+                        "{} bytes",
+                        summary.len()
+                    );
+                    assert!(!summary.contains("window is busy"), "{summary}");
+                    assert!(!summary.contains("Refused"), "{summary}");
+                }
+            }
+            // What the plugin asks for passes the wire's own check.
+            sparksmith_generator_sdk::step::wire::Output {
+                state: String::new(),
+                requests,
+            }
+            .check()
+            .map_err(|p| format!("{code}: {}", p.message))?;
+        }
         Ok(())
     }
 

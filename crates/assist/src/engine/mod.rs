@@ -26,7 +26,10 @@ mod view;
 mod tests;
 
 pub use bundle::{Bundle, Chosen, Harness, How};
-pub use drive::{Called, End, Host, ModelAnswered, ModelAsk, Shown, Start, Waited, resume, start};
+pub use drive::{
+    Called, End, Host, ModelAnswered, ModelAsk, Shown, Start, WINDOW_BUSY, Waited, WindowWait,
+    resume, start,
+};
 pub use host::{
     CHILD_IDS, CHILDREN_FOLDER, MAX_CHILDREN, Person, PluginOutcome, PluginRun, RECORD_FILE,
     RUN_FILE, resume_plugin, run_plugin,

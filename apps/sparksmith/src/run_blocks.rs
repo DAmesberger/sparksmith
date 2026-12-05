@@ -110,6 +110,10 @@ pub struct RunBlock {
     steps: Vec<Step>,
     /// The items and decisions the run waits on now.
     waiting: BTreeSet<u32>,
+    /// What the window is busy with while a call of the run waits for it
+    /// (the window asks a question, opens or saves a file): the run goes
+    /// on by itself once it is free.
+    pub window: Option<String>,
     /// A run is going on behind the block.
     pub live: bool,
     ended: Option<Ending>,
@@ -150,6 +154,7 @@ impl RunBlock {
             items: BTreeMap::new(),
             steps: Vec::new(),
             waiting: BTreeSet::new(),
+            window: None,
             live: true,
             ended: None,
             failed: None,
@@ -636,7 +641,9 @@ impl RunBlock {
             (Some(ending), _) => ending.summary.clone(),
             (None, Some(why)) => format!("failed: {why}"),
             (None, None) if self.live => {
-                if self.waiting.is_empty() {
+                if self.window.is_some() {
+                    "waiting for you to answer the window's question".into()
+                } else if self.waiting.is_empty() {
                     "running".into()
                 } else {
                     "waits for you".into()
@@ -1317,7 +1324,16 @@ fn show_block(
                         params,
                         reply,
                     } => {
+                        let waiting;
                         let (state, level) = match reply {
+                            // The call waits for the window: what it is busy with.
+                            None if block.window.is_some() => {
+                                waiting = format!(
+                                    "waiting for the window: {}",
+                                    block.window.as_deref().unwrap_or_default()
+                                );
+                                (waiting.as_str(), Some(crate::kit::severity::Level::Warning))
+                            }
                             None => ("running", None),
                             Some((_, true)) => ("done", Some(crate::kit::severity::Level::Ok)),
                             Some((_, false)) => {

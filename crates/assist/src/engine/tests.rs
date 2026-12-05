@@ -47,6 +47,13 @@ struct World {
     revision: Option<u64>,
     /// The run as it was after each step: what a host keeps.
     kept: Vec<String>,
+    /// How many more calls the window refuses as busy (a question is
+    /// open in it), and what each wait was told and how the waits ended.
+    busy: u32,
+    window_waits: Vec<String>,
+    window_freed: u32,
+    /// The person presses Stop while a call waits for the window.
+    stop_while_busy: bool,
 }
 
 impl World {
@@ -62,6 +69,16 @@ impl World {
 impl Host for World {
     fn call(&mut self, entry: &str, _params: Value, _dry_run: bool) -> Called {
         self.calls.push(entry.to_owned());
+        if self.busy > 0 {
+            self.busy -= 1;
+            return Called {
+                result: Err(Refusal {
+                    code: "live.busy".into(),
+                    message: "The window is asking whether to recover an earlier session".into(),
+                }),
+                revision: self.revision,
+            };
+        }
         if let Some((n, stop)) = self.stop_at_call
             && self.calls.len() == n
         {
@@ -145,6 +162,19 @@ impl Host for World {
     fn checkpoint(&mut self, label: &str) -> Result<(), String> {
         self.labels.push(label.to_owned());
         Ok(())
+    }
+
+    fn window_busy(&mut self, why: &str) -> WindowWait {
+        self.window_waits.push(why.to_owned());
+        if self.stop_while_busy {
+            WindowWait::Stop
+        } else {
+            WindowWait::Retry
+        }
+    }
+
+    fn window_free(&mut self) {
+        self.window_freed += 1;
     }
 
     fn revision(&mut self) -> Option<u64> {
@@ -1139,4 +1169,74 @@ fn a_run_past_the_content_limit_ends_failed_naming_it() {
     );
     assert_eq!(host.calls, 4);
     assert!(run.blobs.bytes() > MAX_BLOB_BYTES);
+}
+
+/// A run started while the window asks a question (a recovery, a save)
+/// waits: each call the window refuses as busy is made again once it is
+/// free, the plugin never hears it was busy and spends no attempt, and the
+/// run goes on by itself to its end.
+#[test]
+fn a_call_the_busy_window_refuses_waits_and_the_run_goes_on_by_itself() -> Fallible {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let module = runtime.load(&fixture()?).map_err(|f| f.to_string())?;
+    let mut world = World::new(&[5], 0);
+    world.busy = 3;
+    let mut run = Run::new();
+    let end = start(
+        &mut run,
+        &module,
+        &mut world,
+        begin(3),
+        &AtomicBool::new(false),
+    );
+    assert!(made(&end), "{end:?}");
+    // Three waits, all told what the window is busy with; one free.
+    assert_eq!(world.window_waits.len(), 3);
+    assert!(world.window_waits.iter().all(|w| w.contains("recover")));
+    assert_eq!(world.window_freed, 1);
+    // The first call was made four times; the plugin heard one reply.
+    assert_eq!(
+        world
+            .calls
+            .iter()
+            .filter(|c| *c == "assist.document_text")
+            .count(),
+        5,
+        "{:?}",
+        world.calls
+    );
+    assert!(
+        !run.rows().iter().any(|row| matches!(
+            &row.event,
+            Event::Reply { refusal: Some(r), .. } if r.code == "live.busy"
+        )),
+        "no step hears the window was busy"
+    );
+    Ok(())
+}
+
+/// Stop while a call waits for the window ends the run as Stop does.
+#[test]
+fn stop_while_a_call_waits_for_the_window_ends_the_run_cancelled() -> Fallible {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let module = runtime.load(&fixture()?).map_err(|f| f.to_string())?;
+    let mut world = World::new(&[5], 0);
+    world.busy = 1;
+    world.stop_while_busy = true;
+    let mut run = Run::new();
+    let end = start(
+        &mut run,
+        &module,
+        &mut world,
+        begin(3),
+        &AtomicBool::new(false),
+    );
+    let End::Ended(ended) = &end else {
+        return Err(format!("{end:?}").into());
+    };
+    assert_eq!(ended.outcome, Outcome::Cancelled);
+    assert_eq!(world.window_waits.len(), 1);
+    assert_eq!(world.window_freed, 1);
+    assert_eq!(run.rows().last().map(|r| &r.event), Some(&Event::Cancel));
+    Ok(())
 }

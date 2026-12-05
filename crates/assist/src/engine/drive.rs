@@ -101,6 +101,21 @@ pub enum Shown<'a> {
     },
 }
 
+/// What a run does while a call is refused because the window is busy
+/// (`live.busy`: the person is asked, or a file opens or saves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowWait {
+    /// Try the call again: the window may be free.
+    Retry,
+    /// The person stopped the run while it waited.
+    Stop,
+    /// This host does not wait (no window): the refusal stands.
+    Unsupported,
+}
+
+/// The refusal code of a call the window was too busy to take.
+pub const WINDOW_BUSY: &str = "live.busy";
+
 /// What the host tells the loop while nothing is left to carry out.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Waited {
@@ -163,6 +178,14 @@ pub trait Host {
         let _ = revision;
         None
     }
+    /// A call was refused because the window is busy (`why`, in its
+    /// words): wait a little, then say whether to try it again. A host
+    /// without a window does not wait.
+    fn window_busy(&mut self, _why: &str) -> WindowWait {
+        WindowWait::Unsupported
+    }
+    /// The call the run waited on went through: the window is free.
+    fn window_free(&mut self) {}
     /// A step was taken: `n`, the requests it made and what it cost. For
     /// progress and for the record; the default keeps nothing.
     fn stepped(&mut self, run: &Run) {
@@ -200,9 +223,41 @@ struct Drive<'a> {
     queue: VecDeque<Request>,
     /// The document's revision as the run last left or saw it.
     revision: Option<u64>,
+    /// The person stopped the run while a call waited for the window.
+    stop_asked: bool,
 }
 
 impl Drive<'_> {
+    /// One call, made again while the window is busy (`live.busy`) and the
+    /// host waits for it: the plugin never hears the window was busy, and
+    /// no attempt of its own is spent. `None` when the person stopped the
+    /// run while it waited.
+    fn call_when_free(&mut self, entry: &str, params: &Value, dry_run: bool) -> Option<Called> {
+        let mut called = self.host.call(entry, params.clone(), dry_run);
+        let mut waited = false;
+        while let Err(refusal) = &called.result {
+            if refusal.code != WINDOW_BUSY {
+                break;
+            }
+            match self.host.window_busy(&refusal.message) {
+                WindowWait::Retry => {
+                    waited = true;
+                    called = self.host.call(entry, params.clone(), dry_run);
+                }
+                WindowWait::Stop => {
+                    self.host.window_free();
+                    self.stop_asked = true;
+                    return None;
+                }
+                WindowWait::Unsupported => break,
+            }
+        }
+        if waited {
+            self.host.window_free();
+        }
+        Some(called)
+    }
+
     fn deliver(&mut self, event: Event) -> Result<(), String> {
         // The document moved under the run by another hand: the plugin
         // hears of it before the next event.
@@ -290,7 +345,11 @@ impl Drive<'_> {
                 let called = match view::parse(&params, limits::TEXT_BYTES)
                     .and_then(|params| self.run.blobs.resolve(&params, &ledger))
                 {
-                    Ok(params) => self.host.call(&entry, params, dry_run),
+                    Ok(params) => match self.call_when_free(&entry, &params, dry_run) {
+                        Some(called) => called,
+                        // Stopped while it waited: no reply, the run stops.
+                        None => return Ok(None),
+                    },
                     Err(why) => Called {
                         result: Err(refused("malformed_request", why)),
                         revision: None,
@@ -472,6 +531,10 @@ impl Drive<'_> {
             }
             if let Some(request) = self.queue.pop_front() {
                 let event = self.carry_out(request)?;
+                // Stopped while a call waited for the window: as Stop.
+                if core::mem::take(&mut self.stop_asked) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 // Stop came while the request was out: its reply is late
                 // and is not delivered.
                 if !cancel.load(Ordering::Relaxed)
@@ -567,6 +630,7 @@ fn go(
         host,
         queue: VecDeque::new(),
         revision,
+        stop_asked: false,
     };
     let result = first
         .and_then(|event| match event {

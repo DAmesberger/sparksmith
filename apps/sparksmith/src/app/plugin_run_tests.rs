@@ -326,6 +326,68 @@ fn stop_ends_the_run_and_its_items_say_so() -> Fallible {
     Ok(())
 }
 
+/// A run whose call meets the window's open recovery question waits: its
+/// step and the chat say so, from the run's state, and once the question is
+/// answered the call goes through by itself and the run ends as it would
+/// have; the plugin never hears the window was busy.
+#[test]
+fn a_run_waits_for_the_window_s_question_and_goes_on_once_it_is_answered() -> Fallible {
+    let (mut ax, _) = started(LARGE)?;
+    wait(&mut ax, "the generator choice", |ax| {
+        ax.has(Role::Button, "Choose")
+    })?;
+    // The window asks its own question, then the person answers the run's:
+    // its next call (the rename) is refused as busy, and the run waits.
+    ax.app.files.set_recovery_question(true);
+    ax.button("Choose")?;
+    wait(&mut ax, "the wait for the window", |ax| {
+        block(ax).is_some_and(|b| b.window.is_some())
+    })?;
+    ax.settle();
+    assert_eq!(
+        block(&ax).map(RunBlock::line).as_deref(),
+        Some("waiting for you to answer the window's question")
+    );
+    assert!(
+        ax.has(
+            Role::Label,
+            "Waiting for you to answer the window's question"
+        ),
+        "{}",
+        ax.dump()
+    );
+    assert!(
+        !ax.all(
+            Role::DisclosureTriangle,
+            "project.rename: waiting for the window: A file operation or file question is open in the window"
+        )
+        .is_empty(),
+        "{}",
+        ax.dump()
+    );
+    assert!(ax.app.assistant.run.is_some(), "still running");
+    // Answered: the run goes on by itself and ends made.
+    ax.app.files.set_recovery_question(false);
+    wait(&mut ax, "the run's end", |ax| {
+        ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live)
+    })?;
+    ax.settle();
+    let block = block(&ax).ok_or("no block")?;
+    assert!(block.window.is_none());
+    assert!(
+        block
+            .summary()
+            .is_some_and(|s| !s.is_empty() && !s.contains("busy")),
+        "{:?}",
+        block.summary()
+    );
+    assert_eq!(
+        ax.app.engine.undo_step().map(|s| s.line()).as_deref(),
+        Some("Part design: EXR-22")
+    );
+    Ok(())
+}
+
 /// ⌘P and the plugin's title, or "Assistant:" and the start of it, then
 /// Enter: the plugin's entry is the palette's first row, so Enter shows
 /// its card, above commands that match the query worse ("Junction point",

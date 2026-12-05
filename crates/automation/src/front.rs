@@ -324,6 +324,20 @@ impl Session {
 /// through.
 const CHAT_CARDS: [&str; 2] = ["assist.ask", "assist.offer"];
 
+/// What follows the window's reason in a `live.busy` refusal.
+const BUSY_TAIL: &str = ". Nothing was changed.";
+
+/// What the window is busy with, read back from a `live.busy` refusal's
+/// message ([`busy`]'s own words): for a run that waits to show. Another
+/// message is given back whole.
+pub fn busy_reason(message: &str) -> &str {
+    message
+        .strip_prefix("Refused ")
+        .and_then(|rest| rest.split_once(": "))
+        .and_then(|(_, rest)| rest.split_once(BUSY_TAIL))
+        .map_or(message, |(reason, _)| reason)
+}
+
 /// The busy rule: while the person holds `window` (typing, dragging, a
 /// menu, dialog or review), a call of `class` other than a read or a dry
 /// run is refused with `live.busy`, naming why; a chat card never is.
@@ -342,7 +356,7 @@ pub fn busy(
         Box::new(gate::refusal(
             "live.busy",
             subject,
-            &format!("{reason}. Nothing was changed."),
+            &format!("{reason}{BUSY_TAIL}"),
             "Wait a moment and send it again; check the revision first, as the person may have changed the project.",
         ))
     })

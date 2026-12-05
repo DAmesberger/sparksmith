@@ -358,6 +358,16 @@ impl App {
                 }
                 self.assistant.conversation.state = State::Waiting;
             }
+            // A call waits for the window: the block and the chat say so,
+            // from the run's state; the run goes on by itself once free.
+            FromPlugin::Window(why) => {
+                let waits = why.is_some();
+                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                    block.window = why;
+                }
+                self.assistant.conversation.state =
+                    if waits { State::Window } else { State::Running };
+            }
             FromPlugin::Note(text) => {
                 if let Some(block) = self.assistant.blocks.get_mut(key) {
                     block.note(&text);

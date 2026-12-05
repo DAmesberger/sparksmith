@@ -691,7 +691,8 @@ impl Output {
             };
             if let Some(name) = names.iter().find(|n| n.len() > limits::NAME_BYTES) {
                 return bad(alloc::format!(
-                    "A name of {} bytes; at most {}.",
+                    "{} is {} bytes; at most {}.",
+                    bounded_names(request),
                     name.len(),
                     limits::NAME_BYTES
                 ));
@@ -771,6 +772,22 @@ impl Decision {
     }
 }
 
+/// What of `request` is held to [`limits::NAME_BYTES`], in words for a
+/// refusal that names it: a short text that never carries outside content.
+fn bounded_names(request: &Request) -> &'static str {
+    match request {
+        Request::Call { .. } => "A call's entry or a wanted pointer",
+        Request::Data { .. } => "A file's name or a wanted pointer",
+        Request::Model { .. } => "A model request's prompt, schema, context or tool name",
+        Request::Item { .. } => "An item's layout or place",
+        Request::Decide { .. } => "A decision's recommended value",
+        Request::Sub { .. } => "A child plugin's name",
+        Request::Listen { .. } => "A signal's name",
+        Request::Checkpoint { .. } => "An undo step's label",
+        Request::Done { .. } => "The run's summary",
+        Request::Close { .. } | Request::Record { .. } => "A name",
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1026,21 @@ mod tests {
     #[test]
     fn outputs_past_a_bound_are_refused_in_plain_words() {
         let refused = |output: Output| output.check().err().map(|p| (p.code, p.message));
+        // A summary past the name bound is refused naming the summary, not
+        // "a name".
+        let long = refused(Output {
+            state: String::new(),
+            requests: vec![Request::Done {
+                outcome: Outcome::Failed,
+                summary: "s".repeat(limits::NAME_BYTES + 33),
+                result: "{}".into(),
+            }],
+        });
+        assert!(
+            long.as_ref()
+                .is_some_and(|(_, m)| m.starts_with("The run's summary is 289 bytes")),
+            "{long:?}"
+        );
         let big = refused(Output {
             state: "x".repeat(limits::STATE_BYTES + 1),
             requests: Vec::new(),

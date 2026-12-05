@@ -779,6 +779,12 @@ impl FileUi {
     pub fn busy(&self) -> bool {
         self.controller.flight.is_some() || self.recovery_choice_pending
     }
+    /// The recovery question open or answered, as at a start after a crash
+    /// (tests).
+    #[cfg(test)]
+    pub(crate) fn set_recovery_question(&mut self, open: bool) {
+        self.recovery_choice_pending = open;
+    }
     /// A run asks for a new project while the open one holds unsaved
     /// work: the person's own question (save, don't save or cancel) is
     /// opened, as File › New opens it. `false` when it could not be asked
