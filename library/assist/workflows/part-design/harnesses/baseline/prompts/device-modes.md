@@ -7,7 +7,8 @@ A part may have modes that its pins select or take: a boot or strapping mode, ch
 - `mode`: the mode's name exactly as printed (for example Download Boot, SPI Boot, JTAG).
 - `kind`: strapping (the pin's level at reset selects the mode) or debug (the pin carries a debug function in the mode).
 - `pin`: the pin's name exactly as the pin table gives it.
-- `state`: for strapping, the level the mode needs, exactly as printed (for example low, high, 0, 1); for debug, the function the pin carries, exactly as the pin table names it among the pin's functions.
+- `state`: one of these, typed: for strapping, `high` or `low` (the level the mode needs at reset), or `dont-care` (the mode does not read the pin: "any value", "x", "don't care" and the like); for debug, the function the pin carries, exactly as the pin table names it among the pin's functions.
+- `printed`: the state exactly as the page prints it (for example 1, 0, low, Any value, MTCK).
 - `quote`: the words that state the pin's state in that mode: a list of one or more passages, each exactly as printed (a table's heading and its row are two passages), together naming the pin and the state. Never join passages into one with marks of your own such as " | ", " — " or "...".
 - `page`: the page that prints every passage.
 

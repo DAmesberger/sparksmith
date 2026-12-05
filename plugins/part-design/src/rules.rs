@@ -302,11 +302,11 @@ fn offered(templates: &BTreeMap<String, Template>) -> BTreeMap<String, Template>
 
 /// The strapping and debug rules, one per `pin.mode` decision the device
 /// modes held, citing its page. With nothing selected a pin takes its
-/// default ([`devmodes::default_of`]), so a rule names the default where
-/// the pin has one, or it would warn on every design: a strapping rule
-/// keeps the pin at its default (else at the mode's tied state), set off
-/// by another of its functions; a debug rule is made only where the debug
-/// function is the pin's default.
+/// default ([`devmodes::default_of`]), so a rule names the default, or it
+/// would warn on every design: a strapping rule (a level) keeps the pin at
+/// its default (with none, any function sets it off); a debug rule is made
+/// only where the debug function is the pin's default. A level is not a
+/// function, and a don't-care gives no rule.
 fn from_modes(state: &State) -> Vec<Rule> {
     let devices = &state.devices;
     if !devices.held {
@@ -315,44 +315,39 @@ fn from_modes(state: &State) -> Vec<Rule> {
     let mut rules: Vec<Rule> = Vec::new();
     for mode in &devices.modes {
         let pin = mode.pin.trim();
-        let tied = mode.state.trim();
+        let taken = mode.state.trim();
         let Some(held) = devices.pins.iter().find(|p| p.name == pin) else {
             continue;
         };
-        let row = held.row.as_str();
         let default = devmodes::default_of(state, pin);
-        let mut labels: Vec<&str> = held.functions.iter().map(String::as_str).collect();
-        labels.extend(
-            devices
-                .added
-                .iter()
-                .filter(|a| a.row == row)
-                .map(|a| a.label.as_str()),
-        );
-        let (function, message) = match mode.kind.as_str() {
-            devmodes::STRAPPING => (
-                default.unwrap_or(tied),
+        let (function, message) = match (mode.kind.as_str(), default) {
+            // A level is not a function: the rule keeps the pin at its
+            // default, the function it has with nothing selected; with no
+            // default it names none, so any function sets it off. A
+            // don't-care gives no rule.
+            (devmodes::STRAPPING, default) if taken != devmodes::DONT_CARE => (
+                default.unwrap_or(""),
                 format!(
-                    "{pin} is read at reset: the {} mode takes it {tied}.",
-                    mode.mode
+                    "{pin} is read at reset: the {} mode needs it {taken} ({} as printed).",
+                    mode.mode,
+                    mode.printed.trim()
                 ),
             ),
-            devmodes::DEBUG if default == Some(tied) => (
-                tied,
+            (devmodes::DEBUG, Some(default)) if default == taken => (
+                taken,
                 format!(
-                    "{pin} is {tied} in the {} mode: another function takes it away.",
+                    "{pin} is {taken} in the {} mode: another function takes it away.",
                     mode.mode
                 ),
             ),
             _ => continue,
         };
-        // What sets it off: the tied state when the rule keeps the
-        // default, else another of the pin's functions.
-        let trigger = if function != tied {
-            Some(tied)
-        } else {
-            labels.iter().copied().find(|l| *l != function)
-        };
+        // What sets it off: another of the pin's own functions.
+        let trigger = held
+            .functions
+            .iter()
+            .map(String::as_str)
+            .find(|l| *l != function);
         let (Some(trigger), Some(template)) =
             (trigger, state.rules.templates.get(mode.kind.as_str()))
         else {

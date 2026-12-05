@@ -1500,7 +1500,6 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     if past(Stage::Devices) {
         state.devices.pins.clear();
         state.devices.modes.clear();
-        state.devices.added.clear();
     }
     if past(Stage::Rules) {
         state.rules.pins.clear();
