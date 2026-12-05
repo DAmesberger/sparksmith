@@ -38,7 +38,7 @@ fn strapped(id: &str) -> Value {
         id,
         "device-modes",
         json!({"modes": [{"mode": "Download Boot", "kind": "strapping", "pin": "IO3",
-            "state": "low", "quote": "IO3 LOW AT RESET SELECTS DOWNLOAD BOOT", "page": 1}]}),
+            "state": "low", "printed": "LOW", "quote": "IO3 LOW AT RESET SELECTS DOWNLOAD BOOT", "page": 1}]}),
     )
 }
 
@@ -350,7 +350,7 @@ fn too_large(id: &str, step: &str, field: &str, row: Value, count: usize) -> Val
 fn modes_and_rules_past_one_answer_are_read_in_chunks_of_rows() -> Fallible {
     let long = "A".repeat(400);
     let mode = |pin: &str, mode: &str, state: &str, quote: &str| {
-        json!({"mode": mode, "kind": "strapping", "pin": pin, "state": state,
+        json!({"mode": mode, "kind": "strapping", "pin": pin, "state": state, "printed": state,
                "quote": quote, "page": 1})
     };
     let mut session = profiled_session();
