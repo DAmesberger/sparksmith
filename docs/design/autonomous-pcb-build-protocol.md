@@ -47,7 +47,7 @@ Everything that could change the result is pinned in `run/manifest.json` before 
 | Item | What is pinned | How |
 |---|---|---|
 | Sparksmith | Git commit SHA; `cargo build --locked --profile ci -p sparksmith-cli`; the binary's SHA-256 | `git rev-parse HEAD`, `shasum -a 256` |
-| Library | The library folder's commit SHA (or the `SPARKSMITH_LIBRARY_DIR` tree digest); fab profile file digest (`library/profiles/jlcpcb-4-layer.json`); method text digest (`library/assist/workflows/datasheet-to-component/`, whose workflow digest already covers `workflow.json` and `method.md`, [workflow format](../workflow-format.md)) | Digests in the manifest |
+| Library | The library folder's commit SHA (or the `SPARKSMITH_LIBRARY_DIR` tree digest); fab profile file digest (`library/profiles/jlcpcb-4-layer.json`); workflow digests (each shipped bundle's in `library/assist/workflows/versions.lock`, covering its `workflow.json`, `method.md` and module, [workflow format](../workflow-format.md)) | Digests in the manifest |
 | Agent | **Recommended: an external agent over MCP**, Claude Code headless with `--output-format stream-json`, exactly as the existing datasheet runs (`examples/tlv75733-mcp-1/transcript.jsonl` records `"model": "claude-opus-5-5"` and `"claude_code_version"`). Alternative: the built-in chat with its provider profile (`library/assist/profiles/*.json`) and `model::record` | Model id, client version, effort setting, system prompt or kickoff prompt text, tool allow-list |
 | MCP server | `sparksmith mcp --permission-mode auto-allow-edits --allow-folder run/` (headless, gated; ask-class requests are refused with `gate.needs_person` and become gate requests) | Command line in the manifest |
 | Environment | OS and version, CPU, `nix develop` flake lock, date and time zone | Manifest |
@@ -89,7 +89,7 @@ What exists today and what does not:
 | Record part | State |
 |---|---|
 | `transcript.jsonl` | **Exists**: Claude Code's stream-json, as in `examples/*-mcp-1/transcript.jsonl` |
-| Per-part review reports | **Exists**: the datasheet-to-component workflow writes them |
+| Per-part review reports | **Exists**: part design builds each part's report from its ledger (`assist.review_report`), and `library.review_check` holds an agent's against the drafts |
 | Model recordings for the built-in chat | **Exists**: `model::record`, replayable offline |
 | `wire.jsonl` | **Exists**: `sparksmith mcp --wire-log run/wire.jsonl` (P1). The server writes every line it reads and writes on its own pipes, byte for byte, with direction, order and time; refused calls are in it, so a `gate.needs_person` answer is the record of a gate request ([development](../development.md#recording-and-replaying-an-mcp-run)) |
 | `decisions.md`, `findings.md` | **Convention only.** The kickoff prompt requires the AI to keep them; findings are also derivable from `checks/` |
@@ -202,7 +202,7 @@ Measured numbers only. Anything not measured is written "not measured", never es
 5. Start the agent with `kickoff.md` and the pinned model; note the start time.
 6. Phase A, requirements analysis: block diagram, power budget, interfaces, open questions answered by the AI itself in `decisions.md`.
 7. Phase B, part choice and sourcing: candidates, datasheets into `sources/`, availability and price snapshot.
-8. Phase C, components: each part through the datasheet-to-component workflow; review reports kept.
+8. Phase C, components: each part through part design; review reports kept.
 9. Phase D, schematic: sheets, ERC to zero errors; the AI's own connection table checked against the schematic.
 10. Phase E, rules: the fabricator's impedance stackup entered, fab profile set, net classes with impedance targets, clearances.
 11. Phase F, layout: outline, placement, routing, fills; DRC to zero unwaived errors.
