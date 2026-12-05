@@ -7,7 +7,13 @@
 //!    ordering table (else the title page) prints are the part number's
 //!    candidates; the runs of the rest that the pages print are the
 //!    manufacturer's. A name is never split by guess: the person confirms
-//!    each on the decision card, the printed ones offered first.
+//!    each on the decision card, the printed ones offered first. A name
+//!    with no maker in it: the model reads the maker off the cover and
+//!    ordering pages, citing a page and the words printed there, and the
+//!    words are held to that page ([`MakerRead`]); what is not printed
+//!    there goes back to the model. When it finds none, or its attempts
+//!    are spent, the person names the maker on a card ([`MAKER_LAYOUT`]):
+//!    the run never ends unpublished unasked.
 //! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
 //!    the made component, with the confirmed part number.
 //! 3. **Checks**: `component.check` of the Part's draft, which is
@@ -27,9 +33,52 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status,
+    Candidate, Confidence, Decision, Evidence, Outcome, PLACE_CHAT, Refusal, Request, Source,
+    Status, Waits,
 };
 
+/// The card that asks the person who makes the part
+/// (`data/items/maker.json`), when neither its name nor its pages say.
+pub const MAKER_LAYOUT: &str = "maker";
+/// The longest manufacturer name the person or the model may give.
+const MAX_MAKER: usize = 128;
+/// The model's prompt and answer schema for the maker.
+const MAKER_PROMPT: &str = "maker";
+
+/// The maker the model reads off the pages, while its page is checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct MakerRead {
+    /// The attempts the policy gives (`part.manufacturer`), and this one.
+    /// Empty fields are left out of the state, which a step bounds.
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempt: u32,
+    /// Why the last answer was refused, for the next request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The answer in hand: the maker, its page and the words printed there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl MakerRead {
+    pub fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
+    }
+}
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
 pub const KIND_MAKER: &str = "part.manufacturer";
@@ -384,6 +433,175 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     }
 }
 
+/// The model's answer for the maker (`pub-maker-read`): a maker with its
+/// page and quote is held to the page; none found asks the person; an
+/// answer that does not read goes back while the attempts last.
+pub fn maker_modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Read {
+        #[serde(default)]
+        maker: String,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        quote: String,
+    }
+    let Some(read) = answers.first().and_then(|text| {
+        sparksmith_generator_sdk::abi::codec::read::<Read>(
+            text.as_bytes(),
+            sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+        )
+        .ok()
+    }) else {
+        return maker_refused(state, said);
+    };
+    let name = read.maker.trim();
+    // The pages name no maker: the person is asked.
+    if name.is_empty() || read.page == 0 {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    if name.len() > MAX_MAKER || read.quote.trim().is_empty() {
+        return maker_refused(
+            state,
+            format!(
+                "give the maker's name as printed (at most {MAX_MAKER} characters), its page and the words on that page that name it, exactly as printed."
+            ),
+        );
+    }
+    state.maker.name = name.to_string();
+    state.maker.page = read.page;
+    state.maker.quote = read.quote.trim().to_string();
+    ask(state, "pub-maker-cite", Phase::Manufacturer)
+}
+
+/// Why the model's maker is not borne out by the pages read: its page is
+/// not one of them, its quote is not printed on it, or the quote does not
+/// name the maker. None when it is.
+pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
+    let maker = &state.maker;
+    let pages = pages_of(text);
+    let Some((_, words)) = pages.iter().find(|(page, _)| *page == maker.page) else {
+        return Some(format!(
+            "page {} is not one of the pages read ({}); cite one of them.",
+            maker.page,
+            name_pages(state)
+        ));
+    };
+    let quote: Vec<String> = maker
+        .quote
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(words, &quote) {
+        return Some(format!(
+            "page {} does not print \"{}\"; quote the words that name the maker exactly as that page prints them.",
+            maker.page, maker.quote
+        ));
+    }
+    let name: Vec<String> = maker
+        .name
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(&quote, &name) {
+        return Some(format!(
+            "the quote \"{}\" does not name \"{}\"; give the maker as the quote prints it.",
+            maker.quote, maker.name
+        ));
+    }
+    None
+}
+
+/// The model's maker held to its page: borne out, it is the decision's
+/// candidate, citing the page, for the person to confirm; else back to the
+/// model while the attempts last.
+fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
+    if let Some(why) = maker_unborne(state, text) {
+        return maker_refused(state, why);
+    }
+    let maker = state.maker.clone();
+    let mut decision = state
+        .asking
+        .take()
+        .unwrap_or_else(|| maker_decision(state, ""));
+    decision.candidates = vec![Candidate {
+        title: crate::pins::cut(format!("{}, as page {} prints it", maker.name, maker.page)),
+        evidence: vec![on_page(state, maker.page, "the maker's name", &maker.quote)],
+        value: maker.name,
+    }];
+    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+}
+
+/// The model's maker refused (`why`): asked again with the words while the
+/// policy's attempts last (`part.manufacturer`), then the person names it
+/// on the card.
+fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
+    let maker = &mut state.maker;
+    maker.note = crate::pins::cut(why);
+    if maker.attempt < maker.attempts {
+        maker.attempt += 1;
+        return ask(state, "pub-maker-read", Phase::Manufacturer);
+    }
+    ask(state, "pub-maker-name", Phase::Manufacturer)
+}
+
+/// The person's answer on the maker card: the manufacturer they name is
+/// the decision's answer, theirs; keeping the drafts ends the run
+/// unpublished, as they chose.
+pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fields {
+        #[serde(default)]
+        manufacturer: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Named {
+        #[serde(default)]
+        fields: Fields,
+    }
+    if action != crate::APPLY {
+        state.asking = None;
+        return unpublished(
+            state,
+            "the person kept it as drafts, naming no manufacturer",
+        );
+    }
+    let named: Named = decode!(state, values, "the person's answer");
+    let maker = named.fields.manufacturer.trim().to_string();
+    // Nothing named, or too long: the card is shown again.
+    if maker.is_empty() || maker.len() > MAX_MAKER {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    let mpn = state.mpn.clone();
+    let mut decided = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/manufacturer".into(),
+        kind: KIND_MAKER.into(),
+        question: crate::pins::cut(format!("Who makes {mpn}?")),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    decided.answer = Some(answer(
+        &maker,
+        "person",
+        "Named by the person: the name and the pages read name no manufacturer.".into(),
+        vec![verified("person", true, "")],
+        Confidence::High,
+    ));
+    decided.status = Status::Settled;
+    state.manufacturer = maker;
+    let mut requests = vec![Request::Record {
+        decisions: vec![decided],
+    }];
+    requests.extend(ask(state, "pub-part", Phase::PartDraft));
+    requests
+}
+
 /// No page looked at prints a run of the part's name: the run ends
 /// unpublished, naming the pages.
 fn number_none(state: &mut State) -> Vec<Request> {
@@ -599,6 +817,62 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-read" => Request::Model {
+            id,
+            prompt: MAKER_PROMPT.into(),
+            values: crate::text_map(&[
+                ("attempt", state.maker.attempt.to_string()),
+                ("note", state.maker.note.clone()),
+                ("part", state.part.clone()),
+                ("number", state.mpn.clone()),
+                ("pages", name_pages(state)),
+            ]),
+            context: vec![state.name_text.clone()],
+            schema: MAKER_PROMPT.into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "pub-maker-cite" => Request::Data {
+            id,
+            file: state.name_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "pub-maker-name" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Values {
+                manufacturer: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Card {
+                title: String,
+                summary: String,
+                values: Values,
+            }
+            Request::Item {
+                id,
+                layout: MAKER_LAYOUT.into(),
+                data: json(&Card {
+                    title: crate::pins::cut(format!("Who makes {}?", state.mpn)),
+                    summary: crate::pins::cut(if state.maker.note.is_empty() {
+                        format!(
+                            "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state)
+                        )
+                    } else {
+                        format!(
+                            "The manufacturer read off pages {} was not borne out by them: {} Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state),
+                            state.maker.note
+                        )
+                    }),
+                    values: Values { manufacturer: "" },
+                }),
+                waits: Waits::Once,
+                place: PLACE_CHAT.into(),
+            }
+        }
         "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
             id,
             decision: state.asking.clone()?,
@@ -1050,11 +1324,19 @@ pub fn replied(
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
-            let none = format!(
-                "the part's name gives no manufacturer besides {}; name the manufacturer in it",
-                state.mpn
-            );
-            put(state, "pub-maker", Phase::Manufacturer, decision, &none)
+            // The name holds no maker: the model reads it off the pages.
+            if decision.candidates.is_empty() {
+                state.asking = Some(decision);
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
+            }
+            put(state, "pub-maker", Phase::Manufacturer, decision, "")
+        }
+        // The pages again, for the model's quote.
+        "pub-maker-cite" => {
+            let text: Text = decode!(state, view, "the engine's reply");
+            maker_cited(state, &text.text)
         }
         "pub-part" => {
             #[derive(Default, Deserialize)]

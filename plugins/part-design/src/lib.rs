@@ -780,6 +780,10 @@ pub struct State {
     /// ([`publish::rank`]); page 0 for none.
     #[serde(default)]
     pub number_best: [u32; 2],
+    /// The maker the model reads off the pages, when the part's name holds
+    /// none ([`publish::MakerRead`]).
+    #[serde(default)]
+    pub maker: publish::MakerRead,
 }
 
 /// A reply, an answer or a child's result the plugin reads, decoded; or
@@ -2292,6 +2296,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 table_header: Vec::new(),
                 number_search: 0,
                 number_best: [0, 0],
+                maker: publish::MakerRead::new(attempts(publish::KIND_MAKER)),
             };
             let requests = ask(&mut state, "lookup", Phase::Lookup);
             (state, requests)
@@ -3626,6 +3631,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     marking::modelled(&mut state, what, &answers, said)
                 }
                 "rules" => rules::modelled(&mut state, &answers, &handles, said),
+                "pub-maker-read" => publish::maker_modelled(&mut state, &answers, said),
                 "dev-read" => devmodes::modelled(&mut state, &answers, &handles, said),
                 "pin-vote" => pins::voted(&mut state, &answers, usage, &samples),
                 "pins" => match pins::counted_answer(&mut state, &answers) {
@@ -3711,6 +3717,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
                 let requests = marking::confirmed(&mut state, &chosen.value);
+                state.open.sort_by_key(|o| o.id);
+                return Ok((state, requests));
+            }
+            if entry.what == "pub-maker-name" {
+                let requests = publish::named(&mut state, &action, &values);
                 state.open.sort_by_key(|o| o.id);
                 return Ok((state, requests));
             }

@@ -708,3 +708,187 @@ fn the_first_publish_on_a_fresh_install_creates_the_person_s_library() -> Fallib
     assert!(again.sent.is_empty() && again.pins_sent.is_empty());
     Ok(())
 }
+
+/// [`made`] whose model answers the maker requests with `makers`, in
+/// order, whatever other steps ask between them.
+fn made_more(
+    sheet: String,
+    part: &str,
+    person: Chooser,
+    makers: Vec<Value>,
+    session: &mut Session,
+) -> Fallible<Ran> {
+    let mut makers = std::collections::VecDeque::from(makers);
+    let respond: crate::model::wire::Responder = Box::new(move |body: &Value| {
+        if !body.to_string().contains("Find the company that makes") {
+            return None;
+        }
+        makers.pop_front()
+    });
+    made(
+        sheet,
+        part,
+        Chooser {
+            respond: Some(respond),
+            ..person
+        },
+        session,
+    )
+}
+
+/// The model's maker: its name, page and quote.
+fn maker(id: &str, name: &str, page: u32, quote: &str) -> Value {
+    says(
+        id,
+        "maker",
+        json!({"maker": name, "page": page, "quote": quote}),
+    )
+}
+
+/// A datasheet whose cover page prints its maker in its footer.
+fn signed(dir: &tempfile::TempDir) -> Fallible<String> {
+    datasheet_with(
+        dir,
+        "SOT-23-6",
+        "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I \
+         COPYRIGHT 2026 EXEMPLAR DEVICES. ARM IS A TRADEMARK OF ARM LIMITED.",
+    )
+}
+
+/// The model's requests for the maker.
+fn maker_sent(ran: &Ran) -> Vec<&String> {
+    ran.sent
+        .iter()
+        .filter(|text| text.contains("Find the company that makes"))
+        .collect()
+}
+
+/// A part named by its number alone (as in the second M2 demo,
+/// "TLV75733PDBVR"): the model reads the maker off the cover page, citing
+/// the page and the words printed there; the words are on that page, so
+/// the maker is the candidate the person confirms, and the part publishes.
+#[test]
+fn a_maker_the_model_cites_on_its_page_is_taken() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = made_more(
+        signed(&dir)?,
+        "EXR-6DBVR",
+        Chooser::default(),
+        vec![maker(
+            "m1",
+            "Exemplar Devices",
+            1,
+            "COPYRIGHT 2026 EXEMPLAR DEVICES",
+        )],
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    assert_eq!(maker_sent(&ran).len(), 1, "{}", ran.record);
+    let decided = ran
+        .outcome
+        .ledger
+        .get("part/manufacturer")
+        .ok_or("no manufacturer decision")?;
+    let first = decided.candidates.first().ok_or("no candidate")?;
+    assert_eq!(first.value, "Exemplar Devices", "{decided:?}");
+    assert_eq!(first.evidence[0].page, 1);
+    assert_eq!(first.evidence[0].quote, "COPYRIGHT 2026 EXEMPLAR DEVICES");
+    assert_eq!(
+        answered(&ran, "part/manufacturer"),
+        Some(("Exemplar Devices".into(), "person".into(), true))
+    );
+    assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
+    Ok(())
+}
+
+/// A quote the cited page does not print is refused, in words the model
+/// reads; asked again, it quotes the page, and that maker is taken.
+#[test]
+fn a_maker_quote_not_on_its_page_is_refused_and_asked_again() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = made_more(
+        signed(&dir)?,
+        "EXR-6DBVR",
+        Chooser::default(),
+        vec![
+            maker("m1", "Exemplar Devices", 1, "EXEMPLAR DEVICES INCORPORATED"),
+            maker(
+                "m2",
+                "Exemplar Devices",
+                1,
+                "COPYRIGHT 2026 EXEMPLAR DEVICES",
+            ),
+        ],
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let sent = maker_sent(&ran);
+    assert_eq!(sent.len(), 2, "{}", ran.record);
+    assert!(
+        sent[1].contains("page 1 does not print \\\"EXEMPLAR DEVICES INCORPORATED\\\""),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(
+        answered(&ran, "part/manufacturer").map(|(value, ..)| value),
+        Some("Exemplar Devices".into())
+    );
+    Ok(())
+}
+
+/// The model finds no maker on the pages: the person is asked on the
+/// maker card, and the part is published with the manufacturer they name.
+/// Keeping the drafts there ends the run unpublished, as chosen.
+#[test]
+fn no_maker_on_the_pages_asks_the_person() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"fields": {"manufacturer": "Exemplar"}})],
+        ..Chooser::default()
+    };
+    let ran = made_more(
+        datasheet(&dir, "SOT-23-6")?,
+        "EXR-6DBVR",
+        person,
+        vec![maker("m1", "", 0, "")],
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    let (_, shown) = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "maker")
+        .ok_or("the maker card was not shown")?;
+    assert_eq!(shown["title"], "Who makes EXR-6DBVR?", "{shown}");
+    assert_eq!(
+        answered(&ran, "part/manufacturer").map(|(value, by, _)| (value, by)),
+        Some(("Exemplar".into(), "person".into()))
+    );
+    assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
+
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["leave"],
+        ..Chooser::default()
+    };
+    let ran = made_more(
+        datasheet(&dir, "SOT-23-6")?,
+        "EXR-6DBVR",
+        person,
+        vec![maker("m1", "", 0, "")],
+        &mut session,
+    )?;
+    let (outcome, card) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{card}\n{}", ran.record);
+    assert!(found(&mut session, "EXR-6DBVR").is_empty());
+    Ok(())
+}
