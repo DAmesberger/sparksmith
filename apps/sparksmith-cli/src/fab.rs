@@ -368,4 +368,42 @@ mod tests {
         assert_eq!(iso_utc(1_793_577_600), "2026-11-02T00:00:00Z");
         assert_eq!(iso_utc(-1), "1969-12-31T23:59:59Z");
     }
+
+    /// The dev board's committed production files are what `fab --date none`
+    /// writes now, byte for byte: the packaging smoke test's comparison, in
+    /// the test suite.
+    #[test]
+    fn the_examples_production_files_are_what_fab_writes() -> super::Result<()> {
+        let shipped = sparksmith_io::standards::shipped_context()?;
+        let _context = shipped.enter();
+        sparksmith_io::new_project::shipped()?;
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard");
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("fab");
+        let arg = |p: &std::path::Path| p.display().to_string();
+        run(&[
+            arg(&example.join("esp32-s31-devboard.sparksmith")),
+            arg(&out),
+            "--date".into(),
+            "none".into(),
+        ])?;
+        let names = |d: &std::path::Path| -> super::Result<Vec<String>> {
+            let mut names = Vec::new();
+            for entry in std::fs::read_dir(d)? {
+                names.push(entry?.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            Ok(names)
+        };
+        let committed = example.join("fab");
+        assert_eq!(names(&out)?, names(&committed)?);
+        for name in names(&committed)? {
+            assert!(
+                std::fs::read(out.join(&name))? == std::fs::read(committed.join(&name))?,
+                "{name} is not what fab writes; run examples/esp32-s31-devboard/regenerate.sh"
+            );
+        }
+        Ok(())
+    }
 }
