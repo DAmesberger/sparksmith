@@ -795,3 +795,85 @@ fn a_rule_that_never_holds_is_refused_alone_after_its_attempts() -> Fallible {
     );
     Ok(())
 }
+
+/// The final demo's ESP32-S31 shape: IO60 and IO61 settled in their own
+/// chunk, then given again by the model in the last chunk (rows 81 to
+/// 99), where they were refused, sent back, counted as "not given again"
+/// and recorded open over the settled decisions. Made up: IO3's mode is
+/// settled in rows 1 to 3; the answer for rows 4 to 6 gives IO6's and IO3's
+/// again. IO3's row is another chunk's: dropped, not judged or sent back;
+/// it stays settled and no question is left open.
+#[test]
+fn a_mode_given_again_in_a_later_chunk_stays_settled_and_nothing_is_open() -> Fallible {
+    let long = "A".repeat(400);
+    let mode = |pin: &str, mode: &str, state: &str, quote: &str| {
+        json!({"mode": mode, "kind": "strapping", "pin": pin, "state": state, "printed": state,
+               "quote": quote, "page": 1})
+    };
+    let io3 = || {
+        mode(
+            "IO3",
+            "Download Boot",
+            "low",
+            "IO3 LOW AT RESET SELECTS DOWNLOAD BOOT",
+        )
+    };
+    let io6 = mode(
+        "IO6",
+        "SPI Boot",
+        "high",
+        "IO6 HIGH AT RESET SELECTS SPI BOOT",
+    );
+    let mut session = profiled_session();
+    let ran = pins_run_as(
+        Chooser::default(),
+        TWO_MODES_TABLE,
+        vec![
+            io_pins("p1"),
+            too_large(
+                "m0",
+                "device-modes",
+                "modes",
+                mode("IO3", "Download Boot", "low", &long),
+                80,
+            ),
+            says("m1", "device-modes", json!({"modes": [io3()]})),
+            says("m2", "device-modes", json!({"modes": [io6, io3()]})),
+            rules("r1", json!([])),
+        ],
+        &mut session,
+    )?;
+    // Each chunk answered once: nothing went back.
+    assert_eq!(ran.devices_sent.len(), 3, "{}", ran.record);
+    for id in ["pin/IO3/mode/download_boot", "pin/IO6/mode/spi_boot"] {
+        let decision = ran
+            .outcome
+            .ledger
+            .get(id)
+            .ok_or_else(|| format!("no {id}\n{}", ran.record))?;
+        assert_eq!(decision.status, Status::Settled, "{id}\n{}", ran.record);
+    }
+    let open: Vec<&str> = ran
+        .outcome
+        .ledger
+        .decisions()
+        .iter()
+        .filter(|d| d.status == Status::Open)
+        .map(|d| d.id.as_str())
+        .collect();
+    assert!(
+        !open.iter().any(|id| id.contains("/mode/")),
+        "{open:?}\n{}",
+        ran.record
+    );
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(
+        result["stages"]
+            .as_array()
+            .and_then(|s| s.iter().find(|s| s["stage"] == "modes"))
+            .map(|s| s["status"].clone()),
+        Some(json!("done")),
+        "{result}"
+    );
+    Ok(())
+}

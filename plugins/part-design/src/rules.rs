@@ -210,6 +210,10 @@ pub struct Rules {
     /// or given up ([`crate::rows`]).
     #[serde(default, skip_serializing_if = "crate::rows::Judged::is_empty")]
     pub rows: crate::rows::Judged<Rule>,
+    /// The word to the model about rules it gave outside the chunk, which
+    /// are dropped ([`crate::rows::ignored`]); empty when none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ignored: String,
 }
 
 impl Rules {
@@ -250,6 +254,7 @@ fn read(state: &mut State) -> Vec<Request> {
     rules.note.clear();
     rules.rules.clear();
     rules.rows.clear();
+    rules.ignored.clear();
     rules.written.clear();
     rules.by_person = false;
     rules.ended.clear();
@@ -862,10 +867,22 @@ pub fn modelled(
     // Rules already held or given up are not read again; each other row
     // is judged on its own ([`judged`]) once its pages are in hand.
     let known = state.rules.rows.settled(Rule::id);
+    let (from, to) = span(state);
+    // A rule whose first pin is outside the chunk is another chunk's:
+    // dropped, with one word to the model, never judged or sent back.
+    let (inside, outside): (Vec<Row>, Vec<Row>) = read.rules.into_iter().partition(|row| {
+        let pin = row.pins.first().map_or("", |p| p.trim());
+        state.rules.pins.iter().any(|p| p.name == pin)
+    });
+    let names: Vec<String> = outside
+        .iter()
+        .map(|r| format!("{} on {}", r.template.trim(), r.pins.join(", ")))
+        .collect();
+    state.rules.ignored = crate::rows::ignored(from, to, &names).unwrap_or_default();
     let answer_bytes = text.map_or(0, String::len);
     let mut taken: Vec<Rule> = state.rules.rows.kept.clone();
     let mut rules: Vec<Rule> = Vec::new();
-    for row in read.rules {
+    for row in inside {
         let script = state
             .rules
             .templates
@@ -884,7 +901,6 @@ pub fn modelled(
         taken.push(rule.clone());
         rules.push(rule);
     }
-    let (from, to) = span(state);
     let held = json(&taken).len();
     if held > HELD_BYTES {
         return too_large(state, "holds more than the run can keep at once");
@@ -972,7 +988,8 @@ fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
     );
     if let Some(note) = ledger.note() {
         state.rules.rows = ledger;
-        state.rules.note = crate::pins::cut(note);
+        state.rules.note =
+            crate::pins::cut(format!("{} {note}", state.rules.ignored).trim().to_string());
         state.rules.attempt = state.rules.attempt.saturating_add(1);
         requests.extend(crate::ask(state, "rules", Phase::Rules));
         return requests;
