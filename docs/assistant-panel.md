@@ -64,9 +64,9 @@ Everything else carries over: ACP launch, sign-in, streaming, cancel and approva
 
 ```
 library/assist/workflows/
-  datasheet-to-component/
+  datasheet-to-body/
     workflow.json      what it is for, inputs, steps, reach, controls
-    method.md          the judgement guide for its model steps (today's SKILL.md text)
+    method.md          the judgement guide for its model steps
 <config>/assist/workflows/<id>/   a person's own or changed workflows, same format (like run profiles)
 ```
 
@@ -74,8 +74,8 @@ library/assist/workflows/
 - **Format 1, checked on load.** A workflow that fails the check is listed as unavailable with the reason and never runs. Unknown fields are refused, naming them.
 - **Versioned.** `version` is `major.minor`. A recording names the workflow id, version and the digest of its files, so a replay against another version is refused clearly.
 - **`needs`** names the surface modules and versions it uses (`{"module": "library", "major": 1, "class": "edit"}`), the same shape as a plugin's. A host that can't meet them lists the workflow as unavailable, naming both versions. `cargo xtask surface` already makes module versions honest.
-- **`reach`** is the workflow's ceiling per module. The effective grant of a run is the smaller of the chat's grant and the workflow's reach, so the datasheet workflow can't publish, save or touch settings, whatever the model is told.
-- **Single source for the method.** `skills/sparksmith-datasheet-part/SKILL.md` moves to `method.md` and the skills folder points to it (Q4). The MCP prompt serves `method.md`, as it serves the skill today.
+- **`reach`** is the workflow's ceiling per module. The effective grant of a run is the smaller of the chat's grant and the workflow's reach, so the body workflow can't publish, save or touch settings, whatever the model is told.
+- **Single source for the method.** A workflow's method is its `method.md` (Q4): the MCP prompt serves it, and the runner gives each model step its section.
 
 ### 2.2 What a workflow says
 
@@ -96,44 +96,40 @@ Five kinds, run in order by the generic runner. No loops or expressions beyond w
 
 | Kind | Runs | Example |
 |---|---|---|
-| `input` | Shows controls for some inputs; waits for the person | Datasheets, part name |
+| `input` | Shows controls for some inputs; waits for the person | Datasheets, the part's designator |
 | `tool` | One `Surface::call` by entry name, params filled from inputs and earlier results (JSON pointers). `each` repeats it over a list input. No model involved | `assist.document_text` per datasheet; `library.generate_part`; `component.check_drafts` |
 | `model` | The model works on a goal with the verbs, within the run's reach. Its guide is a section of `method.md`. It ends by calling `assist.step_result`, which checks its answer against the step's `output` schema | Read the drawings and choose generator, preset and values; write the pinout document; write the review report |
-| `review` | A person gate. `confirm` waits (impact preview, Allow/Deny); `notify` shows a card with a Change button and goes on | The generator choice (notify); the pinout import (confirm) |
+| `review` | A person gate. `confirm` waits (impact preview, Allow/Deny); `notify` shows a card with a Change button and goes on | The generator choice (notify); replacing the body (confirm) |
 | `result` | The result card | Drafts, counts, open findings, Open in editor |
 
 A `tool` or `model` step may name `check`: a following tool step whose refusal sends the run back to that step with the refusal's text, at most `retries` times (default 3). That is how "preview until no blocking finding" and "review_check until accepted" are expressed.
 
-### 2.4 The datasheet workflow, as data (shortened)
+### 2.4 The body workflow, as data (shortened)
 
 ```json
-{"format": 1, "id": "datasheet-to-component", "version": "1.0",
- "title": "Datasheet → component",
- "summary": "Draft a component, symbol, package, footprint, binding and 3D model from manufacturer datasheets, every value cited, for you to review and publish.",
- "intents": ["make a part from this datasheet", "create the component for TLV75733", "add this chip to my library"],
- "offer_when": [{"attachment": "application/pdf"}],
- "needs": [{"module": "library", "major": 1}, {"module": "generators", "major": 1},
-           {"module": "checks", "major": 1}, {"module": "assist", "major": 1}],
- "reach": {"library": "edit", "generators": "edit", "checks": "read", "assist": "edit", "view": "show"},
+{"format": 1, "id": "datasheet-to-body", "version": "1.3",
+ "title": "Datasheet → 3D body",
+ "summary": "Give a placed part a 3D body recreated by a generator from the datasheet's drawing, fitted to the footprint it keeps, every value cited.",
+ "intents": ["give J16 a real 3D body from the datasheet", "replace the placeholder 3D model of U13"],
+ "needs": [{"module": "library", "major": 6, "minor": 5}, {"module": "generators", "major": 4, "minor": 1},
+           {"module": "assist", "major": 2, "minor": 5}, {"module": "view", "major": 2, "minor": 0}],
+ "reach": {"project": "read", "library": "read", "generators": "edit", "assist": "edit", "view": "show"},
  "inputs": {
-   "datasheets": {"type": "files", "accept": ["application/pdf"], "min": 1, "max": 4, "control": "datasheet", "title": "Datasheets"},
-   "part":       {"type": "text", "max": 64, "title": "Part name", "help": "The manufacturer part number"},
-   "notes":      {"type": "text", "optional": true, "multiline": true, "title": "Notes", "help": "Package variant, what to leave out"}},
+   "datasheets": {"type": "files", "accept": ["application/pdf"], "min": 1, "max": 4, "title": "Datasheets"},
+   "part":       {"type": "text", "max": 64, "title": "Part", "help": "The placed part's designator, e.g. J16"},
+   "notes":      {"type": "text", "optional": true, "multiline": true, "title": "Notes", "help": "Variant, what to leave out"}},
  "steps": [
-   {"id": "ask",     "kind": "input",  "inputs": ["datasheets", "part", "notes"]},
-   {"id": "read",    "kind": "tool",   "call": "assist.document_text", "each": "/inputs/datasheets", "params": {"document": "/item/title"}},
-   {"id": "gens",    "kind": "tool",   "call": "library.generators", "params": {}},
-   {"id": "plan",    "kind": "model",  "method": "method.md#find-a-generator", "output": "package_plan", "check": "make"},
-   {"id": "pick",    "kind": "review", "gate": "notify", "control": "choice", "show": "/steps/plan/generator"},
-   {"id": "make",    "kind": "tool",   "call": "library.generate_part", "params": {"generator": "/steps/plan/generator", "preset": "/steps/plan/preset", "params": "/steps/plan/params", "name": "/inputs/part", "scope": "component"}},
-   {"id": "drafts",  "kind": "tool",   "call": "library.draft_closure", "params": {"component": "/steps/make/component"}},
-   {"id": "pinout",  "kind": "model",  "method": "method.md#procedure", "output": "pinout_document", "check": "preview"},
-   {"id": "preview", "kind": "tool",   "call": "library.pinout_preview", "params": {"target": "/steps/drafts/component", "document": "/steps/pinout/document"}},
-   {"id": "import",  "kind": "review", "gate": "confirm", "control": "impact", "plan": "/steps/preview", "then": {"call": "library.pinout_apply"}},
-   {"id": "check",   "kind": "tool",   "call": "component.check_drafts", "params": {}},
-   {"id": "report",  "kind": "model",  "method": "method.md#the-review-report", "output": "review_report", "check": "accept"},
-   {"id": "accept",  "kind": "tool",   "call": "library.review_check", "params": {"report": "/steps/report/report"}},
-   {"id": "done",    "kind": "result", "show": ["drafts", "unreviewed", "uncertain", "findings"], "open": "view.open"}]}
+   {"id": "ask",    "kind": "input",  "inputs": ["datasheets", "part", "notes"]},
+   {"id": "read",   "kind": "tool",   "call": "assist.document_text", "each": "/inputs/datasheets", "params": {"document": "/item/title", "outline": true}},
+   {"id": "target", "kind": "tool",   "call": "library.body_fit", "params": {"designator": "/inputs/part"}},
+   {"id": "gens",   "kind": "tool",   "call": "library.generators", "params": {}},
+   {"id": "plan",   "kind": "model",  "method": "method.md#procedure", "output": "body_plan", "check": "fit"},
+   {"id": "pick",   "kind": "review", "gate": "notify", "control": "choice", "show": "/steps/plan/generator", "change": "plan"},
+   {"id": "fit",    "kind": "tool",   "call": "library.body_fit", "params": {"designator": "/inputs/part", "generator": "/steps/plan/generator", "params": "/steps/plan/params"}},
+   {"id": "apply",  "kind": "review", "gate": "confirm", "control": "impact", "plan": "/steps/fit", "then": {"call": "library.make_body"}},
+   {"id": "report", "kind": "model",  "method": "method.md#the-review-report", "output": "review_report", "check": "accept"},
+   {"id": "accept", "kind": "tool",   "call": "library.review_check", "params": {"report": "/steps/report/report", "body": "/inputs/part"}},
+   {"id": "done",   "kind": "result", "items": ["Body", "Fit", "Pages used", "Review"], "open": "view.open"}]}
 ```
 
 Field names are illustrative; the contract slice (W0) fixed them in [workflow format](workflow-format.md), and the shipped step workflow is `library/assist/workflows/datasheet-to-body/workflow.json`. The deterministic parts (reading text, listing generators, generating, drafting, previewing, checking) run without the model, which is what makes the flow cheaper and steadier on small models than the free-form prompt: the model only does the three judgement steps.
@@ -304,10 +300,10 @@ The ABI plan's hours for S4–S6 are counted there, not again below. This plan s
 
 ### 6.2 Endpoints
 
-- **Settings › AI › Endpoints:** provider, base URL, model id, key (masked, in the system keychain for that base URL; never sent over plain HTTP to another computer, where a model server on the local network is used with no key and the connection is shown as unencrypted), how long the model may send nothing before a request is given up (or no limit), and declared capabilities (tool calling, vision, native PDF, context, output limit). Nothing is detected.
+- **Settings › AI › Endpoints:** provider, base URL, model id, key (masked, in the system keychain for that base URL; never sent over plain HTTP to another computer, where a model server on the local network is used with no key and the connection is shown as unencrypted), how long the model may send nothing before a request is given up (or no limit), and declared capabilities (tool calling, vision, context, output limit). Nothing is detected.
 - **Loop:** the datasheet runner's loop, generalised in S6 and given streaming (L1), so Stop acts between chunks rather than after a whole request.
 - **Profiles** per model (`library/assist/profiles/`, user copies in `<config>/assist-profiles/`): system additions, `omit_tools`, repeat limit, `workflow_choice`, per-workflow `method` additions. Edited in Settings › AI › Profiles as text, checked on save.
-- **Harness profiles** select the surface detail, reply size, history policy, nudge and refusal threshold for a chat or workflow. The shipped default is `library/assist/harness/compact.json`; the datasheet workflow names `datasheet.json`, whose replies may be 120 000 characters where the context has room. To change one for yourself, copy it to `<config>/assist-harness/` under the same name. To add a profile, give its `name` and filename the same new name.
+- **Harness profiles** select the surface detail, reply size, history policy, nudge and refusal threshold for a chat or workflow. The shipped profile is `library/assist/harness/compact.json`. To change one for yourself, copy it to `<config>/assist-harness/` under the same name. To add a profile, give its `name` and filename the same new name.
 - `reply_shape.reply_chars` bounds one tool reply. With `reply_shape.context` the bound also scales with the model's declared context, so several large replies leave room to answer: `answer_share` of the context is kept for the answer, one reply may take `reply_share` of what is then left free, and `least_chars` (a datasheet page) is allowed whatever the shares say while the next request keeps its least room to answer. Without it, `reply_chars` alone applies (`compact`). A longer reply is shortened and says so.
 - Set `condense.keep_rounds` to at least one so the model can read the latest tool replies. Setting `nudge.after_tokens` to zero sends a nudge after each read-only round that consumes tokens. A successful edit, action or answered question resets that count.
 - The endpoint's **Harness profile** field under Settings › AI › Advanced takes precedence over a model step's `harness_profile`, then the workflow's, then the run profile's. An empty field inherits that choice. A legacy run profile's `harness.repeat_limit` applies when using the model's selection.
@@ -480,7 +476,7 @@ At most five agents at once. Each slice ships with its tests. Nothing runs the d
 1. **Offer, then confirm.** Should the chat always show the workflow card and wait for **Accept and continue**, or start a workflow directly when the model is sure? **Recommendation:** always the card. One click, and nothing long starts without the person.
 2. **Gates in the datasheet workflow.** **Recommendation:** the generator choice as a non-blocking card with **Change**; the pinout import as a blocking impact card; publishing never inside the workflow.
 3. **"Token/cost meter".** **Recommendation:** requests, tokens and minutes, against the run's limits when it has any; no prices, as decided on 9 November.
-4. **One method text.** Move `skills/sparksmith-datasheet-part/SKILL.md` to `library/assist/workflows/datasheet-to-component/method.md` and point the skill and AGENTS.md there? **Recommendation:** yes.
+4. **One method text.** A workflow's method lives in its `method.md`, which the MCP prompt serves and the runner reads by section? **Recommendation:** yes.
 5. **Workflows a person writes.** Load them from `<config>/assist/workflows/`, like run profiles, from the first release, with no editor in the app? **Recommendation:** yes. They are data and can never widen a grant.
 6. **Workflows on an ACP agent.** Our runner drives the steps, or the agent gets the whole prompt as an external client would? **Recommendation:** our runner drives, so controls, gates and limits are the same on every connection.
 7. **Time limit.** The person's optional time limit for a run. The WROOM-3 run took 32 minutes on Opus, and a local model is slower. **Recommendation:** 45 minutes as the value it starts from when the person turns it on; unset, nothing limits a run's time.

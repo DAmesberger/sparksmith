@@ -398,7 +398,7 @@ What bounds it is the person's, never the design's:
 | A generic part | `apply component.place {part: <generic offer>, value, at}`: made and placed in one step, as the palette does | The placed part; the turn summary |
 | A held or library part | `apply component.place {part, at}` (or `library.place_from` for a folder part, which copies it in) | Same |
 | A registry part (later) | `query library.search … src:online`, then `act library.import_preview`, then `apply library.import` | The import preview card (licence, provenance, closure); network and import are Ask-class |
-| No part found, datasheet available | `show assist.offer {workflow: "datasheet-to-component", inputs: {part}}`: the workflow runs in the chat with its own controls (pick, pinout impact card, result) | The workflow card, then its controls |
+| No part found, datasheet available | `show assist.offer {workflow: "part-design", inputs: {part}}`: part design runs in the chat with its own cards (part number, maker, pins, publish) | The workflow card, then its controls |
 | No part found, pins known | `apply library.new_part {name, category, package: {generate: …}, pins}`; it chose the package from `query library.generators` | The new part's tool row; refusals name the unmapped pad |
 | No category fits | `apply library.category_define {scope: user, …}` (settings-class: an ask) | The ask card |
 | Place, wire and lay out | `component.place`, `schematic.connect`, the board and routing entries; geometry through the [compact encoding](../llm-geometry.md) | Each message one undo step |

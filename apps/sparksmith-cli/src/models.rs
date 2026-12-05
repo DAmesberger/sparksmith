@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 pub const USAGE: &str = "model flags (design-body, plugin-bench):
               [--provider anthropic|openai] [--base-url URL] [--model ID] [--key none|keychain|env:NAME]
-              [--context-tokens N] [--max-output-tokens N] [--vision yes|no] [--native-pdf yes|no]
+              [--context-tokens N] [--max-output-tokens N] [--vision yes|no]
               [--tools yes|no] [--effort LEVEL] [--request-timeout SECONDS|none]
               [--max-requests N] [--max-tokens N] [--max-seconds N]
               [--profile NAME] [--record FILE.jsonl | --replay FILE.jsonl]
@@ -48,7 +48,6 @@ struct Flags {
     context: Option<u64>,
     max_output: Option<u32>,
     vision: Option<bool>,
-    native_pdf: Option<bool>,
     tools: Option<bool>,
     effort: Option<String>,
     /// How long the model may send nothing.
@@ -122,9 +121,6 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
     if let Some(v) = flags.vision {
         profile.capabilities.vision = v;
     }
-    if let Some(v) = flags.native_pdf {
-        profile.capabilities.native_pdf = v;
-    }
     if let Some(v) = flags.tools {
         profile.capabilities.tool_calling = v;
     }
@@ -190,7 +186,6 @@ impl ModelFlags {
             "--context-tokens" => flags.context = Some(count(f, &value)?),
             "--max-output-tokens" => flags.max_output = Some(count(f, &value)?),
             "--vision" => flags.vision = Some(yes_no(f, &value)?),
-            "--native-pdf" => flags.native_pdf = Some(yes_no(f, &value)?),
             "--tools" => flags.tools = Some(yes_no(f, &value)?),
             "--effort" => flags.effort = Some(value),
             "--request-timeout" => {
@@ -561,7 +556,7 @@ mod tests {
         let p = &config.profile;
         assert_eq!(p.provider, Provider::OpenAiCompatible);
         assert_eq!(p.model, "qwen");
-        assert!(p.capabilities.vision && !p.capabilities.native_pdf);
+        assert!(p.capabilities.vision);
         assert_eq!(p.capabilities.context_tokens, 65_536);
         assert_eq!(p.output.per_request, 32_000);
         assert_eq!(connection.key, KeySource::None);
