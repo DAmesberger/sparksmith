@@ -1,7 +1,16 @@
 {
-  "model_request_bytes": 55529,
-  "estimated_prompt_tokens": 17723,
-  "visible_reply_bytes": 1723,
+  "model_request_bytes": [
+    {"change": 55420, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
+    {"change": 109, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a), less 7 for the shorter measured path"}
+  ],
+  "estimated_prompt_tokens": [
+    {"change": 17686, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
+    {"change": 37, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+  ],
+  "visible_reply_bytes": [
+    {"change": 1730, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
+    {"change": -7, "paid_by": "8a977cb2: measured at a path 7 bytes shorter (saved_path 142 to 135)"}
+  ],
   "saved_path": {
     "visible": 135,
     "prompt": 139

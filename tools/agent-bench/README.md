@@ -18,9 +18,11 @@ Provider usage includes cached and uncached input and output. A null usage field
 CI verifies the scripted tasks and their byte and token ceilings. For the engineering change, the save action exposes the output path once in a tool result and once in the following request. Its gate accounts for the path's encoded length at each layer. The trace always contains the measured totals.
 
 
-## Record initial ceilings
+## Ceilings are ledgers
 
-Run `cargo xtask agent-bench measure NEW_DIR` in the integration checkout. This runs the scripted scenarios against the input view and writes each verified run's proposed `ceilings.json` beside its trace and saved file. Inspect the traces and copy the proposals into the corresponding `tests/agent-tasks/NAME/ceilings.json` files in the commit recording those measurements. A missing ceiling fails the CI gate. Measurement never edits tracked ceilings.
+Each metric in `tests/agent-tasks/NAME/ceilings.json` is a list of steps, and the ceiling is their sum. The first step is the measurement the ceiling started from. Every later step is a raise or a lowering, and its required `paid_by` names the commit and the feature that pays for the bytes (or what saved them). The gate refuses a ledger without a measurement, a step with no reason or no change, or one that sums to nothing. So a ceiling cannot move to fit a change without saying why. Growth that nobody can name is a regression to fix, not a step.
+
+Run `cargo xtask agent-bench measure NEW_DIR` in the integration checkout. It runs the scripted scenarios against the input view and writes each verified run's `measured.json` beside its trace and saved file. It then prints, for each tracked metric, what its ledger needs: nothing, a lowering it may take, or the raise that must name what pays for it. Measuring never edits a tracked ledger. A missing ceiling fails the CI gate.
 
 
 ## Compare a DRC repair

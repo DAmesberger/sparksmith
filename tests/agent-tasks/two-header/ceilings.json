@@ -1,7 +1,19 @@
 {
-  "model_request_bytes": 60074,
-  "estimated_prompt_tokens": 18951,
-  "visible_reply_bytes": 3182,
+  "model_request_bytes": [
+    {"change": 59665, "paid_by": "7d3f42c9: measured on integ-1 at 9ba0a9a5 (scripted model, input view, cargo xtask agent-bench measure)"},
+    {"change": 300, "paid_by": "c13f651f: re-measured after H6-H8 (the ten new catalog entries); the growth was not itemized when it was recorded"},
+    {"change": 109, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a), less 7 for the shorter measured path"}
+  ],
+  "estimated_prompt_tokens": [
+    {"change": 18829, "paid_by": "7d3f42c9: measured on integ-1 at 9ba0a9a5 (scripted model, input view, cargo xtask agent-bench measure)"},
+    {"change": 87, "paid_by": "c13f651f: re-measured after H6-H8 (the ten new catalog entries); the growth was not itemized when it was recorded"},
+    {"change": 35, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+  ],
+  "visible_reply_bytes": [
+    {"change": 3073, "paid_by": "7d3f42c9: measured on integ-1 at 9ba0a9a5 (scripted model, input view, cargo xtask agent-bench measure)"},
+    {"change": 116, "paid_by": "c13f651f: re-measured after H6-H8 (the ten new catalog entries); the growth was not itemized when it was recorded"},
+    {"change": -7, "paid_by": "8a977cb2: measured at a path 7 bytes shorter (saved_path 142 to 135)"}
+  ],
   "saved_path": {
     "visible": 138,
     "prompt": 142

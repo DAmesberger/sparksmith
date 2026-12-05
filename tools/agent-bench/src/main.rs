@@ -1,6 +1,7 @@
 //! Developer-only evaluation of the six verbs against original generic fixtures.
 mod batch;
 mod external;
+mod ledger;
 mod lines;
 mod live;
 mod run;
@@ -31,12 +32,25 @@ struct Spec {
     reach: String,
 }
 
+/// What one scripted run measured (`agent-bench measure`): compared with
+/// the tracked ledgers, never written into them.
+#[derive(Serialize)]
+struct Measured {
+    model_request_bytes: u64,
+    estimated_prompt_tokens: u64,
+    visible_reply_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_path: Option<PathSize>,
+}
+
+/// A task's ceilings, each a ledger of its measurement and the steps since
+/// ([`ledger::Ledger`]).
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Ceilings {
-    model_request_bytes: usize,
-    estimated_prompt_tokens: u64,
-    visible_reply_bytes: usize,
+    model_request_bytes: ledger::Ledger,
+    estimated_prompt_tokens: ledger::Ledger,
+    visible_reply_bytes: ledger::Ledger,
     /// The ECO exposes its save path in one tool reply and the following
     /// model request. Compare equal paths by accounting for JSON escaping
     /// at each layer. All reported run metrics keep the actual path bytes.
@@ -64,18 +78,19 @@ impl PathSize {
 impl Ceilings {
     fn check(&self, m: &Metrics, path: &Path) -> Result<()> {
         let (mut visible, mut prompt, mut estimated) = (
-            self.visible_reply_bytes,
-            self.model_request_bytes,
-            self.estimated_prompt_tokens,
+            self.visible_reply_bytes.limit("visible_reply_bytes")?,
+            self.model_request_bytes.limit("model_request_bytes")?,
+            self.estimated_prompt_tokens
+                .limit("estimated_prompt_tokens")?,
         );
         if let Some(baseline) = &self.saved_path {
             let actual = PathSize::of(path)?;
             visible = visible
-                .saturating_sub(baseline.visible)
-                .saturating_add(actual.visible);
+                .saturating_sub(baseline.visible as u64)
+                .saturating_add(actual.visible as u64);
             prompt = prompt
-                .saturating_sub(baseline.prompt)
-                .saturating_add(actual.prompt);
+                .saturating_sub(baseline.prompt as u64)
+                .saturating_add(actual.prompt as u64);
             // The estimator rounds the entire final request. A directory
             // change can move its byte count across a three-byte boundary.
             if actual.visible >= baseline.visible {
@@ -90,11 +105,7 @@ impl Ceilings {
             }
         }
         for (name, measured, limit) in [
-            (
-                "model request bytes",
-                m.model_request_bytes as u64,
-                prompt as u64,
-            ),
+            ("model request bytes", m.model_request_bytes as u64, prompt),
             (
                 "estimated prompt tokens",
                 m.estimated_prompt_tokens,
@@ -103,7 +114,7 @@ impl Ceilings {
             (
                 "model-visible reply bytes",
                 m.visible_reply_bytes as u64,
-                visible as u64,
+                visible,
             ),
         ] {
             if measured > limit {
@@ -344,7 +355,9 @@ fn compare_repair(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write proposed limits beside successful traces. Updating tracked limits is an explicit review step.
+/// Write each successful run's measurement beside its trace and say what
+/// its tracked ledgers need: nothing, a lowering, or a raise that must name
+/// what pays for it. Changing a tracked ledger is an explicit review step.
 fn measure(dir: &Path) -> Result<()> {
     fs::create_dir(dir)?;
     for &name in SCENARIOS {
@@ -369,17 +382,52 @@ fn measure(dir: &Path) -> Result<()> {
         } else {
             None
         };
-        let limits = Ceilings {
-            model_request_bytes: metrics.model_request_bytes,
+        // The tracked ledgers' path is the one they were measured at: this
+        // run's own path is taken out and that one put in.
+        let tracked = task.ceilings.as_ref();
+        let (visible_path, prompt_path) =
+            match (&path_size, tracked.and_then(|c| c.saved_path.as_ref())) {
+                (Some(here), Some(there)) => (
+                    there.visible as i64 - here.visible as i64,
+                    there.prompt as i64 - here.prompt as i64,
+                ),
+                _ => (0, 0),
+            };
+        let measured = Measured {
+            model_request_bytes: metrics.model_request_bytes as u64,
             estimated_prompt_tokens: metrics.estimated_prompt_tokens,
-            visible_reply_bytes: metrics.visible_reply_bytes,
+            visible_reply_bytes: metrics.visible_reply_bytes as u64,
             saved_path: path_size,
         };
-        let dest = arm.join("ceilings.json");
-        let mut bytes = serde_json::to_vec_pretty(&limits)?;
+        let dest = arm.join("measured.json");
+        let mut bytes = serde_json::to_vec_pretty(&measured)?;
         bytes.push(b'\n');
         sparksmith_io::persistence::atomic_create(&dest, &bytes)?;
         println!("{}: {}", name, dest.display());
+        let Some(tracked) = tracked else {
+            println!("  no tracked ceilings: start each ledger with this measurement");
+            continue;
+        };
+        let at_tracked_path = |value: u64, shift: i64| value.saturating_add_signed(shift);
+        for (metric, value, ledger) in [
+            (
+                "model_request_bytes",
+                at_tracked_path(measured.model_request_bytes, prompt_path),
+                &tracked.model_request_bytes,
+            ),
+            (
+                "estimated_prompt_tokens",
+                measured.estimated_prompt_tokens,
+                &tracked.estimated_prompt_tokens,
+            ),
+            (
+                "visible_reply_bytes",
+                at_tracked_path(measured.visible_reply_bytes, visible_path),
+                &tracked.visible_reply_bytes,
+            ),
+        ] {
+            println!("  {}", ledger::proposal(metric, value, ledger)?);
+        }
     }
     Ok(())
 }
@@ -545,10 +593,16 @@ mod tests {
 
     #[test]
     fn one_extra_visible_byte_fails_the_gate() {
+        let measured = |n| {
+            ledger::Ledger(vec![ledger::Step {
+                change: n,
+                paid_by: "measured in this test, scripted".into(),
+            }])
+        };
         let limits = Ceilings {
-            model_request_bytes: 500,
-            estimated_prompt_tokens: 90,
-            visible_reply_bytes: 100,
+            model_request_bytes: measured(500),
+            estimated_prompt_tokens: measured(90),
+            visible_reply_bytes: measured(100),
             saved_path: None,
         };
         let mut m = Metrics {
@@ -560,6 +614,26 @@ mod tests {
         assert!(limits.check(&m, Path::new("unneeded")).is_ok());
         m.visible_reply_bytes += 1;
         assert!(limits.check(&m, Path::new("unneeded")).is_err());
+    }
+
+    /// Every tracked ceiling reads as a ledger whose steps name what pays
+    /// for them (band-aid audit finding 13).
+    #[test]
+    fn every_tracked_ceiling_is_a_ledger_with_its_reasons() -> Result<()> {
+        for &name in SCENARIOS {
+            let task = Task::load(name)?;
+            let ceilings = task.ceilings.ok_or(format!("{name}: no ceilings"))?;
+            for (metric, ledger) in [
+                ("model_request_bytes", &ceilings.model_request_bytes),
+                ("estimated_prompt_tokens", &ceilings.estimated_prompt_tokens),
+                ("visible_reply_bytes", &ceilings.visible_reply_bytes),
+            ] {
+                ledger
+                    .limit(metric)
+                    .map_err(|why| format!("{name}: {why}"))?;
+            }
+        }
+        Ok(())
     }
 }
 

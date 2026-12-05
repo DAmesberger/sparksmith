@@ -1,5 +1,13 @@
 {
-  "model_request_bytes": 56151,
-  "estimated_prompt_tokens": 17975,
-  "visible_reply_bytes": 2048
+  "model_request_bytes": [
+    {"change": 56035, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"},
+    {"change": 116, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+  ],
+  "estimated_prompt_tokens": [
+    {"change": 17937, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"},
+    {"change": 38, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+  ],
+  "visible_reply_bytes": [
+    {"change": 2048, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"}
+  ]
 }
