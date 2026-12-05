@@ -163,10 +163,7 @@ impl Work {
     /// up, and no attempts counted.
     fn clear_rows(&mut self) {
         self.header_named.clear();
-        self.kept.clear();
-        self.pending.clear();
-        self.dropped.clear();
-        self.tries.clear();
+        self.rows.clear();
     }
 }
 
@@ -222,19 +219,10 @@ pub struct Work {
     /// it): written, but left for the person to confirm.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub header_named: Vec<String>,
-    /// The chunk's rows held so far: a row that holds stays, whatever its
-    /// neighbours do.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub kept: Vec<Mode>,
-    /// The rows sent back to the model, each with why.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pending: Vec<(Mode, String)>,
-    /// The rows whose attempts ran out, each with why: left open.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dropped: Vec<(Mode, String)>,
-    /// The attempts each row of the chunk has had, by its id.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub tries: BTreeMap<String, u32>,
+    /// The chunk's rows as judged so far, one at a time: kept, sent back
+    /// or given up ([`crate::rows`]).
+    #[serde(default, skip_serializing_if = "crate::rows::Judged::is_empty")]
+    pub rows: crate::rows::Judged<Mode>,
 }
 
 /// The pins are written and their defaults decided: on to the modes, or
@@ -568,13 +556,7 @@ pub fn modelled(
     };
     // Rows already held or given up are not read again; each other row is
     // judged on its own once its pages are in hand (`dev-cite`).
-    let known: Vec<String> = state
-        .devices
-        .kept
-        .iter()
-        .chain(state.devices.dropped.iter().map(|(m, _)| m))
-        .map(Mode::id)
-        .collect();
+    let known = state.devices.rows.settled(Mode::id);
     let read = Read {
         modes: read
             .modes
@@ -596,7 +578,7 @@ pub fn modelled(
             (json(&state.devices.pins).len(), crate::pins::PINS_BYTES),
         ],
     );
-    if read.modes.is_empty() && state.devices.kept.is_empty() && state.devices.pending.is_empty() {
+    if read.modes.is_empty() && state.devices.rows.is_empty() {
         // These rows take no mode: on to the next.
         state.devices.modes.clear();
         return advance(state);
@@ -605,66 +587,40 @@ pub fn modelled(
     crate::ask(state, "dev-cite", Phase::Devices)
 }
 
-/// The rows just read, each judged on its own against `pages`: those that
-/// hold are kept; those that do not go back to the model with why, each
-/// with an attempt of its own, until it has had the policy's attempts and
-/// is left open. A row sent back that the answer leaves out has had an
-/// attempt too. Once none is pending, the rows kept go on.
+/// The rows just read, each judged on its own against `pages`
+/// ([`crate::rows`]): those that hold are kept; those that do not go back
+/// to the model with why, each with attempts of its own, until they are
+/// spent and it is left open. A row sent back that the answer leaves out
+/// has had an attempt too (its id, pin and mode, stays whatever is
+/// corrected). Once none is sent back, the rows kept go on.
 fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
     let rows = core::mem::take(&mut state.devices.modes);
-    let mut sent_back: Vec<(Mode, String)> = Vec::new();
-    for (at, mode) in rows.iter().enumerate() {
-        let earlier: Vec<&Mode> = state.devices.kept.iter().chain(rows[..at].iter()).collect();
-        match row_why(state, mode, &earlier, pages) {
-            None => {
-                if by_page(state, mode, pages) {
-                    state.devices.header_named.push(mode.id());
-                }
-                state.devices.kept.push(mode.clone());
-            }
-            Some(why) => sent_back.push((mode.clone(), why)),
-        }
-    }
-    // A row sent back before that this answer did not give again.
-    let given: Vec<String> = rows.iter().map(Mode::id).collect();
-    for (mode, _) in core::mem::take(&mut state.devices.pending) {
-        if !given.contains(&mode.id()) {
-            let why = format!(
-                "{} in {}: not given again; give it, or leave it out only if the pages do not bear it out.",
-                mode.pin.trim(),
-                mode.mode
-            );
-            sent_back.push((mode, why));
-        }
-    }
-    let limit = state.devices.attempts.max(1);
-    for (mode, why) in sent_back {
-        let tries = state.devices.tries.entry(mode.id()).or_insert(1);
-        *tries = tries.saturating_add(1);
-        if *tries > limit {
-            state.devices.dropped.push((mode, why));
-        } else {
-            state.devices.pending.push((mode, why));
-        }
-    }
-    if !state.devices.pending.is_empty() {
-        let whys: Vec<&str> = state
-            .devices
-            .pending
-            .iter()
-            .map(|(_, why)| why.as_str())
-            .collect();
-        state.devices.note = crate::pins::cut(format!(
-            "{} The other rows hold and are kept: give these rows again.",
-            whys.join(" ")
-        ));
+    let mut ledger = core::mem::take(&mut state.devices.rows);
+    let limit = state.devices.attempts;
+    ledger.judge(
+        rows.clone(),
+        Mode::id,
+        limit,
+        crate::rows::LeftOut::Counted,
+        |mode, earlier| row_why(state, mode, earlier, pages),
+    );
+    // Held only by its page naming the pin: written, for the person.
+    let by_page: Vec<String> = rows
+        .iter()
+        .filter(|mode| ledger.kept.contains(mode) && by_page(state, mode, pages))
+        .map(Mode::id)
+        .collect();
+    state.devices.header_named.extend(by_page);
+    if let Some(note) = ledger.note() {
+        state.devices.rows = ledger;
+        state.devices.note = crate::pins::cut(note);
         return crate::ask(state, "dev-read", Phase::Devices);
     }
-    // None pending: the rows kept are the chunk's; those given up are left
-    // open, each with why.
-    state.devices.modes = core::mem::take(&mut state.devices.kept);
+    // None sent back: the rows kept are the chunk's; those given up are
+    // left open, each with why.
+    let (kept, dropped) = ledger.done();
+    state.devices.modes = kept;
     state.devices.note.clear();
-    let dropped = core::mem::take(&mut state.devices.dropped);
     let mut requests = Vec::new();
     if !dropped.is_empty() {
         let open: Vec<Decision> = dropped

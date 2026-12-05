@@ -666,3 +666,115 @@ fn drafts_a_part_has_already_are_the_person_s_to_discard_or_keep() -> Fallible {
     assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
     Ok(())
 }
+
+/// A rule its source does not bear out, read beside one it does.
+fn unborne() -> Value {
+    json!({"template": "exclusion", "pins": ["IO6", "IO3"], "functions": ["U0RXD", "U0TXD"],
+           "message": "EMAC and LCD share pins.", "quote": "EMAC AND LCD SHARE PINS", "page": 1})
+}
+
+/// One rule the page does not bear out never refuses its neighbour: the
+/// stated exclusion is kept at the first answer, only the other goes back
+/// with why, and once the model leaves it out the stated one is applied.
+#[test]
+fn a_rule_its_page_does_not_bear_out_goes_back_alone() -> Fallible {
+    let (ran, session) = rules_run(
+        Chooser::default(),
+        vec![
+            rules("r1", json!([stated(), unborne()])),
+            rules("r2", json!([])),
+        ],
+    )?;
+    let sent = rules_sent(&ran);
+    assert_eq!(sent.len(), 2, "{}", ran.record);
+    assert!(
+        sent[1].contains("exclusion_IO6_IO3: the quote does not name IO6, IO3, U0RXD, U0TXD"),
+        "{}",
+        sent[1]
+    );
+    assert!(
+        !sent[1].contains("exclusion_IO3_IO6"),
+        "the good rule went back: {}",
+        sent[1]
+    );
+    assert!(
+        sent[1].contains("The other rows hold and are kept"),
+        "{}",
+        sent[1]
+    );
+    assert_eq!(written_rules(&session), ["exclusion_IO3_IO6"]);
+    let rule = ran
+        .outcome
+        .ledger
+        .get("rules/exclusion_IO3_IO6")
+        .ok_or("no rule decision")?;
+    assert_eq!(rule.status, Status::Settled, "{}", ran.record);
+    Ok(())
+}
+
+/// Attempts count per rule: one given wrong at each of its answers is
+/// refused alone, a finding never written; the stated exclusion went
+/// through the engine's checks all the same, and the person, shown both,
+/// applies it.
+#[test]
+fn a_rule_that_never_holds_is_refused_alone_after_its_attempts() -> Fallible {
+    let person = Chooser {
+        acts: vec!["apply"],
+        values: vec![json!({"cells": [
+            {"row": "exclusion_IO3_IO6", "column": "choice", "value": "accept"}]})],
+        ..Chooser::default()
+    };
+    let (ran, session) = rules_run(
+        person,
+        vec![
+            rules("r1", json!([stated(), unborne()])),
+            rules("r2", json!([unborne()])),
+            rules("r3", json!([unborne()])),
+        ],
+    )?;
+    let sent = rules_sent(&ran);
+    assert_eq!(sent.len(), 3, "{}", ran.record);
+    for again in &sent[1..] {
+        assert!(!again.contains("exclusion_IO3_IO6"), "{again}");
+    }
+    assert!(
+        written_rules(&session).contains(&"exclusion_IO3_IO6".to_string()),
+        "{:?}\n{}",
+        written_rules(&session),
+        ran.record
+    );
+    assert!(!written_rules(&session).contains(&"exclusion_IO6_IO3".to_string()));
+    let (_, result) = result(&ran.outcome)?;
+    assert!(
+        result
+            .to_string()
+            .contains("exclusion_IO6_IO3: the quote does not name"),
+        "{result}"
+    );
+    // The person saw both: the refused one as a finding, the stated one
+    // to write.
+    let shown = ran
+        .person
+        .items
+        .iter()
+        .find(|(layout, _)| layout == "rules")
+        .ok_or("the rules item was not shown")?;
+    let rows = shown.1["rows"].as_array().ok_or("no rows")?;
+    let state_of = |label: &str| {
+        rows.iter()
+            .find(|r| r["rule"] == label)
+            .map(|r| r["state"].clone())
+    };
+    assert_eq!(
+        state_of("exclusion_IO6_IO3"),
+        Some(json!("refused")),
+        "{}",
+        shown.1
+    );
+    assert!(
+        state_of("exclusion_IO3_IO6").is_some_and(|s| s != "refused"),
+        "{}",
+        shown.1
+    );
+    Ok(())
+}

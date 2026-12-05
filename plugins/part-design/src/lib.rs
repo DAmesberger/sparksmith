@@ -55,6 +55,7 @@ mod marking;
 mod modes;
 mod pins;
 mod publish;
+mod rows;
 mod rules;
 mod values;
 

@@ -137,6 +137,18 @@ impl Rule {
     fn sourced(&self) -> bool {
         self.row.page > 0 && !self.row.quote.trim().is_empty()
     }
+
+    /// Its id while it is judged: the template and the pins and functions
+    /// it names.
+    fn id(&self) -> String {
+        let row = &self.row;
+        format!(
+            "{}|{}|{}",
+            row.template.trim(),
+            row.pins.join(","),
+            row.functions.join(",")
+        )
+    }
 }
 
 /// What the rules stage keeps.
@@ -194,6 +206,10 @@ pub struct Rules {
     /// (`label: why`), for the stage's sentence on the run's summary.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused: Vec<String>,
+    /// The chunk's rules as judged so far, one at a time: kept, sent back
+    /// or given up ([`crate::rows`]).
+    #[serde(default, skip_serializing_if = "crate::rows::Judged::is_empty")]
+    pub rows: crate::rows::Judged<Rule>,
 }
 
 impl Rules {
@@ -233,6 +249,7 @@ fn read(state: &mut State) -> Vec<Request> {
     rules.attempt = 1;
     rules.note.clear();
     rules.rules.clear();
+    rules.rows.clear();
     rules.written.clear();
     rules.by_person = false;
     rules.ended.clear();
@@ -651,49 +668,55 @@ pub fn fill(template: &Template, row: &Row) -> String {
 }
 
 /// What is wrong with the rows' shape, in words for the model; None when
-/// nothing.
+/// nothing (each row's [`shape_why`], numbered).
+#[cfg(test)]
 pub fn shape(templates: &BTreeMap<String, Template>, rows: &[Row]) -> Option<String> {
-    for (at, row) in rows.iter().enumerate() {
-        let n = at + 1;
-        let Some(template) = templates.get(&row.template) else {
-            let names: Vec<&str> = templates.keys().map(String::as_str).collect();
-            return Some(format!(
-                "Rule {n}: \"{}\" is not a template; give one of {}.",
-                row.template,
-                names.join(", ")
-            ));
-        };
-        if row.pins.len() != template.pins as usize
-            || row.functions.len() != template.functions as usize
-        {
-            return Some(format!(
-                "Rule {n} ({}): give {} pin(s) and {} function(s).",
-                row.template, template.pins, template.functions
-            ));
-        }
-        if let Some(bad) = row
-            .pins
-            .iter()
-            .chain(&row.functions)
-            .find(|name| !plain(name))
-        {
-            return Some(format!(
-                "Rule {n}: \"{bad}\" is not a pin or function name as the pin table gives it."
-            ));
-        }
-        if template.trigger && !plain(&row.trigger) {
-            return Some(format!(
-                "Rule {n} ({}): give the trigger, a function of {} that sets it off.",
-                row.template,
-                row.pins.first().map_or("its pin", String::as_str)
-            ));
-        }
-        let message = row.message.trim();
-        if message.is_empty() || message.len() > MAX_MESSAGE {
-            return Some(format!(
-                "Rule {n}: give a message of 1 to {MAX_MESSAGE} bytes."
-            ));
-        }
+    rows.iter()
+        .enumerate()
+        .find_map(|(at, row)| shape_why(templates, row, &format!("Rule {}", at + 1)))
+}
+
+/// What is wrong with one row's shape, in words for the model, the row
+/// called `name`; None when nothing.
+fn shape_why(templates: &BTreeMap<String, Template>, row: &Row, name: &str) -> Option<String> {
+    let Some(template) = templates.get(&row.template) else {
+        let names: Vec<&str> = templates.keys().map(String::as_str).collect();
+        return Some(format!(
+            "{name}: \"{}\" is not a template; give one of {}.",
+            row.template,
+            names.join(", ")
+        ));
+    };
+    if row.pins.len() != template.pins as usize
+        || row.functions.len() != template.functions as usize
+    {
+        return Some(format!(
+            "{name} ({}): give {} pin(s) and {} function(s).",
+            row.template, template.pins, template.functions
+        ));
+    }
+    if let Some(bad) = row
+        .pins
+        .iter()
+        .chain(&row.functions)
+        .find(|name| !plain(name))
+    {
+        return Some(format!(
+            "{name}: \"{bad}\" is not a pin or function name as the pin table gives it."
+        ));
+    }
+    if template.trigger && !plain(&row.trigger) {
+        return Some(format!(
+            "{name} ({}): give the trigger, a function of {} that sets it off.",
+            row.template,
+            row.pins.first().map_or("its pin", String::as_str)
+        ));
+    }
+    let message = row.message.trim();
+    if message.is_empty() || message.len() > MAX_MESSAGE {
+        return Some(format!(
+            "{name}: give a message of 1 to {MAX_MESSAGE} bytes."
+        ));
     }
     None
 }
@@ -841,30 +864,33 @@ pub fn modelled(
     else {
         return refused(state, said);
     };
-    let offered = offered(&state.rules.templates);
-    if let Some(why) = shape(&offered, &read.rules) {
-        return refused(state, why);
-    }
-    let (from, to) = span(state);
-    if let Some(why) = outside(state, &read.rules, from, to) {
-        return refused(state, why);
-    }
+    // Rules already held or given up are not read again; each other row
+    // is judged on its own ([`judged`]) once its pages are in hand.
+    let known = state.rules.rows.settled(Rule::id);
     let answer_bytes = text.map_or(0, String::len);
+    let mut taken: Vec<Rule> = state.rules.rows.kept.clone();
     let mut rules: Vec<Rule> = Vec::new();
     for row in read.rules {
-        let Some(template) = state.rules.templates.get(&row.template) else {
-            continue;
-        };
-        let script = fill(template, &row);
-        let label = label(&row, &rules);
-        rules.push(Rule {
-            label,
+        let script = state
+            .rules
+            .templates
+            .get(&row.template)
+            .map(|template| fill(template, &row))
+            .unwrap_or_default();
+        let rule = Rule {
+            label: label(&row, &taken),
             row,
             script,
             ..Rule::default()
-        });
+        };
+        if known.contains(&rule.id()) {
+            continue;
+        }
+        taken.push(rule.clone());
+        rules.push(rule);
     }
-    let held = json(&rules).len();
+    let (from, to) = span(state);
+    let held = json(&taken).len();
     if held > HELD_BYTES {
         return too_large(state, "holds more than the run can keep at once");
     }
@@ -879,39 +905,102 @@ pub fn modelled(
     );
     state.rules.rules = rules;
     state.rules.by_person = false;
-    if state.rules.rules.is_empty() {
+    if state.rules.rules.is_empty() && state.rules.rows.is_empty() {
         return chunk_done(state, "none", "");
     }
     if state.rules.rules.iter().any(Rule::sourced) {
         crate::ask(state, "rule-cite", Phase::Rules)
     } else {
-        to_person(state)
+        judged(state, &BTreeMap::new())
     }
 }
 
-/// Why the rows do not belong to the chunk of rows `from` to `to`: a rule
-/// belongs to the chunk of its first pin, so each is read once. None when
-/// they all do.
-fn outside(state: &State, rows: &[Row], from: u32, to: u32) -> Option<String> {
-    let wrong: Vec<String> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(at, row)| {
-            let pin = row.pins.first().map_or("", |p| p.trim());
-            (!state.rules.pins.iter().any(|p| p.name == pin)).then(|| {
-                format!(
-                    "rule {} names {pin} first, which is not one of the pins in those rows",
-                    at + 1
-                )
-            })
-        })
-        .collect();
-    (!wrong.is_empty()).then(|| {
-        format!(
-            "Give only the restrictions whose first pin is in rows {from} to {to} of the pin table, naming it first: {}.",
-            wrong.join("; ")
-        )
-    })
+/// Why one rule does not hold, in words for the model; None when it does:
+/// its shape (given `earlier`, the rules kept and those before it), its
+/// first pin among the chunk's, and, for a rule with a source, its quote
+/// printed on its page naming what it names. A rule without a source
+/// holds here: it goes to the person. Each rule is judged on its own.
+fn rule_why(
+    state: &State,
+    rule: &Rule,
+    earlier: &[&Rule],
+    pages: &BTreeMap<u32, String>,
+) -> Option<String> {
+    let row = &rule.row;
+    if let Some(why) = shape_why(&offered(&state.rules.templates), row, &rule.label) {
+        return Some(why);
+    }
+    if earlier.iter().any(|r| r.id() == rule.id()) {
+        return Some(format!(
+            "{}: given twice. Give each restriction once.",
+            rule.label
+        ));
+    }
+    let pin = row.pins.first().map_or("", |p| p.trim());
+    if !state.rules.pins.iter().any(|p| p.name == pin) {
+        let (from, to) = span(state);
+        return Some(format!(
+            "{}: it names {pin} first, which is not one of the pins in rows {from} to {to} of the pin table; give only the restrictions whose first pin is in those rows, naming it first.",
+            rule.label
+        ));
+    }
+    if rule.sourced() {
+        return unsourced(rule, pages);
+    }
+    None
+}
+
+/// The rules just read, each judged on its own against `pages`
+/// ([`crate::rows`]): those that hold are kept; those that do not go back
+/// to the model with why while their own attempts last, then stay
+/// findings, never written, for the person to see. A rule sent back that
+/// the answer leaves out is withdrawn: corrected, it may name other pins
+/// or functions, a rule of its own. Once none is sent back, the rules
+/// kept go on to the engine's checks.
+fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
+    let rules = core::mem::take(&mut state.rules.rules);
+    let mut ledger = core::mem::take(&mut state.rules.rows);
+    ledger.judge(
+        rules,
+        Rule::id,
+        state.rules.attempts,
+        crate::rows::LeftOut::Withdrawn,
+        |rule, earlier| rule_why(state, rule, earlier, pages),
+    );
+    if let Some(note) = ledger.note() {
+        state.rules.rows = ledger;
+        state.rules.note = crate::pins::cut(note);
+        state.rules.attempt = state.rules.attempt.saturating_add(1);
+        return crate::ask(state, "rules", Phase::Rules);
+    }
+    let (kept, dropped) = ledger.done();
+    let mut whys = Vec::new();
+    let mut rules = kept;
+    for (mut rule, why) in dropped {
+        let words = crate::pins::cut(why.trim().to_string());
+        state
+            .rules
+            .refused
+            .push(crate::pins::cut(format!("{}: {words}", rule.label)));
+        rule.refused = words;
+        whys.push(why);
+        rules.push(rule);
+    }
+    state.rules.rules = rules;
+    state.rules.note.clear();
+    if written_rules(&state.rules).next().is_some() {
+        return crate::ask(state, "rule-edit", Phase::Rules);
+    }
+    if state.rules.rules.is_empty() {
+        return chunk_done(state, "none", "");
+    }
+    if !state.rules.ask && state.rules.rules.iter().all(|r| !r.refused.is_empty()) {
+        let why = whys.join(" ");
+        let mut requests = crate::pins::records(decisions(state));
+        requests.extend(chunk_done(state, "refused", &why));
+        return requests;
+    }
+    to_person(state)
 }
 
 /// The chunk in hand is too large for the wire (`what`): asked again over
@@ -1047,19 +1136,7 @@ pub fn replied(
                 None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
-            let pages = sections(&page.text);
-            let why: Vec<String> = state
-                .rules
-                .rules
-                .iter()
-                .filter(|r| r.sourced())
-                .filter_map(|r| unsourced(r, &pages))
-                .collect();
-            if why.is_empty() {
-                crate::ask(state, "rule-edit", Phase::Rules)
-            } else {
-                refused(state, why.join(" "))
-            }
+            judged(state, &sections(&page.text))
         }
         ("rule-edit", None) => {
             state.rules.written = written_rules(&state.rules)
