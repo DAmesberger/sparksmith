@@ -1,0 +1,7 @@
+{"format": 1, "name": "maker", "title_at": "/title",
+ "parts": [
+  {"part": "text", "at": "/summary", "style": "note"},
+  {"part": "fields", "at": "/values", "fields": [
+    {"id": "manufacturer", "title": "Manufacturer", "kind": "text", "editable": true}]}],
+ "actions": [{"id": "leave", "title": "Keep it as drafts"},
+             {"id": "apply", "title": "Use this manufacturer", "primary": true}]}

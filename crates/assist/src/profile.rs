@@ -434,6 +434,12 @@ pub struct ReachProfile {
     /// publish to a library still asks). Each must be an Ask-class entry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unasked: Vec<String>,
+    /// Entries reached whatever they declare touching: narrow exceptions
+    /// to `reach` (the chat lists the library folders and makes the
+    /// person's own library, but reaches no other setting). Each is a
+    /// catalog entry, still held to its module's ceiling and its class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<String>,
 }
 
 impl ReachProfile {
@@ -480,6 +486,13 @@ impl ReachProfile {
                 )));
             }
         }
+        for entry in &profile.entries {
+            if sparksmith_automation::session::metadata::find(entry).is_none() {
+                return Err(Error::Config(format!(
+                    "reach profile {origin}: entries {entry:?} is not a catalog entry"
+                )));
+            }
+        }
         Ok(profile)
     }
 
@@ -491,6 +504,7 @@ impl ReachProfile {
             folders: Vec::new(),
             modules: self.modules.clone(),
             reach: Some(self.reach.clone()),
+            entries: self.entries.clone(),
         }
     }
 }

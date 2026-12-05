@@ -138,6 +138,11 @@ pub struct Work {
     pub open: u32,
     #[serde(default)]
     pub why: String,
+    /// The modes in hand (their ids) whose quote does not name the pin,
+    /// though their page does (a table row under a column that names
+    /// it): written, but left for the person to confirm.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub header_named: Vec<String>,
 }
 
 /// The pins are written and their defaults decided: on to the modes, or
@@ -187,10 +192,11 @@ fn question(state: &State) -> String {
     )
 }
 
-/// The pages read: the pin table's and those the outlines give for the
-/// modes, each once, as the document-text entry takes them.
+/// The pages read: every page of the pin table (a table that runs on keeps
+/// its notes on its last) and those the outlines give for the modes, each
+/// once, as the document-text entry takes them.
 pub fn pages(state: &State) -> Vec<u32> {
-    let mut pages = vec![state.pages.pin_table];
+    let mut pages = state.pages.pin_page_list();
     pages.extend(state.pages.modes.iter().copied());
     pages.sort_unstable();
     pages.dedup();
@@ -637,6 +643,36 @@ pub fn shape(modes: &[Mode]) -> Option<String> {
     None
 }
 
+/// Whether `text` names `pin` as words of their own: by its name in the pin
+/// table, or by one of its functions' labels (a boot-mode table says
+/// GPIO36 for the pin the pin table calls IO36).
+fn named_in(text: &str, pin: &crate::pins::Pin) -> bool {
+    crate::modes::stated(text, &pin.name)
+        || pin
+            .functions
+            .iter()
+            .any(|label| crate::modes::stated(text, label))
+}
+
+/// The modes held only by their page naming the pin (the quote, a table
+/// row, does not): their ids, written but left for the person.
+pub fn header_named(state: &State, pages: &BTreeMap<u32, String>) -> Vec<String> {
+    state
+        .devices
+        .modes
+        .iter()
+        .filter(|mode| {
+            crate::devmodes::pin(state, mode.pin.trim()).is_some_and(|held| {
+                !named_in(&mode.quote, held)
+                    && pages
+                        .get(&mode.page)
+                        .is_some_and(|page| named_in(page, held))
+            })
+        })
+        .map(Mode::id)
+        .collect()
+}
+
 /// Why the rows do not hold on the pages read, in words for the model;
 /// None when they do.
 pub fn unheld(state: &State, pages: &BTreeMap<u32, String>) -> Option<String> {
@@ -660,12 +696,20 @@ pub fn unheld(state: &State, pages: &BTreeMap<u32, String>) -> Option<String> {
                 "{pin} in {}: the quote is not printed on page {}.",
                 mode.mode, mode.page
             ));
-        } else if !crate::modes::stated(&mode.quote, pin)
-            || !crate::modes::stated(&mode.quote, &mode.state)
-        {
+        } else if !crate::modes::stated(&mode.quote, &mode.state) {
             why.push(format!(
-                "{pin} in {}: the quote does not name {pin} and {} as words of their own.",
+                "{pin} in {}: the quote does not give the state {} as a word of its own.",
                 mode.mode, mode.state
+            ));
+        } else if !named_in(&mode.quote, held) && !named_in(page, held) {
+            // The pin may be named by its name or by any of its functions
+            // (IO36 as GPIO36, IO54 as MTDO), in the quote or, for a table
+            // row under a column that names it, on its page.
+            why.push(format!(
+                "{pin} in {}: neither the quote nor page {} names {pin} or one of its functions ({}).",
+                mode.mode,
+                mode.page,
+                held.functions.join(", ")
             ));
         } else if !crate::modes::stated(page, &mode.mode) {
             why.push(format!(
@@ -732,6 +776,7 @@ pub fn replied(
                 Some(_) => Page::default(),
             };
             let pages = crate::rules::sections(&page.text);
+            state.devices.header_named = header_named(state, &pages);
             match unheld(state, &pages) {
                 Some(why) => again(state, why),
                 None if tied(state).is_empty() && state.devices.added.is_empty() => {
@@ -921,6 +966,9 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
                     mode.pin, mode.mode, state.part
                 )
             };
+            // Held only by its page naming the pin (a table row under a
+            // column that names it): written, for the person to confirm.
+            let by_page = state.devices.header_named.contains(&mode.id());
             let mut made = decision(
                 &mode.id(),
                 KIND_MODE,
@@ -931,12 +979,29 @@ fn decisions(state: &State, held: bool, note: &str) -> Vec<Decision> {
                     crate::pins::cut(why),
                     vec![
                         verified("on-page", true, ""),
+                        verified(
+                            "pin-in-quote",
+                            !by_page,
+                            if by_page {
+                                "the quote does not name the pin; its page does (a table's column)"
+                            } else {
+                                ""
+                            },
+                        ),
                         verified("is-a-pin", true, ""),
                         verified("rules-hold", true, ""),
                     ],
-                    Confidence::Medium,
+                    if by_page {
+                        Confidence::Low
+                    } else {
+                        Confidence::Medium
+                    },
                 ),
-                if held { Status::Settled } else { Status::Open },
+                match (held, by_page) {
+                    (true, false) => Status::Settled,
+                    (true, true) => Status::Unverified,
+                    (false, _) => Status::Open,
+                },
             );
             if !held {
                 made.answer = None;

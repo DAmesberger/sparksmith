@@ -961,3 +961,145 @@ fn a_terminal_spanning_several_numbered_pads_is_kept_whole() -> Fallible<()> {
     assert_eq!(after.terminals, imported.terminals, "one VOUT, one EP");
     Ok(())
 }
+
+/// A part a generator drew one terminal per pad (an ESP32 module's 99),
+/// re-imported from a table whose rows stand on several pads (GND on many):
+/// each such row keeps one terminal, every pad of the row is mapped to it,
+/// and the symbol is drawn again with one pin per remaining terminal, so
+/// nothing names a terminal the component no longer has.
+#[test]
+fn a_row_on_many_pads_takes_every_pad_and_one_symbol_pin() -> Fallible<()> {
+    let mut s = Scenario::demo()?;
+    // One terminal per pad first, as a generator draws them.
+    let per_pad = json!({
+        "format": 1,
+        "device": {"name": "Original LDO", "reference": {"title": "Original LDO sheet"}},
+        "variants": [{"name": "DFN-7", "terminal_count": 7}],
+        "pins": (1..=7).map(|n| json!({"row": format!("p{n}"), "number": {"DFN-7": n.to_string()},
+            "name": format!("P{n}"), "class": "electrical",
+            "functions": [{"label": format!("p{n}"), "direction": "passive", "signal": "analog"}]}))
+            .collect::<Vec<_>>(),
+    });
+    let target = json!({"target": "new", "name": "Original LDO"});
+    let plan = s.query(
+        "preview",
+        "library.pinout_preview",
+        preview_params(target.clone(), &per_pad),
+    )?;
+    let applied = s.apply(
+        "apply",
+        apply_op(target, &per_pad, &plan["base"], json!({"accept": "all"})),
+    )?;
+    let component = applied["outcome"]["report"]["drafts"][0]
+        .as_u64()
+        .ok_or("component")?;
+    assert_eq!(Imported::read(&s.draft(component)?)?.terminals.len(), 7);
+
+    // The table: VOUT on pads 3, 4 and 5, the thermal pad on 6 and 7.
+    let spanning = spanning_document(json!(["3", "4", "5"]), json!(["6", "7"]));
+    let draft = json!({"target": "draft", "id": component});
+    let plan = s.query(
+        "re-import",
+        "library.pinout_preview",
+        preview_params(draft.clone(), &spanning),
+    )?;
+    assert_eq!(count(&plan["changes"], "terminal", "removed"), 3, "{plan}");
+    assert_eq!(count(&plan["changes"], "binding", "changed"), 1, "{plan}");
+    assert_eq!(count(&plan["changes"], "symbol", "changed"), 1, "{plan}");
+    let text = plan["findings"].to_string();
+    assert!(
+        !text.contains("component.pin_unknown") && !text.contains("component.mapping_unknown"),
+        "{plan}"
+    );
+    s.apply(
+        "apply spanning",
+        apply_op(draft, &spanning, &plan["base"], json!({"accept": "all"})),
+    )?;
+    let imported = Imported::read(&s.draft(component)?)?;
+    assert_eq!(imported.terminals.len(), 4, "{:?}", imported.terminals);
+    let numbers = binding_numbers(&mut s, &imported)?;
+    assert_eq!(numbers.len(), 7, "{numbers:?}");
+    let vout = imported.terminal("VOUT")?;
+    let ep = imported.terminal("EP")?;
+    for pad in ["3", "4", "5"] {
+        assert_eq!(numbers.get(pad), Some(&vout), "pad {pad}: {numbers:?}");
+    }
+    for pad in ["6", "7"] {
+        assert_eq!(numbers.get(pad), Some(&ep), "pad {pad}: {numbers:?}");
+    }
+    let symbol = s.draft(imported.symbol)?["draft"]["definition"]["body"].clone();
+    let pins: Vec<u64> = symbol["units"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|u| u["pins"].as_array().cloned().unwrap_or_default())
+        .filter_map(|p| p["terminal"].as_u64())
+        .collect();
+    let mut expected: Vec<u64> = imported.terminals.values().copied().collect();
+    let mut got = pins.clone();
+    expected.sort_unstable();
+    got.sort_unstable();
+    assert_eq!(got, expected, "one pin per terminal");
+    Ok(())
+}
+
+/// A symbol pin or a binding mapping whose terminal the component no longer
+/// has names that terminal by the pads its binding still maps to it, so the
+/// person can tell which pins are wrong.
+#[test]
+fn a_terminal_the_component_lost_is_named_by_its_pads() -> Fallible<()> {
+    let mut s = Scenario::demo()?;
+    let per_pad = json!({
+        "format": 1,
+        "device": {"name": "Original LDO", "reference": {"title": "Original LDO sheet"}},
+        "variants": [{"name": "DFN-7", "terminal_count": 7}],
+        "pins": (1..=7).map(|n| json!({"row": format!("p{n}"), "number": {"DFN-7": n.to_string()},
+            "name": format!("P{n}"), "class": "electrical",
+            "functions": [{"label": format!("p{n}"), "direction": "passive", "signal": "analog"}]}))
+            .collect::<Vec<_>>(),
+    });
+    let target = json!({"target": "new", "name": "Original LDO"});
+    let plan = s.query(
+        "preview",
+        "library.pinout_preview",
+        preview_params(target.clone(), &per_pad),
+    )?;
+    let applied = s.apply(
+        "apply",
+        apply_op(target, &per_pad, &plan["base"], json!({"accept": "all"})),
+    )?;
+    let component = applied["outcome"]["report"]["drafts"][0]
+        .as_u64()
+        .ok_or("component")?;
+    let draft = s.draft(component)?;
+    let lost = Imported::read(&draft)?.terminal("P7")?;
+    // The component loses P7 by an ordinary edit; its symbol and binding
+    // still name it.
+    let mut body = draft["draft"]["definition"]["body"].clone();
+    let terminals = body["terminals"].as_array_mut().ok_or("terminals")?;
+    terminals.retain(|t| t["id"].as_u64() != Some(lost));
+    body["review"] = Value::Null;
+    s.apply(
+        "drop P7",
+        library_op(
+            "library.edit",
+            json!({"edits": [{"id": component, "meta": draft["draft"]["meta"],
+                "definition": {"kind": "component", "body": body}}]}),
+        ),
+    )?;
+    let check = s.draft(component)?["check"].to_string();
+    let named = format!("terminal #{lost} (pad 7)");
+    assert!(
+        check.contains(&format!(
+            "has pins for terminals this component does not have: {named}"
+        )),
+        "{check}"
+    );
+    assert!(
+        check.contains(&format!(
+            "maps pads to terminals this component does not have: {named}"
+        )),
+        "{check}"
+    );
+    Ok(())
+}

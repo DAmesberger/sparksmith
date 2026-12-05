@@ -43,13 +43,23 @@ fn jtag_tck() -> Value {
 /// A run on a four-page EXR-6 datasheet whose fourth page describes the
 /// modes, found with the other pages.
 fn modes_run(answers: Vec<Value>) -> Fallible<(Ran, Session)> {
+    modes_run_on(IO0_TABLE, MODES_PAGE, io0_rows("p1"), answers)
+}
+
+/// [`modes_run`] on its own pin table, modes page and rows as read.
+fn modes_run_on(
+    table: &str,
+    modes_page: &str,
+    rows: Value,
+    answers: Vec<Value>,
+) -> Fallible<(Ran, Session)> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
     std::fs::write(
         &path,
         crate::fixtures::text_pdf(&[
-            &words(IO0_TABLE, "PIN 1 IN PIN 2 GND PIN 3 IO0 "),
+            &words(table, "PIN 1 IN PIN 2 GND PIN 3 IO0 "),
             &words(
                 "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
                 "ALL DIMENSIONS IN MILLIMETRES ",
@@ -58,7 +68,7 @@ fn modes_run(answers: Vec<Value>) -> Fallible<(Ran, Session)> {
                 "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
                 "ORDERABLE PART NUMBERS ",
             ),
-            &words(MODES_PAGE, "DEVICE MODES "),
+            &words(modes_page, "DEVICE MODES "),
         ]),
     )?;
     let mut replies = vec![
@@ -70,7 +80,7 @@ fn modes_run(answers: Vec<Value>) -> Fallible<(Ran, Session)> {
         ),
         package("a2", "SOT-23-6"),
         values("a3", 0.95),
-        io0_rows("p1"),
+        rows,
     ];
     replies.extend(answers);
     let mut session = profiled_session();
@@ -310,5 +320,61 @@ fn no_mode_text_gives_none_stated() -> Fallible {
         (vec!["IO0".to_string(), "TCK".into()], None)
     );
     assert_eq!(stage(&ran, "rules")?.0, "done", "{}", ran.record);
+    Ok(())
+}
+
+/// The ESP32-S31's boot modes are on pages of their own (18 to 22), in
+/// tables whose column names the pin by its function (GPIO36, MTDO), not by
+/// its pin-table name (IO36, IO54); a row of such a table does not name the
+/// pin at all. Made up: IO0, whose function is GPIO0, in a boot-mode table
+/// on page 4 under a "GPIO0" column, and in a JTAG sentence that calls it
+/// GPIO0. A quote naming the pin by its function is held as before; a
+/// table row held only by its page naming the pin is written, but left
+/// unverified for the person. Before, both were refused and left open.
+#[test]
+fn a_mode_named_by_the_pins_function_or_its_tables_column_is_held() -> Fallible {
+    let table = "EXR-6 PIN TABLE PIN NAME TYPE FUNCTIONS 1 IN P - 2 GND P - 3 IO0 I/O GPIO0, TCK 4 NC - - 5 OUT O - 6 FB I -";
+    let page = "BOOT MODE TABLE BOOT MODE GPIO0 SPI BOOT 1 DOWNLOAD BOOT 0. \
+        JTAG DEBUG GPIO0 CARRIES TCK IN JTAG MODE.";
+    let rows = pins_with("p1", |rows| {
+        rows[2] = json!({"number": "3", "name": "IO0", "type": "I/O", "functions": [
+            {"label": "GPIO0", "direction": "bidirectional"},
+            {"label": "TCK", "direction": "input"},
+        ]});
+    });
+    let download = json!({"mode": "Download Boot", "kind": "strapping", "pin": "IO0",
+        "state": "0", "quote": "DOWNLOAD BOOT 0", "page": 4});
+    let jtag = json!({"mode": "JTAG", "kind": "debug", "pin": "IO0", "state": "TCK",
+        "quote": "GPIO0 CARRIES TCK IN JTAG MODE", "page": 4});
+    let (ran, _) = modes_run_on(
+        table,
+        page,
+        rows,
+        vec![modes("m1", json!([download, jtag]))],
+    )?;
+    // Both written; none refused back to the model.
+    assert_eq!(ran.devices_sent.len(), 1, "{}", ran.record);
+    let jtag = ran
+        .outcome
+        .ledger
+        .get("pin/IO0/mode/jtag")
+        .ok_or_else(|| format!("no JTAG decision\n{}", ran.record))?;
+    assert_eq!(jtag.status, Status::Settled, "{}", ran.record);
+    let boot = ran
+        .outcome
+        .ledger
+        .get("pin/IO0/mode/download_boot")
+        .ok_or_else(|| format!("no boot decision\n{}", ran.record))?;
+    assert_eq!(boot.status, Status::Unverified, "{}", ran.record);
+    let answer = boot.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.value, "0");
+    assert!(
+        answer
+            .verified
+            .iter()
+            .any(|v| v.by == "pin-in-quote" && !v.ok && v.note.contains("its page does")),
+        "{:?}",
+        answer.verified
+    );
     Ok(())
 }

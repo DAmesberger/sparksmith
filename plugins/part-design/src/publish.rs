@@ -7,7 +7,13 @@
 //!    ordering table (else the title page) prints are the part number's
 //!    candidates; the runs of the rest that the pages print are the
 //!    manufacturer's. A name is never split by guess: the person confirms
-//!    each on the decision card, the printed ones offered first.
+//!    each on the decision card, the printed ones offered first. A name
+//!    with no maker in it: the model reads the maker off the cover and
+//!    ordering pages, citing a page and the words printed there, and the
+//!    words are held to that page ([`MakerRead`]); what is not printed
+//!    there goes back to the model. When it finds none, or its attempts
+//!    are spent, the person names the maker on a card ([`MAKER_LAYOUT`]):
+//!    the run never ends unpublished unasked.
 //! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
 //!    the made component, with the confirmed part number.
 //! 3. **Checks**: `component.check` of the Part's draft, which is
@@ -27,9 +33,52 @@ use alloc::vec;
 use alloc::vec::Vec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status,
+    Candidate, Confidence, Decision, Evidence, Outcome, PLACE_CHAT, Refusal, Request, Source,
+    Status, Waits,
 };
 
+/// The card that asks the person who makes the part
+/// (`data/items/maker.json`), when neither its name nor its pages say.
+pub const MAKER_LAYOUT: &str = "maker";
+/// The longest manufacturer name the person or the model may give.
+const MAX_MAKER: usize = 128;
+/// The model's prompt and answer schema for the maker.
+const MAKER_PROMPT: &str = "maker";
+
+/// The maker the model reads off the pages, while its page is checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct MakerRead {
+    /// The attempts the policy gives (`part.manufacturer`), and this one.
+    /// Empty fields are left out of the state, which a step bounds.
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempt: u32,
+    /// Why the last answer was refused, for the next request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The answer in hand: the maker, its page and the words printed there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl MakerRead {
+    pub fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
+    }
+}
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
 pub const KIND_MAKER: &str = "part.manufacturer";
@@ -41,8 +90,9 @@ pub const KEEP: &str = "keep";
 
 /// The decision kind of offering the part to a library folder.
 pub const KIND_FOLDER: &str = "part.folder";
-/// The folder card's value that publishes there, and the one that keeps
-/// the part in this project only.
+/// The folder card's values: `folder:<n>` publishes to the n-th folder it
+/// offers ([`State::folders`](crate::State)), and `here` keeps the part in
+/// this project only.
 pub const FOLDER: &str = "folder";
 pub const HERE: &str = "here";
 /// The folder card's value that creates the person's own library and
@@ -384,6 +434,175 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     }
 }
 
+/// The model's answer for the maker (`pub-maker-read`): a maker with its
+/// page and quote is held to the page; none found asks the person; an
+/// answer that does not read goes back while the attempts last.
+pub fn maker_modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Read {
+        #[serde(default)]
+        maker: String,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        quote: String,
+    }
+    let Some(read) = answers.first().and_then(|text| {
+        sparksmith_generator_sdk::abi::codec::read::<Read>(
+            text.as_bytes(),
+            sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+        )
+        .ok()
+    }) else {
+        return maker_refused(state, said);
+    };
+    let name = read.maker.trim();
+    // The pages name no maker: the person is asked.
+    if name.is_empty() || read.page == 0 {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    if name.len() > MAX_MAKER || read.quote.trim().is_empty() {
+        return maker_refused(
+            state,
+            format!(
+                "give the maker's name as printed (at most {MAX_MAKER} characters), its page and the words on that page that name it, exactly as printed."
+            ),
+        );
+    }
+    state.maker.name = name.to_string();
+    state.maker.page = read.page;
+    state.maker.quote = read.quote.trim().to_string();
+    ask(state, "pub-maker-cite", Phase::Manufacturer)
+}
+
+/// Why the model's maker is not borne out by the pages read: its page is
+/// not one of them, its quote is not printed on it, or the quote does not
+/// name the maker. None when it is.
+pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
+    let maker = &state.maker;
+    let pages = pages_of(text);
+    let Some((_, words)) = pages.iter().find(|(page, _)| *page == maker.page) else {
+        return Some(format!(
+            "page {} is not one of the pages read ({}); cite one of them.",
+            maker.page,
+            name_pages(state)
+        ));
+    };
+    let quote: Vec<String> = maker
+        .quote
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(words, &quote) {
+        return Some(format!(
+            "page {} does not print \"{}\"; quote the words that name the maker exactly as that page prints them.",
+            maker.page, maker.quote
+        ));
+    }
+    let name: Vec<String> = maker
+        .name
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(&quote, &name) {
+        return Some(format!(
+            "the quote \"{}\" does not name \"{}\"; give the maker as the quote prints it.",
+            maker.quote, maker.name
+        ));
+    }
+    None
+}
+
+/// The model's maker held to its page: borne out, it is the decision's
+/// candidate, citing the page, for the person to confirm; else back to the
+/// model while the attempts last.
+fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
+    if let Some(why) = maker_unborne(state, text) {
+        return maker_refused(state, why);
+    }
+    let maker = state.maker.clone();
+    let mut decision = state
+        .asking
+        .take()
+        .unwrap_or_else(|| maker_decision(state, ""));
+    decision.candidates = vec![Candidate {
+        title: crate::pins::cut(format!("{}, as page {} prints it", maker.name, maker.page)),
+        evidence: vec![on_page(state, maker.page, "the maker's name", &maker.quote)],
+        value: maker.name,
+    }];
+    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+}
+
+/// The model's maker refused (`why`): asked again with the words while the
+/// policy's attempts last (`part.manufacturer`), then the person names it
+/// on the card.
+fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
+    let maker = &mut state.maker;
+    maker.note = crate::pins::cut(why);
+    if maker.attempt < maker.attempts {
+        maker.attempt += 1;
+        return ask(state, "pub-maker-read", Phase::Manufacturer);
+    }
+    ask(state, "pub-maker-name", Phase::Manufacturer)
+}
+
+/// The person's answer on the maker card: the manufacturer they name is
+/// the decision's answer, theirs; keeping the drafts ends the run
+/// unpublished, as they chose.
+pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fields {
+        #[serde(default)]
+        manufacturer: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Named {
+        #[serde(default)]
+        fields: Fields,
+    }
+    if action != crate::APPLY {
+        state.asking = None;
+        return unpublished(
+            state,
+            "the person kept it as drafts, naming no manufacturer",
+        );
+    }
+    let named: Named = decode!(state, values, "the person's answer");
+    let maker = named.fields.manufacturer.trim().to_string();
+    // Nothing named, or too long: the card is shown again.
+    if maker.is_empty() || maker.len() > MAX_MAKER {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    let mpn = state.mpn.clone();
+    let mut decided = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/manufacturer".into(),
+        kind: KIND_MAKER.into(),
+        question: crate::pins::cut(format!("Who makes {mpn}?")),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    decided.answer = Some(answer(
+        &maker,
+        "person",
+        "Named by the person: the name and the pages read name no manufacturer.".into(),
+        vec![verified("person", true, "")],
+        Confidence::High,
+    ));
+    decided.status = Status::Settled;
+    state.manufacturer = maker;
+    let mut requests = vec![Request::Record {
+        decisions: vec![decided],
+    }];
+    requests.extend(ask(state, "pub-part", Phase::PartDraft));
+    requests
+}
+
 /// No page looked at prints a run of the part's name: the run ends
 /// unpublished, naming the pages.
 fn number_none(state: &mut State) -> Vec<Request> {
@@ -469,84 +688,67 @@ fn root(state: &State) -> Root {
     }
 }
 
-/// Offering the published part to the person's library folder, with the
-/// preview of what that writes.
+/// The folder card: the person's own library first (made there, on their
+/// yes, when it does not exist yet), then every other ready folder that
+/// takes writes, then keeping the part in this project only. The person
+/// picks; what the write did is added to their choice once it ran.
 fn folder_decision(state: &State) -> Decision {
-    let preview = Evidence {
-        source: Source::Check,
-        reference: "library.promote_preview".into(),
-        page: 0,
-        location: state.folder[1].clone(),
-        quote: state.folder_preview.clone(),
-    };
-    Decision {
-        id: "part/folder".into(),
-        kind: KIND_FOLDER.into(),
-        question: crate::pins::cut(format!(
-            "Also publish {} to your library folder {}, so later runs in any project find it?",
-            state.mpn, state.folder[1]
-        )),
-        candidates: vec![
-            Candidate {
-                value: FOLDER.into(),
-                title: crate::pins::cut(format!(
-                    "Publish it to {}: {}",
-                    state.folder[1], state.folder_preview
-                )),
-                evidence: vec![preview.clone()],
-            },
-            Candidate {
-                value: HERE.into(),
-                title: "Keep it in this project only; a run in another project makes it again"
-                    .into(),
-                evidence: vec![preview],
-            },
-        ],
-        answer: None,
-        status: Status::Person,
-    }
-}
-
-/// Creating the person's own library, where the host says, and publishing
-/// the part there: asked when they have no folder that takes writes.
-fn create_decision(state: &State) -> Decision {
-    let location = Evidence {
+    let listed = |location: &str, quote: &str| Evidence {
         source: Source::Check,
         reference: "library.sources".into(),
         page: 0,
-        location: state.personal.clone(),
-        quote: "no library folder that takes writes".into(),
+        location: location.into(),
+        quote: quote.into(),
     };
+    let mut candidates = Vec::new();
+    if !state.personal.is_empty() {
+        candidates.push(Candidate {
+            value: CREATE.into(),
+            title: crate::pins::cut(format!(
+                "Create {PERSONAL} at {} and publish it there",
+                state.personal
+            )),
+            evidence: vec![listed(&state.personal, "your own library, not made yet")],
+        });
+    }
+    for (k, [_, name]) in state.folders.iter().enumerate() {
+        candidates.push(Candidate {
+            value: format!("{FOLDER}:{k}"),
+            title: crate::pins::cut(format!("Publish it to {name}")),
+            evidence: vec![listed(name, "a library folder that takes writes")],
+        });
+    }
+    candidates.push(Candidate {
+        value: HERE.into(),
+        title: "Keep it in this project only; a run in another project makes it again".into(),
+        evidence: vec![listed("this project", "published in this project")],
+    });
     Decision {
         id: "part/folder".into(),
         kind: KIND_FOLDER.into(),
         question: crate::pins::cut(format!(
-            "You have no library folder that takes writes. Create your library {} at {} and publish {} there, so later runs in any project find it?",
-            state.folder[1], state.personal, state.mpn
+            "Also publish {} to a library folder, so later runs in any project find it?",
+            state.mpn
         )),
-        candidates: vec![
-            Candidate {
-                value: CREATE.into(),
-                title: crate::pins::cut(format!(
-                    "Create {} at {} and publish it there",
-                    state.folder[1], state.personal
-                )),
-                evidence: vec![location.clone()],
-            },
-            Candidate {
-                value: HERE.into(),
-                title: "Keep it in this project only; a run in another project makes it again"
-                    .into(),
-                evidence: vec![location],
-            },
-        ],
+        candidates,
         answer: None,
         status: Status::Person,
     }
 }
 
-/// End made: published in the project, and `folder` says where else.
+/// End made: published in the project, and `folder` says where else. A
+/// part found published here already ([`State::reused`](crate::State))
+/// ends as found, with where it went.
 fn finished(state: &mut State, folder: &str) -> Vec<Request> {
+    if state.reused {
+        let summary = crate::pins::cut(format!(
+            "{} is already in this project; {}.",
+            state.mpn,
+            folder.trim_start_matches("and ").trim_end_matches('.')
+        ));
+        let result = crate::text_map(&[("mpn", state.mpn.clone()), ("path", "reused".into())]);
+        return end(state, Phase::Done, Outcome::Made, summary, result);
+    }
     let published = crate::pins::cut(format!(
         "Published as {} by {} in this project; {}",
         state.mpn,
@@ -599,6 +801,62 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
+        "pub-maker-read" => Request::Model {
+            id,
+            prompt: MAKER_PROMPT.into(),
+            values: crate::text_map(&[
+                ("attempt", state.maker.attempt.to_string()),
+                ("note", state.maker.note.clone()),
+                ("part", state.part.clone()),
+                ("number", state.mpn.clone()),
+                ("pages", name_pages(state)),
+            ]),
+            context: vec![state.name_text.clone()],
+            schema: MAKER_PROMPT.into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "pub-maker-cite" => Request::Data {
+            id,
+            file: state.name_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "pub-maker-name" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Values {
+                manufacturer: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Card {
+                title: String,
+                summary: String,
+                values: Values,
+            }
+            Request::Item {
+                id,
+                layout: MAKER_LAYOUT.into(),
+                data: json(&Card {
+                    title: crate::pins::cut(format!("Who makes {}?", state.mpn)),
+                    summary: crate::pins::cut(if state.maker.note.is_empty() {
+                        format!(
+                            "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state)
+                        )
+                    } else {
+                        format!(
+                            "The manufacturer read off pages {} was not borne out by them: {} Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state),
+                            state.maker.note
+                        )
+                    }),
+                    values: Values { manufacturer: "" },
+                }),
+                waits: Waits::Once,
+                place: PLACE_CHAT.into(),
+            }
+        }
         "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
             id,
             decision: state.asking.clone()?,
@@ -751,8 +1009,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
         // keeps it (or adds back the one already there); the run names no
         // path.
         "pub-create" => call(
-            "library.source.create",
-            alloc::format!("{{\"personal\":true,\"name\":{}}}", json(&state.folder[1])),
+            "library.source.personal",
+            alloc::format!("{{\"name\":{}}}", json(&state.folder[1])),
             &["/created/library"],
             false,
         ),
@@ -1050,11 +1308,19 @@ pub fn replied(
         "pub-reread" => {
             let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
-            let none = format!(
-                "the part's name gives no manufacturer besides {}; name the manufacturer in it",
-                state.mpn
-            );
-            put(state, "pub-maker", Phase::Manufacturer, decision, &none)
+            // The name holds no maker: the model reads it off the pages.
+            if decision.candidates.is_empty() {
+                state.asking = Some(decision);
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
+            }
+            put(state, "pub-maker", Phase::Manufacturer, decision, "")
+        }
+        // The pages again, for the model's quote.
+        "pub-maker-cite" => {
+            let text: Text = decode!(state, view, "the engine's reply");
+            maker_cited(state, &text.text)
         }
         "pub-part" => {
             #[derive(Default, Deserialize)]
@@ -1167,6 +1433,8 @@ pub fn replied(
                 library: String,
                 #[serde(default)]
                 name: String,
+                #[serde(default)]
+                path: String,
             }
             #[derive(Default, Deserialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1177,32 +1445,35 @@ pub fn replied(
                 personal: Option<String>,
             }
             let sources: Sources = decode!(state, view, "the engine's reply");
-            // The first ready folder that takes writes, as the app's
-            // Promote card proposes.
-            match sources
+            let personal = sources.personal.filter(|p| !p.is_empty());
+            // Their own library is offered whether or not other folders
+            // take writes: made on their yes where the host keeps it, unless
+            // it is a source already (then it is the first folder offered).
+            let mine = |f: &Folder| personal.as_deref() == Some(f.path.as_str());
+            let made = sources.sources.iter().any(mine);
+            let mut folders: Vec<&Folder> = sources
                 .sources
+                .iter()
+                .filter(|f| f.writable && f.state == "ready" && !f.library.is_empty())
+                .collect();
+            folders.sort_by_key(|f| !mine(f));
+            state.folders = folders
                 .into_iter()
-                .find(|f| f.writable && f.state == "ready" && !f.library.is_empty())
-            {
-                Some(folder) => {
-                    state.folder = [folder.library, folder.name];
-                    ask(state, "pub-preview", Phase::Publish)
-                }
-                // None: their own library, made where the host says, on their
-                // yes.
-                None => match sources.personal.filter(|p| !p.is_empty()) {
-                    Some(personal) => {
-                        state.personal = personal;
-                        state.folder = [String::new(), PERSONAL.into()];
-                        state.asking = Some(create_decision(state));
-                        ask(state, "pub-folder", Phase::Publish)
-                    }
-                    None => finished(
-                        state,
-                        "you have no library folder that takes writes, so a run in another project makes it again; add one under Libraries to keep parts for every project",
-                    ),
-                },
+                .take(MAX_CANDIDATES.saturating_sub(2))
+                .map(|f| [f.library.clone(), f.name.clone()])
+                .collect();
+            state.personal = match personal {
+                Some(path) if !made => path,
+                _ => String::new(),
+            };
+            if state.folders.is_empty() && state.personal.is_empty() {
+                return finished(
+                    state,
+                    "you have no library folder that takes writes, so a run in another project makes it again; add one under Library sources to keep parts for every project",
+                );
             }
+            state.asking = Some(folder_decision(state));
+            ask(state, "pub-folder", Phase::Publish)
         }
         "pub-create" => {
             #[derive(Default, Deserialize)]
@@ -1242,13 +1513,9 @@ pub fn replied(
                 preview.origins.len(),
                 preview.used.len()
             );
-            // Their yes to creating their library covers publishing there.
-            if state.creating {
-                return ask(state, "pub-folder-write", Phase::Publish);
-            }
-            let decision = folder_decision(state);
-            state.asking = Some(decision);
-            ask(state, "pub-folder", Phase::Publish)
+            // The person chose the folder (or to create theirs): the
+            // preview is what the write will do there, and it is written.
+            ask(state, "pub-folder-write", Phase::Publish)
         }
         "pub-folder-write" => {
             #[derive(Default, Deserialize)]
@@ -1265,14 +1532,12 @@ pub fn replied(
                 written.records.len(),
                 written.unchanged.len()
             );
-            let (mut decision, chosen) = if state.creating {
-                (create_decision(state), CREATE)
-            } else {
-                (folder_decision(state), FOLDER)
-            };
-            if state.creating {
-                // What the card did not know yet: what the write would make.
-                for candidate in &mut decision.candidates {
+            let mut decision = folder_decision(state);
+            let chosen = state.folder_choice.clone();
+            // What the card did not know yet: what the write would make in
+            // the folder chosen.
+            for candidate in &mut decision.candidates {
+                if candidate.value == chosen {
                     candidate.evidence.push(Evidence {
                         source: Source::Check,
                         reference: "library.promote_preview".into(),
@@ -1283,7 +1548,7 @@ pub fn replied(
                 }
             }
             decision.answer = Some(answer(
-                chosen,
+                &chosen,
                 "person",
                 "Chosen by the person.".into(),
                 vec![verified("folder-written", true, &what)],
@@ -1336,11 +1601,20 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
     // now, kept in this project.
     if what == "pub-folder" {
         state.asking = None;
-        if taken.value == FOLDER {
-            return ask(state, "pub-folder-write", Phase::Publish);
+        state.folder_choice = taken.value.clone();
+        let picked = taken
+            .value
+            .strip_prefix(FOLDER)
+            .and_then(|k| k.strip_prefix(':'))
+            .and_then(|k| k.parse::<usize>().ok())
+            .and_then(|k| state.folders.get(k).cloned());
+        if let Some(folder) = picked {
+            state.folder = folder;
+            return ask(state, "pub-preview", Phase::Publish);
         }
         if taken.value == CREATE {
             state.creating = true;
+            state.folder = [String::new(), PERSONAL.into()];
             return ask(state, "pub-create", Phase::Publish);
         }
         let mut kept = asked.clone();

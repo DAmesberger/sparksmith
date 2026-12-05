@@ -1,0 +1,8 @@
+{
+  "help": "The company that makes the part, as the datasheet names it.",
+  "fields": {
+    "maker": {"type": "text", "help": "The manufacturer's name as the datasheet prints it; empty when no page names it", "optional": true},
+    "page": {"type": "integer", "help": "The page that names the manufacturer; 0 when none does"},
+    "quote": {"type": "text", "help": "The words on that page that name the manufacturer, exactly as printed; empty with page 0", "optional": true}
+  }
+}

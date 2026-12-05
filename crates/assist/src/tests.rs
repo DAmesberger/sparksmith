@@ -1043,3 +1043,95 @@ fn what_an_interrupted_run_left_is_never_completed_by_another() -> Fallible {
     }
     Ok(())
 }
+
+/// The chat reaches no settings but the two a part needs to go to the
+/// person's library: it lists their library folders (with where their own
+/// library is made), and making their own library or publishing to a
+/// folder asks them. Every other library setting (adding, removing or
+/// turning a folder off, any folder at a path, the online account) stays
+/// out of its reach. With their Allow, My library is made where the host
+/// keeps it and listed as a folder that takes writes.
+#[test]
+fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fallible {
+    let reach = crate::chat::ChatLibrary::locate()?.reach;
+    let dir = tempfile::tempdir()?;
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.path().join("config"),
+        cache: dir.path().join("cache"),
+    };
+    let personal = dir.path().join("data").join("My library");
+    let mut session = Session::with_sources(
+        sparksmith_core::Engine::default(),
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?
+            .with_personal(Some(personal.clone())),
+    );
+    let listed = verb_as(
+        &mut session,
+        &reach,
+        "query",
+        query("library.sources", json!({})),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(
+        listed["result"]["personal"],
+        personal.display().to_string(),
+        "{listed}"
+    );
+    let create = json!({"name": "library.source.personal", "params": {"name": "My library"}});
+    let publish = json!({"name": "library.publish_to_folder", "params": {
+        "library": "0123456789abcdef0123456789abcdef",
+        "root": {"kind": "part", "id": 1, "revision": 1}},
+        "expected_revision": session.engine().revision()});
+    for call in [&create, &publish] {
+        // No one is there to allow it: the person is needed, nothing else.
+        let reply = verb_as(&mut session, &reach, "act", call.clone());
+        assert_eq!(
+            reply["error"]["code"], "gate.needs_person",
+            "{call}: {reply}"
+        );
+    }
+    let path = personal.display().to_string();
+    for (tool, call) in [
+        (
+            "act",
+            json!({"name": "library.source.remove", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.enable", "params": {"path": path, "enabled": false}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.add", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.create", "params": {"path": path, "name": "Elsewhere"}}),
+        ),
+        ("query", query("library.account", json!({}))),
+    ] {
+        let reply = verb_as(&mut session, &reach, tool, call.clone());
+        assert_eq!(reply["error"]["code"], "gate.reach", "{call}: {reply}");
+    }
+    assert!(!personal.exists());
+    // Their Allow makes it.
+    let grant = reach.grant();
+    let made = Agent {
+        session: &mut session,
+        grant: &grant,
+        window: None,
+        turn: None,
+        asker: &mut sparksmith_automation::front::AlreadyAllowed,
+    }
+    .verb("act", create);
+    assert_eq!(made["ok"], true, "{made}");
+    assert!(personal.join("sparksmith-library.json").exists());
+    let sources = session.sources().list();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s.writable && s.name.as_deref() == Some("My library")),
+        "{sources:?}"
+    );
+    Ok(())
+}

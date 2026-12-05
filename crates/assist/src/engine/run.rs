@@ -61,6 +61,10 @@ pub struct StepRow {
     pub n: u64,
     pub event: Event,
     pub state_sha256: String,
+    /// The state's size after the step, bytes (0 in records made before
+    /// it was kept): what a plugin keeps, against the step's bound.
+    #[serde(default)]
+    pub state_bytes: usize,
     pub requests: Vec<Request>,
     pub fuel: u64,
     pub ms: f64,
@@ -291,6 +295,7 @@ impl Run {
             n: self.steps,
             event,
             state_sha256: sha256(&[self.state.as_bytes()]),
+            state_bytes: self.state.len(),
             requests: output.requests.clone(),
             fuel,
             ms,

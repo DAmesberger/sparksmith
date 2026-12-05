@@ -294,7 +294,7 @@ fn unknown_and_ambiguous_names_are_runtime_failures() -> Result<()> {
         ),
         (
             r#"if active("PA9.spi") { ok() } else { ok() }"#,
-            "Terminal ‘PA9’ has no function ‘spi’.",
+            "Terminal ‘PA9’ has no function ‘spi’. Its functions: ‘",
         ),
         (
             r#"if active("GND.passive") { ok() } else { ok() }"#,

@@ -1256,3 +1256,35 @@ fn a_file_picked_goes_to_the_input_it_was_picked_for() -> Fallible {
     assert!(values.get("artwork").is_none(), "{values:?}");
     Ok(())
 }
+
+/// The person's part name reaches part design's card whole, its maker
+/// included ("Espressif ESP32-S31-WROOM-3", the ESP32 desktop run's bug
+/// 2): the card holds what the offer gives, and the run starts with it.
+#[test]
+fn a_part_name_with_its_maker_reaches_the_part_design_card_whole() -> Fallible {
+    let mut chat = Chat::new(SIZES[1])?;
+    // Part design, as shipped.
+    chat.cards = WorkflowCards::with(shipped(), Some(chat.dir.path().join("conversation")));
+    let pdf = chat.pdf("wroom3.pdf")?;
+    chat.cards.attach(std::slice::from_ref(&pdf));
+    chat.read()?;
+    let mut part = Map::new();
+    part.insert("part".into(), json!("Espressif ESP32-S31-WROOM-3"));
+    chat.cards
+        .offer("part-design", part, "You asked for this module.")?;
+    chat.settle();
+    assert!(chat.has("Part design"), "{:?}", chat.names());
+    // Accepted as offered: the run starts with the name whole.
+    chat.key(egui::Key::Enter);
+    let [
+        CardAction::Start {
+            workflow, inputs, ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(workflow, "part-design");
+    assert_eq!(inputs["part"], "Espressif ESP32-S31-WROOM-3");
+    Ok(())
+}

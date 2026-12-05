@@ -556,7 +556,12 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
         );
         return again(state, why);
     }
-    match judge(page, &state.modes.reset, state.pages.pin_table, &read) {
+    match judge(
+        page,
+        &state.modes.reset,
+        &state.pages.pin_pages_words(),
+        &read,
+    ) {
         Err(why) => again(state, why),
         Ok(rows) if rows.is_empty() => {
             // These rows state no default: nothing to write.
@@ -621,8 +626,8 @@ fn advance(state: &mut State) -> Vec<Request> {
                 value: "none stated".into(),
                 by: "model".into(),
                 why: crate::pins::cut(format!(
-                    "Page {} states no default or reset state for any pin.",
-                    state.pages.pin_table
+                    "{} no default or reset state for any pin.",
+                    state.pages.pin_pages_state()
                 )),
                 verified: Vec::new(),
                 confidence: Confidence::Low,
@@ -672,7 +677,7 @@ fn advance(state: &mut State) -> Vec<Request> {
 fn judge(
     page: &str,
     reset: &[String],
-    pin_table: u32,
+    pin_pages: &str,
     read: &[Read],
 ) -> Result<Vec<Stated>, String> {
     let mut rows: Vec<Stated> = Vec::new();
@@ -712,20 +717,28 @@ fn judge(
         Ok(rows)
     } else {
         Err(format!(
-            "Not printed on page {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
-            pin_table,
+            "Not printed on {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
+            pin_pages,
             missing.join(", ")
         ))
     }
 }
 
-/// The words of `text`, lower case, without the punctuation that bounds
-/// a table cell (as the pins' page check reads a page).
+/// The words of `text`, lower case: split at white space and at "/" (two
+/// names printed "IO54/MTDO" are two words; a type "I/O" is the words I
+/// and O, found as such), each without the punctuation that bounds a table
+/// cell or a quoted name. Every word check of the pages reads them so
+/// ([`stated`]).
 fn words(text: &str) -> Vec<String> {
-    text.split_whitespace()
+    text.split(|c: char| c.is_whitespace() || c == '/')
         .map(|token| {
             token
-                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '"' | '\''
+                    )
+                })
                 .to_ascii_lowercase()
         })
         .filter(|token| !token.is_empty())
@@ -736,6 +749,15 @@ fn words(text: &str) -> Vec<String> {
 pub fn stated(page: &str, phrase: &str) -> bool {
     let (page, phrase) = (words(page), words(phrase));
     !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
+}
+
+/// `text` with its first letter capital (`pages 14 to 15` → `Pages 14 to 15`).
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Whether two phrases are the same words, whatever the case.
@@ -773,18 +795,22 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             };
             let why = if row.by == "person" {
                 format!(
-                    "Chosen by the person; read {} (page {} prints {}).",
-                    row.read, state.pages.pin_table, row.printed
+                    "Chosen by the person; read {} ({} prints {}).",
+                    row.read,
+                    state.pages.pin_pages_words(),
+                    row.printed
                 )
             } else if row.default.is_empty() {
                 format!(
-                    "Page {} prints {} for it: a state at reset, no function.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it: a state at reset, no function.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             } else {
                 format!(
-                    "Page {} prints {} for it.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             };
             // The person's choice is held to the engine, not to the page.
@@ -1098,8 +1124,8 @@ fn ask_data(state: &State) -> String {
         title: crate::pins::cut(format!("Default functions of {}", state.part)),
         summary: crate::pins::cut(if refused.is_empty() {
             format!(
-                "These defaults are not written: {why} Choose each pin's default as page {} gives it, or leave them open.",
-                state.pages.pin_table
+                "These defaults are not written: {why} Choose each pin's default as {} gives it, or leave them open.",
+                state.pages.pin_pages_words()
             )
         } else {
             format!("The engine refuses these choices: {refused} Choose again, or leave them open.")
@@ -1200,10 +1226,33 @@ mod tests {
         assert!(!same("pull-up", "weak pull-up"));
     }
 
+    /// Names a page prints joined by "/" are words of their own, and so is
+    /// a name in a list or in brackets; still whole words only, never part
+    /// of one. A type printed "I/O" is still found as "I/O".
+    #[test]
+    fn names_joined_by_a_slash_are_words_of_their_own() {
+        let page =
+            "IO54/MTDO 64 I/O/T. JTAG pins refer to MTDI, MTCK, MTMS, and MTDO. GPIO36 (VDD_SPI)";
+        for name in [
+            "IO54", "MTDO", "MTDI", "MTMS", "VDD_SPI", "GPIO36", "I/O", "I/O/T",
+        ] {
+            assert!(stated(page, name), "{name}");
+        }
+        assert!(stated(page, "IO54/MTDO"));
+        for part in ["IO5", "MTD", "GPIO3", "IO"] {
+            assert!(!stated(page, part), "{part} is part of a word");
+        }
+        // The pins' and the marking's checks read words the same way.
+        assert!(crate::pins::printed(page, "MTDO"));
+        assert!(crate::pins::printed(page, "I/O"));
+        assert!(!crate::pins::printed(page, "IO5"));
+        assert!(crate::marking::on_page(page, "IO54"));
+    }
+
     /// The reading judged against `page` (page 1) and the reset phrases.
     fn judged(page: &str, reset: &[&str], rows: &[Read]) -> Result<Vec<Stated>, String> {
         let reset: Vec<String> = reset.iter().map(|s| (*s).to_string()).collect();
-        judge(page, &reset, 1, rows)
+        judge(page, &reset, "page 1", rows)
     }
 
     fn read(number: &str, printed: &str, default: &str) -> Read {
