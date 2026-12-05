@@ -3,7 +3,7 @@
 //! decisions.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sparksmith_generator_abi::step::Decision;
+use sparksmith_generator_abi::step::{Decision, Status};
 use std::collections::BTreeMap;
 
 /// The handle of the run's own ledger, as a `data` request names it.
@@ -109,16 +109,24 @@ impl Blobs {
 }
 
 /// The run's decisions, in the order they were first recorded. A decision
-/// recorded again replaces the one of its id, in place.
+/// recorded again replaces the one of its id, in place, with one
+/// exception: a settled decision is never recorded open again by the run
+/// (a later chunk, another attempt), only by the person reopening it
+/// ([`Ledger::record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     decisions: Vec<Decision>,
 }
 
 impl Ledger {
+    /// Record `decisions`, each replacing the one of its id. An open
+    /// decision does not replace a settled one unless the person reopens
+    /// it (it carries an answer of theirs): what a run settled stays
+    /// settled whatever a later part of the run records.
     pub fn record(&mut self, decisions: &[Decision]) {
         for decision in decisions {
             match self.decisions.iter_mut().find(|d| d.id == decision.id) {
+                Some(held) if !replaces(held, decision) => {}
                 Some(held) => *held = decision.clone(),
                 None => self.decisions.push(decision.clone()),
             }
@@ -137,6 +145,13 @@ impl Ledger {
     pub fn value(&self) -> Value {
         json!({"decisions": self.decisions})
     }
+}
+
+/// Whether `new` may take the place of `held`: not when it would record a
+/// settled decision open again, unless the person reopens it.
+fn replaces(held: &Decision, new: &Decision) -> bool {
+    let reopened = new.answer.as_ref().is_some_and(|a| a.by == "person");
+    !(held.status == Status::Settled && new.status == Status::Open && !reopened)
 }
 
 #[cfg(test)]
@@ -180,6 +195,41 @@ mod tests {
         let nowhere = blobs.resolve(&json!({"$ref": "blob:1", "at": "/pins"}), &Value::Null);
         assert!(nowhere.is_err_and(|why| why.contains("/pins")));
         Ok(())
+    }
+
+    #[test]
+    fn a_settled_decision_is_not_recorded_open_again_unless_the_person_reopens_it() {
+        let mut ledger = Ledger::default();
+        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Settled)]);
+        // A later chunk of the run records it open: kept settled.
+        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Open)]);
+        assert_eq!(
+            ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
+            Some(Status::Settled)
+        );
+        // Anything but open still replaces it.
+        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Unverified)]);
+        assert_eq!(
+            ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
+            Some(Status::Unverified)
+        );
+        // The person reopens a settled one: their answer, open.
+        ledger.record(&[decision("pins/table", Status::Settled)]);
+        let mut reopened = decision("pins/table", Status::Open);
+        reopened.answer = Some(sparksmith_generator_abi::step::Answer {
+            value: String::new(),
+            by: "person".into(),
+            why: "Reopened.".into(),
+            verified: Vec::new(),
+            confidence: sparksmith_generator_abi::step::Confidence::Low,
+            usage: sparksmith_generator_abi::step::Usage::default(),
+            revision: 0,
+        });
+        ledger.record(&[reopened]);
+        assert_eq!(
+            ledger.get("pins/table").map(|d| d.status),
+            Some(Status::Open)
+        );
     }
 
     #[test]
