@@ -709,6 +709,23 @@ fn a_rule_its_page_does_not_bear_out_goes_back_alone() -> Fallible {
         .get("rules/exclusion_IO3_IO6")
         .ok_or("no rule decision")?;
     assert_eq!(rule.status, Status::Settled, "{}", ran.record);
+    // The rule the model left out is withdrawn, not just gone: the ledger
+    // says why it went back, and that nothing was written.
+    let gone = ran
+        .outcome
+        .ledger
+        .get("rules/exclusion_IO6_IO3/withdrawn")
+        .ok_or_else(|| format!("the withdrawn rule is not in the ledger\n{}", ran.record))?;
+    let answer = gone.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(answer.value, "none");
+    assert!(
+        answer.why.starts_with(
+            "Withdrawn by the model after: exclusion_IO6_IO3: the quote does not name"
+        ),
+        "{}",
+        answer.why
+    );
+    assert_eq!(gone.status, Status::Unverified);
     Ok(())
 }
 

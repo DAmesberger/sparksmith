@@ -967,12 +967,48 @@ fn judged(state: &mut State, pages: &BTreeMap<u32, String>) -> Vec<Request> {
         crate::rows::LeftOut::Withdrawn,
         |rule, earlier| rule_why(state, rule, earlier, pages),
     );
+    // Withdrawn: recorded, never just gone.
+    let mut requests = crate::pins::records(
+        ledger
+            .take_withdrawn()
+            .iter()
+            .map(|(rule, why)| withdrawn(rule, why))
+            .collect(),
+    );
     if let Some(note) = ledger.note() {
         state.rules.rows = ledger;
         state.rules.note = crate::pins::cut(note);
         state.rules.attempt = state.rules.attempt.saturating_add(1);
-        return crate::ask(state, "rules", Phase::Rules);
+        requests.extend(crate::ask(state, "rules", Phase::Rules));
+        return requests;
     }
+    requests.extend(chunk_judged(state, ledger));
+    requests
+}
+
+/// A rule sent back that the next answer left out: no rule is written,
+/// and the ledger says why it went back. Its id is its own
+/// (`rules/<label>/withdrawn`), never that of a rule written under the
+/// same label (a corrected one, or a device mode's strapping rule).
+fn withdrawn(rule: &Rule, why: &str) -> Decision {
+    decision(
+        &format!("rules/{}/withdrawn", rule.label),
+        KIND_RULE,
+        format!("Which restriction does {} state?", rule.row.pins.join(", ")),
+        answer(
+            "none",
+            "model",
+            crate::pins::cut(format!("Withdrawn by the model after: {}", why.trim())),
+            Vec::new(),
+            Confidence::Low,
+        ),
+        Status::Unverified,
+    )
+}
+
+/// None sent back: the rules kept go on to the engine's checks; those
+/// given up stay findings, never written.
+fn chunk_judged(state: &mut State, mut ledger: crate::rows::Judged<Rule>) -> Vec<Request> {
     let (kept, dropped) = ledger.done();
     let mut whys = Vec::new();
     let mut rules = kept;
