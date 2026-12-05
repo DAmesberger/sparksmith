@@ -92,7 +92,12 @@ fn profile_errors_identify_the_file_and_field() -> Fallible {
 #[test]
 fn a_reply_takes_what_the_context_leaves_room_for() -> Fallible {
     let shipped = ShippedLibrary::locate()?;
-    let policy = HarnessProfile::load(&shipped, None, "datasheet")?.policy();
+    let policy = HarnessProfile::load(
+        &shipped,
+        Some(&crate::tests::fixture_harnesses()),
+        "datasheet",
+    )?
+    .policy();
     let limit = |context, used| policy.reply_limit(context, used);
     // A large context: the profile's whole limit.
     assert_eq!(limit(262_144, 24_000), 120_000);
@@ -109,10 +114,8 @@ fn a_reply_takes_what_the_context_leaves_room_for() -> Fallible {
     let compact = HarnessProfile::load(&shipped, None, "compact")?.policy();
     assert_eq!(compact.reply_context, None);
     assert_eq!(compact.reply_limit(16_384, 16_000), 12_000);
-    let source: Value = serde_json::from_slice(&shipped.read(
-        Shelf::Assist,
-        "harness/datasheet.json",
-        MAX_FILE_BYTES,
+    let source: Value = serde_json::from_slice(&std::fs::read(
+        crate::tests::fixture_harnesses().join("datasheet.json"),
     )?)?;
     for (field, invalid) in [
         ("answer_share", json!(1.0)),

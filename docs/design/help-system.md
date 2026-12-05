@@ -41,7 +41,7 @@ The pattern: the facts are mostly typed already. What's missing is one shape tha
 - `generator/no-lead`, `generator/no-lead#pitch`
 - `term/symbol-unit`
 - `guide/first-board`
-- `workflow/datasheet-to-component`
+- `workflow/part-design`
 - `panel/issues`
 
 A renamed registry name is a renamed id. The gate makes that deliberate, the same way the lock does for entries.

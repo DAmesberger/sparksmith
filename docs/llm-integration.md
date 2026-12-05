@@ -55,7 +55,7 @@ Panel  Datasheet flow  Issue fixes  Routing  ...   (tasks)
 One neutral interface in `crates/assist`, with no vendor shapes above it:
 
 - **Neutral conversation:** messages, tool calls, tool results, images and documents. Each backend converts them to its wire format.
-- **Capabilities, declared per model and never assumed:** tool calling, vision, native PDF, thinking, caching and context size. Features ask for capabilities instead of checking a vendor's name.
+- **Capabilities, declared per model and never assumed:** tool calling, vision, thinking, caching and context size. Features ask for capabilities instead of checking a vendor's name.
 - **Backends:**
   - Anthropic Messages.
   - OpenAI-compatible: Ollama, LM Studio, `llama-server`, OpenAI, OpenRouter, any URL.
@@ -63,7 +63,7 @@ One neutral interface in `crates/assist`, with no vendor shapes above it:
 - **Setup:** the user enters each agent's settings in Preferences (endpoint, model, key), as in Solidcraft. The app doesn't detect or suggest models.
 - **Keys:** from the system keychain, for one connection only, never in a file or log. Refused over plain HTTP to another computer. A model server on the local network over plain HTTP is used with no key (`Endpoint::is_unencrypted`), and Settings › AI says the connection is unencrypted.
 
-**Degrading openly:** a model without native PDF gets rendered pages or extracted text, and the review report says which. A model without vision gets text views only. A feature that can't work on a model says why, instead of giving a worse result silently.
+**Degrading openly:** datasheets are read on this computer: a model gets their extracted text, and with vision the pages it asks to see rendered, and the review report says which. A model without vision gets text views only. A feature that can't work on a model says why, instead of giving a worse result silently.
 
 ### 2. Agent run
 

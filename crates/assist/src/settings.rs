@@ -205,7 +205,11 @@ impl Wire {
 pub struct Declared {
     pub tool_calling: bool,
     pub vision: bool,
-    pub native_pdf: bool,
+    /// "Reads PDFs itself", which earlier versions wrote: datasheets are
+    /// read on this computer whatever the model, so a saved file's value is
+    /// read and dropped, never written.
+    #[serde(default, rename = "native_pdf", skip_serializing)]
+    pub dropped_native_pdf: Option<serde::de::IgnoredAny>,
     /// What the server gives this model, not what the weights could take.
     pub context_tokens: u64,
     /// Output tokens a request; none: from the context
@@ -262,7 +266,6 @@ impl EndpointSetting {
                 let mut p = ModelProfile::openai_compatible(model, c.context_tokens);
                 p.capabilities.tool_calling = c.tool_calling;
                 p.capabilities.vision = c.vision;
-                p.capabilities.native_pdf = c.native_pdf;
                 if let Some(out) = c.output_tokens {
                     let from_context = OutputLimits::for_context(c.context_tokens);
                     p.output = OutputLimits {

@@ -56,7 +56,7 @@ use sparksmith_automation::Session;
 use std::path::PathBuf;
 use workflow::control::Gauge;
 
-pub use documents::{MAX_DATASHEET_BYTES, TOKENS_PER_PAGE, pdf_pages};
+pub use documents::{MAX_DATASHEET_BYTES, pdf_pages};
 pub use profile::AssistLibrary;
 pub use run::{MAX_RESULT_CHARS, RunConfig};
 

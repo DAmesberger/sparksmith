@@ -99,6 +99,14 @@ pub(super) fn app(window: egui::Vec2, replies: Vec<ModelReply>) -> Fallible<Ax> 
         crate::workflow_cards::tests::fixture(),
         Some(ax.dir.path().join("conversation")),
     );
+    // The fixture's harness profile, as the person's own: it is not shipped.
+    let harnesses = ax.dir.path().join("config").join("assist-harness");
+    std::fs::create_dir_all(&harnesses)?;
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/automation/tests/fixtures/harness/datasheet.json"),
+        harnesses.join("datasheet.json"),
+    )?;
     let script = Arc::new(Mutex::new(VecDeque::from(replies)));
     ax.app.assistant.model = Some(ChatModel {
         profile: ModelProfile::openai_compatible("scripted", 131_072),
