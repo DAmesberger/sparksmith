@@ -583,11 +583,7 @@ fn the_selection_filter_persists_per_user() -> Fallible {
 /// it is made off the UI thread, so a few frames after an edit can still
 /// show the last one.
 fn until_checked(ax: &mut Ax, what: &str) -> Fallible {
-    ax.until(what, |ax| {
-        ax.app
-            .issues
-            .wait_current(&ax.app.engine, std::time::Duration::ZERO)
-    })?;
+    ax.until(what, |ax| ax.app.issues.current_arrived(&ax.app.engine))?;
     ax.settle();
     Ok(())
 }

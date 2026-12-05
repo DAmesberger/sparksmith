@@ -763,6 +763,11 @@ enum SearchJob {
     },
     /// No search is wanted any more.
     Drop,
+    /// Typing paused: the debounce is over now. The tests' clock, which
+    /// they start the worker with a debounce that never ends on its own for
+    /// ([`RegistryWorker::typing_paused`]).
+    #[cfg(test)]
+    Paused,
 }
 
 /// Work that runs on a thread of its own, to be stopped by name.
@@ -893,6 +898,15 @@ impl RegistryWorker {
             text: text.to_owned(),
             limit,
         });
+    }
+
+    /// End the debounce now, as if the person had stopped typing for its
+    /// whole length: a test that starts the worker with a debounce of
+    /// [`Duration::MAX`] decides when a burst of typing ends, so a busy
+    /// machine cannot split one burst or merge two.
+    #[cfg(test)]
+    pub(crate) fn typing_paused(&self) {
+        let _ = self.searches.send(SearchJob::Paused);
     }
 
     /// Drop every search asked so far (the palette closed): the request in
@@ -1054,6 +1068,8 @@ fn search_loop(search: &Search, jobs: &Receiver<SearchJob>, debounce: Duration) 
         // Debounce: wait for typing to pause, keeping only the newest.
         loop {
             match jobs.recv_timeout(debounce) {
+                #[cfg(test)]
+                Ok(SearchJob::Paused) => break,
                 Ok(newer) => job = newer,
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => return,

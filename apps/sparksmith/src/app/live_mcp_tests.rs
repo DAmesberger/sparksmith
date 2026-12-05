@@ -23,6 +23,20 @@ const TEST_APP: live::App = live::App {
     default_port: live::DEFAULT_PORT,
 };
 
+/// The outer bound of the waits below, in real time: only a hung test
+/// meets it. A wait ends on what it waits for, at the machine's pace (the
+/// whole-app waits do the same: `Ax::until`).
+const HUNG: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The error of a wait for `what` that met [`HUNG`].
+fn hung(what: &str) -> Box<dyn std::error::Error> {
+    format!(
+        "{what} did not come in {} minutes, the bound for a hung test",
+        HUNG.as_secs() / 60
+    )
+    .into()
+}
+
 struct Harness {
     app: App,
     ctx: egui::Context,
@@ -107,19 +121,41 @@ impl Harness {
     }
 
     /// Send one request from another thread, as an MCP bridge does, and run
-    /// frames until its reply arrives.
+    /// frames until its reply arrives: for the reply, not a number of
+    /// frames, up to [`HUNG`].
     fn call(&mut self, method: &str, params: Value) -> Fallible<Value> {
         let mut client = self.client()?;
-        let method = method.to_owned();
-        let asked = std::thread::spawn(move || client.call(&method, params));
-        for _ in 0..5000 {
-            if asked.is_finished() {
-                break;
+        let sent = method.to_owned();
+        let asked = std::thread::spawn(move || client.call(&sent, params));
+        let started = std::time::Instant::now();
+        while !asked.is_finished() {
+            if started.elapsed() > HUNG {
+                return Err(hung(&format!("the reply to {method}")));
             }
             self.frame(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         Ok(asked.join().map_err(|_| "client thread")??)
+    }
+
+    /// Frames until the request `asked` sends is held for the person's
+    /// answer. Gives up as soon as the request has ended without being held
+    /// (its reply says why), and otherwise only at [`HUNG`].
+    fn until_held<T>(&mut self, asked: &std::thread::JoinHandle<T>) -> Fallible {
+        let started = std::time::Instant::now();
+        loop {
+            self.frame(Vec::new());
+            if self.app.live_held().is_some() {
+                return Ok(());
+            }
+            if asked.is_finished() {
+                return Err("the request ended without being held for the person".into());
+            }
+            if started.elapsed() > HUNG {
+                return Err(hung("the request held for the person"));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     /// `layout.add_via` at `revision`.
@@ -279,13 +315,7 @@ fn an_ask_request_waits_for_the_person() -> Fallible {
     let mut client = h.client()?;
     let sent = export.clone();
     let asked = std::thread::spawn(move || client.call(live::CALL, sent));
-    for _ in 0..5000 {
-        if h.app.live_held().is_some() {
-            break;
-        }
-        h.frame(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    h.until_held(&asked)?;
     assert_eq!(h.app.live_held(), Some("project.export_native"));
     let output = h.frame_output(Vec::new());
     let labels: Vec<&str> = output
@@ -382,13 +412,7 @@ fn an_ask_request_waits_for_the_person() -> Fallible {
 
     let mut client = h.client()?;
     let asked = std::thread::spawn(move || client.call(live::CALL, export));
-    for _ in 0..5000 {
-        if h.app.live_held().is_some() {
-            break;
-        }
-        h.frame(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    h.until_held(&asked)?;
     h.app.live_answer(true);
     let allowed = asked.join().map_err(|_| "client thread")??;
     assert_eq!(allowed["ok"], true, "{allowed}");
@@ -422,13 +446,7 @@ fn live_mcp_asks_before_adding_a_library_source() -> Fallible {
         "params": {"path": dir.path().display().to_string()}});
     let mut client = h.client()?;
     let asked = std::thread::spawn(move || client.call(live::CALL, add));
-    for _ in 0..5000 {
-        if h.app.live_held().is_some() {
-            break;
-        }
-        h.frame(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    h.until_held(&asked)?;
     assert_eq!(h.app.live_held(), Some("library.source.add"));
     h.app.live_answer(false);
     let denied = asked.join().map_err(|_| "client thread")??;
@@ -448,13 +466,7 @@ fn a_held_export_ends_with_the_project_it_was_asked_for() -> Fallible {
         "params": {"output": output.display().to_string()}});
     let mut client = h.client()?;
     let asked = std::thread::spawn(move || client.call(live::CALL, export));
-    for _ in 0..5000 {
-        if h.app.live_held().is_some() {
-            break;
-        }
-        h.frame(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    h.until_held(&asked)?;
     assert_eq!(h.app.live_held(), Some("project.export_fabrication"));
     h.app
         .replace(Engine::showcase()?.to_file(), None, None, false, None);
@@ -486,13 +498,7 @@ fn live_mcp_runs_a_path_read_on_allow() -> Fallible {
         "params": {"path": part.display().to_string()}});
     let mut client = h.client()?;
     let asked = std::thread::spawn(move || client.call(live::CALL, check));
-    for _ in 0..5000 {
-        if h.app.live_held().is_some() {
-            break;
-        }
-        h.frame(Vec::new());
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    h.until_held(&asked)?;
     assert_eq!(h.app.live_held(), Some("library.check_part_file"));
     h.app.live_answer(true);
     let reply = asked.join().map_err(|_| "client thread")??;

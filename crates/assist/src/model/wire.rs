@@ -1156,39 +1156,62 @@ mod tests {
         let openai = "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"content\":\"Half an answer\"}}]}\n\n";
         let anthropic = "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m\",\"usage\":{\"input_tokens\":40,\"output_tokens\":1}}}\n\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Half an answer\"}}\n\n";
         for (said, messages) in [(openai, false), (anthropic, true), ("", false), ("", true)] {
-            let first = [HEAD, said.as_bytes()].concat().leak();
-            let (base, handle) = stream_server(first, until_closed)?;
-            let wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
-            let mut profile = if messages {
-                ModelProfile::anthropic("m")
-            } else {
-                ModelProfile::openai_compatible("m", 32_768)
+            let stream = |limit: u64| -> Result<_> {
+                let first = [HEAD, said.as_bytes()].concat().leak();
+                let (base, handle) = stream_server(first, until_closed)?;
+                let wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
+                let mut profile = if messages {
+                    ModelProfile::anthropic("m")
+                } else {
+                    ModelProfile::openai_compatible("m", 32_768)
+                };
+                profile.silence = quiet(limit);
+                let mut backend: Box<dyn ModelBackend> = if messages {
+                    Box::new(crate::model::anthropic::AnthropicBackend::new(
+                        profile, wire,
+                    ))
+                } else {
+                    Box::new(crate::model::openai::OpenAiBackend::new(profile, wire))
+                };
+                let request = ModelRequest {
+                    system: "",
+                    tools: &[],
+                    messages: &[],
+                    max_output_tokens: 100,
+                    timeout: None,
+                };
+                let ended = backend.stream(&request, &mut |_| {}, &AtomicBool::new(false));
+                let _ = handle.join();
+                Ok(ended)
             };
-            // The limit also bounds the connect and the request's write:
-            // 50 ms was shorter than a busy machine's scheduling delay, and
-            // the head and the half answer then counted as not arrived.
-            profile.silence = quiet(500);
-            let mut backend: Box<dyn ModelBackend> = if messages {
-                Box::new(crate::model::anthropic::AnthropicBackend::new(
-                    profile, wire,
-                ))
-            } else {
-                Box::new(crate::model::openai::OpenAiBackend::new(profile, wire))
-            };
-            let request = ModelRequest {
-                system: "",
-                tools: &[],
-                messages: &[],
-                max_output_tokens: 100,
-                timeout: None,
-            };
-            let ended = backend.stream(&request, &mut |_| {}, &AtomicBool::new(false));
-            let _ = handle.join();
             if said.is_empty() {
+                let ended = stream(50)?;
                 assert!(matches!(ended, Err(Error::Silent(_))), "{ended:?}");
                 continue;
             }
-            let reply = ended?;
+            // The limit also bounds the connect, the request's write and
+            // the wait for the server's first bytes, which come at the
+            // machine's pace: a reply that went silent before anything
+            // arrived is the scenario not yet set up, so the limit doubles
+            // until the first bytes came within it. Only a limit past the
+            // server's own wait (a server that never sent) ends the test.
+            let mut limit = 50;
+            let reply = loop {
+                match stream(limit)? {
+                    Err(Error::Silent(_))
+                        if Duration::from_millis(limit) < crate::http::test_server::WAIT =>
+                    {
+                        limit *= 2;
+                    }
+                    Err(Error::Silent(why)) => {
+                        return Err(Error::Protocol(format!(
+                            "the server's first bytes did not come, or were not kept, within a \
+                             silence limit up to {limit} ms: {why}"
+                        )));
+                    }
+                    ended => break ended?,
+                }
+            };
             assert!(matches!(reply.stop, StopReason::Silent { .. }), "{reply:?}");
             assert_eq!(reply.content, [Part::text("Half an answer")]);
             assert!(reply.usage_estimated && reply.usage.output_tokens > 1);
