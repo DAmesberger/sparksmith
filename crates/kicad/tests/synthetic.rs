@@ -417,11 +417,17 @@ fn a_part_not_in_the_schematic_is_board_only() -> Fallible<()> {
 #[test]
 fn unsupported_versions_tokens_and_malformed_files_are_refused() -> Fallible<()> {
     let text = support::showcase().text();
-    let newer = text.replacen("(version 20240108)", "(version 20250114)", 1);
+    // KiCad 10's board version (20260206, KiCad's public developer
+    // documentation): newer than the range, refused naming it.
+    let newer = text.replacen("(version 20240108)", "(version 20260206)", 1);
+    let refused = import(newer.as_bytes());
     assert!(matches!(
-        import(newer.as_bytes()),
-        Err(ImportError::Board(BoardError::Version(20250114)))
+        refused,
+        Err(ImportError::Board(BoardError::Version(20260206)))
     ));
+    if let Err(why) = refused {
+        assert!(why.to_string().contains("20260206"), "{why}");
+    }
     let older = text.replacen("(version 20240108)", "(version 20211014)", 1);
     assert!(matches!(
         import(older.as_bytes()),

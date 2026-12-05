@@ -852,3 +852,80 @@ fn a_nan_or_infinite_angle_is_refused_with_its_place() -> Fallible<()> {
     assert_eq!(read.symbols[0].angle, 90.0);
     Ok(())
 }
+
+/// KiCad 9 files are read as KiCad 8's: our own fixtures in KiCad 9 form
+/// (the board at 9.0's version 20241229, its generator version 9.0 and its
+/// embedded-fonts flag; the schematic at a version after KiCad 8's and
+/// before the variants format) import exactly as the same fixtures at
+/// KiCad 8's versions do. A schematic outside the accepted range (the
+/// variants format 20250922, or KiCad 6's) is not drawn, and the report
+/// names its version, as a board outside the range is refused naming its.
+#[test]
+fn kicad_9_files_are_read_and_a_schematic_outside_the_range_names_its_version() -> Fallible<()> {
+    let import = |board: &str, schematic: &str| {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "synthetic.kicad_sch".to_owned(),
+            schematic.as_bytes().to_vec(),
+        );
+        support::import_with_schematic(
+            board.as_bytes(),
+            None,
+            Some(("synthetic.kicad_sch", &files)),
+        )
+    };
+    let eight_board = board().text();
+    let eight_schematic = schematic();
+    let nine_board = eight_board
+        .replacen("(version 20240108)", "(version 20241229)", 1)
+        .replacen(
+            "(generator_version \"8.0\")",
+            "(generator_version \"9.0\") (embedded_fonts no)",
+            1,
+        );
+    assert_ne!(nine_board, eight_board, "the fixture is in KiCad 9 form");
+    let nine_schematic = eight_schematic.replacen("(version 20231120)", "(version 20250114)", 1);
+    assert_ne!(nine_schematic, eight_schematic);
+
+    let eight = import(&eight_board, &eight_schematic)?;
+    let nine = import(&nine_board, &nine_schematic)?;
+    assert_eq!(nine.report.count(Case::SchematicUnreadable), 0);
+    assert_eq!(nine.report.counts.sheets, 1);
+    let nets = |i: &sparksmith_kicad::Imported| {
+        (
+            i.report.counts.schematic_nets_equal,
+            i.report.counts.schematic_nets_split,
+            i.report.counts.schematic_nets_merged,
+        )
+    };
+    assert_eq!(nets(&nine), nets(&eight));
+    assert_eq!(nets(&nine), (3, 0, 0));
+    assert_eq!(
+        nine.engine.project().instances.len(),
+        eight.engine.project().instances.len()
+    );
+
+    for version in [20250922_u32, 20211123] {
+        let outside =
+            eight_schematic.replacen("(version 20231120)", &format!("(version {version})"), 1);
+        let read = sparksmith_kicad::schematic::read_file(outside.as_bytes());
+        assert!(
+            matches!(read, Err(sparksmith_kicad::schematic::SchematicError::Version(v)) if v == version),
+            "{version}: {read:?}"
+        );
+        let imported = import(&eight_board, &outside)?;
+        assert_eq!(imported.report.count(Case::SchematicUnreadable), 1);
+        let why = imported
+            .report
+            .details()
+            .iter()
+            .find(|d| d.case == Case::SchematicUnreadable)
+            .map(|d| d.path.clone())
+            .ok_or("no reason")?;
+        assert!(
+            why.contains("kicad.schematic_version") && why.contains(&version.to_string()),
+            "{why}"
+        );
+    }
+    Ok(())
+}
