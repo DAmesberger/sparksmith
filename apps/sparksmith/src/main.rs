@@ -39,6 +39,7 @@ mod open_documents;
 mod palette;
 mod part_chooser;
 mod part_editor;
+mod system_quit;
 // Wired into the Place palette by the registry slice.
 mod part_preview;
 mod pcb_editor;
@@ -96,6 +97,10 @@ fn main() -> eframe::Result {
     // Files opened from Finder arrive as AppKit events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();
+    // So is a quit from the Dock, a logout or a shutdown: it asks about
+    // unsaved work as ⌘Q does.
+    #[cfg(target_os = "macos")]
+    system_quit::install();
     let viewport = egui::ViewportBuilder::default()
         // The menu entry's name (packaging/linux), so its icon is the window's.
         .with_app_id(sparksmith_core::product::BUNDLE_ID)

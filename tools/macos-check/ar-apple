@@ -1,0 +1,3 @@
+#!/bin/sh
+# The archiver for the Apple target in `nix develop .#macos` (see cc-apple).
+exec zig ar "$@"

@@ -1118,3 +1118,61 @@ fn a_restore_carries_the_file_it_was_saved_from() -> Fallible {
     }
     Ok(())
 }
+
+/// A quit the system asks for (macOS Dock › Quit, a logout) goes through
+/// the same question as ⌘Q, and the system is told the person's answer
+/// once it is known: Cancel keeps the app running; Don't Save, or nothing
+/// unsaved, ends it once the window closes (src/system_quit.rs).
+#[test]
+fn a_system_quit_is_answered_with_the_persons_answer() -> Fallible {
+    use crate::system_quit::{Pending, Quitting};
+    let mut h = Harness::new()?;
+    h.edit("Sensor board")?;
+    let mut pending = Pending::default();
+    // One frame of the app: the system's answer, if this frame decides it.
+    let follow = |h: &mut Harness, pending: &mut Pending| {
+        h.frame(vec![]);
+        pending.follow(h.files.quitting())
+    };
+    assert!(pending.asked());
+    h.files.request(Action::Close);
+    assert_eq!(h.files.quitting(), Quitting::Asking);
+    assert!(shows(&h.shown(), TITLE), "the ⌘Q question");
+    assert_eq!(follow(&mut h, &mut pending), None, "waits for the answer");
+    h.click("Cancel")?;
+    assert_eq!(follow(&mut h, &mut pending), Some(false), "the app stays");
+    assert!(!h.closed());
+
+    // Asked again: Don't Save ends the app once the window closes.
+    assert!(pending.asked());
+    h.files.request(Action::Close);
+    h.click(DONT_SAVE)?;
+    let mut answer = None;
+    h.until("the close", |h| h.closed())?;
+    for _ in 0..3 {
+        answer = answer.or(follow(&mut h, &mut pending));
+    }
+    assert_eq!(answer, Some(true));
+    assert_eq!(h.files.quitting(), Quitting::Closed);
+    Ok(())
+}
+
+/// Nothing unsaved: a system quit asks nothing and ends the app once the
+/// window closes.
+#[test]
+fn a_system_quit_with_nothing_unsaved_ends_the_app() -> Fallible {
+    use crate::system_quit::{Pending, Quitting};
+    let mut h = Harness::new()?;
+    let mut pending = Pending::default();
+    assert!(pending.asked());
+    h.files.request(Action::Close);
+    assert_ne!(h.files.quitting(), Quitting::No);
+    let mut answer = pending.follow(h.files.quitting());
+    h.until("the answer", |h| {
+        h.closed() && h.files.quitting() == Quitting::Closed
+    })?;
+    answer = answer.or(pending.follow(h.files.quitting()));
+    assert_eq!(answer, Some(true));
+    assert!(!shows(&h.shown(), TITLE));
+    Ok(())
+}
