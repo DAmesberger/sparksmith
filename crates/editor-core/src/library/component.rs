@@ -11,7 +11,7 @@ use crate::functions::{
 use crate::ids::{BindingRef, DefinitionId, DefinitionRef, SymbolRef, TerminalId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Longest designator prefix, in letters.
 pub const MAX_DESIGNATOR_PREFIX: usize = 8;
@@ -275,6 +275,53 @@ impl ComponentDefinition {
         ids
     }
 
+    /// Terminals this component no longer has, each named by the pads its
+    /// bindings still map to it (`terminal #2 (pad 2)`); at most eight,
+    /// then how many more.
+    fn unknown_words(&self, library: &Library, unknown: &BTreeSet<TerminalId>) -> String {
+        const SHOWN: usize = 8;
+        let mut pads: BTreeMap<TerminalId, Vec<String>> = BTreeMap::new();
+        for r in &self.implementations {
+            let Some(binding) = library.binding(*r) else {
+                continue;
+            };
+            let Some(package) = library.package(binding.definition.package) else {
+                continue;
+            };
+            for mapping in &binding.definition.mappings {
+                if !unknown.contains(&mapping.terminal) {
+                    continue;
+                }
+                if let Some(pad) = package
+                    .definition
+                    .terminals
+                    .iter()
+                    .find(|t| t.id == mapping.package_terminal)
+                {
+                    let list = pads.entry(mapping.terminal).or_default();
+                    if !list.contains(&pad.designation) {
+                        list.push(pad.designation.clone());
+                    }
+                }
+            }
+        }
+        let mut words: Vec<String> = unknown
+            .iter()
+            .take(SHOWN)
+            .map(|t| match pads.get(t) {
+                Some(list) if !list.is_empty() => {
+                    let noun = if list.len() == 1 { "pad" } else { "pads" };
+                    format!("terminal #{} ({noun} {})", t.0, list.join(", "))
+                }
+                _ => format!("terminal #{}", t.0),
+            })
+            .collect();
+        if unknown.len() > SHOWN {
+            words.push(format!("and {} more", unknown.len() - SHOWN));
+        }
+        words.join(", ")
+    }
+
     pub(super) fn findings(&self, id: DefinitionId, library: &Library, out: &mut Vec<Finding>) {
         let this = ObjectRef::Definition { id };
         let named = |r: DefinitionRef| super::names::capitalised(&library.describe(r));
@@ -386,12 +433,14 @@ impl ComponentDefinition {
                     ));
                 }
             }
-            if pinned.difference(&terminals).next().is_some() {
+            let unknown: BTreeSet<TerminalId> = pinned.difference(&terminals).copied().collect();
+            if !unknown.is_empty() {
                 out.push(issue(
                     FindingCode::ComponentPinUnknown,
                     format!(
-                        "{} has a pin for a terminal this component does not have.",
-                        named(r.erased())
+                        "{} has pins for terminals this component does not have: {}.",
+                        named(r.erased()),
+                        self.unknown_words(library, &unknown)
                     ),
                     vec![this, ObjectRef::Definition { id: r.id }],
                 ));
@@ -464,12 +513,14 @@ impl ComponentDefinition {
                     ));
                 }
             }
-            if mapped.difference(&terminals).next().is_some() {
+            let unknown: BTreeSet<TerminalId> = mapped.difference(&terminals).copied().collect();
+            if !unknown.is_empty() {
                 out.push(issue(
                     FindingCode::ComponentMappingUnknown,
                     format!(
-                        "{} maps a terminal this component does not have.",
-                        named(r.erased())
+                        "{} maps pads to terminals this component does not have: {}.",
+                        named(r.erased()),
+                        self.unknown_words(library, &unknown)
                     ),
                     vec![this, ObjectRef::Definition { id: r.id }],
                 ));

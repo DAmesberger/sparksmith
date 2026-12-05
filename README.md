@@ -48,6 +48,7 @@ Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a se
 - **3D.** One key from the layout. Peel the stackup layer by layer. Generated part models with markings, and imported STEP, GLB and `.solidcraft` models.
 - **Production.** Gerber X2, Excellon, a job file, pick-and-place, BOMs, and fabrication and assembly drawings. Tests read every Gerber layer back and compare it with the design.
 - **Automation.** MCP (`2026-07-28`: six verbs over the whole catalog) and JSON lines over the same commands as the UI, including live MCP into the open window.
+- **KiCad import.** Attach a KiCad project in the assistant and it comes in as a new project: its schematic and its board. Each part is taken from your library, made by a generator, or made from its datasheet by the part plugin; a part none of them can make stays open for a datasheet. What the engine refuses is reported, and one undo takes the whole import back.
 
 The reference design is a 4-layer [ESP32-S31-WROOM-3 dev board](examples/esp32-s31-devboard/README.md): USB-C, a 90 Ω USB pair, an LDO, 20 parts on the BOM. An AI agent designed it from parts to Gerbers through the command engine. ERC is clear, and the production check reports no errors and ten warnings. No person has reviewed it, and it has not been built.
 
@@ -87,7 +88,7 @@ Driven by hand means a test agent using the window as a designer would, not a ma
 - A via left on one pour only, after a pour is edited, is not reported.
 - Dragging one corner of a track is not built, and neither are buses in the schematic.
 - Lengths are in millimetres. There is no setting for units or language.
-- No ODB++, IPC-2581 or panels. No KiCad import.
+- No ODB++, IPC-2581 or panels. A KiCad project comes in through the assistant only: there is no menu, palette or command-line import.
 - Windows, exFAT drives, network shares, OneDrive folders and other desktops or graphics cards on Linux have not been tried by hand.
 - On macOS, quitting from the Dock ends the app without asking about unsaved work; the recovery snapshot has it.
 - There is no installer: you build it from source.
@@ -109,7 +110,7 @@ Open the PCB workspace, press **D** to switch between layout and 3D, and **Ctrl+
 
 - [Development](docs/development.md): build, checks, crate layout, command line, JSON lines and MCP.
 - [Architecture and product plan](docs/sparksmith-plan.md), and the [component model](docs/component-model.md).
-- [MCP and AI integration](docs/llm-integration.md), including [live MCP](docs/development.md#live-mcp) and the [datasheet assistant](docs/datasheet-assistant.md).
+- [MCP and AI integration](docs/llm-integration.md), including [live MCP](docs/development.md#live-mcp) and [plugins in the AI flow](docs/design/decision-engine.md), such as part design.
 - [Keyboard shortcuts](docs/keyboard-shortcuts.md), [push-and-shove routing](docs/push-and-shove.md), [high-speed routing](docs/high-speed-routing.md), [fabrication output](docs/fabrication-output.md).
 
 ## Licence and attribution

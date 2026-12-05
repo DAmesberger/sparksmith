@@ -7,7 +7,13 @@
 //!    ordering table (else the title page) prints are the part number's
 //!    candidates; the runs of the rest that the pages print are the
 //!    manufacturer's. A name is never split by guess: the person confirms
-//!    each on the decision card, the printed ones offered first.
+//!    each on the decision card, the printed ones offered first. A name
+//!    with no maker in it: the model reads the maker off the cover and
+//!    ordering pages, citing a page and the words printed there, and the
+//!    words are held to that page ([`MakerRead`]); what is not printed
+//!    there goes back to the model. When it finds none, or its attempts
+//!    are spent, the person names the maker on a card ([`MAKER_LAYOUT`]):
+//!    the run never ends unpublished unasked.
 //! 2. **The Part**: `library.draft_part` drafts the manufacturer Part on
 //!    the made component, with the confirmed part number.
 //! 3. **Checks**: `component.check` of the Part's draft, which is
@@ -25,12 +31,54 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Candidate, Confidence, Decision, Evidence, Outcome, Refusal, Request, Source, Status, limits,
+    Candidate, Confidence, Decision, Evidence, Outcome, PLACE_CHAT, Refusal, Request, Source,
+    Status, Waits,
 };
 
+/// The card that asks the person who makes the part
+/// (`data/items/maker.json`), when neither its name nor its pages say.
+pub const MAKER_LAYOUT: &str = "maker";
+/// The longest manufacturer name the person or the model may give.
+const MAX_MAKER: usize = 128;
+/// The model's prompt and answer schema for the maker.
+const MAKER_PROMPT: &str = "maker";
+
+/// The maker the model reads off the pages, while its page is checked.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+#[serde(deny_unknown_fields)]
+pub struct MakerRead {
+    /// The attempts the policy gives (`part.manufacturer`), and this one.
+    /// Empty fields are left out of the state, which a step bounds.
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attempt: u32,
+    /// Why the last answer was refused, for the next request.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The answer in hand: the maker, its page and the words printed there.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quote: String,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl MakerRead {
+    pub fn new(attempts: u32) -> Self {
+        Self {
+            attempts,
+            ..Self::default()
+        }
+    }
+}
 /// The decision kinds of this step, as the manifest declares them.
 pub const KIND_NUMBER: &str = "part.number";
 pub const KIND_MAKER: &str = "part.manufacturer";
@@ -39,6 +87,21 @@ pub const KIND_PUBLISH: &str = "part.publish";
 /// The card's value that publishes, and the one that keeps the drafts.
 pub const PUBLISH: &str = "publish";
 pub const KEEP: &str = "keep";
+
+/// The decision kind of offering the part to a library folder.
+pub const KIND_FOLDER: &str = "part.folder";
+/// The folder card's values: `folder:<n>` publishes to the n-th folder it
+/// offers ([`State::folders`](crate::State)), and `here` keeps the part in
+/// this project only.
+pub const FOLDER: &str = "folder";
+pub const HERE: &str = "here";
+/// The folder card's value that creates the person's own library and
+/// publishes there.
+pub const CREATE: &str = "create";
+/// The name of the person's own library (the host's `PERSONAL_LIBRARY`).
+const PERSONAL: &str = "My library";
+/// Lineage ids the folder preview is given: more than a Part's closure has.
+const PREVIEW_LINEAGES: usize = 64;
 
 /// Most candidates one card offers.
 const MAX_CANDIDATES: usize = 6;
@@ -52,27 +115,151 @@ fn number_page(state: &State) -> u32 {
     }
 }
 
-/// Pages an ordering table may run on past its first: a datasheet lists
-/// its orderable numbers over several pages, and the part's row may be on
-/// any of them.
-const ORDERING_PAGES: u32 = 4;
-
-/// The last page the part number is looked for on: the ordering table's
-/// first page and the pages after it, within the document.
-fn last_number_page(state: &State) -> u32 {
+/// The last page of the document: the ordering table is followed to its
+/// end, and the whole document searched after it, bounded by nothing
+/// else. Without an ordering table only the title page is read.
+fn last_page(state: &State) -> u32 {
     let first = number_page(state);
     if state.pages.ordering == 0 {
         return first;
     }
-    let pages = state
+    state
         .sheets
         .iter()
         .find(|s| s.title == state.pages.document)
-        .map_or(first, |s| s.pages);
-    first
-        .saturating_add(ORDERING_PAGES - 1)
-        .min(pages)
+        .map_or(first, |s| s.pages)
         .max(first)
+}
+
+/// The words of each line of `page` of `text` ([`word`]).
+fn lines_of(text: &str, page: u32) -> Vec<Vec<String>> {
+    let mut on = false;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(number) = line
+            .trim()
+            .strip_prefix("=== page ")
+            .and_then(|rest| rest.strip_suffix(" ==="))
+            .and_then(|n| n.trim().parse::<u32>().ok())
+        {
+            on = number == page;
+            continue;
+        }
+        if on {
+            let words: Vec<String> = line
+                .split_whitespace()
+                .map(word)
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !words.is_empty() {
+                out.push(words);
+            }
+        }
+    }
+    out
+}
+
+/// What kind of value a word is: a number (`n`), a code of letters and
+/// digits (`c`: a part number, a package) or a word of letters (`w`).
+fn class(word: &str) -> char {
+    let digits = word.chars().any(|c| c.is_ascii_digit());
+    let letters = word.chars().any(char::is_alphabetic);
+    match (digits, letters) {
+        (true, true) => 'c',
+        (true, false) => 'n',
+        _ => 'w',
+    }
+}
+
+/// A line's shape: its words' kinds in order, a run of words as one (a
+/// packing called "tape and reel" or "tube" is one column).
+pub(crate) fn shape(line: &[String]) -> String {
+    let mut out = String::new();
+    for w in line {
+        let c = class(w);
+        if !(c == 'w' && out.ends_with('w')) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The ordering table on its first page: the shape most of its rows share
+/// (at least two lines, each with a code: an orderable number) and the
+/// line above the first of them, its header. `None` when the page holds
+/// no such rows (its text is not laid out as lines).
+fn table_of(lines: &[Vec<String>]) -> Option<(String, Vec<String>)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for line in lines.iter().filter(|l| l.len() >= 2) {
+        let s = shape(line);
+        if !s.contains('c') {
+            continue;
+        }
+        match counts.iter_mut().find(|(k, _)| *k == s) {
+            Some((_, n)) => *n += 1,
+            None => counts.push((s, 1)),
+        }
+    }
+    let (rows, _) = counts
+        .into_iter()
+        .filter(|(_, n)| *n >= 2)
+        .max_by_key(|(_, n)| *n)?;
+    let first = lines.iter().position(|l| shape(l) == rows)?;
+    let header = first
+        .checked_sub(1)
+        .and_then(|k| lines.get(k))
+        .cloned()
+        .unwrap_or_default();
+    Some((rows, header))
+}
+
+/// Whether the page of `lines` carries the ordering table on: it repeats
+/// its header line, or holds a row of its shape.
+fn continues(lines: &[Vec<String>], state: &State) -> bool {
+    !state.table_rows.is_empty()
+        && lines.iter().any(|l| {
+            (!state.table_header.is_empty() && *l == state.table_header)
+                || shape(l) == state.table_rows
+        })
+}
+
+/// How a page prints the part number `run` (its words), at its best: 2 in
+/// a row of the ordering table's shape; 1 as a value among values (a code
+/// or a number beside it, as in a table's row); 0 in prose (words on both
+/// sides, as an application note names a part). `None`: not printed.
+pub(crate) fn rank(lines: &[Vec<String>], run: &[String], rows: &str) -> Option<u32> {
+    let mut best = None;
+    for line in lines {
+        let Some(at) = (0..line.len()).find(|&k| line[k..].starts_with(run)) else {
+            continue;
+        };
+        let rank = if !rows.is_empty() && shape(line) == rows {
+            2
+        } else {
+            let before = at.checked_sub(1).and_then(|k| line.get(k));
+            let after = line.get(at + run.len());
+            let value = |w: Option<&String>| w.is_some_and(|w| class(w) != 'w');
+            u32::from(value(before) || value(after))
+        };
+        best = best.max(Some(rank));
+    }
+    best
+}
+
+/// The best rank `page` of `text` prints one of `decision`'s numbers at:
+/// its runs with a digit, as [`number_decision`] holds a part number has
+/// (the maker's name, printed on the title page, is no hit).
+fn page_rank(text: &str, page: u32, decision: &Decision, rows: &str) -> Option<u32> {
+    let lines = lines_of(text, page);
+    decision
+        .candidates
+        .iter()
+        .filter(|c| c.value.chars().any(|c| c.is_ascii_digit()))
+        .filter_map(|c| {
+            let run: Vec<String> = c.value.split_whitespace().map(word).collect();
+            rank(&lines, &run, rows)
+        })
+        .max()
 }
 
 /// The pages read for the names: the title page and the ordering table.
@@ -247,6 +434,175 @@ fn rest_of<'a>(part: &'a str, mpn: &str) -> Vec<&'a str> {
     }
 }
 
+/// The model's answer for the maker (`pub-maker-read`): a maker with its
+/// page and quote is held to the page; none found asks the person; an
+/// answer that does not read goes back while the attempts last.
+pub fn maker_modelled(state: &mut State, answers: &[String], said: String) -> Vec<Request> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Read {
+        #[serde(default)]
+        maker: String,
+        #[serde(default)]
+        page: u32,
+        #[serde(default)]
+        quote: String,
+    }
+    let Some(read) = answers.first().and_then(|text| {
+        sparksmith_generator_sdk::abi::codec::read::<Read>(
+            text.as_bytes(),
+            sparksmith_generator_sdk::step::wire::limits::EVENT_BYTES,
+        )
+        .ok()
+    }) else {
+        return maker_refused(state, said);
+    };
+    let name = read.maker.trim();
+    // The pages name no maker: the person is asked.
+    if name.is_empty() || read.page == 0 {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    if name.len() > MAX_MAKER || read.quote.trim().is_empty() {
+        return maker_refused(
+            state,
+            format!(
+                "give the maker's name as printed (at most {MAX_MAKER} characters), its page and the words on that page that name it, exactly as printed."
+            ),
+        );
+    }
+    state.maker.name = name.to_string();
+    state.maker.page = read.page;
+    state.maker.quote = read.quote.trim().to_string();
+    ask(state, "pub-maker-cite", Phase::Manufacturer)
+}
+
+/// Why the model's maker is not borne out by the pages read: its page is
+/// not one of them, its quote is not printed on it, or the quote does not
+/// name the maker. None when it is.
+pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
+    let maker = &state.maker;
+    let pages = pages_of(text);
+    let Some((_, words)) = pages.iter().find(|(page, _)| *page == maker.page) else {
+        return Some(format!(
+            "page {} is not one of the pages read ({}); cite one of them.",
+            maker.page,
+            name_pages(state)
+        ));
+    };
+    let quote: Vec<String> = maker
+        .quote
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(words, &quote) {
+        return Some(format!(
+            "page {} does not print \"{}\"; quote the words that name the maker exactly as that page prints them.",
+            maker.page, maker.quote
+        ));
+    }
+    let name: Vec<String> = maker
+        .name
+        .split_whitespace()
+        .map(word)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if !printed_on(&quote, &name) {
+        return Some(format!(
+            "the quote \"{}\" does not name \"{}\"; give the maker as the quote prints it.",
+            maker.quote, maker.name
+        ));
+    }
+    None
+}
+
+/// The model's maker held to its page: borne out, it is the decision's
+/// candidate, citing the page, for the person to confirm; else back to the
+/// model while the attempts last.
+fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
+    if let Some(why) = maker_unborne(state, text) {
+        return maker_refused(state, why);
+    }
+    let maker = state.maker.clone();
+    let mut decision = state
+        .asking
+        .take()
+        .unwrap_or_else(|| maker_decision(state, ""));
+    decision.candidates = vec![Candidate {
+        title: crate::pins::cut(format!("{}, as page {} prints it", maker.name, maker.page)),
+        evidence: vec![on_page(state, maker.page, "the maker's name", &maker.quote)],
+        value: maker.name,
+    }];
+    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+}
+
+/// The model's maker refused (`why`): asked again with the words while the
+/// policy's attempts last (`part.manufacturer`), then the person names it
+/// on the card.
+fn maker_refused(state: &mut State, why: String) -> Vec<Request> {
+    let maker = &mut state.maker;
+    maker.note = crate::pins::cut(why);
+    if maker.attempt < maker.attempts {
+        maker.attempt += 1;
+        return ask(state, "pub-maker-read", Phase::Manufacturer);
+    }
+    ask(state, "pub-maker-name", Phase::Manufacturer)
+}
+
+/// The person's answer on the maker card: the manufacturer they name is
+/// the decision's answer, theirs; keeping the drafts ends the run
+/// unpublished, as they chose.
+pub fn named(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Fields {
+        #[serde(default)]
+        manufacturer: String,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Named {
+        #[serde(default)]
+        fields: Fields,
+    }
+    if action != crate::APPLY {
+        state.asking = None;
+        return unpublished(
+            state,
+            "the person kept it as drafts, naming no manufacturer",
+        );
+    }
+    let named: Named = decode!(state, values, "the person's answer");
+    let maker = named.fields.manufacturer.trim().to_string();
+    // Nothing named, or too long: the card is shown again.
+    if maker.is_empty() || maker.len() > MAX_MAKER {
+        return ask(state, "pub-maker-name", Phase::Manufacturer);
+    }
+    let mpn = state.mpn.clone();
+    let mut decided = state.asking.take().unwrap_or_else(|| Decision {
+        id: "part/manufacturer".into(),
+        kind: KIND_MAKER.into(),
+        question: crate::pins::cut(format!("Who makes {mpn}?")),
+        candidates: Vec::new(),
+        answer: None,
+        status: Status::Person,
+    });
+    decided.answer = Some(answer(
+        &maker,
+        "person",
+        "Named by the person: the name and the pages read name no manufacturer.".into(),
+        vec![verified("person", true, "")],
+        Confidence::High,
+    ));
+    decided.status = Status::Settled;
+    state.manufacturer = maker;
+    let mut requests = vec![Request::Record {
+        decisions: vec![decided],
+    }];
+    requests.extend(ask(state, "pub-part", Phase::PartDraft));
+    requests
+}
+
 /// No page looked at prints a run of the part's name: the run ends
 /// unpublished, naming the pages.
 fn number_none(state: &mut State) -> Vec<Request> {
@@ -314,6 +670,104 @@ fn publish_set(state: &State) -> Vec<u64> {
     set
 }
 
+/// A published project revision, as the library entries name one.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Root {
+    kind: &'static str,
+    id: u64,
+    revision: u64,
+}
+
+/// The published Part, whose closure brings its component and the rest.
+fn root(state: &State) -> Root {
+    Root {
+        kind: "part",
+        id: state.published_part[0],
+        revision: state.published_part[1],
+    }
+}
+
+/// The folder card: the person's own library first (made there, on their
+/// yes, when it does not exist yet), then every other ready folder that
+/// takes writes, then keeping the part in this project only. The person
+/// picks; what the write did is added to their choice once it ran.
+fn folder_decision(state: &State) -> Decision {
+    let listed = |location: &str, quote: &str| Evidence {
+        source: Source::Check,
+        reference: "library.sources".into(),
+        page: 0,
+        location: location.into(),
+        quote: quote.into(),
+    };
+    let mut candidates = Vec::new();
+    if !state.personal.is_empty() {
+        candidates.push(Candidate {
+            value: CREATE.into(),
+            title: crate::pins::cut(format!(
+                "Create {PERSONAL} at {} and publish it there",
+                state.personal
+            )),
+            evidence: vec![listed(&state.personal, "your own library, not made yet")],
+        });
+    }
+    for (k, [_, name]) in state.folders.iter().enumerate() {
+        candidates.push(Candidate {
+            value: format!("{FOLDER}:{k}"),
+            title: crate::pins::cut(format!("Publish it to {name}")),
+            evidence: vec![listed(name, "a library folder that takes writes")],
+        });
+    }
+    candidates.push(Candidate {
+        value: HERE.into(),
+        title: "Keep it in this project only; a run in another project makes it again".into(),
+        evidence: vec![listed("this project", "published in this project")],
+    });
+    Decision {
+        id: "part/folder".into(),
+        kind: KIND_FOLDER.into(),
+        question: crate::pins::cut(format!(
+            "Also publish {} to a library folder, so later runs in any project find it?",
+            state.mpn
+        )),
+        candidates,
+        answer: None,
+        status: Status::Person,
+    }
+}
+
+/// End made: published in the project, and `folder` says where else. A
+/// part found published here already ([`State::reused`](crate::State))
+/// ends as found, with where it went.
+fn finished(state: &mut State, folder: &str) -> Vec<Request> {
+    if state.reused {
+        let summary = crate::pins::cut(format!(
+            "{} is already in this project; {}.",
+            state.mpn,
+            folder.trim_start_matches("and ").trim_end_matches('.')
+        ));
+        let result = crate::text_map(&[("mpn", state.mpn.clone()), ("path", "reused".into())]);
+        return end(state, Phase::Done, Outcome::Made, summary, result);
+    }
+    let published = crate::pins::cut(format!(
+        "Published as {} by {} in this project; {}",
+        state.mpn,
+        state.manufacturer,
+        folder.trim_end_matches('.')
+    ));
+    crate::report(
+        state,
+        crate::Stage::Publish.name(),
+        crate::STATUS_DONE,
+        &format!("{published}."),
+    );
+    // The summary is written as the run ends, with the open count.
+    let summary = String::new();
+    let (generator, preset) = (state.generator.clone(), state.preset.clone());
+    let result = result(state, "generator", &generator, &preset);
+    end(state, Phase::Done, Outcome::Made, summary, result)
+}
+
 /// The request for an open entry of this step.
 pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     let call = |entry: &str, params: String, want: &[&str], dry_run: bool| Request::Call {
@@ -347,7 +801,63 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.name_text.clone(),
             want: vec!["/text".into()],
         },
-        "pub-number" | "pub-maker" | "pub-ask" => Request::Decide {
+        "pub-maker-read" => Request::Model {
+            id,
+            prompt: MAKER_PROMPT.into(),
+            values: crate::text_map(&[
+                ("attempt", state.maker.attempt.to_string()),
+                ("note", state.maker.note.clone()),
+                ("part", state.part.clone()),
+                ("number", state.mpn.clone()),
+                ("pages", name_pages(state)),
+            ]),
+            context: vec![state.name_text.clone()],
+            schema: MAKER_PROMPT.into(),
+            tools: Vec::new(),
+            samples: 1,
+        },
+        "pub-maker-cite" => Request::Data {
+            id,
+            file: state.name_text.clone(),
+            want: vec!["/text".into()],
+        },
+        "pub-maker-name" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Values {
+                manufacturer: &'static str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Card {
+                title: String,
+                summary: String,
+                values: Values,
+            }
+            Request::Item {
+                id,
+                layout: MAKER_LAYOUT.into(),
+                data: json(&Card {
+                    title: crate::pins::cut(format!("Who makes {}?", state.mpn)),
+                    summary: crate::pins::cut(if state.maker.note.is_empty() {
+                        format!(
+                            "Neither the part's name nor pages {} of the datasheet name its manufacturer. Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state)
+                        )
+                    } else {
+                        format!(
+                            "The manufacturer read off pages {} was not borne out by them: {} Name it as the datasheet does, and the part is published with it.",
+                            name_pages(state),
+                            state.maker.note
+                        )
+                    }),
+                    values: Values { manufacturer: "" },
+                }),
+                waits: Waits::Once,
+                place: PLACE_CHAT.into(),
+            }
+        }
+        "pub-number" | "pub-maker" | "pub-ask" | "pub-folder" => Request::Decide {
             id,
             decision: state.asking.clone()?,
             recommended: state
@@ -487,6 +997,77 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 false,
             )
         }
+        // The person's library folders, to offer the part to one that
+        // takes writes.
+        "pub-sources" => call(
+            "library.sources",
+            "{}".into(),
+            &["/sources", "/personal"],
+            false,
+        ),
+        // The person's own library, on their yes: the host makes it where it
+        // keeps it (or adds back the one already there); the run names no
+        // path.
+        "pub-create" => call(
+            "library.source.personal",
+            alloc::format!("{{\"name\":{}}}", json(&state.folder[1])),
+            &["/created/library"],
+            false,
+        ),
+        // What publishing the Part to that folder would write: the impact
+        // preview the app's Promote card shows. The core takes the ids of
+        // lineages new to the folder as given; the preview's are numbered
+        // placeholders, counted and never written (the publish draws its
+        // own).
+        "pub-preview" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Params<'a> {
+                root: Root,
+                library: &'a str,
+                name: &'a str,
+                fresh: Vec<String>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview<'a> {
+                query: &'static str,
+                params: Params<'a>,
+            }
+            call(
+                "project.query",
+                json(&Preview {
+                    query: "library.promote_preview",
+                    params: Params {
+                        root: root(state),
+                        library: &state.folder[0],
+                        name: &state.folder[1],
+                        fresh: (1..=PREVIEW_LINEAGES)
+                            .map(|n| alloc::format!("{n:032x}"))
+                            .collect(),
+                    },
+                }),
+                &["/result/used", "/result/origins/*/direction"],
+                false,
+            )
+        }
+        "pub-folder-write" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Write<'a> {
+                root: Root,
+                library: &'a str,
+            }
+            call(
+                "library.publish_to_folder",
+                json(&Write {
+                    root: root(state),
+                    library: &state.folder[0],
+                }),
+                &["/written/records", "/written/unchanged"],
+                false,
+            )
+        }
         _ => return None,
     })
 }
@@ -519,7 +1100,7 @@ fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
         crate::STATUS_OPEN,
         &format!("Not published: {}.", why.trim_end_matches('.')),
     );
-    let summary = crate::summary_line(state, Outcome::Partial);
+    let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
     let result = result(state, "generator", &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
@@ -617,11 +1198,30 @@ pub fn replied(
     view: &str,
     refusal: Option<&Refusal>,
 ) -> Vec<Request> {
-    let limit = limits::EVENT_BYTES;
     if let Some(refusal) = refusal {
         let why = match what {
             // A following page that cannot be read ends the search there.
             "pub-more" => return number_none(state),
+            // A folder already where their own library goes: added back.
+            "pub-create" => {
+                return finished(
+                    state,
+                    &format!(
+                        "your library could not be made ({}), so a run in another project makes it again",
+                        refusal.message
+                    ),
+                );
+            }
+            // Published in the project already: only the folder is not.
+            "pub-sources" | "pub-preview" | "pub-folder-write" => {
+                return finished(
+                    state,
+                    &format!(
+                        "no library folder was written ({}), so a run in another project makes it again",
+                        refusal.message
+                    ),
+                );
+            }
             "pub-read" | "pub-reread" => {
                 format!(
                     "the pages with its names could not be read ({})",
@@ -644,26 +1244,83 @@ pub fn replied(
                 state.name_text = handle;
                 state.number_page = number_page(state);
             }
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
-            let decision = number_decision(state, &text.text, state.number_page);
-            if !decision.candidates.is_empty() {
-                return put(state, "pub-number", Phase::PartNumber, decision, "");
+            let text: Text = decode!(state, view, "the engine's reply");
+            let page = state.number_page;
+            let lines = lines_of(&text.text, page);
+            let decision = number_decision(state, &text.text, page);
+            match state.number_search {
+                // Following the ordering table: the number is taken where
+                // the table prints it.
+                0 => {
+                    if page == number_page(state)
+                        && let Some((rows, header)) = table_of(&lines)
+                    {
+                        state.table_rows = rows;
+                        state.table_header = header;
+                    }
+                    // A page is the table's when it is its first, or carries it
+                    // on: repeats its header or holds its rows. The table ends
+                    // at the first page that does neither.
+                    let in_table = page == number_page(state) || continues(&lines, state);
+                    if in_table && !decision.candidates.is_empty() {
+                        return put(state, "pub-number", Phase::PartNumber, decision, "");
+                    }
+                    if in_table && !state.table_rows.is_empty() && page < last_page(state) {
+                        let next = page + 1;
+                        state.number_page = next;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    // Not in the table as followed (or its structure could
+                    // not be read): the whole document is searched.
+                    if state.pages.ordering == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 1;
+                    state.number_best = [0, 0];
+                    state.number_page = 1;
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // Searching the whole document: each page's best hit ranked,
+                // a row of the table's shape above a value among values; a
+                // mention in prose is never taken.
+                1 => {
+                    if let Some(rank) = page_rank(&text.text, page, &decision, &state.table_rows)
+                        && rank > 0
+                        && (state.number_best[0] == 0 || rank > state.number_best[1])
+                    {
+                        state.number_best = [page, rank];
+                    }
+                    if page < last_page(state) {
+                        state.number_page = page + 1;
+                        return ask(state, "pub-more", Phase::PartNumber);
+                    }
+                    if state.number_best[0] == 0 {
+                        return number_none(state);
+                    }
+                    state.number_search = 2;
+                    state.number_page = state.number_best[0];
+                    ask(state, "pub-more", Phase::PartNumber)
+                }
+                // The best hit's page, read again: the number as it prints it.
+                _ => put(state, "pub-number", Phase::PartNumber, decision, ""),
             }
-            // Not on this page: the ordering table may go on over the next.
-            if state.number_page < last_number_page(state) {
-                state.number_page += 1;
-                return ask(state, "pub-more", Phase::PartNumber);
-            }
-            number_none(state)
         }
         "pub-reread" => {
-            let text: Text = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let text: Text = decode!(state, view, "the engine's reply");
             let decision = maker_decision(state, &text.text);
-            let none = format!(
-                "the part's name gives no manufacturer besides {}; name the manufacturer in it",
-                state.mpn
-            );
-            put(state, "pub-maker", Phase::Manufacturer, decision, &none)
+            // The name holds no maker: the model reads it off the pages.
+            if decision.candidates.is_empty() {
+                state.asking = Some(decision);
+                state.maker.attempt = 1;
+                state.maker.note.clear();
+                return ask(state, "pub-maker-read", Phase::Manufacturer);
+            }
+            put(state, "pub-maker", Phase::Manufacturer, decision, "")
+        }
+        // The pages again, for the model's quote.
+        "pub-maker-cite" => {
+            let text: Text = decode!(state, view, "the engine's reply");
+            maker_cited(state, &text.text)
         }
         "pub-part" => {
             #[derive(Default, Deserialize)]
@@ -672,12 +1329,12 @@ pub fn replied(
                 #[serde(rename = "/outcome/id", default)]
                 id: u64,
             }
-            let drafted: Drafted = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let drafted: Drafted = decode!(state, view, "the engine's reply");
             state.part_draft = drafted.id;
             ask(state, "pub-check", Phase::Checks)
         }
         "pub-check" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             state.publish_with = checked.with.clone();
             state.publishing = checked.makes();
             state.blocked = checked.blocked.clone();
@@ -691,7 +1348,7 @@ pub fn replied(
             }
         }
         "pub-blocked" => {
-            let checked: Checked = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let checked: Checked = decode!(state, view, "the engine's reply");
             let why = crate::pins::cut(format!(
                 "a draft it is published with cannot publish: {}",
                 checked.blocking()
@@ -711,7 +1368,7 @@ pub fn replied(
                 #[serde(rename = "/problems", default)]
                 problems: Vec<String>,
             }
-            let reviewed: Reviewed = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let reviewed: Reviewed = decode!(state, view, "the engine's reply");
             if reviewed.accepted {
                 // The preview is the publish set's check: what one publish
                 // makes, and that it passes the rules the publish applies.
@@ -742,7 +1399,7 @@ pub fn replied(
                 #[serde(rename = "/outcome/revisions/*/revision", default)]
                 revisions: Vec<u64>,
             }
-            let published: Published = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let published: Published = decode!(state, view, "the engine's reply");
             // The made component's new revision: what a parent run places.
             state.published_revision = published
                 .kinds
@@ -751,20 +1408,169 @@ pub fn replied(
                 .zip(&published.revisions)
                 .find(|((kind, id), _)| *kind == "component" && **id == state.root_id)
                 .map_or(0, |(_, revision)| *revision);
-            let published = format!(
-                "Published as {} by {}; a later run finds it.",
-                state.mpn, state.manufacturer
+            // The Part it made: what a library folder is given.
+            state.published_part = published
+                .kinds
+                .iter()
+                .zip(&published.ids)
+                .zip(&published.revisions)
+                .find(|((kind, _), _)| *kind == "part")
+                .map_or([0, 0], |((_, id), revision)| [*id, *revision]);
+            if state.published_part[0] == 0 {
+                return finished(state, "no Part was published to give a library folder");
+            }
+            ask(state, "pub-sources", Phase::Publish)
+        }
+        "pub-sources" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Folder {
+                #[serde(default)]
+                writable: bool,
+                #[serde(default)]
+                state: String,
+                #[serde(default)]
+                library: String,
+                #[serde(default)]
+                name: String,
+                #[serde(default)]
+                path: String,
+            }
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Sources {
+                #[serde(rename = "/sources", default)]
+                sources: Vec<Folder>,
+                #[serde(rename = "/personal", default)]
+                personal: Option<String>,
+            }
+            let sources: Sources = decode!(state, view, "the engine's reply");
+            let personal = sources.personal.filter(|p| !p.is_empty());
+            // Their own library is offered whether or not other folders
+            // take writes: made on their yes where the host keeps it, unless
+            // it is a source already (then it is the first folder offered).
+            let mine = |f: &Folder| personal.as_deref() == Some(f.path.as_str());
+            let made = sources.sources.iter().any(mine);
+            let mut folders: Vec<&Folder> = sources
+                .sources
+                .iter()
+                .filter(|f| f.writable && f.state == "ready" && !f.library.is_empty())
+                .collect();
+            folders.sort_by_key(|f| !mine(f));
+            state.folders = folders
+                .into_iter()
+                .take(MAX_CANDIDATES.saturating_sub(2))
+                .map(|f| [f.library.clone(), f.name.clone()])
+                .collect();
+            state.personal = match personal {
+                Some(path) if !made => path,
+                _ => String::new(),
+            };
+            if state.folders.is_empty() && state.personal.is_empty() {
+                return finished(
+                    state,
+                    "you have no library folder that takes writes, so a run in another project makes it again; add one under Library sources to keep parts for every project",
+                );
+            }
+            state.asking = Some(folder_decision(state));
+            ask(state, "pub-folder", Phase::Publish)
+        }
+        "pub-create" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Made {
+                #[serde(rename = "/created/library", default)]
+                created: String,
+                #[serde(rename = "/added/library", default)]
+                added: String,
+            }
+            let made: Made = decode!(state, view, "the engine's reply");
+            state.folder[0] = if made.created.is_empty() {
+                made.added
+            } else {
+                made.created
+            };
+            if state.folder[0].is_empty() {
+                return finished(
+                    state,
+                    "your library was made but names no library, so nothing was written to it",
+                );
+            }
+            ask(state, "pub-preview", Phase::Publish)
+        }
+        "pub-preview" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Preview {
+                #[serde(rename = "/result/used", default)]
+                used: Vec<String>,
+                #[serde(rename = "/result/origins/*/direction", default)]
+                origins: Vec<String>,
+            }
+            let preview: Preview = decode!(state, view, "the engine's reply");
+            state.folder_preview = format!(
+                "{} revisions, {} of them new to the folder",
+                preview.origins.len(),
+                preview.used.len()
             );
-            crate::report(
+            // The person chose the folder (or to create theirs): the
+            // preview is what the write will do there, and it is written.
+            ask(state, "pub-folder-write", Phase::Publish)
+        }
+        "pub-folder-write" => {
+            #[derive(Default, Deserialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Written {
+                #[serde(rename = "/written/records", default)]
+                records: Vec<String>,
+                #[serde(rename = "/written/unchanged", default)]
+                unchanged: Vec<String>,
+            }
+            let written: Written = decode!(state, view, "the engine's reply");
+            let what = format!(
+                "{} records written, {} the folder held unchanged",
+                written.records.len(),
+                written.unchanged.len()
+            );
+            let mut decision = folder_decision(state);
+            let chosen = state.folder_choice.clone();
+            // What the card did not know yet: what the write would make in
+            // the folder chosen.
+            for candidate in &mut decision.candidates {
+                if candidate.value == chosen {
+                    candidate.evidence.push(Evidence {
+                        source: Source::Check,
+                        reference: "library.promote_preview".into(),
+                        page: 0,
+                        location: state.folder[1].clone(),
+                        quote: state.folder_preview.clone(),
+                    });
+                }
+            }
+            decision.answer = Some(answer(
+                &chosen,
+                "person",
+                "Chosen by the person.".into(),
+                vec![verified("folder-written", true, &what)],
+                Confidence::High,
+            ));
+            decision.status = Status::Settled;
+            let mut requests = vec![Request::Record {
+                decisions: vec![decision],
+            }];
+            let folder = if state.creating {
+                format!(
+                    "{}, which this run created at {}",
+                    state.folder[1], state.personal
+                )
+            } else {
+                state.folder[1].clone()
+            };
+            requests.extend(finished(
                 state,
-                crate::Stage::Publish.name(),
-                crate::STATUS_DONE,
-                &published,
-            );
-            let summary = crate::summary_line(state, Outcome::Made);
-            let (generator, preset) = (state.generator.clone(), state.preset.clone());
-            let result = result(state, "generator", &generator, &preset);
-            end(state, Phase::Done, Outcome::Made, summary, result)
+                &format!("and in your library folder {folder} ({what}), where a run in any project finds it"),
+            ));
+            requests
         }
         _ => Vec::new(),
     }
@@ -778,7 +1584,7 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         #[serde(default)]
         value: String,
     }
-    let chosen: Chosen = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let chosen: Chosen = decode!(state, values, "the person's answer");
     let Some(asked) = state.asking.clone() else {
         return Vec::new();
     };
@@ -791,6 +1597,44 @@ pub fn answered(state: &mut State, what: &str, values: &str) -> Vec<Request> {
         };
         return ask(state, what, phase);
     };
+    // The folder: recorded once the write answers, with what it wrote; or
+    // now, kept in this project.
+    if what == "pub-folder" {
+        state.asking = None;
+        state.folder_choice = taken.value.clone();
+        let picked = taken
+            .value
+            .strip_prefix(FOLDER)
+            .and_then(|k| k.strip_prefix(':'))
+            .and_then(|k| k.parse::<usize>().ok())
+            .and_then(|k| state.folders.get(k).cloned());
+        if let Some(folder) = picked {
+            state.folder = folder;
+            return ask(state, "pub-preview", Phase::Publish);
+        }
+        if taken.value == CREATE {
+            state.creating = true;
+            state.folder = [String::new(), PERSONAL.into()];
+            return ask(state, "pub-create", Phase::Publish);
+        }
+        let mut kept = asked.clone();
+        kept.answer = Some(answer(
+            HERE,
+            "person",
+            "Chosen by the person.".into(),
+            Vec::new(),
+            Confidence::High,
+        ));
+        kept.status = Status::Settled;
+        let mut requests = vec![Request::Record {
+            decisions: vec![kept],
+        }];
+        requests.extend(finished(
+            state,
+            "you kept it out of your library folder, so a run in another project makes it again",
+        ));
+        return requests;
+    }
     let printed = taken
         .evidence
         .iter()

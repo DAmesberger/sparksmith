@@ -10,6 +10,17 @@ use sparksmith_generator_abi::step::{Event, Outcome, Output, Request, Waits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
+/// The most steps one run may take. The largest runs measured on
+/// 5 December 2026 took 99 (part design, the m2f run) and 41 (the KiCad
+/// import of the 60-part board); a part of ten times the pins stays well
+/// under. Past it the run ends failed, naming the limit.
+pub const MAX_STEPS: u64 = 10_000;
+/// The most bytes of content (replies, answers, files read, as JSON) one
+/// run may keep behind handles. The largest measured: 0.94 MB (part
+/// design, the m2f run) and 0.71 MB (the KiCad import of the 60-part
+/// board). Past it the run ends failed, naming the limit.
+pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
+
 /// What one step returned and took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stepped {
@@ -61,6 +72,10 @@ pub struct StepRow {
     pub n: u64,
     pub event: Event,
     pub state_sha256: String,
+    /// The state's size after the step, bytes (0 in records made before
+    /// it was kept): what a plugin keeps, against the step's bound.
+    #[serde(default)]
+    pub state_bytes: usize,
     pub requests: Vec<Request>,
     pub fuel: u64,
     pub ms: f64,
@@ -106,6 +121,40 @@ fn sha256(parts: &[&[u8]]) -> String {
 /// a run that goes round for ever: the event without what the host
 /// numbers afresh each time (handles, the revision, what a model request
 /// used). `None` for an event that answers no single request.
+/// `event` with every text in it in Unicode NFC. Unchanged when it already
+/// is, which is nearly always: the round trip is taken only otherwise.
+pub(crate) fn nfc_event(event: Event) -> Result<Event, String> {
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+    fn all_nfc(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(s) => is_nfc(s),
+            serde_json::Value::Array(items) => items.iter().all(all_nfc),
+            serde_json::Value::Object(map) => map.iter().all(|(k, v)| is_nfc(k) && all_nfc(v)),
+            _ => true,
+        }
+    }
+    fn to_nfc(value: serde_json::Value) -> serde_json::Value {
+        match value {
+            serde_json::Value::String(s) => serde_json::Value::String(s.nfc().collect()),
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.into_iter().map(to_nfc).collect())
+            }
+            serde_json::Value::Object(map) => serde_json::Value::Object(
+                map.into_iter()
+                    .map(|(k, v)| (k.nfc().collect(), to_nfc(v)))
+                    .collect(),
+            ),
+            other => other,
+        }
+    }
+    let value = serde_json::to_value(&event).map_err(|e| e.to_string())?;
+    if all_nfc(&value) {
+        return Ok(event);
+    }
+    serde_json::from_value(to_nfc(value))
+        .map_err(|e| format!("The event could not be put in Unicode NFC: {e}"))
+}
+
 fn seen_as(event: &Event) -> Option<String> {
     let seen = match event {
         Event::Reply {
@@ -194,6 +243,10 @@ impl Run {
     /// not delivered and answers no requests. An error ends the run: the
     /// plugin broke a rule or a bound, or refused the step.
     pub fn deliver(&mut self, stepper: &dyn Stepper, event: Event) -> Result<Vec<Request>, String> {
+        // The step wire carries text in Unicode NFC only; a datasheet's
+        // page text or a model's answer may not be (an ohm sign, U+2126,
+        // for the Greek capital omega), so the event is made NFC first.
+        let event = nfc_event(event)?;
         if self.ended.is_some() || !self.awaited(&event)? {
             return Ok(Vec::new());
         }
@@ -204,6 +257,18 @@ impl Run {
             | Event::Answer { id, .. } => Some(*id),
             _ => None,
         };
+        if self.steps >= MAX_STEPS {
+            return Err(format!(
+                "The run took {MAX_STEPS} steps, the most one run may take, so it was stopped."
+            ));
+        }
+        if self.blobs.bytes() > MAX_BLOB_BYTES {
+            return Err(format!(
+                "The run keeps {} MiB of replies, answers and files, more than the {} MiB one run may keep, so it was stopped.",
+                self.blobs.bytes().div_ceil(1024 * 1024),
+                MAX_BLOB_BYTES / (1024 * 1024)
+            ));
+        }
         if let Some(seen) = seen_as(&event)
             && !self
                 .met
@@ -253,6 +318,7 @@ impl Run {
             n: self.steps,
             event,
             state_sha256: sha256(&[self.state.as_bytes()]),
+            state_bytes: self.state.len(),
             requests: output.requests.clone(),
             fuel,
             ms,

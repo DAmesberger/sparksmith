@@ -34,6 +34,8 @@ pub const MAX_WIRES: usize = 50_000;
 pub enum SchematicError {
     Syntax(sexpr::ParseError),
     NotASchematic,
+    /// A schematic file version outside [`VERSIONS`].
+    Version(u32),
     /// A sheet file the hierarchy names is missing.
     Missing,
     Limit(&'static str),
@@ -45,6 +47,12 @@ impl std::fmt::Display for SchematicError {
         match self {
             Self::Syntax(e) => write!(f, "kicad.schematic_syntax: {e}"),
             Self::NotASchematic => write!(f, "kicad.not_a_schematic"),
+            Self::Version(v) => write!(
+                f,
+                "kicad.schematic_version: schematic file version {v} is not supported (accepted {}–{})",
+                VERSIONS.start(),
+                VERSIONS.end()
+            ),
             Self::Missing => write!(f, "kicad.schematic_missing: a sheet file is missing"),
             Self::Limit(what) => write!(f, "kicad.schematic_limit: {what}"),
             Self::Value(what) => write!(f, "kicad.schematic_value: {what}"),
@@ -55,6 +63,14 @@ impl std::fmt::Display for SchematicError {
 impl std::error::Error for SchematicError {}
 
 type Result<T> = std::result::Result<T, SchematicError>;
+
+/// Schematic file versions accepted: those of KiCad 7 to KiCad 9, as boards
+/// ([`crate::board::VERSIONS`]). KiCad's public developer documentation
+/// ("Maintaining Export for Older Versions") names no KiCad 9 schematic
+/// version, but names 20250922 as the first schematic format that can store
+/// variants, which KiCad 9 cannot: the range ends just before it. KiCad 6
+/// and older files, and every newer one, are refused naming their version.
+pub const VERSIONS: std::ops::RangeInclusive<u32> = 20221018..=20250921;
 
 /// The schematic files of a project: the root's name and every file's
 /// bytes by its name in the project folder ([`sheet_names`]; [`collect`]
@@ -182,22 +198,34 @@ pub struct Schematic {
     pub sheets: Vec<FlatSheet>,
 }
 
+/// Largest coordinate magnitude a schematic holds: a million millimetres.
+const MAX_NM: Nm = 1_000_000_000_000;
+
+/// A decimal millimetre length as whole nanometres, read as the board's
+/// lengths are ([`crate::board::length`]): `nan`, `inf` and anything not
+/// a number are refused, naming `what`.
 fn nm(text: Option<&str>, what: &'static str) -> Result<Nm> {
-    let v: f64 = text
-        .and_then(|t| t.parse().ok())
-        .filter(|v: &f64| v.is_finite() && v.abs() < 1e6)
-        .ok_or(SchematicError::Value(what))?;
-    Ok((v * 1e6).round() as Nm)
+    let text = text.ok_or(SchematicError::Value(what))?;
+    crate::board::length(text, what)
+        .ok()
+        .filter(|v| v.abs() < MAX_NM)
+        .ok_or(SchematicError::Value(what))
 }
 
 fn point(node: &Node, first: usize, what: &'static str) -> Result<PointNm> {
     Ok([nm(node.arg(first), what)?, nm(node.arg(first + 1), what)?])
 }
 
+/// `(at x y [angle])`, read as the board's are ([`crate::board::at`]): a
+/// coordinate or angle that is no finite number (`nan`, `inf`) is
+/// refused, naming `what`, never taken as 0. A NaN angle would move every
+/// pin of the symbol to its origin and join what the file keeps apart.
 fn at(node: &Node, what: &'static str) -> Result<(PointNm, f64)> {
-    let at = node.child("at").ok_or(SchematicError::Value(what))?;
-    let angle = at.arg(2).and_then(|a| a.parse().ok()).unwrap_or(0.0);
-    Ok((point(at, 0, what)?, angle))
+    let (p, angle) = crate::board::at(node, what).map_err(|_| SchematicError::Value(what))?;
+    if p.iter().any(|v| v.abs() >= MAX_NM) {
+        return Err(SchematicError::Value(what));
+    }
+    Ok((p, angle))
 }
 
 fn property<'a>(node: &'a Node, name: &str) -> Option<&'a str> {
@@ -330,6 +358,14 @@ pub fn read_file(bytes: &[u8]) -> Result<SheetFile> {
     let root = sexpr::parse(bytes).map_err(SchematicError::Syntax)?;
     if root.head() != Some("kicad_sch") {
         return Err(SchematicError::NotASchematic);
+    }
+    let version = root
+        .child("version")
+        .and_then(|v| v.arg(0))
+        .and_then(|v| v.parse::<u32>().ok())
+        .ok_or(SchematicError::Value("kicad_sch/version"))?;
+    if !VERSIONS.contains(&version) {
+        return Err(SchematicError::Version(version));
     }
     let mut out = SheetFile {
         uuid: root

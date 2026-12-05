@@ -42,7 +42,7 @@ use crate::documents;
 use crate::model::record::WorkflowMark;
 use crate::model::{Budget, Message, ModelBackend, Part, Role};
 use crate::report::{self, RunFacts};
-use crate::run::{self, Conversation, Driver, Finish, Finished, RunConfig, ToolContext};
+use crate::run::{self, Conversation, Driver, Finished, RunConfig, ToolContext};
 use crate::usage::Tally;
 use crate::{Datasheet, Error, Event, Result, Stop};
 use serde_json::{Map, Value, json};
@@ -237,7 +237,6 @@ pub fn run_workflow(
             turn: None,
             legacy,
             facts: Vec::new(),
-            finish: Finish::StepResult,
             pages: None,
         },
         given: run.inputs,
@@ -736,11 +735,10 @@ impl Runner<'_, '_> {
         if sheets.is_empty() {
             return Ok(());
         }
-        // Read on this computer whatever the model: assist.document_text
-        // serves the text, by title.
-        let mut capabilities = self.config.profile.capabilities.clone();
-        capabilities.native_pdf = false;
-        let mut prepared = documents::prepare(&sheets, &capabilities).map_err(|e| e.to_string())?;
+        // Read on this computer: assist.document_text serves the text, by
+        // title.
+        let mut prepared = documents::prepare(&sheets, &self.config.profile.capabilities)
+            .map_err(|e| e.to_string())?;
         let mut attached: Map<String, Value> = Map::new();
         for (owner, fact) in owners.iter().zip(&prepared.facts) {
             let entry = attached

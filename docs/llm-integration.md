@@ -1,6 +1,6 @@
 # LLM integration design
 
-**Status:** proposal for founder review, 5 November 2026. Nothing here is built. Estimates are rough agent hours. Related: [board geometry for an LLM](llm-geometry.md), [datasheet assistant](datasheet-assistant.md).
+**Status:** proposal for founder review, 5 November 2026. Nothing here is built. Estimates are rough agent hours. Related: [board geometry for an LLM](llm-geometry.md). Making a part from datasheets: [decision engine](design/decision-engine.md).
 
 ## Requirement
 
@@ -21,7 +21,7 @@ What that means in practice:
 | One typed engine for UI, CLI and MCP | Built | `crates/automation` |
 | MCP server | Built; compact replies | `crates/automation/src/mcp.rs` |
 | Live MCP into the open window | Built: Help › Connect AI assistants…, off at start; requests run on the UI thread on the window's engine and undo history, with the gate and an in-app Allow for Ask ([development notes](development.md#live-mcp)) | `crates/automation/src/live.rs`, `apps/sparksmith/src/app/live_mcp.rs` |
-| Datasheet assistant | Built as an MCP workflow (9 November 2026): the `datasheet_to_component` prompt, generated from the datasheet-to-component workflow (`library/assist/workflows/datasheet-to-component/`, its `method.md` the text; W1), and `library.review_check` on the agent's cited report. The in-app runner (Anthropic and OpenAI-compatible model layer, the person's optional request, token and time limits, recording, review report) stays while the in-app assistant is decided ([datasheet assistant](datasheet-assistant.md#mcp-workflow)) | `crates/automation/src/mcp/prompts.rs`, `crates/automation/src/review.rs`, `crates/assist` |
+| Parts from datasheets | Built: the part design plugin (`library/assist/workflows/part-design/`, [decision engine](design/decision-engine.md)) makes a part from its datasheets in the chat, one decision at a time, each checked against the source; MCP clients get each shipped workflow as a prompt, and `library.review_check` holds a cited report against the drafts | `plugins/part-design/`, `crates/automation/src/mcp/prompts.rs`, `crates/automation/src/review.rs`, `crates/assist` |
 | Review of a proposed change | `sparksmith review-diff` compares two projects | CLI |
 | In-app chat | **None** | |
 
@@ -55,7 +55,7 @@ Panel  Datasheet flow  Issue fixes  Routing  ...   (tasks)
 One neutral interface in `crates/assist`, with no vendor shapes above it:
 
 - **Neutral conversation:** messages, tool calls, tool results, images and documents. Each backend converts them to its wire format.
-- **Capabilities, declared per model and never assumed:** tool calling, vision, native PDF, thinking, caching and context size. Features ask for capabilities instead of checking a vendor's name.
+- **Capabilities, declared per model and never assumed:** tool calling, vision, thinking, caching and context size. Features ask for capabilities instead of checking a vendor's name.
 - **Backends:**
   - Anthropic Messages.
   - OpenAI-compatible: Ollama, LM Studio, `llama-server`, OpenAI, OpenRouter, any URL.
@@ -63,7 +63,7 @@ One neutral interface in `crates/assist`, with no vendor shapes above it:
 - **Setup:** the user enters each agent's settings in Preferences (endpoint, model, key), as in Solidcraft. The app doesn't detect or suggest models.
 - **Keys:** from the system keychain, for one connection only, never in a file or log. Refused over plain HTTP to another computer. A model server on the local network over plain HTTP is used with no key (`Endpoint::is_unencrypted`), and Settings › AI says the connection is unencrypted.
 
-**Degrading openly:** a model without native PDF gets rendered pages or extracted text, and the review report says which. A model without vision gets text views only. A feature that can't work on a model says why, instead of giving a worse result silently.
+**Degrading openly:** datasheets are read on this computer: a model gets their extracted text, and with vision the pages it asks to see rendered, and the review report says which. A model without vision gets text views only. A feature that can't work on a model says why, instead of giving a worse result silently.
 
 ### 2. Agent run
 

@@ -428,13 +428,147 @@ fn artwork_without_a_licence_or_not_an_svg_is_refused() -> Fallible {
     Ok(())
 }
 
+/// A run on [`datasheet`] whose fourth page is `fourth`, with no outline
+/// heading that names the marking: the model finds the page.
+fn fourth_page_run(fourth: &str, answers: Vec<Value>) -> Fallible<(Ran, Session)> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(
+                "EXR-6 PIN TABLE PIN NAME TYPE 1 IN P 2 GND P 3 EN I 4 NC - 5 OUT O 6 FB I",
+                "PIN 1 IN PIN 2 GND PIN 3 EN ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+                "ORDERABLE PART NUMBERS ",
+            ),
+            &words(fourth, "EACH FIELD AS PRINTED ON THE PART "),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let mut replies = vec![
+        pages("a1", 2),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+        pin_rows("a4"),
+    ];
+    replies.extend(answers);
+    let ran = run_as(
+        &bundle()?,
+        Chooser::default(),
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        replies,
+        &mut session,
+    )?;
+    Ok((ran, session))
+}
+
 /// The live demo's mistake, made up: the model takes a nomenclature page
-/// for the marking page. It prints the part number, so the words are on
-/// the page; but the page has no marking heading or table, so the lines
-/// go back with that reason and the page is asked for again. Given none,
-/// the part stays unmarked.
+/// for the marking page, which prints the part number but nothing that
+/// names a marking. Its evidence, the words it quotes as naming the
+/// marking, is not printed there: the page goes back with that reason
+/// before any line is read. Given none, the part stays unmarked.
 #[test]
-fn a_page_without_a_marking_heading_or_table_is_not_the_marking_page() -> Fallible {
+fn a_page_whose_quote_is_not_printed_there_is_not_the_marking_page() -> Fallible {
+    let (ran, _) = fourth_page_run(
+        "DEVICE NOMENCLATURE EXR-6DBVR EXR-6 THE DEVICE DBV THE PACKAGE R TAPE AND REEL",
+        vec![
+            says(
+                "m1",
+                "marking-page",
+                json!({"document": "exr6.pdf", "page": 4, "quote": "DEVICE MARKING"}),
+            ),
+            says(
+                "m2",
+                "marking-page",
+                json!({"document": "exr6.pdf", "page": 0}),
+            ),
+        ],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "unmarked", "{result}\n{}", ran.record);
+    assert_eq!(ran.marking_sent.len(), 2, "{:?}", ran.marking_sent);
+    assert!(
+        ran.marking_sent[1]
+            .contains("the words \\\"DEVICE MARKING\\\" are not printed on page 4 of exr6.pdf"),
+        "{}",
+        ran.marking_sent[1]
+    );
+    assert_eq!(
+        ran.outcome
+            .ledger
+            .get("marking/text")
+            .and_then(|d| d.answer.as_ref())
+            .map(|a| a.value.as_str()),
+        Some("none")
+    );
+    Ok(())
+}
+
+/// A marking page that never says "marking": headed "top-side mark". The
+/// model cites it with those words, which are printed there, so the page
+/// stands on its evidence and is recorded with it; its lines are read and
+/// put on the model.
+#[test]
+fn a_page_headed_top_side_mark_is_the_marking_page_by_its_quote() -> Fallible {
+    let (ran, session) = fourth_page_run(
+        "TOP-SIDE MARK LINE 1 EX6 LINE 2 YYWW WHERE YYWW IS THE DATE CODE",
+        vec![
+            says(
+                "m1",
+                "marking-page",
+                json!({"document": "exr6.pdf", "page": 4, "quote": "TOP-SIDE MARK"}),
+            ),
+            says(
+                "m2",
+                "marking",
+                json!({"lines": [
+                    {"parts": [{"text": "EX6", "kind": "text"}]},
+                    {"parts": [{"text": "YYWW", "kind": "placeholder", "name": "date"}]}]}),
+            ),
+        ],
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(result["marking"], "marked", "{result}\n{}", ran.record);
+    let page = ran
+        .outcome
+        .ledger
+        .get("marking/page")
+        .ok_or("no marking page decision")?;
+    assert_eq!(page.status, Status::Settled, "{}", ran.record);
+    let answer = page.answer.as_ref().ok_or("unanswered")?;
+    assert_eq!(
+        (answer.value.as_str(), answer.by.as_str()),
+        ("page 4 of exr6.pdf", "model")
+    );
+    assert_eq!(page.candidates[0].evidence[0].quote, "TOP-SIDE MARK");
+    assert_eq!(
+        drafted_template(&session).as_deref(),
+        Some("EX6\n{var:date}")
+    );
+    Ok(())
+}
+
+/// A page the model keeps citing with words it does not print goes to the
+/// person once the policy's tries are spent; they say no page shows the
+/// marking, and the part stays unmarked as theirs.
+#[test]
+fn a_page_never_borne_out_goes_to_the_person() -> Fallible {
+    let cite = |id: &str| {
+        says(
+            id,
+            "marking-page",
+            json!({"document": "exr6.pdf", "page": 4, "quote": "DEVICE MARKING"}),
+        )
+    };
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("exr6.pdf");
     let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
@@ -454,15 +588,18 @@ fn a_page_without_a_marking_heading_or_table_is_not_the_marking_page() -> Fallib
                 "ORDERABLE PART NUMBERS ",
             ),
             &words(
-                "DEVICE NOMENCLATURE EXR-6DBVR EXR-6 THE DEVICE DBV THE PACKAGE R TAPE AND REEL",
-                "EACH FIELD OF THE ORDERABLE NUMBER ",
+                "DEVICE NOMENCLATURE EXR-6DBVR EXR-6 THE DEVICE DBV THE PACKAGE R",
+                "EACH FIELD AS PRINTED ON THE PART ",
             ),
         ]),
     )?;
     let mut session = profiled_session();
     let ran = run_as(
         &bundle()?,
-        Chooser::default(),
+        Chooser {
+            picks: vec![("marking/page", "none")],
+            ..Chooser::default()
+        },
         path.to_string_lossy().into_owned(),
         "Exemplar EXR-6DBVR",
         vec![
@@ -470,42 +607,26 @@ fn a_page_without_a_marking_heading_or_table_is_not_the_marking_page() -> Fallib
             package("a2", "SOT-23-6"),
             values("a3", 0.95),
             pin_rows("a4"),
-            says(
-                "m1",
-                "marking-page",
-                json!({"document": "exr6.pdf", "page": 4}),
-            ),
-            says(
-                "m2",
-                "marking",
-                json!({"lines": [{"parts": [{"text": "EXR-6DBVR", "kind": "part_number"}]}]}),
-            ),
-            says(
-                "m3",
-                "marking-page",
-                json!({"document": "exr6.pdf", "page": 0}),
-            ),
+            cite("m1"),
+            cite("m2"),
+            cite("m3"),
         ],
         &mut session,
     )?;
     let (_, result) = result(&ran.outcome)?;
     assert_eq!(result["marking"], "unmarked", "{result}\n{}", ran.record);
-    assert_eq!(ran.marking_sent.len(), 3, "{:?}", ran.marking_sent);
+    assert_eq!(ran.marking_sent.len(), 3, "the policy's three tries");
     assert!(
-        ran.marking_sent[2].contains(
-            "page 4 of exr6.pdf has no marking heading or table, so what it prints is not the marking on the package"
-        ),
-        "{}",
-        ran.marking_sent[2]
+        ran.person.shown.iter().any(|id| id == "marking/page"),
+        "{:?}",
+        ran.person.shown
     );
-    // The marking decision says so: nothing was read off a marking page.
-    assert_eq!(
-        ran.outcome
-            .ledger
-            .get("marking/text")
-            .and_then(|d| d.answer.as_ref())
-            .map(|a| a.value.as_str()),
-        Some("none")
-    );
+    let marking = ran
+        .outcome
+        .ledger
+        .get("marking/text")
+        .and_then(|d| d.answer.as_ref())
+        .map(|a| (a.value.clone(), a.by.clone()));
+    assert_eq!(marking, Some(("none".into(), "person".into())));
     Ok(())
 }

@@ -337,8 +337,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // kicad.read, kicad.compare_copper, kicad.build, library.match_generators;
     // then library.compare_lands and library.value_on_page.
     // then library.compare_pins; then library.explain_rules and library.rule_sweep;
-    // then assist.review_report.
-    assert_eq!(catalog.len(), 81);
+    // then assist.review_report; then assist.pinout_rows; then
+    // library.source.personal.
+    assert_eq!(catalog.len(), 83);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -1030,6 +1031,7 @@ fn every_document_changing_request_requires_an_expected_revision() {
         "project.export_fabrication",
         "library.source.add",
         "library.source.create",
+        "library.source.personal",
         "library.source.remove",
         "library.source.enable",
         "library.favourite",
@@ -1402,4 +1404,102 @@ fn pinout_functions_are_added_and_taken_out_and_refused_past_the_row() {
             .contains("high is not a function of row r1; its functions are IO0, low, mid"),
         "{gone}"
     );
+}
+
+/// `assist.pinout_rows` gives a run of the working document's rows in its
+/// order, each with its key, name, function labels and default, and the
+/// document's row count: a caller reading a long pin table keeps only the
+/// rows in hand. A run past the end is short; from 0, no count or more
+/// than 40 rows a call are refused.
+#[test]
+fn pinout_rows_give_a_run_of_the_working_document_in_order() {
+    let mut session = Session::default();
+    let call = |session: &mut Session, command: &str, params: Value| {
+        session.dispatch(json!({"command": command, "params": params}))
+    };
+    let made = call(
+        &mut session,
+        "assist.pinout_edit",
+        json!({"new": true, "pins": [
+            {"row": "r1", "name": "IN", "functions": [{"label": "IN"}]},
+            {"row": "r5", "name": "IO5", "functions": [{"label": "gpio5"}, {"label": "spi_sck"}],
+             "default": "spi_sck"},
+            {"row": "r6", "name": "IO6", "functions": [{"label": "gpio6"}, {"label": "uart_tx"}]}]}),
+    );
+    assert_eq!(made["ok"], true, "{made}");
+    let handle = made["result"]["handle"].clone();
+    let read = call(
+        &mut session,
+        "assist.pinout_rows",
+        json!({"handle": handle, "from": 2, "count": 5}),
+    );
+    assert_eq!(read["ok"], true, "{read}");
+    assert_eq!(read["result"]["total"], 3, "{read}");
+    assert_eq!(
+        read["result"]["rows"],
+        json!([
+            {"at": 2, "row": "r5", "name": "IO5", "functions": ["gpio5", "spi_sck"],
+             "default": "spi_sck"},
+            {"at": 3, "row": "r6", "name": "IO6", "functions": ["gpio6", "uart_tx"]}
+        ])
+    );
+    for (from, count) in [(0, 1), (1, 0), (1, 41)] {
+        let refused = call(
+            &mut session,
+            "assist.pinout_rows",
+            json!({"handle": handle, "from": from, "count": count}),
+        );
+        assert_eq!(refused["error"]["code"], "assist.pinout_rows", "{refused}");
+    }
+}
+
+/// A pin row printed with many numbers (a module's GND on 32 pads) stays
+/// one row of the working document, its numbers each a pad.
+#[test]
+fn a_row_printed_with_many_numbers_is_one_row_on_each() -> TestResult {
+    let mut session = Session::fixture(Engine::default());
+    let reply = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "new": true,
+        "variants": [{"name": "MODULE", "terminal_count": 99}],
+        "pins": [{"row": "r1", "name": "GND", "number": {"MODULE": "1, 2, 26, 47, 48, 72~90, 92~99"},
+            "class": "electrical", "functions": [{"label": "GND"}]}]}}));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let summary = &reply["result"]["document"];
+    assert_eq!(summary["pins"], 1, "{reply}");
+    assert_eq!(summary["variants"]["MODULE"]["numbered"], 32, "{reply}");
+    let bad = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": reply["result"]["handle"].clone(),
+        "pins": [{"row": "r2", "name": "VDD", "number": {"MODULE": "3, 90~72"}}]}}));
+    assert_eq!(bad["ok"], false, "{bad}");
+    assert!(bad.to_string().contains("90~72"), "{bad}");
+    Ok(())
+}
+
+/// A row given again under another name is not replaced silently: the
+/// edit's reply names it, for the caller to settle; given again under
+/// its own name, it is not named.
+#[test]
+fn a_row_replaced_under_another_name_is_named() -> TestResult {
+    let mut session = Session::fixture(Engine::default());
+    let pin = |name: &str| {
+        json!({"row": "r26", "name": name, "number": {"MODULE": "26"},
+        "class": "electrical", "functions": [{"label": name}]})
+    };
+    let first = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "new": true,
+        "variants": [{"name": "MODULE", "terminal_count": 99}],
+        "pins": [pin("IO26")]}}));
+    assert_eq!(first["ok"], true, "{first}");
+    let handle = first["result"]["handle"].clone();
+    let same = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle.clone(), "pins": [pin("IO26")]}}));
+    assert!(same["result"]["renamed"].is_null(), "{same}");
+    let other = session.dispatch(json!({"command": "assist.pinout_edit", "params": {
+        "handle": handle, "pins": [pin("GND")]}}));
+    assert_eq!(
+        other["result"]["renamed"],
+        json!(["r26: IO26, now GND"]),
+        "{other}"
+    );
+    Ok(())
 }

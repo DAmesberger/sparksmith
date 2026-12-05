@@ -444,7 +444,7 @@ fn pin_rows_are_held_to_the_package_terminals_by_number() -> Fallible {
     );
     assert_eq!(
         result["duplicated"],
-        json!([{"number": terminals[0], "rows": ["r1", "r2"]}]),
+        json!([{"number": terminals[0], "rows": ["r1", "r2"], "names": ["Pr1", "Pr2"]}]),
         "{told}"
     );
     let words: Vec<&str> = result["words"]
@@ -573,5 +573,66 @@ fn a_number_that_differs_only_in_a_leading_zero_is_named_a_likely_pair() -> Fall
         words.contains(&format!("may be terminal {first}")),
         "{words}"
     );
+    Ok(())
+}
+
+/// A comparison with nothing to compare never passes: the lands with no
+/// value stated, pin rows with no numbers against a package with no
+/// terminals, and copper with no lands on either side. Each is told as
+/// nothing compared, so a caller asks rather than takes it as held.
+#[test]
+fn a_comparison_with_nothing_given_does_not_pass() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let footprint = qfn(&mut session)?;
+    let held = call(
+        &mut session,
+        "library.compare_lands",
+        json!({"footprint": {"revision": footprint}, "stated": {}}),
+    );
+    assert_eq!(held["result"]["ok"], false, "{held}");
+    assert!(rows(&held)?.is_empty(), "{held}");
+    let empty = sparksmith_core::library::PackageDefinition::default();
+    let pins = numbers::compare("none", std::iter::empty(), &empty);
+    assert!(!pins.ok, "{pins:?}");
+    assert!(
+        pins.words.iter().any(|w| w.contains("nothing is compared")),
+        "{pins:?}"
+    );
+    let copper = crate::kicad_models::compare_copper(&[], &[]);
+    assert!(!copper.identical, "{:?}", copper.differences);
+    Ok(())
+}
+
+/// A number two rows give is told with both rows' names, so a caller can
+/// tell one row given twice (one name) from two rows that disagree.
+#[test]
+fn a_number_two_rows_give_is_told_with_their_names() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let (package, terminals) = qfn_terminals(&mut session)?;
+    let mut document = pinout(
+        &terminals
+            .iter()
+            .enumerate()
+            .map(|(k, n)| (["r", &k.to_string()].concat(), n.clone()))
+            .collect::<Vec<_>>()
+            .iter()
+            .map(|(r, n)| (r.as_str(), n.as_str()))
+            .collect::<Vec<_>>(),
+    );
+    // One more row, another name, on the first terminal's number.
+    let pins = document["pins"].as_array_mut().ok_or("pins")?;
+    pins.push(
+        json!({"row": "rx", "number": {"QFN-16": terminals[0]}, "name": "GND",
+        "class": "electrical",
+        "functions": [{"label": "GND", "direction": "power_input", "signal": "power"}]}),
+    );
+    let held = call(
+        &mut session,
+        "library.compare_pins",
+        json!({"document": document, "package": {"revision": package}}),
+    );
+    assert_eq!(held["result"]["ok"], false, "{held}");
+    let twice = &held["result"]["duplicated"][0];
+    assert_eq!(twice["names"], json!(["Pr0", "GND"]), "{held}");
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Where a run's calls go: the session they run on, here or in a window
 //! (`docs/workflow-format.md`, the runner).
 //!
-//! A headless run (the CLI's `design-part`, the tests) owns its
+//! A headless run (the CLI's `design-body`, the tests) owns its
 //! [`Session`], which is its own desk. The desktop's chat runs a workflow
 //! off the UI thread on the window's engine: its desk sends each call and
 //! each piece of session work to the window, which runs it between frames

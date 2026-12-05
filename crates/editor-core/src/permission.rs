@@ -22,7 +22,7 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (11, 0),
+        (11, 1),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
@@ -52,7 +52,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "library",
-        (6, 3),
+        (6, 7),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
@@ -82,7 +82,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "assist",
-        (2, 3),
+        (2, 6),
         "Assistant",
         "Documents attached to an assistant run, its working pinout documents, its workflows and their cards in the chat, and its questions to the person.",
     ),
@@ -100,7 +100,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "kicad",
-        (1, 2),
+        (1, 3),
         "KiCad",
         "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
     ),
@@ -130,10 +130,44 @@ const fn module_at(
 /// `"x-kind": "path"` ([`PATH_KIND`]), so the gate finds every path a
 /// request names by walking the request with its schema, and a parameter
 /// struct that takes a path says so by its type. On the wire it is a plain
-/// string.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+/// string, at most [`MAX_PATH_BYTES`] bytes and [`MAX_PATH_PARTS`] parts:
+/// a longer one is refused when it is read, naming the limit, before the
+/// gate or a command looks at it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(transparent)]
 pub struct FilePath(pub String);
+
+/// The most bytes of a path in a request: the usual operating system limit
+/// (Linux's `PATH_MAX`).
+pub const MAX_PATH_BYTES: usize = 4096;
+/// The most parts (folders and the file) of a path in a request.
+pub const MAX_PATH_PARTS: usize = 256;
+
+impl FilePath {
+    /// Why `path` is too long to take, naming the limit; `None` when it
+    /// is within both.
+    pub fn too_long(path: &str) -> Option<String> {
+        if path.len() > MAX_PATH_BYTES {
+            return Some(format!(
+                "a path is at most {MAX_PATH_BYTES} bytes; this one is {} bytes",
+                path.len()
+            ));
+        }
+        let parts = std::path::Path::new(path).components().count();
+        (parts > MAX_PATH_PARTS)
+            .then(|| format!("a path has at most {MAX_PATH_PARTS} parts; this one has {parts}"))
+    }
+}
+
+impl<'de> Deserialize<'de> for FilePath {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let path = String::deserialize(deserializer)?;
+        match Self::too_long(&path) {
+            Some(why) => Err(serde::de::Error::custom(why)),
+            None => Ok(Self(path)),
+        }
+    }
+}
 
 /// The schema keyword that marks a [`FilePath`].
 pub const PATH_KIND: &str = "x-kind";

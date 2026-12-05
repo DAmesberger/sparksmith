@@ -159,6 +159,87 @@ fn one() -> u32 {
     1
 }
 
+/// Where an edit's reply says how many terminals the working document's
+/// rows number (its one variant's count).
+pub const NUMBERED: &str = "/document/variants/*/numbered";
+
+/// The rows an edit's reply says it replaced under another name: each a
+/// conflict between two answers for one row, kept for the person.
+pub fn note_renamed(state: &mut State, view: &str) {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Renamed {
+        #[serde(rename = "/renamed", default)]
+        renamed: Vec<String>,
+    }
+    let Ok(read) = codec::read::<Renamed>(view.as_bytes(), limits::EVENT_BYTES) else {
+        return;
+    };
+    for row in read.renamed {
+        add_conflict(state, &format!("row {row}"));
+    }
+}
+
+/// A number the count says two or more rows give, with their names.
+#[derive(Default, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Duplicated {
+    #[serde(default)]
+    number: String,
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+/// A number given by rows of other names (pin 26 as GND and as IO26), in
+/// words; None when the rows share a name (one row given twice).
+pub fn named_twice(twice: &Duplicated) -> Option<String> {
+    let first = twice.names.first()?.trim();
+    twice
+        .names
+        .iter()
+        .any(|name| !name.trim().eq_ignore_ascii_case(first))
+        .then(|| format!("pin {} in rows {}", twice.number, twice.names.join(" and ")))
+}
+
+/// Two answers disagree on a row or a number: the rows written stay, and
+/// the person settles which stands; the table is not read again.
+pub fn conflicted(state: &mut State) -> Vec<Request> {
+    let why = cut(format!(
+        "Conflicting rows, for the person to settle: {}.",
+        state.conflicts
+    ));
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    requests.extend(finish(state, "partial", &why));
+    requests
+}
+
+/// One conflict more, the list held to the bound of a note.
+pub fn add_conflict(state: &mut State, conflict: &str) {
+    if state.conflicts.len() >= limits::NAME_BYTES {
+        return;
+    }
+    if !state.conflicts.is_empty() {
+        state.conflicts.push_str("; ");
+    }
+    state.conflicts.push_str(conflict);
+}
+
+/// The count `NUMBERED` reads off an edit's reply view, when it is there.
+pub fn numbered_of(view: &str) -> Option<u32> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Numbered {
+        #[serde(rename = "/document/variants/*/numbered", default)]
+        numbered: Vec<u64>,
+    }
+    let read: Numbered = codec::read(view.as_bytes(), limits::EVENT_BYTES).ok()?;
+    read.numbered
+        .first()
+        .map(|n| u32::try_from(*n).unwrap_or(u32::MAX))
+}
+
 /// The model's answer for one chunk.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -192,11 +273,28 @@ pub fn rows_span(state: &State) -> (u32, u32) {
 /// its answer fits the event and its edit a request, each with a quarter
 /// to spare, measured on this chunk's encoded bytes.
 pub fn measured(state: &mut State, answer_bytes: usize, edit_bytes: usize, rows: usize) {
+    state.next_per = fit(
+        rows,
+        &[
+            (answer_bytes, limits::EVENT_BYTES),
+            (edit_bytes, EDIT_BYTES),
+        ],
+    );
+}
+
+/// How many rows of the pin table the next chunk may span: as many as
+/// `rows` rows took of each budget (bytes spent, bytes there are) allow,
+/// with a quarter to spare; at least one, at most [`CHUNK`]. The pin
+/// table, its device modes and its rules are read in chunks so sized.
+pub fn fit(rows: usize, spent: &[(usize, usize)]) -> u32 {
     let rows = rows.max(1);
-    let by_event = (limits::EVENT_BYTES * 3 / 4) / (answer_bytes / rows).max(1);
-    let by_edit = (EDIT_BYTES * 3 / 4) / (edit_bytes / rows).max(1);
-    let fit = by_event.min(by_edit).max(1);
-    state.next_per = u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK);
+    let fit = spent
+        .iter()
+        .map(|(used, budget)| (budget * 3 / 4) / (used / rows).max(1))
+        .min()
+        .unwrap_or(rows)
+        .max(1);
+    u32::try_from(fit).unwrap_or(CHUNK).min(CHUNK)
 }
 
 /// A chunk too large for the wire (`what`): asked again in halves, down
@@ -227,14 +325,42 @@ fn signal_and_drive(direction: &str) -> (&'static str, &'static str) {
 
 /// A row key the working document keeps (`r12`, `rA3`).
 pub(crate) fn row_key(number: &str) -> String {
-    let kept: String = number
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
+    // A row is keyed by its lowest number, however its numbers are
+    // spelled ("1, 2, 26, 72~90" and "1, 2, 26, 72 ~90" are one row): a row
+    // given again replaces itself instead of adding a second. Numbers that
+    // are not all digits (A3) key by the first, as printed.
+    let firsts: Vec<&str> = number
+        .split([',', ';'])
+        .filter_map(|token| token.split(['~', '-']).next())
+        .map(str::trim)
+        .filter(|first| !first.is_empty())
         .collect();
+    let lowest = firsts
+        .iter()
+        .map(|first| first.parse::<u64>().ok())
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|all| all.into_iter().min());
+    let kept: String = match lowest {
+        Some(lowest) => lowest.to_string(),
+        None => firsts
+            .first()
+            .copied()
+            .unwrap_or(number)
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect(),
+    };
     format!("r{kept}")
 }
 
-#[derive(Serialize)]
+/// A row as the next chunk names it: its name and its numbers, as printed
+/// (`SD_D3 (30)`); empty for none.
+pub fn row_words(row: Option<&Seen>) -> String {
+    row.map(|row| cut(format!("{} ({})", row.name, row.number)))
+        .unwrap_or_default()
+}
+
+#[derive(Clone, Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct EditFunction<'a> {
     label: &'a str,
@@ -252,7 +378,7 @@ struct EditFunction<'a> {
 /// A row as written. It carries no default: a row's default is what the
 /// pin table prints for it, which only the pins' defaults write
 /// ([`crate::modes`]); a row the table prints none for has none.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct EditPin<'a> {
     row: String,
@@ -265,7 +391,7 @@ struct EditPin<'a> {
     source: Span,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct Span {
     page: u32,
@@ -311,6 +437,15 @@ struct Edit<'a> {
     variants: Vec<Variant<'a>>,
     peripherals: Vec<Peripheral>,
     pins: Vec<EditPin<'a>>,
+}
+
+/// A function added to a row already in the working document: what does
+/// not fit one edit of a row with many functions.
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Patch<'a> {
+    row: String,
+    function: EditFunction<'a>,
 }
 
 /// A row as read, kept while its chunk is checked against the page.
@@ -414,16 +549,9 @@ fn wide_role(state: &State, peripherals: &[Peripheral]) -> Option<String> {
 /// Whether `word` is printed on the page as a word of its own (a cell of a
 /// table), whatever the case: `IN` is not found in `PIN`.
 pub fn printed(text: &str, word: &str) -> bool {
-    let word = word.trim();
-    !word.is_empty()
-        && text
-            .split_whitespace()
-            .map(|token| {
-                token.trim_matches(|c: char| {
-                    matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.')
-                })
-            })
-            .any(|token| token.eq_ignore_ascii_case(word))
+    // The words as every page check reads them ([`crate::modes::stated`]):
+    // a type "I/O" is the words I and O one after the other.
+    crate::modes::stated(text, word)
 }
 
 /// A type the table prints for no pin (a dash), which no map needs.
@@ -445,8 +573,8 @@ pub fn not_on_page(state: &State, text: &str) -> Option<String> {
     }
     (!missing.is_empty()).then(|| {
         format!(
-            "Not printed on page {} as given: {}. Give each name and type exactly as the pin table prints them.",
-            state.pages.pin_table,
+            "Not printed on {} as given: {}. Give each name and type exactly as the pin table prints them.",
+            state.pages.pin_pages_words(),
             missing.join(", ")
         )
     })
@@ -525,8 +653,10 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
             value: row.name.clone(),
             by: "model".into(),
             why: cut(format!(
-                "Read off page {} of {}; type {} as printed.",
-                state.pages.pin_table, state.pages.document, row.code
+                "Read off {} of {}; type {} as printed.",
+                state.pages.pin_pages_words(),
+                state.pages.document,
+                row.code
             )),
             verified: vec![verified("on-page", true, "")],
             confidence: Confidence::Medium,
@@ -576,8 +706,12 @@ pub fn direction_decisions(
                     value: direction.clone(),
                     by: by.into(),
                     why: cut(format!(
-                        "Pin {} ({}) is printed as type {} on page {} of {}.",
-                        row.number, row.name, row.code, state.pages.pin_table, state.pages.document
+                        "Pin {} ({}) is printed as type {} on {} of {}.",
+                        row.number,
+                        row.name,
+                        row.code,
+                        state.pages.pin_pages_words(),
+                        state.pages.document
                     )),
                     verified: checks.clone(),
                     confidence: match (by, ok) {
@@ -629,11 +763,70 @@ pub fn records(decisions: Vec<crate::Decision>) -> Vec<Request> {
         .collect()
 }
 
+/// A chunk's rows as `assist.pinout_edit` takes them.
+pub struct Edited {
+    /// The first edit's parameters.
+    pub params: String,
+    /// How many of a too-large row's functions the first edit carries
+    /// (all of them when the row fits).
+    pub kept: u32,
+    /// How many edits add the row's other functions after it.
+    pub more: u32,
+    pub seen: Vec<Seen>,
+}
+
 /// The rows of a chunk as `assist.pinout_edit` takes them, or why the
 /// answer is refused, in words the model reads.
-pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), String> {
+pub fn edit_params(state: &State, answer: &str) -> Result<Edited, String> {
     let chunk: Chunk = codec::read(answer.as_bytes(), limits::EVENT_BYTES)
         .map_err(|e| format!("The answer does not read as rows: {e}."))?;
+    let (params, kept, more, seen) = chunk_edit(state, &chunk, None)?;
+    Ok(Edited {
+        params,
+        kept,
+        more: u32::try_from(more.len()).unwrap_or(u32::MAX),
+        seen,
+    })
+}
+
+/// The next edit of a row too large for one, from its answer read again
+/// (`view`, the reply to `pin-reread`): the first edit with the functions
+/// that fit, then each that adds more. The row is split where it was when
+/// the answer came, so each edit carries the functions it did then.
+pub fn more_params(state: &State, view: &str, cut: bool) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Again {
+        #[serde(rename = "")]
+        chunk: Chunk,
+    }
+    if cut {
+        return Err("The rows' answer could not be read again whole.".into());
+    }
+    let again: Again = codec::read(view.as_bytes(), limits::EVENT_BYTES)
+        .map_err(|e| format!("The rows' answer does not read again as rows: {e}."))?;
+    let (first, _, more, _) = chunk_edit(state, &again.chunk, Some(state.pin_kept))?;
+    let Some(at) = state.pin_more_sent.checked_sub(1) else {
+        return Ok(first);
+    };
+    let functions = more
+        .get(usize::try_from(at).unwrap_or(usize::MAX))
+        .ok_or("The rows' answer read again has fewer functions than it had.")?;
+    // Keys in canonical order: functions, then handle.
+    Ok(format!(
+        "{{\"functions\":{functions},\"handle\":{}}}",
+        json(&state.pin_doc)
+    ))
+}
+
+/// A chunk's first edit, how many of a too-large row's functions it keeps,
+/// the edits (function lists) that add the rest, and the rows seen. With
+/// `kept`, the row is split there, as it was when the answer first came.
+fn chunk_edit(
+    state: &State,
+    chunk: &Chunk,
+    kept: Option<u32>,
+) -> Result<(String, u32, Vec<String>, Vec<Seen>), String> {
     let (from, to) = rows_span(state);
     if chunk.pins.is_empty() {
         return Err(format!("Give the rows {from} to {to} of the pin table."));
@@ -778,33 +971,164 @@ pub fn edit_params(state: &State, answer: &str) -> Result<(String, Vec<Seen>), S
     }
     let rows = pins.len();
     let first = state.chunk == 0;
-    let params = json(&Edit {
-        handle: (!first).then_some(state.pin_doc.as_str()),
-        new: first && state.pin_doc.is_empty(),
-        clear: first && !state.pin_doc.is_empty(),
-        format: 1,
-        device: Device {
-            name: &state.part,
-            reference: Reference {
-                title: &state.pages.document,
+    let terminal_count = if state.terminals > 0 {
+        state.terminals
+    } else {
+        u32::try_from(rows).unwrap_or(u32::MAX)
+    };
+    let edit_of = |pins: Vec<EditPin>, peripherals: &[Peripheral]| {
+        json(&Edit {
+            handle: (!first).then_some(state.pin_doc.as_str()),
+            new: first && state.pin_doc.is_empty(),
+            clear: first && !state.pin_doc.is_empty(),
+            format: 1,
+            device: Device {
+                name: &state.part,
+                reference: Reference {
+                    title: &state.pages.document,
+                },
             },
-        },
-        variants: vec![Variant {
-            name: &state.code,
-            // The package's count when the model gave one, else the rows'.
-            terminal_count: if state.terminals > 0 {
-                state.terminals
-            } else {
-                u32::try_from(rows).unwrap_or(u32::MAX)
-            },
-        }],
-        peripherals: chunk.peripherals,
-        pins,
-    });
-    Ok((params, seen))
+            variants: vec![Variant {
+                name: &state.code,
+                // The package's count when the model gave one, else the rows'.
+                terminal_count,
+            }],
+            peripherals: peripherals.to_vec(),
+            pins,
+        })
+    };
+    let mut params = edit_of(pins.clone(), &chunk.peripherals);
+    // One row whose edit passes what a request carries keeps the functions
+    // that fit; the rest follow in edits that add them to it, each sized by
+    // the wire. A row is never refused for its size.
+    let mut more = Vec::new();
+    let all = pins.first().map_or(0, |pin| pin.functions.len());
+    let split = match kept {
+        Some(kept) => usize::try_from(kept).unwrap_or(usize::MAX) < all,
+        None => params.len() > EDIT_BYTES && rows == 1,
+    };
+    let mut kept_now = all;
+    if split && let Some(first) = pins.first_mut() {
+        let rest = match kept {
+            Some(kept) => {
+                let rest = first
+                    .functions
+                    .split_off(usize::try_from(kept).unwrap_or(usize::MAX).min(all));
+                params = edit_of(vec![first.clone()], &chunk.peripherals);
+                rest
+            }
+            None => {
+                let mut rest = Vec::new();
+                while params.len() > EDIT_BYTES {
+                    let Some(function) = first.functions.pop() else {
+                        break;
+                    };
+                    rest.insert(0, function);
+                    params = edit_of(vec![first.clone()], &chunk.peripherals);
+                }
+                rest
+            }
+        };
+        kept_now = first.functions.len();
+        let row = first.row.clone();
+        let mut batch: Vec<Patch> = Vec::new();
+        for function in rest {
+            batch.push(Patch {
+                row: row.clone(),
+                function,
+            });
+            if json(&batch).len() > EDIT_BYTES && batch.len() > 1 {
+                let last = batch.pop();
+                more.push(json(&batch));
+                batch = last.into_iter().collect();
+            }
+        }
+        if !batch.is_empty() {
+            more.push(json(&batch));
+        }
+    }
+    Ok((
+        params,
+        u32::try_from(kept_now).unwrap_or(u32::MAX),
+        more,
+        seen,
+    ))
 }
 
 /// The request of an open pin step.
+/// The decision kind of the made part's drafts found already.
+pub const KIND_DRAFTS: &str = "part.drafts";
+/// The drafts card's values: drop them and start from the published
+/// revision, go on with them, or stop with them kept.
+pub const DRAFTS_DISCARD: &str = "discard";
+pub const DRAFTS_CONTINUE: &str = "continue";
+pub const DRAFTS_STOP: &str = "stop";
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Exact {
+    id: u64,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+struct Closure {
+    component: Exact,
+}
+
+/// The made part's working set to draft (`library.draft_closure`).
+fn closure(state: &State) -> Closure {
+    Closure {
+        component: Exact {
+            id: state.root_id,
+            revision: state.root_revision,
+        },
+    }
+}
+
+/// The made part has drafts already: an earlier run left them, or the
+/// person edited it. Going on would apply this run's pins over them, so
+/// the person chooses.
+pub fn drafts_decision(state: &State) -> crate::Decision {
+    let found = Evidence {
+        source: Source::Check,
+        reference: "library.draft_closure".into(),
+        page: 0,
+        location: format!("{} drafts", state.drafts_kept.len()),
+        quote: "drafts the part has already".into(),
+    };
+    let candidate = |value: &str, title: String| Candidate {
+        value: value.into(),
+        title: cut(title),
+        evidence: vec![found.clone()],
+    };
+    crate::Decision {
+        id: "part/drafts".into(),
+        kind: KIND_DRAFTS.into(),
+        question: cut(format!(
+            "{} has unpublished drafts: an earlier run left them, or you edited it. What should this run do with them?",
+            state.part
+        )),
+        candidates: vec![
+            candidate(
+                DRAFTS_DISCARD,
+                format!(
+                    "Discard them and start from revision {}",
+                    state.root_revision
+                ),
+            ),
+            candidate(
+                DRAFTS_CONTINUE,
+                "Continue on them; this run applies its pins and rules over them".into(),
+            ),
+            candidate(DRAFTS_STOP, "Stop; the drafts stay as they are".into()),
+        ],
+        answer: None,
+        status: Status::Person,
+    }
+}
+
 pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
     let call = |entry: &str, params: String, want: &[&str]| Request::Call {
         id,
@@ -818,7 +1142,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             "assist.document_text",
             crate::text_map(&[
                 ("document", state.pages.document.clone()),
-                ("pages", state.pages.pin_table.to_string()),
+                ("pages", state.pages.pin_pages()),
             ]),
             &[],
         ),
@@ -846,6 +1170,14 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 id,
                 prompt: "pin-table".into(),
                 values: crate::text_map(&[
+                    (
+                        "after",
+                        if state.after_row.is_empty() {
+                            String::new()
+                        } else {
+                            format!(", the rows that follow the row {}", state.after_row)
+                        },
+                    ),
                     ("attempt", state.attempt.to_string()),
                     ("from", from.to_string()),
                     ("note", state.note.clone()),
@@ -934,27 +1266,80 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: ROLE_MAP.into(),
             want: vec!["/kinds".into()],
         },
-        "pin-draft" => {
+        // The made part drafted, and the drafts it had already (an earlier
+        // run left them, or the person's edits), kept as they are.
+        "pin-draft" => call(
+            "library.draft_closure",
+            json(&closure(state)),
+            &["/outcome/ids", "/outcome/kept"],
+        ),
+        "drafts-ask" => Request::Decide {
+            id,
+            decision: state.asking.clone()?,
+            recommended: DRAFTS_DISCARD.into(),
+        },
+        // The person chose to start again: the drafts are dropped and the
+        // part drafted from its published revision, as one undo step. Or
+        // they stopped: only the drafts this run added are dropped, so
+        // theirs stay exactly as they were.
+        "drafts-discard" | "drafts-undo" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Exact {
+            struct Discard {
                 id: u64,
-                revision: u64,
             }
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
-            struct Closure {
-                component: Exact,
+            #[serde(untagged)]
+            enum Params {
+                Discard(Discard),
+                Closure(Closure),
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Command {
+                command: &'static str,
+                params: Params,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Operation {
+                editor: &'static str,
+                operation: Command,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct ApplyAll {
+                expected_revision: u64,
+                operations: Vec<Operation>,
+            }
+            let library = |command, params| Operation {
+                editor: "Library",
+                operation: Command { command, params },
+            };
+            let undo = what == "drafts-undo";
+            let dropped = if undo {
+                &state.drafts_created
+            } else {
+                &state.drafts_kept
+            };
+            let mut operations: Vec<Operation> = dropped
+                .iter()
+                .map(|&id| library("library.discard_draft", Params::Discard(Discard { id })))
+                .collect();
+            if !undo {
+                operations.push(library(
+                    "library.draft_closure",
+                    Params::Closure(closure(state)),
+                ));
             }
             call(
-                "library.draft_closure",
-                json(&Closure {
-                    component: Exact {
-                        id: state.root_id,
-                        revision: state.root_revision,
-                    },
+                "project.apply_all",
+                json(&ApplyAll {
+                    expected_revision: state.revision,
+                    operations,
                 }),
-                &["/outcome/ids"],
+                &["/outcomes/*/ids"],
             )
         }
         "pin-preview" => call(
@@ -974,7 +1359,22 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: state.pin_text.clone(),
             want: vec!["/text".into()],
         },
-        "pin-edit" => call("assist.pinout_edit", state.pin_edit.clone(), &["/handle"]),
+        "pin-edit" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED, "/renamed"],
+        ),
+        // The answer of a row too large for one edit, read again whole.
+        "pin-reread" => Request::Data {
+            id,
+            file: state.pin_answer.clone(),
+            want: vec![String::new()],
+        },
+        "pin-more" => call(
+            "assist.pinout_edit",
+            state.pin_edit.clone(),
+            &["/handle", NUMBERED, "/renamed"],
+        ),
         "pin-count" => {
             #[derive(Serialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -1006,7 +1406,81 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                     },
                     variant: &state.code,
                 }),
-                &["/ok", "/terminals", "/words"],
+                &["/duplicated", "/missing", "/ok", "/terminals", "/words"],
+            )
+        }
+        // The made package's terminal count: an empty pinout compared with
+        // it reports how many terminals it has.
+        "pin-terminals" => {
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Exact {
+                id: u64,
+                revision: u64,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Package {
+                revision: Exact,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Reference<'a> {
+                title: &'a str,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Device<'a> {
+                name: &'a str,
+                reference: Reference<'a>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Variant<'a> {
+                name: &'a str,
+                terminal_count: u32,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Document<'a> {
+                format: u32,
+                device: Device<'a>,
+                variants: Vec<Variant<'a>>,
+                pins: Vec<u32>,
+            }
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct Compare<'a> {
+                document: Document<'a>,
+                package: Package,
+                variant: &'a str,
+            }
+            call(
+                "library.compare_pins",
+                json(&Compare {
+                    document: Document {
+                        format: 1,
+                        device: Device {
+                            name: &state.part,
+                            reference: Reference {
+                                title: &state.pages.document,
+                            },
+                        },
+                        variants: vec![Variant {
+                            name: &state.code,
+                            terminal_count: 0,
+                        }],
+                        pins: Vec::new(),
+                    },
+                    package: Package {
+                        revision: Exact {
+                            id: state.package_id,
+                            revision: state.package_revision,
+                        },
+                    },
+                    variant: &state.code,
+                }),
+                &["/terminals"],
             )
         }
         _ => return None,
@@ -1029,7 +1503,28 @@ pub fn start(state: &mut State) -> Vec<Request> {
     state.attempt = 1;
     state.note.clear();
     state.chunk = 0;
-    ask(state, "pin-read", Phase::PinText)
+    state.numbered = 0;
+    state.after_row.clear();
+    state.after_next.clear();
+    state.conflicts.clear();
+    state.chunk_attempt = 1;
+    state.table_asks = 0;
+    state.gave_up.clear();
+    // The pins are held to the made package's own count; the one read off
+    // the pages (none for a module, or a wrong one) is kept to say so.
+    state.count_said = state.terminals;
+    ask(state, "pin-terminals", Phase::PinText)
+}
+
+/// The pages' count, when it is not the made package's: a finding the pin
+/// check settles against the package.
+pub fn count_finding(state: &State) -> Option<String> {
+    (state.count_said > 0 && state.count_said != state.terminals).then(|| {
+        format!(
+            "The pages' count of {} terminals is not the made package's {}; the pins are held to the package's.",
+            state.count_said, state.terminals
+        )
+    })
 }
 
 /// The rows the model gave did not hold: ask again with the reason while
@@ -1037,21 +1532,109 @@ pub fn start(state: &mut State) -> Vec<Request> {
 /// made and the pins unread.
 pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     state.note = why.clone();
-    if state.attempt < state.attempts_pins {
+    // The chunk is asked again on its own; the rows already written stay.
+    if state.chunk_attempt < state.attempts_pins && state.table_asks < table_bound(state) {
+        state.chunk_attempt += 1;
+        return ask(state, "pins", Phase::Pins);
+    }
+    // The chunk's attempts, or the table's, are spent: what is written
+    // stays, and the count names what is still missing for the person.
+    let (from, _) = rows_span(state);
+    state.gave_up = cut(format!("rows from {from} could not be read: {why}"));
+    ask(state, "pin-count", Phase::PinCount)
+}
+
+/// Terminal designations as runs: `102-144, 150` when they are numbers,
+/// else as given, comma-separated.
+pub fn runs(designations: &[String]) -> String {
+    let numbers: Option<Vec<u32>> = designations.iter().map(|d| d.trim().parse().ok()).collect();
+    let Some(mut numbers) = numbers else {
+        return designations.join(", ");
+    };
+    numbers.sort_unstable();
+    numbers.dedup();
+    let mut out: Vec<String> = Vec::new();
+    let mut at = 0;
+    while at < numbers.len() {
+        let first = numbers[at];
+        let mut last = first;
+        while at + 1 < numbers.len() && numbers[at + 1] == last + 1 {
+            at += 1;
+            last = numbers[at];
+        }
+        out.push(if last > first {
+            format!("{first}-{last}")
+        } else {
+            first.to_string()
+        });
+        at += 1;
+    }
+    out.join(", ")
+}
+
+/// A pin-table answer, counted toward the table's bound: the first
+/// sample's text, unless it is empty.
+pub fn counted_answer<'a>(state: &mut State, answers: &'a [String]) -> Option<&'a String> {
+    state.table_asks = state.table_asks.saturating_add(1);
+    answers.first().filter(|text| !text.is_empty())
+}
+
+/// The most pin-table answers one table may take, its retries and its
+/// rereads together: a table never retries without end, chunk by chunk.
+pub fn table_bound(state: &State) -> u32 {
+    16 + state.terminals / 2
+}
+
+/// The whole table did not hold (its count, or the preview): it is read
+/// again from its first row while the attempts and the table's bound
+/// allow; else the rows written stay and the person is told what is open.
+pub fn recount(state: &mut State, why: String) -> Vec<Request> {
+    state.note = why.clone();
+    if state.gave_up.is_empty()
+        && state.attempt < state.attempts_pins
+        && state.table_asks < table_bound(state)
+    {
         state.attempt += 1;
         state.chunk = 0;
+        state.chunk_attempt = 1;
+        state.numbered = 0;
+        state.after_row.clear();
+        state.after_next.clear();
+        state.conflicts.clear();
         // The rows are read again from the first: what was in doubt too.
         state.doubt.clear();
         state.split.clear();
         state.said.clear();
-        ask(state, "pins", Phase::Pins)
-    } else {
-        let mut requests = vec![Request::Record {
-            decisions: vec![pins_decision(state, false, &why)],
-        }];
-        requests.extend(finish(state, "unread", &why));
-        requests
+        return ask(state, "pins", Phase::Pins);
     }
+    // What is open (the count's missing terminals) leads, then why the
+    // reading stopped.
+    let why = match (state.gave_up.is_empty(), why.split_once(". ")) {
+        (true, _) => why,
+        (false, Some((open, rest))) if open.starts_with("Terminals with no row yet") => {
+            format!("{open}. The {}. {rest}", state.gave_up)
+        }
+        (false, _) => format!("The {}. {why}", state.gave_up),
+    };
+    let mut requests = vec![Request::Record {
+        decisions: vec![pins_decision(state, false, &why)],
+    }];
+    let pins = if state.pin_doc.is_empty() {
+        "unread"
+    } else {
+        "partial"
+    };
+    requests.extend(finish(state, pins, &why));
+    requests
+}
+
+/// An answer of no rows for a chunk after the first: the pin table has no
+/// more rows (one row may stand on many pads, so a table can end before
+/// its count of terminals).
+pub fn past_the_end(state: &State, answer: &str) -> bool {
+    state.chunk > 0
+        && codec::read::<Chunk>(answer.as_bytes(), limits::EVENT_BYTES)
+            .is_ok_and(|chunk| chunk.pins.is_empty())
 }
 
 /// A chunk was written: the next chunk, filled as the last one measured,
@@ -1060,7 +1643,16 @@ pub fn written(state: &mut State) -> Vec<Request> {
     let (_, to) = rows_span(state);
     state.chunk = to;
     state.rows_per = state.next_per;
-    if state.chunk < state.terminals {
+    // The next chunk starts its own attempts, with no reason from the last.
+    state.chunk_attempt = 1;
+    state.note.clear();
+    state.after_row = core::mem::take(&mut state.after_next);
+    // The table has ended once its rows number every terminal (a row on
+    // many pads leaves fewer rows than terminals), or at the last row the
+    // count allows. A chunk with fewer rows than asked does not end it: the
+    // model leaves out pins an earlier row already numbers.
+    let counted = state.terminals > 0 && state.numbered >= state.terminals;
+    if state.chunk < state.terminals && !counted {
         ask(state, "pins", Phase::Pins)
     } else {
         ask(state, "pin-count", Phase::PinCount)
@@ -1095,17 +1687,24 @@ pub fn pins_decision(state: &State, ok: bool, note: &str) -> crate::Decision {
             value: state.pin_doc.clone(),
             by: "model".into(),
             why: format!(
-                "Read off page {} of {}.",
-                state.pages.pin_table, state.pages.document
+                "Read off {} of {}.",
+                state.pages.pin_pages_words(),
+                state.pages.document
             ),
-            verified: if ok {
-                vec![
-                    verified("pin-count", true, ""),
-                    verified("role-capacity", true, ""),
-                    verified("pin-preview", true, ""),
-                ]
-            } else {
-                vec![verified("pin-count", false, &cut(note.to_string()))]
+            verified: {
+                let mut checks = if ok {
+                    vec![
+                        verified("pin-count", true, ""),
+                        verified("role-capacity", true, ""),
+                        verified("pin-preview", true, ""),
+                    ]
+                } else {
+                    vec![verified("pin-count", false, &cut(note.to_string()))]
+                };
+                if let Some(finding) = count_finding(state) {
+                    checks.push(verified("package-count", ok, &finding));
+                }
+                checks
             },
             confidence: if ok {
                 Confidence::Medium
@@ -1155,6 +1754,13 @@ pub fn finish(state: &mut State, pins: &str, why: &str) -> Vec<Request> {
             format!(
                 "Its {} pins are read and numbered as the package; they are not applied: {why}",
                 state.terminals
+            ),
+        )
+    } else if pins == "partial" {
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "Its pins are read in part, the rows read kept in the pinout for the person to finish: {why}"
             ),
         )
     } else {
@@ -1430,9 +2036,9 @@ fn check_data(state: &State) -> String {
     json(&Check {
         title: cut(format!("Pins of {} to check", state.part)),
         summary: cut(format!(
-            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as page {} gives it, then apply the pins to the made part.",
+            "The table's type does not settle {} of the pins, and the model's samples disagree on them. Set each direction as {} gives it, then apply the pins to the made part.",
             state.split.len(),
-            state.pages.pin_table
+            state.pages.pin_pages_words()
         )),
         package: format!("draft:{}", state.component_draft),
         rows,
@@ -1466,7 +2072,7 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         state.said.clear();
         return finish(state, "read", "the person left them unapplied.");
     }
-    let answer: Answered = codec::read(values.as_bytes(), limits::EVENT_BYTES).unwrap_or_default();
+    let answer: Answered = decode!(state, values, "the person's answer");
     let mut split = core::mem::take(&mut state.split);
     state.said.clear();
     for cell in answer.cells.iter().filter(|c| c.column == "direction") {
@@ -1503,8 +2109,9 @@ pub fn answered(state: &mut State, action: &str, values: &str) -> Vec<Request> {
         ) {
             if let Some(answer) = made.answer.as_mut() {
                 answer.why = cut(format!(
-                    "Set by the person from page {} of {}.",
-                    state.pages.pin_table, state.pages.document
+                    "Set by the person from {} of {}.",
+                    state.pages.pin_pages_words(),
+                    state.pages.document
                 ));
             }
             decisions.push(made);
@@ -1644,11 +2251,15 @@ pub fn cited(state: &mut State) -> Vec<Request> {
         }
     }
     let mut requests = records(decisions);
-    // Each pin's functions, which its default is chosen among (P3).
-    crate::modes::keep(state);
-    crate::devmodes::keep(state);
     state.chunk_rows.clear();
-    requests.extend(ask(state, "pin-edit", Phase::PinEdit));
+    // A row too large for one edit: its edits are made from its answer,
+    // read again, one at a time.
+    let next = if state.pin_more > 0 {
+        "pin-reread"
+    } else {
+        "pin-edit"
+    };
+    requests.extend(ask(state, next, Phase::PinEdit));
     requests
 }
 
@@ -1690,4 +2301,89 @@ fn split_function(state: &State, row: &Row) -> Option<String> {
         }
     }
     None
+}
+
+/// A row of the made part's working pinout, as `assist.pinout_rows` gives
+/// it: what a later stage needs of the pins in the chunk of rows it is on,
+/// read when it needs them, so the state holds only that chunk.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(crate = "sparksmith_generator_sdk::step::serde")]
+pub struct Pin {
+    /// Its place in the pin table, 1-based.
+    pub at: u32,
+    /// Its row key (`r12`).
+    pub row: String,
+    pub name: String,
+    /// Its function labels, in order.
+    #[serde(default)]
+    pub functions: Vec<String>,
+    /// Its default function, when it has one.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+impl Pin {
+    /// The function it takes with nothing selected: its default, or its
+    /// only function.
+    pub fn implicit(&self) -> Option<&str> {
+        self.default.as_deref().or(match self.functions.as_slice() {
+            [only] => Some(only.as_str()),
+            _ => None,
+        })
+    }
+}
+
+/// `assist.pinout_rows` for rows `from` to `to` of the working pinout.
+pub fn rows_call(state: &State, id: u32, from: u32, to: u32) -> Request {
+    #[derive(Serialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Rows<'a> {
+        handle: &'a str,
+        from: u32,
+        count: u32,
+    }
+    Request::Call {
+        id,
+        entry: "assist.pinout_rows".into(),
+        params: crate::json(&Rows {
+            handle: &state.pin_doc,
+            from,
+            count: to.saturating_sub(from) + 1,
+        }),
+        want: vec!["/rows".into()],
+        dry_run: false,
+    }
+}
+
+/// The rows `assist.pinout_rows` answered with.
+pub fn rows_read(view: &str) -> Result<Vec<Pin>, String> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Rows {
+        #[serde(rename = "/rows", default)]
+        rows: Vec<Pin>,
+    }
+    crate::decoded::<Rows>(view, "the pinout's rows").map(|read| read.rows)
+}
+
+/// The rows `from` to `to` (1-based, inclusive) of a table of `terminals`
+/// rows, chunks of `per`: the chunk starting at `from`.
+pub fn span_of(from: u32, per: u32, terminals: u32) -> (u32, u32) {
+    let from = from.max(1);
+    let to = from
+        .saturating_add(per.clamp(1, CHUNK))
+        .saturating_sub(1)
+        .min(terminals.max(from));
+    (from, to)
+}
+
+/// The most bytes the pins of one chunk may take in the state, beside
+/// the rest of it: a quarter of the step's bound.
+pub const PINS_BYTES: usize = limits::STATE_BYTES / 4;
+
+/// How many rows a chunk may span when its pins, as read, take more than
+/// [`PINS_BYTES`] (with a quarter to spare); None when they fit.
+pub fn pins_fit(pins: &[Pin]) -> Option<u32> {
+    let bytes = json(&pins).len();
+    (bytes > PINS_BYTES && pins.len() > 1).then(|| fit(pins.len(), &[(bytes, PINS_BYTES)]))
 }

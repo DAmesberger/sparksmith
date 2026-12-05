@@ -658,9 +658,13 @@ fn sync_charges_downloaded_and_cached_shards() -> TestResult {
     let size = registry.shard_bytes.len() as u64;
     let cache = tempfile::tempdir()?;
     let client = plain(&serve(registry)?, Some(cache.path()))?;
-    assert!(matches!(client.fetch_sync(size - 1), Err(m) if m.contains("registry catalog budget")));
+    assert!(
+        matches!(client.fetch_sync(size - 1).map_err(String::from), Err(m) if m.contains("registry catalog budget"))
+    );
     assert!(client.fetch_sync(size).is_ok());
-    assert!(matches!(client.fetch_sync(size - 1), Err(m) if m.contains("registry catalog budget")));
+    assert!(
+        matches!(client.fetch_sync(size - 1).map_err(String::from), Err(m) if m.contains("registry catalog budget"))
+    );
     Ok(())
 }
 

@@ -255,6 +255,8 @@ pub struct Assistant {
     /// A run's `project.new` waiting on the person's answer to the
     /// unsaved-changes question, answered once that ends.
     pub new_held: Option<crate::assistant::worker::ToolRequest>,
+    /// The library browser's generation the session's sources mirror.
+    pub mirrored: Option<u64>,
     /// A question card the turn waits on.
     pub asking: Option<Asking>,
     /// The session the chat's calls run in, over the window's engine; it
@@ -304,6 +306,7 @@ impl Default for Assistant {
             turn: None,
             held: None,
             new_held: None,
+            mirrored: None,
             asking: None,
             session: Session::lending(),
             model: None,
@@ -477,6 +480,13 @@ impl Assistant {
         self.mention_menu(ui);
         self.composer(ui, now, &mut actions);
         actions
+    }
+
+    /// Whether the chat's own scroll (a reveal, a step brought into view)
+    /// is still on its way to its target.
+    #[cfg(test)]
+    pub(crate) fn scrolling(&self) -> bool {
+        self.steer.is_some()
     }
 
     /// After the transcript's frame: whether it follows its end, from how

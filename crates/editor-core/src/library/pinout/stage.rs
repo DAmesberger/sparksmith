@@ -1055,6 +1055,41 @@ pub fn stage(
                     });
                     continue;
                 }
+                // A symbol with pins for terminals the import removed (a row
+                // on many pads keeps one terminal of the several a generator
+                // drew; the others are gone): it is drawn again from the
+                // component's terminals, one pin each. A symbol that only
+                // lacks a pin for an added terminal keeps its drawing.
+                let present: BTreeSet<TerminalId> =
+                    component.terminals.iter().map(|t| t.id).collect();
+                let pinned: BTreeSet<TerminalId> = symbol
+                    .units
+                    .iter()
+                    .flat_map(|u| u.pins.iter().map(|p| p.terminal))
+                    .collect();
+                if !component.terminals.is_empty() && !pinned.is_subset(&present) {
+                    out.changes.push(change(
+                        ChangeKind::Changed,
+                        "symbol",
+                        None,
+                        None,
+                        format!(
+                            "Symbol ‘{}’ drawn again: a pin for each of the {} terminals",
+                            symbol_draft.meta.name,
+                            component.terminals.len()
+                        ),
+                    ));
+                    symbols.push(StagedDraft {
+                        id: representation.id,
+                        create: false,
+                        meta: symbol_draft.meta.clone(),
+                        definition: Definition::Symbol(block_symbol(
+                            symbol.component,
+                            &component.terminals,
+                        )?),
+                    });
+                    continue;
+                }
                 let mut symbol = symbol.clone();
                 let name = |terminal: TerminalId| {
                     component
@@ -1074,6 +1109,9 @@ pub fn stage(
             }
             let numbered =
                 number_empty_package(drafts, &component, document, accept, &matched, &mut out)?;
+            let rebound = rebind(
+                library, drafts, &component, document, accept, &matched, &mut out,
+            );
             out.drafts.push(StagedDraft {
                 id: *id,
                 create: false,
@@ -1082,6 +1120,7 @@ pub fn stage(
             });
             out.drafts.extend(symbols);
             out.drafts.extend(numbered);
+            out.drafts.extend(rebound);
         }
         PinoutTarget::New { name, row } => {
             if !text_ok(name, MAX_LABEL) {
@@ -1302,6 +1341,145 @@ fn number_empty_package(
     }
     out.changes.extend(added);
     Ok(staged)
+}
+
+/// The component's binding drafts that already map pads, mapped again from
+/// the rows: each pad to the terminal of the row that numbers it, so a row
+/// on many pads (GND on 32) is one terminal every one of those pads maps
+/// to. The variant is the document's that numbers the most of the
+/// package's pads; a pad no row numbers keeps its terminal while the
+/// component still has it, else it is left unmapped (a finding). A binding
+/// that maps nothing yet is [`number_empty_package`]'s.
+fn rebind(
+    library: &Library,
+    drafts: &Drafts,
+    component: &ComponentDefinition,
+    document: &PinoutDocument,
+    accept: &PinoutAccept,
+    matched: &Matches,
+    out: &mut StagedImport,
+) -> Vec<StagedDraft> {
+    let present: BTreeSet<TerminalId> = component.terminals.iter().map(|t| t.id).collect();
+    // Each row's terminal: kept by the match, kept whole for a row that
+    // repeats another's terminal, or added now.
+    let terminal_of = |row: &str| {
+        matched
+            .matched
+            .get(row)
+            .copied()
+            .or_else(|| matched.split.get(row).map(|(_, t)| *t))
+            .or_else(|| {
+                out.changes
+                    .iter()
+                    .find(|c| c.object == "terminal" && c.row.as_deref() == Some(row))
+                    .and_then(|c| c.terminal)
+            })
+            .filter(|t| present.contains(t))
+    };
+    let mut staged = Vec::new();
+    let mut remapped = Vec::new();
+    for implementation in &component.implementations {
+        let Some(binding_draft) = drafts.get(implementation.id) else {
+            continue;
+        };
+        let Definition::Binding(binding) = &binding_draft.definition else {
+            continue;
+        };
+        if binding.mappings.is_empty() {
+            continue;
+        }
+        let package = match drafts.get(binding.package.id).map(|d| &d.definition) {
+            Some(Definition::Package(p)) => Some(p),
+            _ => library.package(binding.package).map(|p| &p.definition),
+        };
+        let Some(package) = package else {
+            continue;
+        };
+        let pads: BTreeSet<&str> = package
+            .terminals
+            .iter()
+            .map(|t| t.designation.trim())
+            .collect();
+        // Designation → terminal in each variant, keeping the one that
+        // numbers the most of this package's pads.
+        let mut best: BTreeMap<String, TerminalId> = BTreeMap::new();
+        for variant in &document.variants {
+            let mut numbered: BTreeMap<String, TerminalId> = BTreeMap::new();
+            for pin in &document.pins {
+                let (Some(numbers), Some(terminal)) =
+                    (pin.number.get(&variant.name), terminal_of(&pin.row))
+                else {
+                    continue;
+                };
+                if !accepted(accept, &pin.row) && !matched.matched.contains_key(&pin.row) {
+                    continue;
+                }
+                for number in numbers.iter() {
+                    numbered.entry(number.trim().to_owned()).or_insert(terminal);
+                }
+            }
+            let hits = |m: &BTreeMap<String, TerminalId>| {
+                m.keys().filter(|d| pads.contains(d.as_str())).count()
+            };
+            if hits(&numbered) > hits(&best) {
+                best = numbered;
+            }
+        }
+        if best.is_empty() {
+            continue;
+        }
+        let mut mappings = Vec::with_capacity(package.terminals.len());
+        for pad in &package.terminals {
+            let terminal = best.get(pad.designation.trim()).copied().or_else(|| {
+                binding
+                    .mappings
+                    .iter()
+                    .find(|m| m.package_terminal == pad.id)
+                    .map(|m| m.terminal)
+                    .filter(|t| present.contains(t))
+            });
+            if let Some(terminal) = terminal {
+                mappings.push(TerminalMap {
+                    package_terminal: pad.id,
+                    terminal,
+                });
+            }
+        }
+        let pairs = |list: &[TerminalMap]| {
+            list.iter()
+                .map(|m| (m.package_terminal, m.terminal))
+                .collect::<BTreeSet<_>>()
+        };
+        if pairs(&mappings) == pairs(&binding.mappings) {
+            continue;
+        }
+        remapped.push(change(
+            ChangeKind::Changed,
+            "binding",
+            None,
+            None,
+            format!(
+                "Binding ‘{}’ mapped again: {} pads onto {} terminals",
+                binding_draft.meta.name,
+                mappings.len(),
+                mappings
+                    .iter()
+                    .map(|m| m.terminal)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            ),
+        ));
+        let mut binding = binding.clone();
+        binding.mappings = mappings;
+        staged.push(StagedDraft {
+            id: binding_draft.id,
+            create: false,
+            meta: binding_draft.meta.clone(),
+            definition: Definition::Binding(binding),
+        });
+    }
+    out.changes.extend(remapped);
+    staged
 }
 
 /// A pinout names no package row: a row is a generator's values now

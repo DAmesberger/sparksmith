@@ -19,7 +19,7 @@
   "related": [
     "guide/libraries",
     "panel/libraries",
-    "workflow/datasheet-to-component"
+    "workflow/part-design"
   ]
 }
 ---

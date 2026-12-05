@@ -15,7 +15,7 @@ use std::path::PathBuf;
 /// The shipped datasheet workflow, as the host lists it.
 fn shipped() -> Fallible<Loaded> {
     let folder = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../library/assist/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     Ok(load::load_folder(&folder, Source::Shipped)?)
 }
 
@@ -830,10 +830,38 @@ fn the_host_lists_its_workflows_through_assist_workflows() -> Fallible {
         ),
     );
     assert_eq!(listed["ok"], true, "{listed}");
+    // A datasheet request finds part design first; the retired datasheet
+    // workflow is not among them.
     let first = &listed["result"]["workflows"][0];
-    assert_eq!(first["id"], "datasheet-to-component");
+    assert_eq!(first["id"], "part-design");
     assert_eq!(first["source"], "shipped");
     assert!(first.get("why_not").is_none(), "{first}");
+    // Each input with its help: part design's part name is the maker and
+    // the complete part number, so a model fills it with both.
+    let part = listed["result"]["workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| w["id"] == "part-design")
+        .and_then(|w| w["inputs"].as_array())
+        .into_iter()
+        .flatten()
+        .find(|i| i["name"] == "part")
+        .cloned()
+        .ok_or("part design's part input")?;
+    assert!(
+        part["help"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("The manufacturer and the complete part number")),
+        "{part}"
+    );
+    let ids: Vec<&str> = listed["result"]["workflows"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["id"].as_str())
+        .collect();
+    assert!(!ids.contains(&"datasheet-to-component"), "{ids:?}");
     Ok(())
 }
 

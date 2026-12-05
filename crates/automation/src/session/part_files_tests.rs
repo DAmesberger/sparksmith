@@ -283,8 +283,8 @@ fn a_board_using_the_part_file_saves_reopens_and_builds_the_same() -> TestResult
 }
 
 /// Switches the example's package to the built-in part file at the
-/// reference replay's values (`wroom3.replay.jsonl`, step 06b), as the
-/// replay does: `SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-automation
+/// reference replay's values (`wroom3.replay.jsonl`, step 06b):
+/// `SPARKSMITH_WRITE_EXAMPLE=1 cargo test -p sparksmith-automation
 /// write_the_example_part_file -- --ignored`.
 #[test]
 #[ignore = "writes examples/esp32-s31-wroom-3"]

@@ -1,5 +1,5 @@
 //! Step 2 of the flow, the pin modes (`docs/design/decision-engine.md`
-//! §7.1): which function each pin takes when nothing is selected, its
+//! Â§7.1): which function each pin takes when nothing is selected, its
 //! default. It runs after the pins are applied to the made part's draft
 //! ([`crate::next`]); with pins that were not applied it is not reached,
 //! and says so.
@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use sparksmith_generator_sdk::abi::codec;
 use sparksmith_generator_sdk::step::serde::{Deserialize, Serialize};
 use sparksmith_generator_sdk::step::wire::{
-    Answer, Candidate, Confidence, Evidence, Source, Status, Usage,
+    Answer, Candidate, Confidence, Evidence, Source, Status, Usage, limits,
 };
 
 /// The decision kind of one pin's default, as the manifest declares it.
@@ -46,7 +46,7 @@ pub const PROMPT: &str = "pin-defaults";
 /// The layout of the item that asks the person for the defaults left open
 /// (`data/items/defaults.json`).
 pub const LAYOUT: &str = "defaults";
-/// The item's answering part, once per pin (`default/0`, `default/1`, …).
+/// The item's answering part, once per pin (`default/0`, `default/1`, â¦).
 const CHOICE: &str = "default";
 /// The option for no default: a state at reset.
 const NO_DEFAULT: &str = "";
@@ -73,10 +73,34 @@ pub struct Work {
     /// The reset map's phrases, once read.
     #[serde(default)]
     pub reset: Vec<String>,
-    /// The pin table page's text, once read.
+    /// The pins of the chunk of pin-table rows in hand, as the working
+    /// pinout gives them (`assist.pinout_rows`): what a default is chosen
+    /// among.
     #[serde(default)]
-    pub page: String,
-    /// The defaults in hand, as read and judged.
+    pub pins: Vec<crate::pins::Pin>,
+    /// The chunk in hand (its first row and how many it spans) and how
+    /// many rows the next may span, measured on this one.
+    #[serde(default)]
+    pub from: u32,
+    #[serde(default)]
+    pub per: u32,
+    #[serde(default)]
+    pub next_per: u32,
+    /// Over the chunks so far: defaults set, pins with none (a state at
+    /// reset), pins the person left, and chunks not written with the last
+    /// one's why.
+    #[serde(default)]
+    pub set: u32,
+    #[serde(default)]
+    pub none: u32,
+    #[serde(default)]
+    pub left_n: u32,
+    #[serde(default)]
+    pub open_n: u32,
+    #[serde(default)]
+    pub why: String,
+    /// The defaults in hand: as the model read them (judged once the page
+    /// is read), then as judged.
     #[serde(default)]
     pub rows: Vec<Stated>,
     /// The rows whose default this step changed in the working document,
@@ -96,10 +120,6 @@ pub struct Work {
     /// not the model's to answer.
     #[serde(default)]
     pub by_person: bool,
-    /// Each pin's function labels as the pins were written, by number:
-    /// what the person chooses a default among.
-    #[serde(default)]
-    pub functions: BTreeMap<String, Vec<String>>,
     /// Rows the person left without a choice: open at the end.
     #[serde(default)]
     pub left: Vec<Stated>,
@@ -133,10 +153,19 @@ pub struct Stated {
     /// default): the correction shows as a changed value.
     #[serde(default)]
     pub read: String,
+    /// The page of the pin table that prints `printed` (the table may run
+    /// over several); 0 when not found, cited as the table's first page.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub page: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One pin as the model reads it.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(crate = "sparksmith_generator_sdk::step::serde")]
 struct Read {
     number: String,
@@ -173,7 +202,21 @@ pub fn start(state: &mut State) -> Vec<Request> {
         requests.extend(crate::next(state, Some(Stage::Modes)));
         return requests;
     }
+    let work = &mut state.modes;
+    work.from = 1;
+    work.per = crate::pins::CHUNK;
+    work.next_per = work.per;
+    work.set = 0;
+    work.none = 0;
+    work.left_n = 0;
+    work.open_n = 0;
+    work.why.clear();
     ask(state, "mode-map", Phase::Modes)
+}
+
+/// The rows of the chunk in hand, 1-based and inclusive.
+fn span(state: &State) -> (u32, u32) {
+    crate::pins::span_of(state.modes.from, state.modes.per, state.terminals)
 }
 
 /// `pin/defaults`, open and unanswered: the step was not reached.
@@ -211,6 +254,10 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
             file: RESET_MAP.into(),
             want: vec!["/reset".into()],
         },
+        "mode-pins" => {
+            let (from, to) = span(state);
+            crate::pins::rows_call(state, id, from, to)
+        }
         "mode-page" => Request::Data {
             id,
             file: state.pin_text.clone(),
@@ -225,6 +272,8 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
                 ("package", state.code.clone()),
                 ("part", state.part.clone()),
                 ("terminals", state.terminals.to_string()),
+                ("from", span(state).0.to_string()),
+                ("to", span(state).1.to_string()),
             ]),
             context: vec![state.pin_text.clone()],
             schema: PROMPT.into(),
@@ -327,13 +376,7 @@ pub fn request(state: &State, what: &str, id: u32) -> Option<Request> {
 
 /// A call or a data read answered: `view` is its reply as the `want`
 /// paths select it, `refusal` the host's or engine's words when refused.
-pub fn replied(
-    state: &mut State,
-    what: &str,
-    view: &str,
-    refusal: Option<String>,
-    limit: usize,
-) -> Vec<Request> {
+pub fn replied(state: &mut State, what: &str, view: &str, refusal: Option<String>) -> Vec<Request> {
     match (what, refusal) {
         ("mode-map", refusal) => {
             #[derive(Default, Deserialize)]
@@ -343,12 +386,27 @@ pub fn replied(
                 reset: Vec<String>,
             }
             let map: Map = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Map::default(),
             };
             state.modes.reset = map.reset;
-            ask(state, "mode-page", Phase::Modes)
+            ask(state, "mode-pins", Phase::Modes)
         }
+        ("mode-pins", None) => {
+            let pins = match crate::pins::rows_read(view) {
+                Ok(pins) => pins,
+                Err(why) => return crate::unreadable(state, why),
+            };
+            if let Some(per) = crate::pins::pins_fit(&pins) {
+                // More than the state keeps at once: fewer rows a chunk.
+                state.modes.per = per;
+                state.modes.next_per = per;
+                return ask(state, "mode-pins", Phase::Modes);
+            }
+            state.modes.pins = pins;
+            ask(state, "mode-read", Phase::Modes)
+        }
+        ("mode-pins", Some(why)) => give_up(state, &format!("the pins could not be read: {why}")),
         ("mode-page", refusal) => {
             #[derive(Default, Deserialize)]
             #[serde(crate = "sparksmith_generator_sdk::step::serde")]
@@ -357,11 +415,10 @@ pub fn replied(
                 text: String,
             }
             let page: Page = match refusal {
-                None => codec::read(view.as_bytes(), limit).unwrap_or_default(),
+                None => decode!(state, view, "the engine's reply"),
                 Some(_) => Page::default(),
             };
-            state.modes.page = page.text;
-            ask(state, "mode-read", Phase::Modes)
+            judged(state, &page.text)
         }
         ("mode-edit", Some(why)) if state.modes.by_person => again(state, why),
         ("mode-edit", Some(why)) => again(
@@ -395,7 +452,7 @@ pub fn replied(
                 #[serde(rename = "/findings", default)]
                 findings: Vec<Finding>,
             }
-            let found: Found = codec::read(view.as_bytes(), limit).unwrap_or_default();
+            let found: Found = decode!(state, view, "the engine's reply");
             let broken: Vec<String> = found
                 .findings
                 .into_iter()
@@ -432,59 +489,224 @@ pub fn replied(
     }
 }
 
-/// The model's reading answered.
-pub fn modeled(state: &mut State, answers: &[String], said: String, limit: usize) -> Vec<Request> {
-    let answer = answers
-        .first()
-        .and_then(|text| codec::read::<Answered>(text.as_bytes(), limit).ok());
-    let Some(answer) = answer else {
+/// The model's reading of the chunk in hand answered: held to the page
+/// once its text is read.
+pub fn modeled(
+    state: &mut State,
+    answers: &[String],
+    handles: &[String],
+    said: String,
+    limit: usize,
+) -> Vec<Request> {
+    let text = answers.first().filter(|text| !text.is_empty());
+    if text.is_none() && !handles.is_empty() {
+        // Larger than an answer the run can read: the chunk is halved.
+        return too_large(state, "is larger than an answer the run can read");
+    }
+    let Some(answer) = text.and_then(|text| codec::read::<Answered>(text.as_bytes(), limit).ok())
+    else {
         return again(state, said);
     };
+    let (from, to) = span(state);
+    let rows = usize::try_from(to.saturating_sub(from) + 1).unwrap_or(1);
+    let held = json(&answer.defaults).len();
+    if held > crate::rules::HELD_BYTES {
+        return too_large(state, "holds more than the run can keep at once");
+    }
+    state.modes.next_per = crate::pins::fit(
+        rows,
+        &[
+            (text.map_or(0, String::len), limits::EVENT_BYTES),
+            (held, crate::rules::HELD_BYTES),
+            (json(&state.modes.pins).len(), crate::pins::PINS_BYTES),
+        ],
+    );
+    // As read; judged against the page once its text is read.
+    state.modes.rows = answer
+        .defaults
+        .into_iter()
+        .map(|read| Stated {
+            number: read.number,
+            printed: read.printed,
+            default: read.default,
+            by: String::new(),
+            read: String::new(),
+            page: 0,
+        })
+        .collect();
+    ask(state, "mode-page", Phase::Modes)
+}
+
+/// The chunk's reading held to the pin table's page and to the chunk's
+/// pins: refused back to the model, or written.
+fn judged(state: &mut State, page: &str) -> Vec<Request> {
+    // Each row's page of the table, while its text is in hand: a row the
+    // model gets wrong goes to the person, cited on its page too.
+    let pages = crate::rules::sections(page);
+    for row in &mut state.modes.rows {
+        row.page = printed_page(&pages, &row.printed);
+    }
+    // A pin outside the chunk is another chunk's: dropped, with one word
+    // to the model should it be asked again, never a refusal of the rest.
+    let (from, to) = span(state);
+    let (inside, outside): (Vec<Stated>, Vec<Stated>) = core::mem::take(&mut state.modes.rows)
+        .into_iter()
+        .partition(|s| {
+            let row = crate::pins::row_key(s.number.trim());
+            state.modes.pins.iter().any(|p| p.row == row)
+        });
+    state.modes.rows = inside;
+    let names: Vec<String> = outside
+        .iter()
+        .map(|s| format!("pin {}", s.number.trim()))
+        .collect();
+    let ignored = crate::rows::ignored(from, to, &names);
+    let read: Vec<Read> = state
+        .modes
+        .rows
+        .iter()
+        .map(|s| Read {
+            number: s.number.clone(),
+            printed: s.printed.clone(),
+            default: s.default.clone(),
+        })
+        .collect();
     match judge(
-        &state.modes.page,
+        page,
         &state.modes.reset,
-        state.pages.pin_table,
-        &answer.defaults,
+        &state.pages.pin_pages_words(),
+        &read,
     ) {
-        Err(why) => again(state, why),
+        Err(why) => match ignored {
+            Some(ignored) => again(state, format!("{ignored} {why}")),
+            None => again(state, why),
+        },
         Ok(rows) if rows.is_empty() => {
-            // The table states no default: nothing to write, which is the
-            // model's word for it and no more.
+            // These rows state no default: nothing to write.
             state.modes.rows.clear();
-            let decision = decision(
-                "pin/defaults",
-                KIND_DEFAULT,
-                question(state),
-                Answer {
-                    value: "none stated".into(),
-                    by: "model".into(),
-                    why: crate::pins::cut(format!(
-                        "Page {} states no default or reset state for any pin.",
-                        state.pages.pin_table
-                    )),
-                    verified: Vec::new(),
-                    confidence: Confidence::Low,
-                    usage: Usage::default(),
-                    revision: 0,
-                },
-                Status::Unverified,
-            );
-            let mut requests = vec![Request::Record {
-                decisions: vec![decision],
-            }];
-            say(
-                state,
-                crate::STATUS_DONE,
-                "The pin table states no default for any pin.",
-            );
-            requests.extend(crate::next(state, Some(Stage::Modes)));
-            requests
+            advance(state)
         }
-        Ok(rows) => {
+        Ok(mut rows) => {
+            for row in &mut rows {
+                row.page = printed_page(&pages, &row.printed);
+            }
+            let unnamed: Vec<String> = rows
+                .iter()
+                .filter(|r| r.by == "model" && r.default.is_empty())
+                .map(|r| format!("pin {} (the table prints {})", r.number, r.printed))
+                .collect();
             state.modes.rows = rows;
-            ask(state, "mode-edit", Phase::Modes)
+            if unnamed.is_empty() {
+                return ask(state, "mode-edit", Phase::Modes);
+            }
+            // A "no default" for words that name no known state at reset:
+            // the person confirms it, with "None: a state at reset" among
+            // the pin's functions. The model is not asked again.
+            give_up(
+                state,
+                &format!(
+                    "The model reads no default for {}, words that name no state at reset it knows.",
+                    unnamed.join(", ")
+                ),
+            )
         }
     }
+}
+
+/// The chunk in hand is too large for the wire (`what`): asked again over
+/// half its rows. A single row that does not fit is left unwritten.
+fn too_large(state: &mut State, what: &str) -> Vec<Request> {
+    let (from, to) = span(state);
+    let rows = to.saturating_sub(from) + 1;
+    if rows > 1 {
+        let work = &mut state.modes;
+        work.per = (rows / 2).max(1);
+        work.next_per = work.per;
+        work.attempt = 1;
+        work.note.clear();
+        return ask(state, "mode-pins", Phase::Modes);
+    }
+    let why = format!("the defaults of row {from} alone {what}.");
+    state.modes.rows.clear();
+    give_up(state, &why)
+}
+
+/// On from the chunk in hand: the next chunk's rows, or the stage's end.
+fn advance(state: &mut State) -> Vec<Request> {
+    let (_, to) = span(state);
+    let work = &mut state.modes;
+    work.rows.clear();
+    work.written.clear();
+    work.left.clear();
+    work.shown.clear();
+    work.choices.clear();
+    work.refused.clear();
+    work.by_person = false;
+    work.asked = false;
+    work.attempt = 1;
+    work.note.clear();
+    if to < state.terminals {
+        work.from = to + 1;
+        work.per = work.next_per.max(1);
+        return ask(state, "mode-pins", Phase::Modes);
+    }
+    work.pins.clear();
+    let (set, none, left, open) = (work.set, work.none, work.left_n, work.open_n);
+    let why = crate::pins::cut(work.why.clone());
+    if set + none + left + open == 0 {
+        // The table states no default: nothing to write, which is the
+        // model's word for it and no more.
+        let decision = decision(
+            "pin/defaults",
+            KIND_DEFAULT,
+            question(state),
+            Answer {
+                value: "none stated".into(),
+                by: "model".into(),
+                why: crate::pins::cut(format!(
+                    "{} no default or reset state for any pin.",
+                    state.pages.pin_pages_state()
+                )),
+                verified: Vec::new(),
+                confidence: Confidence::Low,
+                usage: Usage::default(),
+                revision: 0,
+            },
+            Status::Unverified,
+        );
+        let mut requests = vec![Request::Record {
+            decisions: vec![decision],
+        }];
+        say(
+            state,
+            crate::STATUS_DONE,
+            "The pin table states no default for any pin.",
+        );
+        requests.extend(crate::next(state, Some(Stage::Modes)));
+        return requests;
+    }
+    let (status, sentence) = if set + none == 0 {
+        (crate::STATUS_OPEN, format!("Not written: {why}"))
+    } else if open > 0 {
+        (
+            crate::STATUS_OPEN,
+            format!("{set} set; {none} with none, a state at reset; not written: {why}"),
+        )
+    } else if left > 0 {
+        (
+            crate::STATUS_OPEN,
+            format!(
+                "{set} set; {none} with none, a state at reset; {left} left open by the person."
+            ),
+        )
+    } else {
+        (
+            crate::STATUS_DONE,
+            format!("{set} set; {none} with none, a state at reset."),
+        )
+    };
+    say(state, status, &sentence);
+    crate::next(state, Some(Stage::Modes))
 }
 
 /// The rules over the model's rows: each printed state on the page as
@@ -493,7 +715,7 @@ pub fn modeled(state: &mut State, answers: &[String], said: String, limit: usize
 fn judge(
     page: &str,
     reset: &[String],
-    pin_table: u32,
+    pin_pages: &str,
     read: &[Read],
 ) -> Result<Vec<Stated>, String> {
     let mut rows: Vec<Stated> = Vec::new();
@@ -513,9 +735,11 @@ fn judge(
             // A state at reset: the pin has no default, whatever was named.
             (String::new(), "rule:reset-state-map")
         } else if default.is_empty() {
-            return Err(format!(
-                "For pin {number} the table prints {printed}: name the function those words select, among the functions you gave the pin."
-            ));
+            // No default, as the model reads it: a typed answer like any
+            // other, never pressed into a function. The words are no state
+            // the reset map knows, so it is the person's to confirm
+            // ([`judged`]).
+            (String::new(), "model")
         } else if same(default, printed) {
             (default.to_string(), "rule:printed-label")
         } else {
@@ -527,26 +751,35 @@ fn judge(
             default,
             by: by.to_string(),
             read: String::new(),
+            page: 0,
         });
     }
     if missing.is_empty() {
         Ok(rows)
     } else {
         Err(format!(
-            "Not printed on page {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
-            pin_table,
+            "Not printed on {} as given: {}. Give the default or reset state exactly as the pin table prints it.",
+            pin_pages,
             missing.join(", ")
         ))
     }
 }
 
-/// The words of `text`, lower case, without the punctuation that bounds
-/// a table cell (as the pins' page check reads a page).
+/// The words of `text`, lower case: split at white space and at "/" (two
+/// names printed "IO54/MTDO" are two words; a type "I/O" is the words I
+/// and O, found as such), each without the punctuation that bounds a table
+/// cell or a quoted name. Every word check of the pages reads them so
+/// ([`stated`]).
 fn words(text: &str) -> Vec<String> {
-    text.split_whitespace()
+    text.split(|c: char| c.is_whitespace() || c == '/')
         .map(|token| {
             token
-                .trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.'))
+                .trim_matches(|c: char| {
+                    matches!(
+                        c,
+                        ',' | ';' | ':' | '(' | ')' | '[' | ']' | '.' | '"' | '\''
+                    )
+                })
                 .to_ascii_lowercase()
         })
         .filter(|token| !token.is_empty())
@@ -557,6 +790,15 @@ fn words(text: &str) -> Vec<String> {
 pub fn stated(page: &str, phrase: &str) -> bool {
     let (page, phrase) = (words(page), words(phrase));
     !phrase.is_empty() && page.windows(phrase.len()).any(|w| w == phrase.as_slice())
+}
+
+/// `text` with its first letter capital (`pages 14 to 15` â `Pages 14 to 15`).
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|first| first.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
 }
 
 /// Whether two phrases are the same words, whatever the case.
@@ -573,12 +815,42 @@ fn question(state: &State) -> String {
 }
 
 /// The pin table's page, with what it prints for a pin.
-fn evidence(state: &State, quote: &str) -> Evidence {
+/// The first page of `pages` that prints `printed`; 0 when none does.
+fn printed_page(pages: &BTreeMap<u32, String>, printed: &str) -> u32 {
+    let printed = printed.trim();
+    if printed.is_empty() {
+        return 0;
+    }
+    pages
+        .iter()
+        .find(|(_, text)| crate::written(text, printed))
+        .map_or(0, |(n, _)| *n)
+}
+
+/// Where `row` is printed: its own page of the pin table; else, for a
+/// table over several pages, the whole range ("pp. 14–15 pin table",
+/// no one page), never a page that may not print it.
+fn evidence(pages: &crate::Pages, row: Option<&Stated>) -> Evidence {
+    let quote = row.map_or("", |r| r.printed.as_str());
+    let found = row.map_or(0, |r| r.page);
+    let (page, location) = if found != 0 {
+        (found, "pin table".to_string())
+    } else if pages.pin_table_last > pages.pin_table {
+        (
+            0,
+            format!(
+                "pp. {}\u{2013}{} pin table",
+                pages.pin_table, pages.pin_table_last
+            ),
+        )
+    } else {
+        (pages.pin_table, "pin table".to_string())
+    };
     Evidence {
         source: Source::Document,
-        reference: state.pages.document.clone(),
-        page: state.pages.pin_table,
-        location: "pin table".into(),
+        reference: pages.document.clone(),
+        page,
+        location,
         quote: quote.into(),
     }
 }
@@ -594,18 +866,22 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             };
             let why = if row.by == "person" {
                 format!(
-                    "Chosen by the person; read {} (page {} prints {}).",
-                    row.read, state.pages.pin_table, row.printed
+                    "Chosen by the person; read {} ({} prints {}).",
+                    row.read,
+                    state.pages.pin_pages_words(),
+                    row.printed
                 )
             } else if row.default.is_empty() {
                 format!(
-                    "Page {} prints {} for it: a state at reset, no function.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it: a state at reset, no function.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             } else {
                 format!(
-                    "Page {} prints {} for it.",
-                    state.pages.pin_table, row.printed
+                    "{} prints {} for it.",
+                    capital(&state.pages.pin_pages_words()),
+                    row.printed
                 )
             };
             // The person's choice is held to the engine, not to the page.
@@ -663,7 +939,7 @@ fn decisions(state: &State, rows: &[Stated], held: bool, note: &str) -> Vec<crat
             made.candidates = vec![Candidate {
                 value: read,
                 title: crate::pins::cut(format!("{} (printed {})", row.number, row.printed)),
-                evidence: vec![evidence(state, &row.printed)],
+                evidence: vec![evidence(&state.pages, Some(row))],
             }];
             made
         })
@@ -688,23 +964,14 @@ fn settled(state: &mut State) -> Vec<Request> {
         .iter()
         .filter(|r| !r.default.is_empty())
         .count();
-    let reset = state.modes.rows.len() - set;
-    // One line; the ledger holds each pin's default with its page.
-    let sentence = if state.modes.left.is_empty() {
-        format!("{set} set; {reset} with none, a state at reset.")
-    } else {
-        format!(
-            "{set} set; {reset} with none, a state at reset; {} left open by the person.",
-            state.modes.left.len()
-        )
-    };
-    let status = if state.modes.left.is_empty() {
-        crate::STATUS_DONE
-    } else {
-        crate::STATUS_OPEN
-    };
-    say(state, status, &sentence);
-    requests.extend(crate::next(state, Some(Stage::Modes)));
+    let work = &mut state.modes;
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    work.set = work.set.saturating_add(count(set));
+    work.none = work.none.saturating_add(count(work.rows.len() - set));
+    work.left_n = work.left_n.saturating_add(count(work.left.len()));
+    // On to the next chunk; the ledger holds each pin's default with its
+    // page, and the stage's one line counts them all.
+    requests.extend(advance(state));
     requests
 }
 
@@ -775,15 +1042,14 @@ fn unsettled(state: &mut State) -> Vec<Request> {
     ));
     let mut requests = close_item(state);
     requests.extend(crate::pins::records(open));
-    requests.extend(handed_on(state));
+    let work = &mut state.modes;
+    work.open_n = work.open_n.saturating_add(1);
+    work.left_n = work
+        .left_n
+        .saturating_add(u32::try_from(work.left.len()).unwrap_or(u32::MAX));
+    work.why = why;
+    requests.extend(advance(state));
     requests
-}
-
-/// Past the defaults without writing any: say why and hand on.
-fn handed_on(state: &mut State) -> Vec<Request> {
-    let why = crate::pins::cut(state.modes.note.clone());
-    say(state, crate::STATUS_OPEN, &format!("Not written: {why}"));
-    crate::next(state, Some(Stage::Modes))
 }
 
 /// The defaults item closed, when it is open.
@@ -794,17 +1060,6 @@ fn close_item(state: &mut State) -> Vec<Request> {
     }
     state.open.retain(|o| o.id != id);
     vec![Request::Close { id }]
-}
-
-/// Keep each pin's function labels as the pins are written (the chunk in
-/// hand), for the person to choose a default among.
-pub fn keep(state: &mut State) {
-    for row in &state.chunk_rows {
-        state
-            .modes
-            .functions
-            .insert(row.number.clone(), row.labels.clone());
-    }
 }
 
 /// One pin in the defaults item.
@@ -879,11 +1134,13 @@ fn ask_data(state: &State) -> String {
         .iter()
         .enumerate()
         .map(|(at, row)| {
+            let key = crate::pins::row_key(&row.number);
             let mut labels = state
                 .modes
-                .functions
-                .get(&row.number)
-                .cloned()
+                .pins
+                .iter()
+                .find(|p| p.row == key)
+                .map(|p| p.functions.clone())
                 .unwrap_or_default();
             if !row.default.is_empty() && !labels.contains(&row.default) {
                 labels.insert(0, row.default.clone());
@@ -899,7 +1156,7 @@ fn ask_data(state: &State) -> String {
                             label.clone()
                         },
                         evidence: if read {
-                            vec![evidence(state, &row.printed)]
+                            vec![evidence(&state.pages, Some(row))]
                         } else {
                             Vec::new()
                         },
@@ -915,7 +1172,7 @@ fn ask_data(state: &State) -> String {
                     "None: a state at reset".into()
                 },
                 evidence: if row.default.is_empty() {
-                    vec![evidence(state, &row.printed)]
+                    vec![evidence(&state.pages, Some(row))]
                 } else {
                     Vec::new()
                 },
@@ -938,17 +1195,14 @@ fn ask_data(state: &State) -> String {
         title: crate::pins::cut(format!("Default functions of {}", state.part)),
         summary: crate::pins::cut(if refused.is_empty() {
             format!(
-                "These defaults are not written: {why} Choose each pin's default as page {} gives it, or leave them open.",
-                state.pages.pin_table
+                "These defaults are not written: {why} Choose each pin's default as {} gives it, or leave them open.",
+                state.pages.pin_pages_words()
             )
         } else {
             format!("The engine refuses these choices: {refused} Choose again, or leave them open.")
         }),
         pins,
-        source: evidence(
-            state,
-            state.modes.shown.first().map_or("", |r| r.printed.as_str()),
-        ),
+        source: evidence(&state.pages, state.modes.shown.first()),
     })
 }
 
@@ -968,8 +1222,8 @@ const LEAVE: &str = "leave";
 /// `apply` writes each pin they chose a default for, as theirs, through
 /// the same engine checks (refused, the item shows again with why); a pin
 /// without a choice stays open. `leave` leaves them all open.
-pub fn input(state: &mut State, action: &str, values: &str, limit: usize) -> Vec<Request> {
-    let chosen: Chosen = codec::read(values.as_bytes(), limit).unwrap_or_default();
+pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
+    let chosen: Chosen = decode!(state, values, "the person's answer");
     for (part, values) in chosen.chosen {
         if let Some(value) = values.into_iter().next()
             && part.starts_with(CHOICE)
@@ -1007,6 +1261,7 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
                 } else {
                     row.default.clone()
                 },
+                page: row.page,
             }),
             None => left.push(row.clone()),
         }
@@ -1028,6 +1283,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_default_is_cited_on_the_page_of_the_pin_table_that_prints_it() {
+        // A pin table on pages 14 and 15; the note for IO36 is on 15.
+        let text = "=== page 14 ===\n45 IO36 I/O GPIO36\n=== page 15 ===\nNote: IO36 is pulled up internally within the module.\n";
+        let pages = crate::rules::sections(text);
+        let note = "IO36 is pulled up internally within the module";
+        assert_eq!(printed_page(&pages, note), 15);
+        assert_eq!(printed_page(&pages, "GPIO36"), 14);
+        assert_eq!(printed_page(&pages, "not on any page"), 0);
+
+        let pages = crate::Pages {
+            pin_table: 14,
+            pin_table_last: 15,
+            ..crate::Pages::default()
+        };
+        let row = Stated {
+            number: "45".into(),
+            printed: note.into(),
+            page: 15,
+            ..Stated::default()
+        };
+        assert_eq!(evidence(&pages, Some(&row)).page, 15);
+        // Not found: the whole range, no one page that may not print it.
+        let unknown = Stated { page: 0, ..row };
+        for cited in [evidence(&pages, Some(&unknown)), evidence(&pages, None)] {
+            assert_eq!(
+                (cited.page, cited.location.as_str()),
+                (0, "pp. 14\u{2013}15 pin table")
+            );
+        }
+        // A table on one page: that page.
+        let one = crate::Pages {
+            pin_table: 14,
+            ..crate::Pages::default()
+        };
+        assert_eq!(evidence(&one, Some(&unknown)).page, 14);
+    }
+
+    #[test]
     fn a_phrase_is_found_as_whole_words_in_order() {
         let page = "PIN 4 IO4 I/O Hi-Z (pull-up). PIN 5 GPIO5 High impedance";
         assert!(stated(page, "Hi-Z"));
@@ -1040,10 +1333,33 @@ mod tests {
         assert!(!same("pull-up", "weak pull-up"));
     }
 
+    /// Names a page prints joined by "/" are words of their own, and so is
+    /// a name in a list or in brackets; still whole words only, never part
+    /// of one. A type printed "I/O" is still found as "I/O".
+    #[test]
+    fn names_joined_by_a_slash_are_words_of_their_own() {
+        let page =
+            "IO54/MTDO 64 I/O/T. JTAG pins refer to MTDI, MTCK, MTMS, and MTDO. GPIO36 (VDD_SPI)";
+        for name in [
+            "IO54", "MTDO", "MTDI", "MTMS", "VDD_SPI", "GPIO36", "I/O", "I/O/T",
+        ] {
+            assert!(stated(page, name), "{name}");
+        }
+        assert!(stated(page, "IO54/MTDO"));
+        for part in ["IO5", "MTD", "GPIO3", "IO"] {
+            assert!(!stated(page, part), "{part} is part of a word");
+        }
+        // The pins' and the marking's checks read words the same way.
+        assert!(crate::pins::printed(page, "MTDO"));
+        assert!(crate::pins::printed(page, "I/O"));
+        assert!(!crate::pins::printed(page, "IO5"));
+        assert!(crate::marking::on_page(page, "IO54"));
+    }
+
     /// The reading judged against `page` (page 1) and the reset phrases.
     fn judged(page: &str, reset: &[&str], rows: &[Read]) -> Result<Vec<Stated>, String> {
         let reset: Vec<String> = reset.iter().map(|s| (*s).to_string()).collect();
-        judge(page, &reset, 1, rows)
+        judge(page, &reset, "page 1", rows)
     }
 
     fn read(number: &str, printed: &str, default: &str) -> Read {
@@ -1079,24 +1395,26 @@ mod tests {
     }
 
     #[test]
-    fn words_not_on_the_page_and_unknown_phrases_without_a_function_go_back() {
+    fn words_not_on_the_page_go_back_and_unknown_words_without_a_function_are_no_default() {
         let off = judged("PIN 4 IO4 Hi-Z", &["Hi-Z"], &[read("4", "Tristate", "")]);
         assert!(
             off.as_ref()
                 .is_err_and(|why| why.contains("Not printed on page 1 as given: pin 4's Tristate")),
             "{off:?}"
         );
-        // Words the map does not know name no function the model gave: the
-        // pin is the model's, never a guess from a near match.
-        let open = judged(
+        // Words the map does not know, with no function: the model's "no
+        // default", a typed answer kept as it is (the person confirms it),
+        // never pressed into a function nor guessed from a near match.
+        let none = judged(
             "PIN 4 IO4 Floating-ish",
             &["Hi-Z", "floating"],
             &[read("4", "Floating-ish", "")],
         );
         assert!(
-            open.as_ref()
-                .is_err_and(|why| why.contains("name the function")),
-            "{open:?}"
+            none.as_ref().is_ok_and(|rows| rows.len() == 1
+                && rows[0].default.is_empty()
+                && rows[0].by == "model"),
+            "{none:?}"
         );
         let twice = judged(
             "PIN 4 Hi-Z",

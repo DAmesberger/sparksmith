@@ -53,8 +53,6 @@ pub struct Capabilities {
     pub tool_calling: bool,
     /// It accepts images.
     pub vision: bool,
-    /// It reads PDF documents itself.
-    pub native_pdf: bool,
     /// It takes prompt-cache breakpoints.
     pub caching: bool,
     /// It takes the adaptive thinking parameter.
@@ -122,7 +120,6 @@ impl ModelProfile {
             capabilities: Capabilities {
                 tool_calling: true,
                 vision: true,
-                native_pdf: true,
                 caching: true,
                 adaptive_thinking: true,
                 // The run profile that lists the model declares it
@@ -152,7 +149,6 @@ impl ModelProfile {
             capabilities: Capabilities {
                 tool_calling: true,
                 vision: false,
-                native_pdf: false,
                 caching: false,
                 adaptive_thinking: false,
                 server_fallback: false,
@@ -187,10 +183,9 @@ impl ModelProfile {
         let c = &self.capabilities;
         let yes_no = |b: bool| if b { "yes" } else { "no" };
         format!(
-            "tools {}, vision {}, native PDF {}, caching {}, context {} tokens, output {} tokens a request",
+            "tools {}, vision {}, caching {}, context {} tokens, output {} tokens a request",
             yes_no(c.tool_calling),
             yes_no(c.vision),
-            yes_no(c.native_pdf),
             yes_no(c.caching),
             c.context_tokens,
             self.output.per_request,
@@ -259,7 +254,7 @@ mod tests {
     fn capabilities_are_declared_never_inferred_from_a_name() {
         // A Claude id on an OpenAI-compatible proxy gets what was declared.
         let p = ModelProfile::openai_compatible("claude-opus-5-5", 100_000);
-        assert!(!p.capabilities.native_pdf && !p.capabilities.caching);
+        assert!(!p.capabilities.caching);
     }
 
     #[test]

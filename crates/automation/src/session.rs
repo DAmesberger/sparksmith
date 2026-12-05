@@ -216,14 +216,26 @@ pub struct SourceAddParams {
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SourceCreateParams {
-    /// A new folder, or an empty existing one.
-    pub path: FilePath,
-    /// The library's display name, stored in its manifest.
+    /// A new or empty folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FilePath")]
+    pub path: Option<FilePath>,
+    /// Instead of `path`: make the person's own library, My library, where
+    /// the host keeps it.
+    #[serde(default)]
+    pub personal: bool,
+    /// Its display name.
     pub name: String,
-    /// The library id; drawn at random when omitted. A recorded session
-    /// passes the one it recorded, so its replay reproduces the folder.
+    /// Drawn at random when omitted.
     #[serde(default)]
     pub library: Option<LibraryId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SourcePersonalParams {
+    /// Its display name.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -398,6 +410,10 @@ pub enum Request {
     /// Create an empty library folder and add it as a writable source.
     #[serde(rename = "library.source.create")]
     SourceCreate(SourceCreateParams),
+    /// Make the person's own library, My library, where the host keeps it
+    /// (`personal` in `library.sources`), or add it back if it is there.
+    #[serde(rename = "library.source.personal")]
+    SourcePersonal(SourcePersonalParams),
     /// Remove a source from the settings; the folder is untouched.
     #[serde(rename = "library.source.remove")]
     SourceRemove(PathParams),
@@ -554,6 +570,9 @@ pub enum Request {
     /// Build a working pinout document in chunks behind a handle.
     #[serde(rename = "assist.pinout_edit")]
     PinoutEdit(Box<assist::PinoutEditParams>),
+    /// Read a run of a working pinout document's rows.
+    #[serde(rename = "assist.pinout_rows")]
+    PinoutRows(assist::PinoutRowsParams),
     /// Preview a working pinout document's import (`library.pinout_preview`).
     #[serde(rename = "assist.pinout_preview")]
     WorkingPreview(assist::WorkingPreviewParams),
@@ -635,6 +654,7 @@ declare_requests! {
     Sources "library.sources" Read "List library folders" [in library, link, reach(Settings)],
     SourceAdd "library.source.add" Ask "Add a library folder" [in library, reach(Settings)],
     SourceCreate "library.source.create" Ask "Create a library folder" [in library, reach(Settings)],
+    SourcePersonal "library.source.personal" Ask "Make your own library" [in library, reach(Settings), since(6, 7)],
     SourceRemove "library.source.remove" Ask "Remove a library folder" [in library, reach(Settings)],
     SourceEnable "library.source.enable" Ask "Turn a library folder on or off" [in library, reach(Settings)],
     Account "library.account" Read "Online library sign-in" [in library, reach(Settings), since(3, 14)],
@@ -684,6 +704,7 @@ declare_requests! {
     ReviewReport "assist.review_report" Read "Review report from a run's ledger" [in assist, effect(Pure), since(2, 1)],
     DocumentPage "assist.document_page" Read "See a page of an attached document" [in assist, link, effect(World), since(1, 0)],
     PinoutEdit "assist.pinout_edit" Read "Edit a working pinout document" [in assist, effect(World), since(1, 0)],
+    PinoutRows "assist.pinout_rows" Read "Read rows of a working pinout document" [in assist, effect(World), since(2, 4)],
     WorkingPreview "assist.pinout_preview" Read "Preview a working pinout document" [in assist, long, link, effect(World), since(1, 0)],
     WorkingApply "assist.pinout_apply" Edit "Apply a working pinout document" [in library, review, since(3, 2), returns(pinout_applied)],
     HelpSearch "help.search" Read "Search offline help" [in help, effect(Pure), since(1, 0)],
@@ -927,7 +948,12 @@ impl Request {
             entry!(
                 SourceCreate,
                 "Create an empty library folder and add it as a writable source.",
-                "Create an empty library folder and add it as a writable source. Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
+                "Create an empty library folder and add it as a writable source, at path, or with personal the person's own library where the host keeps it (library.sources' personal; added back if a library is there). Its library id is random unless library supplies one (a recorded session passes the id it recorded, so a replay reproduces the folder).",
+            ),
+            entry!(
+                SourcePersonal,
+                "Make the person's own library, My library, and add it as a writable source.",
+                "Make the person's own library, My library, where the host keeps it (library.sources' personal), and add it as a writable source; added back if it is there already. It names no path. Then library.publish_to_folder publishes a part there.",
             ),
             entry!(
                 SourceRemove,
@@ -1002,7 +1028,7 @@ impl Request {
             entry!(
                 ReviewCheck,
                 "Check a datasheet part's review report against the drafts: citations, confidence and open questions.",
-                "Check a datasheet part's review report (the datasheet_to_component prompt's last step) against the project's drafts: every value with a listed document, page, location (table, figure or section) and confidence (high: a table cell or dimensioned drawing; medium: derived or ambiguous; low: inferred, measured or not stated); distinct sources; open questions when any value is low confidence or any imported pin is uncertain; a component draft; and a source page on every imported function. Returns accepted, the problems, each draft's blocking and warning codes, unreviewed and uncertain pin counts and the report as Markdown for the person. Accepted means ready for a person's review, never verified or publishable. Not a document change.",
+                "Check a datasheet part's review report against the project's drafts: every value with a listed document, page, location (table, figure or section) and confidence (high: a table cell or dimensioned drawing; medium: derived or ambiguous; low: inferred, measured or not stated); distinct sources; open questions when any value is low confidence or any imported pin is uncertain; a component draft; and a source page on every imported function. Returns accepted, the problems, each draft's blocking and warning codes, unreviewed and uncertain pin counts and the report as Markdown for the person. Accepted means ready for a person's review, never verified or publishable. Not a document change.",
             ),
             entry!(
                 FirmwarePreview,
@@ -1192,6 +1218,11 @@ impl Request {
                 PinoutEdit,
                 "Build a working pinout document in chunks behind a handle; the project does not change.",
                 "Set the working pinout document's header fields (format, device, variants), upsert peripherals and rules by label and pin rows by row key (at most 40 rows a call), remove rows or rules; clear starts over, new starts another document. All or nothing. Answers with the handle, the counts and per variant the pin numbers still missing. The handle lasts as long as the session.",
+            ),
+            entry!(
+                PinoutRows,
+                "Read a run of the working pinout document's rows: key, name, function labels and default.",
+                "From row `from` (1-based, in the document's order), `count` rows (at most 40 a call) of the working pinout document: each row's place, key, name, function labels and default, and how many rows the document has. Changes nothing.",
             ),
             entry!(
                 WorkingPreview,
@@ -1397,6 +1428,10 @@ pub struct Session {
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
+    /// A `library.generate_part` prepared off the host's thread
+    /// ([`Session::prepare_generate`]), taken by the call with the same
+    /// parameters at the same revision.
+    prepared: Option<generators::Prepared>,
 }
 
 /// A test fixture, never in the product: a session on the core's fixture
@@ -1450,6 +1485,7 @@ impl Session {
             descriptions: std::sync::OnceLock::new(),
             online: None,
             seen: rebase::Seen::default(),
+            prepared: None,
         }
     }
     /// A session without a project of its own, for a host that only lends
@@ -1460,6 +1496,15 @@ impl Session {
     }
     pub fn sources(&self) -> &sources::Sources {
         &self.sources
+    }
+    /// The library sources, to take what a change in a mirror made
+    /// ([`sources::Sources::take_changed`]).
+    pub fn sources_mut(&mut self) -> &mut sources::Sources {
+        &mut self.sources
+    }
+    /// Replace the library sources: a host's mirror of the person's.
+    pub fn set_sources(&mut self, sources: sources::Sources) {
+        self.sources = sources;
     }
     pub fn engine(&self) -> &Engine {
         &self.engine
@@ -1544,7 +1589,7 @@ impl Session {
         }
         if hosting.busy {
             return refuse(
-                "The window is opening, saving or asking about a file; try again once it is done.",
+                "The window is asking about a file, or opening or saving one: answer the question open in the window, then ask again.",
             );
         }
         if replaces && hosting.kept.is_none_or(|kept| !self.engine.still_at(kept)) {
@@ -1563,7 +1608,8 @@ impl Session {
     }
 
     /// Whether the open project is the one this session started, changed
-    /// in nothing but its library (and the ids its publishes took) since.
+    /// in nothing but its library, its drafts and the ids they took since:
+    /// what a run's own parts make, which a build into it keeps.
     fn started_untouched(&self) -> bool {
         let Some(started) = &self.started else {
             return false;
@@ -1572,7 +1618,7 @@ impl Session {
         let mut project = (*now.project).clone();
         project.library = started.project.library.clone();
         project.next_id = started.project.next_id;
-        project == *started.project && now.drafts == started.drafts
+        project == *started.project
     }
 
     fn host_changed(&mut self, change: FileChange) {
@@ -1935,13 +1981,26 @@ impl Session {
                 return Ok(json!({"added": added, "sources": self.sources.list()}));
             }
             Request::SourceCreate(params) => {
-                let created = match params.library {
-                    Some(library) => {
+                let created = match (&params.path, params.personal, params.library) {
+                    (None, true, None) => self.sources.personal_library(&params.name)?,
+                    (Some(path), false, Some(library)) => {
                         self.sources
-                            .create_as(Path::new(&params.path), &params.name, library)?
+                            .create_as(Path::new(path), &params.name, library)?
                     }
-                    None => self.sources.create(Path::new(&params.path), &params.name)?,
+                    (Some(path), false, None) => {
+                        self.sources.create(Path::new(path), &params.name)?
+                    }
+                    _ => {
+                        return Err(sparksmith_core::Error::Invalid(
+                            "give a path, or personal: true without a path or library id".into(),
+                        )
+                        .into());
+                    }
                 };
+                return Ok(json!({"created": created, "sources": self.sources.list()}));
+            }
+            Request::SourcePersonal(params) => {
+                let created = self.sources.personal_library(&params.name)?;
                 return Ok(json!({"created": created, "sources": self.sources.list()}));
             }
             Request::SourceRemove(params) => {
@@ -2058,6 +2117,7 @@ impl Session {
             Request::DocumentText(params) => return self.document_text(params),
             Request::DocumentPage(params) => return self.document_page(params),
             Request::PinoutEdit(params) => return self.pinout_edit(*params),
+            Request::PinoutRows(params) => return self.pinout_rows(params),
             Request::WorkingPreview(params) => return self.working_preview(params),
             Request::WorkingApply(params) => return self.working_apply(params),
             Request::HelpSearch(params) => return self.search_help(&params),
@@ -2318,7 +2378,14 @@ impl Session {
     }
 
     fn list_sources(&self) -> Result<Value> {
-        Ok(json!({"sources": self.sources.list()}))
+        let mut reply = json!({"sources": self.sources.list()});
+        // `personal`: where the person's own library would be created when
+        // they have no folder that takes writes; left out where the host
+        // keeps none, so the reply grows no field.
+        if let Some(personal) = self.sources.personal() {
+            reply["personal"] = json!(personal.display().to_string());
+        }
+        Ok(reply)
     }
 
     /// `library.publish_to_folder`: the three promote steps. The revision is
@@ -2361,6 +2428,7 @@ impl Session {
         });
         let mut reply = self.apply(params.expected_revision, operation)?;
         self.sources.rescan();
+        self.sources.wrote();
         reply["written"] = json!({
             "records": written.written,
             "unchanged": written.unchanged,
@@ -2489,7 +2557,8 @@ pub fn publish_library(session: &mut Session, path: &str, name: &str) -> Result<
         }))
         .collect();
     let created = session.execute(Request::SourceCreate(SourceCreateParams {
-        path: path.into(),
+        path: Some(path.into()),
+        personal: false,
         name: name.into(),
         library: None,
     }))?;

@@ -125,6 +125,7 @@ fn run_with(
         &mut person,
         &AtomicBool::new(false),
     )?;
+    crate::tests::well_under_the_run_limits(keep.path())?;
     let sent = backend
         .wire
         .posts
@@ -719,14 +720,10 @@ fn two_children_one_failing_leave_the_import_partial_with_both_ledgers() -> Fall
 
 /// Published once, reused, never made again: a second import of the board
 /// finds the part the first one's child made and starts no child for it.
-///
-/// The open P6 gap: part design publishes into the project it runs in
-/// only, and every import starts a new project, so the second import does
-/// not find the part and makes it again. The claim stands; it passes once
-/// part design's publish also puts the part in the person's library
-/// folders.
+/// Every import starts a new project, so it finds it in the person's
+/// library folder, which the child created on this fresh install and
+/// published it into.
 #[test]
-#[ignore = "the open P6 gap: a published part reaches no library folder yet"]
 fn a_part_a_child_made_is_not_made_again_by_the_next_import() -> Fallible {
     let dir = tempfile::tempdir()?;
     let (project, mut session) = two_children_one_failing(dir.path())?;
@@ -748,11 +745,31 @@ fn a_part_a_child_made_is_not_made_again_by_the_next_import() -> Fallible {
     Ok(())
 }
 
-/// The first import of [`two_open_parts`] in `dir`, checked: one child
-/// made its part, the other failed. Its project file and the session.
+/// A session on fresh settings in `dir`: no library folder yet, and the
+/// person's own library to be made at `<dir>/data/My library` on the
+/// first publish.
+fn fresh_install(dir: &Path) -> Fallible<Session> {
+    let mut engine = sparksmith_core::Engine::profiled()?;
+    engine.set_generators(sparksmith_automation::session::generators::fixture_runtime());
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.join("config"),
+        cache: dir.join("cache"),
+    };
+    let session = Session::with_sources(
+        engine,
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?
+            .with_personal(Some(dir.join("data").join("My library"))),
+    );
+    Ok(session)
+}
+
+/// The first import of [`two_open_parts`] in `dir`, on a fresh install
+/// (the first part published creates the person's own library), checked:
+/// one child made its part, the other failed.
+/// Its project file and the session.
 fn two_children_one_failing(dir: &Path) -> Fallible<(PathBuf, Session)> {
     let project = two_open_parts(dir)?;
-    let mut session = profiled_session();
+    let mut session = fresh_install(&dir.join("person"))?;
     let children = [part_design()?];
     let mut replies = vec![
         says("a1", "package", json!({"code": "SOT-23-3"})),
@@ -886,19 +903,28 @@ fn a_part_made_by_a_child_is_placed_from_the_library_with_the_file_s_copper() ->
         .and_then(|d| d.answer.as_ref())
         .map(|a| a.value.clone());
     assert_eq!(made.as_deref(), Some("made"), "{}", ran.children[0]);
-    // Placed as the library's part: its instances pin the copy an origin
-    // names, and its copper is the file's.
+    // Placed as the part its child made: the import fills the run's own
+    // project, which holds that part already, so U1 is it, held once and
+    // never copied; and its copper is the file's.
     let project_now = session.engine().project();
     let u1 = project_now
         .instance_by_designator("U1")
         .ok_or_else(|| format!("U1 placed: {:?}\n{}", ran.outcome.end, ran.record))?;
+    let component = project_now
+        .library
+        .component(u1.component)
+        .ok_or("U1's component is in the library")?;
+    let held = project_now
+        .library
+        .latest_components()
+        .iter()
+        .filter(|c| c.meta.name == component.meta.name)
+        .count();
+    assert_eq!(held, 1, "the child's part, held once\n{}", ran.record);
     assert!(
-        project_now
-            .library
-            .origins
-            .iter()
-            .any(|o| o.local.id == u1.component.id),
-        "U1 pins the part its child made\n{}",
+        component.meta.name.contains("EXW-6"),
+        "U1 is the part its child made, not {}\n{}",
+        component.meta.name,
         ran.record
     );
     assert!(regulator_copper(&ran)?, "identical copper\n{}", ran.record);

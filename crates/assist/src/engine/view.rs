@@ -6,9 +6,20 @@ use sparksmith_generator_abi::codec;
 
 /// `value` with every number that is not an integer as text in its
 /// shortest decimal form (`1.68`), so no float reaches a module. A float
-/// that is a whole number in range becomes that integer.
+/// that is a whole number in range becomes that integer. Every text (and
+/// key) is in Unicode NFC, which the wire carries only: a datasheet page
+/// printing an ohm sign (U+2126) reads as the Greek capital omega.
 pub fn canonical(value: &Value) -> Value {
+    use unicode_normalization::{UnicodeNormalization, is_nfc};
+    let nfc = |text: &str| -> String {
+        if is_nfc(text) {
+            text.to_owned()
+        } else {
+            text.nfc().collect()
+        }
+    };
     match value {
+        Value::String(text) => Value::String(nfc(text)),
         Value::Number(n) if n.is_i64() || n.is_u64() => value.clone(),
         Value::Number(n) => match n.as_f64() {
             // Whole and exactly representable: the integer it is.
@@ -27,7 +38,7 @@ pub fn canonical(value: &Value) -> Value {
         Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(key, value)| (key.clone(), canonical(value)))
+                .map(|(key, value)| (nfc(key), canonical(value)))
                 .collect(),
         ),
         other => other.clone(),
@@ -39,6 +50,15 @@ pub fn canonical(value: &Value) -> Value {
 pub fn text(value: &Value) -> Result<String, String> {
     let bytes = codec::encode(&canonical(value)).map_err(|e| e.to_string())?;
     String::from_utf8(bytes).map_err(|e| e.to_string())
+}
+
+/// The bytes `text` takes inside an event, where it is carried as a
+/// string, its quotes and backslashes escaped: a view or an answer is held
+/// to the event's bound by this, not by its own length.
+pub fn carried(text: &str) -> Result<usize, String> {
+    Ok(codec::encode(&Value::String(text.to_owned()))
+        .map_err(|e| e.to_string())?
+        .len())
 }
 
 /// Read canonical or plain JSON text a plugin sent (a command's
@@ -163,7 +183,7 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
     let mut cut = false;
     loop {
         let written = text(&out)?;
-        if written.len() <= limit {
+        if carried(&written)? <= limit {
             return Ok((written, cut));
         }
         if !cut_once(&mut out) {
@@ -178,6 +198,35 @@ pub fn view(value: &Value, want: &[String], limit: usize) -> Result<(String, boo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The live ESP32-S31 run failed reading its marking page: page 66
+    /// prints an ohm sign (U+2126), and the view of the page's text could
+    /// not be written ("a text value is not in Unicode normal form C"), so
+    /// the run ended failed. Every view is NFC: the omega it stands for.
+    #[test]
+    fn a_view_of_text_not_in_nfc_is_given_in_nfc() -> Result<(), String> {
+        let page = json!({"text": "\u{2022} 50 \u{2126} impedance", "\u{2126}": 1});
+        let (seen, cut) = view(&page, &["/text".into(), "/\u{2126}".into()], 4096)?;
+        assert!(!cut);
+        assert!(seen.contains("50 \u{03A9} impedance"), "{seen}");
+        assert!(!seen.contains('\u{2126}'), "{seen}");
+        Ok(())
+    }
+
+    /// A view is held to the bound as an event carries it, a string with
+    /// its quotes escaped: JSON text full of quotes takes more than its own
+    /// length, and a view that fits only unescaped is cut.
+    #[test]
+    fn a_view_is_measured_as_the_event_carries_it() -> Result<(), String> {
+        let rows: Vec<Value> = (0..40).map(|n| json!({"a": n, "b": "x"})).collect();
+        let value = json!({ "rows": rows });
+        let plain = text(&canonical(&value))?;
+        assert!(carried(&plain)? > plain.len());
+        let (seen, cut) = view(&value, &["/rows".into()], plain.len() + 20)?;
+        assert!(cut, "fits unescaped only, so it is cut");
+        assert!(carried(&seen)? <= plain.len() + 20);
+        Ok(())
+    }
 
     #[test]
     fn a_number_that_is_not_an_integer_is_text_in_its_shortest_decimal_form() -> Result<(), String>

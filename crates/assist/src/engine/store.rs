@@ -3,7 +3,7 @@
 //! decisions.
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sparksmith_generator_abi::step::Decision;
+use sparksmith_generator_abi::step::{Decision, Status};
 use std::collections::BTreeMap;
 
 /// The handle of the run's own ledger, as a `data` request names it.
@@ -13,9 +13,37 @@ const BLOB: &str = "blob:";
 /// Content the host keeps under handles: replies, model answers, files
 /// read. A handle is text the plugin passes back and never reads.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "KeptBlobs")]
 pub struct Blobs {
     next: u64,
     held: BTreeMap<String, Value>,
+    /// The bytes held, as JSON: counted as each is kept, and again when a
+    /// kept run is read back.
+    #[serde(skip_serializing)]
+    bytes: u64,
+}
+
+/// [`Blobs`] as a kept run holds them: its bytes are counted again.
+#[derive(Deserialize)]
+struct KeptBlobs {
+    next: u64,
+    held: BTreeMap<String, Value>,
+}
+
+impl From<KeptBlobs> for Blobs {
+    fn from(kept: KeptBlobs) -> Self {
+        let bytes = kept.held.values().map(json_bytes).sum();
+        Self {
+            next: kept.next,
+            held: kept.held,
+            bytes,
+        }
+    }
+}
+
+/// The bytes `value` takes as JSON.
+fn json_bytes(value: &Value) -> u64 {
+    serde_json::to_string(value).map_or(0, |text| text.len() as u64)
 }
 
 impl Blobs {
@@ -23,8 +51,15 @@ impl Blobs {
     pub fn put(&mut self, value: Value) -> String {
         self.next += 1;
         let handle = format!("{BLOB}{}", self.next);
+        self.bytes = self.bytes.saturating_add(json_bytes(&value));
         self.held.insert(handle.clone(), value);
         handle
+    }
+
+    /// The bytes held, as JSON ([`crate::engine::MAX_BLOB_BYTES`]
+    /// bounds them).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     pub fn get(&self, handle: &str) -> Option<&Value> {
@@ -74,16 +109,25 @@ impl Blobs {
 }
 
 /// The run's decisions, in the order they were first recorded. A decision
-/// recorded again replaces the one of its id, in place.
+/// recorded again replaces the one of its id, in place, with one
+/// exception: a settled decision is replaced only by another settled one
+/// or by the person's answer, never by a weaker reading of the run (a
+/// later chunk, another attempt) ([`Ledger::record`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ledger {
     decisions: Vec<Decision>,
 }
 
 impl Ledger {
+    /// Record `decisions`, each replacing the one of its id. Nothing below
+    /// settled (open, unverified, waiting) replaces a settled decision;
+    /// only another settled one or the person's answer (reopening it, or
+    /// answering it anew) does: what a run settled stays settled whatever
+    /// a later part of the run records.
     pub fn record(&mut self, decisions: &[Decision]) {
         for decision in decisions {
             match self.decisions.iter_mut().find(|d| d.id == decision.id) {
+                Some(held) if !replaces(held, decision) => {}
                 Some(held) => *held = decision.clone(),
                 None => self.decisions.push(decision.clone()),
             }
@@ -102,6 +146,13 @@ impl Ledger {
     pub fn value(&self) -> Value {
         json!({"decisions": self.decisions})
     }
+}
+
+/// Whether `new` may take the place of `held`: a settled decision only
+/// gives way to another settled one or to the person's answer.
+fn replaces(held: &Decision, new: &Decision) -> bool {
+    let by_person = new.answer.as_ref().is_some_and(|a| a.by == "person");
+    held.status != Status::Settled || new.status == Status::Settled || by_person
 }
 
 #[cfg(test)]
@@ -145,6 +196,55 @@ mod tests {
         let nowhere = blobs.resolve(&json!({"$ref": "blob:1", "at": "/pins"}), &Value::Null);
         assert!(nowhere.is_err_and(|why| why.contains("/pins")));
         Ok(())
+    }
+
+    #[test]
+    fn a_settled_decision_gives_way_only_to_a_settled_one_or_the_person() {
+        let mut ledger = Ledger::default();
+        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Settled)]);
+        // A later chunk of the run records it open: kept settled.
+        ledger.record(&[decision("pin/IO60/mode/spi_boot", Status::Open)]);
+        assert_eq!(
+            ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
+            Some(Status::Settled)
+        );
+        // Nor unverified, nor waiting for the person: a weaker reading of
+        // the run never demotes it.
+        for weaker in [Status::Unverified, Status::Person] {
+            ledger.record(&[decision("pin/IO60/mode/spi_boot", weaker)]);
+            assert_eq!(
+                ledger.get("pin/IO60/mode/spi_boot").map(|d| d.status),
+                Some(Status::Settled),
+                "{weaker:?}"
+            );
+        }
+        // Another settled reading replaces it.
+        let mut again = decision("pin/IO60/mode/spi_boot", Status::Settled);
+        again.question = "Again?".into();
+        ledger.record(&[again]);
+        assert_eq!(
+            ledger
+                .get("pin/IO60/mode/spi_boot")
+                .map(|d| d.question.as_str()),
+            Some("Again?")
+        );
+        // The person reopens a settled one: their answer, open.
+        ledger.record(&[decision("pins/table", Status::Settled)]);
+        let mut reopened = decision("pins/table", Status::Open);
+        reopened.answer = Some(sparksmith_generator_abi::step::Answer {
+            value: String::new(),
+            by: "person".into(),
+            why: "Reopened.".into(),
+            verified: Vec::new(),
+            confidence: sparksmith_generator_abi::step::Confidence::Low,
+            usage: sparksmith_generator_abi::step::Usage::default(),
+            revision: 0,
+        });
+        ledger.record(&[reopened]);
+        assert_eq!(
+            ledger.get("pins/table").map(|d| d.status),
+            Some(Status::Open)
+        );
     }
 
     #[test]

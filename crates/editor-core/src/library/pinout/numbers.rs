@@ -17,6 +17,10 @@ pub const MAX_WORDS: usize = 64;
 pub struct NumberedRows {
     pub number: String,
     pub rows: Vec<String>,
+    /// For a duplicated number: the rows' names, in the order of `rows`, where given
+    /// (empty otherwise): two names for one number is a conflict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
 }
 
 /// The rows of one variant against a package's terminals.
@@ -99,12 +103,30 @@ pub fn compare<'a>(
     rows: impl IntoIterator<Item = (&'a str, Option<&'a PinNumbers>)>,
     package: &PackageDefinition,
 ) -> NumbersCompared {
+    compare_named(
+        variant,
+        rows.into_iter().map(|(row, list)| (row, list, "")),
+        package,
+    )
+}
+
+/// The same, each row with its name, so that a number two rows give is
+/// told with both names (a conflict when they differ).
+pub fn compare_named<'a>(
+    variant: &str,
+    rows: impl IntoIterator<Item = (&'a str, Option<&'a PinNumbers>, &'a str)>,
+    package: &PackageDefinition,
+) -> NumbersCompared {
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
     let mut given: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut order: Vec<String> = Vec::new();
     let mut unnumbered = Vec::new();
     let mut numbered_rows = 0usize;
     let mut numbers = 0usize;
-    for (row, list) in rows {
+    for (row, list, name) in rows {
+        if !name.is_empty() {
+            names.insert(row.to_owned(), name.to_owned());
+        }
         let Some(list) = list.filter(|l| !l.is_empty()) else {
             unnumbered.push(row.to_owned());
             continue;
@@ -132,14 +154,31 @@ pub fn compare<'a>(
         .filter(|d| !given.contains_key(*d))
         .map(str::to_owned)
         .collect();
-    let with_rows = |number: &String| NumberedRows {
-        number: number.clone(),
-        rows: given.get(number).cloned().unwrap_or_default(),
+    let with_rows = |number: &String| {
+        let rows = given.get(number).cloned().unwrap_or_default();
+        let named: Vec<String> = rows
+            .iter()
+            .map(|r| names.get(r).cloned().unwrap_or_default())
+            .collect();
+        NumberedRows {
+            number: number.clone(),
+            names: if named.iter().all(String::is_empty) {
+                Vec::new()
+            } else {
+                named
+            },
+            rows,
+        }
     };
     let extra: Vec<NumberedRows> = order
         .iter()
         .filter(|n| !designations.contains(n.as_str()))
         .map(with_rows)
+        // Names tell two rows apart on one number: a duplicate's only.
+        .map(|mut extra| {
+            extra.names.clear();
+            extra
+        })
         .collect();
     let duplicated: Vec<NumberedRows> = order
         .iter()
@@ -182,8 +221,13 @@ pub fn compare<'a>(
         ));
     }
     for d in &duplicated {
+        let named = if d.names.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", d.names.join(", "))
+        };
         words.push(format!(
-            "Number {} is given {} times: {}.",
+            "Number {} is given {} times: {}{named}.",
             d.number,
             d.rows.len(),
             rows_words(&d.rows)
@@ -193,7 +237,14 @@ pub fn compare<'a>(
         words.push(format!("Row ‘{row}’ gives no number in {variant}."));
     }
     let terminals = package.terminals.len();
-    if words.is_empty() {
+    // No terminals and no numbers compare nothing: never a match.
+    let empty = terminals == 0 && numbers == 0;
+    if empty {
+        words.push(
+            "The package has no terminals and the rows give no numbers: nothing is compared."
+                .to_owned(),
+        );
+    } else if words.is_empty() {
         words.push(format!(
             "{numbered_rows} rows number all {terminals} terminals of the package once each."
         ));
@@ -209,7 +260,8 @@ pub fn compare<'a>(
         words.push(format!("And {more} more; the lists hold every one."));
     }
     NumbersCompared {
-        ok: missing.is_empty()
+        ok: !empty
+            && missing.is_empty()
             && extra.is_empty()
             && duplicated.is_empty()
             && unnumbered.is_empty(),

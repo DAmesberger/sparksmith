@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.4",
+  "version": "0.30",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -9,11 +9,12 @@
     "design the part for this part number",
     "add this chip to my library"
   ],
+  "offer_when": [{"attachment": "application/pdf"}],
   "needs": [
-    {"module": "project", "major": 11, "minor": 0},
-    {"module": "library", "major": 6, "minor": 1},
+    {"module": "project", "major": 11, "minor": 1},
+    {"module": "library", "major": 6, "minor": 7},
     {"module": "generators", "major": 4, "minor": 1},
-    {"module": "assist", "major": 2, "minor": 3}
+    {"module": "assist", "major": 2, "minor": 5}
   ],
   "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
   "inputs": {
@@ -48,7 +49,7 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "15ea72745850fb04305a1b320001cfe7c624f55737cd0c99229d86b58f107dd9"
+    "sha256": "1eb6395ec955239f2ce92bfccd8672a4c6b68ef0fabab3629ee2384175b0e65d"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
@@ -65,7 +66,8 @@
     {"kind": "marking.text", "title": "The marking printed on the package", "verifiers": ["on-cited-page"]},
     {"kind": "part.number", "title": "The manufacturer's part number, as the datasheet prints it", "verifiers": ["printed-on-page"]},
     {"kind": "part.manufacturer", "title": "Who makes the part, as the datasheet prints it", "verifiers": ["printed-on-page"]},
-    {"kind": "part.publish", "title": "Whether the part is published to the library"}
+    {"kind": "part.publish", "title": "Whether the part is published to the library"},
+    {"kind": "part.drafts", "title": "What a run does with drafts the part has already"}
   ],
   "harnesses": ["baseline"],
   "fallback": "baseline"

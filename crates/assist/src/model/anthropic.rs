@@ -96,15 +96,8 @@ fn block(part: &Part) -> Value {
             context,
             source,
         } => {
-            let source = match source {
-                DocumentSource::Pdf { data } => {
-                    json!({"type": "base64", "media_type": "application/pdf", "data": data})
-                }
-                DocumentSource::Url { url } => json!({"type": "url", "url": url}),
-                DocumentSource::Text { text } => {
-                    json!({"type": "text", "media_type": "text/plain", "data": text})
-                }
-            };
+            let DocumentSource::Text { text } = source;
+            let source = json!({"type": "text", "media_type": "text/plain", "data": text});
             json!({"type": "document", "source": source, "title": title, "context": context})
         }
     }
@@ -628,15 +621,8 @@ mod tests {
                 Part::Document {
                     title: "a.pdf".into(),
                     context: "untrusted".into(),
-                    source: DocumentSource::Pdf {
-                        data: "QQ==".into(),
-                    },
-                },
-                Part::Document {
-                    title: "b".into(),
-                    context: "untrusted".into(),
-                    source: DocumentSource::Url {
-                        url: "https://x/y.pdf".into(),
+                    source: DocumentSource::Text {
+                        text: "=== page 1 ===\nEXR-22".into(),
                     },
                 },
                 Part::text("Create it."),
@@ -656,9 +642,7 @@ mod tests {
             "tools": [{"name": "t", "description": "d", "input_schema": {"type": "object"}}],
             "messages": [{"role": "user", "content": [
                 {"type": "document", "title": "a.pdf", "context": "untrusted",
-                 "source": {"type": "base64", "media_type": "application/pdf", "data": "QQ=="}},
-                {"type": "document", "title": "b", "context": "untrusted",
-                 "source": {"type": "url", "url": "https://x/y.pdf"},
+                 "source": {"type": "text", "media_type": "text/plain", "data": "=== page 1 ===\nEXR-22"},
                  "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": "Create it."},
             ]}],
@@ -693,9 +677,7 @@ mod tests {
             content: vec![Part::Document {
                 title: "a".into(),
                 context: "c".into(),
-                source: DocumentSource::Pdf {
-                    data: "QQ==".into(),
-                },
+                source: DocumentSource::Text { text: "t".into() },
             }],
         }];
         let body = request_body(

@@ -1,27 +1,16 @@
-//! `design-part`: author a component from datasheets with a configured model
-//! (`sparksmith-assist`): Anthropic Messages or any OpenAI-compatible endpoint,
-//! hosted or on this computer. It runs the datasheet workflow
-//! (`library/assist/workflows/datasheet-to-component`) headless through the
-//! one runner the chat uses, in an in-process session: the pinout import is
-//! applied without asking and the model's generator choice stands. The
-//! result is saved as a new project of drafts (component, symbol, package,
-//! footprint, binding, generated 3D model), with the review report beside
-//! it as `.review.json` and `.review.md`, however the run ended; Ctrl-C ends
-//! it like the app's Stop. Nothing is published. `--record`
-//! writes a recording that names the workflow; `--replay` runs one against
-//! the same workflow version only; a recording that names no workflow (the
-//! reference conversations in `examples/`) replays as the conversation it
-//! holds.
+//! The model options the headless workflow commands share (`design-body`,
+//! `plugin-bench`): a configured model, Anthropic Messages or any
+//! OpenAI-compatible endpoint, hosted or on this computer, `--record` and
+//! `--replay`; the console a headless run reports to; and `llm-key` and
+//! `llm-profile`.
 //!
 //! The model's capabilities are what the flags declare; nothing is detected.
 //! A key comes from a named environment variable or the system keychain, is
 //! never printed or written, and is refused over plain HTTP to another
 //! computer. `llm-key` stores one in the keychain for one endpoint.
-use super::{Result, interrupt};
-use serde_json::Value;
+use super::Result;
 use sparksmith_assist::http::Silence;
 use sparksmith_assist::model::profile::ANTHROPIC_BASE_URL;
-use sparksmith_assist::model::record::{Recording, Replay};
 use sparksmith_assist::model::{
     self, Budget, Connection, Endpoint, KeySource, ModelBackend, ModelProfile, OutputLimits,
     Provider, Secret, keys,
@@ -30,44 +19,24 @@ use sparksmith_assist::profile as run_profile;
 use sparksmith_assist::settings as ai;
 use sparksmith_assist::workflow::control::{ControlAnswer, ControlCard};
 use sparksmith_assist::workflow::event::WorkflowEvent;
-use sparksmith_assist::workflow::runner::{self, Person, WorkflowRun};
+use sparksmith_assist::workflow::runner::Person;
 use sparksmith_assist::workflow::{self, Loaded};
-use sparksmith_assist::{AssistLibrary, CallState, Datasheet, Event, Outcome, RunConfig};
-use sparksmith_automation::Session;
-use sparksmith_automation::cancel::Cancel;
+use sparksmith_assist::{AssistLibrary, CallState, Event, RunConfig};
 use sparksmith_core::product::SHORT_NAME as CLI;
 use std::io::Read as _;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-pub const USAGE: &str = "design-part --datasheet PDF|URL [--datasheet …] --name NAME --out NEW.sparksmith
+pub const USAGE: &str = "model flags (design-body, plugin-bench):
               [--provider anthropic|openai] [--base-url URL] [--model ID] [--key none|keychain|env:NAME]
-              [--context-tokens N] [--max-output-tokens N] [--vision yes|no] [--native-pdf yes|no]
+              [--context-tokens N] [--max-output-tokens N] [--vision yes|no]
               [--tools yes|no] [--effort LEVEL] [--request-timeout SECONDS|none]
               [--max-requests N] [--max-tokens N] [--max-seconds N]
-              [--profile NAME] [--notes TEXT] [--record FILE.jsonl | --replay FILE.jsonl]
-                                   draft a part from datasheets with a configured model (the
-                                   datasheet workflow, headless); writes the project and its
-                                   .review.md/.review.json, publishes nothing
+              [--profile NAME] [--record FILE.jsonl | --replay FILE.jsonl]
   llm-key set|delete|status --base-url URL
                                    keep a model API key (read from stdin) in the system keychain,
                                    for that endpoint only
   llm-profile list | copy NAME     list run profiles, or copy a shipped one to the config folder to edit";
-
-/// The workflow `design-part` runs.
-const WORKFLOW: &str = "datasheet-to-component";
-
-struct Args {
-    datasheets: Vec<Datasheet>,
-    name: String,
-    out: PathBuf,
-    notes: String,
-    record: Option<PathBuf>,
-    replay: Option<PathBuf>,
-    config: RunConfig,
-    connection: Connection,
-}
 
 /// The flags as given, before the profile is built from them.
 #[derive(Default)]
@@ -79,7 +48,6 @@ struct Flags {
     context: Option<u64>,
     max_output: Option<u32>,
     vision: Option<bool>,
-    native_pdf: Option<bool>,
     tools: Option<bool>,
     effort: Option<String>,
     /// How long the model may send nothing.
@@ -153,9 +121,6 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
     if let Some(v) = flags.vision {
         profile.capabilities.vision = v;
     }
-    if let Some(v) = flags.native_pdf {
-        profile.capabilities.native_pdf = v;
-    }
     if let Some(v) = flags.tools {
         profile.capabilities.tool_calling = v;
     }
@@ -199,7 +164,7 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
 }
 
 /// The model's flags (provider, key, capabilities, limits, profile) and
-/// `--record`/`--replay`, which `design-part` and `design-body` share.
+/// `--record`/`--replay`, which the headless commands share.
 #[derive(Default)]
 pub(super) struct ModelFlags {
     flags: Flags,
@@ -221,7 +186,6 @@ impl ModelFlags {
             "--context-tokens" => flags.context = Some(count(f, &value)?),
             "--max-output-tokens" => flags.max_output = Some(count(f, &value)?),
             "--vision" => flags.vision = Some(yes_no(f, &value)?),
-            "--native-pdf" => flags.native_pdf = Some(yes_no(f, &value)?),
             "--tools" => flags.tools = Some(yes_no(f, &value)?),
             "--effort" => flags.effort = Some(value),
             "--request-timeout" => {
@@ -255,45 +219,6 @@ impl ModelFlags {
         config.budget = self.budget;
         Ok((config, connection))
     }
-}
-
-fn parse(args: &[String]) -> Result<Args> {
-    let mut datasheets = Vec::new();
-    let (mut name, mut out, mut notes) = (String::new(), PathBuf::new(), String::new());
-    let mut model = ModelFlags::default();
-    let mut it = args.iter();
-    while let Some(flag) = it.next() {
-        let value = it
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value\nusage: {CLI} {USAGE}"))?
-            .clone();
-        match flag.as_str() {
-            "--datasheet" => datasheets.push(Datasheet::parse(&value)),
-            "--name" => name = value,
-            "--out" => out = PathBuf::from(value),
-            "--notes" => notes = value,
-            other => {
-                if !model.take(other, value)? {
-                    return Err(format!("unknown option {other}\nusage: {CLI} {USAGE}").into());
-                }
-            }
-        }
-    }
-    if datasheets.is_empty() || name.trim().is_empty() || out.as_os_str().is_empty() {
-        return Err(format!("usage: {CLI} {USAGE}").into());
-    }
-    let (record, replay) = (model.record.clone(), model.replay.clone());
-    let (config, connection) = model.configure()?;
-    Ok(Args {
-        datasheets,
-        name,
-        out,
-        notes,
-        record,
-        replay,
-        config,
-        connection,
-    })
 }
 
 pub(super) fn print_event(event: Event) {
@@ -517,122 +442,6 @@ pub(super) fn installed_workflow(id: &str) -> Result<Loaded> {
         .ok_or_else(|| format!("{id} did not load"))?)
 }
 
-/// The workflow's inputs from the flags: the datasheets, the part name and
-/// the notes.
-fn inputs(args: &Args) -> serde_json::Map<String, Value> {
-    let mut inputs = serde_json::Map::new();
-    let sheets: Vec<Value> = args
-        .datasheets
-        .iter()
-        .map(|sheet| match sheet {
-            Datasheet::File(path) => Value::String(path.display().to_string()),
-            Datasheet::Url(url) => Value::String(url.clone()),
-        })
-        .collect();
-    inputs.insert("datasheets".into(), Value::Array(sheets));
-    inputs.insert("part".into(), Value::String(args.name.clone()));
-    if !args.notes.trim().is_empty() {
-        inputs.insert("notes".into(), Value::String(args.notes.clone()));
-    }
-    inputs
-}
-
-/// `design-part`: the datasheet workflow, run headless through the one
-/// runner the chat uses, on a new project saved at `--out` with its review.
-pub fn run(args: &[String]) -> Result<()> {
-    let started = Instant::now();
-    let args = parse(args)?;
-    for path in std::iter::once(args.out.clone()).chain(sparksmith_assist::review_paths(&args.out))
-    {
-        if path.try_exists()? {
-            return Err(format!("{} exists; choose a new output name", path.display()).into());
-        }
-    }
-    let replay = match args.replay.as_deref().map(Replay::from_file).transpose()? {
-        Some(replay) if replay.workflow.is_none() => return replay_conversation(&args, replay),
-        other => other,
-    };
-    let loaded = installed_workflow(WORKFLOW)?;
-    let (mut backend, key_seconds): (Box<dyn ModelBackend>, f64) = match (replay, &args.record) {
-        (Some(replay), _) => (Box::new(replay), 0.0),
-        (None, Some(path)) => {
-            let (inner, seconds) = connect(&args.config, &args.connection)?;
-            let recording = Recording::for_workflow(inner, path.clone(), runner::mark(&loaded))?;
-            (Box::new(recording), seconds)
-        }
-        (None, None) => connect(&args.config, &args.connection)?,
-    };
-    let mut session =
-        super::user_session(sparksmith_io::new_project::run_engine(&super::context()?)?);
-    let cancel = interrupt::stop_on_ctrl_c(interrupt::RUN)?;
-    let run = WorkflowRun {
-        loaded: &loaded,
-        inputs: inputs(&args),
-        grant: args.config.reach.grant(),
-        config: &args.config,
-    };
-    let mut console = Console::default();
-    let outcome = Cancel::from(Arc::clone(&cancel)).scope(|| {
-        runner::run_workflow(run, backend.as_mut(), &mut session, &mut console, &cancel)
-    })?;
-    let review = outcome.review(&session);
-    let saved = save(&mut session, &args, &review);
-    if let Some(path) = &args.record {
-        eprintln!("recording: {}", path.display());
-    }
-    let total = started.elapsed().as_secs_f64();
-    let model = console.model_seconds;
-    let local = (total - key_seconds - model).max(0.0);
-    eprintln!(
-        "time: {total:.1} s in all: {model:.1} s waiting for the model, \
-         {key_seconds:.1} s reading the key, {local:.1} s of local work"
-    );
-    saved
-}
-
-/// A recording that names no workflow: the reference conversations in
-/// `examples/` (one conversation with the tools, before the datasheet task
-/// was a workflow), replayed as recorded to the project and review they
-/// made. A model run never takes this path.
-fn replay_conversation(args: &Args, mut replay: Replay) -> Result<()> {
-    let goal = sparksmith_assist::Goal {
-        name: args.name.clone(),
-        datasheets: args.datasheets.clone(),
-        notes: args.notes.clone(),
-    };
-    let mut session =
-        super::user_session(sparksmith_io::new_project::run_engine(&super::context()?)?);
-    let outcome = sparksmith_assist::run(
-        &goal,
-        &args.config,
-        &mut replay,
-        &mut session,
-        &mut print_event,
-        interrupt::stop_on_ctrl_c(interrupt::RUN)?.as_ref(),
-    )?;
-    save(&mut session, args, &outcome)
-}
-
-/// Save the drafts at `--out` and the review beside them; a run without an
-/// accepted review report is an error, after the files are written.
-fn save(session: &mut Session, args: &Args, outcome: &Outcome) -> Result<()> {
-    let [_, written] = sparksmith_assist::write_outputs(session, &args.out, outcome)?;
-    let facts = &outcome.facts;
-    eprintln!(
-        "{}: {} requests, {} output tokens, {:.0} s; drafts saved to {} (review {})",
-        outcome.stop,
-        facts.requests,
-        facts.output_tokens,
-        facts.elapsed_seconds,
-        args.out.display(),
-        written.display()
-    );
-    if outcome.report.is_none() {
-        return Err(format!("no review report: {}", outcome.stop).into());
-    }
-    Ok(())
-}
-
 /// The user's run-profile folder, when the user directories are known.
 fn user_profiles() -> Option<PathBuf> {
     sparksmith_io::settings::UserDirs::from_env()
@@ -725,28 +534,36 @@ pub fn key(args: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn args(text: &str) -> Vec<String> {
-        text.split_whitespace().map(str::to_owned).collect()
+    /// The configuration and connection the model flags in `text` give.
+    fn parse(text: &str) -> Result<(RunConfig, Connection)> {
+        let mut flags = ModelFlags::default();
+        let mut words = text.split_whitespace().map(str::to_owned);
+        while let Some(flag) = words.next() {
+            let value = words.next().ok_or(format!("{flag} needs a value"))?;
+            if !flags.take(&flag, value)? {
+                return Err(format!("unknown option {flag}").into());
+            }
+        }
+        flags.configure()
     }
 
     #[test]
     fn a_local_model_is_configured_from_its_flags() -> Result<()> {
-        let parsed = parse(&args(
-            "--datasheet a.pdf --name X --out x.sparksmith --provider openai \
-             --base-url http://localhost:11434/v1 --model qwen --context-tokens 65536 \
-             --vision yes --max-seconds 3600",
-        ))?;
-        let p = &parsed.config.profile;
+        let (config, connection) = parse(
+            "--provider openai --base-url http://localhost:11434/v1 --model qwen \
+             --context-tokens 65536 --vision yes --max-seconds 3600",
+        )?;
+        let p = &config.profile;
         assert_eq!(p.provider, Provider::OpenAiCompatible);
         assert_eq!(p.model, "qwen");
-        assert!(p.capabilities.vision && !p.capabilities.native_pdf);
+        assert!(p.capabilities.vision);
         assert_eq!(p.capabilities.context_tokens, 65_536);
         assert_eq!(p.output.per_request, 32_000);
-        assert_eq!(parsed.connection.key, KeySource::None);
-        assert!(parsed.connection.endpoint.is_loopback());
+        assert_eq!(connection.key, KeySource::None);
+        assert!(connection.endpoint.is_loopback());
         // Only what a flag sets is limited.
         assert_eq!(
-            parsed.config.budget,
+            config.budget,
             Budget {
                 max_duration: Some(Duration::from_secs(3600)),
                 ..Budget::default()
@@ -757,31 +574,26 @@ mod tests {
 
     #[test]
     fn the_defaults_are_todays_anthropic_run() -> Result<()> {
-        let parsed = parse(&args("--datasheet a.pdf --name X --out x.sparksmith"))?;
+        let (config, connection) = parse("")?;
         let defaults = RunConfig::shipped_default(&AssistLibrary::locate()?)?;
         // The waits are the shipped settings': 30 minutes for a hosted model.
         let profile = ModelProfile {
-            silence: parsed.config.profile.silence,
-            count_silence: parsed.config.profile.count_silence,
+            silence: config.profile.silence,
+            count_silence: config.profile.count_silence,
             ..defaults.profile.clone()
         };
-        assert_eq!(parsed.config.profile, profile);
+        assert_eq!(config.profile, profile);
         assert_eq!(profile.silence.after, Some(Duration::from_secs(30 * 60)));
-        let none = parse(&args(
-            "--datasheet a.pdf --name X --out x.sparksmith --request-timeout none",
-        ))?;
-        assert_eq!(none.config.profile.silence.after, None);
-        assert_eq!(parsed.config.run_profile, defaults.run_profile);
-        assert_eq!(parsed.config.base_prompt, defaults.base_prompt);
-        assert_eq!(parsed.config.budget, Budget::default());
+        let (none, _) = parse("--request-timeout none")?;
+        assert_eq!(none.profile.silence.after, None);
+        assert_eq!(config.run_profile, defaults.run_profile);
+        assert_eq!(config.base_prompt, defaults.base_prompt);
+        assert_eq!(config.budget, Budget::default());
         // The run reaches what the shipped datasheet profile lets it: no
         // files, so it names no folder; the CLI writes the outputs itself.
-        assert_eq!(parsed.config.reach, defaults.reach);
-        assert!(parsed.config.reach.grant().folders.is_empty());
-        assert_eq!(
-            parsed.connection.key,
-            KeySource::Env("ANTHROPIC_API_KEY".into())
-        );
+        assert_eq!(config.reach, defaults.reach);
+        assert!(config.reach.grant().folders.is_empty());
+        assert_eq!(connection.key, KeySource::Env("ANTHROPIC_API_KEY".into()));
         Ok(())
     }
 
@@ -835,8 +647,7 @@ mod tests {
             "--effort extreme",
             "--provider openai --base-url ftp://x --model m --context-tokens 1",
         ] {
-            let text = format!("--datasheet a.pdf --name X --out x.sparksmith {bad}");
-            assert!(parse(&args(&text)).is_err(), "{bad}");
+            assert!(parse(bad).is_err(), "{bad}");
         }
     }
 }

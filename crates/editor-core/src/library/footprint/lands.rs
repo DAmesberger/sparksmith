@@ -106,7 +106,8 @@ pub struct Lands<'a> {
 /// The answer of [`compare`].
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct LandsCompared {
-    /// Every stated value matches.
+    /// Some value is stated, and every stated value matches: with none
+    /// stated nothing is held, and `ok` is false with no rows.
     pub ok: bool,
     pub rows: Vec<LandRow>,
     /// How the exposed pad was found.
@@ -350,7 +351,8 @@ pub fn compare(footprint: &FootprintDefinition, stated: &StatedLands) -> Result<
         );
     }
     Ok(LandsCompared {
-        ok: rows.iter().all(|r| r.ok),
+        // Nothing stated holds nothing: not a match.
+        ok: !rows.is_empty() && rows.iter().all(|r| r.ok),
         rows,
         exposed_by: found.exposed_by,
         exposed_words,

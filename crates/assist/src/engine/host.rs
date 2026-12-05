@@ -25,7 +25,7 @@ use crate::documents;
 use crate::harness::HarnessProfile;
 use crate::model::{DocumentSource, Message, ModelBackend, Part, Role, ToolSpec};
 use crate::report::{self, RunFacts};
-use crate::run::{self, Conversation, Driver, Finish, Finished, RunConfig, ToolContext};
+use crate::run::{self, Conversation, Driver, Finished, RunConfig, ToolContext};
 use crate::usage::Tally;
 use crate::workflow::plugin::Standing;
 use crate::workflow::{HostCatalog, InputType, Output};
@@ -364,7 +364,6 @@ impl AppHost<'_> {
                 turn: self.turn.clone(),
                 legacy: self.legacy,
                 facts: std::mem::take(&mut self.document_facts),
-                finish: Finish::StepResult,
                 pages: self.pages.take(),
             };
             let person = &mut *self.person;
@@ -1434,11 +1433,10 @@ fn attach(
     if sheets.is_empty() {
         return Ok(());
     }
-    // Read on this computer whatever the model: assist.document_text
-    // serves the text, by title.
-    let mut capabilities = host.config.profile.capabilities.clone();
-    capabilities.native_pdf = false;
-    let mut prepared = documents::prepare(&sheets, &capabilities).map_err(|e| e.to_string())?;
+    // Read on this computer: assist.document_text serves the text, by
+    // title.
+    let mut prepared = documents::prepare(&sheets, &host.config.profile.capabilities)
+        .map_err(|e| e.to_string())?;
     let mut attached: Map<String, Value> = Map::new();
     for (owner, fact) in owners.iter().zip(&prepared.facts) {
         if let Value::Array(list) = attached

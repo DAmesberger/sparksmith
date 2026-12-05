@@ -639,6 +639,7 @@ mod tests {
             n,
             event,
             state_sha256: String::new(),
+            state_bytes: 0,
             requests: vec![Request::Record { decisions }],
             fuel: 0,
             ms: 0.0,

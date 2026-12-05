@@ -16,7 +16,7 @@ use sparksmith_core::{Project, fabrication::preflight};
 use std::io::{Cursor, Read, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// One export.
 #[derive(Clone, Debug)]
@@ -121,37 +121,29 @@ pub fn export(
     }
     step(2, "Making Gerber, drill and assembly files")?;
     let start = Instant::now();
-    let mut set = fabrication::generate(&snapshot, &request.options, checks)?;
-    timed("generate", start);
-    let drawing = set.drawing.take();
-    if let Some(data) = &drawing {
-        step(3, "Drawing the fabrication and assembly PDFs")?;
-        let start = Instant::now();
-        let stem = fabrication::base_name(snapshot.project(), &request.options)?;
-        for (suffix, description, bytes) in [
-            (
-                "fabrication.pdf",
-                "Fabrication drawing",
-                crate::fab_drawings::fabrication_pdf(data)?,
-            ),
-            (
-                "assembly.pdf",
-                "Assembly drawing",
-                crate::fab_drawings::assembly_pdf(data)?,
-            ),
-        ] {
-            if bytes.is_empty() {
-                continue;
+    // The drawings are printed twice: once without the identity, for the
+    // release digest, and once stating it.
+    let mut drawn = Duration::ZERO;
+    let mut set =
+        fabrication::generate_printed(&snapshot, &request.options, checks, &mut |data, stem| {
+            if drawn.is_zero() {
+                step(3, "Drawing the fabrication and assembly PDFs")?;
             }
-            set.push(FabFile {
-                name: format!("{stem}-{suffix}"),
-                group: FileGroup::Drawing,
-                description: description.into(),
-                bytes,
-            })?;
-        }
-        timed("drawings", start);
+            let start = Instant::now();
+            let files = crate::fab_drawings::files(data, stem);
+            drawn += start.elapsed();
+            files
+        })?;
+    timed("generate", start.checked_add(drawn).unwrap_or(start));
+    if set.drawing.is_some() {
+        timed(
+            "drawings",
+            Instant::now()
+                .checked_sub(drawn)
+                .unwrap_or_else(Instant::now),
+        );
     }
+    let drawing = set.drawing.take();
     #[cfg(any(test, feature = "seeded-faults"))]
     seeded::apply(&request.output, &mut set.files);
     const READING: &str = "Reading the files back";

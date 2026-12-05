@@ -25,6 +25,24 @@ pub(crate) fn shipped() -> Vec<Listed> {
     load::list(Some(&folder), None, &HostCatalog)
 }
 
+/// The shipped workflows and the step runner's fixture workflow
+/// (`test-step-runner`) (`crates/automation/tests/fixtures/workflows`), listed as
+/// shipped: the window's tests run the step cards with it.
+pub(crate) fn with_fixture() -> Vec<Listed> {
+    let mut listed = shipped();
+    listed.extend(fixture());
+    listed.sort_by(|a, b| a.id.cmp(&b.id));
+    listed
+}
+
+/// The step runner's fixture workflow alone, listed as shipped: a dropped PDF
+/// offers its card only.
+pub(crate) fn fixture() -> Vec<Listed> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/workflows");
+    load::list(Some(&folder), None, &HostCatalog)
+}
+
 #[derive(Clone, Debug)]
 struct Node {
     role: Role,
@@ -48,7 +66,7 @@ impl Chat {
         let dir = tempfile::tempdir()?;
         let ctx = egui::Context::default();
         sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
-        let cards = WorkflowCards::with(shipped(), Some(dir.path().join("conversation")));
+        let cards = WorkflowCards::with(fixture(), Some(dir.path().join("conversation")));
         Ok(Self {
             ctx,
             size,
@@ -248,7 +266,7 @@ fn card(chat: &mut Chat, step: &str, card: ControlCard) {
 fn started(chat: &mut Chat) {
     chat.cards.event(&WorkflowEvent::Started {
         run: "run-1".into(),
-        workflow: "datasheet-to-component".into(),
+        workflow: "test-step-runner".into(),
         version: "1.0".into(),
         digest: "sha256:0".into(),
         label: "Datasheet → component: TLV75733PDBVR".into(),
@@ -302,7 +320,7 @@ fn a_dropped_pdf_offers_the_datasheet_workflow() -> Fallible {
         else {
             return Err(format!("{:?}", chat.actions).into());
         };
-        assert_eq!(workflow, "datasheet-to-component");
+        assert_eq!(workflow, "test-step-runner");
         let copy = chat.dir.path().join("conversation").join("tlv757p.pdf");
         assert_eq!(
             Value::Object(inputs.clone()),
@@ -330,12 +348,12 @@ fn the_conversation_fills_one_card() -> Fallible {
     let pdf = chat.pdf("tlv757p.pdf")?;
     chat.cards.attach(std::slice::from_ref(&pdf));
     chat.read()?;
-    let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
+    let card = chat.cards.offer("test-step-runner", Map::new(), "")?;
     let mut part = Map::new();
     part.insert("part".into(), json!("TLV75733PDBVR"));
     let again = chat
         .cards
-        .offer("datasheet-to-component", part, "You named the part.")?;
+        .offer("test-step-runner", part, "You named the part.")?;
     assert_eq!(card, again);
     assert_eq!(chat.cards.offers(), 1);
     chat.settle();
@@ -358,7 +376,7 @@ fn a_file_read_before_is_ready_when_chosen_again() -> Fallible {
     let pdf = chat.pdf("tlv757p.pdf")?;
     chat.cards.attach(std::slice::from_ref(&pdf));
     chat.read()?;
-    let card = chat.cards.offer("datasheet-to-component", Map::new(), "")?;
+    let card = chat.cards.offer("test-step-runner", Map::new(), "")?;
     // The attached file filled it already; a pick of the same file keeps it.
     chat.cards.picked(&card, "datasheets", vec![pdf]);
     chat.settle();
@@ -390,11 +408,9 @@ fn a_file_no_workflow_takes_is_named() -> Fallible {
 #[test]
 fn just_chat_declines_the_offer() -> Fallible {
     let mut chat = Chat::new(SIZES[1])?;
-    let card = chat.cards.offer(
-        "datasheet-to-component",
-        Map::new(),
-        "You asked for a part.",
-    )?;
+    let card = chat
+        .cards
+        .offer("test-step-runner", Map::new(), "You asked for a part.")?;
     chat.settle();
     assert!(chat.has("You asked for a part."));
     chat.key(egui::Key::Escape);
@@ -839,37 +855,37 @@ fn numbers_read_as_the_command_wire_does() -> Fallible {
 /// The palette and the `/` menu list workflows from their data, by words
 /// of the title, summary or intents.
 #[test]
-fn palette_and_slash_rows_come_from_the_workflows() {
+fn palette_and_slash_rows_come_from_the_workflows() -> Fallible {
     let listed = shipped();
-    // The two datasheet workflows, and the part plugin the library ships.
+    // The body workflow and the part plugin; the retired datasheet
+    // workflow no longer ships.
     let ids = |rows: Vec<MenuRow>| -> Vec<String> { rows.into_iter().map(|r| r.id).collect() };
     assert_eq!(
         ids(palette_rows(&listed, "datasheet")),
-        ["datasheet-to-body", "datasheet-to-component", "part-design"]
-            .map(|id| format!("{PALETTE_PREFIX}{id}"))
+        ["datasheet-to-body", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
-    let rows = palette_rows(&listed, "component");
-    assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].title, "Assistant: Datasheet → component");
-    assert_eq!(
-        rows[0].id,
-        format!("{PALETTE_PREFIX}datasheet-to-component")
-    );
-    assert!(rows[0].enabled);
-    // An intent's words: the datasheet workflow's and the part plugin's.
+    let rows = palette_rows(&listed, "part design");
+    let row = rows
+        .iter()
+        .find(|r| r.title == "Assistant: Part design")
+        .ok_or(format!("{rows:?}"))?;
+    assert_eq!(row.id, format!("{PALETTE_PREFIX}part-design"));
+    assert!(row.enabled);
+    // An intent's words: the part plugin's.
     assert_eq!(
         ids(palette_rows(&listed, "assistant: chip")),
-        ["datasheet-to-component", "part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
+        ["part-design"].map(|id| format!("{PALETTE_PREFIX}{id}"))
     );
     assert!(palette_rows(&listed, "route the usb pair").is_empty());
     assert_eq!(menu_rows(&listed, "").len(), listed.len());
+    Ok(())
 }
 
 /// The `/` menu: Enter on the highlighted workflow shows its card.
 #[test]
 fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
     let ctx = egui::Context::default();
-    let mut cards = WorkflowCards::with(shipped(), None);
+    let mut cards = WorkflowCards::with(with_fixture(), None);
     let mut chosen = None;
     for pressed in [true, false] {
         let input = egui::RawInput {
@@ -888,7 +904,7 @@ fn the_slash_menu_shows_the_chosen_workflows_card() -> Fallible {
             }
         });
     }
-    assert_eq!(chosen.as_deref(), Some("datasheet-to-component"));
+    assert_eq!(chosen.as_deref(), Some("test-step-runner"));
     assert_eq!(cards.items.len(), 1);
     Ok(())
 }
@@ -901,10 +917,10 @@ fn a_workspace_signal_offers_what_names_it() -> Fallible {
     assert!(chat.cards.workspace("pcb").is_empty());
     assert!(chat.cards.workspace("component").is_empty());
     let folder = chat.dir.path().join("workflows");
-    let ours = folder.join("datasheet-to-component");
+    let ours = folder.join("test-step-runner");
     std::fs::create_dir_all(&ours)?;
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../library/assist/workflows/datasheet-to-component");
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
     let text = std::fs::read_to_string(shipped.join("workflow.json"))?.replace(
         r#""offer_when": [{"attachment": "application/pdf"}]"#,
         r#""offer_when": [{"attachment": "application/pdf"}, {"workspace": "component"}]"#,
@@ -1238,5 +1254,37 @@ fn a_file_picked_goes_to_the_input_it_was_picked_for() -> Fallible {
         "{values:?}"
     );
     assert!(values.get("artwork").is_none(), "{values:?}");
+    Ok(())
+}
+
+/// The person's part name reaches part design's card whole, its maker
+/// included ("Espressif ESP32-S31-WROOM-3", the ESP32 desktop run's bug
+/// 2): the card holds what the offer gives, and the run starts with it.
+#[test]
+fn a_part_name_with_its_maker_reaches_the_part_design_card_whole() -> Fallible {
+    let mut chat = Chat::new(SIZES[1])?;
+    // Part design, as shipped.
+    chat.cards = WorkflowCards::with(shipped(), Some(chat.dir.path().join("conversation")));
+    let pdf = chat.pdf("wroom3.pdf")?;
+    chat.cards.attach(std::slice::from_ref(&pdf));
+    chat.read()?;
+    let mut part = Map::new();
+    part.insert("part".into(), json!("Espressif ESP32-S31-WROOM-3"));
+    chat.cards
+        .offer("part-design", part, "You asked for this module.")?;
+    chat.settle();
+    assert!(chat.has("Part design"), "{:?}", chat.names());
+    // Accepted as offered: the run starts with the name whole.
+    chat.key(egui::Key::Enter);
+    let [
+        CardAction::Start {
+            workflow, inputs, ..
+        },
+    ] = chat.actions.as_slice()
+    else {
+        return Err(format!("{:?}", chat.actions).into());
+    };
+    assert_eq!(workflow, "part-design");
+    assert_eq!(inputs["part"], "Espressif ESP32-S31-WROOM-3");
     Ok(())
 }

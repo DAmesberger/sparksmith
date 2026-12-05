@@ -7,8 +7,8 @@
 //! project at `--out` with the review report beside it (`.review.json`,
 //! `.review.md`), also when it ends early; a run that makes no body says
 //! so, and one that asked the model nothing writes nothing. Ctrl-C ends it
-//! like the app's Stop. The model flags, `--record` and `--replay` are `design-part`'s.
-use super::design_part::{Console, ModelFlags, connect, installed_workflow};
+//! like the app's Stop. The model flags, `--record` and `--replay` are in `models`.
+use super::models::{Console, ModelFlags, connect, installed_workflow};
 use super::{Result, interrupt};
 use serde_json::Value;
 use sparksmith_assist::Datasheet;
@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 pub const USAGE: &str =
     "design-body --project FILE.sparksmith --designator REF --datasheet PDF [--datasheet …]
-              [--photo URL|FILE]… [--notes TEXT] --out NEW.sparksmith [model flags as design-part]
+              [--photo URL|FILE]… [--notes TEXT] --out NEW.sparksmith [model flags]
                                    give a placed part a generated 3D body fitted to its footprint
                                    (the body workflow, headless); every part sharing its package
                                    changes; writes the project and its .review.md/.review.json";

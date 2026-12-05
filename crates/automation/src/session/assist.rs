@@ -32,8 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sparksmith_core::functions::MAX_FUNCTIONS;
 use sparksmith_core::library::pinout::{
-    MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS, PinoutAccept,
-    PinoutTarget,
+    MAX_PINOUT_PERIPHERALS, MAX_PINOUT_PINS, MAX_PINOUT_RULES, MAX_PINOUT_VARIANTS,
+    MAX_ROW_NUMBERS, PinoutAccept, PinoutTarget,
 };
 use sparksmith_core::{LibraryCommand, Operation, Query};
 use std::collections::BTreeMap;
@@ -100,6 +100,10 @@ struct EncodedImage {
 pub(super) struct PinoutEditReply {
     handle: String,
     changed: BTreeMap<&'static str, usize>,
+    /// Rows this edit replaced under another name (`r26: IO26, now GND`):
+    /// two answers for one row that disagree, for the caller to settle.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    renamed: Vec<String>,
     document: DocumentSummary,
 }
 
@@ -254,6 +258,42 @@ pub struct WorkingPreviewParams {
     /// Replaces the working document before the preview.
     #[serde(default)]
     pub document: Option<Map<String, Value>>,
+}
+
+/// `assist.pinout_rows`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PinoutRowsParams {
+    /// The working document; may be left out while there is one.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// The first row to give, 1-based, in the document's order.
+    pub from: usize,
+    /// How many rows to give, at most 40 a call.
+    pub count: usize,
+}
+
+/// `assist.pinout_rows`' answer: the rows asked for, as far as the
+/// document has them.
+#[derive(Serialize, JsonSchema)]
+pub(super) struct PinoutRowsReply {
+    handle: String,
+    /// How many rows the document has.
+    total: usize,
+    rows: Vec<PinoutRowView>,
+}
+
+/// One row: where it stands, its key and name, its function labels and its
+/// default.
+#[derive(Serialize, JsonSchema)]
+pub(super) struct PinoutRowView {
+    /// Its place in the document, 1-based.
+    at: usize,
+    row: String,
+    name: String,
+    functions: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<String>,
 }
 
 /// `assist.pinout_apply`.
@@ -621,7 +661,8 @@ impl Session {
         } else {
             std::mem::take(&mut working.pinout)
         };
-        let changes = edit(&mut doc, params).map_err(|why| {
+        let mut renamed = Vec::new();
+        let changes = edit(&mut doc, params, &mut renamed).map_err(|why| {
             refused(
                 "assist.pinout_edit",
                 format!("{why}; the working document is unchanged"),
@@ -633,7 +674,52 @@ impl Session {
         Ok(serde_json::to_value(PinoutEditReply {
             handle,
             changed: changes,
+            renamed,
             document: summary,
+        })?)
+    }
+
+    /// `assist.pinout_rows`: a run of the working document's rows, so a
+    /// caller reading a long pin table keeps only the rows in hand.
+    pub(super) fn pinout_rows(&mut self, params: PinoutRowsParams) -> Result<Value> {
+        if params.from == 0 || params.count == 0 || params.count > MAX_EDIT_PINS {
+            return Err(refused(
+                "assist.pinout_rows",
+                format!(
+                    "give from (the first row, 1-based) and count (1 to {MAX_EDIT_PINS} rows a call)"
+                ),
+            ));
+        }
+        let handle = self.working_handle(params.handle.as_deref(), false, false)?;
+        let empty = Vec::new();
+        let pins = self
+            .assist
+            .working
+            .get(&handle)
+            .and_then(|w| w.pinout.get("pins"))
+            .and_then(Value::as_array)
+            .unwrap_or(&empty);
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let rows = pins
+            .iter()
+            .enumerate()
+            .skip(params.from - 1)
+            .take(params.count)
+            .map(|(at, pin)| PinoutRowView {
+                at: at + 1,
+                row: text(&pin["row"]),
+                name: text(&pin["name"]),
+                functions: pin["functions"]
+                    .as_array()
+                    .map(|fs| fs.iter().map(|f| text(&f["label"])).collect())
+                    .unwrap_or_default(),
+                default: pin["default"].as_str().map(str::to_owned),
+            })
+            .collect();
+        Ok(serde_json::to_value(PinoutRowsReply {
+            handle,
+            total: pins.len(),
+            rows,
         })?)
     }
 
@@ -836,9 +922,29 @@ fn page_list(text: &str) -> std::result::Result<Vec<u32>, String> {
 }
 
 /// Apply `params`' changes to `doc`; the change counts, or why not.
+/// The rows of `pins` that replace a row of `doc` under another name, each
+/// as `row: old name, now new name`.
+fn renamed_rows(doc: &Map<String, Value>, pins: &[Map<String, Value>]) -> Vec<String> {
+    let held = doc.get("pins").and_then(Value::as_array);
+    pins.iter()
+        .filter_map(|pin| {
+            let row = pin.get("row")?.as_str()?;
+            let now = pin.get("name")?.as_str()?;
+            let was = held?
+                .iter()
+                .find(|p| p["row"].as_str() == Some(row))?
+                .get("name")?
+                .as_str()?;
+            (!was.trim().eq_ignore_ascii_case(now.trim()))
+                .then(|| format!("{row}: {was}, now {now}"))
+        })
+        .collect()
+}
+
 fn edit(
     doc: &mut Map<String, Value>,
     params: PinoutEditParams,
+    renamed: &mut Vec<String>,
 ) -> std::result::Result<BTreeMap<&'static str, usize>, String> {
     let mut changes = BTreeMap::new();
     if let Some(format) = params.format {
@@ -865,7 +971,12 @@ fn edit(
     )?;
     changes.insert("peripherals added", a);
     changes.insert("peripherals replaced", r);
-    let (a, r) = upsert(doc, "pins", "row", params.pins, MAX_PINOUT_PINS)?;
+    let mut pins = params.pins;
+    for pin in &mut pins {
+        printed_numbers(pin)?;
+    }
+    renamed.extend(renamed_rows(doc, &pins));
+    let (a, r) = upsert(doc, "pins", "row", pins, MAX_PINOUT_PINS)?;
     changes.insert("pins added", a);
     changes.insert("pins replaced", r);
     let (a, r) = upsert(doc, "rules", "label", params.rules, MAX_PINOUT_RULES)?;
@@ -887,6 +998,82 @@ fn edit(
     changes.insert("defaults set", set_defaults(doc, &params.defaults)?);
     changes.retain(|_, n| *n > 0);
     Ok(changes)
+}
+
+/// A row's numbers as the table prints them, one row still: a variant's
+/// number given as text that lists several (`"1, 2, 26, 72~90"`) becomes
+/// the list of each, ranges expanded, so the row is one terminal on every
+/// pad it names. A malformed range refuses the edit, naming it.
+fn printed_numbers(pin: &mut Map<String, Value>) -> std::result::Result<(), String> {
+    let Some(Value::Object(numbers)) = pin.get_mut("number") else {
+        return Ok(());
+    };
+    for value in numbers.values_mut() {
+        let Value::String(text) = value else {
+            continue;
+        };
+        let each = expand_numbers(text)?;
+        if each.len() > 1 {
+            *value = Value::Array(each.into_iter().map(Value::String).collect());
+        }
+    }
+    Ok(())
+}
+
+/// The pin numbers `text` prints: a list separated by commas or
+/// semicolons, each a number or a range `A~B` or `A-B` of numbers with
+/// the same letters before them (`72~90`, `A1-A4`). A `-` between other
+/// things is part of one number (`EP-1`). A range that does not read, runs
+/// backwards, mixes letters, or names more than [`MAX_ROW_NUMBERS`]
+/// numbers is refused with its words.
+pub(crate) fn expand_numbers(text: &str) -> std::result::Result<Vec<String>, String> {
+    // A number's letters and its count (`A12` → ("A", 12)).
+    fn split(token: &str) -> Option<(&str, u32)> {
+        let at = token.find(|c: char| c.is_ascii_digit())?;
+        let (letters, digits) = token.split_at(at);
+        if letters.chars().any(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        Some((letters, digits.parse().ok()?))
+    }
+    let mut out = Vec::new();
+    for token in text
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let ranged = token.split_once('~').or_else(|| {
+            token
+                .split_once('-')
+                .filter(|(a, b)| split(a.trim()).is_some() && split(b.trim()).is_some())
+        });
+        let Some((a, b)) = ranged else {
+            out.push(token.to_owned());
+            continue;
+        };
+        let bad =
+            || format!("the pin numbers \"{token}\" are not a range of numbers such as 72~90");
+        let ((la, from), (lb, to)) = (
+            split(a.trim()).ok_or_else(bad)?,
+            split(b.trim()).ok_or_else(bad)?,
+        );
+        if la != lb || to < from {
+            return Err(bad());
+        }
+        let count = usize::try_from(to - from + 1).unwrap_or(usize::MAX);
+        if out.len().saturating_add(count) > MAX_ROW_NUMBERS {
+            return Err(format!(
+                "the pin numbers \"{text}\" name more than {MAX_ROW_NUMBERS} pins in one row"
+            ));
+        }
+        out.extend((from..=to).map(|n| format!("{la}{n}")));
+    }
+    if out.len() > MAX_ROW_NUMBERS {
+        return Err(format!(
+            "the pin numbers \"{text}\" name more than {MAX_ROW_NUMBERS} pins in one row"
+        ));
+    }
+    Ok(out)
 }
 
 /// Take each function out of its row: the row must be in the document,
@@ -1237,6 +1424,7 @@ fn summarise(listed: &Listed) -> WorkflowSummary {
                         name: name.clone(),
                         ty: input.ty,
                         title: input.title.clone(),
+                        help: input.help.clone(),
                         optional: input.optional,
                     })
                     .collect(),
@@ -1303,6 +1491,33 @@ pub fn compact_plan(plan: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A module's pin table prints one GND row for 32 pads: a list with
+    /// ranges in "~" or "-". Each is a number of the one row; a range that
+    /// does not read is refused with its words.
+    #[test]
+    fn a_rows_printed_numbers_expand_lists_and_ranges() {
+        let gnd = expand_numbers("1, 2, 26, 47, 48, 72~90, 92~99");
+        let mut expected: Vec<String> = ["1", "2", "26", "47", "48"].map(String::from).to_vec();
+        expected.extend((72..=90).map(|n| n.to_string()));
+        expected.extend((92..=99).map(|n| n.to_string()));
+        assert_eq!(gnd, Ok(expected));
+        assert_eq!(
+            expand_numbers("A1-A4; B2"),
+            Ok(["A1", "A2", "A3", "A4", "B2"].map(String::from).to_vec())
+        );
+        // One number stays one, a dash in a name included.
+        assert_eq!(expand_numbers("12"), Ok(vec!["12".to_owned()]));
+        assert_eq!(expand_numbers("EP-1"), Ok(vec!["EP-1".to_owned()]));
+        // Malformed ranges, each named.
+        for bad in ["72~", "90~72", "A1~B4", "~5"] {
+            let why = expand_numbers(&format!("1, {bad}"))
+                .err()
+                .unwrap_or_default();
+            assert!(why.contains(&format!("\"{bad}\"")), "{bad}: {why}");
+        }
+        assert!(expand_numbers("1~1000").is_err());
+    }
 
     #[test]
     fn page_lists_read_ranges_and_refuse_nonsense() {

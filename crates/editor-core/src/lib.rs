@@ -1806,6 +1806,32 @@ impl Engine {
         Ok(())
     }
 
+    /// Take what `built`, a [`Self::fork`] of this document taken at
+    /// `expected_revision`, made of it as one undo step titled `title`: a
+    /// long job (an import into the open project) works on its own fork and
+    /// lands here once. Refused, nothing changed, when this document moved
+    /// since `expected_revision`: never overwritten. (The fork's own
+    /// opening may have moved: a job may rebuild its document whole.)
+    pub fn adopt_built(
+        &mut self,
+        expected_revision: u64,
+        built: Engine,
+        title: &'static str,
+    ) -> Result<()> {
+        self.check_revision(expected_revision)?;
+        built.to_file().validate()?;
+        if built.document == self.document {
+            return Ok(());
+        }
+        let step = Step {
+            title,
+            area: Area::Project,
+            subject: None,
+            label: None,
+        };
+        self.commit(built.document, step)
+    }
+
     /// Forget the undo and redo steps: what a host built step by step (an
     /// import) is a document to start from, as an opened file is.
     pub fn clear_history(&mut self) {

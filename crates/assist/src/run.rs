@@ -1,28 +1,25 @@
-//! The tool loop of a run, on any backend: a goal, the six verbs, a budget,
-//! events and a recording. Every tool call goes through
+//! The tool loop of a workflow's model step, on any backend: the six
+//! verbs, a budget, events and a recording. Every tool call goes through
 //! [`dispatch_tool_call`] into the verbs ([`crate::verbs`]), and so through
-//! the front door and its gate as the built-in agent.
-//!
-//! The run ends when the review check (`query library.review_check`)
-//! accepts the model's report: that report is the run's. The same loop
+//! the front door and its gate as the built-in agent. The loop
 //! ([`converse`]) runs each model step of a workflow
-//! ([`crate::workflow::runner`]), which ends when `assist.step_result`
-//! accepts the step's answer.
+//! ([`crate::workflow::runner`]) and of a plugin's harness, and ends when
+//! `assist.step_result` accepts the step's answer.
+
 use crate::desk::{self, Called, Desk};
-use crate::documents::{self, Prepared};
+use crate::documents;
 use crate::harness::{CondenseHistory, ShapeReply, SurfaceStrategy};
 use crate::model::{
     Budget, Image, Message, ModelBackend, ModelProfile, ModelRequest, Part, Role, StopReason,
     ToolSpec, appended_chars,
 };
 use crate::profile::{AssistLibrary, ReachProfile, RunProfile};
-use crate::report::{self, RequestFacts, ReviewReport, RunFacts};
+use crate::report::{RequestFacts, RunFacts};
 use crate::usage::Tally;
 use crate::verbs;
-use crate::{CallState, Error, Event, Goal, Outcome, Result, Stop, legacy};
+use crate::{CallState, Error, Event, Result, Stop, legacy};
 use serde_json::{Value, json};
-use sparksmith_automation::session::assist::Documents;
-use sparksmith_automation::{Grant, Session};
+use sparksmith_automation::Grant;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -131,25 +128,14 @@ pub(crate) enum ToolOutcome {
         /// Images that go with the text (a rendered datasheet page).
         images: Vec<Image>,
     },
-    /// The review check accepted the model's report: the run is complete.
-    Report(Box<ReviewReport>),
     /// `assist.step_result` accepted the answer of a workflow's model step.
     Step(Value),
-}
-
-/// What ends a conversation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Finish {
-    /// `library.review_check` accepts the report: a whole datasheet run.
-    Report,
-    /// `assist.step_result` accepts the answer: a workflow's model step.
-    StepResult,
 }
 
 /// What a finished conversation produced.
 #[derive(Debug)]
 pub(crate) enum Finished {
-    Report(Box<ReviewReport>),
+    /// The step's accepted answer.
     Step(Value),
 }
 
@@ -164,8 +150,7 @@ pub(crate) struct ToolContext<'a> {
     pub(crate) legacy: bool,
     /// Reported in the review: which document's pages the model looked at.
     pub(crate) facts: Vec<documents::DocumentFacts>,
-    /// What ends the conversation.
-    pub(crate) finish: Finish,
+
     /// Renders a page ahead of the call that views it.
     pub(crate) pages: Option<documents::PageRenderer>,
 }
@@ -226,14 +211,7 @@ fn dispatch_tool_call(
     }
     let mut result = answer["result"].clone();
     let entry = arguments["name"].as_str().unwrap_or_default();
-    if verb == verbs::QUERY && entry == "library.review_check" && context.finish == Finish::Report {
-        return (label, review(&arguments, result));
-    }
-    if verb == verbs::QUERY
-        && entry == "assist.step_result"
-        && context.finish == Finish::StepResult
-        && result["accepted"] == true
-    {
+    if verb == verbs::QUERY && entry == "assist.step_result" && result["accepted"] == true {
         let mut params = arguments["params"].clone();
         if sparksmith_automation::mcp::lenient::read_params(entry, &mut params).is_ok() {
             return (label, ToolOutcome::Step(params["result"].clone()));
@@ -323,28 +301,6 @@ fn label(verb: &str, input: &Value) -> String {
     }
 }
 
-/// The review check's answer: the report when it was accepted, else the
-/// problems as a refusal the model reads.
-fn review(arguments: &Value, result: Value) -> ToolOutcome {
-    if result["accepted"] != true {
-        return reply(result, true, None);
-    }
-    let mut params = arguments["params"].clone();
-    if sparksmith_automation::mcp::lenient::read_params("library.review_check", &mut params)
-        .is_err()
-    {
-        return reply(result, true, None);
-    }
-    match serde_json::from_value::<ReviewReport>(params["report"].clone()) {
-        Ok(report) => ToolOutcome::Report(Box::new(report)),
-        Err(e) => reply(
-            json!({"refused": format!("not a review report: {e}")}),
-            true,
-            None,
-        ),
-    }
-}
-
 fn reply(mut value: Value, error: bool, step: Option<String>) -> ToolOutcome {
     integers_as_text(&mut value);
     let mut text = value.to_string();
@@ -407,43 +363,6 @@ pub(crate) fn summary(outcome: &Value) -> String {
     }
 }
 
-/// The first request's message: datasheets, then the goal. `note` tells a
-/// model what it got instead of the PDFs.
-fn first_message(goal: &Goal, prepared: &Prepared) -> Message {
-    let mut content = prepared.parts.clone();
-    let mut text = format!(
-        "Create the part \"{}\" from these datasheets. {}",
-        goal.name, goal.notes
-    );
-    if let Some(note) = &prepared.note {
-        text = format!("{note}\n\n{text}");
-    }
-    content.push(Part::text(text));
-    Message {
-        role: Role::User,
-        content,
-    }
-}
-
-/// The checks that can fail before anything is sent.
-fn preflight(config: &RunConfig, prepared: &Prepared, prompt: u64) -> Result<()> {
-    let profile = &config.profile;
-    let caps = &profile.capabilities;
-    if !caps.tool_calling {
-        return Err(Error::Unsupported(format!(
-            "Create from datasheet works through tools, and {} is declared without tool calling",
-            profile.model
-        )));
-    }
-    if prompt.saturating_add(MIN_OUTPUT_ROOM) > caps.context_tokens {
-        return Err(Error::Unsupported(format!(
-            "the datasheets and tools come to about {prompt} tokens ({} of them the datasheets), which does not fit the {} tokens declared for {} with room to answer. Give fewer or shorter datasheets, or a larger context",
-            prepared.tokens, caps.context_tokens, profile.model
-        )));
-    }
-    Ok(())
-}
-
 /// The system prompt of a run: the run profile's additions on the shipped
 /// base prompt.
 pub(crate) fn system_prompt(config: &RunConfig) -> Result<String> {
@@ -488,82 +407,6 @@ pub(crate) fn run_facts(config: &RunConfig, backend: &dyn ModelBackend) -> RunFa
     }
 }
 
-/// Run the tool loop until the model submits its report, a cap is reached,
-/// the run is cancelled or the backend fails. Drafts land in `session`;
-/// nothing is saved or published here.
-pub fn run(
-    goal: &Goal,
-    config: &RunConfig,
-    backend: &mut dyn ModelBackend,
-    session: &mut Session,
-    events: &mut dyn FnMut(Event),
-    cancel: &AtomicBool,
-) -> Result<Outcome> {
-    let profile = &config.profile;
-    profile.check()?;
-    let harness = config.harness_for(None, None)?;
-    let mut prepared = documents::prepare(&goal.datasheets, &profile.capabilities)?;
-    let system = system_prompt(config)?;
-    let specs = tool_specs(&config.run_profile);
-    // Without a count: the documents, the tools and the system prompt.
-    let estimate = first_estimate(&system, &specs, prepared.tokens);
-    preflight(config, &prepared, estimate)?;
-    let messages = vec![first_message(goal, &prepared)];
-    session.ensure_generators();
-    let pages = prepared.pages.renderer();
-    let lent: Box<dyn Documents> = Box::new(std::mem::take(&mut prepared.pages));
-    let attached = session.attach_documents(Some(lent));
-    let mut context = ToolContext {
-        desk: &mut *session,
-        grant: config.reach.grant(),
-        turn: None,
-        legacy: backend.legacy_tools(),
-        facts: std::mem::take(&mut prepared.facts),
-        finish: Finish::Report,
-        pages: Some(pages),
-    };
-    let mut tally = Tally::default();
-    let mut facts = run_facts(config, backend);
-    let started = Instant::now();
-    let conversation = Conversation {
-        harness: &harness,
-        system: &system,
-        specs: &specs,
-        messages,
-        first_estimate: estimate,
-        document_tokens: prepared.tokens,
-        max_requests: config.budget.max_requests,
-        retry_refused_answer: 0,
-    };
-    let (stop, finished) = converse(
-        &mut Driver {
-            config,
-            backend,
-            context: &mut context,
-            tally: &mut tally,
-            facts: &mut facts,
-            started,
-            events,
-            cancel,
-        },
-        conversation,
-    );
-    let report = match finished {
-        Some(Finished::Report(report)) => Some(*report),
-        _ => None,
-    };
-    facts.elapsed_seconds = started.elapsed().as_secs_f64();
-    facts.documents = std::mem::take(&mut context.facts);
-    drop(context);
-    session.attach_documents(attached);
-    report::finish_facts(&mut facts, &tally, &stop, session);
-    Ok(Outcome {
-        report,
-        stop,
-        facts,
-    })
-}
-
 /// One conversation's opening: the system prompt, the tools, the first
 /// messages, and what the loop estimates and stops by.
 pub(crate) struct Conversation<'a> {
@@ -600,7 +443,7 @@ pub(crate) struct Driver<'a, 'c> {
 }
 
 /// The tool loop of one conversation: requests until the finishing call is
-/// accepted ([`Finish`]), a cap is reached, it is cancelled or the backend
+/// accepted (`assist.step_result`), a cap is reached, it is cancelled or the backend
 /// fails. Usage adds to the driver's tally and facts.
 pub(crate) fn converse(
     driver: &mut Driver<'_, '_>,
@@ -623,7 +466,7 @@ pub(crate) fn converse(
         max_requests,
         ..*budget
     };
-    let finish = driver.context.finish;
+
     let started = driver.started;
     let cancel = driver.cancel;
     let events = &mut *driver.events;
@@ -832,18 +675,20 @@ pub(crate) fn converse(
             ));
         }
         if calls.is_empty() {
-            if was_cut || nudges < MAX_NUDGES {
+            // A step whose only call is its answer, answered in text (the
+            // answer written out instead of called): one more request, told
+            // to make the call.
+            let answered_in_text = !was_cut && retry_refused_answer > 0;
+            answer_refused |= answered_in_text;
+            if was_cut || nudges < MAX_NUDGES || answered_in_text {
                 nudges += 1;
                 let text = if was_cut {
                     "Your reply was cut off at the output limit. Continue with smaller steps (pin rows in chunks of at most 40 with assist.pinout_edit)."
                 } else {
-                    match finish {
-                        Finish::Report => {
-                            "Continue with the tools; finish with query library.review_check."
-                        }
-                        Finish::StepResult => {
-                            "Continue with the tools; finish with query assist.step_result."
-                        }
+                    if answered_in_text {
+                        "An answer written as text is not read: send it by calling query assist.step_result with {\"step\": …, \"result\": …}."
+                    } else {
+                        "Continue with the tools; finish with query assist.step_result."
                     }
                 };
                 appended += text.len() as u64;
@@ -896,9 +741,8 @@ pub(crate) fn converse(
                 continue;
             }
             harness.surface_view.apply(&name, &mut input);
-            let answering = finish == Finish::StepResult
-                && name == verbs::QUERY
-                && input["name"] == "assist.step_result";
+            let answering = name == verbs::QUERY && input["name"] == "assist.step_result";
+
             events(row(CallState::Running {
                 input: input.clone(),
             }));
@@ -929,15 +773,6 @@ pub(crate) fn converse(
                 });
             }
             match outcome {
-                ToolOutcome::Report(r) => {
-                    let text = "Report received.";
-                    events(row(CallState::Done {
-                        reply: text.into(),
-                        step: None,
-                    }));
-                    finished = Some(Finished::Report(r));
-                    results.push(result(id, text, false, Vec::new()));
-                }
                 ToolOutcome::Step(answer) => {
                     let text = "Answer accepted.";
                     events(row(CallState::Done {
@@ -1001,10 +836,7 @@ pub(crate) fn converse(
             content: results,
         });
         if finished.is_some() {
-            break match finish {
-                Finish::Report => Stop::Submitted,
-                Finish::StepResult => Stop::Answered,
-            };
+            break Stop::Answered;
         }
         if let Some(why) = repeated.take() {
             break Stop::Repeated(why);

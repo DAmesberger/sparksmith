@@ -10,9 +10,11 @@ use crate::report::Report;
 use crate::sexpr::Node;
 use sparksmith_core::units::text::{LengthUnit, parse_length};
 
-/// Board file versions accepted: KiCad 7 (20221018) to KiCad 8 (20240108),
-/// the versions the test design uses. A newer or older file is refused.
-pub const VERSIONS: std::ops::RangeInclusive<u32> = 20221018..=20240108;
+/// Board file versions accepted: KiCad 7 (20221018) to KiCad 9 (20241229,
+/// "9.0's is 20241229" in KiCad's public developer documentation, "Maintaining
+/// Export for Older Versions"). A newer or older file is refused, naming
+/// its version: KiCad 10 boards (20260206) are not read.
+pub const VERSIONS: std::ops::RangeInclusive<u32> = 20221018..=20241229;
 /// Most footprints one board may hold (the core's instance bound).
 pub const MAX_FOOTPRINTS: usize = 4096;
 /// Most pads of one footprint.
@@ -537,7 +539,7 @@ fn opt_num(node: &Node, head: &str, path: &str) -> Result<Option<f64>> {
 }
 
 /// `(at x y [angle])`.
-fn at(node: &Node, path: &str) -> Result<(PointNm, f64)> {
+pub(crate) fn at(node: &Node, path: &str) -> Result<(PointNm, f64)> {
     let at = node
         .child("at")
         .ok_or_else(|| BoardError::Value(format!("{path}/at")))?;

@@ -300,7 +300,8 @@
     "step": "marking-page",
     "result": {
       "document": "exr6.pdf",
-      "page": 3
+      "page": 3,
+      "quote": "TOP MARKING"
     }
   },
   {

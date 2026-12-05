@@ -48,15 +48,14 @@ fn the_module_keeps_copper_out_of_its_antenna_area_on_the_board() -> Fallible {
         sparksmith_core::Engine::demo()?
     ))?)?;
     let mut s = Session::fixture(sparksmith_core::Engine::demo()?);
-    let outcome = run(
-        &goal(datasheet(&dir)?),
+    let outcome = converse_on(
         &shipped_config()?,
         &mut backend,
         &mut s,
         &mut |_| {},
         &AtomicBool::new(false),
     )?;
-    assert_eq!(outcome.stop, Stop::Submitted);
+    assert_eq!(outcome.stop, Stop::Answered);
     // The run's drafts, not the demo's own.
     let ids: Vec<u64> = s
         .engine()

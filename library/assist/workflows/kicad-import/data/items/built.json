@@ -1,6 +1,6 @@
 {"format": 1, "name": "built", "title_at": "/title",
  "parts": [
   {"part": "text", "at": "/summary", "style": "note"},
-  {"part": "table", "id": "findings", "at": "/rows", "key": "code", "columns": [
+  {"part": "table", "id": "findings", "at": "/rows", "key": "title", "columns": [
     {"id": "title", "title": "Finding", "kind": "text"},
     {"id": "count", "title": "Count", "kind": "number"}]}]}

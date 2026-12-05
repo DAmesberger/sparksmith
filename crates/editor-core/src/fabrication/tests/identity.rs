@@ -3,7 +3,10 @@
 //! names the content of the set, the same in every file of it.
 use super::Fallible;
 use crate::Engine;
-use crate::fabrication::{self, FabricationOptions, FabricationSet, ProductionSnapshot};
+use crate::fabrication::{
+    self, FabFile, FabricationOptions, FabricationSet, FileGroup, ProductionSnapshot,
+};
+use crate::model::production::Waiver;
 use crate::model::{PadFinish, Project};
 use std::path::Path;
 
@@ -194,5 +197,81 @@ fn a_first_save_gives_the_identity_and_undo_keeps_it() -> Fallible<()> {
         Some(&id),
         "a copy keeps the identity it has"
     );
+    Ok(())
+}
+
+/// The revision of `project`'s set with the drawings printed by `print`.
+fn printed_revision(
+    project: &Project,
+    print: &mut dyn FnMut(&fabrication::DrawingData, &str) -> crate::Result<Vec<FabFile>>,
+) -> Fallible<String> {
+    Ok(fabrication::generate_printed(
+        &ProductionSnapshot::resolve(project, None)?,
+        &FabricationOptions::default(),
+        &Default::default(),
+        print,
+    )?
+    .identity
+    .revision)
+}
+
+/// The revision is a function of the delivered files' bytes only: drawing
+/// data that differs (here a waiver's reason, which only the drawing's
+/// notes state) is the same release while the printed drawings are the
+/// same bytes, and another release once they differ. Data no file prints,
+/// such as the last bits of a computed coordinate, cannot change it.
+#[test]
+fn the_revision_is_a_digest_of_the_delivered_bytes_only() -> Fallible<()> {
+    let project = with_id(Engine::showcase()?.project().clone(), A);
+    let mut waived = project.clone();
+    waived.production.waivers.push(Waiver {
+        key: "board.acute_copper [{\"kind\":\"board\"}]".into(),
+        reason: "Fab-confirmed".into(),
+        accepted: Vec::new(),
+        footprints: Vec::new(),
+        given_for: None,
+    });
+    let file = |stem: &str, bytes: Vec<u8>| FabFile {
+        name: format!("{stem}-drawing.pdf"),
+        group: FileGroup::Drawing,
+        description: "Drawing".into(),
+        bytes,
+    };
+    let mut notes = Vec::new();
+    let mut constant = |data: &fabrication::DrawingData, stem: &str| {
+        notes.push(data.notes.join("\n"));
+        Ok(vec![file(stem, b"the same drawing".to_vec())])
+    };
+    let same = (
+        printed_revision(&project, &mut constant)?,
+        printed_revision(&waived, &mut constant)?,
+    );
+    assert!(
+        notes.iter().any(|n| n.contains("Fab-confirmed"))
+            && notes.iter().any(|n| !n.contains("Fab-confirmed")),
+        "the drawing data differs: {notes:?}"
+    );
+    assert_eq!(same.0, same.1, "the same delivered bytes, the same release");
+
+    let mut printing = |data: &fabrication::DrawingData, stem: &str| {
+        Ok(vec![file(stem, data.notes.join("\n").into_bytes())])
+    };
+    assert_ne!(
+        printed_revision(&project, &mut printing)?,
+        printed_revision(&waived, &mut printing)?,
+        "a drawing that prints the change is another release"
+    );
+
+    // The printed drawings join the set, after the text files.
+    let set = fabrication::generate_printed::<crate::Error>(
+        &ProductionSnapshot::resolve(&project, None)?,
+        &FabricationOptions::default(),
+        &Default::default(),
+        &mut |_: &fabrication::DrawingData, stem: &str| {
+            Ok(vec![file(stem, b"the same drawing".to_vec())])
+        },
+    )?;
+    assert!(set.files.iter().any(|f| f.name.ends_with("-drawing.pdf")));
+    assert_eq!(set.identity.revision, same.0);
     Ok(())
 }

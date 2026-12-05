@@ -391,6 +391,10 @@ fn pins_waiting() -> Fallible<Ax> {
     wait(&mut ax, "the cited page", |ax| {
         block(ax).is_some_and(|b| b.pages.ready() == 1)
     })?;
+    // And the chat's own scroll to the item has arrived, as a person sees it.
+    wait(&mut ax, "the item brought into view", |ax| {
+        !ax.app.assistant.scrolling()
+    })?;
     Ok(ax)
 }
 
@@ -459,17 +463,24 @@ fn the_pins_items_table_is_in_view_when_the_item_starts_to_wait() -> Fallible {
 }
 
 /// After the pins, the run goes on to the marking and the publish: each
-/// card that waits is taken as recommended (Choose), until the run ends.
+/// card that waits is taken as recommended (Choose), until the run ends. What the app asks
+/// before a call (creating the person's library, writing to it) the person
+/// allows once.
 fn to_the_end(ax: &mut Ax) -> Fallible {
     for _ in 0..40 {
         wait(ax, "the run's end or a card", |ax| {
             (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
                 || ax.has(Role::Button, "Choose")
+                || ax.has(Role::Button, "Allow once")
         })?;
         if ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live) {
             return Ok(());
         }
-        ax.chat_button("Choose")?;
+        if ax.has(Role::Button, "Allow once") {
+            ax.chat_button("Allow once")?;
+        } else {
+            ax.chat_button("Choose")?;
+        }
         ax.settle();
     }
     Err(format!("the run did not end: {}", ax.dump()).into())
@@ -652,16 +663,22 @@ fn m2_started() -> Fallible<Ax> {
 fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
     let mut ax = m2_started()?;
     let mut answered = Vec::new();
-    for _ in 0..12 {
+    for _ in 0..16 {
         wait(&mut ax, "the run's end or a card", |ax| {
             (ax.app.assistant.run.is_none() && block(ax).is_some_and(|b| !b.live))
                 || ax.has(Role::Button, "Choose")
                 || ax.has(Role::Button, "Write the accepted rules")
+                || ax.has(Role::Button, "Allow once")
         })?;
         if ax.app.assistant.run.is_none() && block(&ax).is_some_and(|b| !b.live) {
             break;
         }
-        if ax.has(Role::Button, "Write the accepted rules") {
+        if ax.has(Role::Button, "Allow once") {
+            // Creating the person's library and writing to it: allowed
+            // once, as the person does.
+            ax.chat_button("Allow once")?;
+            answered.push("allow");
+        } else if ax.has(Role::Button, "Write the accepted rules") {
             // The rules item: the stated exclusion kept with its page, the
             // rule no page states waiting for the person.
             ax.settle();
@@ -749,6 +766,25 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
         ],
         "{result}"
     );
+    // The person had no library folder: their yes on the folder card (and
+    // Allow once) created their own library, and the part is in it.
+    assert!(answered.contains(&"allow"), "{answered:?}");
+    let mine = ax.dir.path().join("data").join("My library");
+    assert!(
+        std::fs::read_dir(mine.join("lineages"))?.count() > 0,
+        "nothing in {}",
+        mine.display()
+    );
+    assert!(
+        ax.app
+            .sources
+            .mirrored()
+            .1
+            .sources
+            .iter()
+            .any(|s| s.path.ends_with("My library") && s.writable),
+        "the library browser lists it"
+    );
     // The ledger: the defaults the table prints; both rules settled, the
     // unstated one the person's.
     let answer = |id: &str| {
@@ -791,5 +827,103 @@ fn the_part_plugin_runs_every_stage_in_the_chat() -> Fallible {
     );
     assert!(ax.has(Role::Button, "Undo run"), "{}", ax.dump());
     pictures(&mut ax, "m2-done")?;
+    Ok(())
+}
+
+/// [`started`] with the plugin's `library.generate_part` held while it is
+/// made ready off the window's thread: up to the generator choice, the
+/// hold in place, and the releasing end.
+fn held_at_the_make() -> Fallible<(
+    Ax,
+    std::sync::Arc<super::super::run_calls::Hold>,
+    std::sync::mpsc::Sender<()>,
+)> {
+    let mut ax = started()?;
+    let (hold, release) = super::super::run_calls::Hold::new();
+    ax.app.hold_prepare = Some(hold.clone());
+    wait(&mut ax, "the generator choice", |ax| {
+        ax.has(Role::Button, "Choose")
+    })?;
+    ax.button("Choose")?;
+    wait(&mut ax, "the make held off the window's thread", |_| {
+        hold.started.load(std::sync::atomic::Ordering::SeqCst) >= 1
+    })?;
+    Ok((ax, hold, release))
+}
+
+/// The plugin's `library.generate_part` (about 1.7 s on the frame before)
+/// is made ready off the window's thread: while it is held there, frames
+/// keep coming, each at once, the step reads running and the chat is
+/// working; released, the run goes on. Were the call made on the frame,
+/// the first frame would take the whole hold.
+#[test]
+fn frames_keep_coming_while_the_part_is_made() -> Fallible {
+    let (mut ax, _hold, release) = held_at_the_make()?;
+    for _ in 0..20 {
+        let started = std::time::Instant::now();
+        ax.frame(vec![]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "a frame took {:?} while the part was made",
+            started.elapsed()
+        );
+    }
+    assert!(ax.app.preparing.is_some(), "the call is out");
+    assert!(
+        ax.has(Role::DisclosureTriangle, "library.generate_part: running"),
+        "{}",
+        ax.dump()
+    );
+    assert_eq!(
+        ax.app.assistant.conversation.state,
+        crate::assistant::State::Running
+    );
+    // Released (the run makes the part once more after Apply).
+    for _ in 0..4 {
+        release.send(())?;
+    }
+    wait(&mut ax, "the lands item after the make", |ax| {
+        ax.has(Role::Button, "Apply the drawing's values")
+    })?;
+    assert!(
+        !ax.app.engine.project().library.components.is_empty(),
+        "made"
+    );
+    Ok(())
+}
+
+/// The document moved while the part was made ready: it is made again on
+/// the moved document, not applied to the old one, and the edit made
+/// meanwhile stays.
+#[test]
+fn a_part_made_while_the_document_moved_is_made_again() -> Fallible {
+    let (mut ax, hold, release) = held_at_the_make()?;
+    let ctx = ax.ctx.clone();
+    let moved = ax.app.engine.revision();
+    ax.app.apply(
+        &ctx,
+        crate::refusal::Origin::Command,
+        Some(sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "Moved meanwhile".into(),
+            },
+        )),
+    );
+    assert_eq!(ax.app.engine.revision(), moved + 1, "the edit is in");
+    for _ in 0..6 {
+        release.send(())?;
+    }
+    wait(&mut ax, "the lands item after the make", |ax| {
+        ax.has(Role::Button, "Apply the drawing's values")
+    })?;
+    assert!(
+        hold.started.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "made again on the moved document"
+    );
+    assert_eq!(ax.app.engine.project().name, "Moved meanwhile");
+    assert!(
+        !ax.app.engine.project().library.components.is_empty(),
+        "made"
+    );
     Ok(())
 }

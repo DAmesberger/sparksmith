@@ -989,3 +989,154 @@ fn a_module_on_another_step_wire_is_refused_by_name_and_field() -> Fallible {
     }
     Ok(())
 }
+
+/// A datasheet page with an ohm sign (U+2126) is not Unicode NFC, which the
+/// step wire requires, and the live ESP32-S31 run failed writing the step
+/// that carried that page's text. The host hands a plugin every text in
+/// NFC: the ohm sign becomes the Greek capital omega it is equivalent to.
+#[test]
+fn an_event_s_text_reaches_the_plugin_in_nfc() -> Fallible {
+    let page = "\u{2022} 50 \u{2126} impedance";
+    let event = sparksmith_generator_abi::step::Event::Reply {
+        id: 1,
+        handle: "blob:1".into(),
+        view: json!({"/text": page}).to_string(),
+        cut: false,
+        revision: None,
+        refusal: None,
+    };
+    let made = run::nfc_event(event)?;
+    let sparksmith_generator_abi::step::Event::Reply { view, .. } = &made else {
+        return Err("not a reply".into());
+    };
+    assert!(
+        view.contains('\u{03A9}') && !view.contains('\u{2126}'),
+        "{view}"
+    );
+    // The step can now be written.
+    sparksmith_generator_abi::step::invoke("", &made).map_err(|e| e.to_string())?;
+    // A text already in NFC is left as it is.
+    let plain = sparksmith_generator_abi::step::Event::Reply {
+        id: 2,
+        handle: "blob:2".into(),
+        view: json!({"/text": "\u{03A9}"}).to_string(),
+        cut: false,
+        revision: None,
+        refusal: None,
+    };
+    assert_eq!(run::nfc_event(plain.clone())?, plain);
+    Ok(())
+}
+
+/// A host whose every call answers with `reply`, and that keeps nothing.
+struct Answering {
+    reply: Value,
+    calls: usize,
+}
+
+impl Host for Answering {
+    fn call(&mut self, _entry: &str, _params: Value, _dry_run: bool) -> Called {
+        self.calls += 1;
+        Called {
+            result: Ok(self.reply.clone()),
+            revision: None,
+        }
+    }
+    fn data(&mut self, file: &str) -> Result<Value, Refusal> {
+        Err(Refusal {
+            code: "host.unavailable".into(),
+            message: format!("No file {file}."),
+        })
+    }
+    fn model(&mut self, _ask: &ModelAsk<'_>) -> ModelAnswered {
+        ModelAnswered {
+            answers: Vec::new(),
+            refusals: Vec::new(),
+            usage: Usage::default(),
+            samples: Vec::new(),
+            reasoning: super::drive::Reasoning::default(),
+        }
+    }
+    fn show(&mut self, _shown: &Shown<'_>) {}
+    fn close(&mut self, _id: u32) {}
+    fn wait(&mut self, _open: &[(u32, Open)]) -> Waited {
+        Waited::Gone
+    }
+    fn checkpoint(&mut self, _label: &str) -> Result<(), String> {
+        Ok(())
+    }
+    fn revision(&mut self) -> Option<u64> {
+        None
+    }
+}
+
+/// A plugin that never ends: each step counts, so no state repeats, and
+/// asks for one more call.
+struct Endless;
+
+impl Stepper for Endless {
+    fn step(&self, state: &str, _event: &Event) -> Result<Stepped, String> {
+        let n: u64 = state.parse().unwrap_or(0);
+        Ok(Stepped {
+            output: Output {
+                state: (n + 1).to_string(),
+                requests: vec![call(1, "project.status", json!({}), &[])],
+            },
+            fuel: 0,
+        })
+    }
+}
+
+/// A run that never ends is stopped at the step limit, failed, naming it;
+/// nothing panics and no step past it is taken.
+#[test]
+fn a_run_past_the_step_limit_ends_failed_naming_it() {
+    let mut host = Answering {
+        reply: json!({}),
+        calls: 0,
+    };
+    let mut run = Run::new();
+    let why = failed(start(
+        &mut run,
+        &Endless,
+        &mut host,
+        first(),
+        &AtomicBool::new(false),
+    ));
+    assert_eq!(
+        why,
+        format!("The run took {MAX_STEPS} steps, the most one run may take, so it was stopped.")
+    );
+    assert_eq!(run.steps(), MAX_STEPS);
+}
+
+/// A run whose replies pile up past the content limit is stopped, failed,
+/// naming the limit: what it keeps is never cut silently.
+#[test]
+fn a_run_past_the_content_limit_ends_failed_naming_it() {
+    // A quarter of the limit a reply, and its JSON around it: the fourth
+    // passes the limit.
+    let quarter = usize::try_from(MAX_BLOB_BYTES / 4).unwrap_or(usize::MAX);
+    let mut host = Answering {
+        reply: json!({"text": "x".repeat(quarter)}),
+        calls: 0,
+    };
+    let mut run = Run::new();
+    let why = failed(start(
+        &mut run,
+        &Endless,
+        &mut host,
+        first(),
+        &AtomicBool::new(false),
+    ));
+    let limit = MAX_BLOB_BYTES / (1024 * 1024);
+    assert!(
+        why.starts_with("The run keeps 65 MiB of replies, answers and files")
+            && why.ends_with(&format!(
+                "more than the {limit} MiB one run may keep, so it was stopped."
+            )),
+        "{why}"
+    );
+    assert_eq!(host.calls, 4);
+    assert!(run.blobs.bytes() > MAX_BLOB_BYTES);
+}

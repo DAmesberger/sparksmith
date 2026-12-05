@@ -13,7 +13,7 @@ use crate::Result;
 use crate::pdf::{A3_LANDSCAPE, Align, Colour, Document, Font, Page, Stroke, text_width};
 use sparksmith_core::Layer;
 use sparksmith_core::fabrication::drawing::{AssemblySide, DrawingData};
-use sparksmith_core::fabrication::{DrillTool, HoleFeature};
+use sparksmith_core::fabrication::{DrillTool, FabFile, FileGroup, HoleFeature};
 
 type P = [f64; 2];
 /// Draws the symbol of a table row at a paper point.
@@ -607,6 +607,30 @@ fn dimension(page: &mut Page, a: P, b: P, normal: P, off: f64, value: f64) {
 
 fn tool_label(tool: &DrillTool) -> String {
     format!("T{}", tool.number)
+}
+
+/// The drawings as the set's files, named after `stem`: the fabrication
+/// drawing and, when a side has parts, the assembly drawing.
+pub fn files(data: &DrawingData, stem: &str) -> Result<Vec<FabFile>> {
+    let mut files = Vec::new();
+    for (suffix, description, bytes) in [
+        (
+            "fabrication.pdf",
+            "Fabrication drawing",
+            fabrication_pdf(data)?,
+        ),
+        ("assembly.pdf", "Assembly drawing", assembly_pdf(data)?),
+    ] {
+        if !bytes.is_empty() {
+            files.push(FabFile {
+                name: format!("{stem}-{suffix}"),
+                group: FileGroup::Drawing,
+                description: description.into(),
+                bytes,
+            });
+        }
+    }
+    Ok(files)
 }
 
 /// The fabrication drawing: outline with dimensions, drill table, stackup

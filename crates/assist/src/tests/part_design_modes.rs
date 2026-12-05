@@ -398,3 +398,86 @@ fn a_persons_refused_default_shows_the_item_again_and_the_next_is_written() -> F
     }
     Ok(())
 }
+
+/// The ESP32-S31 run: a pin table over pages 14 and 15, and pin 45's note
+/// on page 15 ("IO36 is pulled up internally within the module"), which
+/// the model reads as no default. Before, that was refused until the model
+/// named a function (GPIO36 in the final demo), and the item cited page 14.
+/// Made up: the EXR-6 table on page 1, its notes on page 2. "No default"
+/// is a typed answer: it goes to the person at once, with "None: a state
+/// at reset (read)" cited on page 2.
+#[test]
+fn a_default_the_person_is_asked_for_is_cited_on_the_page_that_prints_it() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            &words(DEFAULT_TABLE, "PIN 1 IN PIN 2 GND PIN 3 EN "),
+            &words(
+                "PIN TABLE CONTINUED NOTES EN IS PULLED UP INTERNALLY WITHIN THE MODULE",
+                "PIN NOTES ",
+            ),
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+                "ORDERABLE PART NUMBERS ",
+            ),
+        ]),
+    )?;
+    let note = |id: &str| {
+        defaults(
+            id,
+            &[("3", "IS PULLED UP INTERNALLY WITHIN THE MODULE", "")],
+        )
+    };
+    let mut replies = vec![
+        says(
+            "a1",
+            "find-pages",
+            json!({"document": "exr6.pdf", "pin_table": 1, "pin_table_last": 2,
+                   "drawing": 3, "ordering": 4}),
+        ),
+        package("a2", "SOT-23-6"),
+        values("a3", 0.95),
+        two_function_rows("p1"),
+    ];
+    replies.push(note("d1"));
+    let ran = run_as(
+        &bundle()?,
+        Chooser::default(),
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        replies,
+        &mut profiled_session(),
+    )?;
+    let item = defaults_item(&ran)?;
+    let pin3 = &item["pins"][0];
+    let none = pin3["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|o| o["title"] == "None: a state at reset (read)")
+        .ok_or_else(|| format!("no read none\n{item}"))?;
+    let cited = &none["evidence"][0];
+    assert_eq!(
+        (cited["page"].as_u64(), cited["location"].as_str()),
+        (Some(2), Some("pin table")),
+        "{item}"
+    );
+    assert_eq!(item["source"]["page"], 2, "{item}");
+    // "No default" is a typed answer: the model is asked once, never
+    // pressed to name a function; the person confirms it.
+    assert_eq!(asked(&ran).len(), 1, "{}", ran.record);
+    assert!(
+        item["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("The model reads no default for pin 3")),
+        "{item}"
+    );
+    Ok(())
+}

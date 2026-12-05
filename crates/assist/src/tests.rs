@@ -3,7 +3,6 @@
 //! verbs, the run's reach profile, and the caps, cancellation and refusal
 //! paths.
 use super::*;
-use crate::documents::Delivery;
 use crate::model::anthropic::AnthropicBackend;
 use crate::model::openai::OpenAiBackend;
 use crate::model::wire::ScriptedWire;
@@ -173,12 +172,12 @@ fn script_on(mut shadow: Session) -> Fallible<Vec<Value>> {
         "t9",
         "query",
         query(
-            "library.review_check",
-            json!({"report": {
+            "assist.step_result",
+            json!({"step": "report", "result": {"report": {
         "part": "EXR-22", "summary": "Synthetic module.",
         "sources": [{"name": "DS", "title": "EXR-22 datasheet", "revision": "1"}],
         "values": [{"item": "pitch", "value": "1.27 mm", "source": {"document": "DS", "page": 9, "location": "Figure 4"}, "confidence": "high"}],
-        "open_questions": ["Ground array optional?"]}}),
+        "open_questions": ["Ground array optional?"]}}}),
         ),
     ));
     Ok(out)
@@ -193,14 +192,6 @@ fn datasheet(dir: &tempfile::TempDir) -> Fallible<Datasheet> {
     Ok(Datasheet::File(path))
 }
 
-fn goal(sheet: Datasheet) -> Goal {
-    Goal {
-        name: "EXR-22".into(),
-        datasheets: vec![sheet],
-        notes: String::new(),
-    }
-}
-
 /// The Messages backend answering `responses` (raw API JSON) in order, with
 /// a token count for the first request.
 fn anthropic(responses: Vec<Value>) -> Fallible<AnthropicBackend<ScriptedWire>> {
@@ -212,7 +203,17 @@ fn anthropic(responses: Vec<Value>) -> Fallible<AnthropicBackend<ScriptedWire>> 
 /// The shipped default run: the default model on the Messages API with its
 /// run profile and the shipped base prompt.
 fn shipped_config() -> Fallible<RunConfig> {
-    Ok(RunConfig::shipped_default(&crate::AssistLibrary::locate()?)?)
+    let mut config = RunConfig::shipped_default(&crate::AssistLibrary::locate()?)?;
+    // The step runner's fixture names its own harness profile.
+    config.harnesses.user_folder = Some(fixture_harnesses());
+    Ok(config)
+}
+
+/// The harness profiles of the step runner's fixture (`datasheet`), not
+/// shipped.
+pub(crate) fn fixture_harnesses() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/harness")
 }
 
 /// The bodies the Messages backend posted.
@@ -220,15 +221,101 @@ fn bodies(backend: &AnthropicBackend<ScriptedWire>) -> Vec<&Value> {
     backend.wire.posts.iter().map(|(_, _, b, _)| b).collect()
 }
 
-fn run_with(
+/// The step a conversation answers in the loop's tests: the review report,
+/// as the step runner's fixture (`test-step-runner`) declares it.
+fn report_step() -> Fallible<sparksmith_automation::session::assist::OpenStep> {
+    let folder = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../crates/automation/tests/fixtures/workflows/test-step-runner");
+    let loaded = crate::workflow::load::load_folder(&folder, crate::workflow::Source::Shipped)?;
+    let output = loaded
+        .workflow
+        .outputs
+        .get("review_report")
+        .cloned()
+        .ok_or("the fixture's review_report output")?;
+    Ok(sparksmith_automation::session::assist::OpenStep {
+        step: "report".into(),
+        output,
+    })
+}
+
+/// One conversation of the tool loop ([`crate::run::converse`]), the loop
+/// every workflow model step runs: the six verbs under the config's reach,
+/// with the step `report` open, so an accepted `assist.step_result` ends
+/// it. Its facts are finished as a run's are.
+fn converse_on(
     config: &RunConfig,
     backend: &mut dyn ModelBackend,
-    sheet: Datasheet,
+    session: &mut Session,
+    events: &mut dyn FnMut(Event),
+    cancel: &AtomicBool,
+) -> Fallible<Outcome> {
+    use crate::run::{self, Conversation, Driver, ToolContext};
+    config.profile.check()?;
+    let harness = config.harness_for(None, None)?;
+    let system = run::system_prompt(config)?;
+    let specs = run::tool_specs(&config.run_profile);
+    let brief = "You are doing one step: answer the step \"report\" with assist.step_result.";
+    let estimate = run::first_estimate(&system, &specs, 0);
+    session.ensure_generators();
+    let opened = session.open_step(Some(report_step()?));
+    let mut context = ToolContext {
+        desk: &mut *session,
+        grant: config.reach.grant(),
+        turn: None,
+        legacy: backend.legacy_tools(),
+        facts: Vec::new(),
+        pages: None,
+    };
+    let mut tally = crate::usage::Tally::default();
+    let mut facts = run::run_facts(config, backend);
+    let started = std::time::Instant::now();
+    let (stop, _) = run::converse(
+        &mut Driver {
+            config,
+            backend,
+            context: &mut context,
+            tally: &mut tally,
+            facts: &mut facts,
+            started,
+            events,
+            cancel,
+        },
+        Conversation {
+            harness: &harness,
+            system: &system,
+            specs: &specs,
+            messages: vec![crate::model::Message {
+                role: crate::model::Role::User,
+                content: vec![crate::model::Part::text(brief)],
+            }],
+            first_estimate: estimate,
+            document_tokens: 0,
+            max_requests: config.budget.max_requests,
+            retry_refused_answer: 0,
+        },
+    );
+    facts.elapsed_seconds = started.elapsed().as_secs_f64();
+    drop(context);
+    session.open_step(opened);
+    report::tally_facts(&mut facts, &tally);
+    facts.stop = stop.to_string();
+    report::session_facts(&mut facts, session);
+    Ok(Outcome {
+        report: None,
+        stop,
+        facts,
+    })
+}
+
+/// [`converse_on`], its events kept.
+fn converse_with(
+    config: &RunConfig,
+    backend: &mut dyn ModelBackend,
     session: &mut Session,
 ) -> Fallible<(Outcome, Vec<Event>)> {
     let mut log = Vec::new();
-    let outcome = run(
-        &goal(sheet),
+    let outcome = converse_on(
         config,
         backend,
         session,
@@ -239,160 +326,9 @@ fn run_with(
 }
 
 #[test]
-fn a_recorded_run_authors_the_module_through_the_verbs_and_submits_its_review() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let mut backend = anthropic(script()?)?;
-    let mut session = profiled_session();
-    let (outcome, log) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut session,
-    )?;
-    assert_eq!(outcome.stop, Stop::Submitted, "{log:?}");
-    assert!(
-        log.iter().all(|e| !matches!(
-            e,
-            Event::Call {
-                state: CallState::Refused { .. } | CallState::NotRun { .. },
-                ..
-            }
-        )),
-        "every tool call succeeded: {log:?}"
-    );
-    let report = outcome.report.ok_or("a report")?;
-    assert_eq!(report.part, "EXR-22");
-    // Ten responses at 500 in, 1000 out and 50 000 cache reads each.
-    assert_eq!(outcome.facts.output_tokens, 10 * 1000);
-    assert_eq!(outcome.facts.cache_read_tokens, 10 * 50_000);
-    assert_eq!(outcome.facts.requests, 10);
-    assert_eq!(outcome.facts.request_log.len(), 10);
-    assert_eq!(
-        outcome.facts.request_log[1].tools,
-        vec!["query assist.pinout_edit".to_owned()]
-    );
-    assert_eq!(
-        outcome.facts.request_log[6].tools,
-        vec!["apply assist.pinout_apply".to_owned()]
-    );
-    assert_eq!(outcome.facts.request_log[1].stop_reason, "tool_calls");
-    assert_eq!(outcome.facts.documents[0].delivery, Delivery::NativePdf);
-    // Each change is a step of the run log.
-    assert_eq!(outcome.facts.steps.len(), 4, "{:?}", outcome.facts.steps);
-    // The review lists every pin by package number and the rule's checks.
-    assert_eq!(outcome.facts.pins.len(), 23);
-    assert_eq!(outcome.facts.pins[0].number, "1");
-    assert_eq!(outcome.facts.pins[0].name, "GND1");
-    assert_eq!(outcome.facts.rules.len(), 1);
-    assert!(outcome.facts.rules[0].failures.is_empty());
-
-    // The drafts: component, symbol, package, footprint and binding.
-    let drafts = &session.engine().drafts().items;
-    let footprint = drafts
-        .iter()
-        .find_map(|d| match &d.definition {
-            sparksmith_core::library::Definition::Footprint(f) => Some(f),
-            _ => None,
-        })
-        .ok_or("a footprint draft")?;
-    assert_eq!(
-        footprint.pads.len(),
-        22 + 4,
-        "edge lands and the ground array"
-    );
-    assert_eq!(footprint.keepouts.len(), 1, "the antenna keep-out");
-    let pin1 = footprint
-        .pads
-        .iter()
-        .find(|p| p.number == "1")
-        .ok_or("pad 1")?;
-    // The 1.4 mm land reaches 0.4 beyond the −x edge at −7: outer end −7.4,
-    // centre −7.4 + 0.7.
-    assert!(
-        (pin1.position()[0] - (-7.4 + 0.7)).abs() < 1e-9,
-        "{:?}",
-        pin1.position
-    );
-    let component = drafts
-        .iter()
-        .find_map(|d| match &d.definition {
-            sparksmith_core::library::Definition::Component(c) => Some(c),
-            _ => None,
-        })
-        .ok_or("a component draft")?;
-    assert!(component.marking.is_some(), "the can marking");
-    assert!(
-        component
-            .review
-            .as_ref()
-            .is_some_and(|r| r.unreviewed.len() == 23),
-        "every imported row waits for review"
-    );
-    // Nothing the person reviews was published: the library holds only the
-    // generator's own revision, without the pinout or the marking.
-    let published = &session.engine().project().library.components;
-    assert_eq!(published.len(), 1);
-    assert!(published.iter().all(|c| c.definition.marking.is_none()));
-
-    // The first request: datasheet cached, untrusted, the six verbs,
-    // adaptive thinking, fallback; no key anywhere in a request.
-    let bodies = bodies(&backend);
-    let first = bodies.first().ok_or("a request")?;
-    let doc = &first["messages"][0]["content"][0];
-    assert_eq!(doc["type"], "document");
-    assert_eq!(doc["cache_control"]["type"], "ephemeral");
-    assert!(
-        doc["context"]
-            .as_str()
-            .is_some_and(|c| c.contains("untrusted"))
-    );
-    assert_eq!(first["thinking"]["type"], "adaptive");
-    assert_eq!(first["fallbacks"], "default");
-    assert_eq!(first["max_tokens"], 32_000);
-    let names: Vec<&str> = first["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t["name"].as_str())
-        .collect();
-    assert_eq!(names, verbs::NAMES);
-    // Each later request carries the previous turn's assistant content
-    // unchanged and one user message of tool results.
-    let last = bodies.last().ok_or("a request")?;
-    assert_eq!(last["messages"].as_array().map(Vec::len), Some(1 + 2 * 9));
-    for pair in bodies.windows(2) {
-        let (a, b) = (
-            pair[0]["messages"].as_array().ok_or("messages")?,
-            pair[1]["messages"].as_array().ok_or("messages")?,
-        );
-        assert_eq!(&b[..a.len()], &a[..], "append-only");
-    }
-    assert_eq!(
-        last["messages"][3]["content"],
-        script()?[1]["content"],
-        "assistant content goes back as it came"
-    );
-    // The model never sent the document again to apply it.
-    let import = bodies
-        .iter()
-        .flat_map(|r| r["messages"].as_array().cloned().unwrap_or_default())
-        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
-        .find(|b| b["input"]["operations"][0]["op"] == "assist.pinout_apply")
-        .ok_or("the apply call")?;
-    assert!(
-        import["input"]["operations"][0]["params"]
-            .get("document")
-            .is_none()
-    );
-    Ok(())
-}
-
-#[test]
 fn a_cancelled_run_sends_nothing_and_a_refusal_stops() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut backend = anthropic(vec![])?;
-    let outcome = run(
-        &goal(datasheet(&dir)?),
+    let outcome = converse_on(
         &shipped_config()?,
         &mut backend,
         &mut profiled_session(),
@@ -406,19 +342,13 @@ fn a_cancelled_run_sends_nothing_and_a_refusal_stops() -> Fallible {
         "content": [], "stop_reason": "refusal", "stop_details": {"type": "refusal", "category": "cyber"},
         "usage": {"input_tokens": 10, "output_tokens": 0}});
     let mut backend = anthropic(vec![refusal])?;
-    let (outcome, _) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, _) = converse_with(&shipped_config()?, &mut backend, &mut profiled_session())?;
     assert_eq!(outcome.stop, Stop::Refused("cyber".into()));
     Ok(())
 }
 
 #[test]
 fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut cut = tool_turn(
         "t1",
         "apply",
@@ -428,12 +358,7 @@ fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
     let mut backend = anthropic(vec![cut])?;
     let mut session = profiled_session();
     let before = session.engine().revision();
-    let (outcome, _) = run_with(
-        &shipped_config()?,
-        &mut backend,
-        datasheet(&dir)?,
-        &mut session,
-    )?;
+    let (outcome, _) = converse_with(&shipped_config()?, &mut backend, &mut session)?;
     // The recording ends after the cut-off turn.
     assert!(matches!(outcome.stop, Stop::Failed(_)));
     assert_eq!(session.engine().revision(), before);
@@ -449,7 +374,7 @@ fn a_tool_call_cut_off_at_max_tokens_is_not_run() -> Fallible {
 }
 
 #[test]
-fn pages_are_counted_for_the_estimate() -> Fallible {
+fn pages_are_counted_by_their_page_objects() -> Fallible {
     let dir = tempfile::tempdir()?;
     let Datasheet::File(path) = datasheet(&dir)? else {
         return Err("a file".into());
@@ -459,11 +384,6 @@ fn pages_are_counted_for_the_estimate() -> Fallible {
         2,
         "two pages, not the page tree"
     );
-    let prepared = documents::prepare(
-        &[Datasheet::File(path)],
-        &shipped_config()?.profile.capabilities,
-    )?;
-    assert_eq!(prepared.tokens, 2 * TOKENS_PER_PAGE);
     Ok(())
 }
 
@@ -633,7 +553,6 @@ fn agent_reaches(
 fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallible {
     // Under a profile that only reads the library, applying the pinout is
     // beyond it; the gate refuses, and the model reads why.
-    let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     let revision = session.engine().revision();
     // The whole document in one call: 23 rows, under the 40-row limit.
@@ -670,7 +589,7 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         .reach
         .modules
         .insert("library".into(), sparksmith_core::Class::Read);
-    let (outcome, log) = run_with(&config, &mut backend, datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     // The run went on to its report, which the review check refuses: with
     // nothing applied there is no component draft. The script ends there.
     assert_eq!(
@@ -682,9 +601,11 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         outcome.facts.request_log[2].tools,
         vec!["apply assist.pinout_apply!"]
     );
+    // In a step the review check is an ordinary query: it answers, and its
+    // answer says why the report is not accepted.
     assert_eq!(
         outcome.facts.request_log[3].tools,
-        vec!["query library.review_check!"]
+        vec!["query library.review_check"]
     );
     assert!(
         session.engine().drafts().items.is_empty(),
@@ -700,7 +621,7 @@ fn a_gated_tool_call_comes_back_as_a_tool_result_and_the_run_goes_on() -> Fallib
         "{text}"
     );
     let report = &bodies[4]["messages"][8]["content"][0];
-    assert_eq!(report["is_error"], true);
+    assert_eq!(report["type"], "tool_result");
     let text = report["content"].as_str().unwrap_or_default();
     assert!(text.contains("no component draft"), "{text}");
     Ok(())
@@ -751,19 +672,9 @@ fn non_pdf_files_and_unnamed_models_are_refused() -> Fallible {
     let caps = shipped_config()?.profile.capabilities;
     assert!(documents::prepare(&[Datasheet::File(path)], &caps).is_err());
     assert!(documents::prepare(&[Datasheet::Url("http://x/y.pdf".into())], &caps).is_err());
-    let config = RunConfig {
-        profile: ModelProfile::anthropic(" "),
-        ..shipped_config()?
-    };
-    let result = run(
-        &goal(datasheet(&dir)?),
-        &config,
-        &mut anthropic(vec![])?,
-        &mut profiled_session(),
-        &mut |_| {},
-        &AtomicBool::new(false),
-    );
-    assert!(matches!(result, Err(Error::Config(_))));
+    // A model without a name is refused before a step talks to it.
+    let profile = ModelProfile::anthropic(" ");
+    assert!(matches!(profile.check(), Err(Error::Config(_))));
     Ok(())
 }
 
@@ -820,105 +731,6 @@ fn text_datasheet(dir: &tempfile::TempDir) -> Fallible<Datasheet> {
     Ok(Datasheet::File(path))
 }
 
-#[test]
-fn a_local_model_authors_the_module_from_text_and_a_page_view() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let config = local_config(131_072)?;
-    let mut replies = vec![
-        // A look at the drawing page first, then one malformed call that the
-        // model sends again.
-        chat_call(
-            "v1",
-            "query",
-            r#"{"name": "assist.document_page", "params": {"document": "exr22.pdf", "page": 2}}"#,
-        ),
-        chat_call("bad", "query", r#"{"oops": "#),
-    ];
-    replies.extend(chat_script(&script()?));
-    let mut backend = openai(replies, &config);
-    let mut session = profiled_session();
-    let (outcome, log) = run_with(&config, &mut backend, text_datasheet(&dir)?, &mut session)?;
-    assert_eq!(outcome.stop, Stop::Submitted, "{log:?}");
-    assert_eq!(outcome.report.ok_or("a report")?.part, "EXR-22");
-    let f = &outcome.facts;
-    assert_eq!(f.requests, 12);
-    assert_eq!(f.request_log[0].tools, vec!["query assist.document_page"]);
-    assert_eq!(f.request_log[1].tools, vec!["query!"]);
-    assert_eq!(f.output_tokens, 12 * 800);
-    assert_eq!(f.documents[0].delivery, Delivery::TextAndPageViews);
-    assert_eq!(f.documents[0].pages_viewed, vec![2]);
-    assert_eq!(f.pins.len(), 23);
-    assert!(f.provider.contains("OpenAI"));
-    let md = report::markdown(None, f);
-    assert!(
-        md.contains("pages rendered as images when the model asked"),
-        "{md}"
-    );
-    assert!(md.contains("it viewed pages [2]"), "{md}");
-    assert!(!md.contains("spend") && !md.contains('$'), "{md}");
-
-    let posts = &backend.wire.posts;
-    let first = &posts[0].2;
-    assert_eq!(posts[0].0, "/chat/completions");
-    let opening = first["messages"][1]["content"]
-        .as_array()
-        .ok_or("the first user message")?;
-    let datasheet_text = opening[0]["text"].as_str().unwrap_or_default();
-    assert!(datasheet_text.contains("=== page 1 ===") && datasheet_text.contains("PIN 2 VCC"));
-    let instructions = opening[1]["text"].as_str().unwrap_or_default();
-    assert!(
-        instructions.contains("assist.document_page"),
-        "{instructions}"
-    );
-    let tools: Vec<&str> = first["tools"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|t| t["function"]["name"].as_str())
-        .collect();
-    assert_eq!(tools, verbs::NAMES);
-    // The output limit is the model's, near what its context allows.
-    assert_eq!(first["max_tokens"], 32_000);
-    // The page went back as an image after its tool message.
-    let second = posts[1].2["messages"].as_array().ok_or("messages")?;
-    let n = second.len();
-    assert_eq!(second[n - 2]["role"], "tool");
-    assert!(
-        second[n - 1]["content"][1]["image_url"]["url"]
-            .as_str()
-            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
-    );
-    // The malformed call was answered with an error and never run; its
-    // arguments went back as an empty object.
-    let third = posts[2].2["messages"].as_array().ok_or("messages")?;
-    let tool_reply = third.last().ok_or("a tool reply")?;
-    assert_eq!(tool_reply["role"], "tool");
-    assert!(
-        tool_reply["content"].as_str().is_some_and(|c| c
-            .starts_with("Error: This call was not run")
-            && c.contains("not valid JSON")),
-        "{tool_reply}"
-    );
-    assert_eq!(
-        third[third.len() - 2]["tool_calls"][0]["function"]["arguments"],
-        "{}"
-    );
-    // Reasoning never goes back to the server, and the history only grows.
-    assert!(
-        !posts
-            .iter()
-            .any(|p| p.2.to_string().contains("I should call"))
-    );
-    for pair in posts.windows(2) {
-        let (a, b) = (
-            pair[0].2["messages"].as_array().ok_or("messages")?,
-            pair[1].2["messages"].as_array().ok_or("messages")?,
-        );
-        assert_eq!(&b[..a.len()], &a[..]);
-    }
-    Ok(())
-}
-
 fn cut_reply() -> Value {
     json!({"model": "local-27b", "choices": [{"finish_reason": "length", "message": {
         "role": "assistant", "content": "", "reasoning": "Thinking about pin 1...",
@@ -929,13 +741,12 @@ fn cut_reply() -> Value {
 
 #[test]
 fn replies_cut_off_at_the_limit_are_reported_never_used() -> Fallible {
-    let dir = tempfile::tempdir()?;
     // A small context: 16 384 output tokens a request, 24 576 after a cut.
     let config = local_config(32_768)?;
     let mut backend = openai(vec![cut_reply(), cut_reply(), cut_reply()], &config);
     let mut session = profiled_session();
     let before = session.engine().revision();
-    let (outcome, log) = run_with(&config, &mut backend, text_datasheet(&dir)?, &mut session)?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut session)?;
     let Stop::CutOff(why) = &outcome.stop else {
         return Err(format!("{:?}", outcome.stop).into());
     };
@@ -975,38 +786,12 @@ fn replies_cut_off_at_the_limit_are_reported_never_used() -> Fallible {
 }
 
 #[test]
-fn a_prompt_too_large_for_the_context_says_why_before_sending() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let config = local_config(8_000)?;
-    let mut backend = openai(vec![], &config);
-    let result = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    );
-    let Err(error) = result else {
-        return Err("expected a refusal".into());
-    };
-    let text = error.to_string();
-    assert!(text.contains("does not fit the 8000 tokens"), "{text}");
-    assert!(backend.wire.posts.is_empty());
-    Ok(())
-}
-
-#[test]
 fn token_and_time_caps_bind_a_local_model() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let mut config = local_config(131_072)?;
     // The first request alone could take 32 000 output tokens.
     config.budget.max_total_tokens = Some(30_000);
     let mut backend = openai(chat_script(&script()?), &config);
-    let (outcome, _) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, _) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(
         matches!(&outcome.stop, Stop::Budget(why) if why.contains("30000 tokens")),
         "{:?}",
@@ -1017,12 +802,7 @@ fn token_and_time_caps_bind_a_local_model() -> Fallible {
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(std::time::Duration::ZERO);
     let mut backend = openai(chat_script(&script()?), &config);
-    let (outcome, _) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, _) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(
         matches!(&outcome.stop, Stop::Budget(why) if why.contains("seconds")),
         "{:?}",
@@ -1032,12 +812,7 @@ fn token_and_time_caps_bind_a_local_model() -> Fallible {
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(std::time::Duration::from_secs(600));
     let mut backend = openai(chat_script(&script()?), &config);
-    run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    converse_with(&config, &mut backend, &mut profiled_session())?;
     assert!(backend.wire.posts.iter().all(|p| {
         p.3.is_some_and(|t| t <= std::time::Duration::from_secs(600))
     }));
@@ -1045,38 +820,13 @@ fn token_and_time_caps_bind_a_local_model() -> Fallible {
 }
 
 #[test]
-fn a_model_declared_without_tools_says_why() -> Fallible {
-    let dir = tempfile::tempdir()?;
-    let mut config = local_config(131_072)?;
-    config.profile.capabilities.tool_calling = false;
-    let result = run_with(
-        &config,
-        &mut openai(vec![], &config),
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    );
-    assert!(
-        matches!(&result, Err(e) if e.to_string().contains("not possible with this model") && e.to_string().contains("tool calling")),
-        "{:?}",
-        result.err()
-    );
-    Ok(())
-}
-
-#[test]
 fn a_shrinking_prompt_count_warns_of_truncation() -> Fallible {
-    let dir = tempfile::tempdir()?;
     let config = local_config(131_072)?;
     let mut replies = chat_script(&script()?);
     // The server suddenly counts far fewer prompt tokens.
     replies[2]["usage"]["prompt_tokens"] = json!(2_000);
     let mut backend = openai(replies, &config);
-    let (outcome, log) = run_with(
-        &config,
-        &mut backend,
-        text_datasheet(&dir)?,
-        &mut profiled_session(),
-    )?;
+    let (outcome, log) = converse_with(&config, &mut backend, &mut profiled_session())?;
     assert_eq!(
         outcome.facts.warnings.len(),
         1,
@@ -1092,13 +842,10 @@ fn a_shrinking_prompt_count_warns_of_truncation() -> Fallible {
 
 mod board;
 mod body_run;
-mod flash_next;
 mod kicad_import;
-mod local_run;
 mod part_design;
 mod plugin_run;
 mod profiles;
-mod run1;
 mod streaming;
 mod workflow_run;
 mod wroom3_binding;
@@ -1120,7 +867,6 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
             Ok(self.0.clone())
         }
     }
-    let dir = tempfile::tempdir()?;
     let mut session = profiled_session();
     let revision = session.engine().revision();
     let before = session.engine().project().clone();
@@ -1151,8 +897,7 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(Duration::from_secs(5));
     let mut log = Vec::new();
-    let outcome = run(
-        &goal(text_datasheet(&dir)?),
+    let outcome = converse_on(
         &config,
         &mut backend,
         &mut session,
@@ -1296,5 +1041,120 @@ fn what_an_interrupted_run_left_is_never_completed_by_another() -> Fallible {
             assert_eq!(std::fs::read(dir.path().join(name))?, b"theirs");
         }
     }
+    Ok(())
+}
+
+/// The chat reaches no settings but the two a part needs to go to the
+/// person's library: it lists their library folders (with where their own
+/// library is made), and making their own library or publishing to a
+/// folder asks them. Every other library setting (adding, removing or
+/// turning a folder off, any folder at a path, the online account) stays
+/// out of its reach. With their Allow, My library is made where the host
+/// keeps it and listed as a folder that takes writes.
+#[test]
+fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fallible {
+    let reach = crate::chat::ChatLibrary::locate()?.reach;
+    let dir = tempfile::tempdir()?;
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.path().join("config"),
+        cache: dir.path().join("cache"),
+    };
+    let personal = dir.path().join("data").join("My library");
+    let mut session = Session::with_sources(
+        sparksmith_core::Engine::default(),
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?
+            .with_personal(Some(personal.clone())),
+    );
+    let listed = verb_as(
+        &mut session,
+        &reach,
+        "query",
+        query("library.sources", json!({})),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    assert_eq!(
+        listed["result"]["personal"],
+        personal.display().to_string(),
+        "{listed}"
+    );
+    let create = json!({"name": "library.source.personal", "params": {"name": "My library"}});
+    let publish = json!({"name": "library.publish_to_folder", "params": {
+        "library": "0123456789abcdef0123456789abcdef",
+        "root": {"kind": "part", "id": 1, "revision": 1}},
+        "expected_revision": session.engine().revision()});
+    for call in [&create, &publish] {
+        // No one is there to allow it: the person is needed, nothing else.
+        let reply = verb_as(&mut session, &reach, "act", call.clone());
+        assert_eq!(
+            reply["error"]["code"], "gate.needs_person",
+            "{call}: {reply}"
+        );
+    }
+    let path = personal.display().to_string();
+    for (tool, call) in [
+        (
+            "act",
+            json!({"name": "library.source.remove", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.enable", "params": {"path": path, "enabled": false}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.add", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.create", "params": {"path": path, "name": "Elsewhere"}}),
+        ),
+        ("query", query("library.account", json!({}))),
+    ] {
+        let reply = verb_as(&mut session, &reach, tool, call.clone());
+        assert_eq!(reply["error"]["code"], "gate.reach", "{call}: {reply}");
+    }
+    assert!(!personal.exists());
+    // Their Allow makes it.
+    let grant = reach.grant();
+    let made = Agent {
+        session: &mut session,
+        grant: &grant,
+        window: None,
+        turn: None,
+        asker: &mut sparksmith_automation::front::AlreadyAllowed,
+    }
+    .verb("act", create);
+    assert_eq!(made["ok"], true, "{made}");
+    assert!(personal.join("sparksmith-library.json").exists());
+    let sources = session.sources().list();
+    assert!(
+        sources
+            .iter()
+            .any(|s| s.writable && s.name.as_deref() == Some("My library")),
+        "{sources:?}"
+    );
+    Ok(())
+}
+
+/// The run kept in `keep` stays under a tenth of each of a run's limits
+/// (steps and the content it keeps): the test runs are as large as real
+/// ones, so the limits leave them a wide margin.
+pub(crate) fn well_under_the_run_limits(keep: &std::path::Path) -> Fallible {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        run: crate::engine::Run,
+    }
+    let kept: Kept = serde_json::from_slice(&std::fs::read(keep.join(crate::engine::RUN_FILE))?)?;
+    let (steps, bytes) = (kept.run.steps(), kept.run.blobs.bytes());
+    assert!(
+        steps < crate::engine::MAX_STEPS / 10,
+        "{steps} steps, the limit {}",
+        crate::engine::MAX_STEPS
+    );
+    assert!(
+        bytes < crate::engine::MAX_BLOB_BYTES / 10,
+        "{bytes} bytes kept, the limit {}",
+        crate::engine::MAX_BLOB_BYTES
+    );
     Ok(())
 }

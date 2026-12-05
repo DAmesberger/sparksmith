@@ -1,7 +1,17 @@
-# The three downloads, built and tried. Only by hand, and nothing is released:
-# the packages are this run's artifacts.
+# The downloads, built and tried. Only by hand, and nothing is released: the
+# packages are this run's artifacts. By default only Linux is built.
 name: Packages
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      systems:
+        description: "The downloads to build, as a JSON list of runners"
+        type: choice
+        default: '["ubuntu-22.04"]'
+        options:
+          - '["ubuntu-22.04"]'
+          - '["ubuntu-22.04", "windows-latest"]'
+          - '["ubuntu-22.04", "windows-latest", "macos-15"]'
 permissions:
   contents: read
 jobs:
@@ -11,7 +21,8 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest Ubuntu offered: the glibc it has is the one a person needs.
-        os: ["ubuntu-22.04", "windows-latest", "macos-15"]
+        # Only the systems asked for: Linux unless another is chosen.
+        os: ${{ fromJSON(inputs.systems) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:

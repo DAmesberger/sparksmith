@@ -20,7 +20,7 @@
   "related": [
     "guide/libraries",
     "panel/component",
-    "workflow/datasheet-to-component"
+    "workflow/part-design"
   ],
   "since": "0.1.0",
   "summary": "Use a generator, start from nothing, or draft from a datasheet, then publish.",

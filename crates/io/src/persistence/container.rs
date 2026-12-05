@@ -35,6 +35,12 @@ pub fn read_container(path: &Path) -> Result<EditorFile> {
     Ok(read(path, Role::Project, Load::Everything)?.file)
 }
 
+/// [`read_container`] without making its generated parts again
+/// ([`Load::Unverified`]).
+pub(crate) fn read_unverified(path: &Path) -> Result<EditorFile> {
+    Ok(read(path, Role::Project, Load::Unverified)?.file)
+}
+
 /// [`read_container`] from a file already open.
 pub(crate) fn read_open(file: File) -> Result<EditorFile> {
     Ok(read_file(file, Role::Project, Load::Everything)?.file)
@@ -82,6 +88,10 @@ pub(crate) enum Role {
 pub(crate) enum Load {
     /// Every entry, every asset hash checked, the whole file validated.
     Everything,
+    /// [`Load::Everything`] but its generated parts are not made again and
+    /// compared: only for [`crate::generated::regenerate`], which makes
+    /// them again itself and re-reads what it wrote with the check on.
+    Unverified,
     /// The document and metadata only, for listings: asset entries are
     /// checked by name and declared size but not read, and the document is
     /// parsed but not validated. Its packed assets keep empty bytes.
@@ -256,9 +266,11 @@ pub(crate) fn read_file(mut file: File, role: Role, load: Load) -> Result<Conten
             "is not an asset the project packs",
         ));
     }
-    if load == Load::Everything {
+    if load != Load::Summary {
         file.validate()?;
-        crate::generated::verify(&file)?;
+        if load == Load::Everything {
+            crate::generated::verify(&file)?;
+        }
         admit(&file, CONTAINER_MAX_DOCUMENT_BYTES)?;
     }
     let recovery_identity = recovery.as_deref().map(|metadata| {

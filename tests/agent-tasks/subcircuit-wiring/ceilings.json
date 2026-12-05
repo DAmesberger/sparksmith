@@ -1,13 +1,36 @@
 {
   "model_request_bytes": [
-    {"change": 56035, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"},
-    {"change": 116, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+    {
+      "change": 56035,
+      "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"
+    },
+    {
+      "change": 116,
+      "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"
+    },
+    {
+      "change": 1016,
+      "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972, 4 requests"
+    }
   ],
   "estimated_prompt_tokens": [
-    {"change": 17937, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"},
-    {"change": 38, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+    {
+      "change": 17937,
+      "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"
+    },
+    {
+      "change": 38,
+      "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"
+    },
+    {
+      "change": 338,
+      "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972"
+    }
   ],
   "visible_reply_bytes": [
-    {"change": 2048, "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"}
+    {
+      "change": 2048,
+      "paid_by": "c13f651f: measured after H6-H8 (pins read, intent check, one apply; scripted model, input view)"
+    }
   ]
 }

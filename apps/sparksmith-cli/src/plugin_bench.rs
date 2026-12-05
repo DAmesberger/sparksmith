@@ -10,8 +10,8 @@
 //! output folder when it is not given), so a run after a change asks the
 //! model only what changed. Nothing is uploaded.
 use super::Result;
-use super::design_part::{ModelFlags, connect, installed_workflow};
 use super::interrupt;
+use super::models::{ModelFlags, connect, installed_workflow};
 use sparksmith_assist::engine::Bundle;
 use sparksmith_assist::engine::bench::{
     CASE_FILE, Corpus, FolderCache, Measured, corpus_digest, results, run_corpus, table,
@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const USAGE: &str = "plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR]
-              [--write-results yes|no] [the model options of design-part]
+              [--write-results yes|no] [model flags]
                                    run a plugin on every case of a corpus with a configured model,
                                    score each decision against the case's truth, and print the
                                    harness's results; --write-results yes writes them into the harness";

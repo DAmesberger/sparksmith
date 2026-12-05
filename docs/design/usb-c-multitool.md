@@ -157,7 +157,7 @@ Founder decision: **ESP32-S31**, the chip of Sparksmith's ESP32-S31 dev board ex
 - It is already in Sparksmith: [examples/esp32-s31-wroom-3](../../examples/esp32-s31-wroom-3/README.md) has the component, symbol, footprint (cross-checked against Espressif's published footprint and STEP model) and 3D part file, and the [dev board](../../examples/esp32-s31-devboard/README.md) uses it. Reusing it means the autonomous build starts from a reviewed-shape part rather than a fresh import. The part is still an unreviewed draft, and all three Espressif documents are pre-release.
 - 8 MB PSRAM is plenty for logs and a display buffer; 16 MB flash holds two firmware images for safe updates.
 - **Availability:** no LCSC or JLCPCB listing for any ESP32-S31 module was found on 2026-11-23. An EEVblog thread (September 2026) reports the modules only began shipping in summer 2026 and that Espressif pointed small buyers to Taobao ([EEVblog](https://www.eevblog.com/forum/manufacture/esp32-s31-wroom-and-jlcpcb/)). Plan for JLCPCB consigned parts or global sourcing, and check stock at the BOM step (risk R14).
-- The smaller **ESP32-S31-WROOM-1** (18.0 × 25.5 × 3.1 mm, 61 pins, same 54 GPIOs; WROOM-1 datasheet v0.5, Table 1-1, p. 3) would save board area. It is not in the library yet. If the 38 mm board width gets tight, switch to it (it is one more datasheet-to-component run).
+- The smaller **ESP32-S31-WROOM-1** (18.0 × 25.5 × 3.1 mm, 61 pins, same 54 GPIOs; WROOM-1 datasheet v0.5, Table 1-1, p. 3) would save board area. It is not in the library yet. If the 38 mm board width gets tight, switch to it (it is one more part design run).
 
 ### What the S31 brings
 
@@ -492,7 +492,7 @@ Fixed fees for one order, both sides (the plug straddles) and about 26 extended 
 
 ### Features it exercises
 
-- Datasheet-to-component through MCP for every IC and every connector ([method](../../library/assist/workflows/datasheet-to-component/method.md)), with the review report per part; the ESP32-S31-WROOM-3 part reused from the library example.
+- Part design (the part plugin) for every IC and every connector, with its cited decisions per part; the ESP32-S31-WROOM-3 part reused from the library example.
 - Schematic capture across 4–5 sheets; ERC.
 - Stackup from the fabricator's table; `impedance.table` for 85 Ω and 90 Ω classes; `diff_pair.add`; `layout.route_pair` with a layer change at the B-row pads; skew and uncoupled-length checks.
 - Copper fills for VBUS and ground; the mid-mount cutout; plated slots for shell legs; via-in-pad; class-to-class isolation clearance for the 48 V net.

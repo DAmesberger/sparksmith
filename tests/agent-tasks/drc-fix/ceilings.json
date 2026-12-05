@@ -1,18 +1,48 @@
 {
   "model_request_bytes": [
-    {"change": 55420, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
-    {"change": 109, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a), less 7 for the shorter measured path"}
+    {
+      "change": 55420,
+      "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"
+    },
+    {
+      "change": 109,
+      "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a), less 7 for the shorter measured path"
+    },
+    {
+      "change": 1010,
+      "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972, 4 requests, less 6 for the shorter measured path"
+    }
   ],
   "estimated_prompt_tokens": [
-    {"change": 17686, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
-    {"change": 37, "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"}
+    {
+      "change": 17686,
+      "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"
+    },
+    {
+      "change": 37,
+      "paid_by": "8a977cb2: every request carries 29 more tool-definition bytes (find's offset parameter, 7bf1f052; the handle wording, e4cf9c9a)"
+    },
+    {
+      "change": 336,
+      "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972"
+    }
   ],
   "visible_reply_bytes": [
-    {"change": 1730, "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"},
-    {"change": -7, "paid_by": "8a977cb2: measured at a path 7 bytes shorter (saved_path 142 to 135)"}
+    {
+      "change": 1730,
+      "paid_by": "c13f651f: measured after H6-H8 (act, apply, two queries; scripted model, input view)"
+    },
+    {
+      "change": -7,
+      "paid_by": "8a977cb2: measured at a path 7 bytes shorter (saved_path 142 to 135)"
+    },
+    {
+      "change": -6,
+      "paid_by": "c3e7f7b2: measured at a path 6 bytes shorter (saved_path 135 to 129); no tool reply changed"
+    }
   ],
   "saved_path": {
-    "visible": 135,
-    "prompt": 139
+    "visible": 129,
+    "prompt": 133
   }
 }

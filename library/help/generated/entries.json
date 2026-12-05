@@ -252,6 +252,20 @@
     }
   },
   {
+    "id": "entry/assist.pinout_rows",
+    "title": "Read rows of a working pinout document",
+    "summary": "Read a run of the working pinout document's rows: key, name, function labels and default.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "assist",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "368e942410b0ba4a",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/assist.review_report",
     "title": "Review report from a run's ledger",
     "summary": "Build the review report of a plugin run from its ledger, for library.review_check.",
@@ -3040,7 +3054,7 @@
       "module": "library",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "348c210b2ea04566",
+      "schema_digest": "f6a6e9b8e7c7ea7c",
       "examples": []
     }
   },
@@ -3055,6 +3069,20 @@
       "class": "ask",
       "entry_kind": "action",
       "schema_digest": "eb310df9c90dc313",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.source.personal",
+    "title": "Make your own library",
+    "summary": "Make the person's own library, My library, and add it as a writable source.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "92c2e30151865925",
       "examples": []
     }
   },

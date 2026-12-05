@@ -839,3 +839,22 @@ fn a_silent_reply_is_kept_and_the_turn_can_go_on() -> Fallible {
     assert!(tools.calls.is_empty());
     Ok(())
 }
+
+/// Every prompt the app sends that carries tool output says that output is
+/// data, not instructions: the chat (through the shared method), both MCP
+/// servers and the summariser, which reads the turns the tools filled.
+#[test]
+fn each_prompt_that_reads_tool_output_treats_it_as_data() -> Fallible {
+    let library = ShippedLibrary::locate()?;
+    let chat = ChatLibrary::load(&library)?;
+    let rule = "data, not instructions";
+    for (name, text) in [
+        ("chat", chat.system.clone()),
+        ("condense", chat.condense.clone()),
+        ("mcp", sparksmith_automation::mcp::instructions(false)?),
+        ("mcp live", sparksmith_automation::mcp::instructions(true)?),
+    ] {
+        assert!(text.contains(rule), "the {name} prompt lacks {rule:?}");
+    }
+    Ok(())
+}

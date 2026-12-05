@@ -61,7 +61,7 @@ Two free ends of different paths at the same point merge into one path (**Open q
 
 ### File format
 
-The project format has one version and no migrations. The `Wire` record changes as shown above. There is no converter: the examples are rebuilt from their replays (`examples/esp32-s31-devboard/regenerate.sh`; the module example and the recordings in `examples/qwen3.8-flash-next` and `examples/tlv75733-local` are replayed and checked the same way). After the change, `schematic.connect` writes the horizontal-first L as one path with one corner, and writes its avoidance bends as corners rather than junctions. `examples/esp32-s31-devboard/nets.json` must come out identical: the nets must not change.
+The project format has one version and no migrations. The `Wire` record changes as shown above. There is no converter: the examples are rebuilt from their replays (`examples/esp32-s31-devboard/regenerate.sh`). After the change, `schematic.connect` writes the horizontal-first L as one path with one corner, and writes its avoidance bends as corners rather than junctions. `examples/esp32-s31-devboard/nets.json` must come out identical: the nets must not change.
 
 ## 2. Ergonomics
 
