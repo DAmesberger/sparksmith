@@ -347,7 +347,7 @@ fn from_modes(state: &State) -> Vec<Rule> {
             functions: vec![function.to_string()],
             trigger: trigger.to_string(),
             message,
-            quote: mode.quote.clone(),
+            quote: mode.quote.text(),
             page: mode.page,
         };
         let script = fill(template, &row);
