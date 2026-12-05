@@ -540,6 +540,12 @@ pub fn modeled(
 /// The chunk's reading held to the pin table's page and to the chunk's
 /// pins: refused back to the model, or written.
 fn judged(state: &mut State, page: &str) -> Vec<Request> {
+    // Each row's page of the table, while its text is in hand: a row the
+    // model gets wrong goes to the person, cited on its page too.
+    let pages = crate::rules::sections(page);
+    for row in &mut state.modes.rows {
+        row.page = printed_page(&pages, &row.printed);
+    }
     let read: Vec<Read> = state
         .modes
         .rows
@@ -579,7 +585,6 @@ fn judged(state: &mut State, page: &str) -> Vec<Request> {
             advance(state)
         }
         Ok(mut rows) => {
-            let pages = crate::rules::sections(page);
             for row in &mut rows {
                 row.page = printed_page(&pages, &row.printed);
             }
