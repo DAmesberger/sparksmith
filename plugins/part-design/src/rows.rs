@@ -40,6 +40,11 @@ pub struct Judged<T> {
     /// The answers each row has had, by its id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tries: BTreeMap<String, u32>,
+    /// The rows sent back that the next answer left out, under
+    /// [`LeftOut::Withdrawn`], each with why it was sent back: for the
+    /// caller to record, then [`Judged::take_withdrawn`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawn: Vec<(T, String)>,
 }
 
 impl<T> Default for Judged<T> {
@@ -49,6 +54,7 @@ impl<T> Default for Judged<T> {
             pending: Vec::new(),
             dropped: Vec::new(),
             tries: BTreeMap::new(),
+            withdrawn: Vec::new(),
         }
     }
 }
@@ -59,6 +65,7 @@ impl<T: Clone> Judged<T> {
             && self.pending.is_empty()
             && self.dropped.is_empty()
             && self.tries.is_empty()
+            && self.withdrawn.is_empty()
     }
 
     /// A new chunk: nothing judged.
@@ -99,7 +106,11 @@ impl<T: Clone> Judged<T> {
             }
         }
         for (row, why) in core::mem::take(&mut self.pending) {
-            if given.contains(&id(&row)) || left_out == LeftOut::Withdrawn {
+            if given.contains(&id(&row)) {
+                continue;
+            }
+            if left_out == LeftOut::Withdrawn {
+                self.withdrawn.push((row, why));
                 continue;
             }
             sent_back.push((
@@ -128,6 +139,11 @@ impl<T: Clone> Judged<T> {
                 whys.join(" ")
             )
         })
+    }
+
+    /// The rows withdrawn since last taken, each with why it was sent back.
+    pub fn take_withdrawn(&mut self) -> Vec<(T, String)> {
+        core::mem::take(&mut self.withdrawn)
     }
 
     /// None sent back: the rows kept and those given up, each with why;
@@ -194,6 +210,10 @@ mod tests {
             |_: &u32, _: &[&u32]| None,
         );
         assert!(withdrawn.pending.is_empty());
+        assert_eq!(
+            withdrawn.take_withdrawn(),
+            vec![(3, "3 is odd.".to_string())]
+        );
         assert_eq!(withdrawn.done(), (vec![2, 4], Vec::new()));
     }
 }
