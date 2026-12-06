@@ -28,13 +28,17 @@
 //! apart then, and gives up later, is not asked again.
 use super::FILL_CHORD_MM;
 use super::compute::{Ctx, Raw, outranks};
-use crate::diagnostics::Result;
+use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::layout::connectivity::{Pour, pours_reaching};
 use crate::model::Fill;
 use crate::model::fill::{FilledCopper, FilledRegion, IslandRemoval};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// Maximum number of raw fill recomputations allowed while settling one
+/// mutually dependent fill group, preventing exponential blowup.
+const MAX_SETTLE_STEPS: usize = 256;
 
 /// Whether islands of the fill that join nothing are removed. A fill
 /// without a net has nothing to join.
@@ -150,6 +154,10 @@ impl<'a> Ctx<'a> {
 
     /// Compute `id` and every fill that reads it and that it reads.
     fn settle(&mut self, id: Id) -> Result<()> {
+        self.settle_with_limit(id, MAX_SETTLE_STEPS)
+    }
+
+    pub(super) fn settle_with_limit(&mut self, id: Id, max_steps: usize) -> Result<()> {
         let reads = self.reads(id)?;
         let mut members: Vec<&'a Fill> = vec![self.fill(id)?];
         for other in reads.iter().filter(|o| **o != id) {
@@ -200,10 +208,17 @@ impl<'a> Ctx<'a> {
         };
         let mut settled: BTreeMap<Id, Settled> = BTreeMap::new();
         let mut stale = member.clone();
+        let mut steps = 0usize;
         loop {
             for f in &members {
                 if !stale.remove(&f.id) {
                     continue;
+                }
+                steps = steps.saturating_add(1);
+                if steps > max_steps {
+                    return Err(Error::Limit(format!(
+                        "fill.limit: mutually dependent fills did not settle within {max_steps} steps"
+                    )));
                 }
                 let raw = self.raw(f, &cut)?;
                 let direct = match joins(f) {

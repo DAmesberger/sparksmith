@@ -1436,6 +1436,39 @@ impl ProjectRules {
             .map(|p| p.class)
     }
 
+    /// Numeric value of [`Self::clearance`] using an already-resolved
+    /// `effective` rule set, avoiding repeated profile formula evaluation.
+    pub fn clearance_value(
+        &self,
+        effective: &DesignRules,
+        a: ClearanceSide,
+        b: ClearanceSide,
+    ) -> f64 {
+        let mut best = effective.copper.clearance.get(a.object, b.object);
+        let copper = CopperObject::is_copper;
+        let fill = a.object == CopperObject::Fill || b.object == CopperObject::Fill;
+        for side in [a, b] {
+            if !copper(side.object) {
+                continue;
+            }
+            if let Some(class) = side.class.and_then(|c| self.class(c))
+                && let Some(mm) = class.clearance_for(fill)
+                && mm > best
+            {
+                best = mm;
+            }
+        }
+        if copper(a.object)
+            && copper(b.object)
+            && let (Some(ca), Some(cb)) = (a.class, b.class)
+            && let Some(pair) = self.class_clearances.iter().find(|p| p.is(ca, cb))
+            && pair.mm > best
+        {
+            best = pair.mm;
+        }
+        best
+    }
+
     /// The clearance between two objects of different nets: the largest
     /// of the effective object-pair value, each side's class clearance
     /// (copper objects only; its fill clearance, when set, if either

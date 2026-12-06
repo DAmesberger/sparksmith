@@ -2342,3 +2342,280 @@ fn unrouted_pads_are_the_ones_the_airwires_join() -> Fallible<()> {
     }
     Ok(())
 }
+
+/// C1: a top-side SMD pad with a plated thermal via connects to a same-net
+/// fill on the bottom and inner layers (the fill is not antipadded away from
+/// the thermal via, nor dropped as an unconnected island), while another
+/// net's fill still keeps the plated-hole clearance.
+#[test]
+fn smd_thermal_vias_join_same_net_bottom_and_inner_fills() -> Fallible<()> {
+    use crate::library::{ApertureId, PadKind, PadVia};
+    use crate::model::{Layer, Stackup};
+    use crate::units::{Nm, PointNm};
+    let mut file = showcase()?.to_file();
+    file.project.stackup = Stackup::preset(4)?;
+    let gnd = file
+        .project
+        .nets
+        .iter()
+        .find(|n| n.name == "GND")
+        .map(|n| n.id)
+        .ok_or("no GND")?;
+    let other_net = file
+        .project
+        .nets
+        .iter()
+        .find(|n| n.id != gnd)
+        .map(|n| n.id)
+        .ok_or("no second net")?;
+    file.project.tracks.clear();
+    file.project.vias.clear();
+    // Pick a top-side SMD pad on GND and give it a 0.3 mm thermal via at its centre.
+    let target = placed_pads(&file.project)
+        .into_iter()
+        .find(|p| p.net == Some(gnd) && p.pad.kind == PadKind::Smd && p.layer == Layer::Top)
+        .ok_or("no top SMD pad on GND")?;
+    let target_instance = target.instance;
+    let target_pad = target.pad.id;
+    let centre = target.pad_transform().apply([0.0, 0.0]);
+    let inst = file
+        .project
+        .instance(target_instance)
+        .ok_or("no target instance")?;
+    let target_fp = crate::instances::resolve(&file.project.library, inst)?
+        .physical
+        .ok_or("no physical")?
+        .footprint
+        .id;
+    for fp in &mut file.project.library.footprints {
+        if fp.id == target_fp
+            && let Some(pad) = fp.definition.pads.iter_mut().find(|p| p.id == target_pad)
+        {
+            pad.vias.push(PadVia {
+                id: ApertureId(1),
+                at: PointNm::default(),
+                drill_nm: Nm::from_mm_f64_rounded(0.3)?,
+            });
+        }
+    }
+    // Remove every other placement so only the target part sits in the fills.
+    file.project
+        .placements
+        .retain(|p| p.instance == target_instance);
+    let mut engine = Engine::from_file(file)?;
+    let box_outline = rect(
+        centre[0] - 2.0,
+        centre[1] - 2.0,
+        centre[0] + 2.0,
+        centre[1] + 2.0,
+    );
+    let mut bottom_spec = spec(Some(gnd), CopperLayer::Bottom, box_outline.clone());
+    bottom_spec.settings.islands = IslandRemoval::Unconnected;
+    let bottom_id = add(&mut engine, bottom_spec)?;
+    let mut inner_spec = spec(Some(gnd), CopperLayer::Inner(1), box_outline.clone());
+    inner_spec.settings.islands = IslandRemoval::Unconnected;
+    let inner_id = add(&mut engine, inner_spec)?;
+    let mut other_spec = spec(Some(other_net), CopperLayer::Inner(2), box_outline);
+    other_spec.settings.islands = IslandRemoval::Never;
+    let other_id = add(&mut engine, other_spec)?;
+    refill(&mut engine)?;
+
+    let p = engine.project();
+    let probe = [centre[0] + 0.20, centre[1]];
+    let hole_gap = p
+        .rules
+        .clearance(
+            crate::rules::ClearanceSide {
+                object: CopperObject::Fill,
+                class: None,
+            },
+            crate::rules::ClearanceSide {
+                object: CopperObject::PthHole,
+                class: None,
+            },
+        )
+        .value;
+    assert!(
+        0.20 < 0.15 + hole_gap,
+        "probe must sit inside the antipad clearance ({hole_gap} mm)"
+    );
+    for (label, id) in [("Bottom", bottom_id), ("Inner(1)", inner_id)] {
+        let computed = fill(p, id)?
+            .computed
+            .as_ref()
+            .ok_or("same-net fill not computed")?;
+        assert!(
+            !computed.regions.is_empty(),
+            "{label} same-net fill must not be dropped as unconnected"
+        );
+        let idx = super::geom::RegionIndex::filled(&computed.regions);
+        assert!(
+            idx.region_at(probe).is_some(),
+            "{label} same-net fill copper must reach the thermal via barrel at {probe:?}"
+        );
+        assert!(
+            joined_to(p, id).contains(&ObjectRef::Pad {
+                instance: target_instance,
+                pad: target_pad,
+            }),
+            "copper graph must join {label} fill to the SMD pad via its thermal via"
+        );
+    }
+    // Control: another net's fill on Inner(2) must still clear the thermal via.
+    let other_computed = fill(p, other_id)?
+        .computed
+        .as_ref()
+        .ok_or("other-net fill not computed")?;
+    let other_idx = super::geom::RegionIndex::filled(&other_computed.regions);
+    assert!(
+        other_idx.region_at(probe).is_none(),
+        "different-net fill must keep plated-hole clearance around the thermal via"
+    );
+    Ok(())
+}
+
+/// C15: fill computation caches `project.rules.effective()` in `Ctx::new`
+/// instead of re-evaluating Rhai profile formulas on every clearance lookup.
+#[test]
+fn fill_compute_evaluates_rule_formulas_once_not_per_obstacle() -> Fallible<()> {
+    let mut file = showcase()?.to_file();
+    // Attach a profile formula (as shipped in jlcpcb-2-layer.json) and
+    // override its input so every `project.rules.effective()` call invokes
+    // `formula::evaluate`.
+    if let Some(profile) = &mut file.project.rules.profile {
+        profile.set(
+            RuleKey::ViaDiameterDefault,
+            crate::rules::RuleEntry::formula(
+                "via_drill_default + 2.0 * via_annular_ring_min + 0.1",
+                "test",
+            ),
+        )?;
+    }
+    file.project
+        .rules
+        .overrides
+        .push(crate::rules::RuleOverride {
+            key: RuleKey::ViaDrillDefault,
+            value: RuleValue::Length(0.35),
+        });
+    let mut engine = Engine::from_file(file)?;
+    let gnd = net(&engine, "GND")?;
+    let [w, h] = engine.project().board_size;
+    let id = add(
+        &mut engine,
+        spec(Some(gnd), CopperLayer::Top, rect(0.0, 0.0, w, h)),
+    )?;
+    crate::rules::formula::reset_eval_count();
+    let mut ctx = super::compute::Ctx::new(engine.project());
+    let copper = ctx.copper(id)?;
+    let evals = crate::rules::formula::eval_count();
+    assert!(!copper.regions.is_empty(), "fill produced copper");
+    assert_eq!(
+        evals, 1,
+        "expected exactly 1 Rhai formula evaluation in Ctx::new, got {evals}"
+    );
+    Ok(())
+}
+
+/// C16a: `RegionIndex::of_rings` rasterizes diagonal edges into the cells the
+/// segment crosses (O(cols + rows)) rather than every cell of its AABB.
+#[test]
+fn region_index_diagonal_edges_use_linear_cells() {
+    // 1 large diagonal triangle across [0, 100]² plus small notches to drive
+    // grid resolution up toward 256×256.
+    let mut outer: Vec<Point> = vec![[0.0, 0.0], [100.0, 0.0]];
+    for k in 0..4000 {
+        let t = k as f64 / 4000.0;
+        outer.push([100.0 - 0.01 * (k % 2) as f64, 100.0 * t]);
+    }
+    // One long 45° diagonal closing edge from (100, 100) back to (0, 0).
+    outer.push([100.0, 100.0]);
+    let index = super::geom::RegionIndex::new(&[vec![outer]]);
+    // With AABB insertion, the single diagonal edge (100,100)->(0,0) alone
+    // inserts into cols*rows (~32×32 = 1024+ or 100×100 = 10,000+) cells.
+    // On a 4,003-edge polygon (~32×32 grid = 1,024 cells), AABB puts ~1,024
+    // entries for 1 diagonal; with 10 diagonal triangles across 100×100,
+    // AABB blows up quadratically. Check both exact point queries and entry count.
+    let mut regions = Vec::new();
+    for k in 0..32 {
+        let off = k as f64 * 0.1;
+        // Each triangle has a long diagonal across the full 100x100 square.
+        regions.push(vec![vec![
+            [off, off],
+            [100.0 - off, off],
+            [100.0 - off, 100.0 - off],
+        ]]);
+    }
+    // Add enough tiny triangles to force a fine grid (target = sqrt(edges/4) ~ 128).
+    for k in 0..20_000 {
+        let x = (k % 100) as f64;
+        let y = (k / 100) as f64 * 0.5;
+        regions.push(vec![vec![[x, y], [x + 0.02, y], [x, y + 0.02]]]);
+    }
+    let big = super::geom::RegionIndex::new(&regions);
+    let entries = big.cell_entries();
+    // 60,096 edges total. AABB inserts the 32 long diagonals into 32 * ~128 * ~128
+    // ≈ 524,000+ cells! Linear slab traversal keeps total entries well under 150,000.
+    assert!(
+        entries < 150_000,
+        "diagonal edges must use O(cols+rows) cells, not AABB O(cols*rows); got {entries} entries"
+    );
+    // Point-in-region queries still work accurately across the diagonal.
+    assert_eq!(index.region_at([60.0, 20.0]), Some(0));
+    assert_eq!(index.region_at([20.0, 60.0]), None);
+    assert!(index.segment_distance([50.0, 50.0], [50.0, 50.0], 1.0) < 1e-6);
+}
+
+/// C16b: a dense hatch grid whose per-axis counts are within `MAX_HATCH_LINES`
+/// but whose cell count exceeds `MAX_HATCH_CELLS` is rejected before unioning.
+#[test]
+fn dense_hatch_grid_is_rejected_before_union_blowup() -> Fallible<()> {
+    let mut file = showcase()?.to_file();
+    file.project.board_size = [500.0, 500.0];
+    file.project.board_shape = crate::model::BoardShape::Rectangle;
+    let mut engine = Engine::from_file(file)?;
+    let gnd = net(&engine, "GND")?;
+    let mut s = spec(Some(gnd), CopperLayer::Bottom, rect(0.0, 0.0, 400.0, 400.0));
+    // 400 mm / 0.2 mm = 2000 lines/axis (well below MAX_HATCH_LINES = 8192),
+    // but 2000 × 2000 = 4,000,000 cells (> MAX_HATCH_CELLS = 262,144).
+    s.settings.hatch = Some(Hatch {
+        width: 0.1,
+        gap: 0.1,
+        angle_deg: 45.0,
+    });
+    let id = add(&mut engine, s)?;
+    let mut ctx = super::compute::Ctx::new(engine.project());
+    let err = ctx
+        .copper(id)
+        .err()
+        .ok_or("expected dense hatch grid to fail with Limit")?;
+    assert!(
+        matches!(err, crate::diagnostics::Error::Limit(ref m) if m.starts_with("fill.limit:")),
+        "expected fill.limit error, got {err:?}"
+    );
+    Ok(())
+}
+
+/// C16c: `Ctx::settle_with_limit` returns `Error::Limit` when mutually
+/// dependent fills exceed the step cap instead of looping unboundedly.
+#[test]
+fn mutually_dependent_fills_hit_settle_step_limit() -> Fallible<()> {
+    let mut engine = showcase()?;
+    let gnd = net(&engine, "GND")?;
+    let mut a = spec(Some(gnd), CopperLayer::Bottom, rect(2.0, 2.0, 20.0, 20.0));
+    a.settings.islands = IslandRemoval::Unconnected;
+    let id_a = add(&mut engine, a)?;
+    let mut b = spec(Some(gnd), CopperLayer::Bottom, rect(15.0, 2.0, 35.0, 20.0));
+    b.settings.islands = IslandRemoval::Unconnected;
+    let _id_b = add(&mut engine, b)?;
+    let mut ctx = super::compute::Ctx::new(engine.project());
+    let err = ctx
+        .settle_with_limit(id_a, 1)
+        .err()
+        .ok_or("expected settle_with_limit(1) to hit step limit for 2 cyclic fills")?;
+    assert!(
+        matches!(err, crate::diagnostics::Error::Limit(ref m) if m.starts_with("fill.limit:")),
+        "expected fill.limit error, got {err:?}"
+    );
+    Ok(())
+}

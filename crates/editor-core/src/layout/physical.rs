@@ -536,9 +536,10 @@ pub fn findings(project: &Project) -> Vec<Finding> {
 }
 
 /// [`findings`] as items: each track's, each via's, then the other holes'
-/// together. Made from `last` (an earlier state's items and what changed
-/// since) when given: only changed tracks and vias are checked again, and
-/// the other holes, which read no track or via, keep their findings.
+/// and board texts' together. Made from `last` (an earlier state's items and
+/// what changed since) when given: only changed tracks and vias are checked
+/// again, and the other holes and board texts, which read no track or via,
+/// keep their findings.
 pub fn items(
     project: &Project,
     last: Option<(&super::Items, &super::CopperChanges)>,
@@ -570,6 +571,7 @@ pub fn items(
                 .into_iter()
                 .flatten()
                 .filter_map(|hole| drill_size(project, &drill_min, hole))
+                .chain(super::board_text::findings(project))
                 .collect()
         };
         Some((found, 0))

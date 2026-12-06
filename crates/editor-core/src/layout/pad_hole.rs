@@ -498,8 +498,9 @@ impl<'a> PadHoleCx<'a> {
             );
         }
         let mut pairs = 0usize;
-        let net = pad.net.filter(|_| hole.kind == CopperObject::PthHole);
-        let own = joined.island(pad);
+        let plated = hole.kind == CopperObject::PthHole;
+        let net = pad.net.filter(|_| plated);
+        let own = plated.then(|| joined.island(pad)).flatten();
         let own_pad = ObjectRef::Pad {
             instance: pad.instance,
             pad: pad.pad.id,

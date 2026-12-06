@@ -452,3 +452,73 @@ fn a_report_is_made_again_in_another_context() -> Fallible {
     assert_eq!(*engine.issue_report()?, expected(&engine)?);
     Ok(())
 }
+
+/// Board text findings (`board.text_height`) are part of the Physical check
+/// family and must appear identically in both `Checked::full` and
+/// incremental `Checked::next` after a copper edit.
+#[test]
+fn board_text_findings_survive_full_and_incremental_checks() -> Fallible {
+    use crate::layout::LayoutCommand;
+    use crate::library::graphics::Rotation;
+    use crate::model::{BoardTextSpec, Layer};
+    use crate::units::{Nm, PointNm};
+    use crate::{ObjectRef, Operation};
+    let mut engine = crate::Engine::showcase()?;
+    let text_id = match engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::AddText {
+            text: Box::new(BoardTextSpec {
+                text: "REV A".into(),
+                position: PointNm::from_mm_f64_rounded([10.0, 10.0])?,
+                height_nm: Nm::from_mm_f64_rounded(0.25)?,
+                rotation: Rotation::R0,
+                side: Layer::Top,
+            }),
+        }),
+    )? {
+        crate::Outcome::TextAdded { text } => text,
+        other => return Err(format!("unexpected outcome: {other:?}").into()),
+    };
+    let drafts = Arc::new(engine.drafts().clone());
+    let settings = *engine.check_settings();
+    let before = Arc::new(engine.project().clone());
+    let has_text_finding = |report: &IssueReport| {
+        report
+            .rows
+            .iter()
+            .flat_map(|r| std::iter::once(&r.finding).chain(&r.also))
+            .any(|f| {
+                f.code == "board.text_height"
+                    && f.objects.contains(&ObjectRef::BoardText { id: text_id })
+            })
+    };
+    let expected_before = full(&before, &drafts, &settings)?;
+    assert!(
+        has_text_finding(&expected_before),
+        "short board text triggers board.text_height"
+    );
+    let checked = Checked::full(&before, &drafts, &settings, &graph_of(&before))?;
+    assert!(
+        has_text_finding(checked.report()),
+        "Checked::full must preserve board.text_height"
+    );
+    assert_eq!(**checked.report(), expected_before);
+    // A copper-only edit exercises Physical incremental items.
+    let via = engine.project().vias.first().cloned().ok_or("no via")?;
+    engine.apply(
+        engine.revision(),
+        Operation::Layout(LayoutCommand::SetViaTented {
+            id: via.id,
+            tented: !via.tented,
+        }),
+    )?;
+    let after = Arc::new(engine.project().clone());
+    let next = checked.next(&after, &drafts, &settings, &graph_of(&after))?;
+    let expected_after = full(&after, &drafts, &settings)?;
+    assert!(
+        has_text_finding(next.report()),
+        "Checked::next must preserve board.text_height after a copper edit"
+    );
+    assert_eq!(**next.report(), expected_after);
+    Ok(())
+}

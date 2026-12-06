@@ -141,6 +141,21 @@ pub fn check_text(key: RuleKey, text: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static EVAL_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn eval_count() -> usize {
+    EVAL_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_eval_count() {
+    EVAL_COUNT.with(|c| c.set(0));
+}
+
 /// Write every formula's value into `rules`, in dependency order. `rules`
 /// already holds every literal value. A formula that names itself through
 /// any chain, names something that is not a rule, fails or gives a value
@@ -149,6 +164,8 @@ pub fn evaluate(rules: &mut DesignRules, formulas: &[(RuleKey, &str)]) -> Result
     if formulas.is_empty() {
         return Ok(());
     }
+    #[cfg(test)]
+    EVAL_COUNT.with(|c| c.set(c.get() + 1));
     let pending: BTreeMap<RuleKey, &str> = formulas.iter().copied().collect();
     let names: BTreeMap<String, RuleKey> =
         RuleKey::all().into_iter().map(|k| (k.name(), k)).collect();
