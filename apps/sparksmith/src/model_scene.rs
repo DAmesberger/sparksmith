@@ -1292,12 +1292,21 @@ pub(crate) mod tests {
         let placed = scene.geometry.iter().filter(|g| !streamed(g)).count();
         let drawn: usize = scene.instanced.iter().map(|i| i.mesh.count()).sum();
         assert_eq!(drawn, placed);
+        let mut seen_keys = std::collections::HashSet::new();
         for group in &scene.instanced {
             assert_eq!(group.mesh.count(), group.bodies.len());
             assert_eq!(group.mesh.look, InstanceLook::Opaque);
+            assert!(
+                seen_keys.insert(group.mesh.key),
+                "each instanced group should have a unique mesh key"
+            );
+            let group_ptr = group
+                .bodies
+                .first()
+                .map(|at| Arc::as_ptr(&scene.geometry[*at].mesh) as usize);
             for (k, at) in group.bodies.iter().enumerate() {
                 let g = &scene.geometry[*at];
-                assert_eq!(Arc::as_ptr(&g.mesh) as usize as u64, group.mesh.key);
+                assert_eq!(Some(Arc::as_ptr(&g.mesh) as usize), group_ptr);
                 assert_eq!(ViewLayer::of_body(g), group.layer);
                 let rows = g.place.unwrap_or(Place::IDENTITY).rows_f32();
                 let bytes: Vec<u8> = rows

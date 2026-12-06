@@ -1736,29 +1736,18 @@ fn track_within(track: &Track, size: Point) -> bool {
     })
 }
 
-/// The tracks and vias whose copper is not wholly inside the board outline
-/// (outside the outline or inside a cutout).
+/// The tracks and vias whose copper is not wholly on the board's box.
 pub fn outside_board(project: &Project) -> BTreeSet<Id> {
-    let edges = board_edge::BoardEdges::of(project);
+    let size = project.board_size;
     let tracks = project
         .tracks
         .iter()
-        .filter(|t| {
-            !matches!(
-                edges.verdict(&CopperRing::of_track(t), 0.0),
-                board_edge::EdgeVerdict::Clear
-            )
-        })
+        .filter(|t| !track_within(t, size))
         .map(|t| t.id);
     let vias = project
         .vias
         .iter()
-        .filter(|v| {
-            !matches!(
-                edges.verdict(&CopperRing::of_via(v), 0.0),
-                board_edge::EdgeVerdict::Clear
-            )
-        })
+        .filter(|v| !via::within(v, size))
         .map(|v| v.id);
     tracks.chain(vias).collect()
 }

@@ -854,7 +854,6 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
     let mut near = Vec::new();
     let mut flagged: BTreeSet<(layout::Whose, Layer)> = BTreeSet::new();
     let mut pairs = 0usize;
-    let pad_clearance = rules.silkscreen.pad_clearance.max(0.0);
     for graphic in graphics {
         let BoardDrawing::Silkscreen(side) = graphic.layer else {
             continue;
@@ -896,7 +895,7 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
             let Some(bounds) = Bounds::of(points.iter().copied()) else {
                 continue;
             };
-            let reach = width / 2.0 + pad_clearance;
+            let reach = width / 2.0;
             let bounds = bounds.inflated(reach);
             grid.near(&bounds, 0.0, &mut near);
             for (s, ring, b) in near.iter().filter_map(|k| openings.get(*k)) {

@@ -204,6 +204,11 @@ impl Surface for Session {
         // An edit prepared before the person's latest changes goes on top
         // of them unless both change the same objects.
         let onto = self.engine().revision();
+        let pre_seen = if agent && !call.dry_run {
+            Some((onto, self.engine().document().clone()))
+        } else {
+            None
+        };
         let (target, rebased) = if call.dry_run {
             (target, None)
         } else {
@@ -265,8 +270,9 @@ impl Surface for Session {
                 crate::Error::Refused(error) => error,
                 error => Box::new(from_diagnostic(error.diagnostic())),
             });
-        // Record the current state as seen only once a real (non-dry-run)
-        // call actually answered at it or explicitly reported actual_revision.
+        // Record the pre-call and post-call states as seen only once a real
+        // (non-dry-run) call actually answered at it or explicitly reported
+        // actual_revision.
         if agent
             && !call.dry_run
             && match &result {
@@ -274,6 +280,11 @@ impl Surface for Session {
                 Err(error) => error.actual_revision == Some(self.engine().revision()),
             }
         {
+            if let Some((rev, doc)) = pre_seen
+                && rev != self.engine().revision()
+            {
+                self.keep_seen_at(rev, &doc);
+            }
             self.keep_seen();
         }
         result

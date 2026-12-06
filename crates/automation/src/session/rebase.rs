@@ -130,6 +130,11 @@ impl Session {
         self.seen.keep(revision, &document);
     }
 
+    /// Keep a specific pre-call state as one the session answered at.
+    pub(crate) fn keep_seen_at(&mut self, revision: u64, document: &Document) {
+        self.seen.keep(revision, document);
+    }
+
     /// What changed since the session answered at `revision`: each object
     /// added, changed or removed, as its collection's path and its id
     /// (`/drafts/26`), and the changed places that are no collection of
