@@ -16,6 +16,7 @@
 //! pressed Stop; the reply it returns is the one a whole response would
 //! have given.
 pub mod anthropic;
+pub mod context;
 pub mod endpoint;
 pub mod keys;
 pub mod openai;
@@ -305,22 +306,38 @@ pub fn connect_with_key(
 /// Output tokens [`check_connection`]'s one request may take.
 pub const CHECK_OUTPUT_TOKENS: u32 = 16;
 
+/// What [`check_connection`] found: the model that answered, and the
+/// context size the server reports for it, where it reports one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checked {
+    pub model: String,
+    pub context: Option<context::Reported>,
+}
+
 /// Check that `endpoint` answers as `profile` with `key`: one short request
 /// (no tools, no reasoning, at most [`CHECK_OUTPUT_TOKENS`] output tokens),
-/// so it costs a few tokens. The model that answered, or the error, which
-/// never holds the key. Refuses a key over plain HTTP to another computer.
+/// so it costs a few tokens; then ask what context the server gives the
+/// model ([`context::read`], which costs no tokens and fails nothing). What
+/// was found, or the error, which never holds the key. Refuses a key over
+/// plain HTTP to another computer.
 pub fn check_connection(
     profile: &ModelProfile,
     endpoint: Endpoint,
     key: Option<Secret>,
-) -> Result<String> {
+) -> Result<Checked> {
     profile.check()?;
     let lean = lean(profile);
-    let http = wire::HttpWire::new(endpoint, key, profile.provider.auth_style())?;
-    match profile.provider {
+    let auth = profile.provider.auth_style();
+    let http = wire::HttpWire::new(endpoint.clone(), key.clone(), auth)?;
+    let model = match profile.provider {
         Provider::Anthropic => check_on(&mut anthropic::AnthropicBackend::new(lean, http)),
         Provider::OpenAiCompatible => check_on(&mut openai::OpenAiBackend::new(lean, http)),
-    }
+    }?;
+    use wire::Wire as _;
+    let mut asking = wire::HttpWire::new(endpoint, key, auth)?;
+    asking.set_silence(profile.silence);
+    let context = context::read(&mut asking, profile.provider, profile.model.trim());
+    Ok(Checked { model, context })
 }
 
 /// `profile` without reasoning, effort, caching or fallbacks.

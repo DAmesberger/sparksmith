@@ -954,7 +954,7 @@ pub fn profiles(shipped: &AssistLibrary, folder: Option<&Path>) -> Vec<ProfileEn
 /// `folder`. A text that fails the check is refused and the file is
 /// left as it was.
 pub fn save_profile(folder: &Path, name: &str, text: &str) -> Result<RunProfile> {
-    let path = folder.join(format!("{name}.json"));
+    let path = profile_file(folder, name)?;
     let origin = path.display().to_string();
     if text.len() as u64 > MAX_FILE_BYTES {
         return Err(Error::Config(format!(
@@ -977,8 +977,20 @@ pub fn save_profile(folder: &Path, name: &str, text: &str) -> Result<RunProfile>
 /// Remove the user's profile `name` from `folder`; a built-in of that name
 /// is used again.
 pub fn remove_profile(folder: &Path, name: &str) -> Result<()> {
-    let path = folder.join(format!("{name}.json"));
+    let path = profile_file(folder, name)?;
     std::fs::remove_file(&path).map_err(|e| Error::Config(format!("{}: {e}", path.display())))
+}
+
+/// The file of the user's profile `name` in `folder`. A name is a file
+/// name there, never a path: one that is not a profile name (a `/`, an
+/// absolute path, a capital) is refused before anything is touched.
+fn profile_file(folder: &Path, name: &str) -> Result<PathBuf> {
+    if !crate::profile::valid_name(name) {
+        return Err(Error::Config(format!(
+            "{name:?} is not a profile name: use a–z, 0–9, '.', '_' and '-'"
+        )));
+    }
+    Ok(folder.join(format!("{name}.json")))
 }
 
 #[cfg(test)]

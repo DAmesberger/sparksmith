@@ -55,7 +55,7 @@ Panel  Datasheet flow  Issue fixes  Routing  ...   (tasks)
 One neutral interface in `crates/assist`, with no vendor shapes above it:
 
 - **Neutral conversation:** messages, tool calls, tool results, images and documents. Each backend converts them to its wire format.
-- **Capabilities, declared per model and never assumed:** tool calling, vision, thinking, caching and context size. Features ask for capabilities instead of checking a vendor's name.
+- **Capabilities, declared per model and never assumed:** tool calling, vision, thinking, caching and context size. The context size can be read from the server where it states it (Settings › AI › Test connection, `model::context`); nothing is guessed from a model's name. Features ask for capabilities instead of checking a vendor's name.
 - **Backends:**
   - Anthropic Messages.
   - OpenAI-compatible: Ollama, LM Studio, `llama-server`, OpenAI, OpenRouter, any URL.

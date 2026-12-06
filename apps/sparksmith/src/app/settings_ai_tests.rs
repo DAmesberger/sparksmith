@@ -948,3 +948,112 @@ fn a_plugins_limits_are_set_in_settings_and_out_of_range_is_refused() -> Fallibl
     assert_eq!(stored::read(&file)?, saved, "out of range is not saved");
     Ok(())
 }
+
+/// Test connection reads the context size where the server reports it
+/// (the stand-in's [`test_keyring::REPORTS`]; no network). A new
+/// connection takes the server's value, saying where it came from; a saved
+/// one's value is never replaced without the person's Use; one declared
+/// above what the server reports is warned of; and a server that reports
+/// nothing leaves the value as it is, saying so.
+#[test]
+fn test_connection_fills_the_context_the_server_reports() -> Fallible {
+    use sparksmith_assist::model::context::{Reported, Source};
+    const MODEL: &str = "qwen-context-test";
+    let report = |tokens: Option<u64>| {
+        test_keyring::report(
+            MODEL,
+            tokens.map(|tokens| Reported {
+                tokens,
+                source: Source::Vllm,
+            }),
+        );
+    };
+    let mut ax = settings_at(LARGE)?;
+    let config = ax.dir.path().join("config");
+    let shipped = Shipped::locate()?;
+    let local = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.endpoint().is_ok_and(|e| e.is_loopback()))
+        .ok_or("a local choice")?;
+    let preset = shipped.endpoint_presets[local]
+        .endpoint
+        .capabilities
+        .as_ref()
+        .map(|c| c.context_tokens)
+        .ok_or("the local choice declares its context")?;
+    assert_ne!(preset, 262_144);
+    {
+        let state = page(&mut ax)?;
+        let settings = state.settings.clone()?;
+        let mut quick = Quick::open(
+            Choice::Model(local),
+            state,
+            &settings,
+            &shipped,
+            test_keyring::MEMORY,
+        );
+        quick.draft.model = MODEL.into();
+        state.quick = Some(quick);
+    }
+    ax.settle();
+    let context = |ax: &mut Ax| -> Fallible<Option<u64>> {
+        Ok(page(ax)?
+            .quick
+            .as_ref()
+            .and_then(|q| q.draft.capabilities.as_ref())
+            .map(|c| c.context_tokens))
+    };
+
+    // A new connection: the server's value goes in, named.
+    report(Some(262_144));
+    press(&mut ax, "Test connection")?;
+    let filled =
+        "Context size 262,144: reported by the server's model list (vLLM). Save to keep it.";
+    ax.until("the reported context", |ax| {
+        ax.texts.iter().any(|t| t == filled)
+    })?;
+    assert_eq!(context(&mut ax)?, Some(262_144));
+    press(&mut ax, "Save")?;
+    let saved = stored::read(&stored::user_file(&config))?;
+    let declared = |s: &AssistSettings| {
+        s.endpoints
+            .first()
+            .and_then(|e| e.capabilities.as_ref())
+            .map(|c| c.context_tokens)
+    };
+    assert_eq!(declared(&saved), Some(262_144));
+
+    // Saved: a lower report is warned of and only offered.
+    report(Some(131_072));
+    press(&mut ax, "Test connection")?;
+    let warned = "This connection declares 262,144, more than the 131,072 reported by the server's model list (vLLM): longer requests are refused.";
+    ax.until("the warning", |ax| ax.texts.iter().any(|t| t == warned))?;
+    assert_eq!(context(&mut ax)?, Some(262_144), "not replaced without Use");
+    press(&mut ax, "Use 131,072")?;
+    ax.settle();
+    assert_eq!(context(&mut ax)?, Some(131_072));
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t == "Context size 131,072: reported by the server's model list (vLLM)."),
+        "{:?}",
+        ax.texts
+    );
+    press(&mut ax, "Save")?;
+    assert_eq!(
+        declared(&stored::read(&stored::user_file(&config))?),
+        Some(131_072)
+    );
+
+    // A server that reports nothing: the value stays, and it says so.
+    report(None);
+    press(&mut ax, "Test connection")?;
+    let silent = "The server does not report its context size; 131,072 is kept as declared.";
+    ax.until("the silent server", |ax| {
+        ax.texts.iter().any(|t| t == silent)
+    })?;
+    assert_eq!(context(&mut ax)?, Some(131_072));
+    report(None);
+    Ok(())
+}

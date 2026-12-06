@@ -49,6 +49,14 @@ pub trait Wire {
         timeout: Option<Duration>,
         on: &mut dyn FnMut(SseEvent) -> Result<bool>,
     ) -> Result<Streamed>;
+    /// GET `path` as JSON: from the endpoint's base, or with `root` from
+    /// its root (the base without a trailing `/v1`, where a server keeps
+    /// what it says of itself). Only for what a server reports of itself
+    /// ([`super::context`]); a wire that cannot is refused.
+    fn get(&mut self, path: &str, root: bool, headers: &[(&str, &str)]) -> Result<Value> {
+        let _ = (path, root, headers);
+        Err(Error::Http("this connection sends no GET".into()))
+    }
     /// How long the requests from here on may hear nothing.
     fn set_silence(&mut self, _silence: Silence) {}
     /// `value` without the key, for a reply put together from many events:
@@ -192,6 +200,25 @@ impl Wire for HttpWire {
                     });
                 }
             }
+        }
+    }
+
+    fn get(&mut self, path: &str, root: bool, headers: &[(&str, &str)]) -> Result<Value> {
+        let (path, headers) = (path.to_owned(), owned(headers));
+        let http = self.http.clone();
+        let running = self
+            .agents
+            .start(move |agent, said| {
+                let _ = said.send(http.get(agent, &path, root, &headers));
+            })
+            .map_err(Error::Http)?;
+        match running.next() {
+            Next::Step(answer) => {
+                running.done();
+                answer.map(|value| self.clean_value(value))
+            }
+            Next::Cancelled => Err(Error::Http("the request was stopped".into())),
+            Next::Gone => Err(Error::Http("the request ended without an answer".into())),
         }
     }
 
@@ -339,6 +366,52 @@ impl Http {
         })
     }
 
+    /// One GET of JSON ([`Wire::get`]), with the key as a POST sends it.
+    fn get(
+        &self,
+        agent: &ureq::Agent,
+        path: &str,
+        root: bool,
+        headers: &[(String, String)],
+    ) -> Result<Value> {
+        let base = self.endpoint.base();
+        let base = if root {
+            base.strip_suffix("/v1").unwrap_or(base)
+        } else {
+            base
+        };
+        let url = format!("{base}{path}");
+        let silence = self.silence.after;
+        let mut request = agent
+            .get(&url)
+            .config()
+            .timeout_per_read(silence)
+            .timeout_connect(silence)
+            .timeout_resolve(silence)
+            .build();
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        if let Some(key) = &self.key {
+            request = match self.auth {
+                AuthStyle::ApiKeyHeader => request.header("x-api-key", key.expose()),
+                AuthStyle::Bearer => {
+                    request.header("authorization", format!("Bearer {}", key.expose()))
+                }
+            };
+        }
+        let mut response = request.call().map_err(|e| self.failed(&e))?;
+        let status = response.status().as_u16();
+        if status >= 300 {
+            return Err(Error::Api {
+                status,
+                message: format!("{path} answered {status}"),
+            });
+        }
+        let text = self.read_text(&mut response)?;
+        reply_value(&text)
+    }
+
     /// Send one POST: the response with a success status, or the error.
     fn send(
         &self,
@@ -445,6 +518,11 @@ pub struct ScriptedWire {
     pub posts: Vec<Post>,
     /// What a count request answers.
     pub count: Option<u64>,
+    /// What each GET answers, by path (`root:` before it for one from the
+    /// root); a path not here answers 404.
+    pub gets: std::collections::BTreeMap<String, Value>,
+    /// The GETs asked, in order, as [`Self::gets`] names them.
+    pub got: Vec<String>,
 }
 
 #[cfg(test)]
@@ -461,6 +539,19 @@ impl ScriptedWire {
 impl Wire for ScriptedWire {
     fn label(&self) -> String {
         "a test script".into()
+    }
+
+    fn get(&mut self, path: &str, root: bool, _headers: &[(&str, &str)]) -> Result<Value> {
+        let key = if root {
+            format!("root:{path}")
+        } else {
+            path.to_owned()
+        };
+        self.got.push(key.clone());
+        self.gets.get(&key).cloned().ok_or(Error::Api {
+            status: 404,
+            message: format!("{path} answered 404"),
+        })
     }
 
     fn post(

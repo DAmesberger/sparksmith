@@ -23,7 +23,8 @@
 use crate::kit;
 use sparksmith_assist::AssistLibrary;
 use sparksmith_assist::http::Silence;
-use sparksmith_assist::model::{Endpoint, KeySource, Secret, keys};
+use sparksmith_assist::model::context::Reported;
+use sparksmith_assist::model::{Checked, Endpoint, KeySource, Secret, keys};
 use sparksmith_assist::profile as run_profile;
 use sparksmith_assist::settings::{
     self as stored, AgentSetting, AssistSettings, CONTEXT_RANGE, EndpointSetting, Network,
@@ -93,16 +94,35 @@ pub(crate) mod test_keyring {
 
     pub(crate) const MEMORY: Keyring = Keyring { has, store, delete };
 
+    /// What the stand-in server reports of a model's context, by model id.
+    /// Shared by every thread, since Test connection runs on its own; a
+    /// test gives its model an id of its own.
+    pub(crate) static REPORTS: std::sync::Mutex<BTreeMap<String, Reported>> =
+        std::sync::Mutex::new(BTreeMap::new());
+
+    /// The stand-in server reports `reported` for `model`, or nothing.
+    pub(crate) fn report(model: &str, reported: Option<Reported>) {
+        if let Ok(mut all) = REPORTS.lock() {
+            match reported {
+                Some(r) => all.insert(model.to_owned(), r),
+                None => all.remove(model),
+            };
+        }
+    }
+
     /// Test connection without a network: the model answers when a key
-    /// came with the request or the server is on this computer.
+    /// came with the request or the server is on this computer, and the
+    /// server reports what [`report`] set.
     pub(crate) fn check(
         setting: &EndpointSetting,
         key: Option<Secret>,
         _: Silence,
-    ) -> Result<String, String> {
+    ) -> Result<Checked, String> {
         let local = setting.endpoint().is_ok_and(|e| e.is_loopback());
         if key.is_some() || local {
-            Ok(setting.model.trim().to_owned())
+            let model = setting.model.trim().to_owned();
+            let context = REPORTS.lock().ok().and_then(|all| all.get(&model).copied());
+            Ok(Checked { model, context })
         } else {
             Err("401: invalid x-api-key".into())
         }
@@ -111,15 +131,16 @@ pub(crate) mod test_keyring {
 
 /// Test connection's one request, run off the UI thread: the setting, the
 /// key typed (none: the keychain's, when there is one) and how long the
-/// server may send nothing. The model that answered, or why not.
-pub(crate) type Checker = fn(&EndpointSetting, Option<Secret>, Silence) -> Result<String, String>;
+/// server may send nothing. The model that answered and the context the
+/// server reports for it, or why not.
+pub(crate) type Checker = fn(&EndpointSetting, Option<Secret>, Silence) -> Result<Checked, String>;
 
 #[cfg_attr(test, allow(dead_code))]
 fn system_check(
     setting: &EndpointSetting,
     typed: Option<Secret>,
     silence: Silence,
-) -> Result<String, String> {
+) -> Result<Checked, String> {
     let mut profile = setting.model_profile().map_err(|e| e.to_string())?;
     profile.silence = silence;
     let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
@@ -176,8 +197,10 @@ enum Choice {
 /// Test connection's state.
 enum Check {
     Idle,
-    Running(std::sync::mpsc::Receiver<Result<String, String>>, Cancel),
-    Passed(String),
+    Running(std::sync::mpsc::Receiver<Result<Checked, String>>, Cancel),
+    /// What was found, and whether the reported context was filled in
+    /// (a new connection's value, from its shipped choice).
+    Passed(Checked, bool),
     Failed(String),
 }
 
@@ -929,7 +952,20 @@ fn model_choice(
     }
     if let Check::Running(rx, _) = &quick.check {
         match rx.try_recv() {
-            Ok(Ok(model)) => quick.check = Check::Passed(model),
+            Ok(Ok(checked)) => {
+                // A new connection's context is its shipped choice's, so
+                // the server's value goes in; a saved one's may be the
+                // person's, so it is only offered ([`context_rows`]).
+                let filled = quick.at.is_none()
+                    && match (&checked.context, quick.draft.capabilities.as_mut()) {
+                        (Some(reported), Some(c)) if c.context_tokens != reported.tokens => {
+                            c.context_tokens = reported.tokens;
+                            true
+                        }
+                        _ => false,
+                    };
+                quick.check = Check::Passed(checked, filled);
+            }
             Ok(Err(why)) => quick.check = Check::Failed(why),
             Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -942,12 +978,18 @@ fn model_choice(
         Check::Running(..) => {
             kit::note(ui, "Waiting for the model's answer…");
         }
-        Check::Passed(model) => {
+        Check::Passed(checked, filled) => {
             kit::status(
                 ui,
-                &format!("Connected: {model} answered."),
+                &format!("Connected: {} answered.", checked.model),
                 kit::Tone::Note,
             );
+            let (reported, filled) = (checked.context, *filled);
+            if let Some(tokens) = context_rows(ui, &quick.draft, reported, filled)
+                && let Some(c) = quick.draft.capabilities.as_mut()
+            {
+                c.context_tokens = tokens;
+            }
         }
         Check::Failed(why) => {
             kit::refusal_wrapped(ui, &format!("Test failed: {why}"));
@@ -979,7 +1021,96 @@ fn model_choice(
     saved
 }
 
-const TEST_TIP: &str = "One request of a few tokens (at most 16 in reply), with no tools and no reasoning, so it costs next to nothing. A model on this computer costs nothing.";
+/// `n` with its thousands grouped: 262,144.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// What Test connection found of the model's context: the value the server
+/// reports and where it was read, beside what the connection declares. A
+/// value the person may have typed is never replaced without their OK: Use
+/// offers the server's. The value to put in when Use was pressed.
+fn context_rows(
+    ui: &mut egui::Ui,
+    draft: &EndpointSetting,
+    reported: Option<Reported>,
+    filled: bool,
+) -> Option<u64> {
+    let Some(declared) = draft.capabilities.as_ref().map(|c| c.context_tokens) else {
+        // Anthropic's own profile holds the context; what its models API
+        // states is said, not kept.
+        if let Some(r) = reported {
+            kit::note(
+                ui,
+                &format!(
+                    "Context size {}: reported by {}.",
+                    grouped(r.tokens),
+                    r.source.words()
+                ),
+            );
+        }
+        return None;
+    };
+    let Some(r) = reported else {
+        kit::note(
+            ui,
+            &format!(
+                "The server does not report its context size; {} is kept as declared.",
+                grouped(declared)
+            ),
+        );
+        return None;
+    };
+    let (tokens, from) = (grouped(r.tokens), r.source.words());
+    if filled {
+        kit::status(
+            ui,
+            &format!("Context size {tokens}: reported by {from}. Save to keep it."),
+            kit::Tone::Note,
+        );
+        return None;
+    }
+    if declared == r.tokens {
+        kit::note(ui, &format!("Context size {tokens}: reported by {from}."));
+        return None;
+    }
+    if declared > r.tokens {
+        kit::status(
+            ui,
+            &format!(
+                "This connection declares {}, more than the {tokens} reported by {from}: \
+                 longer requests are refused.",
+                grouped(declared)
+            ),
+            kit::Tone::Warning,
+        );
+    } else {
+        kit::note(
+            ui,
+            &format!(
+                "Context size {tokens}: reported by {from}. This connection declares {}.",
+                grouped(declared)
+            ),
+        );
+    }
+    let mut used = false;
+    kit::actions(ui, |ui| {
+        used = ui_kit::button(ui, format!("Use {tokens}"), Button::Normal)
+            .on_hover_text("Put the server's context size in; Save keeps it")
+            .clicked();
+    });
+    used.then_some(r.tokens)
+}
+
+const TEST_TIP: &str = "One request of a few tokens (at most 16 in reply), with no tools and no reasoning, so it costs next to nothing. A model on this computer costs nothing. Then it asks the server what context it gives the model (vLLM, llama.cpp, a LiteLLM proxy and Anthropic say; others do not), which costs no tokens.";
 
 /// The masked API key field with Paste and Show (the typed key only).
 fn key_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
@@ -1157,7 +1288,7 @@ fn connections(
     });
     kit::hint(
         ui,
-        "Each starts from a Connection choice you then edit; nothing is detected",
+        "Each starts from a Connection choice you then edit",
         "An endpoint's key is kept in the system keychain. An agent signs in itself and is started by the chat, not here.",
     );
     if let Some(preset) = add_endpoint.and_then(|i| shipped.endpoint_presets.get(i)) {
@@ -1374,7 +1505,7 @@ fn endpoint_form(
         }
         kit::hint(
             ui,
-            "Declare what this model can do; nothing is detected",
+            "Declare what this model can do; Test connection reads the context size where the server reports it",
             "Without PDF reading the datasheets' text is sent; pages go as images only to a model that takes them. A model that can't call tools can't be used by the chat.",
         );
     }
