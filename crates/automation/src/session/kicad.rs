@@ -196,7 +196,7 @@ pub struct MatchParams {
     /// Its terminal count.
     #[serde(default)]
     pub terminals: Option<usize>,
-    /// Its pitch: the least distance between two land centres. A length
+    /// Its lead pitch (as drawn) or least land spacing. A length
     /// as the surface takes one: millimetres, or text with a unit
     /// (`"0.5mm"`, `"500um"`).
     #[serde(default)]

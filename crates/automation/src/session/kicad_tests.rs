@@ -525,6 +525,44 @@ fn a_family_name_with_a_vendor_code_in_brackets_matches_its_preset() -> Fallible
     Ok(())
 }
 
+/// A three-lead SOT-23 is asked for by the pitch its drawing prints, the
+/// lead pitch e (0.95 mm), while its lands 1 and 2 stand 1.9 mm apart with
+/// pin 3 between: the preset whose lead pitch it is fits (the benchmark's
+/// TPD2E009 runs, where every model read 0.95 mm and nothing fitted). The
+/// lands' own least spacing still fits too, and another pitch does not.
+#[test]
+fn a_sot_23_3_fits_by_its_lead_pitch_as_the_drawing_prints_it() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let fits = |session: &mut Session, pitch: &str| -> Fallible<serde_json::Value> {
+        let matched = session.execute(Request::MatchGenerators(MatchParams {
+            package: Some("SOT-23".into()),
+            terminals: Some(3),
+            pitch: Some(serde_json::from_value(serde_json::json!(pitch))?),
+            ..MatchParams::default()
+        }))?;
+        Ok(matched["presets"]
+            .as_array()
+            .ok_or("presets")?
+            .iter()
+            .find(|r| r["preset"] == "tabbed-sot-23-3")
+            .cloned()
+            .ok_or("the SOT-23-3 row")?)
+    };
+    for pitch in ["0.95mm", "1.9mm"] {
+        let row = fits(&mut session, pitch)?;
+        assert_eq!(row["fits"], true, "{pitch}: {row}");
+    }
+    let row = fits(&mut session, "1.27mm")?;
+    assert_eq!(row["fits"], false, "{row}");
+    assert!(
+        row["why"]
+            .as_str()
+            .is_some_and(|w| w.contains("0.950") && w.contains("1.27")),
+        "the refusal names the lead pitch and the one asked: {row}"
+    );
+    Ok(())
+}
+
 /// A chip of two lands 1.5 mm apart with `value`, its pads numbered
 /// `numbers`.
 fn chip_numbered(name: &str, x: f64, value: &str, numbers: [&str; 2]) -> String {
