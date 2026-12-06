@@ -484,6 +484,8 @@ pub enum AppCommand {
     ToggleAssistant,
     /// The Connect AI assistants window (live MCP).
     ConnectAssistants,
+    /// Help › Check for updates…: check now and show the Update window.
+    CheckUpdates,
     Workspace(Workspace),
     FitView,
     /// Switch the PCB between its Layout and 3D views.
@@ -664,6 +666,7 @@ impl Command {
                 A::LibrarySources => "panel/libraries",
                 A::Settings => "panel/settings",
                 A::ToggleAssistant | A::ConnectAssistants => "panel/assistant",
+                A::CheckUpdates => "guide/updates",
                 A::Workspace(workspace) => workspace_page(workspace),
                 A::View3d(_) | A::ToggleFollowNet | A::ToggleRealistic | A::TogglePcb3d => {
                     "panel/model-3d"
@@ -1448,6 +1451,9 @@ fn defaults() -> Vec<Command> {
         )
         .icon("assistant")
         .keywords("mcp agent llm claude assistant ai live remote control"),
+        app("app.check-updates", "Check for updates…", A::CheckUpdates)
+            .icon("update")
+            .keywords("update upgrade new version release download install"),
         app("library.sources", "Library sources…", A::LibrarySources)
             .icon("component")
             .keywords("folders libraries rescan"),

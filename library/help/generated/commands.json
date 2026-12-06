@@ -1,5 +1,26 @@
 [
   {
+    "id": "command/app.check-updates",
+    "title": "Check for updates…",
+    "summary": "Check for updates from any workspace.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "guide/updates"
+    },
+    "keywords": [
+      "update",
+      "upgrade",
+      "new",
+      "version",
+      "release",
+      "download",
+      "install"
+    ]
+  },
+  {
     "id": "command/app.connect-assistants",
     "title": "Connect AI assistants…",
     "summary": "Connect AI assistants from any workspace.",

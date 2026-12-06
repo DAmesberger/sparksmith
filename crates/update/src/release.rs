@@ -2,6 +2,7 @@
 //! picks the one this build is offered.
 
 use crate::net::FetchError;
+pub use semver::Version;
 use serde_json::Value;
 
 /// No answer is larger than this; a longer one is refused.
