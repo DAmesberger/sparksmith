@@ -64,18 +64,43 @@ impl Kind {
     /// The kind of the entries a question names: an edit, a library
     /// action that asks (publishing to a library), or anything else that
     /// undo cannot take back (files, fabrication output, the 3D model).
+    /// Fails closed to [`Self::Files`] on empty or unrecognized entries so
+    /// unknown commands are never misclassified as low-privilege view actions.
     fn of(question: &Question) -> Self {
-        let entries = || {
-            question
-                .command
-                .split(", ")
-                .filter_map(sparksmith_automation::session::metadata::find)
+        if question.command.is_empty() {
+            return Self::Files;
+        }
+        let Some(entries) = question
+            .command
+            .split(", ")
+            .map(sparksmith_automation::session::metadata::find)
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Self::Files;
         };
-        if entries().all(|e| e.class == sparksmith_core::Class::Show) {
+        if question.paths.is_empty()
+            && entries
+                .iter()
+                .all(|e| e.class == sparksmith_core::Class::Show)
+        {
             Self::View
-        } else if entries().all(|e| e.class == sparksmith_core::Class::Edit) {
+        } else if question.paths.is_empty()
+            && entries
+                .iter()
+                .all(|e| e.class == sparksmith_core::Class::Edit)
+        {
             Self::Edits
-        } else if entries().any(|e| e.module == "library") {
+        } else if entries.iter().any(|e| e.module == "library")
+            && entries.iter().all(|e| {
+                e.module == "library"
+                    || matches!(
+                        e.class,
+                        sparksmith_core::Class::Read
+                            | sparksmith_core::Class::Show
+                            | sparksmith_core::Class::Edit
+                    )
+            })
+        {
             Self::PublishLibrary
         } else {
             Self::Files
@@ -1244,6 +1269,38 @@ mod tests {
         assert_eq!(collection("instances"), "Parts");
         assert_eq!(collection("drafts.items"), "Drafts");
         assert_eq!(collection("part_dimensions"), "Part dimensions");
+    }
+
+    #[test]
+    fn kind_of_fails_closed_on_empty_unrecognized_or_mixed_commands() {
+        let q = |command: &str, paths: Vec<String>| Question {
+            command: command.to_owned(),
+            class: sparksmith_core::Class::Ask,
+            paths,
+            why: String::new(),
+        };
+        // Empty or unknown entries must never vacuously classify as View/Edits.
+        assert_eq!(Kind::of(&q("", Vec::new())), Kind::Files);
+        assert_eq!(Kind::of(&q("unknown.command", Vec::new())), Kind::Files);
+        assert_eq!(
+            Kind::of(&q("view.open, unknown.command", Vec::new())),
+            Kind::Files
+        );
+        // Mixing a library command with a file-writing Ask command must not downgrade to PublishLibrary.
+        assert_eq!(
+            Kind::of(&q("library.publish_to_folder, project.save", Vec::new())),
+            Kind::Files
+        );
+        // Known pure commands still classify accurately.
+        assert_eq!(Kind::of(&q("view.open", Vec::new())), Kind::View);
+        assert_eq!(
+            Kind::of(&q("view.open", vec!["/tmp/out.png".into()])),
+            Kind::Files
+        );
+        assert_eq!(
+            Kind::of(&q("library.publish_to_folder", Vec::new())),
+            Kind::PublishLibrary
+        );
     }
 }
 

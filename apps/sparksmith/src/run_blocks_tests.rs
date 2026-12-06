@@ -586,3 +586,46 @@ fn a_run_waiting_for_the_window_says_so_and_goes_on() {
     block.window = None;
     assert_eq!(block.line(), "running");
 }
+
+#[test]
+fn read_picture_enforces_png_dimension_limits() -> Fallible {
+    use base64::Engine as _;
+    use image::ImageEncoder as _;
+
+    let encode_png = |width: u32, height: u32| -> Result<String, Box<dyn std::error::Error>> {
+        let mut png = Vec::new();
+        let pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        image::codecs::png::PngEncoder::new(&mut png).write_image(
+            &pixels,
+            width,
+            height,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(png))
+    };
+
+    let dir = tempfile::tempdir()?;
+    let run_file = dir.path().join(RUN_FILE);
+
+    let ok_png = encode_png(4, 4)?;
+    let oversized_png = encode_png(MAX_PICTURE_DIM + 1, 1)?;
+    std::fs::write(
+        &run_file,
+        json!({"on": {}, "run": {"blobs": {"next": 3, "held": {
+            "blob:ok": {"media_type": "image/png", "title": "Small", "data": ok_png},
+            "blob:big": {"media_type": "image/png", "title": "Oversized", "data": oversized_png}
+        }}}})
+        .to_string(),
+    )?;
+
+    let (img, title) = read_picture(&run_file, "blob:ok")?;
+    assert_eq!(img.size, [4, 4]);
+    assert_eq!(title, "Small");
+
+    let err = read_picture(&run_file, "blob:big").err();
+    assert!(
+        err.is_some(),
+        "PNG wider than {MAX_PICTURE_DIM}px must be rejected"
+    );
+    Ok(())
+}

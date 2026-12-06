@@ -1136,6 +1136,64 @@ fn the_chat_lists_library_folders_and_asks_to_make_the_person_s_library() -> Fal
     Ok(())
 }
 
+#[test]
+fn plugin_run_reaches_library_sources_and_personal_without_blanket_settings() -> Fallible {
+    let reach = crate::chat::ChatLibrary::locate()?.plugin_reach;
+    let grant = reach.grant();
+    assert!(
+        !grant.reaches(
+            sparksmith_core::permission::Reaches::NONE
+                .with(sparksmith_core::permission::Reach::Settings)
+        ),
+        "plugin-run must not grant blanket settings reach"
+    );
+    let dir = tempfile::tempdir()?;
+    let dirs = sparksmith_io::settings::UserDirs {
+        config: dir.path().join("config"),
+        cache: dir.path().join("cache"),
+    };
+    let personal = dir.path().join("data").join("My library");
+    let mut session = Session::with_sources(
+        sparksmith_core::Engine::default(),
+        sparksmith_automation::session::sources::Sources::with_dirs(dirs)?
+            .with_personal(Some(personal.clone())),
+    );
+    let listed = verb_as(
+        &mut session,
+        &reach,
+        "query",
+        query("library.sources", json!({})),
+    );
+    assert_eq!(listed["ok"], true, "{listed}");
+    let create = json!({"name": "library.source.personal", "params": {"name": "My library"}});
+    let reply = verb_as(&mut session, &reach, "act", create);
+    assert_eq!(reply["error"]["code"], "gate.needs_person", "{reply}");
+    let path = personal.display().to_string();
+    for (tool, call) in [
+        (
+            "act",
+            json!({"name": "library.source.remove", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.enable", "params": {"path": path, "enabled": false}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.add", "params": {"path": path}}),
+        ),
+        (
+            "act",
+            json!({"name": "library.source.create", "params": {"path": path, "name": "Elsewhere"}}),
+        ),
+        ("query", query("library.account", json!({}))),
+    ] {
+        let reply = verb_as(&mut session, &reach, tool, call.clone());
+        assert_eq!(reply["error"]["code"], "gate.reach", "{call}: {reply}");
+    }
+    Ok(())
+}
+
 /// The run kept in `keep` stays under a tenth of each of a run's limits
 /// (steps and the content it keeps): the test runs are as large as real
 /// ones, so the limits leave them a wide margin.
