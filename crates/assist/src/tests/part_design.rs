@@ -1292,6 +1292,56 @@ fn lands_that_differ_are_shown_to_the_person_who_applies_the_drawing_s_values() 
     Ok(())
 }
 
+/// Applying the drawing's values with nothing new to try makes the same
+/// lands again (the benchmark's OPA2333 runs: 1,109 rounds of the same
+/// request and answer, until the step limit). A round that ends with the
+/// same difference made no progress: the lands item is not offered again,
+/// and the person gets the values card instead, with their real choices.
+#[test]
+fn applying_the_drawing_s_values_again_without_progress_goes_to_the_values_card() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let person = Chooser {
+        acts: vec!["apply"; 8],
+        ..Chooser::default()
+    };
+    let ran = run_as(
+        &bundle()?,
+        person,
+        datasheet(&dir, "SOT-23-6")?,
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.5),
+            values("a4", 0.5),
+            values("a5", 0.5),
+            values("a6", 0.5),
+        ],
+        &mut session,
+    )?;
+    let lands_items = ran
+        .person
+        .items
+        .iter()
+        .filter(|(l, _)| l == "lands")
+        .count();
+    assert_eq!(
+        lands_items, 1,
+        "the item is shown once, not again: {}",
+        ran.record
+    );
+    assert!(
+        ran.person.shown.iter().any(|id| id == "package/values"),
+        "the values card: {:?}\n{}",
+        ran.person.shown,
+        ran.record
+    );
+    let rows = ran.record.lines().count();
+    assert!(rows < 200, "{rows} rows: no loop");
+    Ok(())
+}
+
 #[test]
 fn the_person_keeps_the_generated_lands_and_the_values_stay_unverified() -> Fallible {
     let dir = tempfile::tempdir()?;
@@ -4288,5 +4338,152 @@ fn terminals_the_pages_do_not_state_are_left_out_never_a_zero() -> Fallible {
             .is_some_and(|a| a.value.starts_with("module")),
         "{generator:?}"
     );
+    Ok(())
+}
+
+/// The bench's person answers a card that comes back unchanged only so
+/// often: after that the run made no progress, and the card is recorded
+/// as a stall and left unanswered, so a loop ends waiting instead of
+/// spending the run's steps (the benchmark's OPA2333 runs pressed the same
+/// "apply" 1,109 times).
+#[test]
+fn the_bench_records_a_card_that_comes_back_unchanged_as_a_stall() -> Fallible {
+    use crate::engine::bench::{Answers, Case, Oracle, STALL_AFTER};
+    use sparksmith_generator_abi::step::Waits;
+    let dir = tempfile::tempdir()?;
+    let bundle = bundle()?;
+    let folder = dir.path().join("case");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::write(
+        folder.join("case.json"),
+        json!({"id": "c", "split": "dev", "inputs": {}, "truth": []}).to_string(),
+    )?;
+    let case = Case::load(&folder, &[])?;
+    let mut oracle = Oracle::answering(&case, Answers::Recommended, &bundle);
+    let data = json!({"title": "The lands differ", "rows": []});
+    let mut answered = 0;
+    for id in 1..=STALL_AFTER as u32 + 2 {
+        oracle.show(&Shown::Item {
+            id,
+            layout: "lands",
+            data: &data,
+            waits: Waits::Once,
+            place: "chat",
+        });
+        if matches!(
+            oracle.wait(&[(id, Open::Item(Waits::Once))]),
+            Waited::Did { .. }
+        ) {
+            answered += 1;
+        }
+    }
+    assert_eq!(answered, STALL_AFTER, "{:?}", oracle.cards);
+    let last = oracle.cards.last().ok_or("no card")?;
+    assert_eq!((last.what.as_str(), last.by.as_str()), ("lands", "stall"));
+    Ok(())
+}
+
+/// The pin table's page is a picture with no text (the JST SM04B-SRSS
+/// catalogue is image-only; the model reads the rendered page). Nothing can
+/// hold the rows to that page, so they are neither refused nor taken as
+/// read off it: they are written, each pin unverified with why, and the
+/// pins are applied. Before, every row was "not printed" and the run ended
+/// with the pins unread.
+#[test]
+fn rows_read_off_a_pin_table_without_text_are_written_unverified() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("exr6.pdf");
+    let words = |first: &str, more: &str| format!("{first} {}", more.repeat(14));
+    std::fs::write(
+        &path,
+        crate::fixtures::text_pdf(&[
+            "",
+            &words(
+                "PACKAGE OUTLINE SOT-23-6 6 LEADS 0.95 MM PITCH LEAD WIDTH 0.5 MM BODY 3 MM BY 1.6 MM",
+                "ALL DIMENSIONS IN MILLIMETRES ",
+            ),
+            &words(
+                "ORDERING INFORMATION EXR-6DBVR SOT-23-6 TAPE AND REEL",
+                "ORDERABLE PART NUMBERS ",
+            ),
+        ]),
+    )?;
+    let mut session = profiled_session();
+    let ran = run(
+        path.to_string_lossy().into_owned(),
+        "Exemplar EXR-6DBVR",
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            pin_rows("p1"),
+        ],
+        &mut session,
+    )?;
+    let (_, result) = result(&ran.outcome)?;
+    assert_eq!(ran.pins_sent.len(), 1, "asked once: {}", ran.record);
+    assert_eq!(result["pins"], "applied", "{result}\n{}", ran.record);
+    for n in 1..=6 {
+        let pin = ran
+            .outcome
+            .ledger
+            .get(&format!("pin/{n}"))
+            .ok_or(format!("no pin {n}"))?;
+        assert_eq!(pin.status, Status::Unverified, "pin {n}");
+        assert!(
+            pin.answer.as_ref().is_some_and(|a| a
+                .verified
+                .iter()
+                .any(|v| v.by == "on-page" && !v.ok && v.note.contains("no text"))),
+            "pin {n}: {:?}",
+            pin.answer
+        );
+    }
+    Ok(())
+}
+
+/// Rows that never hold, so no pinout was ever written: the run ends with
+/// the pins unread and the rows' own reason, and never asks the engine to
+/// count a pinout it does not have (the benchmark's "no working pinout
+/// document has the handle").
+#[test]
+fn rows_never_written_end_unread_without_counting_a_pinout_that_does_not_exist() -> Fallible {
+    let not_printed = |id: &str| {
+        pins_with(id, |rows| {
+            rows[4] = row("5", "VOUT", "O", Some("power_output"))
+        })
+    };
+    let ran = pins_run(vec![
+        not_printed("p1"),
+        not_printed("p2"),
+        not_printed("p3"),
+    ])?;
+    let (outcome, result) = result(&ran.outcome)?;
+    assert_eq!(outcome, Outcome::Partial, "{result}\n{}", ran.record);
+    assert_eq!(ran.pins_sent.len(), 3, "the policy's three tries");
+    assert_eq!(result["pins"], "unread", "{result}");
+    assert!(
+        !ran.record.contains("unknown_handle"),
+        "a pinout that does not exist was counted: {}",
+        ran.record
+    );
+    let table = ran
+        .outcome
+        .ledger
+        .get("pins/table")
+        .ok_or("no pin table decision")?;
+    let why = table
+        .answer
+        .as_ref()
+        .map(|a| {
+            a.verified
+                .iter()
+                .map(|v| v.note.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    assert!(why.contains("Not printed on page 1"), "{why}");
+    assert!(!why.contains("handle"), "{why}");
     Ok(())
 }

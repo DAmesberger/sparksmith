@@ -572,6 +572,14 @@ pub struct State {
     pub values_check: String,
     /// The data of the item that shows the difference, while it is open.
     pub differ: String,
+    /// How often the person chose the drawing's values on that item, and
+    /// what it showed when they last did: an 'apply' round counts like
+    /// the model's attempts, and one that ends with the same difference
+    /// made no progress.
+    #[serde(default)]
+    pub applied: u32,
+    #[serde(default)]
+    pub differ_applied: String,
     /// How the lands compare with the drawing: empty until compared, then
     /// `match`, `mismatch`, `kept` (they differ and the person kept them)
     /// or `unchecked`.
@@ -586,6 +594,11 @@ pub struct State {
     /// The working pinout document's handle (`assist.pinout_edit`).
     #[serde(default)]
     pub pin_doc: String,
+    /// True when the pin-table page returned no searchable text (image-only
+    /// datasheet): rows are written with each pin marked unverified rather
+    /// than refused as "not printed".
+    #[serde(default)]
+    pub pin_page_blind: bool,
     /// The parameters of the next `assist.pinout_edit`, while it is out.
     #[serde(default)]
     pub pin_edit: String,
@@ -2269,11 +2282,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     .get(KIND_VALUES)
                     .is_some_and(|policy| policy.unverified == "ask"),
                 differ: String::new(),
+                applied: 0,
+                differ_applied: String::new(),
                 lands: String::new(),
                 tokens: 0,
                 attempts_pins: attempts(pins::KIND_PINS),
                 pin_text: String::new(),
                 pin_doc: String::new(),
+                pin_page_blind: false,
                 pin_edit: String::new(),
                 pin_answer: String::new(),
                 count_said: 0,
@@ -2775,7 +2791,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         None => crate::decoded(&view, "the engine's reply")?,
                         Some(_) => Page::default(),
                     };
-                    match pins::not_on_page(&state, &page.text) {
+                    state.pin_page_blind = !searchable(&page.text);
+                    let check = if state.pin_page_blind {
+                        None
+                    } else {
+                        pins::not_on_page(&state, &page.text)
+                    };
+                    match check {
                         Some(why) => pins::refused(&mut state, why),
                         // The functions' own types are held to their table's page.
                         None if state.fn_texts.iter().any(|t| !t.is_empty()) => {
@@ -3503,9 +3525,26 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 ok: *ok,
                             })
                             .collect();
-                        state.differ = differ_data(&state, &rows);
+                        let shown = differ_data(&state, &rows);
                         state.note = told;
-                        ask(&mut state, "differ", Phase::Asking)
+                        // An 'apply' round that ends with the same difference made
+                        // no progress, and the rounds are counted like the
+                        // model's attempts: then the item is not offered again;
+                        // the person chooses the values themselves on the
+                        // values card (the preset's, their own, or none).
+                        if state.applied > 0
+                            && (shown == state.differ_applied
+                                || state.applied >= state.attempts_values)
+                        {
+                            state.note = format!(
+                                "Applying the drawing's values made the lands again and they still differ: {}.",
+                                state.note
+                            );
+                            ask(&mut state, "values-ask", Phase::Asking)
+                        } else {
+                            state.differ = shown;
+                            ask(&mut state, "differ", Phase::Asking)
+                        }
                     } else if state.attempt < state.attempts_values {
                         // Back to the model with what differs; the part is
                         // made again in place.
@@ -4007,7 +4046,9 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         let mut requests = vec![Request::Record {
                             decisions: vec![lands_decision(&state, APPLY)],
                         }];
-                        state.differ.clear();
+                        // What the item showed: the next round must change it.
+                        state.applied += 1;
+                        state.differ_applied = core::mem::take(&mut state.differ);
                         // The person's go is a new round of tries.
                         state.attempt = 1;
                         state.preset_only = false;
@@ -4211,7 +4252,7 @@ mod tests {
     }
 
     /// A run started on `part`, as the host starts it.
-    fn started(part: &str) -> Result<State, String> {
+    pub(crate) fn started(part: &str) -> Result<State, String> {
         let inputs = json(&Inputs {
             part: part.into(),
             datasheets: vec![Sheet {

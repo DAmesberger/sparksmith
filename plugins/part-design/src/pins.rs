@@ -645,6 +645,26 @@ fn printed_evidence(state: &State, row: &Seen) -> Evidence {
 /// `pin/<n>`: the pin's name, with its printed type as evidence. Both were
 /// found on the cited page as printed, so it is settled.
 fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
+    let (verified_list, confidence, status) = if state.pin_page_blind {
+        (
+            vec![verified(
+                "on-page",
+                false,
+                &cut(format!(
+                    "{} has no text to hold the rows to",
+                    state.pages.pin_pages_words()
+                )),
+            )],
+            Confidence::Low,
+            Status::Unverified,
+        )
+    } else {
+        (
+            vec![verified("on-page", true, "")],
+            Confidence::Medium,
+            Status::Settled,
+        )
+    };
     let mut made = decision(
         &format!("pin/{}", row.number),
         KIND_PINS,
@@ -658,12 +678,12 @@ fn pin_decision(state: &State, row: &Seen) -> crate::Decision {
                 state.pages.document,
                 row.code
             )),
-            verified: vec![verified("on-page", true, "")],
-            confidence: Confidence::Medium,
+            verified: verified_list,
+            confidence,
             usage: Usage::default(),
             revision: 0,
         },
-        Status::Settled,
+        status,
     );
     made.candidates = vec![Candidate {
         value: row.name.clone(),
@@ -1541,6 +1561,9 @@ pub fn refused(state: &mut State, why: String) -> Vec<Request> {
     // stays, and the count names what is still missing for the person.
     let (from, _) = rows_span(state);
     state.gave_up = cut(format!("rows from {from} could not be read: {why}"));
+    if state.pin_doc.is_empty() {
+        return recount(state, String::new());
+    }
     ask(state, "pin-count", Phase::PinCount)
 }
 
@@ -1611,6 +1634,7 @@ pub fn recount(state: &mut State, why: String) -> Vec<Request> {
     // reading stopped.
     let why = match (state.gave_up.is_empty(), why.split_once(". ")) {
         (true, _) => why,
+        (false, _) if why.is_empty() => format!("The {}.", state.gave_up),
         (false, Some((open, rest))) if open.starts_with("Terminals with no row yet") => {
             format!("{open}. The {}. {rest}", state.gave_up)
         }
@@ -2202,8 +2226,9 @@ pub fn fcited(state: &mut State, text: &str) -> Vec<Request> {
     if state.fn_found.len() != typed.len() {
         state.fn_found = vec![false; typed.len()];
     }
+    let blind = !crate::searchable(text);
     for (found, (_, code)) in state.fn_found.iter_mut().zip(&typed) {
-        if crate::written(text, code) {
+        if blind || crate::written(text, code) {
             *found = true;
         }
     }

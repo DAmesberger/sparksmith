@@ -83,7 +83,9 @@ pub struct Card {
     pub chosen: String,
     /// Where the answer came from: `truth`, `recommended`, `first` (the
     /// first candidate, when the recommended value is none of them),
-    /// `primary` (the item's primary action), or `none`.
+    /// `primary` (the item's primary action), `none`, or `stall` (the same
+    /// card came back unchanged more than [`STALL_AFTER`] times: the run
+    /// made no progress, and it was left waiting).
     pub by: String,
 }
 
@@ -394,7 +396,15 @@ pub struct Oracle<'a> {
     primary: BTreeMap<String, String>,
     /// The cards that reached it, in order.
     pub cards: Vec<Card>,
+    /// Each card as shown (its decision, or its layout and data), and how
+    /// often.
+    seen: BTreeMap<String, usize>,
 }
+
+/// How many times the same card, unchanged, is answered before the bench's
+/// person stops: a run that shows it again after that has made no progress
+/// (a stall), and it is left waiting there.
+pub const STALL_AFTER: usize = 5;
 
 impl<'a> Oracle<'a> {
     /// Answers with the case's truth ([`Answers::Truth`]).
@@ -405,6 +415,7 @@ impl<'a> Oracle<'a> {
             answers: Answers::Truth,
             primary: BTreeMap::new(),
             cards: Vec::new(),
+            seen: BTreeMap::new(),
         }
     }
 
@@ -432,6 +443,18 @@ impl<'a> Oracle<'a> {
         }
     }
 
+    /// Whether this card, as shown, came back unchanged more often than
+    /// [`STALL_AFTER`]: then it is recorded as a stall and not answered.
+    fn stalled(&mut self, card: &str, what: &str, shown: String) -> bool {
+        let seen = self.seen.entry(shown).or_insert(0);
+        *seen += 1;
+        if *seen > STALL_AFTER {
+            self.card(card, what, "", "stall");
+            return true;
+        }
+        false
+    }
+
     fn card(&mut self, card: &str, what: &str, chosen: &str, by: &str) {
         self.cards.push(Card {
             card: card.into(),
@@ -453,6 +476,11 @@ impl Person for Oracle<'_> {
                 decision,
                 recommended,
             } => {
+                self.asked.retain(|(open, _, _)| open != id);
+                let shown = serde_json::to_string(decision).unwrap_or_default();
+                if self.stalled("decision", &decision.id, shown) {
+                    return;
+                }
                 let has = |value: &str| decision.candidates.iter().any(|c| c.value == value);
                 let truth = match self.answers {
                     Answers::Truth => self.case.expected(&decision.id),
@@ -484,6 +512,9 @@ impl Person for Oracle<'_> {
             } => {
                 self.asked.retain(|(open, _, _)| open != id);
                 if *waits == Waits::No {
+                    return;
+                }
+                if self.stalled("item", layout, format!("{layout}\u{0}{data}")) {
                     return;
                 }
                 let answer = match self.answers {
