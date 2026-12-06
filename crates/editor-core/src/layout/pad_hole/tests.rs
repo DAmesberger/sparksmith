@@ -412,3 +412,45 @@ fn an_unplated_hole_in_copper_keeps_the_npth_pad_annular_ring() -> Result<()> {
     assert!(found(&project, "board.npth_annular_ring").is_empty());
     Ok(())
 }
+
+/// An unplated pad hole does not electrically join copper of its pad's net:
+/// a same-net track routed through the unplated drill hole (and therefore in
+/// the pad's electrical island) is reported as a hole-clearance violation.
+#[test]
+fn unplated_pad_hole_reports_same_net_copper_crossing_it() -> Result<()> {
+    let mut project = tht(
+        PadKind::Mechanical,
+        PadShape::Circle {
+            diameter_nm: nm(1.5),
+        },
+        round(0.6, false),
+    )?;
+    let pad = placed_pads(&project)
+        .into_iter()
+        .find(|p| p.net.is_some())
+        .ok_or_else(|| Error::Invalid("no connected pad".into()))?;
+    let net = pad.net.ok_or_else(|| Error::Invalid("no net".into()))?;
+    let centre = pad.pad_transform().apply([0.0, 0.0]);
+    let track_id = project.allocate()?;
+    project.tracks.push(Track {
+        id: track_id,
+        net,
+        start: centre,
+        end: [centre[0] + 4.0, centre[1]],
+        width: 0.25,
+        layer: CopperLayer::Top,
+        locked: false,
+    });
+    let findings = found(&project, "board.pad_hole_clearance");
+    assert!(
+        findings.iter().any(|f| {
+            f.objects.contains(&ObjectRef::Track { id: track_id })
+                && f.objects.contains(&ObjectRef::Pad {
+                    instance: pad.instance,
+                    pad: pad.pad.id,
+                })
+        }),
+        "same-net track passing through an unplated pad hole must be flagged: {findings:#?}"
+    );
+    Ok(())
+}

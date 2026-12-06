@@ -65,6 +65,8 @@ const JOIN_NEAR_MM: f64 = 0.01;
 
 /// Most hatch lines per direction of one fill.
 const MAX_HATCH_LINES: usize = 8192;
+/// Most orthogonal hatch grid cells (`(nu + 1) * (nv + 1)`) of one fill.
+const MAX_HATCH_CELLS: usize = 262_144;
 
 /// What one pass over a project shares between fills: the placed pads,
 /// effective rules and net classes, and the keys and copper computed so
@@ -219,7 +221,10 @@ impl<'a> Ctx<'a> {
         let pads = placed_pads(project);
         let pad_bounds = pads
             .iter()
-            .map(|p| bounds_of(&p.outline().flatten(FILL_CHORD_MM)))
+            .map(|p| {
+                let e = p.extent();
+                Some([e.min, e.max])
+            })
             .collect();
         let classes = project
             .nets
@@ -275,12 +280,11 @@ impl<'a> Ctx<'a> {
     ) -> f64 {
         let r = &self.project.rules;
         let side = |object, class| ClearanceSide { object, class };
-        let pair = r
-            .clearance(
-                side(CopperObject::Fill, self.class(fill.net)),
-                side(object, class),
-            )
-            .value;
+        let pair = r.clearance_value(
+            &self.rules,
+            side(CopperObject::Fill, self.class(fill.net)),
+            side(object, class),
+        );
         let own = own
             .or(fill.settings.clearance)
             .unwrap_or(self.rules.fill.clearance);
@@ -558,9 +562,19 @@ impl<'a> Ctx<'a> {
                 }
             }
         };
+        let wall = p.stackup.plating().map_or(0.0, |pl| pl.wall_nm.to_mm_f64());
         for pad in rel.pads.iter().filter_map(|i| self.pads.get(*i)) {
-            if pad.net == Some(net) && pad.on_copper(fill.layer) {
+            if pad.net != Some(net) {
+                continue;
+            }
+            if pad.on_copper(fill.layer) {
                 mark(&CopperRing::of_placed_pad(pad));
+            } else if !pad.pad.vias.is_empty() {
+                let frame = pad.pad_transform();
+                for via in &pad.pad.vias {
+                    let at = frame.apply(via.at());
+                    mark(&CopperRing::capsule(at, at, via.drill() / 2.0 + wall));
+                }
             }
         }
         for v in rel.vias.iter().filter_map(|i| p.vias.get(*i)) {
@@ -660,6 +674,13 @@ impl<'a> Ctx<'a> {
             } else {
                 PadConnection::None
             };
+            let hole_connection = if on {
+                connection
+            } else if same(pad.net) {
+                o.connection.unwrap_or_else(|| self.connection(fill, None))
+            } else {
+                PadConnection::None
+            };
             let round = matches!(pad.pad.shape, crate::library::PadShape::Circle { .. });
             let thermal = o.thermal(self.thermal_for(fill, round));
             let frame = pad.pad_transform();
@@ -709,7 +730,7 @@ impl<'a> Ctx<'a> {
             for hole in pad.holes() {
                 // A joined plated hole is drilled out of the fill; any
                 // other hole keeps the hole clearance.
-                let joined = hole.plated && on && connection != PadConnection::None;
+                let joined = hole.plated && hole_connection != PadConnection::None;
                 let gap = if joined { 0.0 } else { hole_gap(hole.plated) };
                 rings.extend(grown_shape(&hole.shape, gap, tol));
             }
@@ -1182,32 +1203,47 @@ fn hatch(copper: &[Region], h: &Hatch, tol: f64) -> Result<Vec<Region>> {
     };
     let pitch = h.width + h.gap;
     let center = [(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0];
-    let radius = (max[0] - min[0]).hypot(max[1] - min[1]) / 2.0 + pitch;
-    let count = (2.0 * radius / pitch).ceil();
-    if !count.is_finite() || count as usize > MAX_HATCH_LINES {
+    let (s, c) = h.angle_deg.to_radians().sin_cos();
+    let (w, ht) = (max[0] - min[0], max[1] - min[1]);
+    let u_half = (w * c.abs() + ht * s.abs()) / 2.0 + pitch;
+    let v_half = (w * s.abs() + ht * c.abs()) / 2.0 + pitch;
+    let nv_f = (2.0 * v_half / pitch).ceil();
+    let nu_f = (2.0 * u_half / pitch).ceil();
+    if !nu_f.is_finite()
+        || !nv_f.is_finite()
+        || nu_f as usize > MAX_HATCH_LINES
+        || nv_f as usize > MAX_HATCH_LINES
+    {
         return Err(Error::Limit(format!(
             "fill.limit: the hatch needs more than {MAX_HATCH_LINES} lines; widen its pitch"
         )));
     }
-    let count = count as usize;
-    let mut lines = Vec::new();
-    for turn in [0.0, 90.0] {
-        let (s, c) = (h.angle_deg + turn).to_radians().sin_cos();
-        let (along, across) = ([c, s], [-s, c]);
+    let (nu, nv) = (nu_f as usize, nv_f as usize);
+    if nu.saturating_add(1).saturating_mul(nv.saturating_add(1)) > MAX_HATCH_CELLS {
+        return Err(Error::Limit(format!(
+            "fill.limit: the hatch grid exceeds {MAX_HATCH_CELLS} cells; widen its pitch"
+        )));
+    }
+    let axes = [
+        ([c, s], [-s, c], u_half, v_half, nv),
+        ([-s, c], [-c, -s], v_half, u_half, nu),
+    ];
+    let mut parts = Vec::new();
+    for (along, across, span, across_half, count) in axes {
+        let mut bars = Vec::with_capacity(count + 1);
         for k in 0..=count {
-            let off = -radius + k as f64 * pitch;
+            let off = -across_half + k as f64 * pitch;
             let mid = [center[0] + across[0] * off, center[1] + across[1] * off];
-            lines.extend(geom::bar(
-                [mid[0] - along[0] * radius, mid[1] - along[1] * radius],
-                [mid[0] + along[0] * radius, mid[1] + along[1] * radius],
+            bars.extend(geom::bar(
+                [mid[0] - along[0] * span, mid[1] - along[1] * span],
+                [mid[0] + along[0] * span, mid[1] + along[1] * span],
                 h.width,
             ));
         }
+        parts.extend(geom::intersect_rings(copper, &bars));
     }
-    let grid = geom::union(&lines);
     let inner = geom::offset(copper, -h.width, tol);
     let border = geom::difference(copper, &inner);
-    let mut parts = geom::intersect(copper, &grid);
     parts.extend(border);
     Ok(geom::union_regions(&parts))
 }

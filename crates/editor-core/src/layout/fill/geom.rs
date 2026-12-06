@@ -101,6 +101,14 @@ pub(crate) fn intersect(a: &[Region], b: &[Region]) -> Vec<Region> {
     a.overlay(&b, OverlayRule::Intersect, FillRule::NonZero)
 }
 
+/// `a` within counter-clockwise `rings`.
+pub(crate) fn intersect_rings(a: &[Region], rings: &[Ring]) -> Vec<Region> {
+    if a.is_empty() || rings.is_empty() {
+        return Vec::new();
+    }
+    a.overlay(&rings, OverlayRule::Intersect, FillRule::NonZero)
+}
+
 /// The join step angle (segment length over radius) that keeps an arc of
 /// `radius` within `tol` of its chords.
 fn step(radius: f64, tol: f64) -> f64 {
@@ -255,15 +263,45 @@ impl RegionIndex {
             rows,
             cells: vec![Vec::new(); cols * rows],
         };
+        let x_pad = 1e-9 * size[0].max(1.0);
         for (r, region) in regions.enumerate() {
             let r = u32::try_from(r).unwrap_or(u32::MAX);
             for ring in region {
                 let n = ring.len();
                 for i in 0..n {
                     let (a, b) = (ring[i], ring[(i + 1) % n]);
-                    let (c0, r0) = index.at([a[0].min(b[0]), a[1].min(b[1])]);
-                    let (c1, r1) = index.at([a[0].max(b[0]), a[1].max(b[1])]);
+                    let (p0, p1) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+                    let r0 = index.at(p0).1;
+                    let r1 = index.at(p1).1;
+                    let x_lo = a[0].min(b[0]);
+                    let x_hi = a[0].max(b[0]);
+                    let dy = p1[1] - p0[1];
+                    let dx = p1[0] - p0[0];
                     for row in r0..=r1 {
+                        let (seg_lo, seg_hi) = if dy <= 0.0 {
+                            (x_lo, x_hi)
+                        } else {
+                            let row_bot = if row == 0 {
+                                p0[1]
+                            } else {
+                                min[1] + row as f64 * cell
+                            };
+                            let row_top = if row + 1 == rows {
+                                p1[1]
+                            } else {
+                                min[1] + (row + 1) as f64 * cell
+                            };
+                            let y_lo = row_bot.clamp(p0[1], p1[1]);
+                            let y_hi = row_top.clamp(p0[1], p1[1]);
+                            let x0 = p0[0] + ((y_lo - p0[1]) / dy) * dx;
+                            let x1 = p0[0] + ((y_hi - p0[1]) / dy) * dx;
+                            (
+                                (x0.min(x1) - x_pad).clamp(x_lo, x_hi),
+                                (x0.max(x1) + x_pad).clamp(x_lo, x_hi),
+                            )
+                        };
+                        let c0 = index.at([seg_lo, p0[1]]).0;
+                        let c1 = index.at([seg_hi, p0[1]]).0;
                         for col in c0..=c1 {
                             if let Some(cell) = index.cells.get_mut(row * cols + col) {
                                 cell.push((r, a, b));
@@ -311,7 +349,8 @@ impl RegionIndex {
                 if (a[1] > p[1]) == (b[1] > p[1]) {
                     continue;
                 }
-                let x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                let x = (a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]))
+                    .clamp(a[0].min(b[0]), a[0].max(b[0]));
                 if x <= p[0] || self.at([x, p[1]]).0 != c {
                     continue;
                 }
@@ -355,5 +394,10 @@ impl RegionIndex {
         self.edges_near(lo, hi)
             .map(|(_, c, d)| crate::geometry::segments_gap(a, b, c, d))
             .fold(limit, f64::min)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cell_entries(&self) -> usize {
+        self.cells.iter().map(Vec::len).sum()
     }
 }
