@@ -855,11 +855,18 @@ impl Surface {
         ))
     }
 
-    /// Wait up to `patience` for the report of `engine`'s current state
-    /// (tests that check what a view shows right after an edit).
+    /// Wait for the report of `engine`'s current state (tests that check
+    /// what a view shows right after an edit): [`SharedReports::wait`].
     #[cfg(test)]
-    pub(crate) fn wait_current(&self, engine: &Engine, patience: std::time::Duration) -> bool {
-        self.reports.wait(engine, patience)
+    pub(crate) fn wait_current(&self, engine: &Engine) -> Result<(), String> {
+        self.reports.wait(engine)
+    }
+
+    /// Whether the report of `engine`'s current state has arrived; never
+    /// waits (tests that draw frames meanwhile).
+    #[cfg(test)]
+    pub(crate) fn current_arrived(&self, engine: &Engine) -> bool {
+        self.reports.arrived(engine)
     }
 
     /// The answer the card lists for its scope.

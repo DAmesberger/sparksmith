@@ -183,22 +183,52 @@ impl Reports {
         }
     }
 
-    /// Wait up to `patience` for the current report (tests and benchmarks).
+    /// Wait for the current report (tests): for the worker's answers, not
+    /// a time, as long as it makes reports at the machine's pace. It gives
+    /// up only when the worker has ended without that report, or at
+    /// [`HUNG`], the bound for a hung test; the error names which.
     #[cfg(test)]
-    pub(crate) fn wait(&mut self, engine: &Engine, patience: std::time::Duration) -> bool {
-        let deadline = std::time::Instant::now() + patience;
+    pub(crate) fn wait(&mut self, engine: &Engine) -> Result<(), String> {
+        let started = std::time::Instant::now();
         loop {
             self.latest(engine);
             if self.is_current(engine) {
-                return true;
+                return Ok(());
             }
-            if std::time::Instant::now() > deadline {
-                return false;
+            let key = engine.report_key();
+            let Some(worker) = &self.worker else {
+                // Made here by `latest`; nothing to wait for.
+                return Err("no report of the current state was made".into());
+            };
+            let left = HUNG.saturating_sub(started.elapsed());
+            match worker.done.recv_timeout(left) {
+                Ok((at, computed)) => {
+                    self.computed += 1;
+                    if at == key {
+                        self.shown = Some((at, computed));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(
+                        "the issues worker ended without the report of the current state".into(),
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(format!(
+                        "the report of the current state did not come in {} minutes, the bound \
+                         for a hung test",
+                        HUNG.as_secs() / 60
+                    ));
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
         }
     }
 }
+
+/// The outer bound of [`Reports::wait`], in real time: only a hung test
+/// meets it. A report on a loaded machine takes as long as it takes.
+#[cfg(test)]
+const HUNG: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What a view projected from the report of every area is kept for: that
 /// report (its allocation) and the document state the view names objects
@@ -246,12 +276,23 @@ impl SharedReports {
             .map(|(_, v)| v.ties.clone())
     }
 
-    /// Wait up to `patience` for the current report (tests).
+    /// Wait for the current report ([`Reports::wait`]; tests).
     #[cfg(test)]
-    pub(crate) fn wait(&self, engine: &Engine, patience: std::time::Duration) -> bool {
+    pub(crate) fn wait(&self, engine: &Engine) -> Result<(), String> {
         self.0
             .try_borrow_mut()
-            .is_ok_and(|mut reports| reports.wait(engine, patience))
+            .map_err(|_| "the reports are borrowed".to_owned())
+            .and_then(|mut reports| reports.wait(engine))
+    }
+
+    /// Whether the report of `engine`'s current state has arrived, taking
+    /// what the worker finished; never waits (tests).
+    #[cfg(test)]
+    pub(crate) fn arrived(&self, engine: &Engine) -> bool {
+        self.0.try_borrow_mut().is_ok_and(|mut reports| {
+            reports.latest(engine);
+            reports.is_current(engine)
+        })
     }
 
     /// Reports computed so far (tests).

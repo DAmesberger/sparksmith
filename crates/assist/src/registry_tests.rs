@@ -88,8 +88,6 @@ struct Registry {
     bundle: Bundle,
     /// Searches answered, by query text.
     searched: Mutex<Vec<String>>,
-    /// A search for this text waits this long first.
-    slow: Option<(String, Duration)>,
     tamper: AtomicBool,
     up: AtomicBool,
     /// Requests whose path has this in it are never answered.
@@ -290,11 +288,6 @@ impl Registry {
             Route::Shard(asked) if *asked == hash => (200, self.shard_bytes.clone()),
             Route::Search(query) => {
                 let text = query.text.clone();
-                if let Some((slow, wait)) = &self.slow
-                    && *slow == text
-                {
-                    std::thread::sleep(*wait);
-                }
                 if let Ok(mut s) = self.searched.lock() {
                     s.push(text.clone());
                 }
@@ -364,7 +357,7 @@ const SPEND: &str = "ssp_fixturespend0123456789abcdefghijklmnopqrst";
 fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
     use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest};
     use sparksmith_parts_contract::vectors;
-    let registry = registry(None)?;
+    let registry = registry()?;
     let root = registry.bundle.root;
     let search = Route::Search(SearchQuery {
         text: "EX-R0603".into(),
@@ -481,7 +474,7 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
 fn the_fixture_registry_passes_the_contracts_conformance_test() -> TestResult {
     use sparksmith_parts_contract::conformance::{self, Expected, Outcome, Setup};
     use sparksmith_parts_contract::route::Method;
-    let registry = registry(None)?;
+    let registry = registry()?;
     registry.needs_account.store(true, Ordering::SeqCst);
     if let Ok(mut tokens) = registry.tokens.lock() {
         tokens.insert(SPEND.into());
@@ -622,16 +615,13 @@ fn serve(registry: Arc<Registry>) -> std::result::Result<String, Box<dyn std::er
     Ok(url)
 }
 
-fn registry(
-    slow: Option<(&str, Duration)>,
-) -> std::result::Result<Arc<Registry>, Box<dyn std::error::Error>> {
+fn registry() -> std::result::Result<Arc<Registry>, Box<dyn std::error::Error>> {
     let (bundle, shard) = fixture()?;
     Ok(Arc::new(Registry {
         shard_bytes: serde_json::to_vec(&shard)?,
         shard: Arc::new(shard),
         bundle,
         searched: Mutex::new(Vec::new()),
-        slow: slow.map(|(t, d)| (t.to_owned(), d)),
         tamper: AtomicBool::new(false),
         up: AtomicBool::new(true),
         silent: Mutex::new(String::new()),
@@ -664,7 +654,7 @@ fn plain(url: &str, cache: Option<&Path>) -> std::result::Result<RegistryClient,
 
 #[test]
 fn sync_charges_downloaded_and_cached_shards() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let size = registry.shard_bytes.len() as u64;
     let cache = tempfile::tempdir()?;
     let client = plain(&serve(registry)?, Some(cache.path()))?;
@@ -680,7 +670,7 @@ fn sync_charges_downloaded_and_cached_shards() -> TestResult {
 
 #[test]
 fn online_search_reads_the_same_query_and_marks_rows_online() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let client = plain(&serve(registry.clone())?, None)?;
     let report = client.search("EX-R0603 kind:part", 10, 0)?;
     assert_eq!(report.offline, None);
@@ -699,7 +689,7 @@ fn online_search_reads_the_same_query_and_marks_rows_online() -> TestResult {
 
 #[test]
 fn a_tampered_bundle_is_refused_naming_the_record_and_never_mirrored() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     registry.tamper.store(true, Ordering::SeqCst);
     let cache = tempfile::tempdir()?;
     let url = serve(registry.clone())?;
@@ -721,7 +711,7 @@ fn a_tampered_bundle_is_refused_naming_the_record_and_never_mirrored() -> TestRe
 
 #[test]
 fn the_mirror_answers_search_and_bundles_when_the_registry_is_down() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let cache = tempfile::tempdir()?;
     let url = serve(registry.clone())?;
     let client = plain(&url, Some(cache.path()))?;
@@ -753,7 +743,7 @@ fn the_mirror_answers_search_and_bundles_when_the_registry_is_down() -> TestResu
 /// follows page one instead of repeating it.
 #[test]
 fn the_offline_fallback_keeps_the_page_offset() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let cache = tempfile::tempdir()?;
     let url = serve(registry.clone())?;
     let client = plain(&url, Some(cache.path()))?;
@@ -781,42 +771,62 @@ fn the_offline_fallback_keeps_the_page_offset() -> TestResult {
     Ok(())
 }
 
+/// The outer bound of [`wait_for`], in real time: only a hung test meets
+/// it. A wait ends on its condition, at the machine's pace.
+const HUNG: Duration = Duration::from_secs(10 * 60);
+
+/// The worker's events until `until` holds of them all; an error naming
+/// `what` and what came only at [`HUNG`].
 fn wait_for(
     worker: &RegistryWorker,
+    what: &str,
     until: impl Fn(&[RegistryEvent]) -> bool,
-) -> Vec<RegistryEvent> {
+) -> std::result::Result<Vec<RegistryEvent>, String> {
     let started = Instant::now();
     let mut all = Vec::new();
-    while started.elapsed() < Duration::from_secs(5) {
+    loop {
         all.extend(worker.receive());
         if until(&all) {
-            break;
+            return Ok(all);
         }
-        std::thread::sleep(Duration::from_millis(10));
+        if started.elapsed() > HUNG {
+            return Err(format!(
+                "{what} did not come in {} minutes, the bound for a hung test; came: {all:?}",
+                HUNG.as_secs() / 60
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
     }
-    all
 }
 
+/// Typing is debounced, and an older search still in flight when a newer
+/// one starts is ended and never reported. The test is the debounce's clock
+/// ([`RegistryWorker::typing_paused`]) and the registry holds the older
+/// search unanswered, so nothing depends on how fast the machine is (band-
+/// aid audit finding 11: sleeps of 150 and 500 ms used to stand for both).
 #[test]
 fn a_slow_older_search_is_dropped_and_typing_is_debounced() -> TestResult {
-    let registry = registry(Some(("EX-R", Duration::from_millis(400))))?;
+    let registry = registry()?;
+    registry.hold("EX-R");
     let client = Arc::new(plain(&serve(registry.clone())?, None)?);
-    let worker = RegistryWorker::start(client, Duration::from_millis(40), Arc::new(|| {}));
+    let worker = RegistryWorker::start(client, Duration::MAX, Arc::new(|| {}));
     // Typing quickly: only the last text of a burst is sent.
     worker.search(1, "E", 10);
     worker.search(2, "EX", 10);
     worker.search(3, "EX-R", 10);
-    // The slow request is in flight when the next text arrives.
-    std::thread::sleep(Duration::from_millis(150));
+    worker.typing_paused();
+    // The older request is in flight, unanswered, when the next text
+    // arrives; the newer search ends it.
+    while registry.held() == 0 {
+        std::thread::yield_now();
+    }
     worker.search(4, "EX-C", 10);
-    let events = wait_for(&worker, |e| {
+    worker.typing_paused();
+    registry.wait_let_go(1);
+    let events = wait_for(&worker, "the newest search's reply", |e| {
         e.iter()
             .any(|e| matches!(e, RegistryEvent::Search { generation: 4, .. }))
-    });
-    // Let the slow reply land too, then look again.
-    std::thread::sleep(Duration::from_millis(500));
-    let mut events = events;
-    events.extend(worker.receive());
+    })?;
     let generations: Vec<u64> = events
         .iter()
         .filter_map(|e| match e {
@@ -825,15 +835,13 @@ fn a_slow_older_search_is_dropped_and_typing_is_debounced() -> TestResult {
         })
         .collect();
     assert_eq!(generations, [4], "only the newest search is reported");
+    assert_eq!(registry.held(), 1, "the burst's last text was sent, once");
     let searched = registry
         .searched
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
-    assert!(
-        !searched.iter().any(|t| t == "E" || t == "EX"),
-        "debounced: {searched:?}"
-    );
+    assert_eq!(searched, ["EX-C"], "debounced: {searched:?}");
     if let Some(RegistryEvent::Search { result, text, .. }) = events.first() {
         assert_eq!(text, "EX-C");
         let report = result.as_ref().map_err(|e| e.clone())?;
@@ -897,7 +905,7 @@ fn limited(seconds: u32) -> Network {
 /// later holds from then on.
 #[test]
 fn a_silent_registry_is_given_up_at_the_persons_limit() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let cache = tempfile::tempdir()?;
     let client = plain(&serve(registry.clone())?, Some(cache.path()))?;
     client.sync()?;
@@ -924,7 +932,7 @@ fn a_silent_registry_is_given_up_at_the_persons_limit() -> TestResult {
 /// cancelled, which closes the connection; the next request is answered.
 #[test]
 fn without_a_limit_a_cancel_ends_the_wait() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let client = Arc::new(plain(&serve(registry.clone())?, None)?);
     client.sync()?;
     registry.hold("/v1/bundles");
@@ -950,7 +958,7 @@ fn without_a_limit_a_cancel_ends_the_wait() -> TestResult {
 /// search ends the older one's, and Stop the download's.
 #[test]
 fn a_silent_request_holds_up_no_other() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let client = Arc::new(plain(&serve(registry.clone())?, None)?);
     client.sync()?;
     registry.hold("SILENT");
@@ -961,7 +969,7 @@ fn a_silent_request_holds_up_no_other() -> TestResult {
     }
     worker.search(2, "EX-C", 10);
     registry.wait_let_go(1);
-    let events = wait_for(&worker, |e| !e.is_empty());
+    let events = wait_for(&worker, "an event", |e| !e.is_empty())?;
     assert!(
         matches!(
             events.as_slice(),
@@ -981,7 +989,7 @@ fn a_silent_request_holds_up_no_other() -> TestResult {
     }
     worker.stop_bundle(7);
     registry.wait_let_go(2);
-    let events = wait_for(&worker, |e| !e.is_empty());
+    let events = wait_for(&worker, "an event", |e| !e.is_empty())?;
     assert!(
         matches!(
             events.as_slice(),
@@ -1000,7 +1008,7 @@ fn seen(registry: &Registry) -> Vec<(String, Option<String>)> {
 /// with a search, the index or a shard, and never to another registry.
 #[test]
 fn the_token_goes_with_bundles_only_and_only_to_its_registry() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     registry.needs_account.store(true, Ordering::SeqCst);
     let url = serve(registry.clone())?;
     let store = Arc::new(Memory::default());
@@ -1026,7 +1034,7 @@ fn the_token_goes_with_bundles_only_and_only_to_its_registry() -> TestResult {
 
     // Another registry, same keychain: its own entry is empty, so nothing
     // is sent, and its refusal says to sign in.
-    let other = self::registry(None)?;
+    let other = self::registry()?;
     other.needs_account.store(true, Ordering::SeqCst);
     let elsewhere = client_with(&serve(other.clone())?, None, &store)?;
     let refused = elsewhere.bundle(LIBRARY, other.bundle.root);
@@ -1039,7 +1047,7 @@ fn the_token_goes_with_bundles_only_and_only_to_its_registry() -> TestResult {
 /// to sign in; a limit says when to try again. Search still works.
 #[test]
 fn refusals_say_to_sign_in_or_when_to_retry() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     registry.needs_account.store(true, Ordering::SeqCst);
     let client = plain(&serve(registry.clone())?, None)?;
     assert_eq!(client.search("EX-R0603 kind:part", 10, 0)?.total, 1);
@@ -1058,7 +1066,7 @@ fn refusals_say_to_sign_in_or_when_to_retry() -> TestResult {
 /// refused, and Settings then shows signed out.
 #[test]
 fn a_refused_token_is_forgotten() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     registry.needs_account.store(true, Ordering::SeqCst);
     let url = serve(registry.clone())?;
     let store = Arc::new(Memory::default());
@@ -1111,7 +1119,7 @@ fn sign_in_button_names_the_origin_of_its_parsed_destination() -> TestResult {
 /// token goes to the keychain and the account is known.
 #[test]
 fn signing_in_polls_until_approved_and_keeps_the_token() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     if let Ok(mut polls) = registry.polls.lock() {
         polls.extend(["pending", "slow_down", "pending", "approve"]);
     }
@@ -1164,7 +1172,7 @@ fn signing_in_polls_until_approved_and_keeps_the_token() -> TestResult {
 /// Declined, expired, past its time or cancelled: no token is kept.
 #[test]
 fn a_declined_expired_or_cancelled_sign_in_keeps_nothing() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let url = serve(registry.clone())?;
     let store = Arc::new(Memory::default());
     let client = client_with(&url, None, &store)?;
@@ -1207,7 +1215,7 @@ fn a_declined_expired_or_cancelled_sign_in_keeps_nothing() -> TestResult {
 /// revoked.
 #[test]
 fn signing_out_revokes_and_forgets_the_token() -> TestResult {
-    let registry = registry(None)?;
+    let registry = registry()?;
     let url = serve(registry.clone())?;
     let store = Arc::new(Memory::default());
     store.set(account::SERVICE, &url, TOKEN)?;
@@ -1400,7 +1408,7 @@ fn live_registry_round_trip() -> TestResult {
 #[test]
 fn a_registry_behind_a_password_says_it_is_not_open()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
-    let registry = self::registry(None)?;
+    let registry = self::registry()?;
     registry.closed.store(true, Ordering::SeqCst);
     let store = Arc::new(Memory::default());
     let client = client_with(&serve(registry)?, None, &store)?;

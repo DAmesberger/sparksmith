@@ -5,11 +5,8 @@ use sparksmith_core::Operation;
 use sparksmith_core::layout::CheckSettings;
 use sparksmith_core::layout::LayoutCommand;
 use std::sync::Arc;
-use std::time::Duration;
 
 type Fallible = Result<(), Box<dyn std::error::Error>>;
-
-const PATIENCE: Duration = Duration::from_secs(30);
 
 fn tent_first_via(engine: &mut Engine, tented: bool) -> Fallible {
     let via = engine.project().vias.first().ok_or("a via")?.id;
@@ -58,7 +55,9 @@ fn the_worker_report_is_applied_only_to_its_own_state() -> Fallible {
     let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
     let mut engine = Engine::showcase()?;
     let mut reports = Reports::start(egui::Context::default());
-    assert!(reports.wait(&engine, PATIENCE), "the first report arrives");
+    reports
+        .wait(&engine)
+        .map_err(|why| format!("the first report arrives: {why}"))?;
     let expected = engine.query(sparksmith_core::Query::Issues {
         scope: sparksmith_core::issues::IssueScope::All,
     })?;
@@ -82,7 +81,9 @@ fn the_worker_report_is_applied_only_to_its_own_state() -> Fallible {
     // finished or not, is never shown for the newest state.
     let middle = engine.report_key();
     tent_first_via(&mut engine, tented)?;
-    assert!(reports.wait(&engine, PATIENCE), "the newest report arrives");
+    reports
+        .wait(&engine)
+        .map_err(|why| format!("the newest report arrives: {why}"))?;
     assert_ne!(engine.report_key(), middle);
     let newest = reports.latest(&engine).ok_or("a report")?;
     let sparksmith_core::QueryResult::Issues(expected) =
@@ -196,9 +197,9 @@ fn another_projects_report_is_never_shown() -> Fallible {
     let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
     let mut engine = Engine::showcase()?;
     let mut reports = Reports::start(egui::Context::default());
-    assert!(reports.wait(&engine, PATIENCE));
+    reports.wait(&engine)?;
     engine.replace_document(Engine::demo()?.to_file())?;
     assert!(reports.latest(&engine).is_none());
-    assert!(reports.wait(&engine, PATIENCE));
+    reports.wait(&engine)?;
     Ok(())
 }
