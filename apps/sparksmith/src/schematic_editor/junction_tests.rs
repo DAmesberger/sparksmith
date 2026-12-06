@@ -918,9 +918,11 @@ fn no_connect_tool_toggles_pins_with_one_undo_step_each() -> TestResult {
     Ok(())
 }
 
-/// A wire whose elbow runs over another pin of the part it starts on joins
-/// that pin (docs/schematic-wires.md): the preview rings it before the
-/// click, and the toast names it.
+/// A 2-click wire from a pin leaves that pin in its outward direction instead
+/// of running back along its stub or shorting another pin on the same part;
+/// and if a wire is deliberately routed over an extra pin, the preview rings
+/// that pin in red and clicking opens the review prompt instead of silently
+/// committing the short.
 #[test]
 fn a_wire_over_another_pin_of_its_part_rings_and_names_it() -> TestResult {
     let (mut engine, [r90, _, r92, _], _) = engine()?;
@@ -931,8 +933,28 @@ fn a_wire_over_another_pin_of_its_part_rings_and_names_it() -> TestResult {
     );
     assert!(over[1] == start[1] && over[0] < start[0] && end[0] < over[0]);
     let (mut editor, ctx) = wiring(&engine, over);
+    // 1. A 2-click wire from R92 pin 2 (right) to R90 pin 1 (left) routes out
+    //    along pin 2's outward direction and around R92, never shorting pin 1.
     assert!(tap(&mut editor, &engine, &ctx, start).is_none());
     let to = screen(&editor, end);
+    let operation =
+        click(&mut editor, &engine, &ctx, to).ok_or("2-click safe route sent nothing")?;
+    engine.apply(engine.revision(), operation)?;
+    assert_ne!(
+        engine.project().net_of(ep(r92, 1)).map(|n| n.id),
+        engine.project().net_of(ep(r92, 2)).map(|n| n.id),
+        "leaving pin 2 outward must not short R92 pin 1"
+    );
+    engine.undo()?;
+
+    // 2. Deliberately routing a wire straight across R92 pin 1 (`over`) from
+    //    empty space above it to empty space below it rings `over` in red and
+    //    opens the review dialog instead of silently committing.
+    let free_start = [over[0], over[1] + 5.08];
+    let free_end = [over[0], over[1] - 5.08];
+    let (mut editor, ctx) = wiring(&engine, over);
+    assert!(tap(&mut editor, &engine, &ctx, free_start).is_none());
+    let to = screen(&editor, free_end);
     let (shapes, _) = canvas_frame(
         &mut editor,
         &engine,
@@ -940,37 +962,36 @@ fn a_wire_over_another_pin_of_its_part_rings_and_names_it() -> TestResult {
         vec![egui::Event::PointerMoved(to)],
     );
     let ring = screen(&editor, over);
+    let error_color = sparksmith_ui::theme::Tokens::get().error;
+    let red_ring = shapes.iter().any(|s| match s {
+        egui::Shape::Circle(c) => {
+            (c.radius - SNAP_MARKER_PX).abs() < 1e-3
+                && c.stroke.color == error_color
+                && c.center.distance(ring) < 0.5
+        }
+        _ => false,
+    });
+    assert!(red_ring, "the extra pin run over must be ringed in red");
+    assert!(click(&mut editor, &engine, &ctx, to).is_none());
+    let (_, operation) = canvas_frame(
+        &mut editor,
+        &engine,
+        &ctx,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
     assert!(
-        circles(&shapes, SNAP_MARKER_PX, false)
-            .iter()
-            .any(|c| c.distance(ring) < 0.5),
-        "the pin it runs over is ringed"
+        operation.is_none(),
+        "running over an extra pin must ask before committing"
     );
-    let operation = click(&mut editor, &engine, &ctx, to).ok_or("nothing sent")?;
-    engine.apply(engine.revision(), operation)?;
-    assert_eq!(
-        engine.project().net_of(ep(r92, 1)).map(|n| n.id),
-        engine.project().net_of(ep(r92, 2)).map(|n| n.id),
-        "joined by rule"
-    );
-    crate::kit::toast::take_posted(&ctx);
-    for _ in 0..2 {
-        canvas_frame(&mut editor, &engine, &ctx, vec![]);
-    }
-    let posted: Vec<String> = crate::kit::toast::take_posted(&ctx)
-        .into_iter()
-        .map(|p| p.text)
-        .collect();
-    let name = engine
-        .project()
-        .instance(r92)
-        .and_then(|i| engine.project().library.component(i.component))
-        .and_then(|c| c.definition.terminal(sparksmith_core::TerminalId(1)))
-        .map(|t| t.name.clone())
-        .ok_or("terminal")?;
-    assert_eq!(
-        posted,
-        [format!("Drew the wire, which also joins R92 pin {name}")]
+    assert!(
+        editor.update.is_open(),
+        "review dialog must open when a wire would join extra pins"
     );
     Ok(())
 }

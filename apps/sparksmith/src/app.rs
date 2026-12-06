@@ -877,10 +877,10 @@ impl App {
         self.messages.push(level, &text, self.now);
         // The toast wraps it and shows all of it on hover (`kit::toast`).
         let shown = refusal::clip(text.lines().next().unwrap_or_default(), refusal::MAX_SHOWN);
-        if actions.contains(&ToastAction::Undo) {
+        let wants_undo = actions.contains(&ToastAction::Undo);
+        if self.toast(level, shown, actions) && wants_undo {
             self.undo_revision = Some(self.engine.revision());
         }
-        self.toast(level, shown, actions);
     }
 
     /// What an undo or redo did (`done`, "Undid"), by the step's title and
@@ -902,8 +902,8 @@ impl App {
     }
 
     /// A toast only: its full text is in Messages already.
-    fn toast(&mut self, level: Level, text: String, actions: Vec<ToastAction>) {
-        self.toasts.push(level, text, actions, self.now);
+    fn toast(&mut self, level: Level, text: String, actions: Vec<ToastAction>) -> bool {
+        self.toasts.push(level, text, actions, self.now)
     }
 
     /// A successful action or a workspace change makes error toasts stale.
