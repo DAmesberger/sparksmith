@@ -280,7 +280,7 @@ def build(s):
     gfx = ([rect([-4.47, -3.675], [4.47, 3.675], 0.1, "assembly")]
            + [{"item": g, "layer": "silkscreen", "side": "component"} for g in silk]
            + [rect([-5.1, -3.95], [5.1, 4.55], 0.05, "courtyard"), text([0.0, 5.2], "silkscreen"), text([0.0, 0.0], "assembly"),
-              {"item": {"shape": {"shape": {"circle": {"center": pt([-4.05, 3.68]), "radius_nm": 200000}}, "width_nm": 0,
+              {"item": {"shape": {"shape": {"circle": {"center": pt([-3.2, 4.7]), "radius_nm": 200000}}, "width_nm": 0,
                                   "fill": "solid"}}, "layer": "silkscreen", "side": "component"}])
     n = max(p["id"] for p in body["pads"]) + 1
     body["graphics"] = [dict(g, id=n + k) for k, g in enumerate(gfx)]
