@@ -74,6 +74,24 @@ pub(crate) struct SettingsWindow {
     /// The Libraries section: the app sets it before [`Self::show`] and
     /// applies it when `changed`.
     pub libraries: LibrariesPage,
+    /// The Updates section: the app sets it before [`Self::show`] and
+    /// applies it after.
+    pub updates: UpdatesPage,
+}
+
+/// Settings › Updates: the automatic check and Check now.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UpdatesPage {
+    /// Check for updates automatically.
+    pub automatic: bool,
+    /// This build checks at all (a release package, or a feed).
+    pub can_check: bool,
+    /// The last check, or why there is none.
+    pub status: String,
+    /// The switch changed this frame.
+    pub changed: bool,
+    /// Check now was pressed this frame.
+    pub check_now: bool,
 }
 
 /// Settings › Libraries: the online parts registry, off until turned on.
@@ -120,6 +138,7 @@ impl Default for SettingsWindow {
             network_changed: false,
             ai: Default::default(),
             libraries: LibrariesPage::default(),
+            updates: UpdatesPage::default(),
         }
     }
 }
@@ -369,6 +388,9 @@ impl SettingsWindow {
                 kit::section(ui, "settings-keyboard", "Keyboard", true, None, |ui| {
                     action = self.keyboard(ui, registry, unapplied);
                 });
+                kit::section(ui, "settings-updates", "Updates", true, None, |ui| {
+                    updates_rows(ui, &mut self.updates);
+                });
                 // macOS has it in the app menu too.
                 kit::section(ui, "settings-about", "About", true, None, |ui| {
                     let version = crate::build_info::version();
@@ -576,6 +598,25 @@ fn matches(registry: &Registry, command: &Command, filter: &str) -> bool {
 
 /// The reveal options: hold ⌘ for badges (and after how long), tap ⌥ for
 /// key tips. Returns whether one changed.
+/// Settings › Updates: the automatic check, Check now, and what a check
+/// sends.
+fn updates_rows(ui: &mut egui::Ui, page: &mut UpdatesPage) {
+    if page.can_check {
+        page.changed |= kit::check(ui, "Check for updates automatically", &mut page.automatic);
+    }
+    kit::note(ui, &page.status);
+    kit::actions(ui, |ui| {
+        if ui_kit::button(ui, "Check now", Button::Enabled(true)).clicked() {
+            page.check_now = true;
+        }
+    });
+    kit::hint(
+        ui,
+        "A check is one request to GitHub, naming nothing about you",
+        "It asks GitHub for the list of Sparksmith's releases, at each start and once a day while Sparksmith is open, and compares it with this version on your computer. It sends no version, no identifier and nothing about your designs. Help › Check for updates… checks at any time, with this off too.",
+    );
+}
+
 fn reveal_rows(ui: &mut egui::Ui, reveal: &mut RevealSettings) -> bool {
     let command = if cfg!(target_os = "macos") {
         "⌘"
@@ -737,6 +778,15 @@ impl super::App {
             .map_err(|e| e.to_string());
         self.settings_window.impedance_changed = false;
         self.libraries_page();
+        let updates = self.sources.update_settings();
+        self.settings_window.updates = super::settings_window::UpdatesPage {
+            automatic: updates.automatic,
+            can_check: self.updater.available(),
+            status: self.updater.status_line(updates),
+            changed: false,
+            check_now: false,
+        };
+        self.libraries_page();
         let (action, reveal_changed, waiver_changed, profile_changed) = self.settings_window.show(
             ctx,
             &self.registry,
@@ -747,6 +797,14 @@ impl super::App {
         );
         if profile_changed {
             self.sources.set_default_rule_profile(default_profile);
+        }
+        if self.settings_window.updates.changed {
+            let mut updates = self.sources.update_settings().clone();
+            updates.automatic = self.settings_window.updates.automatic;
+            self.sources.set_update_settings(updates);
+        }
+        if self.settings_window.updates.check_now {
+            self.check_updates();
         }
         let libraries = &mut self.settings_window.libraries;
         match libraries.account_action.take() {

@@ -1189,6 +1189,19 @@ impl LibrarySources {
         self.settings.require_waiver_reason
     }
 
+    /// The update check's setting and bookkeeping (Settings › Updates).
+    pub fn update_settings(&self) -> &settings::UpdateSettings {
+        &self.settings.updates
+    }
+
+    /// Keep the update check's setting and bookkeeping per user.
+    pub fn set_update_settings(&mut self, updates: settings::UpdateSettings) {
+        if updates != self.settings.updates {
+            self.settings.updates = updates;
+            self.persist();
+        }
+    }
+
     /// Keep the waiver-reason setting per user.
     pub fn set_require_waiver_reason(&mut self, required: bool) {
         if required != self.settings.require_waiver_reason {

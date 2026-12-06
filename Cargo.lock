@@ -1690,6 +1690,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da04416d8e400ad7ae6d9722db72bfbddfbf36d0ff528ec422c4cc336621a172"
 
 [[package]]
+name = "crc"
+version = "3.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5eb8a2a1cd12ab0d987a5d5e825195d372001a4094a0376319d5a0ad71c1ba0d"
+dependencies = [
+ "crc-catalog",
+]
+
+[[package]]
+name = "crc-catalog"
+version = "2.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "217698eaf96b4a3f0bc4f3662aaa55bdf913cd54d7204591faa790070c6d0853"
+
+[[package]]
 name = "crc24"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2657,6 +2672,16 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -4161,6 +4186,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rs"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "297e814c836ae64db86b36cf2a557ba54368d03f6afcd7d947c266692f71115e"
+dependencies = [
+ "byteorder",
+ "crc",
+]
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4255,6 +4290,12 @@ name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
+
+[[package]]
+name = "minisign-verify"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "871285dc19d8d0ebe0eef3d0e99a205f2a71363b122632cbbfa4a6c370a960ce"
 
 [[package]]
 name = "miniz_oxide"
@@ -7330,7 +7371,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -7358,12 +7399,13 @@ dependencies = [
  "sparksmith-items",
  "sparksmith-solidcraft",
  "sparksmith-ui",
+ "sparksmith-update",
  "tempfile",
 ]
 
 [[package]]
 name = "sparksmith-agent-bench"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "rmcp",
  "serde",
@@ -7379,7 +7421,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-assist"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "gethostname",
@@ -7407,7 +7449,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-automation"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "getrandom 0.3.4",
  "jsonschema",
@@ -7436,7 +7478,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-cli"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde_json",
  "sparksmith-assist",
@@ -7450,7 +7492,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-core"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "datamatrix",
  "i_overlay",
@@ -7470,14 +7512,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-fabcheck"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "i_overlay",
 ]
 
 [[package]]
 name = "sparksmith-firmware"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "rhai",
  "schemars",
@@ -7489,7 +7531,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-board-to-board"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7497,7 +7539,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-buzzer"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7505,7 +7547,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-chip"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7513,7 +7555,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-electrolytic"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7521,21 +7563,21 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-fiducial"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-fixture"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-grid"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7543,7 +7585,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-gull-wing"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7551,7 +7593,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-header"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7559,14 +7601,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-kicad-import"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-microsd"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7574,7 +7616,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-module"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7582,7 +7624,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-molded"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7590,7 +7632,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-no-lead"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7598,14 +7640,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-part-design"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-power-inductor"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7613,7 +7655,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-reed"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7621,7 +7663,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-standoff"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7629,14 +7671,14 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-step-fixture"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-sdk",
 ]
 
 [[package]]
 name = "sparksmith-gen-tabbed"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7644,7 +7686,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tactile"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7652,7 +7694,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tht"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7660,7 +7702,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-tie"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7668,7 +7710,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-gen-wire-to-board"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generator-sdk",
@@ -7676,7 +7718,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generator-abi"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7686,7 +7728,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generator-sdk"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "dlmalloc",
  "serde",
@@ -7696,7 +7738,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generators"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde_json",
  "sparksmith-generator-abi",
@@ -7706,7 +7748,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-generators-probe"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "sparksmith-generator-abi",
  "sparksmith-generators",
@@ -7714,7 +7756,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-help-search"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "model2vec-rs",
  "safetensors",
@@ -7726,7 +7768,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-io"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "cap-std",
  "getrandom 0.3.4",
@@ -7748,7 +7790,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-items"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7757,7 +7799,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-kicad"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "i_overlay",
  "serde",
@@ -7768,7 +7810,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-parts-contract"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7778,7 +7820,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-solidcraft"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
  "i_overlay",
@@ -7801,7 +7843,7 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-ui"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "arboard",
  "egui",
@@ -7829,11 +7871,28 @@ dependencies = [
 
 [[package]]
 name = "sparksmith-units-derive"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "sparksmith-update"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "lzma-rs",
+ "minisign-verify",
+ "rustix 1.1.6",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sparksmith-core",
+ "tar",
+ "tempfile",
+ "ureq",
 ]
 
 [[package]]
@@ -8189,6 +8248,16 @@ name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "55937e1799185b12863d447f42597ed69d9928686b8d88a1df17376a097d8369"
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+]
 
 [[package]]
 name = "target-lexicon"
@@ -10329,10 +10398,11 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.0-alpha.2"
 dependencies = [
  "proc-macro2",
  "schemars",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -10342,6 +10412,7 @@ dependencies = [
  "sparksmith-io",
  "sparksmith-kicad",
  "sparksmith-solidcraft",
+ "sparksmith-update",
  "syn 2.0.119",
  "tempfile",
  "zip",

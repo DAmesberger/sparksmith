@@ -247,6 +247,7 @@ impl App {
                         }
                     }
                     self.live_indicator(ui);
+                    self.update_pill(ui);
                     let (_, drag) = ui.allocate_exact_size(
                         vec2(ui.available_width().max(0.0), APP_BAR_HEIGHT - t.space_8),
                         egui::Sense::drag(),

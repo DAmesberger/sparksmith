@@ -10,10 +10,12 @@
 //!   over the core's help index (full text and embeddings; it reads no files). `sparksmith-kicad`: KiCad board import over the
 //!   command engine (it reads the bytes it is given). `sparksmith-solidcraft`: native 3D via `solidcraft-engine` only.
 //!   `sparksmith-firmware`: firmware pin-configuration emitters over the core IR (slice C4).
+//!   `sparksmith-update`: the update check and the in-place update (its own HTTPS
+//!   client, to GitHub only).
 //! - 3 `sparksmith-automation`: headless session, JSON-lines and MCP transports, and
 //!   the live channel into the open window over `solidcraft-control`.
 //! - 4 `sparksmith-assist`: AI-assisted part design over the automation session
-//!   (the only crate with an HTTP client).
+//!   (the HTTP client of the models and registries; `sparksmith-update` has its own, for GitHub).
 //! - 4 `sparksmith-ui`: the UI toolkit, seeded from SolidCraft's MIT/Apache interface code (kit, tokens, icons,
 //!   fonts) as of `a34756830`, vendored for the desktop app only.
 //! - 5 apps: `sparksmith` (desktop UI) and `sparksmith-cli`.
@@ -47,6 +49,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("sparksmith-io", 2),
     ("sparksmith-help-search", 2),
     ("sparksmith-kicad", 2),
+    ("sparksmith-update", 2),
     ("sparksmith-solidcraft", 2),
     ("sparksmith-firmware", 2),
     ("sparksmith-generators", 1),

@@ -172,6 +172,73 @@ pub struct UserSettings {
     /// Online parts registries (Settings › Libraries); none by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub registries: Vec<RegistrySetting>,
+    /// The update check (Settings › Updates): whether it runs by itself, and
+    /// what it remembers.
+    #[serde(default, skip_serializing_if = "UpdateSettings::is_default")]
+    pub updates: UpdateSettings,
+}
+
+/// The update check's setting and bookkeeping (`sparksmith-update`'s
+/// `Memo`, field for field). Times are Unix seconds.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, schemars::JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+pub struct UpdateSettings {
+    /// Check for updates automatically: at each start and once a day (on
+    /// by default).
+    pub automatic: bool,
+    pub last_check: f64,
+    pub next_check: f64,
+    pub rate_limited_until: f64,
+    /// The version the person skipped.
+    pub skipped: String,
+    pub remind_after: f64,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            automatic: true,
+            last_check: 0.0,
+            next_check: 0.0,
+            rate_limited_until: 0.0,
+            skipped: String::new(),
+            remind_after: 0.0,
+        }
+    }
+}
+
+/// Bytes of a skipped version.
+pub const MAX_SKIPPED_VERSION: usize = 64;
+
+impl UpdateSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn check(&self) -> Result<()> {
+        let times = [
+            self.last_check,
+            self.next_check,
+            self.rate_limited_until,
+            self.remind_after,
+        ];
+        if times.iter().any(|t| !t.is_finite() || *t < 0.0) {
+            return Err(Error::Invalid(
+                "the update check's times must be finite and not negative".into(),
+            ));
+        }
+        if self.skipped.len() > MAX_SKIPPED_VERSION
+            || !self
+                .skipped
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+        {
+            return Err(Error::Invalid(format!(
+                "the skipped version must be a version of at most {MAX_SKIPPED_VERSION} bytes"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Saved list filters kept.
@@ -381,6 +448,7 @@ impl Default for UserSettings {
             lists: ListSettings::default(),
             window: None,
             registries: Vec::new(),
+            updates: UpdateSettings::default(),
         }
     }
 }
@@ -923,6 +991,7 @@ impl UserSettings {
         if let Some(window) = &self.window {
             window.check()?;
         }
+        self.updates.check()?;
         self.lists.check()
     }
 }

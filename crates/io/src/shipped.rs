@@ -90,6 +90,19 @@ impl Shelf {
     }
 }
 
+/// The library this session reads after an update replaced the installation
+/// under it ([`pin_session`]); None otherwise.
+static SESSION: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+/// An update replaced the installation while this session runs: from now
+/// on it reads its own library, which the update moved to `root`, until it
+/// restarts, so the running version never reads the next version's data.
+pub fn pin_session(root: &Path) {
+    *SESSION
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(root.to_path_buf());
+}
+
 /// The located shipped library.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShippedLibrary {
@@ -98,8 +111,16 @@ pub struct ShippedLibrary {
 
 impl ShippedLibrary {
     /// Find the shipped library from the environment and the running
-    /// executable.
+    /// executable; after an update in this session, the library it pinned
+    /// ([`pin_session`]).
     pub fn locate() -> Result<Self> {
+        if let Some(root) = SESSION
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return Self::at(&root);
+        }
         Self::locate_from(|name| std::env::var_os(name), std::env::current_exe().ok())
     }
 

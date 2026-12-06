@@ -1,0 +1,1037 @@
+//! Update now: download the package that fits this installation, verify it,
+//! unpack it beside the installation and swap it in by renames.
+//!
+//! Two Linux installations are updated in place ([`Shape`]):
+//! - **Folder**: run from the unpacked package `D` (`D/bin/sparksmith-desktop`
+//!   beside `D/install.sh`). `D` and the unpacked new folder are exchanged in
+//!   one step (`renameat2(RENAME_EXCHANGE)`); `D` keeps its name and the old
+//!   copy waits beside it as `.<name>.old` until the next start. A file
+//!   system that can't exchange in one step gets Download instead: two
+//!   renames would leave no `D` between them.
+//! - **Installed**: copied into a prefix `P` by `install.sh`
+//!   (`P/bin/sparksmith-desktop`, `P/share/sparksmith/library`). Sparksmith's
+//!   files in `P` are replaced where `install.sh` places them; the menu entry
+//!   is written with `Exec` at `P/bin`.
+//!
+//! Every step that changes the installation is written to a journal first
+//! ([`crate::journal`]): a failure undoes the steps taken, and after a crash
+//! the next start does ([`clean_up`]). One update runs at a time per
+//! installation ([`crate::lock`]); the session that updated itself keeps the
+//! lock, so no other window tidies away the old copy it still reads
+//! ([`Installed::lock`]). Only folders the updater made, by their marker, are
+//! ever deleted.
+//!
+//! The running program keeps its files either way (a rename leaves the open
+//! file intact), and the session reads its own library from where the old
+//! copy now is ([`Outcome::old_library`]) until it restarts.
+//!
+//! Before anything is fetched, the places to write must be writable, have
+//! room and exchange in one step. The download must match `SHA256SUMS.txt`
+//! (signed, once the project signs, [`crate::verify`]); a mismatch deletes it
+//! and changes nothing. The unpacked package must hold the programs, and its
+//! command line must report the release's version. The swap with rollback is
+//! adapted from Solidcraft's updater (`update/install.rs`, revision
+//! `f504c82216`, MIT option).
+
+use crate::journal::{self, Entry, Journal, id};
+use crate::lock::{self, Lock};
+use crate::net::{Download, FetchError, Get};
+use crate::release::{Release, offered, parse_list};
+use crate::verify::{
+    MAX_SUMS, PUBLIC_KEY, SUMS, SUMS_SIG, expected_sha256, sha256_file, verify_signature,
+};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
+
+/// No package is bigger than this.
+pub const MAX_PACKAGE: u64 = 1 << 30;
+/// Free room asked for, as a multiple of the package's size: the download,
+/// its tar stream and the unpacked folder (the xz stream packs about four
+/// to one).
+pub const ROOM_FACTOR: u64 = 10;
+/// The desktop program, whose path tells the installation.
+pub const DESKTOP: &str = "sparksmith-desktop";
+/// The command line, which reports the unpacked package's version.
+pub const CLI: &str = "sparksmith";
+/// The staging folders an update makes beside the installation.
+const STAGING_PREFIX: &str = ".sparksmith-update-";
+/// The file inside a staging folder that says the updater made it.
+const STAGING_MARKER: &str = ".sparksmith-update.json";
+/// The file inside a moved-aside old copy that says the updater moved it.
+const OLD_MARKER: &str = ".sparksmith-update-old.json";
+/// The menu entry, file type and icon `install.sh` places in a prefix.
+const DESKTOP_FILE: &str = "share/applications/io.sparksmith.app.desktop";
+const MIME_FILE: &str = "share/mime/packages/io.sparksmith.app.xml";
+const ICON_FILE: &str = "share/icons/hicolor/scalable/apps/io.sparksmith.app.svg";
+
+/// How this copy is installed, which decides how it is updated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Shape {
+    /// The unpacked package folder.
+    Folder(PathBuf),
+    /// A prefix `install.sh` copied it into.
+    Installed(PathBuf),
+    /// Neither (a build from source, another package): no Update now.
+    Other,
+}
+
+impl Shape {
+    /// Update now can replace this installation.
+    pub fn updates_in_place(&self) -> bool {
+        !matches!(self, Shape::Other)
+    }
+
+    /// The installation's root: the folder, or the prefix.
+    fn root(&self) -> Option<&Path> {
+        match self {
+            Shape::Folder(dir) => Some(dir),
+            Shape::Installed(prefix) => Some(prefix),
+            Shape::Other => None,
+        }
+    }
+}
+
+/// The installation of the program at `exe` (its canonical path).
+pub fn detect(exe: &Path) -> Shape {
+    if !cfg!(target_os = "linux") || exe.file_name().is_none_or(|n| n != DESKTOP) {
+        return Shape::Other;
+    }
+    let Some(root) = exe
+        .parent()
+        .filter(|b| b.file_name().is_some_and(|n| n == "bin"))
+        .and_then(Path::parent)
+    else {
+        return Shape::Other;
+    };
+    if !root.join("share/sparksmith/library").is_dir() {
+        return Shape::Other;
+    }
+    if root.join("install.sh").is_file() {
+        Shape::Folder(root.to_path_buf())
+    } else {
+        Shape::Installed(root.to_path_buf())
+    }
+}
+
+/// The package a release carries for this system, by its fixed name.
+pub fn asset_name(version: &str) -> Option<String> {
+    Some(format!("{}.tar.xz", top_folder(version)?))
+}
+
+/// The folder the package unpacks to.
+pub fn top_folder(version: &str) -> Option<String> {
+    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        _ => return None,
+    };
+    Some(format!(
+        "{}-{version}-{platform}",
+        sparksmith_core::product::SHORT_NAME
+    ))
+}
+
+/// The steps a person sees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Step {
+    Checking = 0,
+    Downloading = 1,
+    Verifying = 2,
+    Unpacking = 3,
+    Installing = 4,
+}
+
+/// Why an update did not happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// The person pressed Cancel.
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Cancelled => f.write_str("cancelled"),
+            Error::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<String> for Error {
+    fn from(why: String) -> Self {
+        Error::Failed(why)
+    }
+}
+
+impl From<&str> for Error {
+    fn from(why: &str) -> Self {
+        Error::Failed(why.into())
+    }
+}
+
+/// A running update's progress, shared with the window.
+#[derive(Default)]
+pub struct Progress {
+    pub done: AtomicU64,
+    pub total: AtomicU64,
+    pub cancel: AtomicBool,
+    step: AtomicU8,
+}
+
+impl Progress {
+    pub fn step(&self) -> Step {
+        match self.step.load(Ordering::Relaxed) {
+            1 => Step::Downloading,
+            2 => Step::Verifying,
+            3 => Step::Unpacking,
+            4 => Step::Installing,
+            _ => Step::Checking,
+        }
+    }
+
+    fn at(&self, step: Step) -> Result<(), Error> {
+        self.step.store(step as u8, Ordering::Relaxed);
+        if self.cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+/// What the update needs from the host.
+pub struct Net {
+    pub get: Get,
+    pub download: Download,
+}
+
+/// The update is in place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// The release installed.
+    pub version: String,
+    /// The new program, to start after Sparksmith closes.
+    pub program: PathBuf,
+    /// Where the old copy's library now is: the running session reads it
+    /// until it restarts.
+    pub old_library: PathBuf,
+}
+
+/// An update in place, and the installation's lock, which the session keeps
+/// until it ends: no other window tidies away the old copy it reads.
+#[derive(Debug)]
+pub struct Installed {
+    pub outcome: Outcome,
+    pub lock: Lock,
+}
+
+/// Check the newest release again, then download, verify, unpack and swap
+/// in the one this build at `current` is offered (or `release` when the
+/// check fails). Runs on a background thread.
+pub fn run(
+    release: &Release,
+    current: &str,
+    shape: &Shape,
+    net: &Net,
+    progress: &Progress,
+) -> Result<Installed, Error> {
+    run_with(release, current, shape, net, progress, &Hooks::default())
+}
+
+/// Where a test steps into an update.
+pub(crate) struct Hooks<'a> {
+    /// The release key (production: [`PUBLIC_KEY`]).
+    pub key: Option<&'a str>,
+    /// Called before each installing step, by its name.
+    pub before: &'a dyn Fn(&str) -> Result<(), Halt>,
+    /// The free room of a folder.
+    pub free: &'a dyn Fn(&Path) -> Option<u64>,
+}
+
+impl Default for Hooks<'_> {
+    fn default() -> Self {
+        Self {
+            key: PUBLIC_KEY,
+            before: &|_| Ok(()),
+            free: &free_space,
+        }
+    }
+}
+
+/// How a test stops an installing step (only tests make one).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) enum Halt {
+    /// The step fails: the steps taken are undone.
+    Fail(String),
+    /// The process dies here: nothing is undone or tidied.
+    Crash,
+}
+
+/// How an installing step ended early.
+enum Stop {
+    Failed(String),
+    Crashed,
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Stop::Failed(why)
+    }
+}
+
+pub(crate) fn run_with(
+    release: &Release,
+    current: &str,
+    shape: &Shape,
+    net: &Net,
+    progress: &Progress,
+    hooks: &Hooks<'_>,
+) -> Result<Installed, Error> {
+    progress.at(Step::Checking)?;
+    if !shape.updates_in_place() {
+        return Err("this installation can't replace itself; download the package instead".into());
+    }
+    let staging_parent = staging_parent(shape)?;
+    let lock = lock::try_lock(&staging_parent)?
+        .ok_or("another Sparksmith is updating this copy; try again when it has finished")?;
+    let release = match (net.get)(crate::RELEASES_API, crate::release::MAX_LIST_BYTES)
+        .and_then(|body| parse_list(&body))
+    {
+        Ok(list) => offered(&list, current)
+            .filter(|newest| newest.version > release.version)
+            .cloned()
+            .unwrap_or_else(|| release.clone()),
+        Err(_) => release.clone(),
+    };
+    let version = release.version_text();
+    let name = asset_name(&version).ok_or("there's no package of Sparksmith for this system")?;
+    let top = top_folder(&version).ok_or("there's no package of Sparksmith for this system")?;
+    let asset = release
+        .asset(&name)
+        .ok_or_else(|| format!("{} has no package {name}", release.tag))?;
+    if asset.size > MAX_PACKAGE {
+        return Err(format!("{name} is too large ({} bytes)", asset.size).into());
+    }
+    preflight(shape, &staging_parent, asset.size, hooks.free)?;
+    let sums_url = release
+        .asset(SUMS)
+        .map(|a| a.url.clone())
+        .ok_or_else(|| format!("{} has no {SUMS}", release.tag))?;
+    let sums = get(net, progress, &sums_url).map_err(|e| fetch_error(SUMS, e))?;
+    if let Some(key) = hooks.key {
+        let sig_url = release
+            .asset(SUMS_SIG)
+            .map(|a| a.url.clone())
+            .ok_or_else(|| format!("{} isn't signed (it has no {SUMS_SIG})", release.tag))?;
+        let signature = get(net, progress, &sig_url).map_err(|e| fetch_error(SUMS_SIG, e))?;
+        verify_signature(
+            &sums,
+            &String::from_utf8_lossy(&signature),
+            key,
+            &release.tag,
+        )?;
+    }
+    let expected = expected_sha256(&String::from_utf8_lossy(&sums), &name)?;
+
+    let staging = staging_parent.join(format!("{STAGING_PREFIX}{version}-{}", std::process::id()));
+    make_staging(&staging, &version)?;
+    let result = (|| -> Result<Outcome, Stop> {
+        progress
+            .at(Step::Downloading)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let package = staging.join(&name);
+        progress.total.store(asset.size, Ordering::Relaxed);
+        let report = |done: u64, total: Option<u64>| {
+            progress.done.store(done, Ordering::Relaxed);
+            if let Some(total) = total {
+                progress.total.store(total, Ordering::Relaxed);
+            }
+            !progress.cancelled() && done <= MAX_PACKAGE
+        };
+        (net.download)(&asset.url, &package, &report)
+            .map_err(|e| Stop::Failed(format!("{name}: {e}")))?;
+        progress
+            .at(Step::Verifying)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let actual = sha256_file(&package)?;
+        if actual != expected {
+            return Err(Stop::Failed(format!(
+                "{name} doesn't match {SUMS} (got {actual}, expected {expected}); it was deleted"
+            )));
+        }
+        progress
+            .at(Step::Unpacking)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+        let unpacked = crate::unpack::unpack_tar_xz(&package, &staging.join("new"), &top, &|| {
+            progress.cancelled()
+        })?;
+        let _ = std::fs::remove_file(&package);
+        check_package(&unpacked, &version)?;
+        progress
+            .at(Step::Installing)
+            .map_err(|e| Stop::Failed(e.to_string()))?;
+        match shape {
+            Shape::Folder(dir) => swap_folder(dir, &unpacked, &staging, &version, hooks.before),
+            Shape::Installed(prefix) => {
+                install_into(prefix, &unpacked, &staging, &version, hooks.before)
+            }
+            Shape::Other => Err(Stop::Failed(
+                "this installation can't replace itself".into(),
+            )),
+        }
+    })();
+    match result {
+        Ok(outcome) => Ok(Installed { outcome, lock }),
+        Err(Stop::Crashed) => Err(Error::Failed("crashed".into())),
+        Err(Stop::Failed(why)) => {
+            remove_staging(&staging);
+            if progress.cancelled() || why == "cancelled" || why.ends_with(": cancelled") {
+                Err(Error::Cancelled)
+            } else {
+                Err(Error::Failed(why))
+            }
+        }
+    }
+}
+
+fn fetch_error(what: &str, error: FetchError) -> Error {
+    match error {
+        FetchError::Failed(why) if why == "cancelled" => Error::Cancelled,
+        error => Error::Failed(format!("{what}: {error}")),
+    }
+}
+
+/// GET `url` unless Cancel was pressed, checking again after the answer.
+fn get(net: &Net, progress: &Progress, url: &str) -> Result<Vec<u8>, FetchError> {
+    if progress.cancelled() {
+        return Err(FetchError::Failed("cancelled".into()));
+    }
+    let body = (net.get)(url, MAX_SUMS)?;
+    if progress.cancelled() {
+        return Err(FetchError::Failed("cancelled".into()));
+    }
+    Ok(body)
+}
+
+/// Where the staging folder goes: beside what it replaces, on the same file
+/// system, so the swap is renames.
+fn staging_parent(shape: &Shape) -> Result<PathBuf, String> {
+    match shape {
+        Shape::Folder(dir) => dir
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| format!("{} has no folder around it", dir.display())),
+        Shape::Installed(prefix) => Ok(prefix.join("share")),
+        Shape::Other => Err("this installation can't replace itself".into()),
+    }
+}
+
+/// The places to write are writable, have room and exchange folders in one
+/// step, before anything is fetched.
+fn preflight(
+    shape: &Shape,
+    staging_parent: &Path,
+    size: u64,
+    free: &dyn Fn(&Path) -> Option<u64>,
+) -> Result<(), String> {
+    let mut places = vec![staging_parent.to_path_buf()];
+    if let Shape::Installed(prefix) = shape {
+        places.push(prefix.join("bin"));
+        for file in [DESKTOP_FILE, MIME_FILE, ICON_FILE] {
+            if let Some(parent) = prefix.join(file).parent().filter(|p| p.is_dir()) {
+                places.push(parent.to_path_buf());
+            }
+        }
+    }
+    for place in &places {
+        writable(place).map_err(|e| {
+            format!(
+                "Sparksmith can't replace itself: {} isn't writable ({e}). Download the package and unpack it yourself.",
+                place.display()
+            )
+        })?;
+    }
+    let needed = size.saturating_mul(ROOM_FACTOR);
+    if let Some(free) = free(staging_parent)
+        && free < needed
+    {
+        return Err(format!(
+            "Sparksmith can't replace itself: {} has {} MB free, and the update needs about {} MB.",
+            staging_parent.display(),
+            free / 1_000_000,
+            needed / 1_000_000
+        ));
+    }
+    exchanges(staging_parent).map_err(|e| {
+        format!(
+            "Sparksmith can't replace itself: the file system of {} can't swap two folders in one step ({e}). Download the package and unpack it yourself.",
+            staging_parent.display()
+        )
+    })
+}
+
+fn writable(dir: &Path) -> std::io::Result<()> {
+    let probe = dir.join(format!("{STAGING_PREFIX}probe-{}", std::process::id()));
+    std::fs::File::create(&probe)?;
+    std::fs::remove_file(&probe)
+}
+
+/// Two folders in `dir` exchange in one step.
+fn exchanges(dir: &Path) -> Result<(), String> {
+    let a = dir.join(format!("{STAGING_PREFIX}probe-{}-a", std::process::id()));
+    let b = dir.join(format!("{STAGING_PREFIX}probe-{}-b", std::process::id()));
+    let made = std::fs::create_dir(&a).and_then(|()| std::fs::create_dir(&b));
+    let result = made
+        .map_err(|e| e.to_string())
+        .and_then(|()| exchange(&a, &b));
+    let _ = std::fs::remove_dir(&a);
+    let _ = std::fs::remove_dir(&b);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn free_space(dir: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(dir).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// The unpacked package holds the programs and the library, and its command
+/// line reports `version`: a wrong or damaged package stops here.
+fn check_package(folder: &Path, version: &str) -> Result<(), String> {
+    for part in [
+        format!("bin/{DESKTOP}"),
+        format!("bin/{CLI}"),
+        "share/sparksmith/library".into(),
+    ] {
+        if !folder.join(&part).exists() {
+            return Err(format!("the package has no {part}"));
+        }
+    }
+    let first = reported_version(&folder.join("bin").join(CLI))?;
+    if !first.split_whitespace().any(|w| w == version) {
+        return Err(format!(
+            "the package's program reports “{first}”, not {version}"
+        ));
+    }
+    Ok(())
+}
+
+/// The first line `program --version` prints.
+fn reported_version(program: &Path) -> Result<String, String> {
+    let out = run_for_output(program, &["--version"], Duration::from_secs(30))?;
+    Ok(out.lines().next().unwrap_or_default().to_string())
+}
+
+/// Run `program args` and its standard output, given up after `limit`.
+fn run_for_output(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{} could not start: {e}", program.display()))?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() > limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{} didn't answer", program.display()));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("{}: {e}", program.display())),
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = (&mut stdout).take(64 * 1024).read_to_string(&mut out);
+    }
+    Ok(out)
+}
+
+/// Exchange `a` and `b` (both exist) in one step.
+pub(crate) fn exchange(a: &Path, b: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)
+            .map_err(|e| format!("swapping {} and {}: {e}", a.display(), b.display()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(format!(
+            "swapping {} and {} in one step isn't possible here",
+            a.display(),
+            b.display()
+        ))
+    }
+}
+
+/// `path` with `suffix` after its file name, in the same folder.
+fn sibling(path: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} has no name", path.display()))?;
+    Ok(path.with_file_name(format!("{}{suffix}", name.to_string_lossy())))
+}
+
+/// The old copy of folder `dir`, kept beside it until the next start.
+fn old_folder(dir: &Path) -> Result<PathBuf, String> {
+    let name = dir
+        .file_name()
+        .ok_or_else(|| format!("{} has no name", dir.display()))?;
+    Ok(dir.with_file_name(format!(".{}.old", name.to_string_lossy())))
+}
+
+/// The steps of one update, each written to the journal before it is taken.
+struct Steps<'a> {
+    staging: &'a Path,
+    journal: Journal,
+    before: &'a dyn Fn(&str) -> Result<(), Halt>,
+    /// Files made beside their place before a step takes them there.
+    made: Vec<PathBuf>,
+}
+
+impl Steps<'_> {
+    /// Ask the test hook, then write `entry` down.
+    fn record(&mut self, name: &str, entry: Entry) -> Result<(), Stop> {
+        match (self.before)(name) {
+            Ok(()) => {}
+            Err(Halt::Fail(why)) => return Err(Stop::Failed(why)),
+            Err(Halt::Crash) => return Err(Stop::Crashed),
+        }
+        self.journal.steps.push(entry);
+        self.journal.write(self.staging)?;
+        Ok(())
+    }
+
+    /// Exchange `target` and `other`.
+    fn exchange(&mut self, name: &str, target: &Path, other: &Path) -> Result<(), Stop> {
+        let new = id(other).ok_or_else(|| format!("{} can't be read", other.display()))?;
+        self.record(
+            name,
+            Entry::Exchange {
+                target: target.into(),
+                other: other.into(),
+                new,
+            },
+        )?;
+        exchange(target, other)?;
+        Ok(())
+    }
+
+    /// Rename `from` to `to` (which isn't there).
+    fn rename(&mut self, name: &str, from: &Path, to: &Path) -> Result<(), Stop> {
+        let new = id(from).ok_or_else(|| format!("{} can't be read", from.display()))?;
+        self.record(
+            name,
+            Entry::Move {
+                from: from.into(),
+                to: to.into(),
+                new,
+            },
+        )?;
+        std::fs::rename(from, to).map_err(|e| format!("{}: {e}", to.display()))?;
+        Ok(())
+    }
+
+    /// Put `placed` at `target`, the old `target` moved to `old`.
+    fn replace(
+        &mut self,
+        name: &str,
+        target: &Path,
+        placed: &Path,
+        old: &Path,
+    ) -> Result<(), Stop> {
+        let new = id(placed).ok_or_else(|| format!("{} can't be read", placed.display()))?;
+        let had = target.exists();
+        self.record(
+            name,
+            Entry::Replace {
+                target: target.into(),
+                placed: placed.into(),
+                old: had.then(|| old.to_path_buf()),
+                new,
+            },
+        )?;
+        if had {
+            let _ = std::fs::remove_file(old);
+            std::fs::rename(target, old)
+                .map_err(|e| format!("moving {} aside: {e}", target.display()))?;
+        }
+        std::fs::rename(placed, target)
+            .map_err(|e| format!("putting the new {} in place: {e}", target.display()))?;
+        Ok(())
+    }
+
+    /// Every step is taken.
+    fn complete(&mut self) -> Result<(), Stop> {
+        self.journal.complete = true;
+        self.journal.write(self.staging)?;
+        Ok(())
+    }
+
+    /// A step failed: undo the ones taken, as the next start would.
+    fn undo(&self) {
+        let _ = journal::roll_back(&self.journal.steps, &exchange);
+        for file in &self.made {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+fn steps<'a>(
+    staging: &'a Path,
+    version: &str,
+    before: &'a dyn Fn(&str) -> Result<(), Halt>,
+) -> Steps<'a> {
+    Steps {
+        staging,
+        journal: Journal {
+            version: version.to_string(),
+            steps: Vec::new(),
+            complete: false,
+        },
+        before,
+        made: Vec::new(),
+    }
+}
+
+/// Run `work` over `steps`; a failure undoes what was taken (a crash, as a
+/// test makes it, leaves everything for the next start).
+fn guarded(
+    steps: &mut Steps<'_>,
+    work: impl FnOnce(&mut Steps<'_>) -> Result<(), Stop>,
+) -> Result<(), Stop> {
+    match work(steps) {
+        Ok(()) => steps.complete(),
+        Err(Stop::Crashed) => Err(Stop::Crashed),
+        Err(failed) => {
+            steps.undo();
+            Err(failed)
+        }
+    }
+}
+
+/// Folder shape: exchange `dir` and the unpacked package, then keep the old
+/// copy beside it.
+fn swap_folder(
+    dir: &Path,
+    unpacked: &Path,
+    staging: &Path,
+    version: &str,
+    before: &dyn Fn(&str) -> Result<(), Halt>,
+) -> Result<Outcome, Stop> {
+    let old = old_folder(dir)?;
+    if old.exists() {
+        remove_if_ours(&old);
+    }
+    if old.exists() {
+        return Err(Stop::Failed(format!(
+            "{} is in the way of the old copy; move it, then try again",
+            old.display()
+        )));
+    }
+    let mut steps = steps(staging, version, before);
+    guarded(&mut steps, |steps| {
+        steps.exchange("exchange", dir, unpacked)?;
+        // `unpacked` now holds the old copy.
+        steps.rename("old", unpacked, &old)?;
+        Ok(())
+    })?;
+    let _ = write_marker(&old.join(OLD_MARKER), version);
+    Ok(Outcome {
+        version: version.to_string(),
+        program: dir.join("bin").join(DESKTOP),
+        old_library: old.join("share/sparksmith/library"),
+    })
+}
+
+/// Installed shape: put the unpacked package's files into `prefix` where
+/// `install.sh` puts them.
+fn install_into(
+    prefix: &Path,
+    unpacked: &Path,
+    staging: &Path,
+    version: &str,
+    before: &dyn Fn(&str) -> Result<(), Halt>,
+) -> Result<Outcome, Stop> {
+    let mut steps = steps(staging, version, before);
+    let backups = staging.join("old-files");
+    std::fs::create_dir_all(&backups).map_err(|e| format!("{}: {e}", backups.display()))?;
+    guarded(&mut steps, |steps| {
+        // The library and the licences: exchanged whole.
+        for part in ["share/sparksmith", "share/doc/sparksmith"] {
+            let installed = prefix.join(part);
+            let new = unpacked.join(part);
+            if !new.exists() {
+                continue;
+            }
+            if installed.exists() {
+                steps.exchange(part, &installed, &new)?;
+            } else {
+                if let Some(parent) = installed.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("{}: {e}", parent.display()))?;
+                }
+                steps.rename(part, &new, &installed)?;
+            }
+        }
+        // The two programs: the new one takes the name, the old one stays as
+        // `.name.old` (the running program keeps its file).
+        for program in [CLI, DESKTOP] {
+            let target = prefix.join("bin").join(program);
+            let placed = prefix.join("bin").join(format!(".{program}.update"));
+            let new = unpacked.join("bin").join(program);
+            let _ = std::fs::remove_file(&placed);
+            steps.made.push(placed.clone());
+            if std::fs::rename(&new, &placed).is_err() {
+                // Another file system: copy, then rename.
+                std::fs::copy(&new, &placed).map_err(|e| format!("{}: {e}", placed.display()))?;
+            }
+            set_executable(&placed)?;
+            let old = prefix.join("bin").join(format!(".{program}.old"));
+            steps.replace(program, &target, &placed, &old)?;
+        }
+        // The menu entry (Exec at this prefix, as install.sh writes it), the
+        // file type and the icon.
+        for (at, file) in [DESKTOP_FILE, MIME_FILE, ICON_FILE].iter().enumerate() {
+            let Ok(mut content) = std::fs::read(unpacked.join(file)) else {
+                continue;
+            };
+            if *file == DESKTOP_FILE {
+                content = with_exec(
+                    &String::from_utf8_lossy(&content),
+                    &prefix.join("bin").join(DESKTOP),
+                )
+                .into_bytes();
+            }
+            let target = prefix.join(file);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            let placed = sibling(&target, ".update")?;
+            steps.made.push(placed.clone());
+            std::fs::write(&placed, &content).map_err(|e| format!("{}: {e}", placed.display()))?;
+            steps.replace(file, &target, &placed, &backups.join(at.to_string()))?;
+        }
+        Ok(())
+    })?;
+    refresh_desktop_caches(prefix);
+    Ok(Outcome {
+        version: version.to_string(),
+        program: prefix.join("bin").join(DESKTOP),
+        // The exchange left the old library in the unpacked folder.
+        old_library: unpacked.join("share/sparksmith/library"),
+    })
+}
+
+/// The desktop file with its `Exec` line starting `program`, as `install.sh`
+/// writes it, quoted as the desktop entry specification asks: inside the
+/// double quotes `"`, `` ` ``, `$` and `\` are escaped, every backslash is
+/// escaped again as a string value, and `%` is doubled.
+pub fn with_exec(desktop: &str, program: &Path) -> String {
+    let mut quoted = String::new();
+    for c in program.display().to_string().chars() {
+        match c {
+            '"' | '`' | '$' => {
+                quoted.push_str("\\\\");
+                quoted.push(c);
+            }
+            '\\' => quoted.push_str("\\\\\\\\"),
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(c),
+        }
+    }
+    let exec = format!("Exec=\"{quoted}\" %f");
+    let mut out: Vec<String> = desktop
+        .lines()
+        .map(|line| {
+            if line.starts_with("Exec=") {
+                exec.clone()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect();
+    if !out.iter().any(|l| l.starts_with("Exec=")) {
+        out.push(exec);
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+/// As `install.sh` does after placing them: each cache is optional.
+fn refresh_desktop_caches(prefix: &Path) {
+    for (program, folder) in [
+        ("update-mime-database", prefix.join("share/mime")),
+        ("update-desktop-database", prefix.join("share/applications")),
+    ] {
+        let _ = std::process::Command::new(program)
+            .arg(&folder)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_: &Path) -> Result<(), String> {
+    Ok(())
+}
+
+fn write_marker(path: &Path, version: &str) -> Result<(), String> {
+    let marker = serde_json::json!({ "version": version, "pid": std::process::id() });
+    std::fs::write(path, marker.to_string()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A new staging folder, marked as the updater's.
+fn make_staging(staging: &Path, version: &str) -> Result<(), String> {
+    remove_staging(staging);
+    std::fs::create_dir(staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+    write_marker(&staging.join(STAGING_MARKER), version)
+}
+
+/// A staging folder the updater made: its name, and its marker inside.
+fn is_staging(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with(STAGING_PREFIX))
+        && path.join(STAGING_MARKER).is_file()
+}
+
+/// Delete a staging folder the updater made, and nothing else.
+fn remove_staging(staging: &Path) {
+    if is_staging(staging) {
+        let _ = std::fs::remove_dir_all(staging);
+    }
+}
+
+/// Delete an old copy, only when the updater moved it aside (its marker and
+/// the desktop program are there).
+fn remove_if_ours(old: &Path) {
+    if old.join(OLD_MARKER).is_file() && old.join("bin").join(DESKTOP).exists() {
+        let _ = std::fs::remove_dir_all(old);
+    }
+}
+
+/// At start: what earlier updates left. A journal of steps not completed
+/// (a crash) is rolled back first; a completed one is tidied (the old copy,
+/// the staging, the old programs) once the installation's program reports
+/// this build's version `current`. Only what the updater made goes; nothing
+/// is done while another process holds the installation's lock.
+pub fn clean_up(shape: &Shape, current: &str) {
+    let (Ok(parent), Some(root)) = (staging_parent(shape), shape.root()) else {
+        return;
+    };
+    let Ok(Some(_lock)) = lock::try_lock(&parent) else {
+        return;
+    };
+    let stagings: Vec<PathBuf> = std::fs::read_dir(&parent)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| is_staging(p))
+                .collect()
+        })
+        .unwrap_or_default();
+    let olds = old_things(shape);
+    if stagings.is_empty() && !olds.iter().any(|p| p.exists()) {
+        return;
+    }
+    let mut in_doubt = false;
+    for staging in &stagings {
+        match Journal::read(staging) {
+            Some(journal) if !journal.complete => {
+                // A crash between steps: back to the copy before.
+                if journal::roll_back(&journal.steps, &exchange).is_ok() {
+                    remove_staging(staging);
+                    remove_placed(shape);
+                } else {
+                    in_doubt = true;
+                }
+            }
+            Some(_) => {}
+            // Nothing was changed: only the download and unpacking were.
+            None => {
+                remove_staging(staging);
+                remove_placed(shape);
+            }
+        }
+    }
+    if in_doubt {
+        return;
+    }
+    let ours = reported_version(&root.join("bin").join(CLI))
+        .is_ok_and(|line| line.split_whitespace().any(|w| w == current));
+    if !ours {
+        return;
+    }
+    for staging in &stagings {
+        remove_staging(staging);
+    }
+    for path in olds {
+        if path.is_dir() {
+            remove_if_ours(&path);
+        } else if path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The files an installing step makes beside their place before it takes
+/// them there: left only by a crash, never the installation's own.
+fn remove_placed(shape: &Shape) {
+    let Shape::Installed(prefix) = shape else {
+        return;
+    };
+    let programs = [CLI, DESKTOP].map(|p| prefix.join("bin").join(format!(".{p}.update")));
+    let files = [DESKTOP_FILE, MIME_FILE, ICON_FILE].map(|f| prefix.join(format!("{f}.update")));
+    for file in programs.iter().chain(&files) {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// The old copy or the old programs an update leaves.
+fn old_things(shape: &Shape) -> Vec<PathBuf> {
+    match shape {
+        Shape::Folder(dir) => old_folder(dir).into_iter().collect(),
+        Shape::Installed(prefix) => [CLI, DESKTOP]
+            .iter()
+            .flat_map(|p| [format!(".{p}.old"), format!(".{p}.update")])
+            .map(|n| prefix.join("bin").join(n))
+            .collect(),
+        Shape::Other => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+#[path = "install_tests.rs"]
+mod tests;

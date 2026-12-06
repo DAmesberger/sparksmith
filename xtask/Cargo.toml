@@ -22,6 +22,10 @@ schemars.workspace = true
 sparksmith-generators.workspace = true
 # Hashes generator modules and their bundles (MIT OR Apache-2.0).
 sha2.workspace = true
+# `update-signing`: whether the app carries a release key.
+sparksmith-update.workspace = true
+# `release-version`: the release's version against the published ones (MIT OR Apache-2.0).
+semver = "1"
 # Parses Rust for the UI container gate (MIT OR Apache-2.0; already in the tree).
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }

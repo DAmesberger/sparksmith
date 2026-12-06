@@ -1103,6 +1103,157 @@
     }
   },
   {
+    "id": "setting/updates",
+    "title": "Updates",
+    "summary": "The update check (Settings › Updates): whether it runs by itself, and what it remembers.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "additionalProperties": false,
+        "description": "The update check (Settings › Updates): whether it runs by itself, and\nwhat it remembers.",
+        "properties": {
+          "automatic": {
+            "default": true,
+            "description": "Check for updates automatically: at each start and once a day (on\nby default).",
+            "type": "boolean"
+          },
+          "last_check": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "next_check": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "rate_limited_until": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "remind_after": {
+            "default": 0.0,
+            "format": "double",
+            "type": "number"
+          },
+          "skipped": {
+            "default": "",
+            "description": "The version the person skipped.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.automatic",
+    "title": "Automatic",
+    "summary": "Check for updates automatically: at each start and once a day (on by default).",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": true,
+        "description": "Check for updates automatically: at each start and once a day (on\nby default).",
+        "type": "boolean"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.last_check",
+    "title": "Last check",
+    "summary": "Last check",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": 0.0,
+        "format": "double",
+        "type": "number"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.next_check",
+    "title": "Next check",
+    "summary": "Next check",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": 0.0,
+        "format": "double",
+        "type": "number"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.rate_limited_until",
+    "title": "Rate limited until",
+    "summary": "Rate limited until",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": 0.0,
+        "format": "double",
+        "type": "number"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.remind_after",
+    "title": "Remind after",
+    "summary": "Remind after",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": 0.0,
+        "format": "double",
+        "type": "number"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
+    "id": "setting/updates.skipped",
+    "title": "Skipped",
+    "summary": "The version the person skipped.",
+    "since": "0.1.0",
+    "facts": {
+      "kind": "setting",
+      "schema": {
+        "default": "",
+        "description": "The version the person skipped.",
+        "type": "string"
+      },
+      "unit": null,
+      "default": null,
+      "source": "UserSettings default"
+    }
+  },
+  {
     "id": "setting/window",
     "title": "Window",
     "summary": "The main window as last left; `None`: the default frame.",

@@ -23,6 +23,7 @@ mod settings_ai;
 mod settings_window;
 mod shortcut_sheet;
 mod system_windows;
+mod update_host;
 mod window_host;
 pub(crate) mod window_state;
 mod workflow_host;
@@ -124,6 +125,8 @@ pub struct App {
     system_windows: [bool; 5],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
+    /// The update check, the Update window and Update now.
+    updater: crate::updater::Updater,
     /// The assistant chat: its column and its one conversation.
     assistant: crate::assistant::Assistant,
     /// The system's fallback fonts (CJK and others) are installed.
@@ -407,6 +410,7 @@ impl App {
             messages_open: false,
             system_windows: [false; 5],
             live: Default::default(),
+            updater: Default::default(),
             assistant: Default::default(),
             system_fonts: false,
             issues: crate::issues::Surface::with_reports(reports),
@@ -1545,6 +1549,7 @@ impl App {
             parts_height: _,
             closing: _,
             system_quit: _,
+            updater: _,
             now: _,
             open_timing: _,
             window_seen: _,
@@ -2225,6 +2230,7 @@ impl eframe::App for App {
         self.messages_window(&ctx);
         self.settings(&ctx);
         self.live_windows(&ctx);
+        self.update_windows(&ctx);
         self.resolve_context_help(&ctx);
         ctx.data_mut(|d| d.remove::<bool>(egui::Id::unique("issue-context-help")));
         self.reveal_overlay(&ctx);
@@ -2274,6 +2280,7 @@ impl eframe::App for App {
                 "Unsaved work could not be kept for recovery: {error}"
             ));
         }
+        self.launch_after_update();
     }
 }
 
@@ -2430,6 +2437,10 @@ mod hover_card_tests;
 #[cfg(test)]
 #[path = "app/ax_tests.rs"]
 mod ax_tests;
+
+#[cfg(test)]
+#[path = "app/update_tests.rs"]
+mod update_tests;
 
 // The font tests rely on macOS system fonts, so the module only exists there.
 #[cfg(all(test, target_os = "macos"))]

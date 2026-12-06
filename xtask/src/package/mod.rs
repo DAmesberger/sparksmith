@@ -1,4 +1,7 @@
-//! `cargo xtask package [--out DIR]`: the download for the system it runs on.
+//! `cargo xtask package [--out DIR] [--release]`: the download for the system
+//! it runs on, named `sparksmith-<version>-<system>`. `--release` (the release
+//! workflow) makes the programs check for updates (`SPARKSMITH_RELEASE`); a
+//! package made without it never checks.
 //!
 //! One archive with the app, the command line, the shipped library and every
 //! notice: a tar.xz with a menu entry and a file type on Linux, a zip on
@@ -31,11 +34,17 @@ const OWN_NOTICES: [&str; 4] = ["LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "ATTR
 const THIRD_PARTY: &str = "THIRD-PARTY-NOTICES.txt";
 
 pub(crate) fn run(args: &[String]) -> Result<()> {
-    let out = match args {
-        [] => None,
-        [flag, dir] if flag == "--out" => Some(PathBuf::from(dir)),
-        _ => return Err("usage: cargo xtask package [--out DIR]".into()),
-    };
+    let usage = "usage: cargo xtask package [--out DIR] [--release]";
+    let mut out = None;
+    let mut release = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        match arg.as_str() {
+            "--out" => out = Some(PathBuf::from(rest.next().ok_or(usage)?)),
+            "--release" => release = true,
+            _ => return Err(usage.into()),
+        }
+    }
     licences::check()?;
     brand_crates::check()?;
     // Read before the long build: a release that asks for Developer ID and
@@ -45,7 +54,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     let root = root()?;
     let target = host()?;
     let commit = commit(&root)?;
-    let built = build(&root, &target, &commit)?;
+    let built = build(&root, &target, &commit, release)?;
     let out = match out {
         Some(dir) => dir,
         None => cargo_metadata_target()?.join("package"),
@@ -61,7 +70,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         #[cfg(target_os = "macos")]
         signing,
     };
-    let name = format!("{}-{VERSION}-{commit}-{}", product::SHORT_NAME, platform()?);
+    // A fixed name for each version and system: the updater looks for it
+    // (`sparksmith_update::install::asset_name`). The commit is in the README
+    // and in the programs' version.
+    let name = format!("{}-{VERSION}-{}", product::SHORT_NAME, platform()?);
     let archives = package.make(&work.path().join(&name), &out, &name)?;
     for archive in &archives {
         println!(
@@ -122,7 +134,7 @@ fn commit(root: &Path) -> Result<String> {
 }
 
 /// Build the programs for `target`; the folder they are in.
-fn build(root: &Path, target: &str, commit: &str) -> Result<PathBuf> {
+fn build(root: &Path, target: &str, commit: &str, release: bool) -> Result<PathBuf> {
     // No path of the machine that built it: panic messages would name them.
     let mut flags = vec![remap(root, ".")];
     for (variable, folder) in [("CARGO_HOME", ".cargo"), ("RUSTUP_HOME", ".rustup")] {
@@ -155,6 +167,7 @@ fn build(root: &Path, target: &str, commit: &str) -> Result<PathBuf> {
         .env("CARGO_ENCODED_RUSTFLAGS", flags.join("\u{1f}"))
         .env("NIX_DONT_SET_RPATH", "1")
         .env("SPARKSMITH_COMMIT", commit)
+        .env("SPARKSMITH_RELEASE", if release { "1" } else { "" })
         .env("NIX_LDFLAGS", without_rpath())
         .env("MACOSX_DEPLOYMENT_TARGET", "13.0")
         .current_dir(root);

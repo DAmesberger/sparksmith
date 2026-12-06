@@ -59,6 +59,7 @@ mod symbol_view;
 mod test_frame;
 mod ties;
 mod update_preview;
+mod updater;
 mod variants;
 mod viewport;
 mod workflow_cards;
