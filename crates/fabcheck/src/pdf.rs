@@ -8,6 +8,12 @@ use std::collections::BTreeMap;
 const MM: f64 = 25.4 / 72.0;
 /// Pages one drawing takes.
 const MAX_PAGES: usize = 1000;
+/// Maximum raw PDF bytes accepted by the reader.
+const MAX_PDF_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum cross-reference table entries accepted.
+const MAX_PDF_OBJECTS: usize = 262_144;
+/// Maximum content-stream tokens per page.
+const MAX_PDF_TOKENS: usize = 2_000_000;
 
 /// What one page shows, mm from its lower-left corner, y up.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -50,6 +56,9 @@ fn tokens(data: &[u8]) -> Fallible<Vec<Token<'_>>> {
         if space(b) {
             k += 1;
             continue;
+        }
+        if out.len() >= MAX_PDF_TOKENS {
+            return Err("pdf: content stream exceeds token limit".into());
         }
         match b {
             b'(' => {
@@ -100,6 +109,9 @@ fn literal(data: &[u8], mut k: usize) -> Fallible<(Vec<u8>, usize)> {
     let mut depth = 1;
     while let Some(&b) = data.get(k) {
         k += 1;
+        if out.len() >= MAX_PDF_TOKENS {
+            return Err("pdf: content stream exceeds token limit".into());
+        }
         match b {
             b'\\' => {
                 let e = *data.get(k).ok_or("pdf: an unclosed string")?;
@@ -265,6 +277,9 @@ struct Objects<'a> {
 impl<'a> Objects<'a> {
     /// Read through the cross-reference table the file's end names.
     fn of(data: &'a [u8]) -> Fallible<(Self, &'a [u8])> {
+        if data.len() > MAX_PDF_BYTES {
+            return Err("pdf: input exceeds size limit".into());
+        }
         if !data.starts_with(b"%PDF-") {
             return Err("pdf: no PDF header".into());
         }
@@ -276,7 +291,10 @@ impl<'a> Objects<'a> {
             .windows(9)
             .rposition(|w| w == b"startxref")
             .ok_or("pdf: no startxref")?;
-        let numbers = std::str::from_utf8(&data[start + 9..tail.len() - 5])?;
+        let numbers_slice = data
+            .get(start + 9..tail.len() - 5)
+            .ok_or("pdf: malformed startxref")?;
+        let numbers = std::str::from_utf8(numbers_slice)?;
         let xref: usize = numbers.trim().parse()?;
         let trailer = find(data, b"trailer", xref).ok_or("pdf: no trailer")?;
         let table = data
@@ -291,6 +309,9 @@ impl<'a> Objects<'a> {
                 .next()
                 .ok_or("pdf: a cross-reference table")?
                 .parse()?;
+            if count > MAX_PDF_OBJECTS || at.len().saturating_add(count) > MAX_PDF_OBJECTS {
+                return Err("pdf: cross-reference table exceeds object limit".into());
+            }
             for k in 0..count {
                 let offset: usize = words
                     .next()
@@ -302,7 +323,10 @@ impl<'a> Objects<'a> {
                 }
             }
         }
-        Ok((Self { data, at }, &data[trailer..start]))
+        let trailer_slice = data
+            .get(trailer..start)
+            .ok_or("pdf: trailer does not precede startxref")?;
+        Ok((Self { data, at }, trailer_slice))
     }
 
     fn get(&self, number: usize) -> Fallible<&'a [u8]> {
@@ -344,9 +368,12 @@ impl<'a> Objects<'a> {
             Some([b'\n', ..]) => start + 1,
             _ => return Err("pdf: a stream".into()),
         };
-        body.get(start..start.saturating_add(length))
+        let end = start
+            .checked_add(length)
+            .ok_or("pdf: stream length overflows")?;
+        body.get(start..end)
             .filter(|_| {
-                body.get(start + length..)
+                body.get(end..)
                     .is_some_and(|r| r.trim_ascii_start().starts_with(b"endstream"))
             })
             .ok_or_else(|| "pdf: a stream is not as long as it says".into())
@@ -454,5 +481,18 @@ mod tests {
         moved.insert(9, b'\n');
         assert!(pages(&moved).is_err());
         assert!(pages(&file("0 0 m\n1 1 l\n5 sh")).is_err());
+    }
+
+    /// C12 + H13: inverted `trailer..start` / `start+9..tail-5` slices,
+    /// unbounded xref counts, and overflowing stream lengths must return `Err`
+    /// rather than panicking or looping.
+    #[test]
+    fn malformed_xref_bounds_and_huge_counts_are_refused() {
+        // trailer appears after startxref (`trailer > start`).
+        assert!(pages(b"%PDF-1.4\nstartxref\n18\nxref\n0 0\ntrailer\n%%EOF").is_err());
+        // startxref immediately followed by %%EOF (`start + 9 > tail.len() - 5`).
+        assert!(pages(b"%PDF-1.4\nstartxref%%EOF").is_err());
+        // Huge xref entry count must be bounded.
+        assert!(pages(b"%PDF-1.4\nxref\n0 999999999\ntrailer\nstartxref\n9\n%%EOF").is_err());
     }
 }

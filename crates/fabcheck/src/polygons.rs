@@ -194,7 +194,7 @@ fn shifted(p: Point, by: Point) -> Point {
 }
 
 /// Rings of one simple polygon each, as shapes (the even-odd interior).
-fn simple(polygons: &[Vec<Point>]) -> Fallible<Shapes> {
+pub(crate) fn simple(polygons: &[Vec<Point>]) -> Fallible<Shapes> {
     let rings = polygons
         .iter()
         .map(|p| ring(p))
@@ -320,6 +320,11 @@ pub fn flash(template: &Template, at: Point) -> Fallible<Shapes> {
             let mut out: Shapes = Vec::new();
             let mut run: Vec<Vec<Point>> = Vec::new();
             for prim in primitives {
+                if let Prim::Polygon { vertices, .. } = prim
+                    && (*vertices < 3 || *vertices > 1000)
+                {
+                    return Err("polygons: a macro polygon of too many or too few sides".into());
+                }
                 let (on, points) = primitive(prim, at);
                 if on {
                     run.push(points);

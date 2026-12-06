@@ -2117,19 +2117,30 @@ impl SchematicEditor {
         self.pointer = response.hover_pos().map(world);
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0, t.viewport_bottom);
-        let step = 5.0 * scale;
-        let start = pos2(
-            rect.left() + (origin.x - rect.left()).rem_euclid(step),
-            rect.top() + (origin.y - rect.top()).rem_euclid(step),
-        );
-        let mut x = start.x;
-        while x < rect.right() {
-            let mut y = start.y;
-            while y < rect.bottom() {
-                painter.circle_filled(pos2(x, y), 0.8, t.grid);
-                y += step;
+        let mut step = 5.0 * scale;
+        if step.is_finite() && step > 0.0 {
+            const GRID_MIN_PX: f32 = 10.0;
+            const GRID_MAX_DOTS: usize = 40_000;
+            while step < GRID_MIN_PX {
+                step *= 2.0;
             }
-            x += step;
+            let cols = (rect.width().max(0.0) / step).ceil() as usize + 1;
+            let rows = (rect.height().max(0.0) / step).ceil() as usize + 1;
+            if cols.saturating_mul(rows) <= GRID_MAX_DOTS {
+                let start = pos2(
+                    rect.left() + (origin.x - rect.left()).rem_euclid(step),
+                    rect.top() + (origin.y - rect.top()).rem_euclid(step),
+                );
+                let mut x = start.x;
+                while x < rect.right() {
+                    let mut y = start.y;
+                    while y < rect.bottom() {
+                        painter.circle_filled(pos2(x, y), 0.8, t.grid);
+                        y += step;
+                    }
+                    x += step;
+                }
+            }
         }
         // The page frame, labels, ports, sheet symbols and furniture.
         self.paint_scene(&painter, view, project);
@@ -5482,6 +5493,39 @@ mod tests {
         );
         workspace_frame(&mut editor, &engine, &ctx, vec![press(false)]);
         assert!(editor.palette.is_open());
+        Ok(())
+    }
+
+    /// C14: zoomed out to `SCALE_MIN`, the schematic canvas grid must thin its
+    /// dot spacing and bound total dots instead of painting hundreds of
+    /// thousands of circles per frame.
+    #[test]
+    fn low_zoom_grid_is_thinned_and_capped() -> Result<(), Box<dyn std::error::Error>> {
+        let engine = Engine::showcase()?;
+        let mut editor = SchematicEditor {
+            scale: SCALE_MIN,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1920.0, 1080.0),
+            )),
+            ..Default::default()
+        };
+        let output = crate::test_frame::run(&ctx, raw, |ui| {
+            editor.canvas(ui, &engine);
+        });
+        let circles: usize = output
+            .shapes
+            .iter()
+            .filter(|s| matches!(s.shape, egui::Shape::Circle(_)))
+            .count();
+        assert!(
+            circles < 25_000,
+            "zoomed-out schematic grid painted {circles} circles in one frame"
+        );
         Ok(())
     }
 }
