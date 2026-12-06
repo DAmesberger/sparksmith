@@ -863,24 +863,16 @@ impl Presets {
                 }
             }
             if let Some(pitch) = ask.pitch_mm {
-                // A drawing prints the lead pitch (e), which on a package with
-                // a lead left out between two others (a three-lead SOT-23) is
-                // half its least land spacing: either is the pitch asked.
-                let lead = lead_pitch_mm(&candidate.params);
-                let least = candidate.lands.pitch_mm();
-                let near =
-                    |own: Option<f64>| own.is_some_and(|own| (own - pitch).abs() <= PITCH_MM);
-                if !(near(lead) || near(least)) {
-                    fits = false;
-                    why.push(match (lead, least) {
-                        (Some(lead), Some(least)) if (lead - least).abs() > PITCH_MM => format!(
-                            "pitch {lead:.3} mm (lands {least:.3} mm apart), not {pitch} mm"
-                        ),
-                        (Some(own), _) | (None, Some(own)) => {
-                            format!("pitch {own:.3} mm, not {pitch} mm")
-                        }
-                        (None, None) => "one land, no pitch".to_owned(),
-                    });
+                match candidate.lands.pitch_mm() {
+                    Some(own) if (own - pitch).abs() <= PITCH_MM => {}
+                    Some(own) => {
+                        fits = false;
+                        why.push(format!("pitch {own:.3} mm, not {pitch} mm"));
+                    }
+                    None => {
+                        fits = false;
+                        why.push("one land, no pitch".to_owned());
+                    }
                 }
             }
             if let (Some(imported), Some(pads)) = (&imported, ask.pads) {
@@ -1597,15 +1589,6 @@ fn choose(
             presets.sort();
             Err(Miss::Tie { presets })
         }
-    }
-}
-
-/// The lead pitch a preset is made at: its `pitch` parameter, a length in
-/// nanometres, when its generator has one.
-fn lead_pitch_mm(params: &v1::Params) -> Option<f64> {
-    match params.get("pitch")? {
-        v1::ParamValue::Int(nm) if *nm > 0 => Some(*nm as f64 / 1e6),
-        _ => None,
     }
 }
 
