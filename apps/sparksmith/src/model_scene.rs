@@ -307,7 +307,8 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
     let mut palette = palette_of(geometry);
     let mut by: HashMap<(usize, LookKey, ViewLayer), usize> = HashMap::new();
     let mut looks = Looks::default();
-    let mut tris: HashMap<usize, (Arc<SharedTris>, Levels)> = HashMap::new();
+    static NEXT_MESH_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut tris: HashMap<usize, (u64, Arc<SharedTris>, Levels)> = HashMap::new();
     let uses = {
         let mut uses: HashMap<usize, usize> = HashMap::new();
         for g in geometry.iter().filter(|g| g.place.is_some()) {
@@ -331,9 +332,10 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
             Some(looks.get(g)?)
         };
         let at = *by.entry((address, look_key, layer)).or_insert_with(|| {
-            let (shared, levels) = tris
+            let (mesh_key, shared, levels) = tris
                 .entry(address)
                 .or_insert_with(|| {
+                    let mesh_key = NEXT_MESH_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let several = uses.get(&address).is_some_and(|n| *n > 1);
                     // A film drawn on another body, unplaced, leaves out its
                     // faces that lie on that body (a legend's underside in the
@@ -342,7 +344,11 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
                     let view = LayerView::default();
                     let shared =
                         Arc::new(indexed(&g.mesh, |n| !(film && covered(g, n, stack, &view))));
-                    (shared, if several { levels(&g.mesh) } else { Vec::new() })
+                    (
+                        mesh_key,
+                        shared,
+                        if several { levels(&g.mesh) } else { Vec::new() },
+                    )
                 })
                 .clone();
             bytes = bytes.saturating_add(
@@ -355,7 +361,7 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
                 layer,
                 colour,
                 mesh: InstancedMesh {
-                    key: address as u64,
+                    key: mesh_key,
                     tris: shared,
                     instances: Vec::new(),
                     look: InstanceLook::Opaque,
@@ -2153,6 +2159,25 @@ pub(crate) mod tests {
             view.set(*layer, false);
         }
         assert_eq!(inner, project.stackup.layers().len() - 2);
+        Ok(())
+    }
+
+    #[test]
+    fn instanced_mesh_keys_are_monotonic_across_rebuilds() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let model = sparksmith_solidcraft::project::build(&demo_project()?)?;
+        let first = instance_bodies(&model.geometry).map_err(|e| format!("{e}"))?;
+        let second = instance_bodies(&model.geometry).map_err(|e| format!("{e}"))?;
+        assert!(!first.is_empty());
+        let first_keys: std::collections::BTreeSet<u64> =
+            first.iter().map(|i| i.mesh.key).collect();
+        let second_keys: std::collections::BTreeSet<u64> =
+            second.iter().map(|i| i.mesh.key).collect();
+        assert!(
+            first_keys.is_disjoint(&second_keys),
+            "rebuilt InstancedMesh keys must be strictly monotonic, not raw Arc addresses"
+        );
         Ok(())
     }
 }

@@ -642,3 +642,63 @@ fn read_bundle_reads_only_the_closure() -> Result<()> {
     assert_eq!(missing.map(|_| ()).map_err(|e| e.code()), Err("not_found"));
     Ok(())
 }
+
+#[test]
+fn write_bundle_accepts_assets_above_16_mib_and_orders_dependencies_first() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = create_folder(dir.path(), "LargeAssets")?;
+    let large = vec![0x5Au8; 17 * 1024 * 1024];
+    let (mut bundle, packed) = part_bundle(&folder, &large, 0x100)?;
+    // Give the root Part a smaller lineage id than its dependencies so
+    // alphabetical path order would write the dependent before its targets.
+    let part_lineage = bundle.root.lineage;
+    let swapped_root = SourceLineageId(1);
+    for record in &mut bundle.records {
+        if record.lineage == part_lineage {
+            record.lineage = swapped_root;
+        }
+        for link in &mut record.links {
+            if link.lineage == part_lineage {
+                link.lineage = swapped_root;
+            }
+        }
+    }
+    bundle.root.lineage = swapped_root;
+    let order = dependency_order(&bundle.records)?;
+    let root_pos = order
+        .iter()
+        .position(|r| *r == bundle.root)
+        .ok_or_else(|| Error::Invalid("root missing from write order".into()))?;
+    let root_record = bundle
+        .records
+        .iter()
+        .find(|r| r.lineage == bundle.root.lineage && r.revision == bundle.root.revision)
+        .ok_or_else(|| Error::Invalid("root record missing".into()))?;
+    let (hard, _) = record_dependencies(
+        &record_path(root_record.lineage, root_record.revision),
+        root_record,
+    )?;
+    assert!(!hard.is_empty(), "Part must have exact dependencies");
+    for dep in hard {
+        let dep_pos = order
+            .iter()
+            .position(|r| *r == dep)
+            .ok_or_else(|| Error::Invalid("dependency missing from write order".into()))?;
+        assert!(
+            dep_pos < root_pos,
+            "dependency {dep:?} at {dep_pos} must precede dependent at {root_pos}"
+        );
+    }
+
+    let report = write_bundle(&folder, &bundle)?;
+    assert_eq!(report.assets, vec![packed.hash]);
+    let read = read_bundle(&folder, bundle.root)?;
+    let roundtrip = read
+        .assets
+        .iter()
+        .find(|a| a.hash == packed.hash)
+        .ok_or_else(|| Error::Invalid("17 MiB asset missing after read_bundle".into()))?;
+    assert_eq!(roundtrip.data.len(), large.len());
+    assert_eq!(asset_hash(&roundtrip.data), packed.hash);
+    Ok(())
+}

@@ -3132,6 +3132,10 @@ fn bridge_group_and_both_nets_survive_the_live_and_exact_board() -> Result<()> {
         );
         assert!(line.contains("bridge copper"), "{line}");
     }
+    assert!(
+        exact.part_bodies(&project)?.is_empty(),
+        "copper-only bridges are not package bodies in sidecar.parts"
+    );
     for model in [&live, &exact] {
         assert!(
             part_picks(&model.sources).is_empty(),

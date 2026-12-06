@@ -557,9 +557,13 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
         }
         param.expr = value.expression();
     }
+    #[cfg(not(target_arch = "wasm32"))]
     let clock = std::time::Instant::now();
     let session = Session::opened_validating(doc, None, crate::native::build_validation());
+    #[cfg(not(target_arch = "wasm32"))]
     let evaluate_ms = clock.elapsed().as_secs_f64() * 1e3;
+    #[cfg(target_arch = "wasm32")]
+    let evaluate_ms = 0.0;
     let doc = Arc::clone(&session.doc);
     let mut findings = Vec::new();
     // Structure.

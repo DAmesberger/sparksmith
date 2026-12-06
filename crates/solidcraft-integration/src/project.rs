@@ -275,10 +275,7 @@ impl NativeModel {
             .zip(geometry)
             .filter_map(|(body, g)| {
                 let source = by_pick.get(&g.item?)?;
-                if source.pad.is_some() {
-                    return None;
-                }
-                let instance = project.instance(source.instance?)?;
+                let instance = project.instance(source.package_instance()?)?;
                 Some(sparksmith_core::interface::sidecar::PartBody {
                     body: body.to_owned(),
                     instance: instance.id,
