@@ -402,3 +402,43 @@ fn a_turned_pair_has_room_to_change_layer() {
     }
     assert!(stuck.is_empty(), "{stuck:?}");
 }
+
+/// Regression for H20: `fan_width` must respect net-class track clearance (not
+/// only the global `pair_gap_min`) and `pair::route` must consider tighter end
+/// pad spacing too.
+#[test]
+fn fan_width_respects_net_class_clearance() {
+    let mut project = Project {
+        rules: crate::rules::fixtures::rules().unwrap_or_default(),
+        ..Project::default()
+    };
+    project.nets.push(crate::model::Net {
+        id: 1,
+        name: "SIG_P".into(),
+        terminals: Vec::new(),
+    });
+    let class_id = crate::rules::NetClassId(project.rules.next_class.max(1));
+    project.rules.next_class = class_id.0 + 1;
+    let mut spec = crate::rules::NetClassSpec {
+        name: "WideGap".into(),
+        ..Default::default()
+    };
+    spec.clearance = Some(0.30);
+    project
+        .rules
+        .net_classes
+        .push(crate::rules::NetClass::from_spec(class_id, spec));
+    project
+        .rules
+        .assignments
+        .push(crate::rules::NetClassAssignment {
+            net: 1,
+            class: class_id,
+        });
+    // Pads 0.45 mm apart with 0.30 mm class clearance leave 0.15 mm room (< 0.25 mm width).
+    let w = fan_width(&project, 1, [[0.0, 0.0], [0.0, 0.45]], 0.25);
+    assert!(
+        (w - 0.15).abs() < 1e-9,
+        "expected fan_width necked to 0.15 mm by class clearance, got {w}"
+    );
+}

@@ -201,3 +201,56 @@ fn bom_files_cover_every_instance_and_are_deterministic() -> Fallible<()> {
     assert!(parts.lines().skip(1).all(|l| l.ends_with(",yes")));
     Ok(())
 }
+
+/// Regression for H19: a package rotation offset is in the package's own view
+/// (the bottom view for bottom parts), so under `ViewedFromTop` it must be
+/// subtracted rather than added.
+#[test]
+fn bottom_viewed_from_top_subtracts_rotation_offset() -> Fallible<()> {
+    let p = showcase()?;
+    let base_top = rows(
+        &p,
+        &PlacementConvention {
+            bottom: BottomRotation::ViewedFromTop,
+            ..Default::default()
+        },
+    )?;
+    let r3_base = row(&base_top, "R3")?;
+    assert_eq!(r3_base.side, Layer::Bottom);
+
+    let offsets = vec![RotationOffset {
+        package: "*".into(),
+        degrees: 90.0,
+    }];
+    let from_top = rows(
+        &p,
+        &PlacementConvention {
+            bottom: BottomRotation::ViewedFromTop,
+            rotation_offsets: offsets.clone(),
+            ..Default::default()
+        },
+    )?;
+    let from_bottom = rows(
+        &p,
+        &PlacementConvention {
+            bottom: BottomRotation::ViewedFromBottom,
+            rotation_offsets: offsets,
+            ..Default::default()
+        },
+    )?;
+    // ViewedFromBottom: (180 - base) + 90
+    let expected_bottom = normal_angle(180.0 - r3_base.rotation_deg + 90.0);
+    // ViewedFromTop: base - 90 (consistent with 180 - expected_bottom!)
+    let expected_top = normal_angle(r3_base.rotation_deg - 90.0);
+    assert!(
+        close(row(&from_bottom, "R3")?.rotation_deg, expected_bottom),
+        "from_bottom={:?} expected={expected_bottom}",
+        row(&from_bottom, "R3")?
+    );
+    assert!(
+        close(row(&from_top, "R3")?.rotation_deg, expected_top),
+        "from_top={:?} expected={expected_top}",
+        row(&from_top, "R3")?
+    );
+    Ok(())
+}

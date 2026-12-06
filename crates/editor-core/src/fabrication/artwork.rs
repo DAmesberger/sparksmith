@@ -666,6 +666,7 @@ pub fn outline_path(outline: &Outline, t: &Transform2) -> (Point, Vec<Seg>) {
                         to,
                         center: arc.center,
                         ccw: arc.sweep > 0.0,
+                        full: false,
                     }),
                     None => segs.push(Seg::Line(to)),
                 }
@@ -712,11 +713,18 @@ pub fn shape_paths(shape: &Shape) -> Vec<(Point, Vec<Seg>, bool)> {
                     start_deg,
                     sweep_deg,
                 } => {
-                    start.get_or_insert(arc_end(center, radius, start_deg));
+                    let full = sweep_deg.abs() >= 360.0 - 1e-9;
+                    let s = arc_end(center, radius, start_deg);
+                    start.get_or_insert(s);
                     segs.push(Seg::Arc {
-                        to: arc_end(center, radius, start_deg + sweep_deg),
+                        to: if full {
+                            s
+                        } else {
+                            arc_end(center, radius, start_deg + sweep_deg)
+                        },
                         center,
                         ccw: sweep_deg > 0.0,
+                        full,
                     });
                 }
                 _ => {}
@@ -753,6 +761,7 @@ pub fn shape_paths(shape: &Shape) -> Vec<(Point, Vec<Seg>, bool)> {
                     to: start,
                     center: *center,
                     ccw: true,
+                    full: true,
                 }],
                 true,
             )]
@@ -776,6 +785,7 @@ pub fn shape_paths(shape: &Shape) -> Vec<(Point, Vec<Seg>, bool)> {
                     to,
                     center: *center,
                     ccw: *sweep_deg > 0.0,
+                    full,
                 }],
                 full,
             )]

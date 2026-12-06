@@ -261,7 +261,7 @@ pub(super) fn route_layer_change(project: &mut Project, request: LayerChangeRequ
     if !probe.on(first.layer, &layers) || !probe.on(to_layer, &layers) {
         return invalid("the via must join both routed layers");
     }
-    let id = insert(project, via)?;
+    let before_vias = project.vias.len();
     let second = RouteRequest {
         net: first.net,
         start: first.end,
@@ -273,10 +273,15 @@ pub(super) fn route_layer_change(project: &mut Project, request: LayerChangeRequ
         project,
         RouteEditSet {
             add: vec![first, second],
+            vias: vec![via],
             ..Default::default()
         },
     )?;
-    check_clearance(project, id)?;
+    let id = project
+        .vias
+        .get(before_vias)
+        .map(|v| v.id)
+        .ok_or_else(|| Error::Invalid("the layer-change via was not created".into()))?;
     Ok(id)
 }
 
@@ -1037,9 +1042,14 @@ pub(super) fn within(via: &Via, size: Point) -> bool {
     x - r >= -EPS && y - r >= -EPS && x + r <= w + EPS && y + r <= h + EPS
 }
 
-/// Refuses a via an edit puts off the board.
+/// Refuses a via an edit puts off the board (including outside sketched
+/// outlines or inside cutouts).
 pub(super) fn check_inside(project: &Project, via: &Via) -> Result<()> {
-    if within(via, project.board_size) {
+    let edges = super::board_edge::BoardEdges::of(project);
+    if matches!(
+        edges.verdict(&CopperRing::of_via(via), 0.0),
+        super::board_edge::EdgeVerdict::Clear
+    ) {
         Ok(())
     } else {
         invalid("via copper must lie inside the board outline")

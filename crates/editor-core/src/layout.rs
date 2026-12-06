@@ -1716,9 +1716,13 @@ pub fn track_contains(track: &Track, point: Point, tolerance: f64) -> bool {
         <= track.width * 0.5 + tolerance
 }
 
-/// Whether a track's whole copper, round caps included, lies on the board.
+/// Whether a track's whole copper, round caps included, lies on the board
+/// (respecting sketched outlines and cutouts).
 fn track_inside_board(project: &Project, track: &Track) -> bool {
-    track_within(track, project.board_size)
+    matches!(
+        board_edge::BoardEdges::of(project).verdict(&CopperRing::of_track(track), 0.0),
+        board_edge::EdgeVerdict::Clear
+    )
 }
 
 /// Whether a track's whole copper lies on a board of `size`.
@@ -1732,18 +1736,29 @@ fn track_within(track: &Track, size: Point) -> bool {
     })
 }
 
-/// The tracks and vias whose copper is not wholly on the board's box.
+/// The tracks and vias whose copper is not wholly inside the board outline
+/// (outside the outline or inside a cutout).
 pub fn outside_board(project: &Project) -> BTreeSet<Id> {
-    let size = project.board_size;
+    let edges = board_edge::BoardEdges::of(project);
     let tracks = project
         .tracks
         .iter()
-        .filter(|t| !track_within(t, size))
+        .filter(|t| {
+            !matches!(
+                edges.verdict(&CopperRing::of_track(t), 0.0),
+                board_edge::EdgeVerdict::Clear
+            )
+        })
         .map(|t| t.id);
     let vias = project
         .vias
         .iter()
-        .filter(|v| !via::within(v, size))
+        .filter(|v| {
+            !matches!(
+                edges.verdict(&CopperRing::of_via(v), 0.0),
+                board_edge::EdgeVerdict::Clear
+            )
+        })
         .map(|v| v.id);
     tracks.chain(vias).collect()
 }

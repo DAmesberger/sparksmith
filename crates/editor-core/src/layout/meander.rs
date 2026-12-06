@@ -516,7 +516,8 @@ pub fn plan(
     }))
 }
 
-/// Every new segment keeps clearance and stays on the board.
+/// Every new segment keeps clearance, stays inside the board outline/cutouts,
+/// and respects track keepouts.
 fn check(
     project: &Project,
     obstacles: &Obstacles,
@@ -524,18 +525,43 @@ fn check(
     track: &Track,
     points: &[Point],
 ) -> Result<()> {
-    let half = track.width / 2.0;
-    let board = project.board_size;
-    for p in points {
-        if p[0] - half < 0.0
-            || p[1] - half < 0.0
-            || p[0] + half > board[0]
-            || p[1] + half > board[1]
-        {
+    let edges = super::board_edge::BoardEdges::of(project);
+    let keepouts: Vec<super::CopperRing> = project
+        .keepouts
+        .iter()
+        .cloned()
+        .chain(
+            super::placed_keepouts(project)
+                .into_iter()
+                .map(|k| k.keepout),
+        )
+        .filter(|k| k.forbid.tracks && k.on(track.layer))
+        .map(|k| {
+            let ring = k.outline.flatten(super::CURVE_SLACK_MM);
+            super::CopperRing {
+                bounds: crate::geometry::Bounds::of(ring.iter().copied()),
+                ring,
+                slack: super::CURVE_SLACK_MM,
+                spine: None,
+            }
+        })
+        .filter(|r| r.ring.len() >= 3)
+        .collect();
+    for w in points.windows(2) {
+        let seg = super::CopperRing::of_stadium(w[0], w[1], track.width);
+        if !matches!(
+            edges.verdict(&seg, 0.0),
+            super::board_edge::EdgeVerdict::Clear
+        ) {
             return Err(Error::Conflict("The meander leaves the board".into()));
         }
-    }
-    for w in points.windows(2) {
+        if let Some(bounds) = seg.bounds {
+            for kr in &keepouts {
+                if kr.bounds.is_some_and(|b| b.intersects(&bounds)) && seg.gap(kr, 1e-6) <= 1e-9 {
+                    return Err(Error::Conflict("The meander enters a track keepout".into()));
+                }
+            }
+        }
         if let Some(text) =
             obstacles.conflict(rules, track.net, track.layer, w[0], w[1], track.width)
         {
@@ -733,5 +759,35 @@ mod tests {
         assert!(t.iter().all(|p| p[1] <= 1e-12));
         let a = local(MeanderStyle::Accordion, 10.0, 2, 1.0, 1.0, 1.0);
         assert!(a.iter().any(|p| p[1] > 0.5) && a.iter().any(|p| p[1] < -0.5));
+    }
+
+    /// Regression for H20: `meander::plan` must refuse candidates that enter a
+    /// track keepout on the track's layer.
+    #[test]
+    fn meander_refuses_entering_track_keepout() -> Fallible {
+        use crate::model::fill::{Keepout, KeepoutLayers, KeepoutRules};
+        let mut p = crate::Engine::demo()?.project().clone();
+        let id = track(&mut p, [20.0, 20.0], [30.0, 20.0])?;
+        assert!(tune(&p, id).is_ok());
+        // Put track keepouts tightly above and below the segment so neither side has room.
+        for (kid, y0, y1) in [(9001, 20.3, 25.0), (9002, 15.0, 19.7)] {
+            p.keepouts.push(Keepout {
+                id: kid,
+                name: format!("K{kid}"),
+                outline: crate::library::FootprintKeepout::rect("", [19.0, y0], [31.0, y1]).outline,
+                layers: KeepoutLayers::Only(vec![CopperLayer::Top]),
+                forbid: KeepoutRules {
+                    tracks: true,
+                    vias: false,
+                    pads: false,
+                    fills: false,
+                },
+            });
+        }
+        assert!(
+            tune(&p, id).is_err(),
+            "meander must be refused when both sides enter track keepouts"
+        );
+        Ok(())
     }
 }

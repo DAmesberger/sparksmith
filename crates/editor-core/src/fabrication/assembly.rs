@@ -237,7 +237,13 @@ pub fn rows(project: &Project, convention: &PlacementConvention) -> Result<Vec<P
             .iter()
             .find(|o| glob_matches(&o.package, &package))
         {
-            rotation += offset.degrees;
+            if placement.layer == Layer::Bottom
+                && convention.bottom == BottomRotation::ViewedFromTop
+            {
+                rotation -= offset.degrees;
+            } else {
+                rotation += offset.degrees;
+            }
         }
         out.push(PlacementRow {
             instance: instance.id,
