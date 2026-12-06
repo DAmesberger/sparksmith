@@ -62,7 +62,7 @@ fn started() -> Fallible<Ax> {
             // "SOT-23" fits several presets: the person chooses.
             answer(
                 "package",
-                json!({"code": "SOT-23", "terminals": 0, "pitch": "0.95mm"}),
+                json!({"code": "SOT-23", "pitch": "0.95mm"}),
             ),
             // A wrong pitch off the land pattern (the lead width the page
             // prints), then the right one.
@@ -347,7 +347,7 @@ fn pins_waiting() -> Fallible<Ax> {
             ),
             answer(
                 "package",
-                json!({"code": "SOT-23", "terminals": 0, "pitch": "0.95mm"}),
+                json!({"code": "SOT-23", "pitch": "0.95mm"}),
             ),
             values(0.95),
             answer(
