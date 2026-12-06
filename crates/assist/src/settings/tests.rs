@@ -375,3 +375,62 @@ fn an_earlier_reads_pdfs_itself_setting_is_read_and_dropped() -> Fallible {
     assert!(!saved.contains("native_pdf"), "{saved}");
     Ok(())
 }
+
+/// A plugin's limits are the person's, by its id, else the defaults; a
+/// settings file written before Settings › Plugins (no `plugins`) opens
+/// and gives every plugin the defaults; values out of range and ids that
+/// are not a plugin's are refused, naming the bounds.
+#[test]
+fn plugin_limits_are_the_persons_else_the_defaults_and_held_to_their_bounds() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("assist/settings.json");
+    std::fs::create_dir_all(dir.path().join("assist"))?;
+    std::fs::write(&path, r#"{"format": 1, "connection": null}"#)?;
+    let old = read(&path)?;
+    assert!(old.plugins.is_empty());
+    assert_eq!(
+        old.plugin_limits("part-design"),
+        PluginLimits {
+            steps: 10_000,
+            content_mib: 64
+        }
+    );
+
+    let mut next = old.clone();
+    let set = PluginLimits {
+        steps: 2_000,
+        content_mib: 16,
+    };
+    next.plugins.insert("part-design".into(), set);
+    write(&path, &next)?;
+    let read_back = read(&path)?;
+    assert_eq!(read_back.plugin_limits("part-design"), set);
+    assert_eq!(
+        read_back.plugin_limits("kicad-import"),
+        PluginLimits::default()
+    );
+
+    for (limits, why) in [
+        ((99, 64), "a plugin's steps must be 100 to 1000000"),
+        ((1_000_001, 64), "a plugin's steps must be 100 to 1000000"),
+        ((10_000, 0), "a plugin's content must be 1 to 1024 MiB"),
+        ((10_000, 1025), "a plugin's content must be 1 to 1024 MiB"),
+    ] {
+        let mut bad = next.clone();
+        bad.plugins.insert(
+            "part-design".into(),
+            PluginLimits {
+                steps: limits.0,
+                content_mib: limits.1,
+            },
+        );
+        assert_eq!(bad.check(), Err(format!("part-design: {why}")));
+        assert!(write(&path, &bad).is_err(), "{why}");
+    }
+    let mut bad = next.clone();
+    bad.plugins.insert("Not an id".into(), set);
+    assert_eq!(bad.check(), Err("\"Not an id\" is not a plugin id".into()));
+    // What was refused was not written.
+    assert_eq!(read(&path)?, read_back);
+    Ok(())
+}

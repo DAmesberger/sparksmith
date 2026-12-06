@@ -1123,6 +1123,9 @@ fn go(
         Some(kept) => kept.run.clone(),
         None => Run::new(),
     };
+    // The person's limits for this plugin, read as the run starts or goes
+    // on: never the plugin's own.
+    state.set_limits(run.config.plugin_limits(&workflow.id));
     // A resumed run holds its files already.
     let blobs = kept.is_none().then_some(&mut state.blobs);
     let attached = attach(&mut host, &mut inputs, blobs)

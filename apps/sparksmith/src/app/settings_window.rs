@@ -351,6 +351,9 @@ impl SettingsWindow {
                 kit::section(ui, "settings-ai", "AI", true, None, |ui| {
                     self.ai.ui(ui);
                 });
+                kit::section(ui, "settings-plugins", "Plugins", true, None, |ui| {
+                    self.ai.plugins(ui);
+                });
                 kit::section(ui, "settings-network", "Network", false, None, |ui| {
                     self.network_changed = self.ai.network(ui);
                 });

@@ -2,6 +2,7 @@
 //! part design), which runs under wasmi as any plugin does, and on small
 //! scripted steppers for the wire's rules.
 use super::*;
+use crate::settings::PluginLimits;
 use serde_json::{Value, json};
 use sparksmith_generator_abi::step::{
     Decision, Event, Host as HostFacts, Outcome, Output, Refusal, Request, Status, Usage, Waits,
@@ -1117,27 +1118,44 @@ impl Stepper for Endless {
     }
 }
 
-/// A run that never ends is stopped at the step limit, failed, naming it;
-/// nothing panics and no step past it is taken.
+/// A run that never ends is stopped at the step limit, failed, naming it
+/// and where it is set; nothing panics and no step past it is taken. The
+/// default holds a run whose limits were not set, and a limit the person
+/// changed is the one held.
 #[test]
 fn a_run_past_the_step_limit_ends_failed_naming_it() {
-    let mut host = Answering {
-        reply: json!({}),
-        calls: 0,
-    };
-    let mut run = Run::new();
-    let why = failed(start(
-        &mut run,
-        &Endless,
-        &mut host,
-        first(),
-        &AtomicBool::new(false),
-    ));
-    assert_eq!(
-        why,
-        format!("The run took {MAX_STEPS} steps, the most one run may take, so it was stopped.")
-    );
-    assert_eq!(run.steps(), MAX_STEPS);
+    for limits in [
+        None,
+        Some(PluginLimits {
+            steps: 150,
+            content_mib: 64,
+        }),
+    ] {
+        let mut host = Answering {
+            reply: json!({}),
+            calls: 0,
+        };
+        let mut run = Run::new();
+        if let Some(limits) = limits {
+            run.set_limits(limits);
+        }
+        let steps = limits.unwrap_or_default().steps;
+        let why = failed(start(
+            &mut run,
+            &Endless,
+            &mut host,
+            first(),
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(
+            why,
+            format!(
+                "The run took {steps} steps, the most this plugin may take, so it was stopped. The limit is set in Settings › Plugins."
+            )
+        );
+        assert_eq!(run.steps(), steps);
+    }
+    assert_eq!(PluginLimits::default().steps, 10_000);
 }
 
 /// A run whose replies pile up past the content limit is stopped, failed,
@@ -1146,7 +1164,8 @@ fn a_run_past_the_step_limit_ends_failed_naming_it() {
 fn a_run_past_the_content_limit_ends_failed_naming_it() {
     // A quarter of the limit a reply, and its JSON around it: the fourth
     // passes the limit.
-    let quarter = usize::try_from(MAX_BLOB_BYTES / 4).unwrap_or(usize::MAX);
+    let limit = PluginLimits::default().content_bytes();
+    let quarter = usize::try_from(limit / 4).unwrap_or(usize::MAX);
     let mut host = Answering {
         reply: json!({"text": "x".repeat(quarter)}),
         calls: 0,
@@ -1159,16 +1178,39 @@ fn a_run_past_the_content_limit_ends_failed_naming_it() {
         first(),
         &AtomicBool::new(false),
     ));
-    let limit = MAX_BLOB_BYTES / (1024 * 1024);
     assert!(
         why.starts_with("The run keeps 65 MiB of replies, answers and files")
-            && why.ends_with(&format!(
-                "more than the {limit} MiB one run may keep, so it was stopped."
-            )),
+            && why.ends_with(
+                "more than the 64 MiB this plugin may keep, so it was stopped. The limit is set in Settings › Plugins."
+            ),
         "{why}"
     );
     assert_eq!(host.calls, 4);
-    assert!(run.blobs.bytes() > MAX_BLOB_BYTES);
+    assert!(run.blobs.bytes() > limit);
+
+    // A limit the person lowered is the one held: 1 MiB, passed by the
+    // first reply of 1.5 MiB.
+    let mut host = Answering {
+        reply: json!({"text": "x".repeat(3 * 512 * 1024)}),
+        calls: 0,
+    };
+    let mut run = Run::new();
+    run.set_limits(PluginLimits {
+        steps: 10_000,
+        content_mib: 1,
+    });
+    let why = failed(start(
+        &mut run,
+        &Endless,
+        &mut host,
+        first(),
+        &AtomicBool::new(false),
+    ));
+    assert!(
+        why.starts_with("The run keeps 2 MiB of replies, answers and files, more than the 1 MiB this plugin may keep"),
+        "{why}"
+    );
+    assert_eq!(host.calls, 1);
 }
 
 /// A run started while the window asks a question (a recovery, a save)

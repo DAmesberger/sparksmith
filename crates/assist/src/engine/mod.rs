@@ -34,6 +34,6 @@ pub use host::{
     CHILD_IDS, CHILDREN_FOLDER, MAX_CHILDREN, Person, PluginOutcome, PluginRun, RECORD_FILE,
     RUN_FILE, resume_plugin, run_plugin,
 };
-pub use run::{Ended, MAX_BLOB_BYTES, MAX_STEPS, Open, Run, StepRow, Stepped, Stepper, replay};
+pub use run::{Ended, Open, Run, StepRow, Stepped, Stepper, replay};
 pub use store::{Blobs, LEDGER, Ledger};
 pub use view::{canonical, text, view};

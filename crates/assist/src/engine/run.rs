@@ -4,22 +4,12 @@
 //! way a run moves: an event in, the plugin's requests out, with the wire's
 //! rules held on both.
 use super::store::{Blobs, Ledger};
+use crate::settings::PluginLimits;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sparksmith_generator_abi::step::{Event, Outcome, Output, Request, Waits};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
-
-/// The most steps one run may take. The largest runs measured on
-/// 5 December 2026 took 99 (part design, the m2f run) and 41 (the KiCad
-/// import of the 60-part board); a part of ten times the pins stays well
-/// under. Past it the run ends failed, naming the limit.
-pub const MAX_STEPS: u64 = 10_000;
-/// The most bytes of content (replies, answers, files read, as JSON) one
-/// run may keep behind handles. The largest measured: 0.94 MB (part
-/// design, the m2f run) and 0.71 MB (the KiCad import of the 60-part
-/// board). Past it the run ends failed, naming the limit.
-pub const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What one step returned and took.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -106,6 +96,10 @@ pub struct Run {
     steps: u64,
     #[serde(skip)]
     rows: Vec<StepRow>,
+    /// The plugin's limits, the person's (Settings › Plugins): set when
+    /// the run starts or goes on, never kept with it.
+    #[serde(skip)]
+    limits: PluginLimits,
 }
 
 fn sha256(parts: &[&[u8]]) -> String {
@@ -213,6 +207,16 @@ impl Run {
         self.steps
     }
 
+    /// Hold the run to `limits` from its next step.
+    pub fn set_limits(&mut self, limits: PluginLimits) {
+        self.limits = limits;
+    }
+
+    /// The limits the run is held to.
+    pub fn limits(&self) -> PluginLimits {
+        self.limits
+    }
+
     /// Whether `event` is delivered now: the start of a run that has not
     /// started, an answer to a request that waits for that kind of answer,
     /// or one of the events every run gets.
@@ -257,16 +261,17 @@ impl Run {
             | Event::Answer { id, .. } => Some(*id),
             _ => None,
         };
-        if self.steps >= MAX_STEPS {
+        if self.steps >= self.limits.steps {
             return Err(format!(
-                "The run took {MAX_STEPS} steps, the most one run may take, so it was stopped."
+                "The run took {} steps, the most this plugin may take, so it was stopped. The limit is set in Settings › Plugins.",
+                self.limits.steps
             ));
         }
-        if self.blobs.bytes() > MAX_BLOB_BYTES {
+        if self.blobs.bytes() > self.limits.content_bytes() {
             return Err(format!(
-                "The run keeps {} MiB of replies, answers and files, more than the {} MiB one run may keep, so it was stopped.",
+                "The run keeps {} MiB of replies, answers and files, more than the {} MiB this plugin may keep, so it was stopped. The limit is set in Settings › Plugins.",
                 self.blobs.bytes().div_ceil(1024 * 1024),
-                MAX_BLOB_BYTES / (1024 * 1024)
+                self.limits.content_mib
             ));
         }
         if let Some(seen) = seen_as(&event)

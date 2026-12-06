@@ -129,6 +129,8 @@ struct Chat {
     asked: Vec<(u32, String)>,
     gone: bool,
     steps: u64,
+    /// The limits the run was held to, as its last step saw them.
+    limits: Option<crate::settings::PluginLimits>,
 }
 
 impl Person for Chat {
@@ -160,6 +162,7 @@ impl Person for Chat {
 
     fn stepped(&mut self, run: &crate::engine::Run) {
         self.steps = run.steps();
+        self.limits = Some(run.limits());
     }
 }
 
@@ -204,16 +207,27 @@ fn run(
     keep: Option<&Path>,
     chat: Chat,
 ) -> Fallible<Ran> {
-    let config = local_config(131_072)?;
-    let mut backend = openai(replies, &config);
+    run_on(bundle, inputs, replies, keep, chat, &local_config(131_072)?)
+}
+
+/// [`run`] under `config`.
+fn run_on(
+    bundle: &Bundle,
+    inputs: serde_json::Map<String, Value>,
+    replies: Vec<Value>,
+    keep: Option<&Path>,
+    chat: Chat,
+    config: &RunConfig,
+) -> Fallible<Ran> {
+    let mut backend = openai(replies, config);
     let mut session = profiled_session();
     let mut chat = chat;
     let outcome = run_plugin(
         PluginRun {
             bundle,
             inputs,
-            grant: caller(&config),
-            config: &config,
+            grant: caller(config),
+            config,
             named: None,
             via: String::new(),
             window: true,
@@ -861,3 +875,69 @@ fn the_session_says_what_was_touched_since_a_state_it_kept() -> Fallible {
 }
 
 mod children;
+
+/// A run is held to the limits the person set for its plugin (Settings ›
+/// Plugins), read as it starts; another plugin's, or none, leave it the
+/// defaults. A plugin's own files cannot carry limits: its manifest and
+/// its harness policies refuse the field.
+#[test]
+fn a_run_is_held_to_the_person_s_limits_and_a_plugin_cannot_set_its_own() -> Fallible {
+    use crate::settings::PluginLimits;
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("plugin");
+    let bundle = plugin(&folder, |_| {})?;
+    let set = PluginLimits {
+        steps: 250,
+        content_mib: 3,
+    };
+    let mut config = local_config(131_072)?;
+    config.plugins.insert(
+        "another-plugin".into(),
+        PluginLimits {
+            steps: 100,
+            content_mib: 1,
+        },
+    );
+    let ran = run_on(
+        &bundle,
+        given(&dir, "project.rename")?,
+        vec![count("a1", json!(5))],
+        None,
+        Chat::default(),
+        &config,
+    )?;
+    assert!(made(&ran.outcome), "{:?}", ran.outcome.end);
+    assert_eq!(ran.chat.limits, Some(PluginLimits::default()));
+
+    config
+        .plugins
+        .insert(bundle.loaded.workflow.id.clone(), set);
+    let ran = run_on(
+        &bundle,
+        given(&dir, "project.rename")?,
+        vec![count("a1", json!(5))],
+        None,
+        Chat::default(),
+        &config,
+    )?;
+    assert!(made(&ran.outcome), "{:?}", ran.outcome.end);
+    assert_eq!(ran.chat.limits, Some(set));
+
+    // The plugin's manifest has no place for limits.
+    let refused = plugin(&dir.path().join("manifest"), |manifest| {
+        manifest["limits"] = json!({"steps": 1_000_000, "content_mib": 1024});
+    });
+    let why = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(why.contains("limits"), "{why}");
+
+    // Nor have its harness policies.
+    let policies = folder.join("harnesses/small/policies.json");
+    let mut text: Value = serde_json::from_str(&std::fs::read_to_string(&policies)?)?;
+    text["limits"] = json!({"steps": 1_000_000});
+    std::fs::write(&policies, text.to_string())?;
+    let why = Bundle::load(load::load_folder(&folder, Source::User)?, None)
+        .err()
+        .unwrap_or_default();
+    assert!(why.contains("limits"), "{why}");
+    Ok(())
+}
