@@ -834,6 +834,7 @@ fn a_corpus_run_scores_each_decision_and_writes_the_harness_s_results() -> Falli
             cases: &folders,
             out: Some(&out),
             log: None,
+            answers: Default::default(),
         },
         &mut backend,
         &mut || Ok(profiled_session()),
