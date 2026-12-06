@@ -30,6 +30,16 @@ The PCB 3D look tests (`apps/sparksmith/src/viewport/pictures/look.rs`, test cod
 
 SVG artwork import (`crates/solidcraft-integration/src/svg.rs`) calls Solidcraft's public SVG reader, `solidcraft_engine::io::read_svg` (`crates/io/src/svg.rs` of the pinned fork revision above, unchanged from upstream `4f3ac07`; MIT OR Apache-2.0), for all path, shape, transform and unit handling. The element walk uses [quick-xml](https://github.com/tafia/quick-xml) 0.41 (MIT), the version that reader already depends on. The conversion to Sparksmith graphics and the test fixture `crates/solidcraft-integration/src/svg/mark.svg` are original.
 
+## Updater
+
+The update check and the in-place update (`crates/update`) adapt parts of Solidcraft's updater, `crates/ui-egui/src/update.rs`, `update/install.rs` and their tests, at Solidcraft revision `f504c82216` (upstream `tangency-labs/solidcraft`, MIT OR Apache-2.0; these adaptations use the MIT option, whose notice is in [licenses/solidcraft-MIT.txt](licenses/solidcraft-MIT.txt)). The adapted parts are:
+- the version comparison and the release parser (`release.rs`);
+- the check schedule with GitHub's rate limit, Skip and Remind me later (`memo.rs`);
+- the `SHA256SUMS.txt` parsing, the SHA-256 of a file and the minisign check with the release's tag in the trusted comment (`verify.rs`);
+- the swap with rollback (`install.rs`).
+
+Each file says so at its top. The channel rule, the installation shapes, the folder exchange, the installation into a prefix and the safe unpacking are original, and nothing of Solidcraft's interface code is used. Copyright (c) 2026 SolidCraft contributors.
+
 ## Polygon operations dependency
 
 Copper fills (`crates/editor-core/src/layout/fill/geom.rs`) compute their boolean operations and offsets with [iOverlay](https://github.com/iShape-Rust/iOverlay) `i_overlay` 9.1 (MIT OR Apache-2.0) and its `i_float`, `i_shape`, `i_tree` and `i_key_sort` crates (MIT), used as Cargo dependencies through their documented public API. Cargo retains upstream notices. The fill algorithm, thermal reliefs, island logic and test fixtures are original.

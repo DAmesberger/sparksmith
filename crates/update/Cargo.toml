@@ -1,0 +1,34 @@
+[package]
+name = "sparksmith-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sparksmith-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+# Versions as semver: the channel rule compares them (MIT OR Apache-2.0).
+semver = "1"
+# The release's signed checksum list: minisign signatures, verified only (MIT).
+minisign-verify = "0.3"
+# The Linux package: a tar archive (MIT OR Apache-2.0) in an xz stream, read
+# in pure Rust (MIT).
+tar = { version = "0.4", default-features = false }
+lzma-rs = "0.3"
+# The one HTTPS client of the update check, GitHub only (MIT OR Apache-2.0),
+# as the assistant's: rustls with the bundled roots.
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Swapping two folders in one step (renameat2 RENAME_EXCHANGE), safely
+# (MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception).
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,333 @@
+//! Unpacking a downloaded package, safely: only regular files and folders
+//! under one top folder of the expected name. Absolute paths, `..`, links,
+//! devices and anything past the bounds are refused, and a refusal leaves
+//! nothing behind.
+
+use std::io::{BufReader, Read, Write};
+use std::path::{Component, Path, PathBuf};
+
+/// No package holds more entries than this.
+pub const MAX_ENTRIES: usize = 20_000;
+/// Nor more bytes, unpacked (its tar stream included).
+pub const MAX_UNPACKED: u64 = 4 << 30;
+
+/// Unpack the tar.xz `archive` into `into` (created; it must not exist),
+/// which then holds exactly the folder `top`; its path. `cancelled` is asked
+/// between entries.
+pub fn unpack_tar_xz(
+    archive: &Path,
+    into: &Path,
+    top: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir(into).map_err(|e| format!("{}: {e}", into.display()))?;
+    let result = unpack_inner(archive, into, top, cancelled);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(into);
+    }
+    result
+}
+
+fn unpack_inner(
+    archive: &Path,
+    into: &Path,
+    top: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    // The xz stream is decompressed to a tar file beside it first (the
+    // decoder takes the stream whole), counted against the bound.
+    let tar_path = into.with_extension("tar");
+    let decompressed = decompress(archive, &tar_path);
+    let read = decompressed.and_then(|()| read_tar(&tar_path, into, top, cancelled));
+    let _ = std::fs::remove_file(&tar_path);
+    read?;
+    let folder = into.join(top);
+    if !folder.is_dir() {
+        return Err(format!("the package has no folder {top}"));
+    }
+    Ok(folder)
+}
+
+/// A writer that fails past [`MAX_UNPACKED`] bytes.
+struct Bounded<W: Write> {
+    inner: W,
+    written: u64,
+}
+
+impl<W: Write> Write for Bounded<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.written = self.written.saturating_add(buf.len() as u64);
+        if self.written > MAX_UNPACKED {
+            return Err(std::io::Error::other(
+                "the package unpacks to more than 4 GiB",
+            ));
+        }
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn decompress(archive: &Path, to: &Path) -> Result<(), String> {
+    let input = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let output = std::fs::File::create(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    let mut bounded = Bounded {
+        inner: std::io::BufWriter::new(output),
+        written: 0,
+    };
+    lzma_rs::xz_decompress(&mut BufReader::new(input), &mut bounded)
+        .map_err(|e| format!("the package isn't a readable tar.xz: {e}"))?;
+    bounded
+        .flush()
+        .map_err(|e| format!("{}: {e}", to.display()))
+}
+
+fn read_tar(
+    tar_path: &Path,
+    into: &Path,
+    top: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let file = std::fs::File::open(tar_path).map_err(|e| format!("{}: {e}", tar_path.display()))?;
+    let mut archive = tar::Archive::new(BufReader::new(file));
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("the package's tar: {e}"))?;
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in entries {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut entry = entry.map_err(|e| format!("the package's tar: {e}"))?;
+        count += 1;
+        if count > MAX_ENTRIES {
+            return Err(format!("the package has more than {MAX_ENTRIES} entries"));
+        }
+        let path = entry
+            .path()
+            .map_err(|e| format!("the package's tar: {e}"))?
+            .into_owned();
+        let relative = checked_path(&path, top)?;
+        let target = into.join(&relative);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(format!(
+                "the package holds {}, which is no file or folder",
+                path.display()
+            ));
+        }
+        let size = entry
+            .header()
+            .size()
+            .map_err(|e| format!("the package's tar: {e}"))?;
+        bytes = bytes.saturating_add(size);
+        if bytes > MAX_UNPACKED {
+            return Err("the package unpacks to more than 4 GiB".into());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let executable = entry.header().mode().is_ok_and(|m| m & 0o111 != 0);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        let copied = std::io::copy(&mut (&mut entry).take(size), &mut out)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        if copied != size {
+            return Err(format!("{} is cut short in the package", path.display()));
+        }
+        out.flush()
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        set_mode(&target, executable)?;
+    }
+    Ok(())
+}
+
+/// The entry's path relative to the folder it unpacks into, when it is
+/// `top` or inside it and has nothing but plain names (a leading `./` is
+/// allowed).
+fn checked_path(path: &Path, top: &str) -> Result<PathBuf, String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => parts.push(name.to_owned()),
+            Component::CurDir if parts.is_empty() => {}
+            _ => {
+                return Err(format!(
+                    "the package holds an unsafe path: {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    match parts.first() {
+        Some(first) if first == top => Ok(parts.iter().collect()),
+        _ => Err(format!(
+            "the package holds {} outside its folder {top}",
+            path.display()
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, executable: bool) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if executable { 0o755 } else { 0o644 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_: &Path, _: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A tar entry written by hand, so tests can make the unsafe ones the
+    /// builder itself refuses.
+    pub(crate) fn raw(out: &mut Vec<u8>, name: &str, kind: tar::EntryType, data: &[u8], mode: u32) {
+        let mut header = tar::Header::new_gnu();
+        let bytes = name.as_bytes();
+        let field = &mut header.as_old_mut().name;
+        let n = bytes.len().min(field.len());
+        field[..n].copy_from_slice(&bytes[..n]);
+        header.set_entry_type(kind);
+        header.set_size(data.len() as u64);
+        header.set_mode(mode);
+        header.set_cksum();
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(data);
+        let pad = (512 - data.len() % 512) % 512;
+        out.extend(std::iter::repeat_n(0u8, pad));
+    }
+
+    /// The tar stream `entries` (name, kind, data, mode), as a tar.xz file.
+    pub(crate) fn tar_xz(
+        path: &Path,
+        entries: &[(&str, tar::EntryType, &[u8], u32)],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut tar = Vec::new();
+        for (name, kind, data, mode) in entries {
+            raw(&mut tar, name, *kind, data, *mode);
+        }
+        tar.extend(std::iter::repeat_n(0u8, 1024));
+        let mut xz = Vec::new();
+        lzma_rs::xz_compress(&mut tar.as_slice(), &mut xz)?;
+        std::fs::write(path, xz)?;
+        Ok(())
+    }
+
+    const FILE: tar::EntryType = tar::EntryType::Regular;
+    const DIR: tar::EntryType = tar::EntryType::Directory;
+
+    #[test]
+    fn a_package_unpacks_its_folder_with_modes() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("p.tar.xz");
+        tar_xz(
+            &archive,
+            &[
+                ("top/", DIR, b"", 0o755),
+                ("top/bin/run", FILE, b"#!/bin/sh\n", 0o755),
+                ("./top/share/note.txt", FILE, b"note", 0o644),
+            ],
+        )?;
+        let into = dir.path().join("out");
+        let folder = unpack_tar_xz(&archive, &into, "top", &|| false)?;
+        assert_eq!(folder, into.join("top"));
+        assert_eq!(std::fs::read(folder.join("share/note.txt"))?, b"note");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(folder.join("bin/run"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+            let mode = std::fs::metadata(folder.join("share/note.txt"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o644);
+        }
+        assert!(
+            !into.with_extension("tar").exists(),
+            "the tar stream is removed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_entries_are_refused_and_leave_nothing() -> Result<(), Box<dyn std::error::Error>> {
+        let cases: &[(&str, tar::EntryType, &str)] = &[
+            ("top/../evil", FILE, "unsafe path"),
+            ("/etc/evil", FILE, "unsafe path"),
+            ("other/file", FILE, "outside its folder"),
+            ("top/link", tar::EntryType::Symlink, "no file or folder"),
+            ("top/hard", tar::EntryType::Link, "no file or folder"),
+            ("top/dev", tar::EntryType::Char, "no file or folder"),
+            ("top/fifo", tar::EntryType::Fifo, "no file or folder"),
+        ];
+        for (name, kind, why) in cases {
+            let dir = tempfile::tempdir()?;
+            let archive = dir.path().join("p.tar.xz");
+            tar_xz(
+                &archive,
+                &[("top/ok", FILE, b"ok", 0o644), (name, *kind, b"x", 0o644)],
+            )?;
+            let into = dir.path().join("out");
+            let result = unpack_tar_xz(&archive, &into, "top", &|| false);
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains(why)),
+                "{name}: {result:?}"
+            );
+            assert!(!into.exists(), "{name}: nothing is left");
+            assert!(!dir.path().join("evil").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_package_without_its_folder_or_not_an_archive_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("p.tar.xz");
+        tar_xz(&archive, &[("top/a", FILE, b"a", 0o644)])?;
+        let result = unpack_tar_xz(&archive, &dir.path().join("out"), "elsewhere", &|| false);
+        assert!(result.is_err_and(|e| e.contains("outside its folder")));
+        std::fs::write(&archive, b"not xz")?;
+        let result = unpack_tar_xz(&archive, &dir.path().join("out2"), "top", &|| false);
+        assert!(result.is_err_and(|e| e.contains("readable tar.xz")));
+        assert!(!dir.path().join("out2").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn too_many_entries_or_a_cancel_stop_the_unpacking() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("p.tar.xz");
+        let names: Vec<String> = (0..=MAX_ENTRIES).map(|i| format!("top/{i}")).collect();
+        let entries: Vec<(&str, tar::EntryType, &[u8], u32)> = names
+            .iter()
+            .map(|n| (n.as_str(), DIR, &b""[..], 0o755))
+            .collect();
+        tar_xz(&archive, &entries)?;
+        let result = unpack_tar_xz(&archive, &dir.path().join("out"), "top", &|| false);
+        assert!(result.is_err_and(|e| e.contains("more than")));
+        tar_xz(&archive, &[("top/a", FILE, b"a", 0o644)])?;
+        let result = unpack_tar_xz(&archive, &dir.path().join("out"), "top", &|| true);
+        assert_eq!(result, Err("cancelled".into()));
+        assert!(!dir.path().join("out").exists());
+        Ok(())
+    }
+}
