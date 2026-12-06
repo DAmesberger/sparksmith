@@ -250,6 +250,7 @@ fn mark(w: &mut Writer, pen: u32, symbol: &str, at: Point) -> Result<()> {
                 to: s,
                 center: at,
                 ccw: true,
+                full: true,
             }],
         )
     };

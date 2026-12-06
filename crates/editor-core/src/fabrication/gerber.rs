@@ -98,12 +98,14 @@ impl Aperture {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Seg {
     Line(Point),
-    /// A circular arc about `center`, counter-clockwise when `ccw`. An arc
-    /// ending where it starts is a full circle.
+    /// A circular arc about `center`, counter-clockwise when `ccw`. `full`
+    /// explicitly marks a 360° circle so a near-zero degenerate arc that
+    /// quantizes onto its start point is never mistaken for a full circle.
     Arc {
         to: Point,
         center: Point,
         ccw: bool,
+        full: bool,
     },
 }
 
@@ -116,10 +118,16 @@ impl Seg {
 }
 
 /// How far an arc about `center` turns from `from` to `to`, radians.
+/// Returns `0.0` when float noise on nearly-coincident endpoints would wrap
+/// a tiny negative angle around to `TAU`.
 fn sweep(from: Point, to: Point, center: Point, ccw: bool) -> f64 {
     let at = |p: Point| (p[1] - center[1]).atan2(p[0] - center[0]);
     let turn = at(to) - at(from);
-    (if ccw { turn } else { -turn }).rem_euclid(std::f64::consts::TAU)
+    let raw = if ccw { turn } else { -turn };
+    if raw.abs() < 1e-12 {
+        return 0.0;
+    }
+    raw.rem_euclid(std::f64::consts::TAU)
 }
 
 /// One Gerber file being written.
@@ -288,13 +296,16 @@ impl Writer {
         for seg in segs {
             let begun = std::mem::replace(&mut from, seg.to());
             match *seg {
-                // An arc shorter than the format's step would end where it
-                // starts, which the format reads as a full circle. It has
-                // no length to plot.
-                Seg::Arc { to, center, ccw }
-                    if begun != to
-                        && self.at == Some((units(to[0])?, units(to[1])?))
-                        && sweep(begun, to, center, ccw) < std::f64::consts::PI =>
+                // An arc that is not explicitly a full 360° circle and quantizes
+                // onto its start point would be read by Gerber as a full circle;
+                // skip it unless its actual sweep is at least a half-turn.
+                Seg::Arc {
+                    to,
+                    center,
+                    ccw,
+                    full: false,
+                } if self.at == Some((units(to[0])?, units(to[1])?))
+                    && sweep(begun, to, center, ccw) < std::f64::consts::PI =>
                 {
                     continue;
                 }
@@ -305,7 +316,9 @@ impl Writer {
                     let xy = if xy.is_empty() { self.here()? } else { xy };
                     let _ = writeln!(self.body, "{xy}D01*");
                 }
-                Seg::Arc { to, center, ccw } => {
+                Seg::Arc {
+                    to, center, ccw, ..
+                } => {
                     let Some((sx, sy)) = self.at else {
                         return Err(Error::Invalid(
                             "fabrication.arc: an arc needs a start point".into(),
@@ -477,6 +490,7 @@ mod tests {
                 to: [1.0, 2.0 + 2e-7],
                 center: [0.0, 2.0],
                 ccw: true,
+                full: false,
             }],
         )?;
         let text = String::from_utf8(w.finish()?).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -500,6 +514,7 @@ mod tests {
                     to: [2.0, 2.0],
                     center: [2.0, 1.0],
                     ccw: true,
+                    full: false,
                 },
                 Seg::Line([0.0, 0.0]),
             ],
@@ -508,6 +523,50 @@ mod tests {
         assert!(text.contains(
             "%TA.AperFunction,Conductor*%\nG36*\nX0Y0D02*\nG01*\nX2000000D01*\nG03*\nY2000000I0J1000000D01*\nG01*\nX0Y0D01*\nG37*\n%TD.AperFunction*%\n"
         ), "{text}");
+        Ok(())
+    }
+
+    /// Regression for H19: sub-1e-12 rad negative float noise on a tiny non-full
+    /// CCW arc must not wrap `sweep` to `TAU` and emit a full 360° circle, while
+    /// an explicit `full: true` circle always emits `G03*`.
+    #[test]
+    fn degenerate_arc_with_negative_float_noise_is_not_plotted_as_full_circle() -> Result<()> {
+        let mut w = Writer::new(&[]);
+        let d = w.aperture(Aperture::circle(0.15)?, None);
+        w.stroke(
+            d,
+            [1.0, 2.0],
+            &[Seg::Arc {
+                to: [1.0, 2.0 - 1e-13],
+                center: [0.0, 2.0],
+                ccw: true,
+                full: false,
+            }],
+        )?;
+        let text = String::from_utf8(w.finish()?).map_err(|e| Error::Invalid(e.to_string()))?;
+        assert!(
+            !text.contains("G03*"),
+            "degenerate arc with negative float noise must not plot a full circle: {text}"
+        );
+
+        let mut circle = Writer::new(&[]);
+        let d = circle.aperture(Aperture::circle(0.15)?, None);
+        circle.stroke(
+            d,
+            [1.0, 2.0],
+            &[Seg::Arc {
+                to: [1.0, 2.0],
+                center: [0.0, 2.0],
+                ccw: true,
+                full: true,
+            }],
+        )?;
+        let circle_text =
+            String::from_utf8(circle.finish()?).map_err(|e| Error::Invalid(e.to_string()))?;
+        assert!(
+            circle_text.contains("G03*"),
+            "explicit full circle must still emit G03*: {circle_text}"
+        );
         Ok(())
     }
 }

@@ -1056,3 +1056,88 @@ fn a_moved_via_takes_its_tracks_or_is_refused() -> Result<()> {
     );
     Ok(())
 }
+
+/// Regression for H20: `layout.route_layer_change` must go through
+/// `RouteEditSet.vias` so net-class `max_vias` and board outline bounds are
+/// enforced just like `layout.add_via`.
+#[test]
+fn route_layer_change_enforces_max_vias_and_board_bounds() -> Result<()> {
+    let mut engine = Engine::demo()?;
+    let net = engine.project().nets[0].id;
+    // Assign a net class with max_vias = 0 so any via on `net` is refused.
+    let mut spec = crate::rules::NetClassSpec {
+        name: "NoVias".into(),
+        ..Default::default()
+    };
+    spec.vias = Some(crate::rules::netclass::ClassVias {
+        spans: None,
+        max: Some(0),
+    });
+    let outcome = engine.apply(
+        engine.revision(),
+        Operation::Rules(crate::rules::RulesCommand::AddNetClass { class: spec }),
+    )?;
+    let Outcome::NetClassAdded { class } = outcome else {
+        return Err(Error::Invalid("expected NetClassAdded".into()));
+    };
+    engine.apply(
+        engine.revision(),
+        Operation::Rules(crate::rules::RulesCommand::AssignNets {
+            nets: vec![net],
+            class: Some(class),
+        }),
+    )?;
+    let refused = layout(
+        &mut engine,
+        LayoutCommand::RouteLayerChange {
+            request: LayerChangeRequest {
+                request: RouteRequest {
+                    net,
+                    start: [15.0, 15.0],
+                    end: [20.0, 15.0],
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                },
+                via: ViaRequest::fixture(net, [20.0, 15.0]),
+                to_layer: CopperLayer::Bottom,
+                end: [25.0, 15.0],
+            },
+        },
+    );
+    assert!(
+        refused.is_err(),
+        "route_layer_change must enforce max_vias = 0"
+    );
+
+    // Without max_vias, placing the via outside the board outline must still be refused.
+    engine.apply(
+        engine.revision(),
+        Operation::Rules(crate::rules::RulesCommand::AssignNets {
+            nets: vec![net],
+            class: None,
+        }),
+    )?;
+    let off_board = [engine.project().board_size[0] + 5.0, 15.0];
+    let refused = layout(
+        &mut engine,
+        LayoutCommand::RouteLayerChange {
+            request: LayerChangeRequest {
+                request: RouteRequest {
+                    net,
+                    start: [15.0, 15.0],
+                    end: off_board,
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                },
+                via: ViaRequest::fixture(net, off_board),
+                to_layer: CopperLayer::Bottom,
+                end: [25.0, 15.0],
+            },
+        },
+    );
+    assert!(
+        refused.is_err(),
+        "route_layer_change must refuse a via outside the board"
+    );
+    Ok(())
+}

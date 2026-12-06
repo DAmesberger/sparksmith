@@ -342,9 +342,30 @@ fn rounded_contains(parts: &[Shape], p: Point) -> bool {
             && distance(p, *center) <= *radius
         {
             let mid = polar(*center, *radius, start_deg + sweep_deg / 2.0);
-            let side = |q: Point| cross(sub(e, s), sub(q, s));
-            if side(p) * side(mid) > 0.0 {
+            let chord = sub(e, s);
+            let side = |q: Point| cross(chord, sub(q, s));
+            let sp = side(p);
+            let sm = side(mid);
+            let chord_len = length(chord);
+            if sp * sm > 0.0 {
                 inside = !inside;
+            } else if chord_len > 1e-12
+                && sp.abs() <= 1e-12 * chord_len
+                && dot(sub(p, s), chord) > 0.0
+                && dot(sub(p, e), chord) < 0.0
+            {
+                // `polygon_contains` treats non-horizontal edges as half-open
+                // on the `+x` side (and horizontal edges on `+y`). Match the
+                // same symbolic perturbation on the open chord so the interior
+                // seam cancels out for both convex and concave fillets.
+                let perturb = if (s[1] - e[1]).abs() > 1e-12 {
+                    s[1] - e[1] // cross(chord, [1, 0])
+                } else {
+                    e[0] - s[0] // cross(chord, [0, 1])
+                };
+                if perturb * sm > 0.0 {
+                    inside = !inside;
+                }
             }
         }
     }

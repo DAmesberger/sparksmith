@@ -854,26 +854,50 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
     let mut near = Vec::new();
     let mut flagged: BTreeSet<(layout::Whose, Layer)> = BTreeSet::new();
     let mut pairs = 0usize;
+    let pad_clearance = rules.silkscreen.pad_clearance.max(0.0);
     for graphic in graphics {
         let BoardDrawing::Silkscreen(side) = graphic.layer else {
             continue;
         };
+        let printed = match side {
+            Layer::Top => project.stackup.silkscreen_top,
+            Layer::Bottom => project.stackup.silkscreen_bottom,
+        };
+        if !printed {
+            continue;
+        }
         let whose = graphic.whose();
         if flagged.contains(&(whose, side)) {
             continue;
         }
-        let strokes: Vec<(Vec<Point>, f64)> = match &graphic.item {
-            PlacedItem::Shape { shape, width, .. } => vec![(shape.flatten(tol), *width)],
+        let strokes: Vec<(Vec<Point>, f64, bool, bool)> = match &graphic.item {
+            PlacedItem::Shape {
+                shape,
+                width,
+                filled,
+            } => {
+                let closed = matches!(
+                    shape,
+                    crate::geometry::Shape::Rect { .. }
+                        | crate::geometry::Shape::Circle { .. }
+                        | crate::geometry::Shape::Polygon { .. }
+                );
+                vec![(shape.flatten(tol), *width, closed, *filled)]
+            }
             PlacedItem::Text(text) => {
                 let s = layout::legend::text_strokes(text, &rules.silkscreen);
-                s.strokes.into_iter().map(|p| (p, s.width)).collect()
+                s.strokes
+                    .into_iter()
+                    .map(|p| (p, s.width, false, false))
+                    .collect()
             }
         };
-        'strokes: for (points, width) in strokes {
+        'strokes: for (points, width, closed, filled) in strokes {
             let Some(bounds) = Bounds::of(points.iter().copied()) else {
                 continue;
             };
-            let bounds = bounds.inflated(width / 2.0);
+            let reach = width / 2.0 + pad_clearance;
+            let bounds = bounds.inflated(reach);
             grid.near(&bounds, 0.0, &mut near);
             for (s, ring, b) in near.iter().filter_map(|k| openings.get(*k)) {
                 if *s != side || !b.intersects(&bounds) {
@@ -890,12 +914,25 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
                     ));
                     return;
                 }
-                let path: Vec<Point> = if points.len() == 1 {
+                let mut path: Vec<Point> = if points.len() == 1 {
                     vec![points[0], points[0]]
                 } else {
                     points.clone()
                 };
-                let hits = polyline_polygon_distance(&path, ring) < width / 2.0;
+                if closed && points.len() >= 3 {
+                    path.push(points[0]);
+                }
+                let inside_filled = filled
+                    && points.len() >= 3
+                    && ring
+                        .iter()
+                        .any(|q| crate::geometry::polygon_contains(&points, *q));
+                let threshold = if filled {
+                    reach.max(1e-9)
+                } else {
+                    reach - 1e-9
+                };
+                let hits = inside_filled || polyline_polygon_distance(&path, ring) < threshold;
                 if hits {
                     flagged.insert((whose, side));
                     break 'strokes;
@@ -937,5 +974,80 @@ fn silk_over_pads(project: &Project, items: &mut Vec<PreflightItem>) {
             Some("Move the legend clear of the pads; the fabricator clips ink in openings".into()),
             vec![object],
         ));
+    }
+}
+
+#[cfg(test)]
+mod h19_tests {
+    use super::*;
+    use crate::library::graphics::{DrawingLayer, Fill, FootprintGraphic, Item, ShapeNm, Side};
+    use crate::units::{Nm, PointNm};
+
+    #[test]
+    fn silk_over_pads_checks_filled_shapes_closing_edge_and_stackup_flags() -> Result<()> {
+        let engine = crate::Engine::demo()?;
+        let base = engine.project().clone();
+        // Find a top-side placed footprint and one of its pads in local coordinates.
+        let placement = base
+            .placements
+            .iter()
+            .find(|p| p.layer == Layer::Top)
+            .ok_or_else(|| Error::NotFound("top placement".into()))?;
+        let inst = base
+            .instance(placement.instance)
+            .ok_or_else(|| Error::NotFound("instance".into()))?;
+        let resolved = crate::instances::resolve(&base.library, inst)?;
+        let fp_ref = resolved
+            .physical
+            .ok_or_else(|| Error::NotFound("physical".into()))?
+            .footprint;
+        let pad_pos = fp_ref
+            .definition
+            .pads
+            .first()
+            .ok_or_else(|| Error::NotFound("pad".into()))?
+            .position
+            .to_mm_f64();
+
+        // 1. Filled silkscreen rectangle (width 0.0) covering the pad must be flagged.
+        let mut filled_proj = base.clone();
+        let fp = filled_proj
+            .library
+            .footprints
+            .iter_mut()
+            .find(|f| f.id == fp_ref.id && f.revision == fp_ref.revision)
+            .ok_or_else(|| Error::NotFound("footprint".into()))?;
+        fp.definition.graphics.clear();
+        fp.definition.graphics.push(FootprintGraphic {
+            id: crate::ids::GraphicId(9001),
+            layer: DrawingLayer::Silkscreen,
+            side: Side::Component,
+            item: Item::Shape {
+                shape: ShapeNm::rect(
+                    PointNm::from_mm_f64_rounded([pad_pos[0] - 0.1, pad_pos[1] - 0.1])?,
+                    PointNm::from_mm_f64_rounded([pad_pos[0] + 0.1, pad_pos[1] + 0.1])?,
+                ),
+                width_nm: Nm::ZERO,
+                fill: Fill::Solid,
+            },
+        });
+        let mut items = Vec::new();
+        silk_over_pads(&filled_proj, &mut items);
+        assert!(
+            items.iter().any(|i| i.code == "fabrication.silk_over_pad"),
+            "filled width-0 silkscreen over pad must be reported"
+        );
+
+        // 2. Disabling top silkscreen in stackup must suppress top-side findings.
+        filled_proj.stackup.silkscreen_top = false;
+        let mut no_silk_items = Vec::new();
+        silk_over_pads(&filled_proj, &mut no_silk_items);
+        assert!(
+            no_silk_items
+                .iter()
+                .all(|i| i.code != "fabrication.silk_over_pad"),
+            "disabled top silkscreen must not flag top-side silk_over_pad"
+        );
+        Ok(())
     }
 }

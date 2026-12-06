@@ -628,9 +628,22 @@ pub fn style(project: &Project, positive: Id, layer: CopperLayer) -> PairStyle {
 
 /// The fan-out width between two pads `ends` apart: the pair width, necked
 /// down (to no less than the class minimum) where the legs at the pads
-/// would come closer than the pair may.
+/// would come closer than the pair gap minimum or the net-class track clearance.
 pub fn fan_width(project: &Project, positive: Id, ends: [Point; 2], width: f64) -> f64 {
-    let gap_min = super::impedance::pair_gap_min(project);
+    let partner = project.rules.pair_of(positive).map(|p| {
+        if p.positive == positive {
+            p.negative
+        } else {
+            p.positive
+        }
+    });
+    let class_gap = super::limits::BoardRules::of(project).clearance(
+        CopperObject::Track,
+        Some(positive),
+        CopperObject::Track,
+        partner,
+    );
+    let gap_min = super::impedance::pair_gap_min(project).max(class_gap);
     let room = distance(ends[0], ends[1]) - gap_min;
     let min = project
         .rules
@@ -738,6 +751,11 @@ pub fn route(project: &Project, request: &PairRouteRequest) -> Result<RouteEditS
             s.gap = g;
         }
         s.fan_width = fan_width(project, pair.positive, request.start, s.width);
+        if let Some(end) = request.end {
+            s.fan_width = s
+                .fan_width
+                .min(fan_width(project, pair.positive, end, s.width));
+        }
         s
     };
     let (drill, diameter) = project

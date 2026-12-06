@@ -621,3 +621,45 @@ fn rounded_containment_matches_the_flattened_outline() {
     assert_eq!(concave.distance([4.3, 4.3], true), 0.0);
     assert!(concave.distance([6.0, 6.0], true) > 0.0);
 }
+
+/// Regression for H18: points lying directly on fillet chords (especially
+/// right-facing convex chords) must be classified consistently as inside
+/// (convex) or outside (concave).
+#[test]
+fn rounded_contains_classifies_points_on_fillet_chords_correctly() {
+    let rect = Shape::Rect {
+        a: [0.0, 0.0],
+        b: [10.0, 10.0],
+        radius: 2.0,
+    };
+    // Midpoints of all four corner fillet chords lie strictly inside the rounded rect.
+    for chord_mid in [
+        [9.0, 9.0], // top-right (right-facing chord)
+        [9.0, 1.0], // bottom-right (right-facing chord)
+        [1.0, 9.0], // top-left
+        [1.0, 1.0], // bottom-left
+    ] {
+        assert_eq!(
+            rect.distance(chord_mid, true),
+            0.0,
+            "convex fillet chord midpoint {chord_mid:?} must be inside"
+        );
+    }
+    // Concave notch: L-shape with a radius-2 fillet at the inner corner (4, 4).
+    // Its chord joins (6, 4) to (4, 6); the midpoint (5, 5) lies outside the L-shape.
+    let concave = Shape::Polygon {
+        points: vec![
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 4.0],
+            [4.0, 4.0],
+            [4.0, 10.0],
+            [0.0, 10.0],
+        ],
+        radii: vec![0.0, 0.0, 0.0, 2.0, 0.0, 0.0],
+    };
+    assert!(
+        concave.distance([5.0, 5.0], true) > 0.0,
+        "concave fillet chord midpoint must remain outside"
+    );
+}
