@@ -161,12 +161,36 @@ impl<'a> Stored<'a> {
                 if !derived.contains(&i.id) {
                     return true;
                 }
+                let crate::model::ComponentInstance {
+                    ties,
+                    id,
+                    designator,
+                    marking,
+                    text_placements,
+                    population,
+                    bom_excluded,
+                    placement_excluded,
+                    // Drawing-shared fields come from the sheet definition's local instance.
+                    component: _,
+                    properties: _,
+                    representation: _,
+                    physical: _,
+                    unused_units: _,
+                    no_connect: _,
+                    functions: _,
+                    part: _,
+                    pin_config: _,
+                    board_only: _,
+                } = i;
                 occurrence_parts.push(PhysicalPart {
-                    id: i.id,
-                    designator: i.designator.clone(),
-                    marking: i.marking.clone(),
-                    text_placements: i.text_placements.clone(),
-                    population: i.population,
+                    id: *id,
+                    designator: designator.clone(),
+                    ties: ties.clone(),
+                    marking: marking.clone(),
+                    text_placements: text_placements.clone(),
+                    population: *population,
+                    bom_excluded: *bom_excluded,
+                    placement_excluded: *placement_excluded,
                 });
                 false
             });
@@ -181,7 +205,7 @@ impl<'a> Stored<'a> {
 
     fn unpack(mut self) -> Result<EditorFile> {
         let project = &mut self.project;
-        let sources: std::collections::BTreeMap<_, _> = project
+        let mut sources: std::collections::BTreeMap<_, _> = project
             .sheets
             .uses
             .iter()
@@ -199,12 +223,12 @@ impl<'a> Stored<'a> {
         let mut sizes = std::collections::BTreeMap::new();
         for part in self.occurrence_parts {
             let local = sources
-                .get(&part.id)
+                .remove(&part.id)
                 .ok_or_else(|| Error::Invalid("Unknown occurrence part.".into()))?;
             let source = project
-                .drawing_instance(*local)
+                .drawing_instance(local)
                 .ok_or_else(|| Error::Invalid("Missing sheet definition component.".into()))?;
-            let size = match sizes.entry(*local) {
+            let size = match sizes.entry(local) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     *entry.insert(serde_json::to_vec(source)?.len())
                 }
@@ -217,9 +241,12 @@ impl<'a> Stored<'a> {
                     Error::Limit("The expanded sheet components exceed the document size.".into())
                 })?;
             let mut i = source.duplicate(part.id, part.designator);
+            i.ties = part.ties;
             i.marking = part.marking;
             i.text_placements = part.text_placements;
             i.population = part.population;
+            i.bom_excluded = part.bom_excluded;
+            i.placement_excluded = part.placement_excluded;
             project.instances.push(i);
         }
         Ok(EditorFile {
