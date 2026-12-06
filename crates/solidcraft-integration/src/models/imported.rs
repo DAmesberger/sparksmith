@@ -717,12 +717,10 @@ pub fn build_library_model(
 
 /// Model files read and hash-checked by earlier builds, kept by the model
 /// worker between board builds (as its marking decals are), so a rebuild
-/// after an edit neither re-hashes a packed model (up to 64 MiB) nor
-/// re-reads its STEP or glTF. An entry is keyed by the asset hash and
-/// format and remembers which bytes it was checked against (their address
-/// and length: the project's shared asset bytes stay put while unchanged);
-/// other bytes are checked again. Entries a build did not use are dropped
-/// by [`SourceCache::sweep`]. Clones share one cache.
+/// after an edit does not re-read its STEP or glTF. Every call verifies the
+/// incoming bytes against the model's declared size and SHA-256 hash outside
+/// the cache lock before reusing or parsing. Entries a build did not use are
+/// dropped by [`SourceCache::sweep`]. Clones share one cache.
 #[derive(Clone, Default)]
 pub struct SourceCache(Arc<Mutex<SourceEntries>>);
 
@@ -736,8 +734,6 @@ struct SourceEntries {
 
 struct CachedSource {
     source: Arc<Source>,
-    /// Address and length of the bytes the hash was checked against.
-    checked: (usize, usize),
     used: bool,
 }
 
@@ -750,37 +746,36 @@ fn format_key(format: ModelFormat) -> u8 {
 }
 
 impl SourceCache {
-    /// The checked source of `bytes` as `model` names it: from the cache,
-    /// or hashed against the model and read now (and kept).
+    /// The checked source of `bytes` as `model` names it: hashed against the
+    /// model, then returned from the cache or read now (and kept).
     fn source(&self, model: &ModelDefinition, bytes: &[u8]) -> Result<Arc<Source>> {
+        check_asset(model, bytes)?;
         let key = (model.asset.hash, format_key(model.format));
-        let at = (bytes.as_ptr() as usize, bytes.len());
-        let Ok(mut cache) = self.0.lock() else {
-            // A poisoned cache is bypassed, never trusted.
-            check_asset(model, bytes)?;
-            return read_source(bytes, model.format).map(Arc::new);
-        };
-        if let Some(entry) = cache.entries.get_mut(&key) {
-            if entry.checked != at {
-                check_asset(model, bytes)?;
-                entry.checked = at;
-            }
+        if let Ok(mut cache) = self.0.lock()
+            && let Some(entry) = cache.entries.get_mut(&key)
+        {
             entry.used = true;
             let source = Arc::clone(&entry.source);
             cache.hits += 1;
             return Ok(source);
         }
-        check_asset(model, bytes)?;
         let source = shared_source(model, bytes)?;
-        cache.reads += 1;
-        cache.entries.insert(
-            key,
-            CachedSource {
-                source: Arc::clone(&source),
-                checked: at,
-                used: true,
-            },
-        );
+        if let Ok(mut cache) = self.0.lock() {
+            if let Some(entry) = cache.entries.get_mut(&key) {
+                entry.used = true;
+                let source = Arc::clone(&entry.source);
+                cache.hits += 1;
+                return Ok(source);
+            }
+            cache.reads += 1;
+            cache.entries.insert(
+                key,
+                CachedSource {
+                    source: Arc::clone(&source),
+                    used: true,
+                },
+            );
+        }
         Ok(source)
     }
 
@@ -812,6 +807,11 @@ impl SourceCache {
     /// (reads served from the cache, reads that parsed a file) so far.
     pub fn counts(&self) -> (u64, u64) {
         self.0.lock().map_or((0, 0), |c| (c.hits, c.reads))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source_for_test(&self, model: &ModelDefinition, bytes: &[u8]) -> Result<()> {
+        self.source(model, bytes).map(|_| ())
     }
 }
 

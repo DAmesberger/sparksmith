@@ -11,7 +11,7 @@
 //! newline, one file per revision. An existing `rNNNN.json` is never
 //! overwritten. Meaning (records, hashes, bundles) stays in
 //! `sparksmith_core::library::bundle`; this module only moves bytes.
-use crate::persistence::{atomic_create, atomic_write};
+use crate::persistence::{atomic_create, atomic_write, atomic_write_with, sync_directory};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sparksmith_core::ids::{
@@ -22,7 +22,7 @@ use sparksmith_core::library::bundle::{
     RefSite, RevisionRecord, SourceRevision, asset_hash, content_hash, references, validate_bundle,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The manifest's file name.
@@ -228,12 +228,36 @@ fn conflict(message: String) -> Error {
     Error::Document(sparksmith_core::Error::Conflict(message))
 }
 
+/// Create `parent` and any missing ancestors, syncing each parent directory
+/// whose new subdirectory entry was created so crashes cannot orphan files.
+fn ensure_dir_synced(parent: &Path) -> Result<()> {
+    if parent.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = Some(parent);
+    while let Some(dir) = cursor {
+        if dir.as_os_str().is_empty() || dir.exists() {
+            break;
+        }
+        missing.push(dir.to_path_buf());
+        cursor = dir.parent();
+    }
+    std::fs::create_dir_all(parent)?;
+    for dir in missing.iter().rev() {
+        if let Some(above) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+            sync_directory(above)?;
+        }
+    }
+    Ok(())
+}
+
 /// Atomically create `path` with `bytes` (creating its directory), never
 /// replacing an existing file. `Ok(false)` when the file already exists
 /// (nothing is written).
 fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        ensure_dir_synced(parent)?;
     }
     match atomic_create(path, bytes) {
         Ok(()) => Ok(true),
@@ -245,9 +269,25 @@ fn create_new_atomic(path: &Path, bytes: &[u8]) -> Result<bool> {
 /// Atomically replace `path` (creating its directory).
 fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)?;
+        ensure_dir_synced(parent)?;
     }
     atomic_write(path, bytes)
+}
+
+/// Atomically replace `path` with up to `max` bytes (used for packed assets,
+/// which may reach `MAX_ASSET_BYTES` = 64 MiB, above `atomic_write`'s 16 MiB
+/// general file limit).
+fn replace_atomic_bounded(path: &Path, bytes: &[u8], max: usize) -> Result<()> {
+    if bytes.len() > max {
+        return Err(Error::TooLarge(format!(
+            "{} exceeds {max} bytes",
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_dir_synced(parent)?;
+    }
+    atomic_write_with(path, |file| Ok(file.write_all(bytes)?))
 }
 
 /// Whether anything (file, directory or link) exists at `path`, without
@@ -483,11 +523,10 @@ pub fn read_records(folder: &Folder) -> Result<Vec<StoredRecord>> {
         .collect()
 }
 
-/// The revisions one record names: exact revisions (`hard`, which must be
-/// present and come first) and lineages without a revision (`soft`, such
-/// as a symbol's owning component).
-fn dependencies(stored: &StoredRecord) -> Result<(Vec<SourceRevision>, Vec<SourceLineageId>)> {
-    let record = &stored.record;
+fn record_dependencies(
+    path: &str,
+    record: &RevisionRecord,
+) -> Result<(Vec<SourceRevision>, Vec<SourceLineageId>)> {
     if record.links.is_empty() {
         // Every reference goes through a link, so there are none.
         return Ok((Vec::new(), Vec::new()));
@@ -495,12 +534,10 @@ fn dependencies(stored: &StoredRecord) -> Result<(Vec<SourceRevision>, Vec<Sourc
     let links: BTreeMap<DefinitionId, SourceLineageId> =
         record.links.iter().map(|l| (l.local, l.lineage)).collect();
     let resolve = |id: DefinitionId| {
-        links.get(&id).copied().ok_or_else(|| {
-            malformed(
-                &stored.path,
-                format!("reference {id} is not in the record's links"),
-            )
-        })
+        links
+            .get(&id)
+            .copied()
+            .ok_or_else(|| malformed(path, format!("reference {id} is not in the record's links")))
     };
     let mut hard = Vec::new();
     let mut soft = Vec::new();
@@ -514,6 +551,67 @@ fn dependencies(stored: &StoredRecord) -> Result<(Vec<SourceRevision>, Vec<Sourc
         }
     }
     Ok((hard, soft))
+}
+
+/// The revisions one record names: exact revisions (`hard`, which must be
+/// present and come first) and lineages without a revision (`soft`, such
+/// as a symbol's owning component).
+fn dependencies(stored: &StoredRecord) -> Result<(Vec<SourceRevision>, Vec<SourceLineageId>)> {
+    record_dependencies(&stored.path, &stored.record)
+}
+
+/// Order `records` so every exact dependency in the set is written before
+/// the records that reference it (deterministic post-order by revision key).
+fn dependency_order(records: &[RevisionRecord]) -> Result<Vec<SourceRevision>> {
+    let mut by_rev: BTreeMap<SourceRevision, &RevisionRecord> = BTreeMap::new();
+    for record in records {
+        let key = SourceRevision {
+            lineage: record.lineage,
+            revision: record.revision,
+        };
+        by_rev.entry(key).or_insert(record);
+    }
+    let mut done = BTreeSet::new();
+    let mut order = Vec::with_capacity(by_rev.len());
+    for &start in by_rev.keys() {
+        if done.contains(&start) {
+            continue;
+        }
+        let mut on_path = BTreeSet::from([start]);
+        let start_path = record_path(start.lineage, start.revision);
+        let Some(&start_record) = by_rev.get(&start) else {
+            continue;
+        };
+        let (hard, _) = record_dependencies(&start_path, start_record)?;
+        let mut stack = vec![(start, hard, 0usize)];
+        while let Some((node, children, next)) = stack.last_mut() {
+            let Some(child) = children.get(*next).copied() else {
+                let node = *node;
+                stack.pop();
+                on_path.remove(&node);
+                done.insert(node);
+                order.push(node);
+                continue;
+            };
+            *next += 1;
+            let Some(&child_record) = by_rev.get(&child) else {
+                continue;
+            };
+            if done.contains(&child) {
+                continue;
+            }
+            if !on_path.insert(child) {
+                return Err(Error::Invalid(format!(
+                    "{} is part of a reference cycle",
+                    record_path(child.lineage, child.revision)
+                )));
+            }
+            let child_path = record_path(child.lineage, child.revision);
+            let (hard, _) = record_dependencies(&child_path, child_record)?;
+            stack.push((child, hard, 0));
+        }
+    }
+    Ok(order)
 }
 
 /// Records read so far by [`read_bundle`]: each file is read once, on
@@ -728,17 +826,21 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
         )));
     }
     // Plan: encode every record once, refusing a revision given twice with
-    // different content.
-    let mut planned: BTreeMap<String, (SourceLineageId, Revision, ContentHash, Vec<u8>)> =
-        BTreeMap::new();
+    // different content, and order writes dependencies-first so a crash
+    // midway never leaves a record referencing a missing dependency.
+    let mut planned: BTreeMap<SourceRevision, (String, ContentHash, Vec<u8>)> = BTreeMap::new();
     for record in &bundle.records {
         if record.revision.0 == 0 {
             return Err(Error::Invalid("revision numbers start at 1".into()));
         }
+        let key = SourceRevision {
+            lineage: record.lineage,
+            revision: record.revision,
+        };
         let path = record_path(record.lineage, record.revision);
         let hash = content_hash(record)?;
-        if let Some(previous) = planned.get(&path) {
-            if previous.2 != hash {
+        if let Some(previous) = planned.get(&key) {
+            if previous.1 != hash {
                 return Err(Error::Invalid(format!(
                     "the bundle carries {path} twice with different content"
                 )));
@@ -751,8 +853,9 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
                 "{path} exceeds {MAX_RECORD_BYTES} bytes"
             )));
         }
-        planned.insert(path, (record.lineage, record.revision, hash, bytes));
+        planned.insert(key, (path, hash, bytes));
     }
+    let write_order = dependency_order(&bundle.records)?;
     // Serialize the count and the writes on the stable folder manifest. Two
     // publishers adding different paths cannot both claim the final slot.
     let manifest = std::fs::File::open(folder.root.join(MANIFEST_FILE))?;
@@ -761,9 +864,12 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
     // Check: existing records must hash equal (rN is immutable).
     let mut report = WriteReport::default();
     let mut pending = Vec::new();
-    for (path, (lineage, revision, hash, bytes)) in &planned {
+    for key in write_order {
+        let Some((path, hash, bytes)) = planned.get(&key) else {
+            return Err(Error::Invalid("plan lost a record".into()));
+        };
         if present(&folder.root.join(path)) {
-            let existing = read_record_file(folder, *lineage, *revision).map_err(|e| {
+            let existing = read_record_file(folder, key.lineage, key.revision).map_err(|e| {
                 conflict(format!(
                     "{path} already exists and cannot be read ({e}); revisions are immutable"
                 ))
@@ -775,7 +881,7 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
             }
             report.unchanged.push(path.clone());
         } else {
-            pending.push((path, *hash, bytes));
+            pending.push((key, path, *hash, bytes));
         }
     }
     if pending.len() > MAX_FOLDER_RECORDS.saturating_sub(existing_count) {
@@ -823,28 +929,24 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
             asset_writes.push((asset, data_path, meta_path, meta, intact));
         }
     }
-    // Write: assets, then records.
+    // Write: assets, then records (dependencies before dependents).
     for (asset, data_path, meta_path, meta, intact) in asset_writes {
         if !intact {
             // Content-addressed: replacing missing or damaged bytes with the
             // bytes that hash to the name is always safe.
-            replace_atomic(&data_path, &asset.data[..])?;
+            replace_atomic_bounded(&data_path, &asset.data[..], MAX_ASSET_BYTES)?;
         }
         if !present(&meta_path) {
             create_new_atomic(&meta_path, &pretty(&meta)?)?;
         }
         report.assets.push(asset.hash);
     }
-    for (path, hash, bytes) in pending {
+    for (key, path, hash, bytes) in pending {
         if create_new_atomic(&folder.root.join(path), bytes)? {
             report.written.push(path.clone());
         } else {
             // Created by someone else since the check.
-            let (lineage, revision) = planned
-                .get(path)
-                .map(|p| (p.0, p.1))
-                .ok_or_else(|| Error::Invalid("plan lost a record".into()))?;
-            if read_record_file(folder, lineage, revision)?.content_hash != hash {
+            if read_record_file(folder, key.lineage, key.revision)?.content_hash != hash {
                 return Err(conflict(format!(
                     "{path} was created concurrently with other content"
                 )));
@@ -852,6 +954,7 @@ pub fn write_bundle(folder: &Folder, bundle: &Bundle) -> Result<WriteReport> {
             report.unchanged.push(path.clone());
         }
     }
+    report.written.sort();
     report.unchanged.sort();
     Ok(report)
 }

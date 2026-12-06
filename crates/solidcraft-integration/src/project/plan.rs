@@ -541,6 +541,7 @@ fn fill_key(fill: &Fill, z: (f64, f64)) -> u64 {
         .unwrap_or_default();
     regions.len().hash(&mut h);
     for region in regions {
+        region.holes.len().hash(&mut h);
         for points in std::iter::once(&region.outer).chain(&region.holes) {
             points.len().hash(&mut h);
             for p in points {
@@ -1491,4 +1492,74 @@ pub fn check(
         max_area_mm2: max_area,
         differences,
     })
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+    use sparksmith_core::library::Outline;
+    use sparksmith_core::model::fill::{
+        Fill, FillRegion, FillSettings, FilledCopper, FilledRegion,
+    };
+
+    #[test]
+    fn fill_key_distinguishes_hole_boundaries_across_regions() {
+        let loop_a = vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]];
+        let loop_b = vec![[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]];
+        let loop_c = vec![[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]];
+        let mut first = Fill {
+            id: 1,
+            name: "GND".into(),
+            net: None,
+            layer: CopperLayer::Top,
+            region: FillRegion::Drawn,
+            outline: Outline {
+                start: [0.0, 0.0],
+                segments: Vec::new(),
+            },
+            priority: 0,
+            settings: FillSettings::default(),
+            locked: false,
+            computed: Some(FilledCopper {
+                key: String::new(),
+                regions: vec![
+                    FilledRegion {
+                        outer: loop_a.clone(),
+                        holes: vec![loop_b.clone()],
+                    },
+                    FilledRegion {
+                        outer: loop_c.clone(),
+                        holes: Vec::new(),
+                    },
+                ],
+                removed_islands: 0,
+                removed_spokes: Vec::new(),
+            }),
+        };
+        let mut second = first.clone();
+        second.computed = Some(FilledCopper {
+            key: String::new(),
+            regions: vec![
+                FilledRegion {
+                    outer: loop_a,
+                    holes: Vec::new(),
+                },
+                FilledRegion {
+                    outer: loop_b,
+                    holes: vec![loop_c],
+                },
+            ],
+            removed_islands: 0,
+            removed_spokes: Vec::new(),
+        });
+        assert_ne!(
+            fill_key(&first, (0.0, 0.035)),
+            fill_key(&second, (0.0, 0.035))
+        );
+        first.computed = second.computed.clone();
+        assert_eq!(
+            fill_key(&first, (0.0, 0.035)),
+            fill_key(&second, (0.0, 0.035))
+        );
+    }
 }

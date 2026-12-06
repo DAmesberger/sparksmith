@@ -258,3 +258,57 @@ fn an_edit_evaluates_no_part_design_again() -> Result<()> {
     eprintln!("demo part move and track edit: live model in {took:?}");
     Ok(())
 }
+
+#[test]
+fn part_file_key_changes_when_bytes_change() -> Result<()> {
+    let project = demo()?;
+    let placement = project
+        .placements
+        .first()
+        .ok_or_else(|| Error::Verification("no placement".into()))?;
+    let instance = project
+        .instance(placement.instance)
+        .ok_or_else(|| Error::Verification("no instance".into()))?;
+    let package = &project
+        .library
+        .packages
+        .first()
+        .ok_or_else(|| Error::Verification("no package".into()))?
+        .definition;
+    let footprint = &project
+        .library
+        .footprints
+        .first()
+        .ok_or_else(|| Error::Verification("no footprint".into()))?
+        .definition;
+    let use_ = sparksmith_core::library::package_model::PartFileModel {
+        model: sparksmith_core::ids::ModelRef {
+            id: sparksmith_core::ids::DefinitionId(1),
+            revision: sparksmith_core::ids::Revision(1),
+        },
+        values: std::collections::BTreeMap::new(),
+        derived: sparksmith_core::library::package_model::PartDerived::default(),
+    };
+    let a = PlacedPart {
+        placement,
+        instance,
+        package,
+        footprint,
+        stem: "part_a".into(),
+        model: PartModel::PartFile(&use_, b"v1!!"),
+    };
+    let b = PlacedPart {
+        placement,
+        instance,
+        package,
+        footprint,
+        stem: "part_a".into(),
+        model: PartModel::PartFile(&use_, b"v2!!"),
+    };
+    assert_ne!(
+        super::key(&a),
+        super::key(&b),
+        "PartFile memo key must reflect packed file bytes"
+    );
+    Ok(())
+}

@@ -185,6 +185,7 @@ pub fn step(model: &ModelDefinition, bytes: &[u8]) -> Result<Arc<NamedDesign>> {
             model.format.label()
         )));
     }
+    imported::check_asset(model, bytes)?;
     let what = json!({ "step": model.asset.hash, "frame": model.frame });
     cached(&what, || {
         let source = checked_source(model, bytes)?;

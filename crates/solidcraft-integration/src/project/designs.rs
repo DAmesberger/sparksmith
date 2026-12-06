@@ -20,6 +20,7 @@ use crate::scene::{Geometry, Place};
 use crate::{Error, Result};
 use sparksmith_core::CopperLayer;
 use sparksmith_core::geometry::Transform3;
+use sparksmith_core::library::bundle::asset_hash;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -98,10 +99,21 @@ impl Design {
 /// library model, the model it names.
 fn key(part: &PlacedPart<'_>) -> u64 {
     match part.model {
-        PartModel::Library((model, use_, _)) => {
-            digest(&("library", &part.stem, part.package, model, use_))
-        }
-        PartModel::PartFile(use_, _) => digest(&("part file", &part.stem, part.package, use_)),
+        PartModel::Library((model, use_, bytes)) => digest(&(
+            "library",
+            &part.stem,
+            part.package,
+            model,
+            use_,
+            asset_hash(bytes),
+        )),
+        PartModel::PartFile(use_, bytes) => digest(&(
+            "part file",
+            &part.stem,
+            part.package,
+            use_,
+            asset_hash(bytes),
+        )),
         PartModel::Envelope => digest(&("envelope", &part.stem, part.package)),
     }
 }

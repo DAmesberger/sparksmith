@@ -206,3 +206,26 @@ fn a_step_design_names_bodies_by_their_keys() -> Fallible {
     assert_eq!(bodies, keys);
     Ok(())
 }
+
+#[test]
+fn step_rejects_tampered_bytes_even_when_cached() -> Fallible {
+    let bytes = fixture_step()?;
+    let seen = crate::models::inspect::inspect(&bytes, ModelFormat::Step)?;
+    let definition = model(ModelFormat::Step, &bytes, &seen);
+    let _warm = step(&definition, &bytes)?;
+    let mut tampered = bytes.clone();
+    if let Some(first) = tampered.first_mut() {
+        *first ^= 0xFF;
+    }
+    assert!(
+        step(&definition, &tampered).is_err(),
+        "cached STEP entry must not bypass byte hash verification"
+    );
+    let cache = crate::models::imported::SourceCache::default();
+    assert!(cache.source_for_test(&definition, &bytes).is_ok());
+    assert!(
+        cache.source_for_test(&definition, &tampered).is_err(),
+        "cached SourceCache entry must not bypass byte hash verification"
+    );
+    Ok(())
+}
