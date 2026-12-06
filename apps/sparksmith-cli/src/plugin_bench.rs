@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const USAGE: &str = "plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR]
-              [--write-results yes|no] [--answers truth|recommended] [model flags]
+              [--write-results yes|no] [--answers truth|recommended] [--record FILE] [model flags]
                                    run a plugin on every case of a corpus with a configured model,
                                    score each decision against the case's truth, and print the
                                    harness's results; --write-results yes writes them into the harness;
@@ -97,6 +97,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if out.try_exists()? {
         return Err(format!("{} exists; choose a new output folder", out.display()).into());
     }
+    let record = model.record.clone();
     let (config, connection) = model.configure()?;
     let loaded = installed_workflow(id)?;
     // The person's own harnesses for this plugin, when they have any.
@@ -113,7 +114,20 @@ pub fn run(args: &[String]) -> Result<()> {
     let folders = cases(&corpus)?;
     std::fs::create_dir_all(&out)?;
     let mut answers = FolderCache::new(&cache.unwrap_or_else(|| out.join("answers")))?;
-    let (mut backend, _) = connect(&config, &connection)?;
+    let (connected, _) = connect(&config, &connection)?;
+    // `--record FILE`: every model request and reply also written there,
+    // for reading what a model actually sent.
+    let mut backend: Box<dyn sparksmith_assist::model::ModelBackend> = match record {
+        Some(path) => {
+            if path.try_exists()? {
+                return Err(format!("{} exists; choose a new file", path.display()).into());
+            }
+            Box::new(sparksmith_assist::model::record::Recording::new(
+                connected, path,
+            ))
+        }
+        None => connected,
+    };
     let cancel = interrupt::stop_on_ctrl_c(interrupt::RUN)?;
     let mut fresh = || -> sparksmith_assist::Result<sparksmith_automation::Session> {
         let context =
