@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "power-inductor.wasm",
-    "sha256": "b63b6b6f81262509994b22fb63fda133fa294e3e270138563e154d11208d1623"
+    "sha256": "f38021385f4e9f2ae7201928c748c5c86c74dd5baffdd1c88921f6f4159b4cfb"
   },
   "name": "power-inductor",
   "parts": [

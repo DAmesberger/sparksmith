@@ -2,7 +2,7 @@
   "format": 1,
   "module": {
     "file": "gull-wing.wasm",
-    "sha256": "230deb1f5779ca59e3bdc491c292f50e75b2fb528d62fb305031512318c47fa0"
+    "sha256": "3db8a47e218f475e7b98742b12a5bc93ceed2f75f1f4b508c926ec4c731decee"
   },
   "name": "gull-wing",
   "parts": [
