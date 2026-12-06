@@ -801,6 +801,17 @@ impl FileUi {
             _ => false,
         }
     }
+    /// Cancel any unsaved-changes prompt opened for a run's `project.new`
+    /// (for example when the person presses Stop), so the stale dialog cannot
+    /// replace the document after the run stopped.
+    pub fn cancel_run_new(&mut self) {
+        if self.run_new == RunNew::Asking {
+            self.controller.prompt = None;
+            self.run_new = RunNew::None;
+        } else if matches!(self.run_new, RunNew::Ended(_)) {
+            self.run_new = RunNew::None;
+        }
+    }
     /// How the run's New ended, once: made, or the person kept the open
     /// project (they cancelled the question or the save it led to).
     pub fn take_run_new(&mut self) -> Option<Result<(), String>> {

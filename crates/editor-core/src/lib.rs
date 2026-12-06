@@ -1729,6 +1729,10 @@ impl Engine {
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
+    /// Number of undo steps currently recorded on the active document.
+    pub fn undo_len(&self) -> usize {
+        self.undo.len()
+    }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }

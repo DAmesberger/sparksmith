@@ -148,6 +148,7 @@ impl App {
                         .is_some_and(|job| job.run.as_deref() == Some(run.as_str()))
                     {
                         self.generators.stop_chat();
+                        self.files.cancel_run_new();
                         self.assistant.stop();
                     }
                 }
@@ -228,7 +229,9 @@ impl App {
                 )
             });
         match started {
-            Ok(job) => {
+            Ok(mut job) => {
+                job.started_opening = self.engine.opening();
+                job.started_undo_len = self.engine.undo_len();
                 self.assistant.run = Some(job);
                 self.assistant.conversation.state = State::Running;
             }
@@ -419,8 +422,10 @@ impl App {
     /// The plugin run of block `key` ended: the block folds to its summary
     /// with Undo run, and the model is told the summary and the result.
     fn finish_plugin(&mut self, key: u64, result: Result<PluginOutcome, String>) {
-        self.assistant.run = None;
+        let job = self.assistant.run.take();
         self.assistant.held = None;
+        self.assistant.new_held = None;
+        self.files.cancel_run_new();
         if self.assistant.blocks.larger.is_some_and(|(k, _)| k == key) {
             self.assistant.blocks.larger = None;
         }
@@ -455,8 +460,16 @@ impl App {
         if let Some(block) = self.assistant.blocks.get(key) {
             labels.extend(block.labels.iter().cloned());
         }
+        let base_undo_len = job.map_or(0, |j| {
+            if j.started_opening == self.engine.opening() {
+                j.started_undo_len
+            } else {
+                0
+            }
+        });
         let top = self.engine.undo_step().map(|s| s.line());
-        let changed = top.is_some_and(|top| labels.contains(&top));
+        let changed =
+            self.engine.undo_len() > base_undo_len && top.is_some_and(|top| labels.contains(&top));
         if changed {
             let after = self.engine.revision();
             for label in labels {
@@ -464,6 +477,7 @@ impl App {
                     run: plugin_run_id(key),
                     label,
                     after,
+                    base_undo_len,
                 });
             }
         }
@@ -537,6 +551,7 @@ impl App {
                         // told it was stopped (its answer's sender is gone).
                         self.preparing = None;
                         self.generators.stop_chat();
+                        self.files.cancel_run_new();
                         self.assistant.stop();
                     }
                 }
@@ -675,6 +690,8 @@ impl App {
         };
         self.preparing = None;
         self.assistant.held = None;
+        self.assistant.new_held = None;
+        self.files.cancel_run_new();
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -686,10 +703,16 @@ impl App {
             }
         };
         if let Some(run) = job.run {
+            let base_undo_len = if job.started_opening == self.engine.opening() {
+                job.started_undo_len
+            } else {
+                0
+            };
             self.assistant.runs.push(RunDone {
                 run,
                 label: outcome.label.clone(),
                 after: self.engine.revision(),
+                base_undo_len,
             });
         }
         self.assistant.conversation.state = match outcome.end {
@@ -714,6 +737,7 @@ impl App {
         let done: Vec<&RunDone> = self.assistant.runs.iter().filter(|d| d.run == id).collect();
         let labels: Vec<String> = done.iter().map(|d| d.label.clone()).collect();
         let standing = done.first().is_some_and(|d| self.engine.still_at(d.after));
+        let base_undo_len = done.first().map_or(0, |d| d.base_undo_len);
         if !standing {
             self.say(
                 Level::Warning,
@@ -722,6 +746,9 @@ impl App {
             return;
         }
         for _ in 0..labels.len() {
+            if self.engine.undo_len() <= base_undo_len {
+                break;
+            }
             match self.engine.undo_step().map(|s| s.line()) {
                 Some(top) if labels.contains(&top) => self.history(false),
                 _ => break,

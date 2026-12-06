@@ -162,6 +162,28 @@ fn starting_engine(
     })
 }
 
+/// Resolve `path` to an absolute path with `.` and `..` collapsed so
+/// `--allow-folder` and opened project paths match `gate::lexical`.
+fn normalize_absolute(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    let abs = std::path::absolute(path)?;
+    let mut out = std::path::PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    Ok(out)
+}
+
 /// A session, optionally starting from a project file.
 fn open(path: Option<&String>) -> Result<Session> {
     let context = context()?;
@@ -170,10 +192,11 @@ fn open(path: Option<&String>) -> Result<Session> {
         None => starting_engine(&context)?,
     });
     if let Some(path) = path {
+        let resolved = normalize_absolute(std::path::Path::new(path))?;
         let revision = session.engine().revision();
         execute(
             &mut session,
-            json!({"command": "project.open", "params": {"expected_revision": revision, "path": path}}),
+            json!({"command": "project.open", "params": {"expected_revision": revision, "path": resolved}}),
         )?;
     }
     Ok(session)
@@ -241,10 +264,10 @@ impl McpOptions {
         let mode = self.mode.unwrap_or_default();
         let mut folders = Vec::new();
         for folder in &self.folders {
-            folders.push(std::path::absolute(folder)?);
+            folders.push(normalize_absolute(std::path::Path::new(folder))?);
         }
         if let Some(project) = &self.project
-            && let Some(folder) = std::path::absolute(project)?.parent()
+            && let Some(folder) = normalize_absolute(std::path::Path::new(project))?.parent()
         {
             folders.push(folder.to_path_buf());
         }
@@ -683,6 +706,46 @@ mod mcp_option_tests {
         let replies = replies(
             &["--operator"],
             &[json!({"command": "library.source.add", "params": {"path": folder}})],
+        )?;
+        assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
+        Ok(())
+    }
+
+    #[test]
+    fn allow_folder_with_parent_dir_and_relative_save_path_pass_gate() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sub = dir.path().join("sub");
+        let boards = dir.path().join("boards");
+        std::fs::create_dir_all(&sub)?;
+        std::fs::create_dir_all(&boards)?;
+        let with_dotdot = format!("{}/../boards", sub.display());
+        let project_path = boards.join("demo.sparksmith");
+        let options = parse(&[
+            "--permission-mode",
+            "allow-all",
+            "--allow-folder",
+            &with_dotdot,
+        ])?;
+        let grant = options.policy()?;
+        assert!(
+            grant.folders.iter().all(|f| !f
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))),
+            "normalized grant folders must not retain `..`: {:?}",
+            grant.folders
+        );
+        let save_request = json!({
+            "command": "project.save",
+            "params": {"path": project_path.display().to_string()}
+        });
+        let replies = replies(
+            &[
+                "--permission-mode",
+                "allow-all",
+                "--allow-folder",
+                &with_dotdot,
+            ],
+            &[save_request],
         )?;
         assert_eq!(replies[0]["ok"], true, "{}", replies[0]);
         Ok(())

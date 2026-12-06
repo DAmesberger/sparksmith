@@ -55,7 +55,10 @@ pub(super) fn frame(
     fills: &mut FillWorker,
     engine: &mut Engine,
 ) -> Fallible<bool> {
-    fills.poll(engine)?;
+    let polled = fills.poll(engine);
+    if let Some(error) = polled.errors.into_iter().next() {
+        return Err(error.into());
+    }
     let key = ModelKey::Project(Arc::clone(engine.project_arc()));
     scene.request(key.clone(), None, || Ok(None));
     scene.receive();
@@ -213,7 +216,10 @@ fn esp32_track_width_edit_in_the_app() -> Fallible {
     let mut first_shown = None;
     let mut shown_refilled = None;
     for _ in 0..60_000 {
-        let polled = fills.poll(&mut engine)?;
+        let polled = fills.poll(&mut engine);
+        if let Some(error) = polled.errors.into_iter().next() {
+            return Err(error.into());
+        }
         if polled.stored > 0 && refilled.is_none() {
             refilled = Some(Instant::now());
         }

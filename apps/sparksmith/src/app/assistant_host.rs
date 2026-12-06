@@ -406,6 +406,7 @@ impl App {
             Action::Send => self.assistant_send(ctx),
             Action::Stop => {
                 self.generators.stop_chat();
+                self.files.cancel_run_new();
                 self.assistant.stop();
             }
             Action::Answer { id, allow } => self.assistant_answer(ctx, id, allow),

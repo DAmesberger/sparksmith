@@ -600,3 +600,71 @@ fn a_cancelled_request_is_dropped_and_the_next_one_is_answered() -> Fallible {
     assert_eq!(answered["result"]["revision"], 7);
     Ok(())
 }
+
+#[test]
+fn live_admit_and_run_rebase_stale_agent_edit_over_person_change() -> Fallible {
+    let mut session = Session::new(Engine::demo()?);
+    let mut shown = crate::view::Fake::idle();
+    let policy = policy();
+    let start = session.engine().revision();
+    // Agent executes one call so `session` records `seen`.
+    let first_params = json!({
+        "entry": "layout.add_via",
+        "params": add_via(&session, start)["params"],
+        "expected_revision": start,
+    });
+    let Verdict::Run(admitted) = admit(&session, &policy, &shown, CALL, &first_params) else {
+        return Err("first call was not admitted to run".into());
+    };
+    let first = run(&mut session, &admitted, &mut shown);
+    assert_eq!(first["ok"], true, "{first}");
+    let seen = session.engine().revision();
+    // Person edits directly on the engine (as the desktop UI does).
+    let net = session.engine().project().nets.first().map_or(0, |n| n.id);
+    let person_via: sparksmith_core::Operation = serde_json::from_value(json!({
+        "editor": "Layout",
+        "operation": {
+            "command": "layout.add_via",
+            "params": {
+                "via": {
+                    "net": net,
+                    "position": [8.0, 2.0],
+                    "drill": 0.3,
+                    "diameter": 0.6,
+                    "span": "through",
+                    "tented": true
+                }
+            }
+        }
+    }))?;
+    session.engine_mut().apply(seen, person_via)?;
+    let after_person = session.engine().revision();
+    assert!(after_person > seen);
+    // Agent sends a non-conflicting edit at `seen`; live::admit must allow
+    // it to run so Surface::call rebases it onto `after_person`.
+    let second_params = json!({
+        "entry": "layout.add_via",
+        "params": {
+            "via": {
+                "net": net,
+                "position": [12.0, 4.0],
+                "drill": 0.3,
+                "diameter": 0.6,
+                "span": "through",
+                "tented": true
+            }
+        },
+        "expected_revision": seen,
+    });
+    let Verdict::Run(admitted) = admit(&session, &policy, &shown, CALL, &second_params) else {
+        return Err("rebaseable stale edit was rejected by live::admit".into());
+    };
+    let rebased = run(&mut session, &admitted, &mut shown);
+    assert_eq!(rebased["ok"], true, "{rebased}");
+    assert_eq!(
+        rebased["result"]["rebased"],
+        json!({"from": seen, "onto": after_person}),
+        "{rebased}"
+    );
+    Ok(())
+}

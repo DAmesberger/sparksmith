@@ -204,3 +204,75 @@ fn undo_and_unseen_revisions_stay_strict() -> Fallible {
     assert_eq!(own.code, "stale_revision", "{own:?}");
     Ok(())
 }
+
+#[test]
+fn busy_dry_run_and_refused_calls_do_not_poison_rebase_state() -> Fallible {
+    let mut session = Session::new(Engine::demo()?);
+    let grant = Grant::new(Mode::AllowAll, []);
+    let agent = Principal::LocalAgent { grant: &grant };
+    let start = session.engine().revision();
+    let params = add_via(&session, 1.0);
+    run(&mut session, agent, call("layout.add_via", params, start)).map_err(failed)?;
+    let seen = session.engine().revision();
+    // Person edits directly in the window.
+    let params = add_via(&session, 3.0);
+    edit_directly(&mut session, "layout.add_via", params)?;
+    let after_person = session.engine().revision();
+    // 1) A dry run must not mark the new revision as seen.
+    let mut dry = call("layout.add_via", add_via(&session, 5.0), after_person);
+    dry.dry_run = true;
+    run(&mut session, agent, dry).map_err(failed)?;
+    // 2) A gate-refused call must not mark the new revision as seen.
+    let refused = run(
+        &mut session,
+        agent,
+        call(
+            "project.save",
+            json!({"path": "/tmp/not-allowed.sparksmith"}),
+            seen,
+        ),
+    );
+    assert!(refused.is_err());
+    // 3) A busy window refusal must not mark the new revision as seen.
+    let mut busy_window = crate::view::Fake::held(Some("dragging"));
+    let busy = session.call(
+        CallCx {
+            who: agent,
+            asker: &mut NoOne,
+            verbose: false,
+            window: Some(&mut busy_window),
+        },
+        call("layout.add_via", add_via(&session, 6.0), seen),
+    );
+    assert!(busy.is_err());
+    // Retrying the agent's edit prepared at `seen` must still rebase cleanly.
+    let via = add_via(&session, 6.0);
+    let rebased = run(&mut session, agent, call("layout.add_via", via, seen)).map_err(failed)?;
+    assert_eq!(
+        rebased["rebased"],
+        json!({"from": seen, "onto": after_person}),
+        "{rebased}"
+    );
+    Ok(())
+}
+
+#[test]
+fn relative_session_path_allows_project_save_without_path() -> Fallible {
+    let mut session = Session::new(Engine::demo()?);
+    session.path = Some(std::path::PathBuf::from("sub/../board.sparksmith"));
+    let cwd = std::env::current_dir()?;
+    let grant = Grant::new(Mode::AllowAll, [cwd]);
+    let agent = Principal::LocalAgent { grant: &grant };
+    let decision = session.gate(
+        &agent,
+        &Request::Save(crate::session::SaveParams {
+            path: None,
+            replace_write_protected: false,
+        }),
+    );
+    assert!(
+        matches!(decision, crate::gate::Decision::Run),
+        "project.save {{}} with a relative Session::path inside an allowed folder must run: {decision:?}"
+    );
+    Ok(())
+}

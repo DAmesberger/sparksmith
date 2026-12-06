@@ -147,6 +147,21 @@ impl Session {
         Some(out)
     }
 
+    /// Whether `request` at `expected` is eligible for rebasing onto the
+    /// current revision: someone else moved the document since the session
+    /// answered, `request` is an edit, and `expected` is a related seen state.
+    pub(crate) fn can_rebase(&self, request: &Request, expected: u64) -> bool {
+        let current = self.engine.revision();
+        !self.seen_now()
+            && expected < current
+            && !self.engine.still_at(expected)
+            && matches!(request, Request::Apply(_) | Request::ApplyAll(_))
+            && self
+                .seen
+                .at(expected)
+                .is_some_and(|then| related(then, self.engine.document()))
+    }
+
     /// `request` moved onto the current revision when it was prepared
     /// against an earlier one the session answered at and changes nothing
     /// that changed since, with the revision it came from; as it is when

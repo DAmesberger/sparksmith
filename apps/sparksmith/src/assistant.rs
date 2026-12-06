@@ -195,6 +195,9 @@ pub struct RunDone {
     pub run: String,
     pub label: String,
     pub after: u64,
+    /// Undo stack depth before this run began on the same document opening, so
+    /// Undo run never walks past this run into an earlier one with the same label.
+    pub base_undo_len: usize,
 }
 
 /// What the column shows that the window knows.
@@ -370,6 +373,9 @@ impl Assistant {
         {
             card.answer = Some(questions::Answered::Stopped);
         }
+        // Drop a held `project.new` request so `WindowDesk::ask` unblocks
+        // immediately instead of hanging on a cancelled run.
+        let _ = self.new_held.take();
     }
 
     /// Another project opened: its conversation starts empty, and a turn

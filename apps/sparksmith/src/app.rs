@@ -822,46 +822,45 @@ impl App {
             return;
         }
         let before = self.engine.revision();
-        match self.fills.poll(&mut self.engine) {
-            Ok(polled) => {
-                if polled.stored > 0 {
-                    let now = self.engine.revision();
-                    self.pcb.fills_stored(before, now);
-                    self.files.fills_stored(&self.engine, before);
-                    if let Some(turn) = self.assistant.turn.as_mut() {
-                        turn.fills_stored(before, now, self.engine.document());
-                    }
-                }
-                match polled.refilled {
-                    Some(copper) if copper.is_empty() => {
-                        self.say(Level::Info, "No fill to refill");
-                    }
-                    Some(copper) => {
-                        let count = copper.len();
-                        let revision = self.engine.revision();
-                        self.apply(
-                            ctx,
-                            Origin::Command,
-                            Some(Operation::Fill(FillCommand::StoreAll {
-                                fills: copper
-                                    .into_iter()
-                                    .map(|(fill, copper)| StoredFill { fill, copper })
-                                    .collect(),
-                            })),
-                        );
-                        if self.engine.revision() != revision {
-                            let text = if count == 1 {
-                                "Refilled 1 fill".to_owned()
-                            } else {
-                                format!("Refilled {count} fills")
-                            };
-                            self.say_with(Level::Info, text, vec![ToastAction::Undo]);
-                        }
-                    }
-                    None => {}
+        let polled = self.fills.poll(&mut self.engine);
+        if polled.stored > 0 {
+            let now = self.engine.revision();
+            self.pcb.fills_stored(before, now);
+            self.files.fills_stored(&self.engine, before);
+            if let Some(turn) = self.assistant.turn.as_mut() {
+                turn.fills_stored(before, now, self.engine.document());
+            }
+        }
+        match polled.refilled {
+            Some(copper) if copper.is_empty() => {
+                self.say(Level::Info, "No fill to refill");
+            }
+            Some(copper) => {
+                let count = copper.len();
+                let revision = self.engine.revision();
+                self.apply(
+                    ctx,
+                    Origin::Command,
+                    Some(Operation::Fill(FillCommand::StoreAll {
+                        fills: copper
+                            .into_iter()
+                            .map(|(fill, copper)| StoredFill { fill, copper })
+                            .collect(),
+                    })),
+                );
+                if self.engine.revision() != revision {
+                    let text = if count == 1 {
+                        "Refilled 1 fill".to_owned()
+                    } else {
+                        format!("Refilled {count} fills")
+                    };
+                    self.say_with(Level::Info, text, vec![ToastAction::Undo]);
                 }
             }
-            Err(text) => self.say(Level::Warning, text),
+            None => {}
+        }
+        for text in polled.errors {
+            self.say(Level::Warning, text);
         }
     }
 
