@@ -101,8 +101,32 @@ impl Edges {
     fn of(shapes: &Shapes, cell: f64) -> Self {
         let mut cells: BTreeMap<(i64, i64), Vec<(Point, Point)>> = BTreeMap::new();
         for (a, b) in edges(shapes) {
-            for key in Self::keys(cell, a, b, 0.0) {
-                cells.entry(key).or_default().push((a, b));
+            let (p0, p1) = if a[1] <= b[1] { (a, b) } else { (b, a) };
+            let y0 = (p0[1] / cell).floor() as i64;
+            let y1 = (p1[1] / cell).floor() as i64;
+            let x_min = a[0].min(b[0]);
+            let x_max = a[0].max(b[0]);
+            let dy = p1[1] - p0[1];
+            let dx = p1[0] - p0[0];
+            let x_pad = 1e-9 * cell.max(1.0);
+            for y in y0..=y1 {
+                let (seg_lo, seg_hi) = if dy <= 0.0 {
+                    (x_min, x_max)
+                } else {
+                    let row_lo = (y as f64 * cell).clamp(p0[1], p1[1]);
+                    let row_hi = ((y + 1) as f64 * cell).clamp(p0[1], p1[1]);
+                    let xa = p0[0] + ((row_lo - p0[1]) / dy) * dx;
+                    let xb = p0[0] + ((row_hi - p0[1]) / dy) * dx;
+                    (
+                        (xa.min(xb) - x_pad).clamp(x_min, x_max),
+                        (xa.max(xb) + x_pad).clamp(x_min, x_max),
+                    )
+                };
+                let c0 = (seg_lo / cell).floor() as i64;
+                let c1 = (seg_hi / cell).floor() as i64;
+                for x in c0..=c1 {
+                    cells.entry((x, y)).or_default().push((a, b));
+                }
             }
         }
         Self { cell, cells }
@@ -410,4 +434,23 @@ pub fn edge_gap(layer: &GerberFile, profile: &[crate::outline::Contour]) -> Fall
         }
     }
     Ok(Some(least))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// H13: `Edges::of` must traverse only cells crossed by a diagonal edge
+    /// (O(L/cell)), not its entire bounding box (O((L/cell)^2)).
+    #[test]
+    fn diagonal_edge_uses_linear_cells_in_edge_index() -> Fallible<()> {
+        let diag = crate::polygons::simple(&[vec![[0.0, 0.0], [200.0, 0.0], [200.0, 200.0]]])?;
+        let index = Edges::of(&diag, 0.5);
+        let total: usize = index.cells.values().map(Vec::len).sum();
+        assert!(
+            total < 5_000,
+            "diagonal edge must use O(L/cell) entries, got {total}"
+        );
+        Ok(())
+    }
 }

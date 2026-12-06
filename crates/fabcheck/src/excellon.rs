@@ -73,7 +73,17 @@ pub fn parse_reference(source: &str) -> Fallible<DrillFile> {
     read(source, true)
 }
 
+/// Maximum raw Excellon bytes accepted.
+const MAX_EXCELLON_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum drill hits accepted in one Excellon file.
+const MAX_HITS: usize = 500_000;
+/// Maximum comments accepted in one Excellon file.
+const MAX_COMMENTS: usize = 65_536;
+
 fn read(source: &str, reference: bool) -> Fallible<DrillFile> {
+    if source.len() > MAX_EXCELLON_BYTES {
+        return Err("excellon: input exceeds size limit".into());
+    }
     let mut file = DrillFile::default();
     let mut unit: Option<f64> = None;
     let mut header = false;
@@ -110,6 +120,9 @@ fn read(source: &str, reference: bool) -> Fallible<DrillFile> {
                     }
                 }
                 function = Some(values);
+            }
+            if file.comments.len() >= MAX_COMMENTS {
+                return Err("excellon: too many comments".into());
             }
             file.comments.push(comment.to_string());
             continue;
@@ -198,6 +211,9 @@ fn read(source: &str, reference: bool) -> Fallible<DrillFile> {
         if let Some((a, b)) = line.split_once("G85") {
             let from = point(a, at, s)?;
             let to = point(b, from, s)?;
+            if file.hits.len() >= MAX_HITS {
+                return Err("excellon: too many drill hits".into());
+            }
             file.hits.push(Hit::Slot {
                 tool: selected()?,
                 from,
@@ -207,6 +223,9 @@ fn read(source: &str, reference: bool) -> Fallible<DrillFile> {
             continue;
         }
         if line.starts_with('X') || line.starts_with('Y') {
+            if file.hits.len() >= MAX_HITS {
+                return Err("excellon: too many drill hits".into());
+            }
             let p = point(line, at, s)?;
             file.hits.push(Hit::Round {
                 tool: selected()?,
@@ -235,7 +254,11 @@ fn tool_definition(t: &str) -> Fallible<(u32, f64)> {
     let end = value
         .find(|ch: char| !(ch.is_ascii_digit() || ch == '.'))
         .unwrap_or(value.len());
-    Ok((number, value[..end].parse()?))
+    let diameter: f64 = value[..end].parse()?;
+    if !diameter.is_finite() || diameter < 0.0 {
+        return Err(format!("excellon: invalid diameter {diameter} for tool T{number}").into());
+    }
+    Ok((number, diameter))
 }
 
 /// `X…Y…` (either may be left out: modal), scaled by `s`.
@@ -259,11 +282,32 @@ fn point(text: &str, previous: Point, s: f64) -> Fallible<Point> {
 }
 
 fn coordinate(digits: &str, s: f64) -> Fallible<f64> {
-    if digits.contains('.') {
-        return Ok(digits.parse::<f64>()? * s);
+    let v = if digits.contains('.') {
+        digits.parse::<f64>()? * s
+    } else {
+        let n: i64 = digits.parse()?;
+        // Implied decimals: 3 in mm, 4 in inches.
+        let implied = if s == 1.0 { 1e3 } else { 1e4 };
+        n as f64 / implied * s
+    };
+    if !v.is_finite() {
+        return Err(format!("excellon: non-finite coordinate {digits:?}").into());
     }
-    let n: i64 = digits.parse()?;
-    // Implied decimals: 3 in mm, 4 in inches.
-    let implied = if s == 1.0 { 1e3 } else { 1e4 };
-    Ok(n as f64 / implied * s)
+    Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_coordinates_are_refused() {
+        let huge = format!(
+            "M48\nMETRIC\nT1C0.3\n%\nT1\nX{}0.0Y0.0\nM30\n",
+            "9".repeat(350)
+        );
+        assert!(parse(&huge).is_err());
+        let nan_tool = "M48\nMETRIC\nT1CNaN\n%\nT1\nX1.0Y1.0\nM30\n";
+        assert!(parse(nan_tool).is_err());
+    }
 }

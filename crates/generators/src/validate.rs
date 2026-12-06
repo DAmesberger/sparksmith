@@ -252,7 +252,12 @@ fn footprint(
             PadShape::RoundRect { size, radius_nm } => {
                 positive("pad size", size[0])?;
                 positive("pad size", size[1])?;
-                if *radius_nm < 0 || 2 * *radius_nm > size[0].min(size[1]) {
+                if *radius_nm < 0
+                    || *radius_nm > limits::COORDINATE_NM
+                    || radius_nm
+                        .checked_mul(2)
+                        .is_none_or(|d| d > size[0].min(size[1]))
+                {
                     return Err(invalid(format!(
                         "The generator's pad {} has a corner radius larger than half its side.",
                         pad.key
@@ -831,7 +836,7 @@ fn marking(marking: &v1::Marking, top: bool) -> Result<(), Failure> {
         key("marking surface", surface)?;
     }
     if let Some([seam, span]) = marking.wrap
-        && (!(1..=360_000).contains(&span) || seam.abs() > 360_000)
+        && (!(1..=360_000).contains(&span) || !(-360_000..=360_000).contains(&seam))
     {
         return Err(invalid(
             "The generator returned a marking wrap that starts beyond a turn or spans no angle or more than a turn.".into(),

@@ -655,3 +655,37 @@ fn edit(
         change(asset, values);
     }
 }
+
+/// C9: extreme `i64` values in `PadShape::RoundRect.radius_nm` (`2 * radius_nm`
+/// overflow) and `Marking.wrap[0]` (`i64::MIN.abs()` overflow) must be refused
+/// cleanly without panicking.
+#[test]
+fn overflowing_round_rect_radius_and_min_marking_wrap_are_refused() -> Result<(), String> {
+    let runtime = WasmiRuntime::new(Limits::DEFAULT);
+    let mut g = generation();
+    g.footprint.pads[0].shape = PadShape::RoundRect {
+        size: [1_000_000, 1_000_000],
+        radius_nm: i64::MAX / 2 + 1,
+    };
+    let failure = refused(&runtime, &returning(&g)?)?;
+    assert_eq!(code(&failure), "generator.invalid_output");
+
+    let mut g = generation();
+    g.marking = Some(v1::Marking {
+        lines: vec!["R1".into()],
+        ink: false,
+        metal: false,
+        pin1_dot: false,
+        text_height: None,
+        colour: None,
+        surface: None,
+        wrap: Some([i64::MIN, 180_000]),
+        polarity: None,
+        artwork: Vec::new(),
+        decals: Vec::new(),
+        codes: Default::default(),
+    });
+    let failure = refused(&runtime, &returning(&g)?)?;
+    assert_eq!(code(&failure), "generator.invalid_output");
+    Ok(())
+}

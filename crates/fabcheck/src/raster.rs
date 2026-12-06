@@ -558,9 +558,10 @@ fn primitive(prim: &Prim, at: Point) -> (bool, Shape) {
 }
 
 fn regular(c: Point, r: f64, n: usize, rotation: f64) -> Vec<Point> {
-    (0..n.max(3))
+    let sides = n.clamp(3, 1000);
+    (0..sides)
         .map(|k| {
-            let a = (rotation + 360.0 * k as f64 / n.max(3) as f64).to_radians();
+            let a = (rotation + 360.0 * k as f64 / sides as f64).to_radians();
             [c[0] + r * a.cos(), c[1] + r * a.sin()]
         })
         .collect()

@@ -9,6 +9,51 @@
 use crate::Fallible;
 use crate::Point;
 use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Maximum raw Gerber bytes accepted.
+const MAX_INPUT_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum graphics objects in one Gerber file.
+const MAX_OBJECTS: usize = 500_000;
+/// Maximum aperture macros in one Gerber file.
+const MAX_MACROS: usize = 4_096;
+/// Maximum evaluated primitives across one macro aperture.
+const MAX_PRIMITIVES: usize = 4_096;
+/// Maximum contours in one region.
+const MAX_CONTOURS: usize = 65_536;
+/// Maximum segments in one contour.
+const MAX_CONTOUR_SEGMENTS: usize = 65_536;
+/// Maximum comments in one Gerber file.
+const MAX_COMMENTS: usize = 65_536;
+/// Maximum nesting depth of parenthesized macro expressions.
+const MAX_EXPR_DEPTH: usize = 64;
+/// Maximum sides on a macro polygon primitive.
+const MAX_POLYGON_VERTICES: usize = 1_000;
+/// Maximum entries in one attribute dictionary.
+const MAX_ATTRS: usize = 256;
+
+fn check_finite(what: &str, v: f64) -> Fallible<f64> {
+    if !v.is_finite() {
+        return Err(format!("gerber: non-finite {what}").into());
+    }
+    Ok(v)
+}
+
+fn check_non_negative(what: &str, v: f64) -> Fallible<f64> {
+    if !v.is_finite() || v < 0.0 {
+        return Err(format!("gerber: invalid {what} {v}").into());
+    }
+    Ok(v)
+}
+
+fn check_vertices(what: &str, v: f64, max: usize) -> Fallible<usize> {
+    if !v.is_finite() || v < 3.0 || v > max as f64 || v.fract() != 0.0 {
+        return Err(
+            format!("gerber: {what} vertex count {v} must be an integer in 3..={max}").into(),
+        );
+    }
+    Ok(v as usize)
+}
 
 /// Attribute name to values (`.FileFunction` → `["Copper", "L1", "Top"]`).
 pub type Attrs = BTreeMap<String, Vec<String>>;
@@ -84,7 +129,7 @@ pub enum Template {
 pub struct Aperture {
     pub template: Template,
     /// The aperture attribute dictionary when it was defined.
-    pub attributes: Attrs,
+    pub attributes: Arc<Attrs>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -135,8 +180,8 @@ pub struct Object {
     pub dark: bool,
     /// The aperture's attributes (for a region, the aperture attribute
     /// dictionary in force).
-    pub aperture_attributes: Attrs,
-    pub object_attributes: Attrs,
+    pub aperture_attributes: Arc<Attrs>,
+    pub object_attributes: Arc<Attrs>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -187,13 +232,16 @@ struct State {
     at: Point,
     region: Option<Vec<Contour>>,
     contour: Option<Contour>,
-    aperture_dict: Attrs,
-    object_dict: Attrs,
+    aperture_dict: Arc<Attrs>,
+    object_dict: Arc<Attrs>,
     ended: bool,
 }
 
 /// Parse one Gerber file.
 pub fn parse(source: &str) -> Fallible<GerberFile> {
+    if source.len() > MAX_INPUT_BYTES {
+        return Err("gerber: input exceeds size limit".into());
+    }
     let text: String = source
         .chars()
         .filter(|c| *c != '\r' && *c != '\n')
@@ -209,8 +257,8 @@ pub fn parse(source: &str) -> Fallible<GerberFile> {
         at: [0.0, 0.0],
         region: None,
         contour: None,
-        aperture_dict: Attrs::new(),
-        object_dict: Attrs::new(),
+        aperture_dict: Arc::new(Attrs::new()),
+        object_dict: Arc::new(Attrs::new()),
         ended: false,
     };
     let mut rest = text.as_str();
@@ -291,11 +339,17 @@ impl State {
             return Err(format!("gerber: extended command {block:?} lacks its final *").into());
         }
         if let Some(name) = pieces.first().and_then(|p| p.strip_prefix("AM")) {
-            let body = pieces[1..]
+            if self.file.macros.len() >= MAX_MACROS {
+                return Err("gerber: too many aperture macros".into());
+            }
+            let body: Vec<String> = pieces[1..]
                 .iter()
                 .filter(|p| !p.is_empty())
                 .map(|p| p.to_string())
                 .collect();
+            if body.len() > MAX_PRIMITIVES {
+                return Err("gerber: macro exceeds primitive limit".into());
+            }
             self.file.macros.insert(name.to_string(), body);
             return Ok(());
         }
@@ -337,20 +391,33 @@ impl State {
             self.dark = false;
         } else if let Some(tf) = c.strip_prefix("TF") {
             let (name, values) = attribute(tf);
+            if !self.file.file_attributes.contains_key(&name)
+                && self.file.file_attributes.len() >= MAX_ATTRS
+            {
+                return Err("gerber: too many file attributes".into());
+            }
             self.file.file_attributes.insert(name, values);
         } else if let Some(ta) = c.strip_prefix("TA") {
             let (name, values) = attribute(ta);
-            self.aperture_dict.insert(name, values);
+            let dict = Arc::make_mut(&mut self.aperture_dict);
+            if !dict.contains_key(&name) && dict.len() >= MAX_ATTRS {
+                return Err("gerber: too many aperture attributes".into());
+            }
+            dict.insert(name, values);
         } else if let Some(to) = c.strip_prefix("TO") {
             let (name, values) = attribute(to);
-            self.object_dict.insert(name, values);
+            let dict = Arc::make_mut(&mut self.object_dict);
+            if !dict.contains_key(&name) && dict.len() >= MAX_ATTRS {
+                return Err("gerber: too many object attributes".into());
+            }
+            dict.insert(name, values);
         } else if let Some(td) = c.strip_prefix("TD") {
             if td.is_empty() {
-                self.aperture_dict.clear();
-                self.object_dict.clear();
+                self.aperture_dict = Arc::new(Attrs::new());
+                self.object_dict = Arc::new(Attrs::new());
             } else {
-                self.aperture_dict.remove(td);
-                self.object_dict.remove(td);
+                Arc::make_mut(&mut self.aperture_dict).remove(td);
+                Arc::make_mut(&mut self.object_dict).remove(td);
             }
         } else {
             return Err(format!("gerber: unsupported extended command {c:?}").into());
@@ -372,8 +439,11 @@ impl State {
         let values: Vec<f64> = match params {
             Some(p) => p
                 .split('X')
-                .map(|v| v.trim().parse::<f64>())
-                .collect::<Result<_, _>>()?,
+                .map(|v| {
+                    let parsed = v.trim().parse::<f64>()?;
+                    check_finite("aperture parameter", parsed)
+                })
+                .collect::<Fallible<Vec<_>>>()?,
             None => Vec::new(),
         };
         let s = self.scale()?;
@@ -383,27 +453,33 @@ impl State {
                 .copied()
                 .ok_or_else(|| format!("gerber: D{number} lacks a parameter").into())
         };
-        let hole = |i: usize| values.get(i).map(|v| v * s);
+        let dim = |what: &str, i: usize| -> Fallible<f64> { check_non_negative(what, get(i)? * s) };
+        let hole = |i: usize| -> Fallible<Option<f64>> {
+            values
+                .get(i)
+                .map(|v| check_non_negative("aperture hole", v * s))
+                .transpose()
+        };
         let template = match name {
             "C" => Template::Circle {
-                diameter: get(0)? * s,
-                hole: hole(1),
+                diameter: dim("circle diameter", 0)?,
+                hole: hole(1)?,
             },
             "R" => Template::Rect {
-                w: get(0)? * s,
-                h: get(1)? * s,
-                hole: hole(2),
+                w: dim("rectangle width", 0)?,
+                h: dim("rectangle height", 1)?,
+                hole: hole(2)?,
             },
             "O" => Template::Obround {
-                w: get(0)? * s,
-                h: get(1)? * s,
-                hole: hole(2),
+                w: dim("obround width", 0)?,
+                h: dim("obround height", 1)?,
+                hole: hole(2)?,
             },
             "P" => Template::Polygon {
-                diameter: get(0)? * s,
-                vertices: get(1)? as usize,
-                rotation: values.get(2).copied().unwrap_or(0.0),
-                hole: hole(3),
+                diameter: dim("polygon diameter", 0)?,
+                vertices: check_vertices("polygon aperture", get(1)?, 12)?,
+                rotation: check_finite("polygon rotation", values.get(2).copied().unwrap_or(0.0))?,
+                hole: hole(3)?,
             },
             other => {
                 let body = self
@@ -430,22 +506,33 @@ impl State {
         Ok(())
     }
 
-    fn word(&mut self, w: &str) -> Fallible<()> {
-        if w.is_empty() {
-            return Ok(());
-        }
-        if let Some(comment) = w.strip_prefix("G04") {
-            self.file.comments.push(comment.trim().to_string());
-            return Ok(());
-        }
-        for (code, mode) in [
-            ("G01", Mode::Linear),
-            ("G02", Mode::Clockwise),
-            ("G03", Mode::CounterClockwise),
-        ] {
-            if let Some(rest) = w.strip_prefix(code) {
-                self.mode = Some(mode);
-                return self.word(rest);
+    fn word(&mut self, mut w: &str) -> Fallible<()> {
+        loop {
+            if w.is_empty() {
+                return Ok(());
+            }
+            if let Some(comment) = w.strip_prefix("G04") {
+                if self.file.comments.len() >= MAX_COMMENTS {
+                    return Err("gerber: too many comments".into());
+                }
+                self.file.comments.push(comment.trim().to_string());
+                return Ok(());
+            }
+            let mut stripped = false;
+            for (code, mode) in [
+                ("G01", Mode::Linear),
+                ("G02", Mode::Clockwise),
+                ("G03", Mode::CounterClockwise),
+            ] {
+                if let Some(rest) = w.strip_prefix(code) {
+                    self.mode = Some(mode);
+                    w = rest;
+                    stripped = true;
+                    break;
+                }
+            }
+            if !stripped {
+                break;
             }
         }
         match w {
@@ -464,12 +551,15 @@ impl State {
                 self.close_contour()?;
                 let contours = self.region.take().ok_or("gerber: G37 without G36")?;
                 for contour in contours {
+                    if self.file.objects.len() >= MAX_OBJECTS {
+                        return Err("gerber: too many graphics objects".into());
+                    }
                     self.file.objects.push(Object {
                         kind: Kind::Region { contour },
                         aperture: None,
                         dark: self.dark,
-                        aperture_attributes: self.aperture_dict.clone(),
-                        object_attributes: self.object_dict.clone(),
+                        aperture_attributes: Arc::clone(&self.aperture_dict),
+                        object_attributes: Arc::clone(&self.object_dict),
                     });
                 }
                 return Ok(());
@@ -589,7 +679,7 @@ impl State {
                             clockwise,
                         },
                     };
-                    self.push(kind, aperture);
+                    self.push(kind, aperture)?;
                 }
             }
             3 => {
@@ -597,7 +687,7 @@ impl State {
                     return Err("gerber: D03 inside a region".into());
                 }
                 let aperture = self.aperture.ok_or("gerber: D03 without an aperture")?;
-                self.push(Kind::Flash { at: to }, aperture);
+                self.push(Kind::Flash { at: to }, aperture)?;
             }
             other => return Err(format!("gerber: D{other:02} is not an operation").into()),
         }
@@ -605,20 +695,24 @@ impl State {
         Ok(())
     }
 
-    fn push(&mut self, kind: Kind, aperture: u32) {
+    fn push(&mut self, kind: Kind, aperture: u32) -> Fallible<()> {
+        if self.file.objects.len() >= MAX_OBJECTS {
+            return Err("gerber: too many graphics objects".into());
+        }
         let aperture_attributes = self
             .file
             .apertures
             .get(&aperture)
-            .map(|a| a.attributes.clone())
-            .unwrap_or_default();
+            .map(|a| Arc::clone(&a.attributes))
+            .unwrap_or_else(|| Arc::new(Attrs::new()));
         self.file.objects.push(Object {
             kind,
             aperture: Some(aperture),
             dark: self.dark,
             aperture_attributes,
-            object_attributes: self.object_dict.clone(),
+            object_attributes: Arc::clone(&self.object_dict),
         });
+        Ok(())
     }
 
     /// End the contour being drawn in a region: it must be closed.
@@ -628,6 +722,9 @@ impl State {
         };
         if contour.segments.is_empty() {
             return Ok(());
+        }
+        if contour.segments.len() > MAX_CONTOUR_SEGMENTS {
+            return Err("gerber: contour exceeds segment limit".into());
         }
         let end = match contour.segments.last() {
             Some(Path::Line { to } | Path::Arc { to, .. }) => *to,
@@ -641,6 +738,9 @@ impl State {
             .into());
         }
         if let Some(region) = self.region.as_mut() {
+            if region.len() >= MAX_CONTOURS {
+                return Err("gerber: region exceeds contour limit".into());
+            }
             region.push(contour);
         }
         Ok(())
@@ -692,27 +792,31 @@ fn evaluate_macro(body: &[String], parameters: &[f64], s: f64) -> Fallible<Vec<P
         out.push(match code {
             1 => Prim::Circle {
                 on,
-                diameter: get(1)? * s,
+                diameter: check_non_negative("macro circle diameter", get(1)? * s)?,
                 center: [get(2)? * s, get(3)? * s],
                 rotation: v.get(4).copied().unwrap_or(0.0),
             },
             20 => Prim::VectorLine {
                 on,
-                width: get(1)? * s,
+                width: check_non_negative("macro line width", get(1)? * s)?,
                 start: [get(2)? * s, get(3)? * s],
                 end: [get(4)? * s, get(5)? * s],
                 rotation: get(6)?,
             },
             21 => Prim::CenterLine {
                 on,
-                width: get(1)? * s,
-                height: get(2)? * s,
+                width: check_non_negative("macro rect width", get(1)? * s)?,
+                height: check_non_negative("macro rect height", get(2)? * s)?,
                 center: [get(3)? * s, get(4)? * s],
                 rotation: get(5)?,
             },
             4 => {
-                let n = get(1)? as usize;
-                if n >= v.len() {
+                let raw_n = get(1)?;
+                if !raw_n.is_finite() || raw_n < 3.0 || raw_n.fract() != 0.0 {
+                    return Err("gerber: invalid outline vertex count".into());
+                }
+                let n = raw_n as usize;
+                if n >= v.len() || n > MAX_CONTOUR_SEGMENTS {
                     return Err("gerber: an outline primitive lacks points".into());
                 }
                 let points = (0..=n)
@@ -730,13 +834,16 @@ fn evaluate_macro(body: &[String], parameters: &[f64], s: f64) -> Fallible<Vec<P
             }
             5 => Prim::Polygon {
                 on,
-                vertices: get(1)? as usize,
+                vertices: check_vertices("macro polygon", get(1)?, MAX_POLYGON_VERTICES)?,
                 center: [get(2)? * s, get(3)? * s],
-                diameter: get(4)? * s,
+                diameter: check_non_negative("macro polygon diameter", get(4)? * s)?,
                 rotation: get(5)?,
             },
             other => return Err(format!("gerber: macro primitive {other} is not supported").into()),
         });
+        if out.len() > MAX_PRIMITIVES {
+            return Err("gerber: macro exceeds primitive limit".into());
+        }
     }
     Ok(out)
 }
@@ -753,70 +860,88 @@ impl<'a> Expr<'a> {
             chars: text.trim().chars().peekable(),
             vars,
         };
-        let v = e.sum()?;
+        let v = e.sum(0)?;
         if e.chars.next().is_some() {
             return Err(format!("gerber: trailing text in expression {text:?}").into());
         }
-        Ok(v)
+        check_finite("macro expression", v)
     }
     fn skip(&mut self) {
         while self.chars.peek().is_some_and(|c| c.is_whitespace()) {
             self.chars.next();
         }
     }
-    fn sum(&mut self) -> Fallible<f64> {
-        let mut v = self.product()?;
+    fn sum(&mut self, depth: usize) -> Fallible<f64> {
+        let mut v = self.product(depth)?;
         loop {
             self.skip();
             match self.chars.peek() {
                 Some('+') => {
                     self.chars.next();
-                    v += self.product()?;
+                    v += self.product(depth)?;
                 }
                 Some('-') => {
                     self.chars.next();
-                    v -= self.product()?;
+                    v -= self.product(depth)?;
                 }
-                _ => return Ok(v),
+                _ => return check_finite("macro sum", v),
             }
         }
     }
-    fn product(&mut self) -> Fallible<f64> {
-        let mut v = self.factor()?;
+    fn product(&mut self, depth: usize) -> Fallible<f64> {
+        let mut v = self.factor(depth)?;
         loop {
             self.skip();
             match self.chars.peek() {
                 Some('x' | 'X') => {
                     self.chars.next();
-                    v *= self.factor()?;
+                    v *= self.factor(depth)?;
                 }
                 Some('/') => {
                     self.chars.next();
-                    v /= self.factor()?;
+                    let rhs = self.factor(depth)?;
+                    if rhs == 0.0 {
+                        return Err("gerber: division by zero in macro expression".into());
+                    }
+                    v /= rhs;
                 }
-                _ => return Ok(v),
+                _ => return check_finite("macro product", v),
             }
         }
     }
-    fn factor(&mut self) -> Fallible<f64> {
-        self.skip();
-        match self.chars.peek().copied() {
-            Some('-') => {
-                self.chars.next();
-                Ok(-self.factor()?)
+    fn factor(&mut self, depth: usize) -> Fallible<f64> {
+        let mut negate = false;
+        let mut signs = 0usize;
+        loop {
+            self.skip();
+            match self.chars.peek().copied() {
+                Some('-') => {
+                    self.chars.next();
+                    negate = !negate;
+                    signs += 1;
+                }
+                Some('+') => {
+                    self.chars.next();
+                    signs += 1;
+                }
+                _ => break,
             }
-            Some('+') => {
-                self.chars.next();
-                self.factor()
+            if signs > MAX_EXPR_DEPTH {
+                return Err("gerber: macro expression nesting exceeds limit".into());
             }
+        }
+        let value = match self.chars.peek().copied() {
             Some('(') => {
+                if depth >= MAX_EXPR_DEPTH {
+                    return Err("gerber: macro expression nesting exceeds limit".into());
+                }
                 self.chars.next();
-                let v = self.sum()?;
+                let v = self.sum(depth + 1)?;
                 self.skip();
                 if self.chars.next() != Some(')') {
                     return Err("gerber: unbalanced parenthesis".into());
                 }
-                Ok(v)
+                v
             }
             Some('$') => {
                 self.chars.next();
@@ -829,7 +954,7 @@ impl<'a> Expr<'a> {
                 self.vars
                     .get(&k)
                     .copied()
-                    .ok_or_else(|| format!("gerber: macro variable ${k} is undefined").into())
+                    .ok_or_else(|| format!("gerber: macro variable ${k} is undefined"))?
             }
             Some(c) if c.is_ascii_digit() || c == '.' => {
                 let mut n = String::new();
@@ -842,9 +967,56 @@ impl<'a> Expr<'a> {
                     n.push(c);
                     self.chars.next();
                 }
-                Ok(n.parse()?)
+                check_finite("macro literal", n.parse()?)?
             }
-            other => Err(format!("gerber: unexpected {other:?} in an expression").into()),
-        }
+            other => return Err(format!("gerber: unexpected {other:?} in an expression").into()),
+        };
+        Ok(if negate { -value } else { value })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_negative_and_huge_polygon_apertures_are_refused() {
+        let head = "%FSLAX46Y46*%\n%MOMM*%\n";
+        // Negative aperture diameter.
+        assert!(parse(&format!("{head}%ADD10C,-1.0*%\nM02*\n")).is_err());
+        // NaN / Inf aperture parameter.
+        assert!(parse(&format!("{head}%ADD10C,NaN*%\nM02*\n")).is_err());
+        assert!(parse(&format!("{head}%ADD10C,inf*%\nM02*\n")).is_err());
+        // Huge polygon vertex count (C13).
+        assert!(parse(&format!("{head}%ADD10P,1.0X1000000000*%\nM02*\n")).is_err());
+        // Macro polygon primitive with huge vertex count (C13).
+        assert!(
+            parse(&format!(
+                "{head}%AMP*5,1,1000000000,0,0,1.0,0*%\n%ADD10P*%\nM02*\n"
+            ))
+            .is_err()
+        );
+        // Division by zero in macro expression.
+        assert!(parse(&format!("{head}%AMD*1,1,1/0,0,0*%\n%ADD10D*%\nM02*\n")).is_err());
+    }
+
+    #[test]
+    fn deep_g01_and_expression_nesting_do_not_overflow_stack() {
+        let head = "%FSLAX46Y46*%\n%MOMM*%\n";
+        // C11: deep G01 prefix chain must be iterative, not recursive.
+        let g01s = format!("{head}{}*\nM02*\n", "G01".repeat(50_000));
+        assert!(parse(&g01s).is_ok());
+        // C11: deeply nested expression parentheses and unary signs must return Err.
+        let parens = format!(
+            "{head}%AME*1,1,{}1{},0,0*%\n%ADD10E*%\nM02*\n",
+            "(".repeat(2_000),
+            ")".repeat(2_000)
+        );
+        assert!(parse(&parens).is_err());
+        let unary = format!(
+            "{head}%AMU*1,1,{}1,0,0*%\n%ADD10U*%\nM02*\n",
+            "-".repeat(5_000)
+        );
+        assert!(parse(&unary).is_err());
     }
 }
