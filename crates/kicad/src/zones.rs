@@ -31,21 +31,17 @@ fn mm(nm: crate::board::Nm) -> f64 {
 /// The copper layers a zone's layer names cover (`F&B.Cu` and `*.Cu`
 /// included), in board order.
 fn layers(board: &Board, zone: &KZone) -> Vec<CopperLayer> {
-    let last = board.copper.len().saturating_sub(1);
     board
         .copper
         .iter()
-        .enumerate()
-        .filter(|(k, name)| {
-            zone.layers
-                .iter()
-                .any(|l| l == *name || l == "*.Cu" || (l == "F&B.Cu" && (*k == 0 || *k == last)))
+        .filter(|name| {
+            zone.layers.iter().any(|l| {
+                l == *name
+                    || l == "*.Cu"
+                    || (l == "F&B.Cu" && (name.as_str() == "F.Cu" || name.as_str() == "B.Cu"))
+            })
         })
-        .filter_map(|(k, _)| match k {
-            0 => Some(CopperLayer::Top),
-            k if k == last => Some(CopperLayer::Bottom),
-            k => u8::try_from(k).ok().map(CopperLayer::Inner),
-        })
+        .filter_map(|name| crate::routing::copper_layer(board, name))
         .collect()
 }
 
@@ -236,4 +232,38 @@ pub(crate) fn fills(
     )?;
     report.counts.fills = session.engine.project().fills.len();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_sided_back_copper_zone_lands_on_bottom() {
+        let board = Board {
+            copper: vec!["B.Cu".to_owned()],
+            ..Board::default()
+        };
+        let zone = |layer: &str| KZone {
+            net: 1,
+            layers: vec![layer.to_owned()],
+            priority: 0,
+            connect: crate::items::ZoneConnect::Thermal,
+            clearance: None,
+            min_thickness: None,
+            thermal_gap: None,
+            thermal_bridge: None,
+            island_mode: None,
+            island_area_min: None,
+            hatched: false,
+            smoothing: false,
+            keepout: None,
+            outlines: Vec::new(),
+            filled: 0,
+            arcs: 0,
+        };
+        assert_eq!(layers(&board, &zone("B.Cu")), vec![CopperLayer::Bottom]);
+        assert_eq!(layers(&board, &zone("F&B.Cu")), vec![CopperLayer::Bottom]);
+        assert!(layers(&board, &zone("F.Cu")).is_empty());
+    }
 }

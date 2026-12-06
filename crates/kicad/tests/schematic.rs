@@ -929,3 +929,246 @@ fn kicad_9_files_are_read_and_a_schematic_outside_the_range_names_its_version() 
     }
     Ok(())
 }
+
+/// Regression for C6: a `board_only` footprint preceding schematic parts must
+/// not shift the `first_units` / `later_units` indices of subsequent
+/// footprints, losing their orientations or multi-unit placements.
+#[test]
+fn board_only_footprint_does_not_shift_later_unit_orientations_or_multi_units() -> Fallible<()> {
+    let pad = |number: &'static str, x: f64, net: (u32, &str)| {
+        Pad::smd(number, "rect", [x, 0.0, 0.0], [0.8, 0.6])
+            .with(&format!("(net {} \"{}\")", net.0, net.1))
+    };
+    let mut mount = Footprint::new(
+        "MH1",
+        [5.0, 5.0, 0.0],
+        false,
+        vec![Pad::npth([0.0, 0.0, 0.0], 2.0)],
+    );
+    mount.extra = " (attr board_only exclude_from_bom)".into();
+    let r1 = Footprint::new(
+        "R1",
+        [15.0, 10.0, 0.0],
+        false,
+        vec![pad("1", -1.0, (1, "A")), pad("2", 1.0, (2, "B"))],
+    );
+    let u1 = Footprint::new(
+        "U1",
+        [25.0, 10.0, 0.0],
+        false,
+        vec![
+            pad("1", -2.0, (1, "A")),
+            pad("2", -0.5, (2, "B")),
+            pad("3", 0.5, (3, "C")),
+            pad("4", 2.0, (4, "D")),
+        ],
+    );
+    let board = Board {
+        copper: 2,
+        origin: None,
+        setup: "(pad_to_mask_clearance 0)".into(),
+        footprints: vec![mount, r1, u1],
+        items: "  (net 1 \"A\") (net 2 \"B\") (net 3 \"C\") (net 4 \"D\")
+  (gr_rect (start 0 0) (end 35 20) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))\n"
+            .into(),
+    };
+    let sch = r#"(kicad_sch (version 20231120) (generator "sparksmith_test")
+  (uuid "00000000-0000-4000-8000-000000000010")
+  (paper "A4")
+  (lib_symbols
+    (symbol "Synthetic:R" (in_bom yes) (on_board yes)
+      (symbol "R_0_1" (rectangle (start -1 2.54) (end 1 -2.54)))
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))))
+    (symbol "Synthetic:Dual" (in_bom yes) (on_board yes)
+      (symbol "Dual_1_1"
+        (rectangle (start -2.54 2.54) (end 2.54 -2.54))
+        (pin passive line (at -5.08 0 0) (length 2.54) (name "A1") (number "1"))
+        (pin passive line (at 5.08 0 180) (length 2.54) (name "A2") (number "2")))
+      (symbol "Dual_2_1"
+        (rectangle (start -2.54 2.54) (end 2.54 -2.54))
+        (pin passive line (at -5.08 0 0) (length 2.54) (name "B1") (number "3"))
+        (pin passive line (at 5.08 0 180) (length 2.54) (name "B2") (number "4")))))
+  (symbol (lib_id "Synthetic:R") (at 50 50 0) (unit 1)
+    (property "Reference" "R1" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (instances (project "synthetic" (path "/00000000-0000-4000-8000-000000000010" (reference "R1") (unit 1)))))
+  (symbol (lib_id "Synthetic:Dual") (at 80 50 90) (unit 1)
+    (property "Reference" "U1" (at 0 0 0))
+    (property "Value" "Dual" (at 0 0 0))
+    (instances (project "synthetic" (path "/00000000-0000-4000-8000-000000000010" (reference "U1") (unit 1)))))
+  (symbol (lib_id "Synthetic:Dual") (at 110 50 180) (unit 2)
+    (property "Reference" "U1" (at 0 0 0))
+    (property "Value" "Dual" (at 0 0 0))
+    (instances (project "synthetic" (path "/00000000-0000-4000-8000-000000000010" (reference "U1") (unit 2)))))
+  (label "A" (at 50 46.19 0))
+  (label "B" (at 50 53.81 0))
+  (label "A" (at 80 55.08 0))
+  (label "B" (at 80 44.92 0))
+  (label "C" (at 115.08 50 0))
+  (label "D" (at 104.92 50 0))
+)"#;
+    let mut files = BTreeMap::new();
+    files.insert("synthetic.kicad_sch".to_owned(), sch.as_bytes().to_vec());
+    let imported = support::import_with_schematic(
+        board.text().as_bytes(),
+        None,
+        Some(("synthetic.kicad_sch", &files)),
+    )?;
+    let project = imported.engine.project();
+    let mh1 = project.instance_by_designator("MH1").ok_or("MH1")?;
+    assert!(mh1.board_only);
+    assert_eq!(project.occurrences_of(mh1.id).count(), 0);
+
+    let r1 = project.instance_by_designator("R1").ok_or("R1")?;
+    let r1_occ: Vec<_> = project.occurrences_of(r1.id).collect();
+    assert_eq!(r1_occ.len(), 1);
+    assert_eq!(
+        r1_occ[0].rotation,
+        sparksmith_core::library::graphics::Rotation::R0
+    );
+
+    let u1 = project.instance_by_designator("U1").ok_or("U1")?;
+    let mut u1_occ: Vec<_> = project.occurrences_of(u1.id).collect();
+    u1_occ.sort_by_key(|o| o.unit.0);
+    assert_eq!(u1_occ.len(), 2, "both units of U1 must be placed");
+    assert_eq!(u1_occ[0].unit.0, 1);
+    assert_eq!(
+        u1_occ[0].rotation,
+        sparksmith_core::library::graphics::Rotation::R90
+    );
+    assert_eq!(u1_occ[1].unit.0, 2);
+    assert_eq!(
+        u1_occ[1].rotation,
+        sparksmith_core::library::graphics::Rotation::R180
+    );
+    Ok(())
+}
+
+/// Regression for H21: a local label listed before a same-named hierarchical
+/// label on the same sheet must keep hierarchical rank, and colliding 64-byte
+/// label and sheet names must deduplicate within the 64-byte limit.
+#[test]
+fn local_label_before_hierarchical_label_keeps_hierarchical_rank_and_long_names_dedup_within_limit()
+-> Fallible<()> {
+    let pad = |number: &'static str, x: f64, net: (u32, &str)| {
+        Pad::smd(number, "rect", [x, 0.0, 0.0], [0.8, 0.6])
+            .with(&format!("(net {} \"{}\")", net.0, net.1))
+    };
+    let board = Board {
+        copper: 2,
+        origin: None,
+        setup: "(pad_to_mask_clearance 0)".into(),
+        footprints: vec![
+            Footprint::new(
+                "R1",
+                [10.0, 10.0, 0.0],
+                false,
+                vec![pad("1", -1.0, (1, "BUS")), pad("2", 1.0, (2, "N1"))],
+            ),
+            Footprint::new(
+                "R2",
+                [20.0, 10.0, 0.0],
+                false,
+                vec![pad("1", -1.0, (1, "BUS")), pad("2", 1.0, (3, "N2"))],
+            ),
+        ],
+        items: "  (net 1 \"BUS\") (net 2 \"N1\") (net 3 \"N2\")
+  (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))\n"
+            .into(),
+    };
+    let long_upper = "L".repeat(64);
+    let long_lower = "l".repeat(64);
+    let sheet_upper = "S".repeat(64);
+    let sheet_lower = "s".repeat(64);
+    let resistor_lib = r#"(symbol "Synthetic:R" (in_bom yes) (on_board yes)
+      (symbol "R_0_1" (rectangle (start -1 2.54) (end 1 -2.54)))
+      (symbol "R_1_1"
+        (pin passive line (at 0 3.81 270) (length 1.27) (name "~") (number "1"))
+        (pin passive line (at 0 -3.81 90) (length 1.27) (name "~") (number "2"))))"#;
+    let root = format!(
+        r#"(kicad_sch (version 20231120) (generator "sparksmith_test")
+  (uuid "00000000-0000-4000-8000-000000000100")
+  (paper "A4")
+  (lib_symbols {resistor_lib})
+  (symbol (lib_id "Synthetic:R") (at 50 50 0) (unit 1)
+    (property "Reference" "R1" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (instances (project "synthetic" (path "/00000000-0000-4000-8000-000000000100" (reference "R1") (unit 1)))))
+  (sheet (at 80 40) (size 20 20) (uuid "00000000-0000-4000-8000-000000000200")
+    (property "Sheetname" "{sheet_upper}" (at 80 39 0))
+    (property "Sheetfile" "child_a.kicad_sch" (at 80 61 0))
+    (pin "BUS" input (at 80 46.19 180)))
+  (sheet (at 120 40) (size 20 20) (uuid "00000000-0000-4000-8000-000000000300")
+    (property "Sheetname" "{sheet_lower}" (at 120 39 0))
+    (property "Sheetfile" "child_b.kicad_sch" (at 120 61 0)))
+  (wire (pts (xy 50 46.19) (xy 80 46.19)))
+  (label "{long_upper}" (at 50 53.81 0))
+  (label "{long_lower}" (at 30 53.81 0))
+)"#
+    );
+    let child_a = format!(
+        r#"(kicad_sch (version 20231120) (generator "sparksmith_test")
+  (uuid "00000000-0000-4000-8000-000000000201")
+  (paper "A4")
+  (lib_symbols {resistor_lib})
+  (symbol (lib_id "Synthetic:R") (at 50 50 0) (unit 1)
+    (property "Reference" "R2" (at 0 0 0))
+    (property "Value" "10k" (at 0 0 0))
+    (instances (project "synthetic" (path "/00000000-0000-4000-8000-000000000100/00000000-0000-4000-8000-000000000200" (reference "R2") (unit 1)))))
+  (label "BUS" (at 50 46.19 0))
+  (hierarchical_label "BUS" (shape input) (at 60 46.19 0))
+  (wire (pts (xy 50 46.19) (xy 60 46.19)))
+  (label "N2" (at 50 53.81 0))
+)"#
+    );
+    let child_b = r#"(kicad_sch (version 20231120) (generator "sparksmith_test")
+  (uuid "00000000-0000-4000-8000-000000000301")
+  (paper "A4")
+)"#;
+    let mut files = BTreeMap::new();
+    files.insert("root.kicad_sch".to_owned(), root.into_bytes());
+    files.insert("child_a.kicad_sch".to_owned(), child_a.into_bytes());
+    files.insert("child_b.kicad_sch".to_owned(), child_b.as_bytes().to_vec());
+    let imported = support::import_with_schematic(
+        board.text().as_bytes(),
+        None,
+        Some(("root.kicad_sch", &files)),
+    )?;
+    let project = imported.engine.project();
+    let r1 = project.instance_by_designator("R1").ok_or("R1")?;
+    let r2 = project.instance_by_designator("R2").ok_or("R2")?;
+    let r1_net = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r1.id,
+            terminal: sparksmith_core::TerminalId(1),
+        })
+        .ok_or("R1.1 net")?
+        .id;
+    let r2_net = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r2.id,
+            terminal: sparksmith_core::TerminalId(1),
+        })
+        .ok_or("R2.1 net")?
+        .id;
+    assert_eq!(
+        r1_net, r2_net,
+        "local label before hierarchical label must not break cross-sheet BUS connection"
+    );
+    assert!(
+        project.labels.iter().all(|l| l.name.len() <= 64),
+        "all label names must fit within 64 UTF-8 bytes"
+    );
+    assert!(
+        project.sheets.list.iter().all(|s| s.name.len() <= 64),
+        "all sheet names must fit within 64 UTF-8 bytes"
+    );
+    assert_eq!(project.sheets.list.len(), 3);
+    assert_ne!(
+        project.sheets.list[1].name.to_lowercase(),
+        project.sheets.list[2].name.to_lowercase()
+    );
+    Ok(())
+}

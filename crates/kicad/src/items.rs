@@ -471,11 +471,7 @@ pub fn via(node: &Node) -> Result<KVia> {
         kind,
         net: net_number(node, path)?,
         tenting,
-        remove_unused_layers: node.child("remove_unused_layers").is_some()
-            || node
-                .args()
-                .iter()
-                .any(|a| a.atom() == Some("remove_unused_layers")),
+        remove_unused_layers: node.flag("remove_unused_layers"),
         unread: node
             .args()
             .iter()

@@ -65,6 +65,26 @@ pub(crate) fn label_name(name: &str) -> String {
     }
 }
 
+/// Pick a unique name within 64 UTF-8 bytes from `base`, appending
+/// `{sep}{n}` (starting at 2) and trimming `base` on char boundaries when
+/// needed. Case-folded keys are inserted into `taken`.
+pub(crate) fn unique_name(base: &str, sep: &str, taken: &mut BTreeSet<String>) -> String {
+    let mut name = base.to_owned();
+    let mut k = 2usize;
+    while !taken.insert(name.to_lowercase()) {
+        let suffix = format!("{sep}{k}");
+        let keep = base
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .take_while(|end| end + suffix.len() <= 64)
+            .last()
+            .unwrap_or(0);
+        name = format!("{}{suffix}", &base[..keep]);
+        k += 1;
+    }
+    name
+}
+
 /// Unique label names for the nets that have pads, by KiCad net number;
 /// names that had to change are counted with their detail.
 fn names(board: &Board, numbers: &BTreeSet<u32>, report: &mut Report) -> BTreeMap<u32, String> {
@@ -73,19 +93,7 @@ fn names(board: &Board, numbers: &BTreeSet<u32>, report: &mut Report) -> BTreeMa
     for n in numbers {
         let original = board.items.nets.get(n).cloned().unwrap_or_default();
         let base = label_name(&original);
-        let mut name = base.clone();
-        let mut k = 2usize;
-        while !taken.insert(name.to_ascii_lowercase()) {
-            let suffix = format!("~{k}");
-            let keep = base
-                .char_indices()
-                .map(|(i, c)| i + c.len_utf8())
-                .take_while(|end| end + suffix.len() <= 64)
-                .last()
-                .unwrap_or(0);
-            name = format!("{}{suffix}", &base[..keep]);
-            k += 1;
-        }
+        let name = unique_name(&base, "~", &mut taken);
         if name != original {
             report.add_detail(Case::NetRenamed, "", "", &original);
         }
@@ -290,16 +298,25 @@ fn compare_nets(
     kept
 }
 
-/// The copper layer a KiCad layer name is, by its place in the board's
-/// layer list (top, inner layers, bottom).
-fn copper_layer(board: &Board, name: &str) -> Option<CopperLayer> {
-    let k = board.copper.iter().position(|l| l == name)?;
-    let last = board.copper.len().checked_sub(1)?;
-    Some(match k {
-        0 => CopperLayer::Top,
-        k if k == last => CopperLayer::Bottom,
-        k => CopperLayer::Inner(u8::try_from(k).ok()?),
-    })
+/// The copper layer a KiCad layer name is: `F.Cu` is always Top, `B.Cu` is
+/// always Bottom (even on single-sided bottom-only boards), and inner layers
+/// map in numeric order.
+pub(crate) fn copper_layer(board: &Board, name: &str) -> Option<CopperLayer> {
+    if !board.copper.iter().any(|l| l == name) {
+        return None;
+    }
+    match name {
+        "F.Cu" => Some(CopperLayer::Top),
+        "B.Cu" => Some(CopperLayer::Bottom),
+        _ => {
+            let inner_idx = board
+                .copper
+                .iter()
+                .filter(|l| l.as_str() != "F.Cu" && l.as_str() != "B.Cu")
+                .position(|l| l == name)?;
+            u8::try_from(inner_idx + 1).ok().map(CopperLayer::Inner)
+        }
+    }
 }
 
 /// A track's centre line in our frame: one segment, or an arc's chords.
@@ -637,5 +654,26 @@ mod tests {
         assert_eq!(tracks.len(), 2);
         assert!(distance(tracks[0].end, via) < 1e-12);
         assert!(distance(tracks[1].start, via) < 1e-12);
+    }
+
+    #[test]
+    fn single_sided_back_copper_maps_to_bottom_not_top() {
+        let board = Board {
+            copper: vec!["B.Cu".to_owned()],
+            ..Board::default()
+        };
+        assert_eq!(copper_layer(&board, "B.Cu"), Some(CopperLayer::Bottom));
+        assert_eq!(copper_layer(&board, "F.Cu"), None);
+    }
+
+    #[test]
+    fn unique_name_stays_within_64_utf8_bytes_across_collisions() {
+        let mut taken = BTreeSet::new();
+        let base = "A".repeat(64);
+        let first = unique_name(&base, "~", &mut taken);
+        let second = unique_name(&base, "~", &mut taken);
+        assert_eq!(first, base);
+        assert_ne!(second.to_lowercase(), first.to_lowercase());
+        assert!(second.len() <= 64, "len={}", second.len());
     }
 }
