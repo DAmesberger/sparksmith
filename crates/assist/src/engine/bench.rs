@@ -231,16 +231,25 @@ pub fn mark(decision: &Decision, truth: &Truth) -> Option<Mark> {
     if decision.status == Status::Unverified {
         return Some(Mark::Unverified);
     }
-    let same = answer.value == truth.value
+    Some(if holds(&answer.value, truth) {
+        Mark::Right
+    } else {
+        Mark::Wrong
+    })
+}
+
+/// Whether `value` is what `truth` says: the same text, or a whole number
+/// within its tolerance.
+pub fn holds(value: &str, truth: &Truth) -> bool {
+    value == truth.value
         || match (
             truth.tolerance,
-            answer.value.parse::<i64>(),
+            value.parse::<i64>(),
             truth.value.parse::<i64>(),
         ) {
             (Some(tolerance), Ok(got), Ok(wanted)) => got.abs_diff(wanted) <= tolerance,
             _ => false,
-        };
-    Some(if same { Mark::Right } else { Mark::Wrong })
+        }
 }
 
 /// What a run on one case came to.
@@ -834,8 +843,8 @@ pub fn run_corpus(
         )?;
         // A run that ended before its first step (its files could not be
         // attached: an image-only datasheet for a model without vision) kept
-        // no record: scored as failed with nothing spent, and the corpus goes
-        // on.
+        // only its run and end rows, or none from an older build: scored as
+        // failed with nothing spent, and the corpus goes on.
         let record = match std::fs::read_to_string(dir.join(super::RECORD_FILE)) {
             Ok(text) => text,
             Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),

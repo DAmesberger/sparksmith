@@ -340,9 +340,12 @@ impl AppHost<'_> {
             } => text.len(),
             _ => 0,
         });
+        let sent: u64 = chars.map(|n| n as u64).sum();
+        answered.sent_chars = sent;
         let estimate = run::first_estimate(&self.system, &self.specs, 0)
-            .saturating_add(crate::usage::estimated_tokens(chars.sum::<usize>() as u64));
+            .saturating_add(crate::usage::estimated_tokens(sent));
         for _ in 0..ask.samples {
+            let logged = self.facts.request_log.len();
             let before = (
                 self.tally.requests,
                 self.tally.usage.input_tokens,
@@ -380,18 +383,53 @@ impl AppHost<'_> {
             // refused.
             let mut broke: Option<String> = None;
             let mut answering = false;
+            // What the record keeps of this sample's conversation.
+            let mut turn = super::drive::Turn::default();
             let mut events = |event: Event| {
-                if let Event::Call { state, .. } = &event {
-                    match state {
-                        CallState::Running { input } => {
-                            answering = input["name"] == STEP_RESULT;
+                match &event {
+                    Event::Call {
+                        request,
+                        name,
+                        state,
+                        ..
+                    } => {
+                        let mut refused_call = |reply: &str| {
+                            if turn.refused.len() < super::drive::TURN_REFUSED {
+                                turn.refused.push(super::drive::RefusedCall {
+                                    request: *request,
+                                    tool: if answering {
+                                        STEP_RESULT.to_owned()
+                                    } else {
+                                        name.clone()
+                                    },
+                                    reply: super::drive::cut_text(
+                                        reply,
+                                        super::drive::TURN_REPLY_CHARS,
+                                    ),
+                                });
+                            }
+                        };
+                        match state {
+                            CallState::Running { input } => {
+                                answering = input["name"] == STEP_RESULT;
+                            }
+                            CallState::Refused { reply } => {
+                                refused_call(reply);
+                                broke = Some(reply.clone());
+                            }
+                            CallState::NotRun { why } => refused_call(why),
+                            CallState::Done { reply, .. } if answering => {
+                                broke = Some(reply.clone());
+                            }
+                            _ => {}
                         }
-                        CallState::Refused { reply } => broke = Some(reply.clone()),
-                        CallState::Done { reply, .. } if answering => {
-                            broke = Some(reply.clone());
-                        }
-                        _ => {}
                     }
+                    Event::Condensed(condensed) => turn.condensed.push(super::drive::Condensing {
+                        cleared: condensed.cleared as u64,
+                        before_tokens: condensed.before_tokens,
+                        after_tokens: condensed.after_tokens,
+                    }),
+                    _ => {}
                 }
                 person.model_event(&event);
             };
@@ -432,6 +470,14 @@ impl AppHost<'_> {
                 input_tokens: self.tally.usage.input_tokens.saturating_sub(before.1),
                 output_tokens: self.tally.usage.output_tokens.saturating_sub(before.2),
             });
+            turn.requests = self
+                .facts
+                .request_log
+                .get(logged..)
+                .unwrap_or_default()
+                .to_vec();
+            turn.stop = stop.to_string();
+            answered.turns.push(turn);
             match finished {
                 Some(Finished::Step(answer)) => answered.answers.push(answer),
                 _ => answered.refusals.push(refused(
@@ -522,6 +568,8 @@ impl AppHost<'_> {
             reasoning: answered.reasoning,
             ms,
             cached,
+            sent_chars: answered.sent_chars,
+            turns: answered.turns.clone(),
         });
     }
 
@@ -1154,6 +1202,7 @@ fn go(
         mut facts,
         started,
         document_facts,
+        arm,
         ..
     } = host;
     if let Some((documents, opened)) = lent {
@@ -1182,6 +1231,30 @@ fn go(
         End::Waiting => "waiting for the person".into(),
         End::Failed(why) => why.clone(),
     };
+    // How it ended, as the record's last row: the host's reason too.
+    if let Some(folder) = run.keep {
+        let (outcome, by) = match &end {
+            End::Ended(ended) => (outcome_word(ended.outcome), "plugin"),
+            End::Waiting => ("waiting", "waiting"),
+            End::Failed(_) => ("failed", "host"),
+        };
+        let row = super::measure::EndRow {
+            record: "end".into(),
+            outcome: outcome.into(),
+            by: by.into(),
+            why: facts.stop.clone(),
+            steps: state.steps(),
+            seconds: facts.elapsed_seconds,
+            usage: tally.usage,
+            requests: tally.requests,
+            warnings: facts.warnings.clone(),
+        };
+        if let Err(why) = append_end(folder, &arm, &row) {
+            facts
+                .warnings
+                .push(format!("The run's end was not recorded: {why}"));
+        }
+    }
     // The run's measurement, from its record alone.
     if let Some(folder) = run.keep
         && let Err(why) = write_measure(folder, run.log)
@@ -1200,6 +1273,41 @@ fn go(
         label,
         facts,
     })
+}
+
+/// An outcome as the record writes it.
+fn outcome_word(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Made => "made",
+        Outcome::Partial => "partial",
+        Outcome::Cancelled => "cancelled",
+        Outcome::Failed => "failed",
+    }
+}
+
+/// Append the end row to the record in `folder`; a run that stopped before
+/// its first step (a document that could not be attached) starts its
+/// record with the arm, so it too says what ran and why it ended.
+fn append_end(
+    folder: &Path,
+    arm: &super::measure::RunRow,
+    row: &super::measure::EndRow,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let path = folder.join(RECORD_FILE);
+    let fresh = !path.exists();
+    let mut record = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let mut text = String::new();
+    if fresh {
+        text.push_str(&serde_json::to_string(arm)?);
+        text.push('\n');
+    }
+    text.push_str(&serde_json::to_string(row)?);
+    text.push('\n');
+    record.write_all(text.as_bytes())
 }
 
 /// Measure the run kept in `folder` from its record, write the measurement

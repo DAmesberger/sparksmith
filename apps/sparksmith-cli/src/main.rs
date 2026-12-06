@@ -13,6 +13,7 @@ mod plugin;
 mod plugin_bench;
 mod replay;
 mod review_diff;
+mod run_inspect;
 mod stackup;
 
 use serde_json::{Value, json};
@@ -101,6 +102,7 @@ fn usage() -> String {
         plugin::USAGE,
         plugin_bench::USAGE,
         replay::USAGE,
+        run_inspect::USAGE,
     ]
     .into_iter()
     .filter(|u| !u.is_empty())
@@ -463,6 +465,8 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "plugin" => plugin::run(rest),
         [command, rest @ ..] if command == "plugin-bench" => plugin_bench::run(rest),
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
+        [command, rest @ ..] if command == "run-inspect" => run_inspect::inspect(rest),
+        [command, rest @ ..] if command == "run-faults" => run_inspect::faults(rest),
         _ => Err(usage().into()),
     }
 }
