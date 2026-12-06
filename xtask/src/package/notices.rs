@@ -15,10 +15,11 @@ use std::process::Command;
 const DEPTH: usize = 3;
 /// The terms of a package that ships no licence file: the first of these its
 /// expression names, as a file of the repository.
-const STANDARD: [(&str, &str); 3] = [
+const STANDARD: [(&str, &str); 4] = [
     ("MIT", "licenses/standard/MIT.txt"),
     ("Apache-2.0", "LICENSE-APACHE"),
     ("BSD-3-Clause", "licenses/standard/BSD-3-Clause.txt"),
+    ("BSL-1.0", "licenses/standard/BSL-1.0.txt"),
 ];
 /// The largest licence or notice file read.
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -323,7 +324,22 @@ mod tests {
         assert!(standard("a", "MIT/Apache-2.0")?.starts_with("MIT License"));
         let llvm = standard("a", "Apache-2.0 WITH LLVM-exception")?;
         assert!(llvm.contains("Apache License"));
+        assert!(standard("a", "BSL-1.0")?.starts_with("Boost Software License"));
         assert!(standard("a", "MPL-2.0").is_err());
+        Ok(())
+    }
+
+    /// Every system a package is made for: a package that ships no licence
+    /// file and whose terms have no text here fails here, not in its build.
+    #[test]
+    fn the_notices_hold_for_every_packaged_system() -> Result<()> {
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-pc-windows-msvc",
+            "aarch64-apple-darwin",
+        ] {
+            text(target).map_err(|why| format!("{target}: {why}"))?;
+        }
         Ok(())
     }
 
