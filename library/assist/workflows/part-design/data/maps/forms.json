@@ -1,0 +1,70 @@
+{
+  "format": 1,
+  "about": "A package no preset makes is made by the generator family of its form, with no preset. `required`: the parameters the drawing must give, since a generator's default would be a value made up for this part. `lands`: how a printed land pattern becomes the family's land parameters, each a sum of operands divided (an operand is `stated.<what>` the land pattern states, or a length parameter read off the drawing; one ending in `?` counts 0 when not read), from each generator's own description of its land parameters. The forms the model chooses from are listed in the `package` prompt.",
+  "forms": {
+    "dual-gull-wing": {
+      "generator": "gull-wing",
+      "set": {"sides": "two"},
+      "required": ["leads", "pitch", "body_length", "body_width", "span", "lead_width", "foot_length"],
+      "lands": {
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_offset": {"sum": {"stated.row_span": 1, "span": -1, "foot_length": 1}, "divide": 2}
+        }
+      }
+    },
+    "quad-gull-wing": {
+      "generator": "gull-wing",
+      "set": {"sides": "four"},
+      "required": ["leads", "leads_short", "pitch", "body_length", "body_width", "span", "span_x", "lead_width", "foot_length"],
+      "lands": {
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_offset": {"sum": {"stated.row_span": 1, "span": -1, "foot_length": 1}, "divide": 2}
+        }
+      }
+    },
+    "small-outline-transistor": {
+      "generator": "tabbed",
+      "required": ["leads_s", "leads_n", "pitch", "body_length", "body_width", "span", "lead_width", "foot_length"],
+      "lands": {
+        "set": {"lands": "explicit"},
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_span": {"sum": {"stated.row_span": 1}}
+        }
+      }
+    },
+    "dual-no-lead": {
+      "generator": "no-lead",
+      "set": {"sides": "two"},
+      "required": ["terminals", "pitch", "body_length", "body_width", "terminal_length", "terminal_width"],
+      "lands": {
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_offset": {"sum": {"stated.row_span": 1, "body_width": -1, "terminal_length": 1, "pullback?": 2}, "divide": 2}
+        }
+      }
+    },
+    "quad-no-lead": {
+      "generator": "no-lead",
+      "set": {"sides": "four"},
+      "required": ["terminals", "terminals_short", "pitch", "body_length", "body_width", "terminal_length", "terminal_width"],
+      "lands": {
+        "rules": {
+          "land_width": {"sum": {"stated.pad_width": 1}},
+          "land_length": {"sum": {"stated.pad_length": 1}},
+          "land_offset": {"sum": {"stated.row_span": 1, "body_width": -1, "terminal_length": 1, "pullback?": 2}, "divide": 2}
+        }
+      }
+    },
+    "ball-grid": {
+      "generator": "grid",
+      "required": ["rows", "columns", "pitch", "body_length", "body_width", "contact_diameter"]
+    }
+  }
+}
