@@ -84,6 +84,10 @@ fn the_pill_offers_a_newer_release_until_skipped_or_put_off() {
     settings.remind_after = unix_now() + 3600.0;
     assert!(updater.offered(&settings).is_none());
     settings.remind_after = 0.0;
+    // Installed already: Restart now is in the window, not the pill.
+    updater.installed = Some(Ok(installed("/opt/s/bin/sparksmith-desktop")));
+    assert!(updater.offered(&settings).is_none());
+    updater.installed = None;
     // Never this version or an older one.
     updater.release = Some(release(sparksmith_update::current_version()));
     assert!(updater.offered(&settings).is_none());

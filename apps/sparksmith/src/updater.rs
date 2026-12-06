@@ -241,8 +241,12 @@ impl Updater {
         store(&memo, settings);
     }
 
-    /// The release the pill offers now: newer, not skipped, not put off.
+    /// The release the pill offers now: newer, not skipped, not put off,
+    /// and not installed already (Restart now is in the window then).
     pub fn offered(&self, settings: &UpdateSettings) -> Option<&Release> {
+        if matches!(self.installed, Some(Ok(_))) {
+            return None;
+        }
         let release = self.release.as_ref()?;
         memo_of(settings)
             .offers(release, sparksmith_update::current_version(), unix_now())
@@ -376,7 +380,9 @@ impl Updater {
         let current = sparksmith_update::current_version();
         let name = sparksmith_core::product::NAME;
         let in_place = self.shape().updates_in_place();
+        // Two cards wide: the four choices fit on one row.
         let closed = ui_kit::Window::new(egui::Id::unique("app-update"), "update", "Updates")
+            .cards(2.0)
             .show_body(ctx, |ui| {
                 if let Some((_, progress)) = &self.job {
                     let version = self.release.as_ref().map(Release::version_text).unwrap_or_default();
