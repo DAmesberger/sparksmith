@@ -2555,7 +2555,7 @@ fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fall
     let mut session = profiled_session();
     // A code no preset declares, with no count or pitch: every preset
     // fits, far more than one card shows.
-    let unnamed = says("a2", "package", json!({"code": "XQZ-77", "terminals": 0}));
+    let unnamed = says("a2", "package", json!({"code": "XQZ-77"}));
     let person = Chooser {
         picks: vec![("package/generator", "more"), ("package/generator", "none")],
         ..Chooser::default()
@@ -3336,7 +3336,7 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
                 "stated": {}}),
         )
     };
-    let decisions_said = |height: &str, terminals: u32| -> Fallible<(Ran, Session)> {
+    let decisions_said = |height: &str, terminals: Option<u32>| -> Fallible<(Ran, Session)> {
         let dir = tempfile::tempdir()?;
         let mut session = profiled_session();
         let ran = run(
@@ -3347,7 +3347,10 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
                 says(
                     "a2",
                     "package",
-                    json!({"code": "none", "terminals": terminals}),
+                    match terminals {
+                        Some(n) => json!({"code": "none", "terminals": n}),
+                        None => json!({"code": "none"}),
+                    },
                 ),
                 module("a3", height),
             ],
@@ -3355,7 +3358,7 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
         )?;
         Ok((ran, session))
     };
-    let decisions = |height: &str| decisions_said(height, 0);
+    let decisions = |height: &str| decisions_said(height, None);
     let (ran, _) = decisions("3.5±0.15 mm")?;
     let code = ran
         .outcome
@@ -3408,7 +3411,7 @@ fn a_module_with_no_package_code_is_found_by_its_part_number_and_held_to_the_dra
     // The model miscounts the terminals (40; the module has 99): the preset
     // the part number names is still the one, and the pins are held to the
     // made package's count, the pages' one said as a finding.
-    let (ran, _) = decisions_said("3.5±0.15 mm", 40)?;
+    let (ran, _) = decisions_said("3.5±0.15 mm", Some(40))?;
     let generator = ran
         .outcome
         .ledger
@@ -3448,7 +3451,7 @@ fn a_drawing_that_states_nothing_holds_nothing() -> Fallible {
         "Espressif ESP32-S31-WROOM-3-N16R32V",
         vec![
             pages("a1", 2),
-            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says("a2", "package", json!({"code": "none"})),
             says(
                 "a3",
                 "package-values",
@@ -3554,7 +3557,7 @@ fn a_module_whose_ground_row_spans_many_pads_publishes() -> Fallible {
         "Espressif ESP32-S31-WROOM-3",
         vec![
             pages("a1", 2),
-            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says("a2", "package", json!({"code": "none"})),
             says(
                 "a3",
                 "package-values",
@@ -4238,4 +4241,52 @@ fn fb_run(label: &dyn Fn(usize) -> String) -> Fallible<Ran> {
         &mut profiled_session(),
     )?;
     Ok(ran)
+}
+
+/// The package's terminals are given only as the pages shown state them:
+/// a module's drawing does not, and its pin table is read later. A 0 is a
+/// guess in place of "not stated" and goes back with what to do; the count
+/// left out (null) is taken as not stated, and the run goes on to find the
+/// generator by the part number (the benchmark's ESP32 runs: Opus answered
+/// null and was refused three times, Flash answered 0 and passed).
+#[test]
+fn terminals_the_pages_do_not_state_are_left_out_never_a_zero() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let mut session = profiled_session();
+    let ran = run(
+        datasheet(&dir, "MODULE")?,
+        "Espressif ESP32-S31-WROOM-3-N16R32V",
+        vec![
+            pages("a1", 2),
+            says("a2", "package", json!({"code": "none", "terminals": 0})),
+            says("a3", "package", json!({"code": "none", "terminals": null})),
+            says(
+                "a4",
+                "package-values",
+                json!({"params": {"width": "22±0.2 mm", "length": "30±0.2 mm",
+                    "height": "3.5±0.15 mm"}, "stated": {}}),
+            ),
+        ],
+        &mut session,
+    )?;
+    assert!(
+        ran.sent
+            .iter()
+            .any(|s| s.contains("0 is not a number of terminals")),
+        "the 0 goes back with what to do: {:?}",
+        ran.sent
+    );
+    let generator = ran
+        .outcome
+        .ledger
+        .get("package/generator")
+        .ok_or_else(|| format!("no generator decided\n{}", ran.record))?;
+    assert!(
+        generator
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.value.starts_with("module")),
+        "{generator:?}"
+    );
+    Ok(())
 }
