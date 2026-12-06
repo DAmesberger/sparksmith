@@ -161,6 +161,9 @@ fn the_part_plugin_runs_in_the_chat_and_apply_remakes_the_lands_from_the_drawing
     // baseline, and the block says so.
     assert!(ax.has(Role::Label, NOT_TUNED), "{}", ax.dump());
     pictures(&mut ax, "m1-generator-choice")?;
+    // With no terminal count, SOT-23 at 0.95 mm fits 3-, 5-, and 6-lead
+    // presets (3-lead SOT-23 first as the exact code match); EXR-6 is 6-lead.
+    ax.click(Role::RadioButton, "tabbed · preset tabbed-sot-23-6")?;
     ax.button("Choose")?;
 
     // The lands differ from the drawing: the lands item, each value beside
@@ -366,6 +369,7 @@ fn pins_waiting() -> Fallible<Ax> {
     wait(&mut ax, "the generator choice", |ax| {
         ax.has(Role::Button, "Choose")
     })?;
+    ax.click(Role::RadioButton, "tabbed · preset tabbed-sot-23-6")?;
     ax.button("Choose")?;
     wait(&mut ax, "the pins item", |ax| {
         ax.has(Role::Button, "Apply the pins")
@@ -838,6 +842,7 @@ fn held_at_the_make() -> Fallible<(
     wait(&mut ax, "the generator choice", |ax| {
         ax.has(Role::Button, "Choose")
     })?;
+    ax.click(Role::RadioButton, "tabbed · preset tabbed-sot-23-6")?;
     ax.button("Choose")?;
     wait(&mut ax, "the make held off the window's thread", |_| {
         hold.started.load(std::sync::atomic::Ordering::SeqCst) >= 1
