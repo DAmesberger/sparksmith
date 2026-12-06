@@ -43,7 +43,9 @@ pub(super) fn power_nets(project: &Project) -> BTreeSet<Id> {
 pub(super) fn checks(
     project: &Project,
     resolutions: &BTreeMap<Id, Resolution>,
-    tie_driven: &dyn Fn(Id) -> bool,
+    network: &crate::instances::ties::Network,
+    tie_pins: &BTreeSet<crate::Endpoint>,
+    driven_groups: &BTreeSet<Id>,
     out: &mut Vec<Finding>,
 ) {
     let wired: BTreeSet<WireEnd> = project
@@ -70,7 +72,7 @@ pub(super) fn checks(
     let mut global: BTreeMap<String, (usize, bool)> = BTreeMap::new();
     for label in &project.labels {
         if label.kind.is_global() {
-            let entry = global.entry(label.name.to_ascii_lowercase()).or_default();
+            let entry = global.entry(label.name.to_lowercase()).or_default();
             entry.0 += usize::from(project.is_root_sheet(label.sheet))
                 + project
                     .sheets
@@ -82,8 +84,15 @@ pub(super) fn checks(
         }
     }
     for label in &project.labels {
-        if matches!(label.kind, LabelKind::Global { .. })
-            && global.get(&label.name.to_ascii_lowercase()) == Some(&(1, false))
+        let active_sheet = project.is_root_sheet(label.sheet)
+            || project
+                .sheets
+                .uses
+                .iter()
+                .any(|u| u.definition == label.sheet);
+        if active_sheet
+            && matches!(label.kind, LabelKind::Global { .. })
+            && global.get(&label.name.to_lowercase()) == Some(&(1, false))
         {
             out.push(Finding::new(
                 FindingCode::ErcGlobalLabelSingle,
@@ -115,7 +124,7 @@ pub(super) fn checks(
     }
     hierarchy(project, out);
     conflicts(project, out);
-    power(project, resolutions, tie_driven, out);
+    power(project, resolutions, network, tie_pins, driven_groups, out);
 }
 
 fn capitalised(text: &str) -> String {
@@ -130,13 +139,13 @@ fn hierarchy(project: &Project, out: &mut Vec<Finding>) {
     let mut ports: BTreeSet<(SheetId, String)> = BTreeSet::new();
     for label in &project.labels {
         if matches!(label.kind, LabelKind::Hierarchical { .. }) {
-            ports.insert((label.sheet, label.name.to_ascii_lowercase()));
+            ports.insert((label.sheet, label.name.to_lowercase()));
         }
     }
     for symbol in &project.sheet_symbols {
         let child = sheet_name(project, symbol.child);
         for pin in &symbol.pins {
-            if !ports.contains(&(symbol.child, pin.name.to_ascii_lowercase())) {
+            if !ports.contains(&(symbol.child, pin.name.to_lowercase())) {
                 out.push(Finding::new(
                     FindingCode::ErcHierarchyMismatch,
                     format!(
@@ -172,7 +181,7 @@ fn hierarchy(project: &Project, out: &mut Vec<Finding>) {
             if !parent
                 .pins
                 .iter()
-                .any(|pin| pin.name.eq_ignore_ascii_case(&label.name))
+                .any(|pin| pin.name.to_lowercase() == label.name.to_lowercase())
             {
                 let channel = parent
                     .name
@@ -199,7 +208,7 @@ fn conflicts(project: &Project, out: &mut Vec<Finding>) {
         let mut global: BTreeMap<String, &str> = BTreeMap::new();
         let mut local: BTreeMap<_, BTreeMap<String, &str>> = BTreeMap::new();
         for source in &sources {
-            let lower = source.name.to_ascii_lowercase();
+            let lower = source.name.to_lowercase();
             match source.kind {
                 NameKind::Power | NameKind::Global => {
                     global.entry(lower).or_insert(&source.name);
@@ -216,11 +225,17 @@ fn conflicts(project: &Project, out: &mut Vec<Finding>) {
         }
         let mut report = |names: Vec<&str>| {
             let mut objects = vec![ObjectRef::Net { id: net }];
-            objects.extend(sources.iter().filter_map(|s| match s.end {
-                WireEnd::Label(l) if names.iter().any(|n| n.eq_ignore_ascii_case(&s.name)) => {
-                    Some(ObjectRef::Label { id: l.label })
+            objects.extend(sources.iter().filter_map(|s| {
+                match s.end {
+                    WireEnd::Label(l)
+                        if names
+                            .iter()
+                            .any(|n| n.to_lowercase() == s.name.to_lowercase()) =>
+                    {
+                        Some(ObjectRef::Label { id: l.label })
+                    }
+                    _ => None,
                 }
-                _ => None,
             }));
             out.push(Finding::new(
                 FindingCode::ErcLabelConflict,
@@ -264,36 +279,57 @@ pub(super) fn grounded(project: &Project) -> BTreeSet<Id> {
 fn power(
     project: &Project,
     resolutions: &BTreeMap<Id, Resolution>,
-    tie_driven: &dyn Fn(Id) -> bool,
+    network: &crate::instances::ties::Network,
+    tie_pins: &BTreeSet<crate::Endpoint>,
+    driven_groups: &BTreeSet<Id>,
     out: &mut Vec<Finding>,
 ) {
+    let named_power = power_nets(project);
     let grounded = grounded(project);
-    for net_id in power_nets(project) {
-        if grounded.contains(&net_id) || tie_driven(net_id) {
+    let mut groups: BTreeMap<Id, Vec<&crate::model::Net>> = BTreeMap::new();
+    for net in &project.nets {
+        groups.entry(network.group(net.id)).or_default().push(net);
+    }
+    for (group_id, members) in groups {
+        if !members.iter().any(|n| named_power.contains(&n.id)) {
             continue;
         }
-        let Some(net) = project.net(net_id) else {
+        if driven_groups.contains(&group_id) || members.iter().any(|n| grounded.contains(&n.id)) {
             continue;
-        };
+        }
         let mut inputs = 0usize;
         let mut source = false;
-        for endpoint in &net.terminals {
-            let Some(active) = resolutions
-                .get(&endpoint.instance)
-                .and_then(|r| r.active(endpoint.terminal))
-            else {
-                continue;
-            };
-            if active.direction == Direction::PowerInput {
-                inputs += 1;
+        for net in &members {
+            for endpoint in &net.terminals {
+                if tie_pins.contains(endpoint) {
+                    continue;
+                }
+                let Some(active) = resolutions
+                    .get(&endpoint.instance)
+                    .and_then(|r| r.active(endpoint.terminal))
+                else {
+                    continue;
+                };
+                if active.direction == Direction::PowerInput {
+                    inputs += 1;
+                }
+                source |= super::supplies(active.direction);
             }
-            source |= super::supplies(active.direction);
         }
         if inputs > 0 && !source {
+            let label = members
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            let objects = members
+                .iter()
+                .map(|n| ObjectRef::Net { id: n.id })
+                .collect();
             out.push(Finding::new(
                 FindingCode::ErcPowerPortUndriven,
-                format!("{}: power inputs have no source on the net.", net.name),
-                vec![ObjectRef::Net { id: net.id }],
+                format!("{label}: power inputs have no source on the net."),
+                objects,
             ));
         }
     }

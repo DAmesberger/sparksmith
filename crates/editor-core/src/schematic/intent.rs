@@ -110,10 +110,7 @@ impl<'a> Intent<'a> {
         let mut names = BTreeMap::new();
         let mut owners = BTreeMap::new();
         for (name, terminals) in nets {
-            if !nets::name_valid(name)
-                || names
-                    .insert(name.to_ascii_lowercase(), name.as_str())
-                    .is_some()
+            if !nets::name_valid(name) || names.insert(name.to_lowercase(), name.as_str()).is_some()
             {
                 return Err(Error::Invalid(format!(
                     "Invalid or repeated net name ‘{name}’."
@@ -159,7 +156,7 @@ impl<'a> Intent<'a> {
     }
 
     fn declared(&self, net: &Net) -> Option<&str> {
-        self.names.get(&net.name.to_ascii_lowercase()).copied()
+        self.names.get(&net.name.to_lowercase()).copied()
     }
 
     fn differences(

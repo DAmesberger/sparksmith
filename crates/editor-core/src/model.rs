@@ -862,9 +862,10 @@ impl Project {
     }
     /// The instance with this designator, compared case-insensitively.
     pub fn instance_by_designator(&self, designator: &str) -> Option<&ComponentInstance> {
+        let target = designator.to_lowercase();
         self.instances
             .iter()
-            .find(|i| i.designator.eq_ignore_ascii_case(designator))
+            .find(|i| i.designator.to_lowercase() == target)
     }
     pub fn occurrence(&self, id: Id) -> Option<&SymbolOccurrence> {
         by_id(&self.occurrences, id, |o| o.id)

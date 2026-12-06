@@ -582,3 +582,51 @@ fn a_power_style_change_restyles_every_port_of_the_name() -> Result<()> {
     assert_eq!(style(&engine, b), Some(ground));
     Ok(())
 }
+
+/// Regression for H15: Unicode case pairs (`Ω` / `ω`) and pre-existing `A~{id}`
+/// labels must reconcile and pass `nets::validate` without deadlocking edits,
+/// and sheet names must reject Unicode case collisions consistently.
+#[test]
+fn unicode_case_pairs_and_tilde_id_collisions_reconcile_and_validate() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [20., 20.])?;
+    // Two separate local nets whose names differ only by Unicode case (`Ω` vs `ω`),
+    // plus a third net literally named `SIG~{id}`.
+    let place_local = |engine: &mut Engine, pin: u32, name: &str| -> Result<()> {
+        attach(engine, name, LabelKind::Local, u1, pin)?;
+        Ok(())
+    };
+    place_local(&mut engine, 1, "Ω")?;
+    place_local(&mut engine, 2, "ω")?;
+    // Same global/local Unicode name merges cleanly and passes validation.
+    assert!(crate::nets::validate(engine.project()).is_ok());
+
+    // Pre-existing `SIG~{id}` label on another net must not deadlock reconciliation.
+    let net_b = net_of(&engine, ep(u1, 4))?;
+    let literal = format!("SIG~{net_b}");
+    place_local(&mut engine, 3, &literal)?;
+    assert!(crate::nets::validate(engine.project()).is_ok());
+    // Sheet names must also reject Unicode case collisions consistently.
+    apply(
+        &mut engine,
+        Operation::Schematic(C::AddSheet {
+            name: Some("Ω".into()),
+            paper: None,
+            orientation: None,
+        }),
+    )?;
+    let dup_sheet = apply(
+        &mut engine,
+        Operation::Schematic(C::AddSheet {
+            name: Some("ω".into()),
+            paper: None,
+            orientation: None,
+        }),
+    );
+    assert!(
+        dup_sheet.is_err(),
+        "Unicode case-colliding sheet name must be rejected by AddSheet"
+    );
+    Ok(())
+}

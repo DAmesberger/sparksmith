@@ -207,13 +207,14 @@ fn roles_have_their_kinds() {
 #[test]
 fn slots_are_never_reused() -> Fallible {
     let mut table = InterfaceTable::default();
-    for id in 0..3 {
+    for i in 0..3u64 {
+        let id = crate::interface::auto::allocate_id(&mut table)?;
         let slot = allocate_slot(&mut table)?;
-        table.datums.push(opening(id, slot.0, 100 + id));
+        table.datums.push(opening(id.0, slot.0, 100 + i));
     }
     check_table(&table)?;
     let gone = retire(&mut table, Slot(1))?;
-    assert_eq!(gone.id, DatumId(1));
+    assert_eq!(gone.id, DatumId(2));
     assert_eq!(table.retired, vec![Slot(1)]);
     // The next slot follows the last one ever allocated, not the gap.
     assert_eq!(allocate_slot(&mut table)?, Slot(3));
@@ -241,6 +242,7 @@ fn the_slot_bound_refuses_without_changing_the_table() {
 fn the_table_refuses_a_reused_or_unallocated_slot() {
     let table = |datums: Vec<InterfaceDatum>, retired: Vec<u32>, next_slot| InterfaceTable {
         next_slot,
+        next_datum: 10,
         datums,
         retired: retired.into_iter().map(Slot).collect(),
         ..InterfaceTable::default()
@@ -268,6 +270,22 @@ fn the_table_refuses_a_reused_or_unallocated_slot() {
 }
 
 #[test]
+fn the_table_refuses_unallocated_datum_ids() {
+    for (id, next_datum) in [(0, 2), (2, 2), (5, 2), (1, 0)] {
+        let t = InterfaceTable {
+            next_slot: 1,
+            next_datum,
+            datums: vec![opening(id, 0, 10)],
+            ..InterfaceTable::default()
+        };
+        let rule = check_table(&t)
+            .err()
+            .and_then(|e| e.rule().map(str::to_owned));
+        assert_eq!(rule.as_deref(), Some("interface.table"), "{t:?}");
+    }
+}
+
+#[test]
 fn the_table_refuses_an_assembly_feature_and_a_doubled_feature() {
     let feature = |id, slot, f| {
         let mut d = datum(id, slot, key(DatumOwner::Board, DatumRole::Feature, None));
@@ -277,11 +295,13 @@ fn the_table_refuses_an_assembly_feature_and_a_doubled_feature() {
     let curve = || BoardRef::Board(SketchRef::Curve(SketchCurveId("l2".into())));
     let assembly_link = InterfaceTable {
         next_slot: 1,
+        next_datum: 10,
         datums: vec![feature(1, 0, BoardRef::FollowedFace(FollowedFaceId(1)))],
         ..InterfaceTable::default()
     };
     let doubled = InterfaceTable {
         next_slot: 2,
+        next_datum: 10,
         datums: vec![feature(1, 0, curve()), feature(2, 1, curve())],
         ..InterfaceTable::default()
     };
@@ -289,6 +309,7 @@ fn the_table_refuses_an_assembly_feature_and_a_doubled_feature() {
     keyed.feature = Some(curve());
     let stray = InterfaceTable {
         next_slot: 1,
+        next_datum: 10,
         datums: vec![keyed],
         ..InterfaceTable::default()
     };

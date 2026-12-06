@@ -1560,6 +1560,41 @@ impl ProjectRules {
         netclass::validate(self)?;
         signal::validate(self)
     }
+
+    /// Every net identity referenced by class assignments, differential pairs
+    /// and length groups must name a live net in `nets`.
+    pub fn validate_nets(&self, nets: &[crate::model::Net]) -> Result<()> {
+        if self.assignments.is_empty()
+            && self.diff_pairs.is_empty()
+            && self.length_groups.is_empty()
+        {
+            return Ok(());
+        }
+        let live: std::collections::BTreeSet<crate::ids::Id> = nets.iter().map(|n| n.id).collect();
+        if let Some(a) = self.assignments.iter().find(|a| !live.contains(&a.net)) {
+            return Err(Error::Invalid(format!(
+                "net_class.assignment: net {} does not exist",
+                a.net
+            )));
+        }
+        for pair in &self.diff_pairs {
+            if !live.contains(&pair.positive) || !live.contains(&pair.negative) {
+                return Err(Error::Invalid(format!(
+                    "diff_pair.net: differential pair '{}' references a missing net",
+                    pair.name
+                )));
+            }
+        }
+        for group in &self.length_groups {
+            if let Some(net) = group.nets.iter().find(|n| !live.contains(n)) {
+                return Err(Error::Invalid(format!(
+                    "length_group.net: length group '{}' references missing net {net}",
+                    group.name
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Every design-rule and net-class mutation. Each is one undo step and

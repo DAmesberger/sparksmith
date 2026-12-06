@@ -60,9 +60,12 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
             crate::materials::BUILTIN_REVISION
         )));
     }
-    if p.name.trim().is_empty() || p.name.len() > 256 {
-        return Err(Error::Invalid("project name is empty or too long".into()));
+    if p.name.trim().is_empty() || p.name.len() > 256 || p.name.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "project name is empty, too long or contains control characters".into(),
+        ));
     }
+    schematic::sheets::check_properties(&p.properties)?;
     // Every collection, from its one declaration (`model::collections`).
     let mut ids = BTreeSet::new();
     for id in collections::global_ids(p) {
@@ -71,6 +74,7 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
         }
     }
     p.rules.validate()?;
+    p.rules.validate_nets(&p.nets)?;
     if !p.production.within_bounds() {
         return Err(Error::Invalid(
             "fabrication.waiver_bounds: waivers need unique keys and bounded, printable text"
