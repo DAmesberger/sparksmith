@@ -40,6 +40,7 @@
 //!   `sparksmith-generator-sdk` and the ABI only, and nothing depends on them;
 //!   only they may depend on the SDK.
 use crate::{Result, root};
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
 const LAYERS: &[(&str, u8)] = &[
@@ -139,21 +140,115 @@ fn layer(name: &str) -> Option<u8> {
     LAYERS.iter().find(|(n, _)| *n == name).map(|(_, l)| *l)
 }
 
+/// Workspace crates that may sit on the Solidcraft boundary.
+const SOLIDCRAFT_BOUNDARIES: &[&str] = &[
+    "sparksmith-solidcraft",
+    "sparksmith-automation",
+    "sparksmith",
+    "sparksmith-ui",
+];
+
+fn is_solidcraft_crate(dep: &str) -> bool {
+    dep.starts_with("solidcraft-") || dep.starts_with("solidcore-") || dep.starts_with("truck-")
+}
+
+fn allowed_solidcraft(name: &str, dep: &str) -> bool {
+    matches!(
+        (name, dep),
+        (
+            "sparksmith-solidcraft",
+            "solidcraft-engine" | "solidcraft-color" | "solidcraft-viewport" | "solidcore-record"
+        ) | (
+            "sparksmith",
+            "solidcraft-viewport-gpu" | "solidcraft-viewport-egui"
+        ) | (
+            "sparksmith-ui",
+            "solidcraft-ui-registry"
+                | "solidcraft-ui-text"
+                | "solidcraft-color"
+                | "solidcraft-geom"
+                | "solidcraft-viewport"
+                | "solidcraft-viewport-gpu"
+                | "solidcraft-viewport-egui"
+                | "solidcore-record"
+        ) | ("sparksmith-automation", "solidcraft-control")
+    )
+}
+
 pub fn check() -> Result<()> {
     let result = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
+        .args(["metadata", "--locked", "--format-version", "1"])
         .current_dir(root()?)
         .output()?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned().into());
     }
     let data: serde_json::Value = serde_json::from_slice(&result.stdout)?;
+    let violations = check_metadata(&data)?;
+    if violations.is_empty() {
+        eprintln!("workspace dependency boundaries passed");
+        Ok(())
+    } else {
+        Err(violations.join("\n").into())
+    }
+}
+
+fn check_metadata(data: &serde_json::Value) -> Result<Vec<String>> {
     let packages = data
         .get("packages")
         .and_then(serde_json::Value::as_array)
         .ok_or("metadata has no packages")?;
+    let members: BTreeSet<&str> = data
+        .get("workspace_members")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("metadata has no workspace_members")?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let names_by_id: BTreeMap<&str, &str> = packages
+        .iter()
+        .filter_map(|p| Some((p.get("id")?.as_str()?, p.get("name")?.as_str()?)))
+        .collect();
+    let mut normal_deps: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    if let Some(nodes) = data
+        .get("resolve")
+        .and_then(|r| r.get("nodes"))
+        .and_then(serde_json::Value::as_array)
+    {
+        for node in nodes {
+            let Some(id) = node.get("id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let mut edges = Vec::new();
+            if let Some(deps) = node.get("deps").and_then(serde_json::Value::as_array) {
+                for dep in deps {
+                    let is_normal = dep
+                        .get("dep_kinds")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|kinds| {
+                            kinds
+                                .iter()
+                                .any(|k| k.get("kind").is_none_or(serde_json::Value::is_null))
+                        });
+                    if is_normal
+                        && let Some(pkg) = dep.get("pkg").and_then(serde_json::Value::as_str)
+                    {
+                        edges.push(pkg);
+                    }
+                }
+            }
+            normal_deps.insert(id, edges);
+        }
+    }
     let mut violations = Vec::new();
     for package in packages {
+        let id = package
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("package has no id")?;
+        if !members.contains(id) {
+            continue;
+        }
         let name = package
             .get("name")
             .and_then(serde_json::Value::as_str)
@@ -170,6 +265,7 @@ pub fn check() -> Result<()> {
             .get("dependencies")
             .and_then(serde_json::Value::as_array)
             .ok_or("package has no dependencies")?;
+        let pure = matches!(name, "sparksmith-core" | "sparksmith-firmware");
         for dependency in dependencies {
             let dep = dependency
                 .get("name")
@@ -198,43 +294,136 @@ pub fn check() -> Result<()> {
             }
             // The firmware emitters are pure text over the core IR, like
             // the core itself (slice C4).
-            let pure = matches!(name, "sparksmith-core" | "sparksmith-firmware");
             if pure && !dev && CORE_FORBIDDEN.contains(&dep) {
                 violations.push(format!(
                     "{name} depends on {dep}; file effects belong to sparksmith-io"
                 ));
             }
-            let solidcraft = dep.starts_with("solidcraft-") || dep.starts_with("truck-");
-            let allowed = matches!(
-                (name, dep),
-                (
-                    "sparksmith-solidcraft",
-                    "solidcraft-engine" | "solidcraft-color" | "solidcraft-viewport"
-                ) | (
-                    "sparksmith",
-                    "solidcraft-viewport-gpu" | "solidcraft-viewport-egui"
-                ) | (
-                    "sparksmith-ui",
-                    "solidcraft-ui-registry"
-                        | "solidcraft-ui-text"
-                        | "solidcraft-color"
-                        | "solidcraft-geom"
-                        | "solidcraft-viewport"
-                        | "solidcraft-viewport-gpu"
-                        | "solidcraft-viewport-egui"
-                ) | ("sparksmith-automation", "solidcraft-control")
-            );
-            if solidcraft && !allowed {
+            if is_solidcraft_crate(dep) && !allowed_solidcraft(name, dep) {
                 violations.push(format!(
                     "{name} depends on {dep}; Solidcraft is reached through sparksmith-solidcraft (engine, colour, viewport shading models), sparksmith-automation (control channel), the app (viewport pipelines and paint callbacks) or sparksmith-ui (widget registry, interface text, geometry, viewport) only"
                 ));
             }
         }
+        // Transitive normal dependency checks on the resolved graph: catch
+        // forbidden UI, file-effect, or Solidcraft/Solidcore crates pulled in
+        // indirectly through a third-party dependency.
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<&str> = normal_deps.get(id).cloned().unwrap_or_default();
+        while let Some(dep_id) = queue.pop() {
+            if !seen.insert(dep_id) {
+                continue;
+            }
+            let Some(&dep_name) = names_by_id.get(dep_id) else {
+                continue;
+            };
+            // `solidcraft-engine` internally pulls `solidcraft-ui-text` (pure
+            // font/shaping helpers, no egui/windowing), so only forbid it as a
+            // direct dependency of non-UI crates above.
+            if UI_CRATES.contains(&dep_name)
+                && dep_name != "solidcraft-ui-text"
+                && !UI_USERS.contains(&name)
+            {
+                violations.push(format!(
+                    "{name} transitively depends on UI crate {dep_name}; only the desktop app and its UI toolkit (sparksmith-ui) may"
+                ));
+            }
+            if pure && CORE_FORBIDDEN.contains(&dep_name) {
+                violations.push(format!(
+                    "{name} transitively depends on {dep_name}; file effects belong to sparksmith-io"
+                ));
+            }
+            if let Some(next) = normal_deps.get(dep_id) {
+                queue.extend(next.iter().copied());
+            }
+        }
+        if !SOLIDCRAFT_BOUNDARIES.contains(&name) {
+            let mut seen = BTreeSet::new();
+            let mut queue: Vec<&str> = normal_deps.get(id).cloned().unwrap_or_default();
+            while let Some(dep_id) = queue.pop() {
+                if !seen.insert(dep_id) {
+                    continue;
+                }
+                let Some(&dep_name) = names_by_id.get(dep_id) else {
+                    continue;
+                };
+                if SOLIDCRAFT_BOUNDARIES.contains(&dep_name) {
+                    continue;
+                }
+                if is_solidcraft_crate(dep_name) {
+                    violations.push(format!(
+                        "{name} transitively depends on {dep_name} outside the Solidcraft boundary crates"
+                    ));
+                }
+                if let Some(next) = normal_deps.get(dep_id) {
+                    queue.extend(next.iter().copied());
+                }
+            }
+        }
     }
-    if violations.is_empty() {
-        eprintln!("workspace dependency boundaries passed");
+    violations.sort();
+    violations.dedup();
+    Ok(violations)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolved_graph_catches_transitive_ui_and_solidcore_bypasses() -> Result<()> {
+        let pkg = |id: &str, name: &str, deps: Vec<&str>| {
+            json!({
+                "id": id,
+                "name": name,
+                "dependencies": deps.into_iter().map(|d| json!({"name": d, "kind": Value::Null})).collect::<Vec<_>>(),
+            })
+        };
+        use serde_json::Value;
+        let dep = |id: &str| json!({"pkg": id, "dep_kinds": [{"kind": Value::Null}]});
+        let metadata = json!({
+            "workspace_members": ["core", "cli"],
+            "packages": [
+                pkg("core", "sparksmith-core", vec!["helper"]),
+                pkg("cli", "sparksmith-cli", vec!["bridge"]),
+                pkg("helper", "third-party-helper", vec!["egui", "tempfile"]),
+                pkg("bridge", "third-party-bridge", vec!["solidcore-record"]),
+                pkg("egui", "egui", vec![]),
+                pkg("tempfile", "tempfile", vec![]),
+                pkg("solidcore", "solidcore-record", vec![]),
+            ],
+            "resolve": {
+                "nodes": [
+                    {"id": "core", "deps": [dep("helper")]},
+                    {"id": "cli", "deps": [dep("bridge")]},
+                    {"id": "helper", "deps": [dep("egui"), dep("tempfile")]},
+                    {"id": "bridge", "deps": [dep("solidcore")]},
+                    {"id": "egui", "deps": []},
+                    {"id": "tempfile", "deps": []},
+                    {"id": "solidcore", "deps": []},
+                ]
+            }
+        });
+        let violations = check_metadata(&metadata)?;
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sparksmith-core") && v.contains("egui")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sparksmith-core") && v.contains("tempfile")),
+            "{violations:?}"
+        );
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.contains("sparksmith-cli") && v.contains("solidcore-record")),
+            "{violations:?}"
+        );
         Ok(())
-    } else {
-        Err(violations.join("\n").into())
     }
 }

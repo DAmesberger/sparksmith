@@ -43,11 +43,17 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
         "blur.wgsl",
         Reason::UiAsset,
     ),
+    (
+        "crates/ui/src/icon_set.rs",
+        "/icon_data.rs",
+        Reason::UiAsset,
+    ),
 ];
 
-/// The folders scanned: the program. Generator crates (`generators/`) are
-/// the modules themselves and carry their own data; `xtask` is tooling.
-const SCANNED: &[&str] = &["apps", "crates"];
+/// The folders scanned: the program and its shipped plugins. Generator crates
+/// (`generators/`) are the modules themselves and carry their own data;
+/// `xtask` is tooling.
+const SCANNED: &[&str] = &["apps", "crates", "plugins"];
 
 /// One embedded file in non-test code.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -307,7 +313,9 @@ impl Finder {
         for (index, tree) in trees.iter().enumerate() {
             match tree {
                 proc_macro2::TokenTree::Ident(ident)
-                    if (ident == "include_str" || ident == "include_bytes")
+                    if (ident == "include_str"
+                        || ident == "include_bytes"
+                        || ident == "include")
                         && matches!(trees.get(index + 1), Some(proc_macro2::TokenTree::Punct(p)) if p.as_char() == '!') =>
                 {
                     let arguments = match trees.get(index + 2) {
@@ -333,6 +341,7 @@ fn strings(tokens: proc_macro2::TokenStream, out: &mut Vec<String>) {
             proc_macro2::TokenTree::Literal(literal) => {
                 if let Ok(syn::Lit::Str(s)) = syn::parse_str::<syn::Lit>(&literal.to_string())
                     && s.value() != "CARGO_MANIFEST_DIR"
+                    && s.value() != "OUT_DIR"
                 {
                     out.push(s.value());
                 }
@@ -512,6 +521,36 @@ mod tests {
         assert_eq!(report.allowed.len(), 1);
         assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
         assert!(report.problems[0].contains("matches nothing"));
+        Ok(())
+    }
+
+    #[test]
+    fn plugins_and_include_macro_are_scanned() -> Result<()> {
+        let dir = tree(&[
+            (
+                "plugins/demo/src/lib.rs",
+                "pub const DATA: &str = include_str!(\"table.json\");\n",
+            ),
+            (
+                "crates/core/src/lib.rs",
+                "include!(concat!(env!(\"OUT_DIR\"), \"/generated_parts.rs\"));\n",
+            ),
+        ])?;
+        let sites = scan(dir.path(), SCANNED)?;
+        let report = review(&sites, &[]);
+        assert_eq!(report.problems.len(), 2, "{:?}", report.problems);
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("plugins/demo/src/lib.rs"))
+        );
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("/generated_parts.rs"))
+        );
         Ok(())
     }
 }
