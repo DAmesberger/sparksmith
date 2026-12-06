@@ -270,10 +270,23 @@ pub fn checks(project: &Project) -> Vec<Finding> {
     let named_power = labels::power_nets(project);
     let mut power_nets = named_power.clone();
     let mut driven = std::collections::BTreeSet::new();
+    let tie_pins: BTreeSet<Endpoint> = ties
+        .iter()
+        .filter(|t| t.state == crate::library::tie::JumperState::Closed)
+        .flat_map(|t| {
+            t.ends.keys().map(|&terminal| Endpoint {
+                instance: t.instance,
+                terminal,
+            })
+        })
+        .collect();
     if !ties.is_empty() {
         driven.extend(labels::grounded(project).iter().map(|n| network.group(*n)));
         for net in &project.nets {
-            if net.terminals.iter().any(|e| matches!(behavior(&resolutions,*e),Some(Behavior::Active(f)) if supplies(f.direction))) {
+            if net.terminals.iter().any(|e| {
+                !tie_pins.contains(e)
+                    && matches!(behavior(&resolutions, *e), Some(Behavior::Active(f)) if supplies(f.direction))
+            }) {
                 driven.insert(network.group(net.id));
             }
         }
@@ -296,15 +309,6 @@ pub fn checks(project: &Project) -> Vec<Finding> {
         for net in &project.nets {
             groups.entry(network.group(net.id)).or_default().push(net);
         }
-        let tie_pins: BTreeSet<_> = ties
-            .iter()
-            .flat_map(|t| {
-                t.ends.keys().map(|&terminal| Endpoint {
-                    instance: t.instance,
-                    terminal,
-                })
-            })
-            .collect();
         for (id, members) in groups {
             let group = Net {
                 id,
@@ -340,7 +344,9 @@ pub fn checks(project: &Project) -> Vec<Finding> {
     labels::checks(
         project,
         &resolutions,
-        &|net| driven.contains(&network.group(net)),
+        &network,
+        &tie_pins,
+        &driven,
         &mut out,
     );
     for instance in &project.instances {

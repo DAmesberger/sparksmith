@@ -33,7 +33,7 @@ fn check_sheet_name(project: &Project, name: &str, except: Option<SheetId>) -> R
         .sheets
         .list
         .iter()
-        .any(|s| Some(s.id) != except && s.name.trim().eq_ignore_ascii_case(name.trim()))
+        .any(|s| Some(s.id) != except && s.name.trim().to_lowercase() == name.trim().to_lowercase())
     {
         return Err(conflict("Another sheet already uses this name."));
     }
@@ -50,13 +50,13 @@ pub fn default_sheet_name(project: &Project) -> String {
         .sheets
         .list
         .iter()
-        .map(|s| s.name.to_ascii_lowercase())
+        .map(|s| s.name.trim().to_lowercase())
         .collect();
     // Each sheet takes at most one name, so one of the next `count + 1`
     // numbers is free.
     (next..=next.saturating_add(count))
         .map(|n| format!("Sheet {n}"))
-        .find(|name| !taken.contains(&name.to_ascii_lowercase()))
+        .find(|name| !taken.contains(&name.trim().to_lowercase()))
         .unwrap_or_else(|| "Sheet".into())
 }
 
@@ -328,7 +328,7 @@ fn check_pin_name(symbol: &SheetSymbol, name: &str, except: Option<Id>) -> Resul
     if symbol
         .pins
         .iter()
-        .any(|p| Some(p.id) != except && p.name.eq_ignore_ascii_case(name))
+        .any(|p| Some(p.id) != except && p.name.to_lowercase() == name.to_lowercase())
     {
         return Err(conflict(
             "This sheet symbol already has a pin of this name.",
@@ -430,11 +430,7 @@ pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
         .cloned()
         .ok_or_else(|| not_found("Unknown sheet symbol."))?;
     let mut wanted: Vec<(String, PortShape)> = Vec::new();
-    let mut seen: BTreeSet<String> = item
-        .pins
-        .iter()
-        .map(|p| p.name.to_ascii_lowercase())
-        .collect();
+    let mut seen: BTreeSet<String> = item.pins.iter().map(|p| p.name.to_lowercase()).collect();
     let mut labels: Vec<_> = project
         .labels
         .iter()
@@ -446,7 +442,7 @@ pub fn sync_pins(project: &mut Project, symbol: Id) -> Result<Vec<Id>> {
         .collect();
     labels.sort_by(|a, b| a.0.cmp(&b.0));
     for (name, shape) in labels {
-        if seen.insert(name.to_ascii_lowercase()) {
+        if seen.insert(name.to_lowercase()) {
             wanted.push((name, shape));
         }
     }
@@ -548,7 +544,8 @@ pub fn remove_drawing(project: &mut Project, id: Id) -> Result<()> {
 /// Longest title-block field, in bytes.
 pub const MAX_PROPERTY: usize = 256;
 
-pub fn set_properties(project: &mut Project, properties: ProjectProperties) -> Result<()> {
+/// Validate title-block fields (shared by mutation and document validation).
+pub fn check_properties(properties: &ProjectProperties) -> Result<()> {
     for field in [
         &properties.title,
         &properties.revision,
@@ -562,6 +559,11 @@ pub fn set_properties(project: &mut Project, properties: ProjectProperties) -> R
             ));
         }
     }
+    Ok(())
+}
+
+pub fn set_properties(project: &mut Project, properties: ProjectProperties) -> Result<()> {
+    check_properties(&properties)?;
     project.properties = properties;
     Ok(())
 }
@@ -658,9 +660,7 @@ pub(super) fn validate(project: &Project) -> Result<()> {
         check_pins_fit(symbol)?;
         let mut pin_names = BTreeSet::new();
         for pin in &symbol.pins {
-            if !crate::nets::name_valid(&pin.name)
-                || !pin_names.insert(pin.name.to_ascii_lowercase())
-            {
+            if !crate::nets::name_valid(&pin.name) || !pin_names.insert(pin.name.to_lowercase()) {
                 return Err(invalid(
                     "Sheet pin names must be valid and unique per symbol.",
                 ));

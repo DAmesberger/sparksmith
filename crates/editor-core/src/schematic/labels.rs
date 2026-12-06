@@ -343,10 +343,10 @@ pub(super) fn rename_sources(project: &mut Project, net: Id, name: &str) -> Resu
     };
     // The winning name, unqualified: every source spelling it is renamed,
     // so the net keeps one name across its labels.
-    let winning = first.name.to_ascii_lowercase();
+    let winning = first.name.to_lowercase();
     let mut renamed = false;
     for source in sources {
-        if source.name.to_ascii_lowercase() != winning {
+        if source.name.to_lowercase() != winning {
             continue;
         }
         match source.end {

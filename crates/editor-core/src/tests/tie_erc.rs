@@ -271,3 +271,165 @@ fn foreign_pad_on_first_bridge_reports_the_contact_and_undo_restores_both_groups
     );
     Ok(())
 }
+
+/// Regression for H14: a power port tied across a closed net-tie to an undriven
+/// power-input net must still report `erc.power_port_undriven` (rather than
+/// being suppressed in both `net_checks` and `labels::power`).
+#[test]
+fn erc_reports_undriven_power_port_across_closed_tie() -> Result<()> {
+    let mut engine = Engine::default();
+    let tie = two_groups(&mut engine, TieForm::Copper)?;
+    let (nt, _) = place(&mut engine, &tie, "NT1", 1, [30., 20.])?;
+    let sink_f = component(&mut engine, &probe("Load", power_in()))?;
+    let (load, _) = place(&mut engine, &sink_f, "U1", 1, [60., 20.])?;
+    connect(&mut engine, ep(nt, 2), ep(load, 1))?;
+    let p1 = crate::schematic::pin_position(engine.project(), ep(nt, 1))
+        .ok_or_else(|| Error::Invalid("missing pin 1".into()))?;
+    apply(
+        &mut engine,
+        Operation::Schematic(crate::schematic::SchematicCommand::PlaceLabel {
+            sheet: None,
+            kind: crate::model::LabelKind::Power {
+                style: crate::model::PowerStyle::Bar,
+            },
+            name: "+3V3".into(),
+            position: crate::units::PointNm::from_mm_f64_rounded([p1[0] - 5.0, p1[1]])?,
+            rotation: crate::library::graphics::Rotation::R0,
+            attach: Some(crate::schematic::WireTarget::Terminal(ep(nt, 1))),
+        }),
+    )?;
+    let findings = crate::erc::checks(engine.project());
+    assert!(
+        findings.iter().any(|f| f.code == "erc.power_port_undriven"),
+        "expected erc.power_port_undriven across closed tie, got: {findings:?}"
+    );
+    Ok(())
+}
+
+/// Regression for H16: load-time validation enforces `instance.marking`,
+/// `project.properties`, `project.name`, tie anchor targets, rules net IDs,
+/// and `variants::check_population` checks all tie groups (not only `.first()`).
+#[test]
+fn load_validation_and_population_checks_close_h16_gaps() -> Result<()> {
+    let mut engine = Engine::profiled()?;
+    let resistor = component(&mut engine, &probe("R", passive()))?;
+    let (r1, _) = place(&mut engine, &resistor, "R1", 1, [20., 20.])?;
+    let base = engine.project().clone();
+    assert!(crate::validate::project(&base).is_ok());
+
+    // 1. Invalid instance.marking variable name rejected on load validation.
+    let mut bad_marking = base.clone();
+    bad_marking
+        .instances
+        .iter_mut()
+        .find(|i| i.id == r1)
+        .ok_or_else(|| Error::NotFound("R1".into()))?
+        .marking
+        .vars
+        .insert("BAD NAME!".into(), "ok".into());
+    assert!(crate::validate::project(&bad_marking).is_err());
+
+    // 2. Control characters in project.name and project.properties rejected on load.
+    let mut bad_name = base.clone();
+    bad_name.name = "Board\x07".into();
+    assert!(crate::validate::project(&bad_name).is_err());
+    let mut bad_props = base.clone();
+    bad_props.properties.title = "Title\nLine2".into();
+    assert!(crate::validate::project(&bad_props).is_err());
+
+    // 3. Rules referencing nonexistent net ID rejected on load.
+    let mut bad_rules = base.clone();
+    let class_id = crate::rules::NetClassId(1);
+    bad_rules.rules.next_class = 2;
+    bad_rules
+        .rules
+        .net_classes
+        .push(crate::rules::NetClass::from_spec(
+            class_id,
+            crate::rules::NetClassSpec {
+                name: "Power".into(),
+                ..Default::default()
+            },
+        ));
+    bad_rules
+        .rules
+        .assignments
+        .push(crate::rules::NetClassAssignment {
+            net: 999_999,
+            class: class_id,
+        });
+    assert!(crate::validate::project(&bad_rules).is_err());
+
+    // 4. Tie anchor pointing to a missing instance rejected on load.
+    let mut tie_engine = Engine::profiled()?;
+    let spec = Spec {
+        name: "Kelvin",
+        terminals: vec![(1, "A", passive()), (2, "B", passive())],
+        units: vec![(1, "A", vec![(1, [-4., 0.]), (2, [4., 0.])])],
+        package: vec![],
+        mapping: vec![],
+        physical: true,
+    };
+    let kf = draft(&mut tie_engine, &spec)?;
+    rewrite(&mut tie_engine, kf.component, |d| {
+        if let Definition::Component(c) = d {
+            c.assembly = TieForm::Copper.assembly();
+            c.ties = vec![TieSpec {
+                id: TieId(1),
+                ends: vec![TerminalId(1), TerminalId(2)],
+                form: TieForm::Copper,
+            }];
+        }
+    })?;
+    rewrite(&mut tie_engine, kf.package, |d| {
+        if let Definition::Package(p) = d {
+            p.model = PackageModel::NoBody;
+        }
+    })?;
+    publish(&mut tie_engine, kf.all())?;
+    let (kt, _) = place(&mut tie_engine, &kf, "NT1", 1, [30., 20.])?;
+    let mut bad_anchor = tie_engine.project().clone();
+    let kt_inst = bad_anchor
+        .instances
+        .iter_mut()
+        .find(|i| i.id == kt)
+        .ok_or_else(|| Error::NotFound("NT1".into()))?;
+    let usage = kt_inst
+        .ties
+        .get_mut(&TieId(1))
+        .ok_or_else(|| Error::NotFound("tie".into()))?;
+    usage.purpose = crate::library::tie::TiePurpose::KelvinSense;
+    usage.anchors.insert(
+        TerminalId(1),
+        crate::library::tie::Anchor {
+            instance: 999_999,
+            pad: PadId(1),
+        },
+    );
+    assert!(crate::validate::project(&bad_anchor).is_err());
+
+    // 5. variants::check_population inspects all tie groups, not only `.first()`.
+    let mut mix_engine = Engine::default();
+    let mf = two_groups(&mut mix_engine, TieForm::Copper)?;
+    let (mt, _) = place(&mut mix_engine, &mf, "NT2", 1, [30., 20.])?;
+    let mut proj = mix_engine.project().clone();
+    if let Some(comp) = proj
+        .library
+        .components
+        .iter_mut()
+        .find(|c| c.id == mf.component)
+        && let Some(first) = comp.definition.ties.first_mut()
+    {
+        first.form = TieForm::SolderJumper {
+            default: JumperState::Open,
+            bridge: JumperBridge::Solder,
+        };
+    }
+    let refused =
+        crate::instances::variants::check_population(&proj, mt, Some(Population::NotPopulated));
+    assert!(
+        refused.is_err(),
+        "component with a Copper tie in group 2 must refuse DNP"
+    );
+    Ok(())
+}

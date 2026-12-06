@@ -141,7 +141,7 @@ impl Nodes {
         let mut ports = BTreeMap::new();
         for label in &project.labels {
             for scope in on(label.sheet) {
-                let name = label.name.to_ascii_lowercase();
+                let name = label.name.to_lowercase();
                 let at = nodes.insert((scope, WireEnd::label(label.id)));
                 let key = (
                     (!label.kind.is_global()).then_some((scope, label.sheet)),
@@ -170,7 +170,7 @@ impl Nodes {
                 for pin in &symbol.pins {
                     let at = nodes.insert((scope, WireEnd::sheet_pin(pin.id)));
                     if let Some(port) =
-                        child.and_then(|c| ports.get(&(*c, pin.name.to_ascii_lowercase())))
+                        child.and_then(|c| ports.get(&(*c, pin.name.to_lowercase())))
                     {
                         nodes.union(at, *port);
                     }
@@ -449,17 +449,23 @@ fn truncated(text: &str, max: usize) -> &str {
 const MAX_NAME: usize = 64;
 
 /// `wanted` if no net took it yet (case-insensitively), else made unique
-/// with the net's ID.
+/// with the net's ID (and a counter if `{base}~{id}` is also already taken).
 fn claim(wanted: &str, id: Id, taken: &mut BTreeSet<String>) -> String {
     let mut name = truncated(wanted, MAX_NAME).to_owned();
-    if taken.contains(&name.to_ascii_lowercase()) {
-        let suffix = format!("~{id}");
+    let mut attempt = 0usize;
+    while taken.contains(&name.to_lowercase()) {
+        let suffix = if attempt == 0 {
+            format!("~{id}")
+        } else {
+            format!("~{id}~{}", attempt + 1)
+        };
         name = format!(
             "{}{suffix}",
             truncated(wanted, MAX_NAME.saturating_sub(suffix.len()))
         );
+        attempt += 1;
     }
-    taken.insert(name.to_ascii_lowercase());
+    taken.insert(name.to_lowercase());
     name
 }
 
@@ -488,16 +494,14 @@ pub fn names(project: &Project) -> BTreeMap<Id, String> {
     let mut local_count: BTreeMap<String, usize> = BTreeMap::new();
     for source in chosen.values() {
         if matches!(source.kind, NameKind::Local | NameKind::Hierarchical) {
-            *local_count
-                .entry(source.name.to_ascii_lowercase())
-                .or_default() += 1;
+            *local_count.entry(source.name.to_lowercase()).or_default() += 1;
         }
     }
     for (net, source) in &chosen {
         if !matches!(source.kind, NameKind::Local | NameKind::Hierarchical) {
             continue;
         }
-        let lower = source.name.to_ascii_lowercase();
+        let lower = source.name.to_lowercase();
         let shared = local_count.get(&lower).copied().unwrap_or(0) > 1 || taken.contains(&lower);
         let wanted = if shared {
             let sheet = qualifier(&source.path.display(project));
@@ -511,7 +515,7 @@ pub fn names(project: &Project) -> BTreeMap<Id, String> {
         if out.contains_key(&net.id) {
             continue;
         }
-        let stored = if taken.contains(&net.name.to_ascii_lowercase()) {
+        let stored = if taken.contains(&net.name.to_lowercase()) {
             default_name(net.id)
         } else {
             net.name.clone()
@@ -723,16 +727,13 @@ pub fn given_names(project: &Project) -> BTreeMap<Id, BTreeSet<String>> {
     let mut out: BTreeMap<Id, BTreeSet<String>> = name_sources(project)
         .into_iter()
         .map(|(id, sources)| {
-            let names = sources
-                .iter()
-                .map(|s| s.name.to_ascii_lowercase())
-                .collect();
+            let names = sources.iter().map(|s| s.name.to_lowercase()).collect();
             (id, names)
         })
         .collect();
     for net in project.nets.iter().filter(|n| !auto_named(n)) {
         out.entry(net.id)
-            .or_insert_with(|| BTreeSet::from([net.name.to_ascii_lowercase()]));
+            .or_insert_with(|| BTreeSet::from([net.name.to_lowercase()]));
     }
     out
 }
@@ -995,4 +996,24 @@ pub fn validate(project: &Project) -> Result<()> {
         return invalid("net names do not match their labels");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_handles_unicode_case_pairs_and_existing_tilde_id_collisions() {
+        let mut taken = BTreeSet::new();
+        assert_eq!(claim("Ω", 1, &mut taken), "Ω");
+        let second = claim("ω", 2, &mut taken);
+        assert_ne!(second.to_lowercase(), "ω");
+        assert_eq!(second, "ω~2");
+
+        // Pre-existing literal "A~2" must not collide when net 2 claims "A".
+        let mut taken = BTreeSet::from(["a".to_owned(), "a~2".to_owned()]);
+        let claimed = claim("A", 2, &mut taken);
+        assert_eq!(claimed, "A~2~2");
+        assert!(name_valid(&claimed));
+    }
 }

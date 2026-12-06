@@ -352,6 +352,9 @@ pub fn check_table(table: &InterfaceTable) -> Result<()> {
         if datum.slot.0 >= table.next_slot {
             return bad("a datum's slot was never allocated");
         }
+        if datum.id.0 == 0 || datum.id.0 >= table.next_datum {
+            return bad("a datum's id was never allocated");
+        }
         if table.retired.binary_search(&datum.slot).is_ok() {
             return bad("a retired slot is in use again");
         }

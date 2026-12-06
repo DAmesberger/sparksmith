@@ -873,14 +873,19 @@ fn check_exceptions(exceptions: &[RequirementException]) -> Result<()> {
     Ok(())
 }
 
-fn check_population(project: &Project, id: Id, population: Option<Population>) -> Result<()> {
+pub(crate) fn check_population(
+    project: &Project,
+    id: Id,
+    population: Option<Population>,
+) -> Result<()> {
     if population == Some(Population::NotPopulated)
         && let Some(i) = project.instance(id)
-        && project
-            .library
-            .component(i.component)
-            .and_then(|c| c.definition.ties.first())
-            .is_some_and(|s| s.form == crate::library::tie::TieForm::Copper)
+        && project.library.component(i.component).is_some_and(|c| {
+            c.definition
+                .ties
+                .iter()
+                .any(|s| s.form == crate::library::tie::TieForm::Copper)
+        })
     {
         return Err(invalid(format!(
             "{} is fabricated copper and is always closed.",

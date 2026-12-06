@@ -355,9 +355,32 @@ fn check_with<'a>(
                 "Choose a Kelvin sense end of {name} to anchor."
             )));
         }
+        for anchor in usage.anchors.values() {
+            let valid_target = project
+                .drawing_instance(anchor.instance)
+                .filter(|other| other.id != instance.id)
+                .and_then(|other| resolve(&project.library, other).ok()?.physical)
+                .and_then(|p| {
+                    p.binding
+                        .definition
+                        .terminal_of(p.footprint.definition.pad(anchor.pad)?.terminal?)
+                })
+                .is_some();
+            if !valid_target {
+                return Err(invalid(format!(
+                    "Anchor {name} on an electrical pad of another part."
+                )));
+            }
+        }
     }
     check_properties(&project.library, component, instance)?;
     part::check_part(&project.library, instance)?;
+    crate::commands::marking::check_marking(
+        &project.library,
+        instance.id,
+        name,
+        &instance.marking,
+    )?;
     let mut placed = BTreeSet::new();
     for occurrence in occurrences {
         if symbol.unit(occurrence.unit).is_none() {
@@ -919,26 +942,17 @@ pub fn next_designator(project: &Project, prefix: &str) -> Result<String> {
             "The component's designator prefix ‘{prefix}’ is not 1–8 uppercase letters; give a designator."
         )));
     }
-    // Numbers already taken under this prefix. At most one per instance
-    // is, so a free number lies within 1..=instances + 1.
-    let taken: BTreeSet<usize> = project
+    // Numbers already taken under this prefix (using Unicode case folding to
+    // match `check_designators`). At most one per instance is taken, so a free
+    // number lies within 1..=instances + 1.
+    let taken: BTreeSet<String> = project
         .instances
         .iter()
-        .filter_map(|i| {
-            let (head, digits) = i.designator.split_at_checked(prefix.len())?;
-            if !head.eq_ignore_ascii_case(prefix)
-                || digits.is_empty()
-                || digits.starts_with('0')
-                || !digits.bytes().all(|b| b.is_ascii_digit())
-            {
-                return None;
-            }
-            digits.parse().ok()
-        })
+        .map(|i| i.designator.to_lowercase())
         .collect();
     (1..=project.instances.len().saturating_add(1))
-        .find(|n| !taken.contains(n))
         .map(|n| format!("{prefix}{n}"))
+        .find(|candidate| !taken.contains(&candidate.to_lowercase()))
         .ok_or_else(|| Error::Limit("No free designator number is left.".into()))
 }
 
@@ -962,6 +976,11 @@ pub fn remove(project: &mut Project, id: Id) -> Result<()> {
         ));
     }
     project.instances.retain(|i| i.id != id);
+    for other in project.instances.iter_mut() {
+        for usage in other.ties.values_mut() {
+            usage.anchors.retain(|_, anchor| anchor.instance != id);
+        }
+    }
     Ok(())
 }
 
