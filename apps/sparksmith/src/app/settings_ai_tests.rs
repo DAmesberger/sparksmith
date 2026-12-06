@@ -882,27 +882,23 @@ fn a_persons_copy_of_a_shipped_workflow_is_named_in_the_list() -> Fallible {
     let (shipped, user) = (temp.path().join("shipped"), temp.path().join("user"));
     let copy = shipped_and_copy(&shipped, &user, "1.1")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
-    let (title, status) = plugins_page::row(listed.first().ok_or("none listed")?);
+    let (title, status, notes) = plugins_page::row(listed.first().ok_or("none listed")?);
     assert!(title.ends_with(" v1.2"), "{title}");
-    assert!(
-        status.starts_with("Shipped · ")
-            && status.contains(&format!(
-                "Your copy in {} is version 1.1, not newer than the shipped 1.2: the shipped one runs.",
-                copy.display()
-            )),
-        "{status}"
+    assert_eq!(status, "Shipped · available");
+    // Said in full, never cut to fit the status.
+    assert_eq!(
+        notes,
+        [format!(
+            "Your copy in {} is version 1.1, not newer than the shipped 1.2: the shipped one runs.",
+            copy.display()
+        )]
     );
     shipped_and_copy(&shipped, &user, "1.3")?;
     let listed = load::list(Some(&shipped), Some(&user), &HostCatalog);
-    let (title, status) = plugins_page::row(listed.first().ok_or("none listed")?);
+    let (title, status, notes) = plugins_page::row(listed.first().ok_or("none listed")?);
     assert!(title.ends_with(" v1.3"), "{title}");
-    assert!(
-        status.starts_with(&format!(
-            "Yours, from {}, in place of the shipped 1.2 · ",
-            copy.display()
-        )),
-        "{status}"
-    );
+    assert_eq!(status, "Yours, in place of the shipped 1.2 · available");
+    assert_eq!(notes, [format!("From {}", copy.display())]);
     Ok(())
 }
 
