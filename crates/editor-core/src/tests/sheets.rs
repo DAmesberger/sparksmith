@@ -1942,3 +1942,85 @@ fn replacing_from_channel_b_maps_the_drawing_and_both_physical_parts() -> Result
     }
     Ok(())
 }
+
+/// C4: per-occurrence `ties` (purpose and Kelvin anchors), `bom_excluded` and
+/// `placement_excluded` on derived hierarchical sheet occurrences must survive
+/// save/reload via `format::encode` / `format::decode`.
+#[test]
+fn repeated_sheet_preserves_ties_and_exclusions_across_save_and_reload() -> Result<()> {
+    use crate::ids::{TerminalId, TieId};
+    use crate::library::tie::{TieForm, TiePurpose, TieSpec, TieUse};
+    use crate::model::Population;
+    let Hier {
+        mut engine, child, ..
+    } = hierarchy()?;
+    let root = engine.project().sheets.first();
+    put_sheet(&mut engine, root, child, "Second")?;
+    let (local, second) = engine
+        .project()
+        .sheets
+        .uses
+        .iter()
+        .flat_map(|u| &u.parts)
+        .find_map(|(&l, &p)| (l != p).then_some((l, p)))
+        .ok_or_else(|| Error::Invalid("missing derived physical instance".into()))?;
+    // Give the component a tie spec so tie uses on the derived occurrence are valid.
+    let mut file = engine.to_file();
+    let comp_ref = file
+        .project
+        .instance(local)
+        .ok_or_else(|| Error::Invalid("missing local".into()))?
+        .component;
+    let comp = file
+        .project
+        .library
+        .components
+        .iter_mut()
+        .find(|c| c.id == comp_ref.id && c.revision == comp_ref.revision)
+        .ok_or_else(|| Error::Invalid("missing component".into()))?;
+    comp.definition.ties.push(TieSpec {
+        id: TieId(1),
+        ends: vec![TerminalId(1), TerminalId(2)],
+        form: TieForm::ZeroOhm,
+    });
+    let expected_tie = TieUse {
+        purpose: TiePurpose::StarGround,
+        anchors: Default::default(),
+    };
+    for inst in file
+        .project
+        .instances
+        .iter_mut()
+        .chain(file.project.sheets.locals.iter_mut())
+    {
+        if inst.id == second {
+            inst.ties.insert(TieId(1), expected_tie.clone());
+            inst.population = Population::NotPopulated;
+            inst.bom_excluded = true;
+            inst.placement_excluded = true;
+        } else if inst.component == comp_ref {
+            inst.ties.insert(TieId(1), TieUse::default());
+        }
+    }
+    let bytes = format::encode(&file)?;
+    let reopened = format::decode(&bytes)?;
+    let after = reopened
+        .project
+        .instance(second)
+        .ok_or_else(|| Error::Invalid("missing reopened derived instance".into()))?;
+    assert_eq!(
+        after.ties.get(&TieId(1)),
+        Some(&expected_tie),
+        "derived sheet occurrence must keep tie purpose and anchors across save/reload"
+    );
+    assert!(
+        after.bom_excluded,
+        "derived sheet occurrence must keep bom_excluded across save/reload"
+    );
+    assert!(
+        after.placement_excluded,
+        "derived sheet occurrence must keep placement_excluded across save/reload"
+    );
+    assert_eq!(after.population, Population::NotPopulated);
+    Ok(())
+}

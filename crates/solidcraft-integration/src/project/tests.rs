@@ -3256,3 +3256,157 @@ fn the_stackup_sets_the_barrel_wall_independently_of_drill_allowance() -> Result
     );
     Ok(())
 }
+
+/// C5: exact `.solidcraft` export and live meshed build must agree under an
+/// active assembly variant: DNP `Library` parts must not leave phantom origin
+/// bodies in exact export, and variant-substituted `Envelope` packages must
+/// export with the substitute's dimensions rather than the base package's.
+#[test]
+fn exact_and_live_builds_agree_on_active_variant_and_dnp() -> Result<()> {
+    use sparksmith_core::library::{PartDefinition, Published};
+    use sparksmith_core::{
+        AssemblyVariant, BindingRef, ComponentRef, DefinitionId, FootprintRef, PackageRef, PartRef,
+        Population, VariantOverride,
+    };
+    let _context = crate::looks::test_context().map(|c| c.enter());
+    let fail = |what: &str| Error::Verification(what.into());
+    // 1. Envelope variant: R1 substituted to a much taller package; R2 is DNP.
+    let mut project = envelope_demo()?;
+    let (r1, r2) = instances(&project)?;
+    let instance = project.instance(r1).ok_or_else(|| fail("R1"))?.clone();
+    let own = instances::resolve(&project.library, &instance).map_err(|e| fail(&e.to_string()))?;
+    let physical = own.physical.ok_or_else(|| fail("R1 physical"))?;
+    let (package, footprint, binding, component) = (
+        physical.package.clone(),
+        physical.footprint.clone(),
+        physical.binding.clone(),
+        own.component.clone(),
+    );
+    let mut new_id = || -> Result<DefinitionId> {
+        project
+            .allocate()
+            .map(DefinitionId)
+            .map_err(|e| fail(&e.to_string()))
+    };
+    let [pkg, fp, bd, part] = [new_id()?, new_id()?, new_id()?, new_id()?];
+    let package_ref = PackageRef::new(pkg, package.revision);
+    let footprint_ref = FootprintRef::new(fp, footprint.revision);
+    let binding_ref = BindingRef::new(bd, binding.revision);
+    let component_ref = ComponentRef::new(component.id, component.revision);
+    let mut taller_package = Published { id: pkg, ..package };
+    taller_package.definition.envelope_nm = [nm(2.0), nm(1.2), nm(4.0)];
+    let mut other_footprint = Published {
+        id: fp,
+        ..footprint
+    };
+    other_footprint.definition.package = package_ref;
+    let mut other_binding = Published { id: bd, ..binding };
+    other_binding.definition.component = component.id;
+    other_binding.definition.package = package_ref;
+    other_binding.definition.footprints = vec![footprint_ref];
+    if let Some(existing) = project
+        .library
+        .components
+        .iter_mut()
+        .find(|c| c.id == component.id && c.revision == component.revision)
+    {
+        existing.definition.implementations.push(binding_ref);
+    }
+    project.library.packages.push(taller_package);
+    project.library.footprints.push(other_footprint);
+    project.library.bindings.push(other_binding);
+    let part_ref = PartRef::new(part, sparksmith_core::Revision::FIRST);
+    project.library.parts.push(Published {
+        id: part,
+        revision: part_ref.revision,
+        meta: sparksmith_core::library::DefinitionMeta {
+            name: "Tall substitute".into(),
+            ..Default::default()
+        },
+        definition: PartDefinition {
+            manufacturer: "ExampleCo".into(),
+            mpn: "EX-TALL-1".into(),
+            component: component_ref,
+            binding: binding_ref,
+            ..PartDefinition::default()
+        },
+    });
+    let variant = project.allocate().map_err(|e| fail(&e.to_string()))?;
+    project.variants.list.push(AssemblyVariant {
+        id: variant,
+        name: "Tall".into(),
+        overrides: [
+            (
+                r1,
+                VariantOverride {
+                    population: None,
+                    part: Some(part_ref),
+                },
+            ),
+            (
+                r2,
+                VariantOverride {
+                    population: Some(Population::NotPopulated),
+                    part: None,
+                },
+            ),
+        ]
+        .into(),
+        reviews: Default::default(),
+    });
+    project.variants.active = Some(variant);
+
+    let exact = build(&project)?;
+    let live = build_flat(&project, &SourceCache::default(), None, Flat::Meshed)?;
+    let r1_height = |model: &NativeModel| -> Result<f64> {
+        let g = model
+            .geometry
+            .iter()
+            .find(|g| {
+                g.item
+                    .and_then(|pick| model.sources.iter().find(|s| s.pick_id == pick))
+                    .is_some_and(|s| s.package_instance() == Some(r1))
+            })
+            .ok_or_else(|| fail("missing R1 body"))?;
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for p in &g.world_mesh().positions {
+            z_min = z_min.min(p.z);
+            z_max = z_max.max(p.z);
+        }
+        Ok(z_max - z_min)
+    };
+    near(r1_height(&live)?, 4.0);
+    near(r1_height(&exact)?, 4.0);
+    assert_eq!(
+        exact.geometry.len(),
+        live.geometry.len(),
+        "exact and live body counts must agree under variant/DNP"
+    );
+
+    // 2. Library-model DNP: marking the placed Library component DNP must not
+    // leave an unplaced phantom occurrence at the origin in exact export.
+    let mut lib_project = library_demo()?;
+    for inst in lib_project.instances.iter_mut() {
+        inst.population = Population::NotPopulated;
+    }
+    let exact_lib = build(&lib_project)?;
+    let live_lib = build_flat(&lib_project, &SourceCache::default(), None, Flat::Meshed)?;
+    assert_eq!(
+        exact_lib.geometry.len(),
+        live_lib.geometry.len(),
+        "DNP library component must leave no phantom body in exact export"
+    );
+    assert!(
+        exact_lib.geometry.iter().all(|g| !matches!(
+            g.kind,
+            BodyKind::ModelBody | BodyKind::ModelLead | BodyKind::PackageBody
+        )),
+        "exact export must not emit phantom model bodies for DNP parts"
+    );
+    assert!(
+        exact_lib.part_bodies(&lib_project)?.is_empty(),
+        "DNP library component must produce no part bodies"
+    );
+    Ok(())
+}

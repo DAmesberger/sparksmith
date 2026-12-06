@@ -153,6 +153,8 @@ pub struct SheetUse {
 pub(crate) struct PhysicalPart {
     pub id: Id,
     pub designator: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub ties: std::collections::BTreeMap<crate::ids::TieId, crate::library::tie::TieUse>,
     #[serde(
         default,
         skip_serializing_if = "crate::library::marking::InstanceMarking::is_default"
@@ -165,6 +167,10 @@ pub(crate) struct PhysicalPart {
         skip_serializing_if = "crate::model::Population::is_populated"
     )]
     pub population: crate::model::Population,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bom_excluded: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub placement_excluded: bool,
 }
 
 /// The project's sheets in page order and the next sheet identity.

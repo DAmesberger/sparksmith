@@ -161,30 +161,73 @@ fn check_units(project: &Project, paths: &[(SheetPath, SheetId)]) -> Result<()> 
     Ok(())
 }
 
-/// These choices belong to the drawing. The designator, board markings,
-/// text offsets and population remain independent on each physical part.
+/// These choices belong to the drawing. The designator, ties, board markings,
+/// text offsets, population and BOM/placement exclusions remain independent on
+/// each physical part. Every field is named so a new field does not compile
+/// until its ownership is decided here and in `format::Stored::of`.
 pub(crate) fn share(target: &mut ComponentInstance, source: &ComponentInstance) {
-    target.component = source.component;
-    target.representation = source.representation;
-    target.physical = source.physical;
-    target.properties.clone_from(&source.properties);
-    target.unused_units.clone_from(&source.unused_units);
-    target.no_connect.clone_from(&source.no_connect);
-    target.functions.clone_from(&source.functions);
-    target.pin_config.clone_from(&source.pin_config);
-    target.part = source.part;
+    let ComponentInstance {
+        component,
+        representation,
+        physical,
+        properties,
+        unused_units,
+        no_connect,
+        functions,
+        pin_config,
+        part,
+        // Per-physical-occurrence fields (kept independently and stored in PhysicalPart).
+        id: _,
+        designator: _,
+        ties: _,
+        marking: _,
+        text_placements: _,
+        board_only: _,
+        population: _,
+        bom_excluded: _,
+        placement_excluded: _,
+    } = source;
+    target.component = *component;
+    target.representation = *representation;
+    target.physical = *physical;
+    target.properties.clone_from(properties);
+    target.unused_units.clone_from(unused_units);
+    target.no_connect.clone_from(no_connect);
+    target.functions.clone_from(functions);
+    target.pin_config.clone_from(pin_config);
+    target.part = *part;
 }
 
 fn shared_equal(a: &ComponentInstance, b: &ComponentInstance) -> bool {
-    a.component == b.component
-        && a.representation == b.representation
-        && a.physical == b.physical
-        && a.properties == b.properties
-        && a.unused_units == b.unused_units
-        && a.no_connect == b.no_connect
-        && a.functions == b.functions
-        && a.pin_config == b.pin_config
-        && a.part == b.part
+    let ComponentInstance {
+        component,
+        representation,
+        physical,
+        properties,
+        unused_units,
+        no_connect,
+        functions,
+        pin_config,
+        part,
+        id: _,
+        designator: _,
+        ties: _,
+        marking: _,
+        text_placements: _,
+        board_only: _,
+        population: _,
+        bom_excluded: _,
+        placement_excluded: _,
+    } = a;
+    *component == b.component
+        && *representation == b.representation
+        && *physical == b.physical
+        && *properties == b.properties
+        && *unused_units == b.unused_units
+        && *no_connect == b.no_connect
+        && *functions == b.functions
+        && *pin_config == b.pin_config
+        && *part == b.part
 }
 
 pub(crate) fn reconcile(

@@ -1854,29 +1854,19 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
     // The board is evaluated once its parts are in, not after every command.
     b.native.defer_evaluation()?;
     stackup_params(&mut b, project)?;
-    b.params(&object_params(project, &pads)?)?;
+    let placed = placed_parts(project)?;
+    b.params(&object_params(project, &placed, &pads)?)?;
     // What an edit rarely changes comes first in the design's history, so
     // evaluating an edit reuses it: the generated and library package
     // models and the via definitions, then the fills, then the parts and
     // copper. The laminate comes last (see there).
-    for placement in &project.placements {
-        let Some(physical) = project
-            .instance(placement.instance)
-            .and_then(|instance| instances::resolve(&project.library, instance).ok())
-            .and_then(|r| r.physical)
-        else {
-            continue;
-        };
-        let package = &physical.package.definition;
-        let stem = models::definition_name(physical.package.id, physical.package.revision.0);
-        match &package.model {
-            PackageModel::Library(use_) => {
-                b.define_library(&stem, library_model(project, use_)?)?
+    for part in &placed {
+        match part.model {
+            PartModel::Library(library) => b.define_library(&part.stem, library)?,
+            PartModel::PartFile(use_, bytes) => {
+                b.define_part(&part.stem, use_, bytes, Some(part.package))?;
             }
-            PackageModel::PartFile(use_) => {
-                b.define_part(&stem, use_, part_bytes(project, use_)?, Some(package))?;
-            }
-            _ => {}
+            PartModel::Envelope => {}
         }
     }
     let mut styles = via_styles(&mut b, project, &plan.vias)?;
@@ -1903,7 +1893,7 @@ fn build_on(mut b: Builder, project: &Project) -> Result<NativeModel> {
         &mut sources,
         &mut joints,
     )?;
-    for part in placed_parts(project)? {
+    for part in placed {
         let prefix = format!("instance_{}", part.instance.id);
         let (created, occurrence) = match part.model {
             PartModel::Library(library) => {
@@ -2720,29 +2710,27 @@ const MAX_IMPORTED_PARAMS: usize = 8192;
 /// ends and width.
 fn object_params(
     project: &Project,
+    placed: &[PlacedPart<'_>],
     pads: &[PlacedPad<'_>],
 ) -> Result<Vec<(String, f64, &'static str)>> {
     let mut out = Vec::new();
+    let fitted: std::collections::BTreeMap<Id, &PlacedPart<'_>> =
+        placed.iter().map(|p| (p.instance.id, p)).collect();
     for placement in &project.placements {
         let instance = project
             .instance(placement.instance)
             .ok_or_else(|| Error::Invalid("missing instance".into()))?;
-        let physical = instances::resolve(&project.library, instance)
-            .ok()
-            .and_then(|r| r.physical)
-            .ok_or_else(|| {
-                Error::Invalid("placed instance has no physical implementation".into())
-            })?;
         let prefix = format!("instance_{}", instance.id);
         out.push((format!("{prefix}_x"), placement.position[0], "mm"));
         out.push((format!("{prefix}_y"), placement.position[1], "mm"));
         out.push((format!("{prefix}_angle"), placement.rotation_deg, "deg"));
-        let package = &physical.package.definition;
-        for (axis, value) in ["length", "width", "height"]
-            .into_iter()
-            .zip(package.envelope())
-        {
-            out.push((format!("{prefix}_{axis}"), value, "mm"));
+        if let Some(part) = fitted.get(&instance.id) {
+            for (axis, value) in ["length", "width", "height"]
+                .into_iter()
+                .zip(part.package.envelope())
+            {
+                out.push((format!("{prefix}_{axis}"), value, "mm"));
+            }
         }
     }
     for pad in pads {
