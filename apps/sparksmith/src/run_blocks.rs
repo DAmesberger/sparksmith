@@ -712,14 +712,31 @@ type Decoded = (String, Result<(egui::ColorImage, String), String>);
 /// Largest blob picture decoded, in bytes of PNG: the bound a run holds
 /// a picture to.
 const MAX_PICTURE_BYTES: usize = sparksmith_assist::engine::held::MAX_PICTURE_BYTES;
+/// Largest run file read when looking up a picture blob.
+const MAX_RUN_FILE_BYTES: u64 = 128 * 1024 * 1024;
+/// Largest decoded PNG side length, matching help-sheet media limits.
+const MAX_PICTURE_DIM: u32 = 4096;
+/// Largest pixel buffer allocated while decoding a PNG blob.
+const MAX_PICTURE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The picture in the blob `handle` of the run kept at `run_file`: an
 /// object with `media_type` `image/png` and base64 `data` (as
 /// `assist.document_page` replies), named by its `text` or `title`.
 fn read_picture(run_file: &Path, handle: &str) -> Result<(egui::ColorImage, String), String> {
     use base64::Engine as _;
-    let text = std::fs::read_to_string(run_file).map_err(|e| e.to_string())?;
-    let kept: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    use std::io::Read as _;
+    let file = std::fs::File::open(run_file).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(MAX_RUN_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() as u64 > MAX_RUN_FILE_BYTES {
+        return Err(format!(
+            "run file exceeds {} MiB limit",
+            MAX_RUN_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let kept: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
     let blob = &kept["run"]["blobs"]["held"][handle];
     if blob["media_type"] != "image/png" {
         return Err(format!("{handle} holds no PNG picture"));
@@ -731,9 +748,17 @@ fn read_picture(run_file: &Path, handle: &str) -> Result<(egui::ColorImage, Stri
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|e| e.to_string())?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
+    if bytes.len() > MAX_PICTURE_BYTES {
+        return Err(format!("{handle} is larger than a picture may be"));
+    }
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PICTURE_DIM);
+    limits.max_image_height = Some(MAX_PICTURE_DIM);
+    limits.max_alloc = Some(MAX_PICTURE_ALLOC_BYTES);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|e| e.to_string())?.into_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     let picture = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     let name = blob["title"]

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "plugin-run",
-  "about": "What a plugin run may reach, owned by the app and not by any plugin (docs/decision-engine.md §8): what the chat may reach, and the kicad module up to an ask, for the KiCad-import plugin. A run gets the smaller of this and its plugin's manifest reach; the chat's own model has no kicad module, so a KiCad project is imported only through the plugin's rules. Settings reach lets a run list the library folders (library.sources), so a part design publishes can go to the person's folder; changing a folder is Ask class and asks the person.",
+  "about": "What a plugin run may reach, owned by the app and not by any plugin (docs/decision-engine.md §8): what the chat may reach, and the kicad module up to an ask, for the KiCad-import plugin. A run gets the smaller of this and its plugin's manifest reach; the chat's own model has no kicad module, so a KiCad project is imported only through the plugin's rules. Settings and the network are out of reach because reach lists neither; `entries` names the two exceptions a part needs to go to the person's library: listing their library folders, and making their own library on their Allow.",
   "modules": {
     "help": "read",
     "project": "edit",
@@ -18,6 +18,7 @@
     "assist": "edit",
     "view": "show"
   },
-  "reach": ["window", "files", "settings", "runtime"],
-  "unasked": ["library.publish", "library.publish_with_parts"]
+  "reach": ["window", "files", "runtime"],
+  "unasked": ["library.publish", "library.publish_with_parts"],
+  "entries": ["library.sources", "library.source.personal"]
 }
