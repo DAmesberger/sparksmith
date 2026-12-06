@@ -434,3 +434,34 @@ fn plugin_limits_are_the_persons_else_the_defaults_and_held_to_their_bounds() ->
     assert_eq!(read(&path)?, read_back);
     Ok(())
 }
+
+/// A profile's name is a file name in the person's profile folder, never a
+/// path: a name that climbs out of it, or is absolute, is refused before
+/// anything is read, written or deleted (audit C10).
+#[test]
+fn a_profile_name_that_is_a_path_is_refused_and_nothing_is_touched() -> Fallible {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("assist-profiles");
+    std::fs::create_dir_all(&folder)?;
+    let victim = dir.path().join("victim.json");
+    std::fs::write(&victim, "{}")?;
+    let absolute = dir.path().join("victim").display().to_string();
+    for name in ["../victim", absolute.as_str(), "sub/../../victim", ""] {
+        let why = remove_profile(&folder, name)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(why.contains("not a profile name"), "{name:?}: {why}");
+        assert!(
+            victim.is_file(),
+            "{name:?} deleted a file outside the folder"
+        );
+        let why = save_profile(&folder, name, "{}")
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(why.contains("not a profile name"), "{name:?}: {why}");
+        assert_eq!(std::fs::read_to_string(&victim)?, "{}");
+    }
+    Ok(())
+}
