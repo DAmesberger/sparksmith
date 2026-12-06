@@ -33,10 +33,17 @@ pub(super) fn plugins(ui: &mut egui::Ui, state: &mut State) {
         kit::note(ui, "No workflow is installed.");
     }
     let mut next = settings.clone();
-    for listed in &state.workflows {
+    for (n, listed) in state.workflows.iter().enumerate() {
+        // A rule between workflows, so each one's fields read as its own.
+        if n > 0 {
+            kit::rule(ui);
+        }
         ui.push_id(("plugin", listed.id.as_str()), |ui| {
-            let (title, status) = row(listed);
+            let (title, status, notes) = row(listed);
             kit::value_row(ui, &title, &status);
+            for note in &notes {
+                kit::note(ui, note);
+            }
             let plugin = listed
                 .loaded
                 .as_ref()
@@ -86,30 +93,31 @@ pub(super) fn limit_rows(ui: &mut egui::Ui, limits: &mut PluginLimits) {
     );
 }
 
-/// A workflow's title with its version, and where it comes from (a copy of
-/// the person's with its folder) and whether it can run here, or why not.
-pub(super) fn row(listed: &Listed) -> (String, String) {
-    let place = listed.folder.display();
+/// A workflow's title with its version; a short status: where it comes
+/// from and whether it can run here; and the notes said in full under it:
+/// the folder of a copy of the person's, why one cannot run, and a copy of
+/// theirs that is not used.
+pub(super) fn row(listed: &Listed) -> (String, String, Vec<String>) {
     let source = match (listed.source, &listed.replaces) {
         (Source::Shipped, _) => "Shipped".to_owned(),
-        (Source::User, Some(shipped)) => {
-            format!("Yours, from {place}, in place of the shipped {shipped}")
-        }
-        (Source::User, None) => format!("Yours, from {place}"),
+        (Source::User, Some(shipped)) => format!("Yours, in place of the shipped {shipped}"),
+        (Source::User, None) => "Yours".to_owned(),
     };
     let title = match &listed.loaded {
         Some(l) => format!("{} v{}", l.workflow.title, l.workflow.version),
         None => listed.id.clone(),
     };
-    let mut status = if listed.available() {
+    let status = if listed.available() {
         format!("{source} · available")
     } else {
-        format!("{source} · unavailable: {}", listed.why_not.join("; "))
+        format!("{source} · unavailable")
     };
-    // A copy of the person's that is not used is named beside the shipped one.
-    if let Some(unused) = &listed.unused {
-        status.push_str(" · ");
-        status.push_str(unused);
+    let mut notes = Vec::new();
+    if listed.source == Source::User {
+        notes.push(format!("From {}", listed.folder.display()));
     }
-    (title, status)
+    notes.extend(listed.why_not.iter().cloned());
+    // A copy of the person's that is not used is named beside the shipped one.
+    notes.extend(listed.unused.iter().cloned());
+    (title, status, notes)
 }
