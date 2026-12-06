@@ -944,6 +944,7 @@ fn the_corpus_cases_score_against_their_truth_with_the_oracle_as_the_person() ->
             cases: &folders,
             out: Some(&out),
             log: None,
+            answers: Default::default(),
         },
         &mut backend,
         // A fresh session for every case, as the bench command gives: a case
