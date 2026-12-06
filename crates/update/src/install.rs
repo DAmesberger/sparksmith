@@ -65,14 +65,90 @@ const DESKTOP_FILE: &str = "share/applications/io.sparksmith.app.desktop";
 const MIME_FILE: &str = "share/mime/packages/io.sparksmith.app.xml";
 const ICON_FILE: &str = "share/icons/hicolor/scalable/apps/io.sparksmith.app.svg";
 
+/// A system Sparksmith has a package for that updates in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Platform {
+    LinuxX86_64,
+    WindowsX86_64,
+}
+
+/// Where a package's parts are, relative to its folder.
+struct Layout {
+    desktop: &'static str,
+    cli: &'static str,
+    library: &'static str,
+}
+
+impl Platform {
+    /// This build's system, when it has such a package.
+    pub fn this() -> Option<Platform> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => Some(Platform::LinuxX86_64),
+            ("windows", "x86_64") => Some(Platform::WindowsX86_64),
+            _ => None,
+        }
+    }
+
+    /// The folder the package unpacks to.
+    pub fn top_folder(self, version: &str) -> String {
+        let system = match self {
+            Platform::LinuxX86_64 => "linux-x86_64",
+            Platform::WindowsX86_64 => "windows-x86_64",
+        };
+        format!(
+            "{}-{version}-{system}",
+            sparksmith_core::product::SHORT_NAME
+        )
+    }
+
+    /// The package a release carries for this system, by its fixed name.
+    pub fn asset_name(self, version: &str) -> String {
+        let extension = match self {
+            Platform::LinuxX86_64 => "tar.xz",
+            Platform::WindowsX86_64 => "zip",
+        };
+        format!("{}.{extension}", self.top_folder(version))
+    }
+
+    fn layout(self) -> Layout {
+        match self {
+            Platform::LinuxX86_64 => Layout {
+                desktop: "bin/sparksmith-desktop",
+                cli: "bin/sparksmith",
+                library: "share/sparksmith/library",
+            },
+            Platform::WindowsX86_64 => Layout {
+                desktop: "sparksmith-desktop.exe",
+                cli: "sparksmith.exe",
+                library: "library",
+            },
+        }
+    }
+
+    fn unpack(
+        self,
+        archive: &Path,
+        into: &Path,
+        top: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<PathBuf, String> {
+        match self {
+            Platform::LinuxX86_64 => crate::unpack::unpack_tar_xz(archive, into, top, cancelled),
+            Platform::WindowsX86_64 => crate::unpack::unpack_zip(archive, into, top, cancelled),
+        }
+    }
+}
+
 /// How this copy is installed, which decides how it is updated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Shape {
-    /// The unpacked package folder.
+    /// The unpacked Linux package folder.
     Folder(PathBuf),
     /// A prefix `install.sh` copied it into.
     Installed(PathBuf),
-    /// Neither (a build from source, another package): no Update now.
+    /// The unpacked Windows package folder.
+    WindowsFolder(PathBuf),
+    /// None of these (a build from source, another package): no Update now.
     Other,
 }
 
@@ -85,8 +161,17 @@ impl Shape {
     /// The installation's root: the folder, or the prefix.
     fn root(&self) -> Option<&Path> {
         match self {
-            Shape::Folder(dir) => Some(dir),
+            Shape::Folder(dir) | Shape::WindowsFolder(dir) => Some(dir),
             Shape::Installed(prefix) => Some(prefix),
+            Shape::Other => None,
+        }
+    }
+
+    /// The system whose package this installation takes.
+    fn platform(&self) -> Option<Platform> {
+        match self {
+            Shape::Folder(_) | Shape::Installed(_) => Some(Platform::LinuxX86_64),
+            Shape::WindowsFolder(_) => Some(Platform::WindowsX86_64),
             Shape::Other => None,
         }
     }
@@ -94,41 +179,56 @@ impl Shape {
 
 /// The installation of the program at `exe` (its canonical path).
 pub fn detect(exe: &Path) -> Shape {
-    if !cfg!(target_os = "linux") || exe.file_name().is_none_or(|n| n != DESKTOP) {
-        return Shape::Other;
-    }
-    let Some(root) = exe
-        .parent()
-        .filter(|b| b.file_name().is_some_and(|n| n == "bin"))
-        .and_then(Path::parent)
-    else {
+    Platform::this().map_or(Shape::Other, |platform| detect_on(platform, exe))
+}
+
+/// The installation of the program at `exe` on `platform`.
+pub(crate) fn detect_on(platform: Platform, exe: &Path) -> Shape {
+    let Some(name) = exe.file_name() else {
         return Shape::Other;
     };
-    if !root.join("share/sparksmith/library").is_dir() {
-        return Shape::Other;
-    }
-    if root.join("install.sh").is_file() {
-        Shape::Folder(root.to_path_buf())
-    } else {
-        Shape::Installed(root.to_path_buf())
+    match platform {
+        Platform::LinuxX86_64 => {
+            let Some(root) = exe
+                .parent()
+                .filter(|b| b.file_name().is_some_and(|n| n == "bin"))
+                .and_then(Path::parent)
+                .filter(|_| name == DESKTOP)
+            else {
+                return Shape::Other;
+            };
+            if !root.join(platform.layout().library).is_dir() {
+                Shape::Other
+            } else if root.join("install.sh").is_file() {
+                Shape::Folder(root.to_path_buf())
+            } else {
+                Shape::Installed(root.to_path_buf())
+            }
+        }
+        Platform::WindowsX86_64 => {
+            let layout = platform.layout();
+            match exe.parent() {
+                Some(root)
+                    if name.to_string_lossy().eq_ignore_ascii_case(layout.desktop)
+                        && root.join(layout.library).is_dir()
+                        && root.join(layout.cli).is_file() =>
+                {
+                    Shape::WindowsFolder(root.to_path_buf())
+                }
+                _ => Shape::Other,
+            }
+        }
     }
 }
 
 /// The package a release carries for this system, by its fixed name.
 pub fn asset_name(version: &str) -> Option<String> {
-    Some(format!("{}.tar.xz", top_folder(version)?))
+    Some(Platform::this()?.asset_name(version))
 }
 
 /// The folder the package unpacks to.
 pub fn top_folder(version: &str) -> Option<String> {
-    let platform = match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => "linux-x86_64",
-        _ => return None,
-    };
-    Some(format!(
-        "{}-{version}-{platform}",
-        sparksmith_core::product::SHORT_NAME
-    ))
+    Some(Platform::this()?.top_folder(version))
 }
 
 /// The steps a person sees.
@@ -268,7 +368,10 @@ impl Default for Hooks<'_> {
 
 /// How a test stops an installing step (only tests make one).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code))]
+#[cfg_attr(
+    not(all(test, target_os = "linux", target_arch = "x86_64")),
+    expect(dead_code)
+)]
 pub(crate) enum Halt {
     /// The step fails: the steps taken are undone.
     Fail(String),
@@ -313,8 +416,11 @@ pub(crate) fn run_with(
         Err(_) => release.clone(),
     };
     let version = release.version_text();
-    let name = asset_name(&version).ok_or("there's no package of Sparksmith for this system")?;
-    let top = top_folder(&version).ok_or("there's no package of Sparksmith for this system")?;
+    let platform = shape
+        .platform()
+        .ok_or("there's no package of Sparksmith for this system")?;
+    let name = platform.asset_name(&version);
+    let top = platform.top_folder(&version);
     let asset = release
         .asset(&name)
         .ok_or_else(|| format!("{} has no package {name}", release.tag))?;
@@ -371,11 +477,11 @@ pub(crate) fn run_with(
         progress
             .at(Step::Unpacking)
             .map_err(|e| Stop::Failed(e.to_string()))?;
-        let unpacked = crate::unpack::unpack_tar_xz(&package, &staging.join("new"), &top, &|| {
+        let unpacked = platform.unpack(&package, &staging.join("new"), &top, &|| {
             progress.cancelled()
         })?;
         let _ = std::fs::remove_file(&package);
-        check_package(&unpacked, &version)?;
+        check_package(&unpacked, platform, &version)?;
         progress
             .at(Step::Installing)
             .map_err(|e| Stop::Failed(e.to_string()))?;
@@ -383,6 +489,9 @@ pub(crate) fn run_with(
             Shape::Folder(dir) => swap_folder(dir, &unpacked, &staging, &version, hooks.before),
             Shape::Installed(prefix) => {
                 install_into(prefix, &unpacked, &staging, &version, hooks.before)
+            }
+            Shape::WindowsFolder(dir) => {
+                replace_entries(dir, &unpacked, &staging, &version, hooks.before)
             }
             Shape::Other => Err(Stop::Failed(
                 "this installation can't replace itself".into(),
@@ -423,7 +532,8 @@ fn get(net: &Net, progress: &Progress, url: &str) -> Result<Vec<u8>, FetchError>
 }
 
 /// Where the staging folder goes: beside what it replaces, on the same file
-/// system, so the swap is renames.
+/// system, so the swap is renames. In a Windows folder it goes inside, so
+/// only that folder has to be writable.
 fn staging_parent(shape: &Shape) -> Result<PathBuf, String> {
     match shape {
         Shape::Folder(dir) => dir
@@ -431,12 +541,13 @@ fn staging_parent(shape: &Shape) -> Result<PathBuf, String> {
             .map(Path::to_path_buf)
             .ok_or_else(|| format!("{} has no folder around it", dir.display())),
         Shape::Installed(prefix) => Ok(prefix.join("share")),
+        Shape::WindowsFolder(dir) => Ok(dir.clone()),
         Shape::Other => Err("this installation can't replace itself".into()),
     }
 }
 
-/// The places to write are writable, have room and exchange folders in one
-/// step, before anything is fetched.
+/// The places to write are writable, have room and (for the Linux shapes)
+/// exchange folders in one step, before anything is fetched.
 fn preflight(
     shape: &Shape,
     staging_parent: &Path,
@@ -471,6 +582,10 @@ fn preflight(
             needed / 1_000_000
         ));
     }
+    if matches!(shape, Shape::WindowsFolder(_)) {
+        // Each part is renamed aside and the new one renamed in: no swap.
+        return Ok(());
+    }
     exchanges(staging_parent).map_err(|e| {
         format!(
             "Sparksmith can't replace itself: the file system of {} can't swap two folders in one step ({e}). Download the package and unpack it yourself.",
@@ -504,24 +619,38 @@ fn free_space(dir: &Path) -> Option<u64> {
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// The room on the disk that holds `dir` (unknown on a network share).
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    // A canonical path is `\\?\C:\…`; the disks are named `C:\`.
+    let text = dir.to_string_lossy();
+    let dir = match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => dir.to_path_buf(),
+    };
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
+    disks
+        .iter()
+        .filter(|disk| dir.starts_with(disk.mount_point()))
+        .max_by_key(|disk| disk.mount_point().as_os_str().len())
+        .map(sysinfo::Disk::available_space)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
 /// The unpacked package holds the programs and the library, and its command
 /// line reports `version`: a wrong or damaged package stops here.
-fn check_package(folder: &Path, version: &str) -> Result<(), String> {
-    for part in [
-        format!("bin/{DESKTOP}"),
-        format!("bin/{CLI}"),
-        "share/sparksmith/library".into(),
-    ] {
-        if !folder.join(&part).exists() {
+fn check_package(folder: &Path, platform: Platform, version: &str) -> Result<(), String> {
+    let layout = platform.layout();
+    for part in [layout.desktop, layout.cli, layout.library] {
+        if !folder.join(part).exists() {
             return Err(format!("the package has no {part}"));
         }
     }
-    let first = reported_version(&folder.join("bin").join(CLI))?;
+    let first = reported_version(&folder.join(layout.cli))?;
     if !first.split_whitespace().any(|w| w == version) {
         return Err(format!(
             "the package's program reports “{first}”, not {version}"
@@ -538,13 +667,28 @@ fn reported_version(program: &Path) -> Result<String, String> {
 
 /// Run `program args` and its standard output, given up after `limit`.
 fn run_for_output(program: &Path, args: &[&str], limit: Duration) -> Result<String, String> {
-    let mut child = std::process::Command::new(program)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("{} could not start: {e}", program.display()))?;
+    let spawn = || {
+        std::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+    };
+    // A program just unpacked can be "busy" for a moment on Linux: another
+    // thread of this process that forks before its exec briefly holds the
+    // unpacking's write handle. That passes; anything else is an answer.
+    let mut tries = 0;
+    let mut child = loop {
+        match spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => break result,
+        }
+    }
+    .map_err(|e| format!("{} could not start: {e}", program.display()))?;
     let start = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -844,6 +988,50 @@ fn install_into(
     })
 }
 
+/// Windows folder: each part of the unpacked package (the programs, the
+/// library, the licences) takes the place of the part of that name in
+/// `dir`, the old part moved into the staging folder. Windows lets a
+/// running program be renamed, not deleted, so the old programs wait there
+/// until the next start. The programs go last: a step that fails, or a
+/// crash, undoes the parts before them, and the copy stays the old one.
+fn replace_entries(
+    dir: &Path,
+    unpacked: &Path,
+    staging: &Path,
+    version: &str,
+    before: &dyn Fn(&str) -> Result<(), Halt>,
+) -> Result<Outcome, Stop> {
+    let layout = Platform::WindowsX86_64.layout();
+    let mut names: Vec<String> = std::fs::read_dir(unpacked)
+        .map_err(|e| format!("{}: {e}", unpacked.display()))?
+        .map(|entry| {
+            entry
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .map_err(|e| format!("{}: {e}", unpacked.display()))
+        })
+        .collect::<Result<_, _>>()?;
+    let rank = |name: &str| match name {
+        n if n == layout.cli => 1,
+        n if n == layout.desktop => 2,
+        _ => 0,
+    };
+    names.sort_by(|a, b| rank(a).cmp(&rank(b)).then(a.cmp(b)));
+    let old = staging.join("old");
+    std::fs::create_dir(&old).map_err(|e| format!("{}: {e}", old.display()))?;
+    let mut steps = steps(staging, version, before);
+    guarded(&mut steps, |steps| {
+        for name in &names {
+            steps.replace(name, &dir.join(name), &unpacked.join(name), &old.join(name))?;
+        }
+        Ok(())
+    })?;
+    Ok(Outcome {
+        version: version.to_string(),
+        program: dir.join(layout.desktop),
+        old_library: old.join(layout.library),
+    })
+}
+
 /// The desktop file with its `Exec` line starting `program`, as `install.sh`
 /// writes it, quoted as the desktop entry specification asks: inside the
 /// double quotes `"`, `` ` ``, `$` and `\` are escaped, every backslash is
@@ -947,7 +1135,9 @@ fn remove_if_ours(old: &Path) {
 /// this build's version `current`. Only what the updater made goes; nothing
 /// is done while another process holds the installation's lock.
 pub fn clean_up(shape: &Shape, current: &str) {
-    let (Ok(parent), Some(root)) = (staging_parent(shape), shape.root()) else {
+    let (Ok(parent), Some(root), Some(platform)) =
+        (staging_parent(shape), shape.root(), shape.platform())
+    else {
         return;
     };
     let Ok(Some(_lock)) = lock::try_lock(&parent) else {
@@ -989,7 +1179,7 @@ pub fn clean_up(shape: &Shape, current: &str) {
     if in_doubt {
         return;
     }
-    let ours = reported_version(&root.join("bin").join(CLI))
+    let ours = reported_version(&root.join(platform.layout().cli))
         .is_ok_and(|line| line.split_whitespace().any(|w| w == current));
     if !ours {
         return;
@@ -1019,7 +1209,8 @@ fn remove_placed(shape: &Shape) {
     }
 }
 
-/// The old copy or the old programs an update leaves.
+/// The old copy or the old programs an update leaves (a Windows folder's
+/// old parts are inside the staging folder).
 fn old_things(shape: &Shape) -> Vec<PathBuf> {
     match shape {
         Shape::Folder(dir) => old_folder(dir).into_iter().collect(),
@@ -1028,7 +1219,7 @@ fn old_things(shape: &Shape) -> Vec<PathBuf> {
             .flat_map(|p| [format!(".{p}.old"), format!(".{p}.update")])
             .map(|n| prefix.join("bin").join(n))
             .collect(),
-        Shape::Other => Vec::new(),
+        Shape::WindowsFolder(_) | Shape::Other => Vec::new(),
     }
 }
 

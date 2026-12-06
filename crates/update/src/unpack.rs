@@ -28,6 +28,95 @@ pub fn unpack_tar_xz(
     result
 }
 
+/// Unpack the zip `archive` into `into`, as [`unpack_tar_xz`] does.
+pub fn unpack_zip(
+    archive: &Path,
+    into: &Path,
+    top: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir(into).map_err(|e| format!("{}: {e}", into.display()))?;
+    let result = read_zip(archive, into, top, cancelled).and_then(|()| {
+        let folder = into.join(top);
+        if folder.is_dir() {
+            Ok(folder)
+        } else {
+            Err(format!("the package has no folder {top}"))
+        }
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(into);
+    }
+    result
+}
+
+fn read_zip(
+    archive: &Path,
+    into: &Path,
+    top: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let file = std::fs::File::open(archive).map_err(|e| format!("{}: {e}", archive.display()))?;
+    let mut zip = zip::ZipArchive::new(BufReader::new(file))
+        .map_err(|e| format!("the package isn't a readable zip: {e}"))?;
+    if zip.len() > MAX_ENTRIES {
+        return Err(format!("the package has more than {MAX_ENTRIES} entries"));
+    }
+    let mut bytes = 0u64;
+    for index in 0..zip.len() {
+        if cancelled() {
+            return Err("cancelled".into());
+        }
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|e| format!("the package's zip: {e}"))?;
+        let name = entry
+            .name()
+            .map_err(|e| format!("the package's zip: {e}"))?
+            .into_owned();
+        // Zip names separate with `/` only; a `\` or a drive would read
+        // differently on Windows.
+        if name.contains('\\') || name.contains(':') {
+            return Err(format!("the package holds an unsafe path: {name}"));
+        }
+        let relative = checked_path(Path::new(&name), top)?;
+        let target = into.join(&relative);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+            continue;
+        }
+        if entry.is_symlink() || !entry.is_file() {
+            return Err(format!(
+                "the package holds {name}, which is no file or folder"
+            ));
+        }
+        let size = entry.size();
+        bytes = bytes.saturating_add(size);
+        if bytes > MAX_UNPACKED {
+            return Err("the package unpacks to more than 4 GiB".into());
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let executable = entry.unix_mode().is_some_and(|m| m & 0o111 != 0);
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&target)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        // One byte past the stated size shows an entry that lies about it.
+        let copied = std::io::copy(&mut (&mut entry).take(size.saturating_add(1)), &mut out)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        if copied != size {
+            return Err(format!("{name} isn't the size the package states"));
+        }
+        out.flush()
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        set_mode(&target, executable)?;
+    }
+    Ok(())
+}
+
 fn unpack_inner(
     archive: &Path,
     into: &Path,
@@ -328,6 +417,105 @@ pub(crate) mod tests {
         let result = unpack_tar_xz(&archive, &dir.path().join("out"), "top", &|| true);
         assert_eq!(result, Err("cancelled".into()));
         assert!(!dir.path().join("out").exists());
+        Ok(())
+    }
+
+    /// What a zip entry is.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Zipped {
+        File(u32),
+        Dir,
+        Link,
+    }
+
+    /// A zip of `entries` (name, kind, data) at `path`.
+    pub(crate) fn zip_file(
+        path: &Path,
+        entries: &[(&str, Zipped, &[u8])],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path)?);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, kind, data) in entries {
+            match kind {
+                Zipped::File(mode) => {
+                    zip.start_file(*name, options.unix_permissions(*mode))?;
+                    zip.write_all(data)?;
+                }
+                Zipped::Dir => zip.add_directory(*name, options)?,
+                Zipped::Link => zip.add_symlink(*name, "/etc/passwd", options)?,
+            }
+        }
+        zip.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_zip_package_unpacks_its_folder() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("p.zip");
+        zip_file(
+            &archive,
+            &[
+                ("top/sparksmith.exe", Zipped::File(0o755), b"program"),
+                ("top/library/note.txt", Zipped::File(0o644), b"note"),
+                ("top/empty/", Zipped::Dir, b""),
+            ],
+        )?;
+        let into = dir.path().join("out");
+        let folder = unpack_zip(&archive, &into, "top", &|| false)?;
+        assert_eq!(folder, into.join("top"));
+        assert_eq!(std::fs::read(folder.join("library/note.txt"))?, b"note");
+        assert_eq!(std::fs::read(folder.join("sparksmith.exe"))?, b"program");
+        assert!(folder.join("empty").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_zip_entries_are_refused_and_leave_nothing() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let cases: &[(&str, Zipped, &str)] = &[
+            ("top/../evil", Zipped::File(0o644), "unsafe path"),
+            ("/etc/evil", Zipped::File(0o644), "unsafe path"),
+            ("top\\..\\evil", Zipped::File(0o644), "unsafe path"),
+            ("C:/evil", Zipped::File(0o644), "unsafe path"),
+            ("other/file", Zipped::File(0o644), "outside its folder"),
+            ("top/link", Zipped::Link, "no file or folder"),
+        ];
+        for (name, kind, why) in cases {
+            let dir = tempfile::tempdir()?;
+            let archive = dir.path().join("p.zip");
+            zip_file(
+                &archive,
+                &[("top/ok", Zipped::File(0o644), b"ok"), (name, *kind, b"x")],
+            )?;
+            let into = dir.path().join("out");
+            let result = unpack_zip(&archive, &into, "top", &|| false);
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains(why)),
+                "{name}: {result:?}"
+            );
+            assert!(!into.exists(), "{name}: nothing is left");
+            assert!(!dir.path().join("evil").exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_zip_without_its_folder_not_a_zip_or_cancelled_is_refused()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("p.zip");
+        zip_file(&archive, &[("top/a", Zipped::File(0o644), b"a")])?;
+        let result = unpack_zip(&archive, &dir.path().join("out"), "elsewhere", &|| false);
+        assert!(result.is_err_and(|e| e.contains("outside its folder")));
+        let result = unpack_zip(&archive, &dir.path().join("out"), "top", &|| true);
+        assert_eq!(result, Err("cancelled".into()));
+        assert!(!dir.path().join("out").exists());
+        std::fs::write(&archive, b"not a zip")?;
+        let result = unpack_zip(&archive, &dir.path().join("out2"), "top", &|| false);
+        assert!(result.is_err_and(|e| e.contains("readable zip")));
+        assert!(!dir.path().join("out2").exists());
         Ok(())
     }
 }
