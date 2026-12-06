@@ -57,8 +57,7 @@ impl Reference {
             offset_nm: [nm(offset[0])?, nm(offset[1])?, nm(offset[2])?],
             rotation_deg: triple("rotate", [0.0; 3])?,
             scale,
-            hidden: node.child("hide").is_some()
-                || node.args().iter().any(|n| n.atom() == Some("hide")),
+            hidden: node.flag("hide"),
         })
     }
 }
@@ -277,6 +276,14 @@ mod tests {
         let legacy = Reference::read(&root)?;
         assert_eq!(legacy.offset_nm[0].to_mm_f64(), 25.4);
         assert!(legacy.hidden);
+        let shown = Reference::read(&crate::sexpr::parse(
+            br#"(model "body.step" (offset (xyz 0 0 0)) (hide no))"#,
+        )?)?;
+        assert!(!shown.hidden);
+        let hidden = Reference::read(&crate::sexpr::parse(
+            br#"(model "body.step" (offset (xyz 0 0 0)) (hide yes))"#,
+        )?)?;
+        assert!(hidden.hidden);
         Ok(())
     }
     #[test]

@@ -424,8 +424,10 @@ pub fn import_into(
     };
     let mut labelled = std::collections::BTreeSet::new();
     let mut unlabelled_places = Vec::new();
-    let mut first_units: Vec<Option<crate::sheets::UnitPlace>> = Vec::new();
-    let mut later_units: Vec<Vec<crate::sheets::UnitPlace>> = Vec::new();
+    let mut unit_plans: Vec<(
+        Option<crate::sheets::UnitPlace>,
+        Vec<crate::sheets::UnitPlace>,
+    )> = Vec::with_capacity(board.footprints.len());
     // Instances on the sheet, then on the board, in batches.
     let mut taken = std::collections::BTreeSet::new();
     let mut place = Vec::with_capacity(board.footprints.len());
@@ -464,6 +466,7 @@ pub fn import_into(
         if fp.board_only {
             // KiCad's "not in schematic": on the board only.
             report.add(Case::BoardOnly);
+            unit_plans.push((None, Vec::new()));
             place.push(Operation::Instance(InstanceCommand::PlaceBoardOnly {
                 component: set.component,
                 representation: set.symbol,
@@ -504,8 +507,7 @@ pub fn import_into(
         if dropped > 0 {
             report.add_n(Case::UnitMerged, dropped);
         }
-        later_units.push(later);
-        first_units.push(first);
+        unit_plans.push((first, later));
         let (sheet, position, unit) = match first {
             Some(u) => (Some(u.sheet), u.at, UnitId(u.unit.max(1))),
             None => (
@@ -534,8 +536,12 @@ pub fn import_into(
         })));
     }
     let mut instances: Vec<Id> = Vec::with_capacity(place.len());
-    let mut first_occurrences: Vec<Option<Id>> = Vec::with_capacity(place.len());
-    for outcome in session.batches("component.place", place)? {
+    let mut placed_units: Vec<crate::sheets::PlacedUnits> = Vec::with_capacity(place.len());
+    for (outcome, (first, later)) in session
+        .batches("component.place", place)?
+        .into_iter()
+        .zip(unit_plans)
+    {
         match outcome {
             Outcome::InstancePlaced {
                 instance,
@@ -543,11 +549,21 @@ pub fn import_into(
                 ..
             } => {
                 instances.push(instance);
-                first_occurrences.push(Some(occurrence));
+                placed_units.push(crate::sheets::PlacedUnits {
+                    instance,
+                    first_occurrence: Some(occurrence),
+                    first,
+                    later,
+                });
             }
             Outcome::PartPlaced { instance, .. } => {
                 instances.push(instance);
-                first_occurrences.push(None);
+                placed_units.push(crate::sheets::PlacedUnits {
+                    instance,
+                    first_occurrence: None,
+                    first,
+                    later,
+                });
             }
             _ => {
                 return Err(ImportError::Refused {
@@ -614,14 +630,7 @@ pub fn import_into(
     }
     // Every unit turned as KiCad turns it; the other units placed.
     if plan.is_some() {
-        crate::sheets::units(
-            &mut session,
-            &instances,
-            &first_occurrences,
-            &first_units,
-            &later_units,
-            &mut report,
-        );
+        crate::sheets::units(&mut session, &placed_units, &mut report);
     }
     // Parts on the schematic the board has no footprint of: placed on
     // their sheets with no footprint chosen, so a partly laid out project
@@ -1105,10 +1114,7 @@ fn schematic_only(
         pending.push((reference.clone(), component, key, first, later));
     }
     let mut unfitted = Vec::new();
-    let mut instances = Vec::with_capacity(place.len());
-    let mut occurrences = Vec::with_capacity(place.len());
-    let mut firsts = Vec::with_capacity(place.len());
-    let mut laters = Vec::with_capacity(place.len());
+    let mut placed = Vec::with_capacity(place.len());
     for (outcome, (reference, component, key, first, later)) in session
         .batches("component.place", place)?
         .into_iter()
@@ -1149,10 +1155,12 @@ fn schematic_only(
             report.add_detail(case, &reference, "", why.text());
             unfitted.push(instance);
         }
-        instances.push(instance);
-        occurrences.push(Some(occurrence));
-        firsts.push(Some(first));
-        laters.push(later);
+        placed.push(crate::sheets::PlacedUnits {
+            instance,
+            first_occurrence: Some(occurrence),
+            first: Some(first),
+            later,
+        });
     }
     if !unfitted.is_empty() {
         session.batches(
@@ -1164,7 +1172,7 @@ fn schematic_only(
             })],
         )?;
     }
-    crate::sheets::units(session, &instances, &occurrences, &firsts, &laters, report);
+    crate::sheets::units(session, &placed, report);
     Ok(())
 }
 

@@ -711,3 +711,104 @@ fn a_regex_only_class_pattern_is_named_and_a_default_class_pattern_skipped() -> 
     assert!(default.engine.project().rules.patterns.is_empty());
     Ok(())
 }
+
+#[test]
+fn out_of_order_inner_copper_layers_sort_numerically_for_tracks_and_zones() -> Fallible<()> {
+    let mut board = Board {
+        copper: 4,
+        origin: None,
+        setup: "(pad_to_mask_clearance 0)".into(),
+        footprints: vec![
+            Footprint::new(
+                "R1",
+                [10.0, 10.0, 0.0],
+                false,
+                vec![
+                    Pad::tht("1", "circle", [-1.0, 0.0, 0.0], [1.4, 1.4], "0.8")
+                        .with("(net 1 \"SIG\")"),
+                    Pad::tht("2", "circle", [1.0, 0.0, 0.0], [1.4, 1.4], "0.8")
+                        .with("(net 2 \"GND\")"),
+                ],
+            ),
+            Footprint::new(
+                "R2",
+                [25.0, 10.0, 0.0],
+                false,
+                vec![
+                    Pad::tht("1", "circle", [-1.0, 0.0, 0.0], [1.4, 1.4], "0.8")
+                        .with("(net 1 \"SIG\")"),
+                    Pad::tht("2", "circle", [1.0, 0.0, 0.0], [1.4, 1.4], "0.8")
+                        .with("(net 2 \"GND\")"),
+                ],
+            ),
+        ],
+        items: "
+  (net 1 \"SIG\") (net 2 \"GND\")
+  (gr_rect (start 0 0) (end 35 20) (stroke (width 0.1) (type default)) (layer \"Edge.Cuts\"))
+  (segment (start 9 10) (end 24 10) (width 0.25) (layer \"In1.Cu\") (net 1))
+  (segment (start 11 10) (end 26 10) (width 0.25) (layer \"In2.Cu\") (net 2))
+  (zone (net 2) (net_name \"GND\") (layer \"In1.Cu\") (hatch edge 0.5) (priority 1)
+    (connect_pads yes (clearance 0.3)) (min_thickness 0.25)
+    (fill yes (thermal_gap 0.5) (thermal_bridge_width 0.4))
+    (polygon (pts (xy 2 2) (xy 33 2) (xy 33 18) (xy 2 18))))
+"
+        .into(),
+    };
+    let text = board.text().replace(
+        "    (1 \"In1.Cu\" signal)\n    (2 \"In2.Cu\" signal)\n",
+        "    (2 \"In2.Cu\" signal)\n    (1 \"In1.Cu\" signal)\n",
+    );
+    assert!(text.contains("(2 \"In2.Cu\" signal)\n    (1 \"In1.Cu\" signal)"));
+    board.items.clear();
+    let imported = import(text.as_bytes())?;
+    let project = imported.engine.project();
+    let r1 = project.instance_by_designator("R1").ok_or("R1")?;
+    let sig = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r1.id,
+            terminal: sparksmith_core::TerminalId(1),
+        })
+        .ok_or("SIG")?
+        .id;
+    let gnd = project
+        .net_of(sparksmith_core::Endpoint {
+            instance: r1.id,
+            terminal: sparksmith_core::TerminalId(2),
+        })
+        .ok_or("GND")?
+        .id;
+    let sig_track = project
+        .tracks
+        .iter()
+        .find(|t| t.net == sig)
+        .ok_or("SIG track")?;
+    let gnd_track = project
+        .tracks
+        .iter()
+        .find(|t| t.net == gnd)
+        .ok_or("GND track")?;
+    assert_eq!(sig_track.layer, CopperLayer::Inner(1));
+    assert_eq!(gnd_track.layer, CopperLayer::Inner(2));
+    assert_eq!(project.fills.len(), 1);
+    assert_eq!(project.fills[0].layer, CopperLayer::Inner(1));
+    Ok(())
+}
+
+#[test]
+fn explicit_no_flag_on_via_remove_unused_layers_is_false() -> Fallible<()> {
+    let mut board = routed();
+    board.items = board.items.replace(
+        "(layers \"F.Cu\" \"B.Cu\") (net 1))",
+        "(layers \"F.Cu\" \"B.Cu\") (remove_unused_layers no) (net 1))",
+    );
+    let parsed = sparksmith_kicad::board::read(
+        board.text().as_bytes(),
+        &mut sparksmith_kicad::report::Report::default(),
+    )?;
+    assert_eq!(parsed.items.vias.len(), 1);
+    assert!(!parsed.items.vias[0].remove_unused_layers);
+    let imported = import(board.text().as_bytes())?;
+    assert_eq!(imported.report.count(Case::ViaUnusedLayers), 0);
+    assert_eq!(imported.report.count(Case::ViaSettingUnread), 0);
+    Ok(())
+}

@@ -188,8 +188,19 @@ pub(crate) fn kicad_symbol(
         units.insert(1);
     }
     let first = units.first().copied().unwrap_or(1);
+    let claimed: BTreeSet<TerminalId> = lib
+        .pins
+        .iter()
+        .filter(|p| units.contains(&p.unit) || p.unit == 0)
+        .filter_map(|p| {
+            terminals
+                .iter()
+                .find(|(_, n)| *n == p.number)
+                .map(|(t, _)| *t)
+        })
+        .collect();
     let mut pinned = BTreeSet::new();
-    let mut next = 2u32;
+    let mut next = units.last().copied().unwrap_or(1).saturating_add(1);
     let mut out = Vec::new();
     for (k, unit) in units.iter().enumerate() {
         let of_unit = |u: u32| u == *unit || (u == 0 && *unit == first);
@@ -238,7 +249,7 @@ pub(crate) fn kicad_symbol(
             let missing: Vec<TerminalId> = terminals
                 .iter()
                 .map(|(t, _)| *t)
-                .filter(|t| !pinned.contains(t))
+                .filter(|t| !claimed.contains(t) && !pinned.contains(t))
                 .collect();
             added_pins(&mut pins, &mut body, &missing)?;
             *unpinned += missing.len();
@@ -458,12 +469,7 @@ pub(crate) fn sheets(
                     .ok_or_else(|| refused("sheet_symbol.place", "a sheet file"))?;
                 let symbol = &parent_file.sheets[k];
                 let base = crate::routing::label_name(&symbol.name);
-                let mut name = base.clone();
-                let mut n = 2;
-                while !names.insert(name.to_lowercase()) {
-                    name = format!("{base} {n}");
-                    n += 1;
-                }
+                let name = crate::routing::unique_name(&base, " ", &mut names);
                 let top_left = ours(symbol.at);
                 let outcome = session.apply(
                     "sheet_symbol.place",
@@ -537,28 +543,30 @@ pub(crate) fn sheets(
     Ok(plan)
 }
 
+/// One placed board instance together with its schematic unit placements,
+/// bundled per instance so board-only footprints cannot shift later indices.
+pub(crate) struct PlacedUnits {
+    pub instance: Id,
+    pub first_occurrence: Option<Id>,
+    pub first: Option<UnitPlace>,
+    pub later: Vec<UnitPlace>,
+}
+
 /// Turn each placed unit as KiCad turns it and place the other units.
-pub(crate) fn units(
-    session: &mut Session<'_>,
-    instances: &[Id],
-    first_occurrences: &[Option<Id>],
-    first_units: &[Option<UnitPlace>],
-    later_units: &[Vec<UnitPlace>],
-    report: &mut Report,
-) {
-    for (k, instance) in instances.iter().enumerate() {
+pub(crate) fn units(session: &mut Session<'_>, placed: &[PlacedUnits], report: &mut Report) {
+    for item in placed {
         let mut occurrences: Vec<(Id, UnitPlace)> = Vec::new();
-        if let (Some(Some(o)), Some(Some(u))) = (first_occurrences.get(k), first_units.get(k)) {
-            occurrences.push((*o, *u));
+        if let (Some(o), Some(u)) = (item.first_occurrence, item.first) {
+            occurrences.push((o, u));
         }
-        for u in later_units.get(k).into_iter().flatten() {
+        for u in &item.later {
             let Ok(position) = nm_point(u.at) else {
                 continue;
             };
             match session.apply(
                 "symbol.place_unit",
                 Operation::Schematic(SchematicCommand::PlaceUnit {
-                    instance: *instance,
+                    instance: item.instance,
                     unit: UnitId(u.unit.max(1)),
                     position,
                     sheet: Some(u.sheet),
@@ -711,7 +719,11 @@ impl Naming {
             let mut first_at: BTreeMap<PointNm, Key> = BTreeMap::new();
             for (p, rank, name) in &labels {
                 let key = key_of(index, *rank, name);
-                naming.rank.entry(key.clone()).or_insert(*rank);
+                naming
+                    .rank
+                    .entry(key.clone())
+                    .and_modify(|r| *r = (*r).min(*rank))
+                    .or_insert(*rank);
                 parent.entry(key.clone()).or_insert_with(|| key.clone());
                 let g = find(&mut group, *p);
                 match first_at.get(&g).cloned() {
@@ -751,12 +763,7 @@ impl Naming {
             }
             let base = crate::routing::label_name(&c.1);
             let used = taken.entry(c.0.clone()).or_default();
-            let mut name = base.clone();
-            let mut n = 2;
-            while !used.insert(name.to_ascii_lowercase()) {
-                name = format!("{base}~{n}");
-                n += 1;
-            }
+            let name = crate::routing::unique_name(&base, "~", used);
             naming.ours.insert(c, name);
         }
         naming

@@ -348,6 +348,14 @@ pub fn read(bytes: &[u8], report: &mut Report) -> Result<Board> {
                 _ => {}
             }
         }
+        inner.sort_by_key(|name| {
+            let num = name
+                .strip_prefix("In")
+                .and_then(|s| s.strip_suffix(".Cu"))
+                .and_then(|d| d.parse::<u32>().ok())
+                .unwrap_or(u32::MAX);
+            (num, name.clone())
+        });
         board.copper.extend(front);
         board.copper.extend(inner);
         board.copper.extend(back);
@@ -672,10 +680,7 @@ fn footprint(node: &Node, report: &mut Report) -> Result<Footprint> {
                 .and_then(|l| l.arg(0))
                 .is_some_and(|l| l.ends_with(".Cu"))
         {
-            let hidden = |n: &Node| {
-                n.args().iter().any(|v| v.atom() == Some("hide"))
-                    || n.child("hide").is_some_and(|v| v.arg(0) != Some("no"))
-            };
+            let hidden = |n: &Node| n.flag("hide");
             if !hidden(item) && !item.child("effects").is_some_and(hidden) {
                 // Copper text may cross the declared groups. Its strokes
                 // are not a supported bridge drawing.

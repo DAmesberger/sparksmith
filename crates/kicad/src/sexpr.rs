@@ -78,6 +78,16 @@ impl Node {
         self.args().get(index).and_then(Node::atom)
     }
 
+    /// Whether boolean flag `name` is set, in either bare-atom form (`hide`)
+    /// or list form (`(hide yes)` / `(hide)`), returning `false` for explicit
+    /// `(hide no)` or `(hide false)`.
+    pub fn flag(&self, name: &str) -> bool {
+        self.args().iter().any(|a| a.atom() == Some(name))
+            || self
+                .child(name)
+                .is_some_and(|v| !matches!(v.arg(0), Some("no" | "false")))
+    }
+
     /// Whether this list or any list inside it has a keyword `wanted`
     /// accepts and something after it (searched without recursion).
     pub fn any_head(&self, wanted: impl Fn(&str) -> bool) -> bool {
