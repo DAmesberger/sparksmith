@@ -2,11 +2,15 @@
 //!
 //! One archive with the app, the command line, the shipped library and every
 //! notice: a tar.xz with a menu entry and a file type on Linux, a zip on
-//! Windows, a zip with Sparksmith.app on macOS. The programs are built with
-//! the `dist` profile. Nothing is published, and nothing is signed but the
-//! ad-hoc signature macOS asks of every arm64 program. The licence gates run
-//! first. `docs/packages.md` has the rest.
+//! Windows, and on macOS Sparksmith.app in a disk image (for people) and in a
+//! zip (for the updater), signed with a Developer ID and notarized when one is
+//! configured, else ad hoc ([`signing`]). The programs are built with the
+//! `dist` profile. Nothing is published. The licence gates run first. `docs/packages.md` has the rest.
+#[cfg(target_os = "macos")]
+mod macos;
 mod notices;
+#[cfg(any(target_os = "macos", test))]
+mod signing;
 
 use crate::{Result, brand_crates, cargo_metadata_target, licences, root};
 use sparksmith_core::product;
@@ -34,6 +38,10 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
     };
     licences::check()?;
     brand_crates::check()?;
+    // Read before the long build: a release that asks for Developer ID and
+    // lacks it stops here.
+    #[cfg(target_os = "macos")]
+    let signing = signing::Signing::from(|name| std::env::var(name).ok())?;
     let root = root()?;
     let target = host()?;
     let commit = commit(&root)?;
@@ -50,14 +58,18 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
         notices: notices::text(&target)?,
         version: format!("{VERSION} ({commit})"),
         commit: &commit,
+        #[cfg(target_os = "macos")]
+        signing,
     };
     let name = format!("{}-{VERSION}-{commit}-{}", product::SHORT_NAME, platform()?);
-    let archive = package.make(&work.path().join(&name), &out, &name)?;
-    println!(
-        "{}: {} bytes",
-        archive.display(),
-        fs::metadata(&archive)?.len()
-    );
+    let archives = package.make(&work.path().join(&name), &out, &name)?;
+    for archive in &archives {
+        println!(
+            "{}: {} bytes",
+            archive.display(),
+            fs::metadata(archive)?.len()
+        );
+    }
     for (_, binary) in PROGRAMS {
         let file = built.join(exe(binary));
         println!("{binary}: {} bytes", fs::metadata(&file)?.len());
@@ -189,11 +201,14 @@ struct Package<'a> {
     notices: String,
     version: String,
     commit: &'a str,
+    /// Developer ID and notarization, or ad hoc.
+    #[cfg(target_os = "macos")]
+    signing: signing::Signing,
 }
 
 impl Package<'_> {
     #[cfg(target_os = "linux")]
-    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<PathBuf> {
+    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         let from = self.root.join("packaging/linux");
         let id = product::BUNDLE_ID;
         self.programs(&dir.join("bin"))?;
@@ -259,11 +274,11 @@ impl Package<'_> {
                 .arg(parent)
                 .arg(name),
         )?;
-        Ok(archive)
+        Ok(vec![archive])
     }
 
     #[cfg(windows)]
-    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<PathBuf> {
+    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         self.programs(dir)?;
         self.library(&dir.join("library"))?;
         self.licences(&dir.join("licences"))?;
@@ -288,65 +303,7 @@ impl Package<'_> {
             "The texts are in licences.",
         )?;
         fs::write(dir.join("README.txt"), readme.replace('\n', "\r\n"))?;
-        zip(dir, &out.join(format!("{name}.zip")))
-    }
-
-    #[cfg(target_os = "macos")]
-    fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<PathBuf> {
-        let app = dir.join(format!("{}.app", product::NAME));
-        let contents = app.join("Contents");
-        self.programs(&contents.join("MacOS"))?;
-        let resources = contents.join("Resources");
-        self.library(&resources.join("library"))?;
-        self.licences(&resources.join("licences"))?;
-        let macos = self.root.join("apps/sparksmith/macos");
-        copy(&macos.join("AppIcon.icns"), &resources.join("AppIcon.icns"))?;
-        let plist = fs::read_to_string(macos.join("Info.plist"))?;
-        // Three numbers at most are allowed there: the commit is in About.
-        let count = output(
-            Command::new("git")
-                .args(["rev-list", "--count", "HEAD"])
-                .current_dir(self.root),
-        )?;
-        fs::write(
-            contents.join("Info.plist"),
-            versioned(&plist, VERSION, &count)?,
-        )?;
-        fs::write(contents.join("PkgInfo"), "APPL????")?;
-        fs::write(
-            dir.join("README.txt"),
-            self.readme(
-                "macOS arm64",
-                "Move Sparksmith.app to Applications and open it. It is not notarised by Apple:\n\
-                 the first time, macOS refuses it; allow it in System Settings > Privacy &\n\
-                 Security > Open Anyway. The command line is\n\
-                 Sparksmith.app/Contents/MacOS/sparksmith.",
-                "macOS 13 or newer on Apple silicon.",
-                [
-                    "~/Library/Application Support/sparksmith",
-                    "~/Library/Application Support/Sparksmith/Recovery",
-                    "~/Library/Caches/sparksmith",
-                ],
-                "Move Sparksmith.app to the Bin.",
-                "The texts are in Sparksmith.app/Contents/Resources/licences.",
-            )?,
-        )?;
-        // Ad hoc: no identity, only what arm64 programs need to start.
-        for program in [contents.join("MacOS").join(product::SHORT_NAME), app] {
-            output(
-                Command::new("codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(&program),
-            )?;
-        }
-        let archive = out.join(format!("{name}.zip"));
-        output(
-            Command::new("ditto")
-                .args(["-c", "-k", "--norsrc", "--keepParent"])
-                .arg(dir)
-                .arg(&archive),
-        )?;
-        Ok(archive)
+        Ok(vec![zip(dir, &out.join(format!("{name}.zip")))?])
     }
 
     fn programs(&self, dir: &Path) -> Result<()> {

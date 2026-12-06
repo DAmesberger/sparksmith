@@ -5,7 +5,10 @@
 # their version, writes the production files of the ESP32 example with the
 # command line and compares them with the committed ones, then starts the app
 # on that example and waits until the app has noted it as opened. Linux needs
-# a display (xvfb-run). Run from the repository root.
+# a display (xvfb-run). Run from the repository root. On macOS, ARCHIVE is the
+# disk image: the app is copied out as a person drags it, its signature is
+# verified, and with SPARKSMITH_EXPECT_NOTARIZED=1 Gatekeeper must accept the
+# app and the disk image and both must carry their stapled tickets.
 set -eu
 archive=$1
 work=$2
@@ -16,6 +19,13 @@ work=$(CDPATH= cd -- "$work" && pwd -P)
 
 case "$archive" in
     *.tar.xz) tar -xJf "$archive" -C "$work" ;;
+    *.dmg)
+        mount=$(mktemp -d)
+        hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$archive" > /dev/null
+        mkdir "$work/sparksmith-macos"
+        ditto "$mount" "$work/sparksmith-macos"
+        hdiutil detach "$mount" > /dev/null
+        rmdir "$mount" ;;
     *) if command -v ditto >/dev/null 2>&1; then ditto -x -k "$archive" "$work"
        else unzip -q "$archive" -d "$work"; fi ;;
 esac
@@ -23,7 +33,15 @@ package=$(echo "$work"/sparksmith-*)
 case "$(uname -s)" in
     Linux) programs=$package/bin; x= ;;
     Darwin) programs=$package/Sparksmith.app/Contents/MacOS; x=
-        codesign --verify --strict "$package/Sparksmith.app" ;;
+        test -L "$package/Applications"
+        codesign --verify --deep --strict --verbose=2 "$package/Sparksmith.app"
+        if [ -n "${SPARKSMITH_EXPECT_NOTARIZED:-}" ]; then
+            spctl --assess --type execute --verbose=4 "$package/Sparksmith.app"
+            xcrun stapler validate "$package/Sparksmith.app"
+            spctl --assess --type open --context context:primary-signature --verbose=4 "$archive"
+            xcrun stapler validate "$archive"
+            echo "signature, notarization and staples: accepted"
+        fi ;;
     *) programs=$package; x=.exe ;;
 esac
 
