@@ -2,7 +2,7 @@
   "help": "The package of the part number.",
   "fields": {
     "code": {"type": "text", "help": "The package's code as the datasheet writes it; none when the pages print no package code (a module)"},
-    "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included"},
+    "terminals": {"type": "integer", "help": "How many terminals the package has, exposed pads included, as these pages state it; leave it out when they do not state the count (the pin table is read later): never a guess or a 0", "optional": true},
     "pitch": {"type": "text", "help": "The lead pitch as the drawing states it, with its unit (for example 0.95mm); leave it out when the drawing states none", "optional": true}
   }
 }

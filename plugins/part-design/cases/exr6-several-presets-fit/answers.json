@@ -12,7 +12,6 @@
     "step": "package",
     "result": {
       "code": "SOT-23",
-      "terminals": 0,
       "pitch": "0.95mm"
     }
   },

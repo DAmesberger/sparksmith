@@ -3728,7 +3728,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Package {
                         code: String,
-                        terminals: u32,
+                        // Left out (or null) when the pages shown do not state
+                        // it: the made package's count is taken later.
+                        #[serde(default)]
+                        terminals: Option<u32>,
                         #[serde(default)]
                         pitch: String,
                     }
@@ -3737,6 +3740,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         .and_then(|text| codec::read::<Package>(text.as_bytes(), limit).ok());
                     let limit = state.attempts_code;
                     match package {
+                        // A 0 is no count: a guess in place of "not stated".
+                        Some(package) if package.terminals == Some(0) => refused(
+                            &mut state,
+                            "package",
+                            Phase::Package,
+                            limit,
+                            "0 is not a number of terminals. Leave `terminals` out when these pages do not state it; the pin table is read later.".into(),
+                        ),
                         Some(package) if package.pitch.trim().len() > MAX_LENGTH_TEXT => refused(
                             &mut state,
                             "package",
@@ -3750,7 +3761,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         Some(package) if package.code.trim().eq_ignore_ascii_case(NO_CODE) => {
                             state.code = NO_CODE.into();
                             state.code_none = true;
-                            state.terminals = package.terminals;
+                            state.terminals = package.terminals.unwrap_or(0);
                             state.pitch = package.pitch.trim().to_string();
                             let mut none = decision(
                                 "package/code",
@@ -3791,7 +3802,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                         Some(package) if !package.code.trim().is_empty() => {
                             state.code = package.code.trim().to_string();
-                            state.terminals = package.terminals;
+                            state.terminals = package.terminals.unwrap_or(0);
                             state.pitch = package.pitch.trim().to_string();
                             ask(&mut state, "verify", Phase::Verifying)
                         }
