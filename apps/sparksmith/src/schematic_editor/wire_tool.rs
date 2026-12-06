@@ -91,14 +91,169 @@ pub(super) struct WireDraft {
     pub(super) from: WireTarget,
     /// Where it starts on the sheet.
     pub(super) start: Point,
-    /// Each click in empty space: its elbow's bend and the click point.
-    pub(super) legs: Vec<[Point; 2]>,
+    /// Each click in empty space: its routed corners ending at the click point.
+    pub(super) legs: Vec<Vec<Point>>,
 }
 
 /// The bend of the 90° elbow from `a` to `b`: horizontal first, or
 /// vertical first when `flipped`.
 pub(super) fn elbow(a: Point, b: Point, flipped: bool) -> Point {
     if flipped { [a[0], b[1]] } else { [b[0], a[1]] }
+}
+
+/// Remove consecutive duplicate points and redundant collinear middle vertices.
+fn simplify_path(points: Vec<Point>) -> Vec<Point> {
+    let mut dedup: Vec<Point> = Vec::with_capacity(points.len());
+    for p in points {
+        if dedup
+            .last()
+            .is_none_or(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 1e-6)
+        {
+            dedup.push(p);
+        }
+    }
+    let mut out: Vec<Point> = Vec::with_capacity(dedup.len());
+    for p in dedup {
+        while out.len() >= 2 {
+            let a = out[out.len() - 2];
+            let b = out[out.len() - 1];
+            let ab = [b[0] - a[0], b[1] - a[1]];
+            let bc = [p[0] - b[0], p[1] - b[1]];
+            let cross = (ab[0] * bc[1] - ab[1] * bc[0]).abs();
+            let dot = ab[0] * bc[0] + ab[1] * bc[1];
+            if cross <= 1e-6 && dot >= 0.0 {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+        out.push(p);
+    }
+    out
+}
+
+fn not_reversing(from: Point, next: Point, out: Point) -> bool {
+    let v = [next[0] - from[0], next[1] - from[1]];
+    let len = v[0].hypot(v[1]);
+    len <= 1e-6 || (v[0] * out[0] + v[1] * out[1]) >= -1e-6 * len
+}
+
+fn hits_avoid_pin(pts: &[Point], a: Point, b: Point, avoid_pins: &[Point]) -> bool {
+    use sparksmith_core::geometry::{distance, segment_distance};
+    avoid_pins.iter().any(|&p| {
+        distance(p, a) > 1e-6
+            && distance(p, b) > 1e-6
+            && pts
+                .windows(2)
+                .any(|s| segment_distance(p, s[0], s[1]) < 1e-6)
+    })
+}
+
+fn valid_simple_l(
+    a: Point,
+    bend: Point,
+    b: Point,
+    out_a: Option<Point>,
+    out_b: Option<Point>,
+    avoid_pins: &[Point],
+) -> Option<Vec<Point>> {
+    let pts = simplify_path(vec![a, bend, b]);
+    if pts.len() < 2 {
+        return None;
+    }
+    let first_ok = out_a.is_none_or(|oa| not_reversing(pts[0], pts[1], oa));
+    let last_ok = out_b.is_none_or(|ob| not_reversing(pts[pts.len() - 1], pts[pts.len() - 2], ob));
+    (first_ok && last_ok && !hits_avoid_pin(&pts, a, b, avoid_pins)).then_some(pts)
+}
+
+/// Route an orthogonal leg from `a` to `b` that avoids reversing into a pin's
+/// stub (`out_a` / `out_b`) or running over another pin in `avoid_pins`.
+pub(super) fn route_leg(
+    a: Point,
+    out_a: Option<Point>,
+    b: Point,
+    out_b: Option<Point>,
+    flipped: bool,
+    avoid_pins: &[Point],
+) -> Vec<Point> {
+    if (b[0] - a[0]).hypot(b[1] - a[1]) <= 1e-6 {
+        return vec![a, b];
+    }
+    if out_a.is_none() && out_b.is_none() {
+        return simplify_path(vec![a, elbow(a, b, flipped), b]);
+    }
+    // 1. Prefer the user's single L-bend when it neither reverses into a pin's
+    //    stub nor runs over another pin; fall back to the flipped L-bend first.
+    if let Some(pts) = valid_simple_l(a, elbow(a, b, flipped), b, out_a, out_b, avoid_pins) {
+        return pts;
+    }
+    if let Some(pts) = valid_simple_l(a, elbow(a, b, !flipped), b, out_a, out_b, avoid_pins) {
+        return pts;
+    }
+    // 2. Step out along each pin's outward direction by one grid step so the
+    //    wire never enters a stub or runs down a pin column.
+    let stub = sparksmith_core::library::graphics::SHEET_GRID_MM;
+    let start = out_a.map_or(a, |oa| [a[0] + oa[0] * stub, a[1] + oa[1] * stub]);
+    let finish = out_b.map_or(b, |ob| [b[0] + ob[0] * stub, b[1] + ob[1] * stub]);
+    let mut middle: Vec<Point> = Vec::new();
+    let dx = finish[0] - start[0];
+    let dy = finish[1] - start[1];
+    let ok_mid = |bend: Point| -> bool {
+        let pts = simplify_path(vec![start, bend, finish]);
+        if pts.len() < 2 {
+            return true;
+        }
+        let s_ok = out_a.is_none_or(|oa| not_reversing(pts[0], pts[1], oa));
+        let f_ok = out_b.is_none_or(|ob| not_reversing(pts[pts.len() - 1], pts[pts.len() - 2], ob));
+        s_ok && f_ok
+    };
+    if dx.hypot(dy) <= 1e-6 {
+        // Steps meet at the same point.
+    } else if dx.abs() <= 1e-6 || dy.abs() <= 1e-6 {
+        // Collinear between `start` and `finish`. If heading straight reverses
+        // back through `a` or `b`, jog perpendicularly by one grid step.
+        let reverses_a = out_a.is_some_and(|oa| !not_reversing(start, finish, oa));
+        let reverses_b = out_b.is_some_and(|ob| !not_reversing(finish, start, ob));
+        if reverses_a || reverses_b {
+            let axis = out_a.or(out_b).unwrap_or([1.0, 0.0]);
+            let sign = if flipped { -1.0 } else { 1.0 };
+            let perp = [-axis[1] * sign * stub, axis[0] * sign * stub];
+            middle.push([start[0] + perp[0], start[1] + perp[1]]);
+            middle.push([finish[0] + perp[0], finish[1] + perp[1]]);
+        }
+    } else {
+        let b1 = elbow(start, finish, flipped);
+        let b2 = elbow(start, finish, !flipped);
+        if ok_mid(b1) {
+            middle.push(b1);
+        } else if ok_mid(b2) {
+            middle.push(b2);
+        } else {
+            // Neither single L avoids reversing into a stub: route a Z-jog via
+            // the midpoint along the axis perpendicular to `out_a` (or `out_b`).
+            let axis = out_a.or(out_b).unwrap_or([1.0, 0.0]);
+            if axis[0].abs() >= axis[1].abs() {
+                let mid_y = (start[1] + finish[1]) * 0.5;
+                middle.push([start[0], mid_y]);
+                middle.push([finish[0], mid_y]);
+            } else {
+                let mid_x = (start[0] + finish[0]) * 0.5;
+                middle.push([mid_x, start[1]]);
+                middle.push([mid_x, finish[1]]);
+            }
+        }
+    }
+    let mut full = Vec::with_capacity(middle.len() + 4);
+    full.push(a);
+    if out_a.is_some() {
+        full.push(start);
+    }
+    full.extend(middle);
+    if out_b.is_some() {
+        full.push(finish);
+    }
+    full.push(b);
+    simplify_path(full)
 }
 
 /// Why a wire can't start on `pin` (device NC or reserved), in the
@@ -120,16 +275,30 @@ fn unwireable(
 impl WireDraft {
     /// The last fixed point.
     pub(super) fn last(&self) -> Point {
-        self.legs.last().map_or(self.start, |leg| leg[1])
+        self.legs
+            .last()
+            .and_then(|leg| leg.last().copied())
+            .unwrap_or(self.start)
     }
 
-    /// The fixed path, then the elbow to `to`.
-    pub(super) fn path(&self, to: Point, flipped: bool) -> Vec<Point> {
+    /// The fixed path, then the routed leg to `to`, leaving `from` along
+    /// `out_from` (on the first leg) and arriving at `to` from `out_to`.
+    pub(super) fn path_with_outward(
+        &self,
+        to: Point,
+        out_from: Option<Point>,
+        out_to: Option<Point>,
+        flipped: bool,
+        avoid_pins: &[Point],
+    ) -> Vec<Point> {
         let mut path = vec![self.start];
-        path.extend(self.legs.iter().flatten());
-        path.push(elbow(self.last(), to, flipped));
-        path.push(to);
-        path
+        for leg in &self.legs {
+            path.extend(leg.iter().copied());
+        }
+        let first_out = if self.legs.is_empty() { out_from } else { None };
+        let tail = route_leg(self.last(), first_out, to, out_to, flipped, avoid_pins);
+        path.extend(tail.into_iter().skip(1));
+        simplify_path(path)
     }
 }
 
@@ -167,6 +336,53 @@ impl SchematicEditor {
             return self.end_wire_here(ctx, engine);
         }
         None
+    }
+
+    /// The outward unit vector of a pin target on the active sheet, pointing
+    /// away from the symbol body along the pin's stub.
+    pub(super) fn pin_outward(
+        &self,
+        project: &sparksmith_core::Project,
+        target: WireTarget,
+    ) -> Option<Point> {
+        let WireTarget::Terminal(ep) = target else {
+            return None;
+        };
+        for occ in project
+            .occurrences
+            .iter()
+            .filter(|o| o.sheet == self.sheet && o.instance == ep.instance)
+        {
+            let placed =
+                self.placed.get(&occ.id).cloned().or_else(|| {
+                    schematic::placed_unit_in(project, occ.id, self.path.as_ref()).ok()
+                });
+            if let Some(placed) = placed
+                && let Some(pin) = placed.pins.iter().find(|p| p.terminal == ep.terminal)
+            {
+                let out = pin.outward();
+                if out[0].hypot(out[1]) > 0.5 {
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+
+    /// All pin tip positions on the active sheet, used by `route_leg` to avoid
+    /// running down a pin column or over unrelated pins when leaving/entering a pin.
+    pub(super) fn sheet_pin_positions(&self, project: &sparksmith_core::Project) -> Vec<Point> {
+        let mut pins = Vec::new();
+        for occ in project.occurrences.iter().filter(|o| o.sheet == self.sheet) {
+            let placed =
+                self.placed.get(&occ.id).cloned().or_else(|| {
+                    schematic::placed_unit_in(project, occ.id, self.path.as_ref()).ok()
+                });
+            if let Some(placed) = placed {
+                pins.extend(placed.pins.iter().map(|p| p.end));
+            }
+        }
+        pins
     }
 
     /// End the wire at its last fixed point with a free end; with no corner
@@ -212,6 +428,12 @@ impl SchematicEditor {
             });
             return None;
         };
+        let out_from = if draft.legs.is_empty() {
+            self.pin_outward(engine.project(), draft.from)
+        } else {
+            None
+        };
+        let avoid_pins = self.sheet_pin_positions(engine.project());
         match target {
             // A target ends the wire there.
             Some((to, end)) => {
@@ -219,15 +441,28 @@ impl SchematicEditor {
                     self.wire = Some(draft);
                     return None;
                 }
-                let mut corners: Vec<Point> = draft.legs.iter().flatten().copied().collect();
-                corners.push(elbow(draft.last(), end, self.wire_flipped));
+                let out_to = self.pin_outward(engine.project(), to);
+                let full =
+                    draft.path_with_outward(end, out_from, out_to, self.wire_flipped, &avoid_pins);
+                let corners = full
+                    .get(1..full.len().saturating_sub(1))
+                    .unwrap_or_default()
+                    .to_vec();
                 self.send_wire(ctx, engine, &draft, corners, (to, end))
             }
-            // Empty space fixes the elbow and continues from the click.
+            // Empty space fixes the routed leg and continues from the click.
             None => {
                 let last = draft.last();
-                if at != last && draft.legs.len() < (schematic::MAX_CORNERS - 1) / 2 {
-                    draft.legs.push([elbow(last, at, self.wire_flipped), at]);
+                let fixed_corners: usize = draft.legs.iter().map(Vec::len).sum();
+                if at != last && fixed_corners + 4 < schematic::MAX_CORNERS {
+                    let leg: Vec<Point> =
+                        route_leg(last, out_from, at, None, self.wire_flipped, &avoid_pins)
+                            .into_iter()
+                            .skip(1)
+                            .collect();
+                    if !leg.is_empty() {
+                        draft.legs.push(leg);
+                    }
                 }
                 self.wire = Some(draft);
                 None
@@ -366,5 +601,55 @@ impl SchematicEditor {
                 _ => None,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn route_leg_always_leaves_and_enters_pins_along_outward_direction() {
+        // Two left-facing pins in one column (like U1 pins 1 and 3 with pin 2
+        // at [10.0, 15.0] in between): must step left outside the column so it
+        // never runs down pin 2.
+        let path = route_leg(
+            [10.0, 10.0],
+            Some([-1.0, 0.0]),
+            [10.0, 20.0],
+            Some([-1.0, 0.0]),
+            false,
+            &[[10.0, 15.0]],
+        );
+        assert!(path.len() >= 4, "{path:?}");
+        assert!(
+            path[1][0] < 10.0 && (path[1][1] - 10.0).abs() < 1e-6,
+            "{path:?}"
+        );
+        assert!(
+            path[path.len() - 2][0] < 10.0 && (path[path.len() - 2][1] - 20.0).abs() < 1e-6,
+            "{path:?}"
+        );
+        // Pin facing right -> target directly behind it on the left: must step
+        // right and jog around rather than reversing along the pin stub.
+        let behind = route_leg(
+            [10.0, 10.0],
+            Some([1.0, 0.0]),
+            [0.0, 10.0],
+            Some([-1.0, 0.0]),
+            false,
+            &[[5.0, 10.0]],
+        );
+        assert!(
+            behind[1][0] > 10.0 && (behind[1][1] - 10.0).abs() < 1e-6,
+            "{behind:?}"
+        );
+        assert!(
+            behind.windows(2).all(|s| {
+                let d = sparksmith_core::geometry::segment_distance([5.0, 10.0], s[0], s[1]);
+                d > 1.0
+            }),
+            "must not cross back over pin stub / sibling pin: {behind:?}"
+        );
     }
 }

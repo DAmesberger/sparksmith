@@ -130,6 +130,11 @@ impl UpdatePreview {
         self.refusal = None;
     }
 
+    pub fn begin_with_note(&mut self, engine: &Engine, change: Change, note: String) {
+        self.begin(engine, change);
+        self.note = Some(note);
+    }
+
     /// [`Self::begin`] for a component-revision change, listing each of its
     /// instances with a checkbox (all on), and `note` above the changes.
     pub fn begin_choosing(&mut self, engine: &Engine, change: Change, note: Option<String>) {
@@ -276,7 +281,7 @@ impl UpdatePreview {
                     ctx,
                     Level::Warning,
                     new_issues_line(new),
-                    vec![ToastAction::Show],
+                    vec![ToastAction::Undo, ToastAction::Show],
                 );
             }
         }

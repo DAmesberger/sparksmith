@@ -1418,3 +1418,96 @@ fn esc_at_a_key_conflict_keeps_settings_open() -> Fallible {
     assert!(!ax.app.settings_window.is_open());
     Ok(())
 }
+
+/// D5: a wire drawn over an extra pin previews it in red and asks in the review
+/// panel before committing; and clicking Undo on a drawn-wire toast actually
+/// removes the wire from the document.
+#[test]
+fn wire_extra_pin_review_and_toast_undo_work_end_to_end() -> Fallible {
+    let mut ax = Ax::new(Workspace::Schematic)?;
+    let project = ax.app.engine.project();
+    let sheet = project.sheets.first();
+    // Collect two unconnected or distinct pins on the active sheet.
+    let mut pins: Vec<(sparksmith_core::Endpoint, Point)> = Vec::new();
+    for occ in project.occurrences.iter().filter(|o| o.sheet == sheet) {
+        if let Ok(placed) = schematic::placed_unit_in(project, occ.id, None) {
+            for pin in placed.pins {
+                pins.push((
+                    sparksmith_core::Endpoint {
+                        instance: occ.instance,
+                        terminal: pin.terminal,
+                    },
+                    pin.end,
+                ));
+            }
+        }
+    }
+    assert!(pins.len() >= 2, "demo schematic needs at least 2 pins");
+    // 1. Arm Wire tool and draw a wire between a free point near pin 0 and a
+    //    free point straight across pin 0 so it runs over an extra pin.
+    let (_, mid_pin) = pins[0];
+    let left_free = [mid_pin[0] - 5.08, mid_pin[1]];
+    let right_free = [mid_pin[0] + 5.08, mid_pin[1]];
+    let wires_before = ax.app.engine.project().wires.len();
+    ax.key(Key::W);
+    ax.settle();
+    let p1 = on_sheet(&ax, left_free)?;
+    let p2 = on_sheet(&ax, right_free)?;
+    ax.click_at(p1);
+    ax.settle();
+    ax.click_at(p2);
+    ax.key(Key::Enter);
+    ax.settle();
+    // Must ask before committing — no wire added yet, review text names extra pin.
+    assert_eq!(
+        ax.app.engine.project().wires.len(),
+        wires_before,
+        "wire crossing an extra pin must not commit without confirmation"
+    );
+    assert!(
+        ax.texts.iter().any(|t| t.contains("extra pin")),
+        "review dialog must explain the extra pin join: {:?}",
+        ax.texts
+    );
+    // Cancelling leaves the document unchanged and resumes the draft; drop the
+    // draft's corner and cancel it cleanly before starting the next wire.
+    ax.key(Key::Escape);
+    ax.settle();
+    assert_eq!(ax.app.engine.project().wires.len(), wires_before);
+    ax.key(Key::Backspace);
+    ax.settle();
+    ax.key(Key::Escape);
+    ax.settle();
+
+    // 2. Now draw a clean wire (not crossing any extra pin) in empty space and
+    //    verify clicking the toast's Undo button actually removes it.
+    ax.key(Key::W);
+    ax.settle();
+    let clear_y = pins
+        .iter()
+        .map(|(_, p)| p[1])
+        .fold(f64::NEG_INFINITY, f64::max)
+        + 10.16;
+    let a = on_sheet(&ax, [mid_pin[0] - 5.08, clear_y])?;
+    let b = on_sheet(&ax, [mid_pin[0] + 5.08, clear_y])?;
+    ax.click_at(a);
+    ax.settle();
+    ax.click_at(b);
+    ax.key(Key::Enter);
+    ax.settle();
+    assert_eq!(
+        ax.app.engine.project().wires.len(),
+        wires_before + 1,
+        "clean wire must commit"
+    );
+    // Wait a couple of frames for say_join to post the Undo toast.
+    ax.settle();
+    ax.button("Undo")?;
+    ax.settle();
+    assert_eq!(
+        ax.app.engine.project().wires.len(),
+        wires_before,
+        "clicking Undo on the toast must remove the drawn wire"
+    );
+    Ok(())
+}

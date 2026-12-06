@@ -984,6 +984,7 @@ impl App {
         let free = toast_area(canvas, self.reveal.panel);
         if let Some(event) = self.toasts.show(ui.ctx(), free, self.now) {
             self.toast_event(event);
+            ui.ctx().request_repaint();
         }
     }
 }

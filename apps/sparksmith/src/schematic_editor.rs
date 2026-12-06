@@ -956,6 +956,20 @@ impl SchematicEditor {
         None
     }
 
+    fn stage_update_with_note(
+        &mut self,
+        engine: &Engine,
+        change: Change,
+        note: String,
+    ) -> Option<Operation> {
+        self.update.begin_with_note(engine, change, note);
+        self.tool = Tool::Select;
+        self.wire = None;
+        self.drag = None;
+        self.preview = None;
+        None
+    }
+
     /// The net a wire end would join, from this revision's connectivity.
     fn target_net(&self, project: &Project, target: WireTarget) -> Option<Id> {
         match target {
@@ -996,6 +1010,9 @@ impl SchematicEditor {
         over: &[String],
     ) -> Option<Operation> {
         let change = plan.change.clone();
+        if !over.is_empty() {
+            return self.stage_update_with_note(engine, change, extra_pins_note(over));
+        }
         if plan.needs_review() {
             return self.stage_update(engine, change);
         }
@@ -2498,27 +2515,51 @@ impl SchematicEditor {
             if self.tool == Tool::Wire
                 && let Some(draft) = &self.wire
             {
-                // The corners fixed so far, then the elbow to where the
+                // The corners fixed so far, then the routed leg to where the
                 // pointer would land: what `wire.draw` will store.
-                let end = landing
-                    .and_then(|(target, _)| target_position(project, target))
-                    .unwrap_or_else(|| world(pointer));
+                let out_from = if draft.legs.is_empty() {
+                    self.pin_outward(project, draft.from)
+                } else {
+                    None
+                };
+                let (end, out_to) = match landing
+                    .and_then(|(target, _)| Some((target, target_position(project, target)?)))
+                {
+                    Some((target, pos)) => (pos, self.pin_outward(project, target)),
+                    None => (world(pointer), None),
+                };
+                let avoid_pins = self.sheet_pin_positions(project);
                 let path = path_edit::ScreenPath::new(
-                    &wire_tool::rounded(&draft.path(end, self.wire_flipped), self.new_radius()),
+                    &wire_tool::rounded(
+                        &draft.path_with_outward(
+                            end,
+                            out_from,
+                            out_to,
+                            self.wire_flipped,
+                            &avoid_pins,
+                        ),
+                        self.new_radius(),
+                    ),
                     scale,
                     &screen,
                 );
-                // Connection points it runs over join it: ringed now.
+                // Connection points it runs over join it: extra pins are ringed
+                // in red; junctions and wire points are ringed in accent.
+                let extra_pins = path_edit::ring_run_over_pins(
+                    &painter,
+                    &path.vertices,
+                    pin_hits.iter().map(|(_, p)| *p),
+                );
                 path_edit::ring_run_over(
                     &painter,
                     &path.vertices,
-                    pin_hits
+                    junction_hits
                         .iter()
                         .map(|(_, p)| *p)
-                        .chain(junction_hits.iter().map(|(_, p)| *p))
                         .chain(point_hits.iter().map(|(_, p)| *p)),
                 );
-                painter.add(egui::Shape::line(path.drawn, Stroke::new(1.5, t.accent)));
+                let stroke = Stroke::new(1.5, if extra_pins > 0 { t.error } else { t.accent });
+                painter.add(egui::Shape::line(path.drawn, stroke));
             }
         }
         // Hovering a path highlights it, in the order a click picks: a pin
@@ -3483,6 +3524,20 @@ fn focus_left(ui: &egui::Ui, key: egui::Id, rect: Rect) -> Option<bool> {
 const PIN_MARK_PX: (f32, f32) = (2.0, 12.0);
 /// The pin-mark stroke in sheet millimetres (thinner than the pin line).
 const PIN_MARK_STROKE_MM: f32 = 0.15;
+
+fn extra_pins_note(over: &[String]) -> String {
+    let named = over.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    let more = over.len().saturating_sub(3);
+    if more == 0 {
+        format!(
+            "This wire runs over and joins extra pin(s): {named}. Confirm to connect them, or Cancel to reroute."
+        )
+    } else {
+        format!(
+            "This wire runs over and joins extra pin(s): {named} and {more} more. Confirm to connect them, or Cancel to reroute."
+        )
+    }
+}
 
 /// A drawn wire's toast, naming the pins it joins by running over them:
 /// "Drew the wire, which also joins R1 pin 2".

@@ -381,6 +381,34 @@ pub(super) fn ring_run_over(
     }
 }
 
+/// Paint red warning rings on extra pins a preview path runs over (which would
+/// short/join them unintentionally). Returns how many extra pins were hit.
+pub(super) fn ring_run_over_pins(
+    painter: &egui::Painter,
+    path: &[Pos2],
+    pins: impl Iterator<Item = Pos2>,
+) -> usize {
+    let (Some(first), Some(last)) = (path.first(), path.last()) else {
+        return 0;
+    };
+    let error = Tokens::get().error;
+    let fill = error.gamma_multiply(0.2);
+    let mut hits = 0usize;
+    for p in pins {
+        if p.distance(*first) > 1.0
+            && p.distance(*last) > 1.0
+            && path
+                .windows(2)
+                .any(|s| segment_distance(p, s[0], s[1]) < 1.0)
+        {
+            painter.circle_filled(p, SNAP_MARKER_PX, fill);
+            painter.circle_stroke(p, SNAP_MARKER_PX, Stroke::new(2.0, error));
+            hits += 1;
+        }
+    }
+    hits
+}
+
 /// Highlight a hovered path thinly, and the segment under the pointer a
 /// little stronger.
 pub(super) fn paint_hover(painter: &egui::Painter, path: &ScreenPath, segment: usize) {

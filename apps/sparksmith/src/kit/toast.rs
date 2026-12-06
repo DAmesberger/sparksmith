@@ -89,14 +89,16 @@ pub struct Toasts {
 impl Toasts {
     /// Show `text` at `now`, replacing the shown toast; a repeat of the
     /// newest toast counts ×n. A warning or error younger than
-    /// [`HOLD_SECONDS`] keeps its place against a less severe toast.
+    /// [`HOLD_SECONDS`] keeps its place against a less severe toast unless the
+    /// incoming toast carries an [`ToastAction::Undo`] action for a newly
+    /// committed edit. Returns `true` when the toast was shown.
     pub fn push(
         &mut self,
         level: Level,
         text: impl Into<String>,
         actions: Vec<ToastAction>,
         now: f64,
-    ) {
+    ) -> bool {
         let text = text.into();
         if let Some(newest) = self.items.back_mut()
             && newest.level == level
@@ -105,13 +107,19 @@ impl Toasts {
             newest.count = newest.count.saturating_add(1);
             newest.at = now;
             newest.actions = actions;
-            return;
+            return true;
         }
-        // `Level` orders most severe first.
+        // `Level` orders most severe first. A fresh Warning (e.g. a soft hint)
+        // yields to an Undo toast so the undo action is never silently dropped,
+        // while a fresh Error still holds against less severe toasts.
+        let carries_undo = actions.contains(&ToastAction::Undo);
         if self.items.back().is_some_and(|newest| {
-            newest.level <= Level::Warning && level > newest.level && now - newest.at < HOLD_SECONDS
+            newest.level <= Level::Warning
+                && !(carries_undo && newest.level == Level::Warning)
+                && level > newest.level
+                && now - newest.at < HOLD_SECONDS
         }) {
-            return;
+            return false;
         }
         self.items.push_back(Toast {
             level,
@@ -123,6 +131,7 @@ impl Toasts {
         while self.items.len() > MAX_TOASTS {
             self.items.pop_front();
         }
+        true
     }
 
     /// Drop the newest toast when it says `text`, so the one that follows
@@ -175,16 +184,24 @@ impl Toasts {
         // actions reached; it goes [`LEAVE_SECONDS`] after the pointer
         // leaves (run 7: Details went with the toast before the click).
         let area = egui::Id::unique("toasts");
-        if ctx
+        let pointer = ctx.input(|i| {
+            i.pointer
+                .hover_pos()
+                .or_else(|| i.pointer.interact_pos())
+                .or_else(|| i.pointer.latest_pos())
+        });
+        let hovered = ctx
             .memory(|m| m.area_rect(area))
-            .zip(ctx.pointer_hover_pos())
-            .is_some_and(|(rect, pointer)| rect.contains(pointer))
-        {
+            .zip(pointer)
+            .is_some_and(|(rect, pointer)| rect.contains(pointer));
+        if hovered {
             for toast in &mut self.items {
                 toast.at = toast.at.max(now - (TOAST_SECONDS - LEAVE_SECONDS));
             }
         }
-        self.expire(now);
+        if !hovered {
+            self.expire(now);
+        }
         let first_due = self
             .items
             .iter()
@@ -208,6 +225,8 @@ impl Toasts {
             .inner_margin(toast_margin());
         let mut event = None;
         host.area(area)
+            .order(egui::Order::Foreground)
+            .movable(false)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(at)
             .constrain_to(canvas)
