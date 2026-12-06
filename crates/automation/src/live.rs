@@ -515,18 +515,33 @@ pub fn admit(
     if let Some(busy) = front::busy(window, admitted.subject, class, admitted.call.dry_run) {
         return Verdict::Reply(failure(&busy));
     }
-    // A stale change is refused now rather than after the person's Allow;
-    // the front door checks it again when it runs.
-    if let Some(expected) = target.expected
-        && let Err(stale) = engine.check_revision(expected)
-    {
-        return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
-    }
     match session.decide(&agent(policy), &admitted.call) {
-        Decision::Run => Verdict::Run(admitted),
+        Decision::Run => {
+            if let Some(expected) = target.expected
+                && let Err(stale) = engine.check_revision(expected)
+                && (admitted.call.dry_run || !session.can_rebase(&target.request, expected))
+            {
+                return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
+            }
+            Verdict::Run(admitted)
+        }
         // A dry run keeps nothing, so what would ask a person runs.
-        Decision::Ask(_) if admitted.call.dry_run => Verdict::Run(admitted),
+        Decision::Ask(_) if admitted.call.dry_run => {
+            if let Some(expected) = target.expected
+                && let Err(stale) = engine.check_revision(expected)
+            {
+                return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
+            }
+            Verdict::Run(admitted)
+        }
         Decision::Ask(question) => {
+            // A change a person must allow never rebases onto another state,
+            // so a stale revision is refused before asking.
+            if let Some(expected) = target.expected
+                && let Err(stale) = engine.check_revision(expected)
+            {
+                return Verdict::Reply(failure(&front::from_diagnostic(stale.diagnostic())));
+            }
             if let crate::Request::ExportNative(params) = target.request {
                 admitted.native_export = Some(Arc::new(NativeExportReview {
                     revision: engine.revision(),

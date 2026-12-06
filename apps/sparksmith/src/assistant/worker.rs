@@ -189,6 +189,9 @@ pub struct RunJob {
     /// A plugin run: what the person did in its items, or Stop. `None`
     /// for a run of the steps runner, whose answers go on `answers`.
     pub waited: Option<Sender<sparksmith_assist::engine::Waited>>,
+    /// The document opening and undo stack depth when this run started.
+    pub started_opening: u64,
+    pub started_undo_len: usize,
 }
 
 impl RunJob {
@@ -367,5 +370,7 @@ pub fn start_run(
         run: None,
         result_step,
         waited: None,
+        started_opening: 0,
+        started_undo_len: 0,
     })
 }

@@ -28,6 +28,16 @@ enum Answer {
     SignOut(Result<SignOut, String>),
 }
 
+impl Answer {
+    fn failed(request: &Request, why: &str) -> Self {
+        match request {
+            Request::Search(..) => Self::Search(Err(why.to_owned())),
+            Request::Bundle(..) => Self::Bundle(Err(why.to_owned())),
+            Request::SignOut => Self::SignOut(Err(why.to_owned())),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     running: Vec<(Request, Cancel)>,
@@ -116,7 +126,14 @@ impl OnlineCalls {
         std::thread::Builder::new()
             .name("online-call".into())
             .spawn(sparksmith_core::library::standards::carried(move || {
-                let answer = own.scope(|| ask(source.as_ref()));
+                let answer = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    own.scope(|| ask(source.as_ref()))
+                })) {
+                    Ok(answer) => answer,
+                    Err(_) => {
+                        Answer::failed(&asked, "the online library request failed unexpectedly")
+                    }
+                };
                 if !own.is_set() {
                     let mut state = calls.state();
                     state.running.retain(|(r, _)| *r != asked);
@@ -245,6 +262,50 @@ mod tests {
         assert_eq!(source.search("now", 5)?.total, 7);
         let other = std::thread::spawn(move || source.search("now", 5).map(|r| r.total));
         assert_eq!(other.join().ok(), Some(Ok(7)));
+        Ok(())
+    }
+
+    struct Panicking;
+
+    impl OnlineSource for Panicking {
+        fn name(&self) -> String {
+            "panicking".into()
+        }
+        fn search(&self, _: &str, _: usize) -> Result<OnlineReport, String> {
+            panic!("boom inside online call");
+        }
+        fn bundle(
+            &self,
+            _: LibraryId,
+            _: SourceLineageId,
+            _: Option<Revision>,
+        ) -> Result<Option<Bundle>, String> {
+            Ok(None)
+        }
+        fn account(&self) -> Result<OnlineAccount, String> {
+            Ok(OnlineAccount::default())
+        }
+        fn sign_out(&self) -> Result<SignOut, String> {
+            Ok(SignOut::default())
+        }
+    }
+
+    #[test]
+    fn panicking_online_call_unblocks_waiting_caller() -> Result<(), Box<dyn std::error::Error>> {
+        let (send, wakes) = mpsc::channel();
+        let calls = OnlineCalls::new(move || {
+            let _ = send.send(());
+        });
+        let source = calls.source(Arc::new(Panicking));
+        assert_eq!(source.search("resistor", 5).err().as_deref(), Some(RUNNING));
+        wakes.recv_timeout(std::time::Duration::from_secs(5))?;
+        assert_eq!(calls.waiting(), 0);
+        let err = source
+            .search("resistor", 5)
+            .err()
+            .ok_or("expected failure after panic")?;
+        assert_ne!(err, RUNNING, "caller must not deadlock waiting forever");
+        assert!(err.contains("failed unexpectedly"), "{err}");
         Ok(())
     }
 }

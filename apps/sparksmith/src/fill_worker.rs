@@ -39,6 +39,8 @@ pub struct Polled {
     /// An explicit refill's copper for the current revision, to commit as
     /// one `fill.store_all`.
     pub refilled: Option<Vec<(Id, FilledCopper)>>,
+    /// Any fill computation or storage failures observed during this poll.
+    pub errors: Vec<String>,
 }
 
 pub struct FillWorker {
@@ -136,11 +138,10 @@ impl FillWorker {
     }
 
     /// Store finished stale results and queue the current revision; hand
-    /// back a finished explicit refill. Fails with a message to report
-    /// once.
-    pub fn poll(&mut self, engine: &mut Engine) -> Result<Polled, String> {
+    /// back a finished explicit refill and any errors observed without
+    /// discarding stored or refilled state.
+    pub fn poll(&mut self, engine: &mut Engine) -> Polled {
         let mut polled = Polled::default();
-        let mut failure = None;
         let mut retry = None;
         // A refill asked for in another project ends with it.
         let opening = engine.opening();
@@ -150,15 +151,18 @@ impl FillWorker {
                 match results.try_recv() {
                     Ok(Done::Stale(revision, Ok(copper))) => {
                         if revision == engine.revision() && !copper.is_empty() {
-                            polled.stored += engine
-                                .store_fills(revision, copper)
-                                .map_err(|e| e.to_string())?;
+                            match engine.store_fills(revision, copper) {
+                                Ok(count) => polled.stored += count,
+                                Err(error) => polled.errors.push(error.to_string()),
+                            }
                         }
                     }
                     Ok(Done::Stale(revision, Err(error))) => {
                         if self.reported != Some(revision) && revision == engine.revision() {
                             self.reported = Some(revision);
-                            failure = Some(format!("Fills could not be computed: {error}"));
+                            polled
+                                .errors
+                                .push(format!("Fills could not be computed: {error}"));
                         }
                     }
                     Ok(Done::Refill(of, ..)) if of != opening => {}
@@ -171,7 +175,9 @@ impl FillWorker {
                             // The board moved on while it ran: again.
                             Ok(_) => retry = Some(target),
                             Err(error) => {
-                                failure = Some(format!("The fills could not be refilled: {error}"));
+                                polled
+                                    .errors
+                                    .push(format!("The fills could not be refilled: {error}"));
                             }
                         }
                     }
@@ -198,10 +204,7 @@ impl FillWorker {
                 self.jobs = None;
             }
         }
-        match failure {
-            Some(text) => Err(text),
-            None => Ok(polled),
-        }
+        polled
     }
 }
 
@@ -291,7 +294,9 @@ mod tests {
         let added = engine.revision();
         let mut stored = 0;
         for _ in 0..600 {
-            stored += worker.poll(&mut engine)?.stored;
+            let polled = worker.poll(&mut engine);
+            assert!(polled.errors.is_empty(), "{:?}", polled.errors);
+            stored += polled.stored;
             if stored > 0 {
                 break;
             }
@@ -370,7 +375,8 @@ mod tests {
         assert!(worker.refill(&engine, RefillTarget::All));
         engine.replace_document(Engine::showcase()?.to_file())?;
         for _ in 0..400 {
-            let polled = worker.poll(&mut engine)?;
+            let polled = worker.poll(&mut engine);
+            assert!(polled.errors.is_empty(), "{:?}", polled.errors);
             assert!(polled.refilled.is_none());
             assert!(!worker.refilling());
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -388,7 +394,8 @@ mod tests {
         let mut worker = FillWorker::start(egui::Context::default());
         // Let the background pass settle first.
         for _ in 0..100 {
-            worker.poll(&mut engine)?;
+            let polled = worker.poll(&mut engine);
+            assert!(polled.errors.is_empty(), "{:?}", polled.errors);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let before = engine.revision();
@@ -396,7 +403,9 @@ mod tests {
         assert!(worker.refilling());
         let mut refilled = None;
         for _ in 0..600 {
-            if let Some(copper) = worker.poll(&mut engine)?.refilled {
+            let polled = worker.poll(&mut engine);
+            assert!(polled.errors.is_empty(), "{:?}", polled.errors);
+            if let Some(copper) = polled.refilled {
                 refilled = Some(copper);
                 break;
             }
@@ -417,6 +426,28 @@ mod tests {
             }),
         )?;
         assert!(engine.can_undo());
+        Ok(())
+    }
+
+    #[test]
+    fn poll_preserves_stored_and_refilled_state_alongside_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = Engine::showcase()?;
+        let (mut worker, held) = FillWorker::held();
+        let revision = engine.revision();
+        let copper = refill(engine.project(), RefillTarget::All)?;
+        assert!(!copper.is_empty());
+        held.0.send(Done::Stale(revision, Ok(copper.clone())))?;
+        held.0.send(Done::Refill(
+            engine.opening(),
+            revision + 1,
+            RefillTarget::All,
+            Err("simulated refill error".into()),
+        ))?;
+        let polled = worker.poll(&mut engine);
+        assert_eq!(polled.stored, copper.len());
+        assert_eq!(polled.errors.len(), 1, "{:?}", polled.errors);
+        assert!(polled.errors[0].contains("simulated refill error"));
         Ok(())
     }
 }

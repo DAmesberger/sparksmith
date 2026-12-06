@@ -506,3 +506,104 @@ fn esc_closes_the_cards_open_list_only_and_a_dismissed_card_hands_the_keyboard_t
     );
     Ok(())
 }
+
+#[test]
+fn stop_drops_held_project_new_and_unblocks_worker() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    ax.app.assistant.new_held = Some(crate::assistant::worker::ToolRequest {
+        verb: "project.new".into(),
+        input: serde_json::json!({}),
+        reply: reply_tx,
+        run: None,
+    });
+    // Make document dirty so ask_new_for_run opens the unsaved prompt.
+    let rev = ax.app.engine.revision();
+    ax.app.engine.apply(
+        rev,
+        sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "Dirty".into(),
+            },
+        ),
+    )?;
+    ax.app.files.observe(&ax.app.engine, 0.0);
+    assert!(ax.app.files.ask_new_for_run());
+    assert!(ax.app.files.prompting());
+
+    ax.app.files.cancel_run_new();
+    ax.app.assistant.stop();
+    assert!(ax.app.assistant.new_held.is_none());
+    assert!(
+        !ax.app.files.prompting(),
+        "unsaved-changes prompt must close on Stop"
+    );
+    assert!(
+        matches!(
+            reply_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ),
+        "dropped sender must immediately disconnect and unblock WindowDesk::ask"
+    );
+    Ok(())
+}
+
+#[test]
+fn undo_plugin_run_does_not_over_undo_into_earlier_run_with_same_label() -> Fallible {
+    let mut ax = Ax::new(Workspace::Pcb)?;
+    // Run 1 commits a grouped step labelled "Part design".
+    ax.app.engine.begin_group("Part design")?;
+    let rev = ax.app.engine.revision();
+    ax.app.engine.apply(
+        rev,
+        sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "Run1".into(),
+            },
+        ),
+    )?;
+    ax.app.engine.end_group();
+    let after_run1_len = ax.app.engine.undo_len();
+
+    // Run 2 starts at `after_run1_len` and commits ONE step with the same label
+    // even though it has two checkpoint labels recorded.
+    ax.app.engine.begin_group("Part design")?;
+    let rev = ax.app.engine.revision();
+    ax.app.engine.apply(
+        rev,
+        sparksmith_core::Operation::Schematic(
+            sparksmith_core::schematic::SchematicCommand::RenameProject {
+                name: "Run2".into(),
+            },
+        ),
+    )?;
+    ax.app.engine.end_group();
+    let after_run2 = ax.app.engine.revision();
+
+    let key = ax
+        .app
+        .assistant
+        .blocks
+        .add(crate::run_blocks::RunBlock::new("Part design"));
+    for label in ["Part design", "Part design"] {
+        ax.app.assistant.runs.push(crate::assistant::RunDone {
+            run: format!("plugin:{key}"),
+            label: label.into(),
+            after: after_run2,
+            base_undo_len: after_run1_len,
+        });
+    }
+    ax.app
+        .assistant
+        .blocks
+        .outbox
+        .push(crate::run_blocks::RunAction::UndoRun { key });
+    ax.app.serve_blocks();
+    assert_eq!(
+        ax.app.engine.project().name,
+        "Run1",
+        "undo_plugin_run must stop at Run 2's starting undo depth and never undo Run 1"
+    );
+    assert_eq!(ax.app.engine.undo_len(), after_run1_len);
+    Ok(())
+}

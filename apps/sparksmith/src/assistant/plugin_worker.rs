@@ -346,6 +346,8 @@ pub fn start_plugin_run(
         run: None,
         result_step: String::new(),
         waited: Some(waits),
+        started_opening: 0,
+        started_undo_len: 0,
     })
 }
 

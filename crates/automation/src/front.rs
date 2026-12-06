@@ -139,10 +139,6 @@ impl Surface for Session {
         // person may draw beside it.
         self.on_page = agent;
         let moved_by_others = agent && !self.seen_now();
-        // The state the call finds is one a reply may name next.
-        if agent {
-            self.keep_seen();
-        }
         let view = crate::view::Request::of(&target.request);
         if view.is_some() && cx.window.is_none() {
             return Err(crate::view::unavailable(&call.entry));
@@ -198,6 +194,9 @@ impl Surface for Session {
                 &call.entry,
                 view,
             )?;
+            if agent {
+                self.keep_seen();
+            }
             #[cfg(test)]
             reply_contract_tests::check(&call.entry, &reply);
             return Ok(reply);
@@ -210,7 +209,15 @@ impl Surface for Session {
         } else {
             let Target { request, expected } = target;
             let (request, expected, rebased) =
-                self.rebase(moved_by_others && !asked, request, expected)?;
+                match self.rebase(moved_by_others && !asked, request, expected) {
+                    Ok(rebased) => rebased,
+                    Err(error) => {
+                        if agent && error.actual_revision == Some(self.engine().revision()) {
+                            self.keep_seen();
+                        }
+                        return Err(error);
+                    }
+                };
             (Target { request, expected }, rebased)
         };
         // A turn's edits join its one undo step (a dry run keeps nothing).
@@ -240,32 +247,62 @@ impl Surface for Session {
             };
             self.turns.ran(&id, mark);
         }
-        if agent {
+        let result = result
+            .map(|mut reply| {
+                if let Some(from) = rebased {
+                    crate::session::rebase::note(&mut reply, from, onto);
+                }
+                #[cfg(test)]
+                {
+                    if let Some(name) = subject.filter(|name| *name != call.entry) {
+                        reply_contract_tests::check(name, &reply);
+                    }
+                    reply_contract_tests::check(&call.entry, &reply);
+                }
+                reply
+            })
+            .map_err(|error| match error {
+                crate::Error::Refused(error) => error,
+                error => Box::new(from_diagnostic(error.diagnostic())),
+            });
+        // Record the current state as seen only once a real (non-dry-run)
+        // call actually answered at it or explicitly reported actual_revision.
+        if agent
+            && !call.dry_run
+            && match &result {
+                Ok(_) => true,
+                Err(error) => error.actual_revision == Some(self.engine().revision()),
+            }
+        {
             self.keep_seen();
         }
-        let result = result.map(|mut reply| {
-            if let Some(from) = rebased {
-                crate::session::rebase::note(&mut reply, from, onto);
-            }
-            #[cfg(test)]
-            {
-                if let Some(name) = subject.filter(|name| *name != call.entry) {
-                    reply_contract_tests::check(name, &reply);
-                }
-                reply_contract_tests::check(&call.entry, &reply);
-            }
-            reply
-        });
-        result.map_err(|error| match error {
-            crate::Error::Refused(error) => error,
-            error => Box::new(from_diagnostic(error.diagnostic())),
-        })
+        result
     }
 }
 
 /// Why a person decides about a save or export over a write-protected file.
 const REPLACES_PROTECTED: &str =
     "It replaces the file even if it is write-protected, so a person decides.";
+
+fn normalize_absolute(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return Ok(real);
+    }
+    let abs = std::path::absolute(path)?;
+    let mut out = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            std::path::Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            std::path::Component::RootDir => out.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(part) => out.push(part),
+        }
+    }
+    Ok(out)
+}
 
 impl Session {
     /// The gate for `request` from `who`, against what is on disk: a link
@@ -280,8 +317,10 @@ impl Session {
         let saved;
         let request = match (request, self.path()) {
             (Request::Save(params), Some(current)) if params.path.is_none() => {
+                let normalized =
+                    normalize_absolute(current).unwrap_or_else(|_| current.to_path_buf());
                 saved = Request::Save(crate::session::SaveParams {
-                    path: Some(current.display().to_string().into()),
+                    path: Some(normalized.display().to_string().into()),
                     ..params.clone()
                 });
                 &saved
