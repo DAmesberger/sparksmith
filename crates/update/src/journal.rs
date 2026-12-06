@@ -1,6 +1,6 @@
 //! The update's journal: each step that changes the installation is written
-//! down (and flushed) before it is taken, with the identity (device and
-//! inode) of what its target holds once it is done. A crash at any point
+//! down (and flushed) before it is taken, with the identity ([`Id`]) of
+//! what its target holds once it is done. A crash at any point
 //! leaves a journal from which the next start can tell which steps happened
 //! and undo exactly those ([`roll_back`]); a step that never happened is
 //! left alone.
@@ -14,25 +14,29 @@ pub const FILE: &str = "journal.json";
 /// No journal is larger than this.
 const MAX_JOURNAL: u64 = 1 << 20;
 
-/// What a file or folder is, whatever its name: its device and inode.
+/// What a file or folder is, whatever its name. On Unix its device and
+/// inode. On Windows its creation and last-write times (100 ns ticks): a
+/// rename keeps both, and the unpacking that made what a step puts in place
+/// set them moments before, so nothing else at that path has them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Id {
-    pub dev: u64,
-    pub ino: u64,
-}
+pub struct Id(pub u64, pub u64);
 
 /// The identity of `path` itself (a link is not followed).
 #[cfg(unix)]
 pub fn id(path: &Path) -> Option<Id> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(Id {
-        dev: meta.dev(),
-        ino: meta.ino(),
-    })
+    Some(Id(meta.dev(), meta.ino()))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub fn id(path: &Path) -> Option<Id> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    Some(Id(meta.creation_time(), meta.last_write_time()))
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn id(_: &Path) -> Option<Id> {
     None
 }
@@ -155,7 +159,7 @@ mod tests {
             steps: vec![Entry::Move {
                 from: "/a".into(),
                 to: "/b".into(),
-                new: Id { dev: 1, ino: 2 },
+                new: Id(1, 2),
             }],
             complete: false,
         };

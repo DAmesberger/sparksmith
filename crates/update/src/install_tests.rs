@@ -765,3 +765,312 @@ fn the_menu_entry_starts_the_program_where_it_is() {
         "Exec=\"/a\\\\\"b\\\\$c\\\\`d%%e\\\\\\\\f/s\" %f\n"
     );
 }
+
+const WINDOWS: Platform = Platform::WindowsX86_64;
+
+/// The files of a Windows release of `version`, as [`release_files`].
+fn windows_release_files(dir: &Path, version: &str, reports: &str) -> Fallible<Release> {
+    use crate::unpack::tests::{Zipped, zip_file};
+    let top = WINDOWS.top_folder(version);
+    let name = WINDOWS.asset_name(version);
+    let cli = format!("#!/bin/sh\necho '{reports}'\n");
+    let entries: Vec<(String, Zipped, Vec<u8>)> = vec![
+        (
+            format!("{top}/sparksmith.exe"),
+            Zipped::File(0o755),
+            cli.into_bytes(),
+        ),
+        (
+            format!("{top}/sparksmith-desktop.exe"),
+            Zipped::File(0o755),
+            b"new desktop".to_vec(),
+        ),
+        (
+            format!("{top}/library/new.json"),
+            Zipped::File(0o644),
+            b"{}".to_vec(),
+        ),
+        (
+            format!("{top}/licences/LICENSE-MIT"),
+            Zipped::File(0o644),
+            b"new licence".to_vec(),
+        ),
+        (
+            format!("{top}/file-type.ps1"),
+            Zipped::File(0o644),
+            b"# new".to_vec(),
+        ),
+        (
+            format!("{top}/README.txt"),
+            Zipped::File(0o644),
+            b"new readme".to_vec(),
+        ),
+    ];
+    let borrowed: Vec<(&str, Zipped, &[u8])> = entries
+        .iter()
+        .map(|(n, k, d)| (n.as_str(), *k, d.as_slice()))
+        .collect();
+    zip_file(&dir.join(&name), &borrowed)?;
+    let actual = sha256_file(&dir.join(&name))?;
+    std::fs::write(dir.join(SUMS), format!("{actual}  {name}\n"))?;
+    let size = std::fs::metadata(dir.join(&name))?.len();
+    answer(dir, version, &[(name.as_str(), size), (SUMS, 100)])
+}
+
+/// An unpacked older Windows package at `parent/<its folder>`, with a file
+/// of the person's beside the programs.
+fn old_windows_install(parent: &Path) -> Fallible<PathBuf> {
+    let dir = parent.join(WINDOWS.top_folder(OLD));
+    std::fs::create_dir_all(dir.join("library"))?;
+    std::fs::create_dir_all(dir.join("licences"))?;
+    std::fs::write(dir.join("sparksmith-desktop.exe"), "old desktop")?;
+    std::fs::write(dir.join("sparksmith.exe"), "old cli")?;
+    std::fs::write(dir.join("file-type.ps1"), "# old")?;
+    std::fs::write(dir.join("README.txt"), "old readme")?;
+    std::fs::write(dir.join("library/old.json"), "{}")?;
+    std::fs::write(dir.join("licences/LICENSE-MIT"), "old licence")?;
+    std::fs::write(dir.join("board.sparksmith"), "the person's")?;
+    Ok(dir)
+}
+
+/// The Windows folder is the old copy, the person's file is there, and the
+/// update left nothing but its lock file.
+fn windows_unchanged(dir: &Path, what: &str) -> Fallible {
+    for (file, text) in [
+        ("sparksmith-desktop.exe", "old desktop"),
+        ("sparksmith.exe", "old cli"),
+        ("file-type.ps1", "# old"),
+        ("README.txt", "old readme"),
+        ("licences/LICENSE-MIT", "old licence"),
+        ("board.sparksmith", "the person's"),
+    ] {
+        assert_eq!(
+            std::fs::read_to_string(dir.join(file))?,
+            text,
+            "{what}: {file}"
+        );
+    }
+    assert!(dir.join("library/old.json").exists(), "{what}");
+    assert!(!dir.join("library/new.json").exists(), "{what}");
+    let mut left: Vec<String> = std::fs::read_dir(dir)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            lock::LOCK_FILE,
+            "README.txt",
+            "board.sparksmith",
+            "file-type.ps1",
+            "library",
+            "licences",
+            "sparksmith-desktop.exe",
+            "sparksmith.exe"
+        ],
+        "{what}"
+    );
+    Ok(())
+}
+
+fn run_windows(
+    release: &Release,
+    feed: &Path,
+    dir: &Path,
+    hooks: &Hooks<'_>,
+) -> Result<Installed, Error> {
+    run_with(
+        release,
+        OLD,
+        &Shape::WindowsFolder(dir.to_path_buf()),
+        &net(feed),
+        &Progress::default(),
+        hooks,
+    )
+}
+
+/// The steps of a Windows update, in their order: one per part.
+const WINDOWS_STEPS: [&str; 6] = [
+    "README.txt",
+    "file-type.ps1",
+    "library",
+    "licences",
+    "sparksmith.exe",
+    "sparksmith-desktop.exe",
+];
+
+#[test]
+fn a_windows_folder_has_its_parts_replaced_and_the_old_ones_wait_inside() -> Fallible {
+    let feed = tempfile::tempdir()?;
+    let release = windows_release_files(feed.path(), NEW, &reports(NEW))?;
+    let place = tempfile::tempdir()?;
+    let dir = old_windows_install(place.path())?;
+    let order = std::sync::Mutex::new(Vec::new());
+    let hooks = Hooks {
+        before: &|step| {
+            if let Ok(mut order) = order.lock() {
+                order.push(step.to_string());
+            }
+            Ok(())
+        },
+        ..Hooks::default()
+    };
+    let installed = run_windows(&release, feed.path(), &dir, &hooks)?;
+    assert_eq!(
+        order.lock().map_err(|e| e.to_string())?.as_slice(),
+        WINDOWS_STEPS,
+        "the programs go last"
+    );
+    let outcome = &installed.outcome;
+    assert_eq!(outcome.version, NEW);
+    assert_eq!(outcome.program, dir.join("sparksmith-desktop.exe"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sparksmith-desktop.exe"))?,
+        "new desktop"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.txt"))?,
+        "new readme"
+    );
+    assert!(dir.join("library/new.json").exists());
+    assert!(!dir.join("library/old.json").exists());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("board.sparksmith"))?,
+        "the person's",
+        "what isn't the package's stays"
+    );
+    // The session's library is the old one, inside the staging folder.
+    assert!(outcome.old_library.join("old.json").exists(), "{outcome:?}");
+    let shape = Shape::WindowsFolder(dir.clone());
+    clean_up(&shape, NEW);
+    assert!(outcome.old_library.exists(), "kept while the lock is held");
+    let old_library = outcome.old_library.clone();
+    drop(installed);
+    // The next start is the new version: what the update left goes.
+    clean_up(&shape, NEW);
+    assert!(!old_library.exists());
+    let mut left: Vec<String> = std::fs::read_dir(&dir)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    left.sort();
+    assert_eq!(
+        left,
+        [
+            lock::LOCK_FILE,
+            "README.txt",
+            "board.sparksmith",
+            "file-type.ps1",
+            "library",
+            "licences",
+            "sparksmith-desktop.exe",
+            "sparksmith.exe"
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failure_partway_through_a_windows_folder_undoes_every_step() -> Fallible {
+    for failing in WINDOWS_STEPS {
+        let feed = tempfile::tempdir()?;
+        let release = windows_release_files(feed.path(), NEW, &reports(NEW))?;
+        let place = tempfile::tempdir()?;
+        let dir = old_windows_install(place.path())?;
+        let hooks = Hooks {
+            before: &|step| {
+                if step == failing {
+                    Err(Halt::Fail(format!("{step} failed")))
+                } else {
+                    Ok(())
+                }
+            },
+            ..Hooks::default()
+        };
+        let result = run_windows(&release, feed.path(), &dir, &hooks);
+        assert!(
+            matches!(&result, Err(Error::Failed(why)) if why.contains(failing)),
+            "{failing}: {:?}",
+            result.as_ref().err()
+        );
+        windows_unchanged(&dir, failing)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_crash_at_any_step_of_a_windows_folder_is_rolled_back_at_the_next_start() -> Fallible {
+    for crashing in WINDOWS_STEPS {
+        let feed = tempfile::tempdir()?;
+        let release = windows_release_files(feed.path(), NEW, &reports(NEW))?;
+        let place = tempfile::tempdir()?;
+        let dir = old_windows_install(place.path())?;
+        let hooks = Hooks {
+            before: &|step| {
+                if step == crashing {
+                    Err(Halt::Crash)
+                } else {
+                    Ok(())
+                }
+            },
+            ..Hooks::default()
+        };
+        assert!(run_windows(&release, feed.path(), &dir, &hooks).is_err());
+        // The old version starts (its program is still in place) and puts
+        // everything back first.
+        clean_up(&Shape::WindowsFolder(dir.clone()), OLD);
+        windows_unchanged(&dir, crashing)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_windows_package_that_reports_another_version_is_refused() -> Fallible {
+    let feed = tempfile::tempdir()?;
+    let release = windows_release_files(feed.path(), NEW, &reports(OLD))?;
+    let place = tempfile::tempdir()?;
+    let dir = old_windows_install(place.path())?;
+    let result = run_windows(&release, feed.path(), &dir, &Hooks::default());
+    assert!(
+        matches!(&result, Err(Error::Failed(why)) if why.contains("reports")),
+        "{:?}",
+        result.as_ref().err()
+    );
+    windows_unchanged(&dir, "wrong version")
+}
+
+#[test]
+fn only_the_windows_package_s_folder_updates_in_place() -> Fallible {
+    let place = tempfile::tempdir()?;
+    let dir = old_windows_install(place.path())?;
+    assert_eq!(
+        detect_on(WINDOWS, &dir.join("sparksmith-desktop.exe")),
+        Shape::WindowsFolder(dir.clone())
+    );
+    assert_eq!(
+        detect_on(WINDOWS, &dir.join("Sparksmith-Desktop.EXE")),
+        Shape::WindowsFolder(dir.clone()),
+        "Windows names ignore case"
+    );
+    assert_eq!(
+        detect_on(WINDOWS, &dir.join("sparksmith.exe")),
+        Shape::Other
+    );
+    std::fs::remove_file(dir.join("sparksmith.exe"))?;
+    assert_eq!(
+        detect_on(WINDOWS, &dir.join("sparksmith-desktop.exe")),
+        Shape::Other
+    );
+    std::fs::write(dir.join("sparksmith.exe"), "old cli")?;
+    std::fs::remove_dir_all(dir.join("library"))?;
+    assert_eq!(
+        detect_on(WINDOWS, &dir.join("sparksmith-desktop.exe")),
+        Shape::Other
+    );
+    assert_eq!(
+        WINDOWS.asset_name("0.1.0-alpha.3"),
+        "sparksmith-0.1.0-alpha.3-windows-x86_64.zip"
+    );
+    Ok(())
+}

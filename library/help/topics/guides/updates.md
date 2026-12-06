@@ -40,14 +40,15 @@ A pre-release, such as an alpha, is offered the next pre-release and the final r
 
 ## Updating in one click
 
-Update now works when Sparksmith runs from its Linux package:
+Update now works when Sparksmith runs from its Linux or Windows package:
 
-- Run from the unpacked folder, the folder is replaced as a whole. It keeps its name, and the old copy waits beside it, hidden, until the next start.
-- Installed with `install.sh`, Sparksmith's programs, library and menu entry are replaced where `install.sh` put them. A step that fails undoes the ones before it. When Sparksmith stops partway, because it was closed or the computer went off, it undoes the unfinished update at its next start.
+- Linux, run from the unpacked folder: the folder is replaced as a whole. It keeps its name, and the old copy waits beside it, hidden, until the next start.
+- Linux, installed with `install.sh`: Sparksmith's programs, library and menu entry are replaced where `install.sh` put them.
+- Windows, run from the unpacked folder: the programs, the library and the other files of the package are replaced inside the folder, the programs last. The old ones wait in a folder starting `.sparksmith-update-` inside it until the next start. Files of your own in that folder stay.
 
-Only one Sparksmith updates a copy at a time; a second one says another Sparksmith is updating it.
+A step that fails undoes the ones before it. When Sparksmith stops partway, because it was closed or the computer went off, it undoes the unfinished update at its next start. Only one Sparksmith updates a copy at a time; a second one says another Sparksmith is updating it.
 
-Before anything is downloaded, Sparksmith checks that it may write there, that there is room, and that the file system can swap two folders in one step (most Linux file systems can; some network shares can't). When it can't, the window says why, and Download is the way to update.
+Before anything is downloaded, Sparksmith checks that it may write there and that there is room. On Linux it also checks that the file system can swap two folders in one step (most Linux file systems can; some network shares can't). When a check fails, the window says why, and Download is the way to update.
 
 Every download is checked before anything changes: its SHA-256 must match the release's `SHA256SUMS.txt`, fetched over HTTPS from the same release. Once the project signs its releases, that list must also carry a valid signature by Sparksmith's release key naming the release. A download that doesn't match is deleted and this copy stays as it was. The running Sparksmith keeps using its own files until it restarts.
 
