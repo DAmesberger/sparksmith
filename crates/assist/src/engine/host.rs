@@ -71,6 +71,14 @@ pub trait Person {
     fn child_started(&mut self, _n: u32, _bundle: &Bundle) {}
     /// Child run `n` took a step: its record so far, its own ids.
     fn child_stepped(&mut self, _n: u32, _run: &Run) {}
+    /// A call waits for the window, which is busy (`why`, in its words):
+    /// say so, wait a little, then whether to try again. A person who
+    /// cannot wait (headless answers) lets the refusal stand.
+    fn window_busy(&mut self, _why: &str) -> crate::engine::WindowWait {
+        crate::engine::WindowWait::Unsupported
+    }
+    /// The call that waited went through.
+    fn window_free(&mut self) {}
 }
 
 /// A plugin run to start, or to go on with.
@@ -574,8 +582,14 @@ fn envelope(reply: Value) -> std::result::Result<Value, Refusal> {
         return Ok(reply["result"].clone());
     }
     let error = &reply["error"];
+    // The most specific code the engine gave: the rule a refusal names
+    // (a generator's own `param.*`, a check's), else its class
+    // (`invalid_input`, `live.busy`).
     Err(refused(
-        error["code"].as_str().unwrap_or("host.error"),
+        error["rule"]
+            .as_str()
+            .or(error["code"].as_str())
+            .unwrap_or("host.error"),
         match error["message"].as_str() {
             Some(message) => message.to_owned(),
             None => error.to_string(),
@@ -784,6 +798,16 @@ impl Host for AppHost<'_> {
         }
     }
 
+    fn window_busy(&mut self, why: &str) -> super::WindowWait {
+        // What the window is busy with, without the refusal's framing.
+        self.person
+            .window_busy(sparksmith_automation::front::busy_reason(why))
+    }
+
+    fn window_free(&mut self) {
+        self.person.window_free();
+    }
+
     fn stepped(&mut self, run: &Run) {
         if let Err(why) = self.keep(run) {
             self.person
@@ -878,6 +902,14 @@ impl Person for ChildPerson<'_> {
 
     fn stepped(&mut self, run: &Run) {
         self.inner.child_stepped(self.n, run);
+    }
+
+    fn window_busy(&mut self, why: &str) -> super::WindowWait {
+        self.inner.window_busy(why)
+    }
+
+    fn window_free(&mut self) {
+        self.inner.window_free();
     }
 }
 

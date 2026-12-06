@@ -1052,7 +1052,7 @@ fn state_level(state: &State) -> kit::severity::Level {
         State::NotSetUp(_) | State::Stopped => Level::ToDo,
         State::Idle => Level::Ok,
         State::Running => Level::Info,
-        State::Waiting => Level::Warning,
+        State::Waiting | State::Window => Level::Warning,
         State::Error(_) => Level::Error,
     }
 }

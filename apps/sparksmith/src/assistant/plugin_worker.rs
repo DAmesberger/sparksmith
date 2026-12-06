@@ -29,6 +29,9 @@ use std::time::Duration;
 
 /// How long a run waiting for the person sleeps between looks at Stop.
 const POLL: Duration = Duration::from_millis(50);
+/// How long a call that waits for the window waits before it is tried
+/// again.
+const WINDOW_RETRY: Duration = Duration::from_millis(500);
 /// Where a bundle keeps its item layouts.
 const ITEMS: &str = "data/items/";
 
@@ -51,6 +54,9 @@ pub enum FromPlugin {
     Rows(Vec<StepRow>),
     /// The items and decisions the run waits on now.
     Waiting(Vec<u32>),
+    /// A call of the run waits for the window, which is busy with this (in
+    /// its words); `None`: the window is free and the run goes on.
+    Window(Option<String>),
     /// Something the person should know about the run (a warning).
     Note(String),
     /// An item's data as shown, with what the run holds by handle put in
@@ -120,6 +126,8 @@ struct ChatPerson<'a> {
     /// Rows of the run already sent, and of each child run.
     sent: usize,
     child_sent: BTreeMap<u32, usize>,
+    /// What the window was busy with when a call last waited for it.
+    window: Option<String>,
 }
 
 impl ChatPerson<'_> {
@@ -184,6 +192,29 @@ impl Person for ChatPerson<'_> {
         });
     }
 
+    fn window_busy(&mut self, why: &str) -> sparksmith_assist::engine::WindowWait {
+        use sparksmith_assist::engine::WindowWait;
+        if self.window.as_deref() != Some(why) {
+            self.window = Some(why.to_owned());
+            self.send(FromPlugin::Window(Some(why.to_owned())));
+        }
+        // A little while, with Stop watched; then the call is tried again.
+        let until = std::time::Instant::now() + WINDOW_RETRY;
+        while std::time::Instant::now() < until {
+            if self.cancel.load(Ordering::Relaxed) {
+                return WindowWait::Stop;
+            }
+            std::thread::sleep(POLL);
+        }
+        WindowWait::Retry
+    }
+
+    fn window_free(&mut self) {
+        if self.window.take().is_some() {
+            self.send(FromPlugin::Window(None));
+        }
+    }
+
     fn child_stepped(&mut self, n: u32, run: &Run) {
         let rows = run.rows();
         let sent = self.child_sent.entry(n).or_insert(0);
@@ -233,6 +264,7 @@ pub fn start_plugin_run(
                 wake: wake.as_ref(),
                 sent: 0,
                 child_sent: BTreeMap::new(),
+                window: None,
             };
             let outcome = stop.scope(|| {
                 // The person's own harnesses for a shipped plugin go with it.
@@ -364,5 +396,41 @@ mod tests {
             .ok_or("not loaded")?;
         assert_eq!(own_copy(&shipped_one), None);
         Ok(())
+    }
+
+    /// A call that waits for the busy window: the chat hears once what the
+    /// window is busy with, the call is tried again by itself, Stop ends
+    /// the wait, and the window's being free is said once.
+    #[test]
+    fn a_call_waiting_for_the_window_says_so_once_and_retries() {
+        use sparksmith_assist::engine::WindowWait;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (_answer, waited) = std::sync::mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let wake = || {};
+        let mut person = ChatPerson {
+            tx: &tx,
+            waited: &waited,
+            cancel: &cancel,
+            wake: &wake,
+            sent: 0,
+            child_sent: BTreeMap::new(),
+            window: None,
+        };
+        let why = "A file operation or file question is open in the window";
+        assert_eq!(person.window_busy(why), WindowWait::Retry);
+        assert_eq!(person.window_busy(why), WindowWait::Retry);
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(person.window_busy(why), WindowWait::Stop);
+        person.window_free();
+        person.window_free();
+        let news: Vec<Option<String>> = rx
+            .try_iter()
+            .filter_map(|n| match n {
+                FromRun::Plugin(FromPlugin::Window(w)) => Some(w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(news, [Some(why.to_owned()), None]);
     }
 }

@@ -820,3 +820,19 @@ fn without_a_profile_what_needs_rules_is_refused_by_name() -> Fallible {
     assert_eq!(batch["ok"], true, "{batch}");
     Ok(())
 }
+
+/// A run waiting for the window shows what the window is busy with: read
+/// back from the `live.busy` refusal as `busy` words it, and any other
+/// message given back whole.
+#[test]
+fn the_window_s_reason_is_read_back_from_a_busy_refusal() {
+    let reason = "A file operation or file question is open in the window";
+    let window = crate::view::Fake::held(Some(reason));
+    let refusal = busy(&window, "project.rename", Class::Edit, false).map(|e| e.message);
+    let message = refusal.unwrap_or_default();
+    assert_eq!(busy_reason(&message), reason, "{message}");
+    assert_eq!(
+        busy_reason("Refused x: something else."),
+        "Refused x: something else."
+    );
+}
