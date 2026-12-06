@@ -17,7 +17,7 @@
   "related": [
     "panel/settings"
   ],
-  "since": "0.1.0",
+  "since": "0.1.0-alpha.2",
   "summary": "How Sparksmith tells you about a new release, updates itself, and what the check sends.",
   "title": "Updates and privacy"
 }

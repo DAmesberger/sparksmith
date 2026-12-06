@@ -47,7 +47,8 @@ pub const USER_AGENT: &str = "Sparksmith-update-check";
 
 /// Turns every check off when set to `0` (managed machines).
 pub const CHECK_ENV: &str = "SPARKSMITH_UPDATE_CHECK";
-/// A file standing in for GitHub's answer (tests, screenshots).
+/// A folder standing in for GitHub: `releases.json` (the answer) and the
+/// release's files, by name ([`net::files`]; tests, screenshots).
 pub const FEED_ENV: &str = "SPARKSMITH_UPDATE_FEED";
 
 /// This build's version, as its releases are tagged without the `v`.

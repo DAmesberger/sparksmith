@@ -1,0 +1,116 @@
+# A release, made by pushing the tag v<version> (docs/releasing.md):
+# - the version is checked first (`cargo xtask release-version`);
+# - the Linux package is built for the update check and tried, as
+#   packages.yml does;
+# - SHA256SUMS.txt is written over the packages and, when the
+#   UPDATE_SIGNING_KEY secret exists, signed;
+# - a draft release is made, marked as a pre-release when the version has
+#   a pre-release part. The owner reads it and publishes it.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  version:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - name: The tag names the workspace version, newer than every published release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 200 \
+            --json tagName --jq '.[].tagName')
+          # Word splitting on purpose: one argument per tag.
+          # shellcheck disable=SC2086
+          cargo xtask release-version "$GITHUB_REF_NAME" $published >> "$GITHUB_OUTPUT"
+
+  package:
+    needs: version
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-on-failure: true
+      - name: Build the package (it checks for updates)
+        run: cargo xtask package --out packages --release
+      - name: Install a display and a software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            xvfb xauth mesa-vulkan-drivers libvulkan1 libegl1 libgl1 libgl1-mesa-dri \
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon0 libxkbcommon-x11-0 \
+            minisign
+      - name: Try the package
+        run: xvfb-run --auto-servernum sh packaging/smoke.sh packages/sparksmith-* "$RUNNER_TEMP/smoke"
+      - name: The checksum list
+        working-directory: packages
+        run: sha256sum sparksmith-* | sort -k 2 > SHA256SUMS.txt
+      - name: Sign the checksum list
+        working-directory: packages
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          # The app expects a signature once its public key is set.
+          expects=false
+          if grep -q 'pub const PUBLIC_KEY: Option<&str> = Some(' ../crates/update/src/verify.rs; then
+            expects=true
+          fi
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            if [ "$expects" = true ]; then
+              echo "The app expects signed releases, but the UPDATE_SIGNING_KEY secret is missing." >&2
+              exit 1
+            fi
+            echo "No UPDATE_SIGNING_KEY: the release carries SHA256SUMS.txt unsigned."
+            exit 0
+          fi
+          key="$RUNNER_TEMP/update.key"
+          (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
+          # The trusted comment names the release, so an older signed list
+          # can't stand in for this one's.
+          minisign -S -s "$key" -m SHA256SUMS.txt -t "Sparksmith v$VERSION"
+          rm -f "$key"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            packages/sparksmith-*
+            packages/SHA256SUMS.txt*
+          if-no-files-found: error
+          compression-level: 0
+
+  draft:
+    needs: [version, package]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: A draft release for the owner to publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+          PRERELEASE: ${{ needs.version.outputs.prerelease }}
+        run: |
+          flags=(--draft --title "Sparksmith $VERSION" --notes "")
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" release/*
