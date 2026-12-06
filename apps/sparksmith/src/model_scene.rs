@@ -2167,8 +2167,8 @@ pub(crate) mod tests {
     {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let model = sparksmith_solidcraft::project::build(&demo_project()?)?;
-        let first = instance_bodies(&model.geometry).map_err(|e| format!("{e}"))?;
-        let second = instance_bodies(&model.geometry).map_err(|e| format!("{e}"))?;
+        let first = instance_bodies(&model.geometry)?;
+        let second = instance_bodies(&model.geometry)?;
         assert!(!first.is_empty());
         let first_keys: std::collections::BTreeSet<u64> =
             first.iter().map(|i| i.mesh.key).collect();

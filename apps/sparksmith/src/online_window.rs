@@ -271,6 +271,10 @@ mod tests {
         fn name(&self) -> String {
             "panicking".into()
         }
+        #[allow(
+            clippy::panic,
+            reason = "test exercises catch_unwind on a panicking handler"
+        )]
         fn search(&self, _: &str, _: usize) -> Result<OnlineReport, String> {
             panic!("boom inside online call");
         }

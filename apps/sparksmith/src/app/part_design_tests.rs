@@ -60,10 +60,7 @@ fn started() -> Fallible<Ax> {
                 json!({"document": "exr6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
             ),
             // "SOT-23" fits several presets: the person chooses.
-            answer(
-                "package",
-                json!({"code": "SOT-23", "pitch": "0.95mm"}),
-            ),
+            answer("package", json!({"code": "SOT-23", "pitch": "0.95mm"})),
             // A wrong pitch off the land pattern (the lead width the page
             // prints), then the right one.
             values(0.5),
@@ -345,10 +342,7 @@ fn pins_waiting() -> Fallible<Ax> {
                 "find-pages",
                 json!({"document": "exr6.pdf", "pin_table": 1, "drawing": 2, "ordering": 3}),
             ),
-            answer(
-                "package",
-                json!({"code": "SOT-23", "pitch": "0.95mm"}),
-            ),
+            answer("package", json!({"code": "SOT-23", "pitch": "0.95mm"})),
             values(0.95),
             answer(
                 "pin-table",
