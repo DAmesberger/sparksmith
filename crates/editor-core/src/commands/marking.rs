@@ -15,53 +15,6 @@ fn invalid(message: String) -> Error {
     Error::Invalid(message)
 }
 
-/// Validate an instance's marking variables, bounds, spec and artwork
-/// references. Enforced both on `instance.set_marking` and on document load.
-pub(crate) fn check_marking(
-    library: &crate::library::Library,
-    instance: Id,
-    designator: &str,
-    marking: &InstanceMarking,
-) -> Result<()> {
-    if marking.vars.len() > marking::MAX_MARKING_VARS {
-        return Err(invalid(format!(
-            "marking.template: {designator} sets more than {} marking variables",
-            marking::MAX_MARKING_VARS
-        )));
-    }
-    if !marking.within_bounds() {
-        return Err(invalid(format!(
-            "marking.template: {designator}: marking variable names are a-z, 0-9 and _ \
-             and names and values are at most {} bytes without control characters, and a \
-             replacing marking has at most {} items",
-            marking::MAX_MARKING_VAR,
-            marking::MAX_MARKING_ITEMS
-        )));
-    }
-    if let Some(spec) = &marking.replace
-        && let Some(finding) = marking::spec_findings(crate::ids::DefinitionId(instance), spec)
-            .into_iter()
-            .next()
-    {
-        return Err(invalid(format!(
-            "marking.template: {designator}: {}",
-            finding.message
-        )));
-    }
-    if let Some(spec) = &marking.replace
-        && let Some(finding) =
-            marking::artwork_findings(library, crate::ids::DefinitionId(instance), spec)
-                .into_iter()
-                .next()
-    {
-        return Err(invalid(format!(
-            "marking.artwork: {designator}: {}",
-            finding.message
-        )));
-    }
-    Ok(())
-}
-
 /// `instance.set_marking`: replace the instance's marking choices. The
 /// variables and a replacing spec are checked first; a refusal changes
 /// nothing. Display-only: no geometry, net or fabrication data changes.
@@ -74,7 +27,7 @@ pub(crate) fn set_marking(
         .instance(instance)
         .map(|i| i.designator.clone())
         .ok_or_else(|| invalid(format!("Instance {instance} does not exist.")))?;
-    check_marking(&project.library, instance, &designator, &marking)?;
+    instances::check_marking(&project.library, instance, &designator, &marking)?;
     let target = instances::instance_mut(project, instance)?;
     target.marking = marking;
     Ok(Outcome::None)

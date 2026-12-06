@@ -1595,15 +1595,14 @@ impl ProjectRules {
     }
 
     /// Every net identity referenced by class assignments, differential pairs
-    /// and length groups must name a live net in `nets`.
-    pub fn validate_nets(&self, nets: &[crate::model::Net]) -> Result<()> {
+    /// and length groups must name a live net in `live`.
+    pub fn validate_nets(&self, live: &std::collections::BTreeSet<crate::ids::Id>) -> Result<()> {
         if self.assignments.is_empty()
             && self.diff_pairs.is_empty()
             && self.length_groups.is_empty()
         {
             return Ok(());
         }
-        let live: std::collections::BTreeSet<crate::ids::Id> = nets.iter().map(|n| n.id).collect();
         if let Some(a) = self.assignments.iter().find(|a| !live.contains(&a.net)) {
             return Err(Error::Invalid(format!(
                 "net_class.assignment: net {} does not exist",

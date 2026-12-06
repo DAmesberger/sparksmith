@@ -74,7 +74,8 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
         }
     }
     p.rules.validate()?;
-    p.rules.validate_nets(&p.nets)?;
+    let live_nets: BTreeSet<Id> = p.nets.iter().map(|n| n.id).collect();
+    p.rules.validate_nets(&live_nets)?;
     if !p.production.within_bounds() {
         return Err(Error::Invalid(
             "fabrication.waiver_bounds: waivers need unique keys and bounded, printable text"

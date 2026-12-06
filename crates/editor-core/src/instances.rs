@@ -308,6 +308,54 @@ pub fn designator_valid(designator: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Validate an instance's marking variables, bounds, spec and artwork
+/// references. Enforced both on `instance.set_marking` and on document load.
+pub(crate) fn check_marking(
+    library: &Library,
+    instance: Id,
+    designator: &str,
+    marking: &crate::library::marking::InstanceMarking,
+) -> Result<()> {
+    use crate::library::marking as lib_marking;
+    if marking.vars.len() > lib_marking::MAX_MARKING_VARS {
+        return Err(invalid(format!(
+            "marking.template: {designator} sets more than {} marking variables",
+            lib_marking::MAX_MARKING_VARS
+        )));
+    }
+    if !marking.within_bounds() {
+        return Err(invalid(format!(
+            "marking.template: {designator}: marking variable names are a-z, 0-9 and _ \
+             and names and values are at most {} bytes without control characters, and a \
+             replacing marking has at most {} items",
+            lib_marking::MAX_MARKING_VAR,
+            lib_marking::MAX_MARKING_ITEMS
+        )));
+    }
+    if let Some(spec) = &marking.replace
+        && let Some(finding) = lib_marking::spec_findings(crate::ids::DefinitionId(instance), spec)
+            .into_iter()
+            .next()
+    {
+        return Err(invalid(format!(
+            "marking.template: {designator}: {}",
+            finding.message
+        )));
+    }
+    if let Some(spec) = &marking.replace
+        && let Some(finding) =
+            lib_marking::artwork_findings(library, crate::ids::DefinitionId(instance), spec)
+                .into_iter()
+                .next()
+    {
+        return Err(invalid(format!(
+            "marking.artwork: {designator}: {}",
+            finding.message
+        )));
+    }
+    Ok(())
+}
+
 fn check_with<'a>(
     project: &Project,
     instance: &ComponentInstance,
@@ -375,12 +423,7 @@ fn check_with<'a>(
     }
     check_properties(&project.library, component, instance)?;
     part::check_part(&project.library, instance)?;
-    crate::commands::marking::check_marking(
-        &project.library,
-        instance.id,
-        name,
-        &instance.marking,
-    )?;
+    check_marking(&project.library, instance.id, name, &instance.marking)?;
     let mut placed = BTreeSet::new();
     for occurrence in occurrences {
         if symbol.unit(occurrence.unit).is_none() {
