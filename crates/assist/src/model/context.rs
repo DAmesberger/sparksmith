@@ -171,7 +171,9 @@ mod tests {
         // Stated as null: nothing, never its max_tokens.
         assert_eq!(from_litellm(&litellm(), "glm"), None);
         assert_eq!(
-            from_anthropic(&json!({"id": "m", "max_input_tokens": 1_000_000, "max_tokens": 128_000})),
+            from_anthropic(
+                &json!({"id": "m", "max_input_tokens": 1_000_000, "max_tokens": 128_000})
+            ),
             Some(1_000_000)
         );
         // A list without the field (llama.cpp's and LiteLLM's /v1/models)
@@ -179,8 +181,17 @@ mod tests {
         let bare = json!({"data": [{"id": "qwen", "object": "model",
             "meta": {"n_ctx_train": 131_072}}]});
         assert_eq!(from_vllm(&bare, "qwen"), None);
-        for odd in [json!(0), json!(-1), json!(1.5), json!("262144"), json!(20_000_000)] {
-            assert_eq!(from_llama_cpp(&json!({"default_generation_settings": {"n_ctx": odd}})), None);
+        for odd in [
+            json!(0),
+            json!(-1),
+            json!(1.5),
+            json!("262144"),
+            json!(20_000_000),
+        ] {
+            assert_eq!(
+                from_llama_cpp(&json!({"default_generation_settings": {"n_ctx": odd}})),
+                None
+            );
         }
     }
 
@@ -194,15 +205,24 @@ mod tests {
         let mut wire = wire_with(vec![("/models", vllm())]);
         assert_eq!(
             read(&mut wire, Provider::OpenAiCompatible, "qwen"),
-            Some(Reported { tokens: 262_144, source: Source::Vllm })
+            Some(Reported {
+                tokens: 262_144,
+                source: Source::Vllm
+            })
         );
         assert_eq!(wire.got, ["/models"]);
         // llama.cpp: its model list states no context, its root /props does.
         let bare = json!({"data": [{"id": "qwen", "meta": {"n_ctx_train": 131_072}}]});
-        let mut wire = wire_with(vec![("/models", bare.clone()), ("root:/props", llama_cpp())]);
+        let mut wire = wire_with(vec![
+            ("/models", bare.clone()),
+            ("root:/props", llama_cpp()),
+        ]);
         assert_eq!(
             read(&mut wire, Provider::OpenAiCompatible, "qwen"),
-            Some(Reported { tokens: 65_536, source: Source::LlamaCpp })
+            Some(Reported {
+                tokens: 65_536,
+                source: Source::LlamaCpp
+            })
         );
         assert_eq!(wire.got, ["/models", "root:/props"]);
         // A LiteLLM proxy whose model states its context, and one that does
@@ -210,7 +230,10 @@ mod tests {
         let mut wire = wire_with(vec![("/models", bare.clone()), ("/model/info", litellm())]);
         assert_eq!(
             read(&mut wire, Provider::OpenAiCompatible, "claude"),
-            Some(Reported { tokens: 200_000, source: Source::LiteLlm })
+            Some(Reported {
+                tokens: 200_000,
+                source: Source::LiteLlm
+            })
         );
         assert_eq!(read(&mut wire, Provider::OpenAiCompatible, "glm"), None);
         let mut silent = ScriptedWire::default();
@@ -224,7 +247,10 @@ mod tests {
         )]);
         assert_eq!(
             read(&mut wire, Provider::Anthropic, "claude-opus-5-5"),
-            Some(Reported { tokens: 1_000_000, source: Source::Anthropic })
+            Some(Reported {
+                tokens: 1_000_000,
+                source: Source::Anthropic
+            })
         );
         let mut wire = ScriptedWire::default();
         assert_eq!(read(&mut wire, Provider::Anthropic, "../x"), None);
