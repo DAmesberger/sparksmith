@@ -23,14 +23,23 @@ pub const SUMS_SIG: &str = "SHA256SUMS.txt.minisig";
 pub const MAX_SUMS: usize = 256 * 1024;
 
 /// The lowercase hex SHA-256 `SHA256SUMS.txt` gives for `name`
-/// (`<hex>  <name>` or `<hex> *<name>`).
-pub fn expected_sha256(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (hash, file) = line.trim().split_once(char::is_whitespace)?;
-        let file = file.trim_start().trim_start_matches('*');
-        (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
+/// (`<hex>  <name>` or `<hex> *<name>`). A list that names the file twice is
+/// refused: which line counts would be a guess.
+pub fn expected_sha256(sums: &str, name: &str) -> Result<String, String> {
+    let found: Vec<String> = sums
+        .lines()
+        .filter_map(|line| {
+            let (hash, file) = line.trim().split_once(char::is_whitespace)?;
+            let file = file.trim_start().trim_start_matches('*');
+            (file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()))
+                .then(|| hash.to_ascii_lowercase())
+        })
+        .collect();
+    match found.as_slice() {
+        [hash] => Ok(hash.clone()),
+        [] => Err(format!("{SUMS} doesn't list {name}")),
+        _ => Err(format!("{SUMS} lists {name} more than once")),
+    }
 }
 
 /// The SHA-256 of a file, in lowercase hex.
@@ -72,19 +81,20 @@ pub fn verify_signature(sums: &[u8], signature: &str, key: &str, tag: &str) -> R
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // A throwaway key pair made for these fixtures with minisign 0.12; its
     // secret key was deleted. Not the project's release key.
-    const KEY: &str = "RWS5yxL//Ke+WyK95EMUP9LX41sOlPvYN1ZKqUhoTAHUY/c2mAV3FUv3";
-    const OTHER_KEY: &str = "RWQC3jGvU7L1ERaWyq11xtCDkxMNYRhMGBmGFj2opAGKkNLGwKUrm0kQ";
-    const LIST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  sparksmith-0.1.0-alpha.3-linux-x86_64.tar.xz\n";
-    const SIGNED: &str = "untrusted comment: signature from minisign secret key
+    pub(crate) const KEY: &str = "RWS5yxL//Ke+WyK95EMUP9LX41sOlPvYN1ZKqUhoTAHUY/c2mAV3FUv3";
+    pub(crate) const OTHER_KEY: &str = "RWQC3jGvU7L1ERaWyq11xtCDkxMNYRhMGBmGFj2opAGKkNLGwKUrm0kQ";
+    pub(crate) const LIST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  sparksmith-0.1.0-alpha.3-linux-x86_64.tar.xz\n";
+    pub(crate) const SIGNED: &str = "untrusted comment: signature from minisign secret key
 RUS5yxL//Ke+W9bSOqak5Cg2KsVFBpwR+si1jkE2JXj/5WDpw3GRcYro8MQL8b/UXXd9m9WSWVI9z/w72QBwsKt2qgFCfTqUMAc=
 trusted comment: Sparksmith v0.1.0-alpha.3
 cLkaEt8d2qYJw/46qfgvufnFb1rHo5rt/65i8C5nUYOVegPIR5dKuvLONfVdPLDpg23uPB9KY0PTP0J8Ix5JAg==\n";
-    const SIGNED_FOR_ALPHA_2: &str = "untrusted comment: signature from minisign secret key
+    pub(crate) const SIGNED_FOR_ALPHA_2: &str =
+        "untrusted comment: signature from minisign secret key
 RUS5yxL//Ke+W9bSOqak5Cg2KsVFBpwR+si1jkE2JXj/5WDpw3GRcYro8MQL8b/UXXd9m9WSWVI9z/w72QBwsKt2qgFCfTqUMAc=
 trusted comment: Sparksmith v0.1.0-alpha.2
 uTkRX2RuiaakR6TCH8H5v2Z54NbyVT8+KE74fOrrTi73j3nKbIUcU/iBS0A9ege7QLDTgVMRIbBzc2Ys7vjWBw==\n";
@@ -122,12 +132,14 @@ uTkRX2RuiaakR6TCH8H5v2Z54NbyVT8+KE74fOrrTi73j3nKbIUcU/iBS0A9ege7QLDTgVMRIbBzc2Ys
     fn the_list_gives_each_file_its_hash() {
         let sums = "            0123456789abcdef0123456789abcdef0123456789abcdef0123456789ABCDEF  a.tar.xz\n            1111111111111111111111111111111111111111111111111111111111111111 *b.zip\n            short  c.tar.xz\n";
         assert_eq!(
-            expected_sha256(sums, "a.tar.xz").as_deref(),
+            expected_sha256(sums, "a.tar.xz").ok().as_deref(),
             Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
-        assert!(expected_sha256(sums, "b.zip").is_some());
-        assert_eq!(expected_sha256(sums, "c.tar.xz"), None);
-        assert_eq!(expected_sha256(sums, "a.tar"), None);
+        assert!(expected_sha256(sums, "b.zip").is_ok());
+        assert!(expected_sha256(sums, "c.tar.xz").is_err_and(|e| e.contains("doesn't list")));
+        assert!(expected_sha256(sums, "a.tar").is_err());
+        let twice = format!("{sums}{}  a.tar.xz\n", "2".repeat(64));
+        assert!(expected_sha256(&twice, "a.tar.xz").is_err_and(|e| e.contains("more than once")));
     }
 
     #[test]

@@ -127,6 +127,11 @@ fn run() -> Result<()> {
         return release::run(rest);
     }
     if let Some((command, rest)) = args.split_first()
+        && command == "update-signing"
+    {
+        return release::update_signing(rest);
+    }
+    if let Some((command, rest)) = args.split_first()
         && command == "agent-bench"
     {
         let mut call = vec![
@@ -217,7 +222,7 @@ fn run() -> Result<()> {
         "raw-keys" => raw_keys::check(),
         "test-frames" => test_frames::check(),
         _ => Err(
-            "usage: cargo xtask agent-bench ARGS | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
+            "usage: cargo xtask agent-bench ARGS | package [--out DIR] [--release] | release-version TAG [PUBLISHED_TAG]... | update-signing | windows-check [-p PACKAGE]... | ci | ci-native | fast [--base REV] | affected [--base REV] [--run] | board-parity | wasm | wasm-footprint | layers | core-modules | connectivity | copper-source | f64-lengths \
              | licences --check | brand-crates | clean-room | no-builtin-data | generic-terms | ui-containers | ui-forms | raw-keys | test-frames | generators build [--ship] | check | reproduce | measure \
              | surface --check | --update | workflows --check | --update [--reviewed ID,…] | help --check | --update | --stamp <topic-id> | --site <out> | kicad-compare [--design PATH]"
                 .into(),

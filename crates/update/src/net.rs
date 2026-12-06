@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use ureq::ResponseExt;
 
 /// Why a request failed. Automatic checks never show it; Check now does.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,6 +46,27 @@ pub type Download = Arc<
 
 /// How long GitHub may stay silent before a request is given up.
 const SILENCE: Duration = Duration::from_secs(15);
+/// Redirects followed (GitHub sends a download once to its file host).
+const MAX_REDIRECTS: u32 = 3;
+/// The hosts an answer may come from, after redirects: the API, the
+/// releases and GitHub's file hosts for release assets.
+const HOSTS: [&str; 4] = [
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// A request goes only to this project's releases: the list, or one of its
+/// assets.
+fn may_ask(url: &str) -> bool {
+    url == crate::RELEASES_API || url.starts_with(crate::DOWNLOAD_PREFIX)
+}
+
+/// The answer came, after redirects, over HTTPS from one of GitHub's hosts.
+fn answered_by_github(uri: &ureq::http::Uri) -> bool {
+    uri.scheme_str() == Some("https") && uri.host().is_some_and(|h| HOSTS.contains(&h))
+}
 
 /// The real network: GitHub over HTTPS (rustls, the bundled roots), with
 /// the anonymous headers.
@@ -56,6 +78,8 @@ pub fn github() -> (Get, Download) {
         .timeout_per_read(Some(SILENCE))
         .timeout_per_write(Some(SILENCE))
         .user_agent(crate::USER_AGENT)
+        .https_only(true)
+        .max_redirects(MAX_REDIRECTS)
         .build()
         .new_agent();
     let for_get = agent.clone();
@@ -69,12 +93,23 @@ pub fn github() -> (Get, Download) {
 }
 
 fn get_with(agent: &ureq::Agent, url: &str, limit: usize) -> Result<Vec<u8>, FetchError> {
+    if !may_ask(url) {
+        return Err(FetchError::Failed(format!(
+            "{url} is not a link of this project's releases"
+        )));
+    }
     let mut response = agent
         .get(url)
         .header("accept", "application/vnd.github+json")
         .header("x-github-api-version", "2022-11-28")
         .call()
         .map_err(|e| FetchError::Failed(format!("GitHub could not be reached: {e}")))?;
+    if !answered_by_github(response.get_uri()) {
+        return Err(FetchError::Failed(format!(
+            "the answer came from {}, not GitHub",
+            response.get_uri()
+        )));
+    }
     let status = response.status().as_u16();
     if let Some(wait) = rate_limit(status, response.headers()) {
         return Err(FetchError::RateLimited {
@@ -130,6 +165,12 @@ fn download_with(
         .get(url)
         .call()
         .map_err(|e| FetchError::Failed(format!("the download could not start: {e}")))?;
+    if !answered_by_github(response.get_uri()) {
+        return Err(FetchError::Failed(format!(
+            "the download came from {}, not GitHub",
+            response.get_uri()
+        )));
+    }
     let status = response.status().as_u16();
     if status != 200 {
         return Err(FetchError::Failed(format!(
@@ -237,6 +278,32 @@ mod tests {
             }
         }
         map
+    }
+
+    #[test]
+    fn only_the_project_s_releases_are_asked_and_only_github_answers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(may_ask(crate::RELEASES_API));
+        assert!(may_ask(&format!(
+            "{}v1/SHA256SUMS.txt",
+            crate::DOWNLOAD_PREFIX
+        )));
+        assert!(!may_ask(
+            "https://api.github.com/repos/someone/else/releases"
+        ));
+        assert!(!may_ask("https://example.com/SHA256SUMS.txt"));
+        let uri = |s: &str| s.parse::<ureq::http::Uri>();
+        assert!(answered_by_github(&uri(
+            "https://objects.githubusercontent.com/x"
+        )?));
+        assert!(answered_by_github(&uri("https://api.github.com/repos")?));
+        // A redirect to another host, or to plain HTTP, is refused.
+        assert!(!answered_by_github(&uri("https://evil.example/x")?));
+        assert!(!answered_by_github(&uri("http://github.com/x")?));
+        assert!(!answered_by_github(&uri(
+            "https://github.com.evil.example/x"
+        )?));
+        Ok(())
     }
 
     #[test]

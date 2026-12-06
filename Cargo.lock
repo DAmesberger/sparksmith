@@ -10412,6 +10412,7 @@ dependencies = [
  "sparksmith-io",
  "sparksmith-kicad",
  "sparksmith-solidcraft",
+ "sparksmith-update",
  "syn 2.0.119",
  "tempfile",
  "zip",

@@ -64,6 +64,18 @@ fn check(tag: &str, workspace: &str, published: &[String]) -> Result<Checked> {
     })
 }
 
+/// `cargo xtask update-signing`: whether the app carries a release key
+/// (`sparksmith_update::verify::PUBLIC_KEY`), as `signed=true|false` for
+/// `$GITHUB_OUTPUT`. The release workflow then requires a signature: a
+/// keyed app refuses an unsigned release.
+pub(crate) fn update_signing(args: &[String]) -> Result<()> {
+    if !args.is_empty() {
+        return Err("usage: cargo xtask update-signing".into());
+    }
+    println!("signed={}", sparksmith_update::verify::PUBLIC_KEY.is_some());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -24,6 +24,8 @@
 //! everything here runs in tests on files; [`net::github`] makes the real ones.
 
 pub mod install;
+pub mod journal;
+pub mod lock;
 pub mod memo;
 pub mod net;
 pub mod release;
@@ -61,4 +63,12 @@ pub fn current_version() -> &'static str {
 /// checkout, or a package made locally, never does.
 pub fn release_build() -> bool {
     option_env!("SPARKSMITH_RELEASE").is_some_and(|v| v == "1") && !cfg!(debug_assertions)
+}
+
+/// [`FEED_ENV`] is honoured: never in a package the release workflow made
+/// (`SPARKSMITH_RELEASE`), so a variable in the environment can't stand in
+/// for GitHub, whose answers are checked against the project's links; in
+/// tests and builds for the desktop's end-to-end runs it is.
+pub fn feed_allowed() -> bool {
+    option_env!("SPARKSMITH_RELEASE") != Some("1")
 }

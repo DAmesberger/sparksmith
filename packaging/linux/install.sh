@@ -40,9 +40,17 @@ else
     for file in $files; do
         mkdir -p "$(dirname -- "$prefix/share/$file")"
         if [ "$file" = "$desktop" ]; then
-            # The menu may not have PREFIX/bin on its path.
-            sed "s|^Exec=.*|Exec=\"$prefix/bin/sparksmith-desktop\" %f|" \
-                "$here/share/$file" > "$prefix/share/$file.update"
+            # The menu may not have PREFIX/bin on its path. The program is
+            # quoted as the desktop entry specification asks: " ` $ and \
+            # escaped inside the quotes, backslashes escaped again, % doubled.
+            exec_path=$(printf '%s' "$prefix/bin/sparksmith-desktop" | sed \
+                -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')
+            while IFS= read -r line || [ -n "$line" ]; do
+                case $line in
+                    Exec=*) printf 'Exec="%s" %%f\n' "$exec_path" ;;
+                    *) printf '%s\n' "$line" ;;
+                esac
+            done < "$here/share/$file" > "$prefix/share/$file.update"
         else
             cp "$here/share/$file" "$prefix/share/$file.update"
         fi

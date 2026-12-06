@@ -1,9 +1,10 @@
 # A release, made by pushing the tag v<version> (docs/releasing.md):
 # - the version is checked first (`cargo xtask release-version`);
-# - the Linux package is built for the update check and tried, as
-#   packages.yml does;
-# - SHA256SUMS.txt is written over the packages and, when the
-#   UPDATE_SIGNING_KEY secret exists, signed;
+# - each system's package is built for the update check and tried, as
+#   packages.yml does, and kept as an artifact;
+# - a separate job, which runs nothing it downloads, writes SHA256SUMS.txt
+#   over the packages and signs it when the UPDATE_SIGNING_KEY secret exists
+#   (it fails when the app expects a signature and the secret is missing);
 # - a draft release is made, marked as a pre-release when the version has
 #   a pre-release part. The owner reads it and publishes it.
 name: Release
@@ -18,6 +19,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
+      signed: ${{ steps.signing.outputs.signed }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
@@ -32,10 +34,18 @@ jobs:
           # Word splitting on purpose: one argument per tag.
           # shellcheck disable=SC2086
           cargo xtask release-version "$GITHUB_REF_NAME" $published >> "$GITHUB_OUTPUT"
+      - name: Whether the app expects signed releases
+        id: signing
+        run: cargo xtask update-signing >> "$GITHUB_OUTPUT"
 
   package:
     needs: version
-    runs-on: ubuntu-22.04
+    name: package (${{ matrix.os }})
+    strategy:
+      matrix:
+        # The oldest Ubuntu offered: the glibc it has is the one a person needs.
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
@@ -50,36 +60,53 @@ jobs:
       - name: Build the package (it checks for updates)
         run: cargo xtask package --out packages --release
       - name: Install a display and a software Vulkan driver
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
             xvfb xauth mesa-vulkan-drivers libvulkan1 libegl1 libgl1 libgl1-mesa-dri \
-            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon0 libxkbcommon-x11-0 \
-            minisign
+            libx11-6 libx11-xcb1 libxcursor1 libxi6 libxrandr2 libxkbcommon0 libxkbcommon-x11-0
       - name: Try the package
-        run: xvfb-run --auto-servernum sh packaging/smoke.sh packages/sparksmith-* "$RUNNER_TEMP/smoke"
+        run: |
+          try=""
+          if [ "$RUNNER_OS" = Linux ]; then try="xvfb-run --auto-servernum"; fi
+          $try sh packaging/smoke.sh packages/sparksmith-* "$RUNNER_TEMP/smoke"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ runner.os }}
+          path: packages/sparksmith-*
+          if-no-files-found: error
+          compression-level: 0
+
+  sign:
+    needs: [version, package]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          path: release
+          merge-multiple: true
       - name: The checksum list
-        working-directory: packages
+        working-directory: release
         run: sha256sum sparksmith-* | sort -k 2 > SHA256SUMS.txt
       - name: Sign the checksum list
-        working-directory: packages
+        working-directory: release
         env:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           VERSION: ${{ needs.version.outputs.version }}
+          EXPECTS: ${{ needs.version.outputs.signed }}
         run: |
-          # The app expects a signature once its public key is set.
-          expects=false
-          if grep -q 'pub const PUBLIC_KEY: Option<&str> = Some(' ../crates/update/src/verify.rs; then
-            expects=true
-          fi
           if [ -z "$UPDATE_SIGNING_KEY" ]; then
-            if [ "$expects" = true ]; then
+            if [ "$EXPECTS" = true ]; then
               echo "The app expects signed releases, but the UPDATE_SIGNING_KEY secret is missing." >&2
               exit 1
             fi
             echo "No UPDATE_SIGNING_KEY: the release carries SHA256SUMS.txt unsigned."
             exit 0
           fi
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends minisign
           key="$RUNNER_TEMP/update.key"
           (umask 077 && printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key")
           # The trusted comment names the release, so an older signed list
@@ -89,14 +116,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release
-          path: |
-            packages/sparksmith-*
-            packages/SHA256SUMS.txt*
+          path: release/*
           if-no-files-found: error
           compression-level: 0
 
   draft:
-    needs: [version, package]
+    needs: [version, sign]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

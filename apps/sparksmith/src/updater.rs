@@ -42,7 +42,7 @@ pub enum WindowAction {
 }
 
 type CheckResult = Result<Vec<Release>, FetchError>;
-type InstallResult = Result<Outcome, String>;
+type InstallResult = Result<install::Installed, install::Error>;
 
 /// The update check and Update now, for one window.
 #[derive(Default)]
@@ -68,6 +68,9 @@ pub struct Updater {
     job: Option<(Receiver<InstallResult>, Arc<Progress>)>,
     /// The last Update now's result.
     installed: Option<Result<Outcome, String>>,
+    /// The installation's lock, kept from Update now until the session
+    /// ends: no other window tidies away the old copy this one reads.
+    held: Option<sparksmith_update::lock::Lock>,
     /// Restart now was pressed: the close is asked for.
     restarting: bool,
 }
@@ -122,11 +125,13 @@ impl Updater {
             self.started = true;
             self.off = std::env::var(sparksmith_update::CHECK_ENV).is_ok_and(|v| v == "0");
             self.feed = std::env::var_os(sparksmith_update::FEED_ENV)
-                .filter(|v| !v.is_empty())
+                .filter(|v| !v.is_empty() && sparksmith_update::feed_allowed())
                 .map(PathBuf::from);
             if self.available() {
                 let shape = self.shape().clone();
-                std::thread::spawn(move || install::clean_up(&shape));
+                std::thread::spawn(move || {
+                    install::clean_up(&shape, sparksmith_update::current_version())
+                });
             }
         }
         self.poll_install();
@@ -311,20 +316,22 @@ impl Updater {
         let result = match receive.try_recv() {
             Ok(result) => result,
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("the update stopped".into()),
+            Err(TryRecvError::Disconnected) => {
+                Err(install::Error::Failed("the update stopped".into()))
+            }
         };
         self.job = None;
-        match &result {
-            Err(error) if error.contains("cancelled") => {
-                self.installed = None;
-                return;
+        self.installed = match result {
+            Err(install::Error::Cancelled) => None,
+            Err(install::Error::Failed(why)) => Some(Err(why)),
+            Ok(installed) => {
+                // The running version keeps reading its own library until it
+                // restarts, and holds the lock while it does.
+                sparksmith_io::shipped::pin_session(&installed.outcome.old_library);
+                self.held = Some(installed.lock);
+                Some(Ok(installed.outcome))
             }
-            // The running version keeps reading its own library until it
-            // restarts.
-            Ok(outcome) => sparksmith_io::shipped::pin_session(&outcome.old_library),
-            Err(_) => {}
-        }
-        self.installed = Some(result);
+        };
     }
 
     /// Restart now was pressed: the app asks for the close. False when
