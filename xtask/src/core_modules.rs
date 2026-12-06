@@ -323,7 +323,7 @@ pub fn check() -> Result<()> {
             let text = read(&file)?;
             let ast = syn::parse_file(&text)
                 .map_err(|e| format!("{}: cannot parse: {e}", file.display()))?;
-            let mut refs = CrateRefs::default();
+            let mut refs = CrateRefs::new(file_depth(&src, &file));
             refs.visit_file(&ast);
             for name in refs.names {
                 let target = if modules.contains(name.as_str()) {
@@ -360,29 +360,70 @@ pub fn check() -> Result<()> {
     Err(format!("core module map violations:\n  {}", violations.join("\n  ")).into())
 }
 
-/// First segments of every `crate::…` path and `use crate::…` tree in one file.
-#[derive(Default)]
+/// Module depth of `file` relative to `src` (`src/ids.rs` and
+/// `src/ids/mod.rs` have depth 1; `src/ids/sub.rs` has depth 2).
+fn file_depth(src: &Path, file: &Path) -> usize {
+    let rel = file.strip_prefix(src).unwrap_or(file);
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        if let Some(stem) = last.strip_suffix(".rs") {
+            *last = stem.to_owned();
+        }
+        if last == "mod" {
+            parts.pop();
+        }
+    }
+    parts.len().max(1)
+}
+
+/// First segments of every `crate::…` path, `use crate::…` tree, and
+/// `super::…` path/use that reaches the crate root in one file.
 struct CrateRefs {
+    depth: usize,
     names: BTreeSet<String>,
+}
+
+impl CrateRefs {
+    fn new(depth: usize) -> Self {
+        Self {
+            depth,
+            names: BTreeSet::new(),
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for CrateRefs {
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let mut segments = path.segments.iter();
-        if segments.next().is_some_and(|s| s.ident == "crate")
-            && let Some(next) = segments.next()
-        {
-            self.names.insert(next.ident.to_string());
+        if let Some(first) = segments.next() {
+            if first.ident == "crate" {
+                if let Some(next) = segments.next() {
+                    self.names.insert(next.ident.to_string());
+                }
+            } else if first.ident == "super" {
+                let mut ups = 1usize;
+                let mut next = segments.next();
+                while let Some(seg) = next
+                    && seg.ident == "super"
+                {
+                    ups += 1;
+                    next = segments.next();
+                }
+                if ups == self.depth
+                    && let Some(target) = next
+                {
+                    self.names.insert(target.ident.to_string());
+                }
+            }
         }
         syn::visit::visit_path(self, path);
     }
 
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
-        if let syn::UseTree::Path(path) = &item.tree
-            && path.ident == "crate"
-        {
-            first_segments(&path.tree, &mut self.names);
-        }
+        collect_use_tree(&item.tree, self.depth, &mut self.names);
     }
 
     /// Test modules declared inline are test code, like `tests.rs` files.
@@ -391,8 +432,37 @@ impl<'ast> Visit<'ast> for CrateRefs {
             a.path().is_ident("cfg") && a.parse_args::<syn::Ident>().is_ok_and(|i| i == "test")
         });
         if !is_test {
-            syn::visit::visit_item_mod(self, item);
+            if item.content.is_some() {
+                self.depth += 1;
+                syn::visit::visit_item_mod(self, item);
+                self.depth -= 1;
+            } else {
+                syn::visit::visit_item_mod(self, item);
+            }
         }
+    }
+}
+
+fn collect_use_tree(tree: &syn::UseTree, depth: usize, out: &mut BTreeSet<String>) {
+    match tree {
+        syn::UseTree::Path(path) => {
+            if path.ident == "crate" {
+                first_segments(&path.tree, out);
+            } else if path.ident == "super" && depth > 0 {
+                let next_depth = depth - 1;
+                if next_depth == 0 {
+                    first_segments(&path.tree, out);
+                } else {
+                    collect_use_tree(&path.tree, next_depth, out);
+                }
+            }
+        }
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_tree(item, depth, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -550,9 +620,35 @@ mod tests {
     use super::*;
 
     fn refs(source: &str) -> Result<Vec<String>> {
-        let mut refs = CrateRefs::default();
+        refs_at(1, source)
+    }
+
+    fn refs_at(depth: usize, source: &str) -> Result<Vec<String>> {
+        let mut refs = CrateRefs::new(depth);
         refs.visit_file(&syn::parse_file(source)?);
         Ok(refs.names.into_iter().collect())
+    }
+
+    #[test]
+    fn super_paths_reaching_crate_root_are_collected() -> Result<()> {
+        // Depth 1 (e.g. src/ids.rs): super:: reaches crate root.
+        let top = r#"
+            use super::layout::Route;
+            fn f() -> super::model::Project { todo() }
+            mod inner {
+                use super::super::erc::Report;
+                use super::sibling;
+            }
+        "#;
+        assert_eq!(refs_at(1, top)?, ["erc", "layout", "model"]);
+        // Depth 2 (e.g. src/ids/sub.rs): super:: is own module; super::super:: reaches crate root.
+        let sub = r#"
+            use super::own_sibling;
+            use super::{super::nets::Net, own_other};
+            fn g() -> super::super::commands::Op { todo() }
+        "#;
+        assert_eq!(refs_at(2, sub)?, ["commands", "nets"]);
+        Ok(())
     }
 
     #[test]

@@ -226,6 +226,42 @@ fn run() -> Result<()> {
 /// reaches, compared structurally). A change without the version it
 /// needs fails; `--update` records the lock once the versions are right. The catalog is built from the automation crate's types, so
 /// the check is that crate's test `session::surface::tests::the_lock_holds`.
+fn count_passed_tests(output: &str) -> usize {
+    output
+        .lines()
+        .filter_map(|line| {
+            let rest = line.trim().strip_prefix("test result: ok.")?;
+            let count = rest.split_whitespace().next()?;
+            let after = rest.trim_start().strip_prefix(count)?.trim_start();
+            after
+                .starts_with("passed;")
+                .then(|| count.parse::<usize>().ok())
+                .flatten()
+        })
+        .sum()
+}
+
+fn run_test_requiring_passed(command: &mut Command, label: &str, min_passed: usize) -> Result<()> {
+    use std::io::Write;
+    let output = command.output()?;
+    let _ = std::io::stdout().write_all(&output.stdout);
+    let _ = std::io::stderr().write_all(&output.stderr);
+    if !output.status.success() {
+        return Err(format!("{label} failed: {}", output.status).into());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let passed = count_passed_tests(&stdout) + count_passed_tests(&stderr);
+    if passed < min_passed {
+        return Err(format!(
+            "{label}: expected at least {min_passed} passed test(s), but {passed} ran \
+             (filter mismatch or ignored test)"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn surface(args: &[String]) -> Result<()> {
     let update = match args {
         [flag] if flag == "--check" => false,
@@ -250,11 +286,7 @@ fn surface(args: &[String]) -> Result<()> {
     if update {
         command.env("SPARKSMITH_SURFACE_UPDATE", "1");
     }
-    let status = command.status()?;
-    if !status.success() {
-        return Err(format!("surface {} failed: {status}", args.join(" ")).into());
-    }
-    Ok(())
+    run_test_requiring_passed(&mut command, &format!("surface {}", args.join(" ")), 1)
 }
 
 /// `cargo xtask workflows --check | --update`: every shipped workflow and
@@ -300,11 +332,7 @@ fn workflows(args: &[String]) -> Result<()> {
         // changed in the entries they call.
         command.env("SPARKSMITH_WORKFLOWS_REVIEWED", ids);
     }
-    let status = command.status()?;
-    if !status.success() {
-        return Err(format!("workflows {} failed: {status}", args.join(" ")).into());
-    }
-    Ok(())
+    run_test_requiring_passed(&mut command, &format!("workflows {}", args.join(" ")), 1)
 }
 
 /// Execute a crate's wasm proof tests in Node, separately from the
@@ -314,7 +342,8 @@ fn workflows(args: &[String]) -> Result<()> {
 fn wasm_tests(package: &str, filter: &str, what: &str) -> Result<()> {
     let runner = std::env::var_os("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER")
         .unwrap_or_else(|| "wasm-bindgen-test-runner".into());
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
         .args([
             "test",
             "--locked",
@@ -330,12 +359,8 @@ fn wasm_tests(package: &str, filter: &str, what: &str) -> Result<()> {
             filter,
         ])
         .env("CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER", runner)
-        .current_dir(root()?)
-        .status()?;
-    if !status.success() {
-        return Err(format!("wasm {what} tests failed: {status}").into());
-    }
-    Ok(())
+        .current_dir(root()?);
+    run_test_requiring_passed(&mut command, &format!("wasm {what} tests"), 1)
 }
 
 /// The board's exact native build against the board plan it is made
@@ -348,19 +373,23 @@ fn board_parity() -> Result<()> {
     // Layout draws the plan's copper only, so 2D and 3D agree by
     // construction (and `board_parity`'s copper test measures it).
     copper_source::check()?;
-    cargo(&[
-        "test",
-        "--locked",
-        "--profile",
-        "ci",
-        "-p",
-        "sparksmith-automation",
-        "--test",
-        "board_parity",
-        "--",
-        "--include-ignored",
-        "--nocapture",
-    ])
+    let mut command = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
+        .args([
+            "test",
+            "--locked",
+            "--profile",
+            "ci",
+            "-p",
+            "sparksmith-automation",
+            "--test",
+            "board_parity",
+            "--",
+            "--include-ignored",
+            "--nocapture",
+        ])
+        .current_dir(root()?);
+    run_test_requiring_passed(&mut command, "board-parity", 1)
 }
 
 /// The pure core and the native adapter must build for the browser.
@@ -384,4 +413,36 @@ fn wasm() -> Result<()> {
         "--profile",
         "ci",
     ])
+}
+
+#[cfg(test)]
+mod main_tests {
+    use super::count_passed_tests;
+
+    #[test]
+    fn count_passed_tests_detects_zero_matches_and_sums_runs() {
+        assert_eq!(
+            count_passed_tests(
+                "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            ),
+            0
+        );
+        assert_eq!(
+            count_passed_tests(
+                "running 1 test\ntest a ... ignored\n\ntest result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n"
+            ),
+            0
+        );
+        assert_eq!(
+            count_passed_tests(
+                "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out\n\
+                 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            ),
+            4
+        );
+        assert_eq!(
+            count_passed_tests("test result: FAILED. 1 passed; 1 failed; 0 ignored\n"),
+            0
+        );
+    }
 }

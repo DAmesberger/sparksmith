@@ -24,8 +24,10 @@ const STANDARD: [(&str, &str); 4] = [
 /// The largest licence or notice file read.
 const MAX_BYTES: u64 = 1024 * 1024;
 
-/// The notices of the programs and the shipped modules, built for `target`.
-pub(super) fn text(target: &str) -> Result<String> {
+/// The wasm target that generator and plugin modules compile to.
+const MODULE_TARGET: &str = "wasm32-unknown-unknown";
+
+fn cargo_metadata(target: &str) -> Result<Value> {
     let output = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["metadata", "--locked", "--format-version", "1"])
         .args(["--filter-platform", target])
@@ -33,15 +35,29 @@ pub(super) fn text(target: &str) -> Result<String> {
         .output()?;
     if !output.status.success() {
         return Err(format!(
-            "cargo metadata failed: {}",
+            "cargo metadata ({target}) failed: {}",
             String::from_utf8_lossy(&output.stderr)
         )
         .into());
     }
-    let metadata: Value = serde_json::from_slice(&output.stdout)?;
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+/// The notices of the programs (built for `target`) and the shipped generator
+/// and plugin modules (built for `wasm32-unknown-unknown`).
+pub(super) fn text(target: &str) -> Result<String> {
+    let host = cargo_metadata(target)?;
+    let wasm = cargo_metadata(MODULE_TARGET)?;
+    let mut seen = BTreeSet::new();
     let mut crates = Vec::new();
-    for package in linked(&metadata)? {
-        crates.push(Crate::of(package)?);
+    for package in linked_for(&host, true, false)?
+        .into_iter()
+        .chain(linked_for(&wasm, false, true)?)
+    {
+        let id = package["id"].as_str().unwrap_or_default().to_owned();
+        if seen.insert(id) {
+            crates.push(Crate::of(package)?);
+        }
     }
     crates.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     render(&crates)
@@ -117,9 +133,13 @@ fn standard(name: &str, expression: &str) -> Result<String> {
         .to_owned())
 }
 
-/// The packages linked into the programs and the shipped modules, without
-/// Sparksmith's own.
-fn linked(metadata: &Value) -> Result<Vec<&Value>> {
+/// The packages linked into the programs and/or the shipped modules
+/// (`generators/` and `plugins/`), without Sparksmith's own.
+fn linked_for(
+    metadata: &Value,
+    include_programs: bool,
+    include_modules: bool,
+) -> Result<Vec<&Value>> {
     let list = |v: &'_ Value| v.as_array().cloned().unwrap_or_default();
     let packages = metadata["packages"].as_array().ok_or("no packages")?;
     let members: BTreeSet<String> = list(&metadata["workspace_members"])
@@ -130,15 +150,24 @@ fn linked(metadata: &Value) -> Result<Vec<&Value>> {
         .iter()
         .filter(|p| {
             let name = p["name"].as_str().unwrap_or_default();
-            let manifest = p["manifest_path"].as_str().unwrap_or_default();
-            let generator = manifest.replace('\\', "/").contains("/generators/")
-                && members.contains(p["id"].as_str().unwrap_or_default());
-            super::PROGRAMS.iter().any(|(package, _)| *package == name) || generator
+            let manifest = p["manifest_path"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\\', "/");
+            let is_member = members.contains(p["id"].as_str().unwrap_or_default());
+            let module = include_modules
+                && is_member
+                && (manifest.contains("/generators/") || manifest.contains("/plugins/"));
+            let program =
+                include_programs && super::PROGRAMS.iter().any(|(package, _)| *package == name);
+            program || module
         })
         .filter_map(|p| p["id"].as_str().map(str::to_owned))
         .collect();
-    if queue.len() <= super::PROGRAMS.len() {
-        return Err("the programs or the generator modules are not in the workspace".into());
+    let min_expected =
+        usize::from(include_programs) * super::PROGRAMS.len() + usize::from(include_modules);
+    if queue.len() < min_expected {
+        return Err("the programs or the generator/plugin modules are not in the workspace".into());
     }
     let nodes: BTreeMap<&str, &Value> = metadata["resolve"]["nodes"]
         .as_array()
@@ -166,6 +195,11 @@ fn linked(metadata: &Value) -> Result<Vec<&Value>> {
             seen.contains(id) && !members.contains(id)
         })
         .collect())
+}
+
+#[cfg(test)]
+fn linked(metadata: &Value) -> Result<Vec<&Value>> {
+    linked_for(metadata, true, true)
 }
 
 /// Whether `name` is a licence or a notice. SolidCraft's brand licence covers
@@ -351,21 +385,25 @@ mod tests {
         };
         let dep = |id: &str, kind: Value| json!({"pkg": id, "dep_kinds": [{"kind": kind}]});
         let metadata = json!({
-            "workspace_members": ["app", "cli", "chip"],
+            "workspace_members": ["app", "cli", "chip", "plugin"],
             "packages": [
                 package("app", "sparksmith", "/r/apps/sparksmith/Cargo.toml"),
                 package("cli", "sparksmith-cli", "/r/apps/sparksmith-cli/Cargo.toml"),
                 package("chip", "generator-chip", "/r/generators/chip/Cargo.toml"),
+                package("plugin", "sparksmith-gen-part-design", "/r/plugins/part-design/Cargo.toml"),
                 package("used", "used", "/c/used/Cargo.toml"),
                 package("module", "module", "/c/module/Cargo.toml"),
+                package("plugin_dep", "plugin-dep", "/c/plugin-dep/Cargo.toml"),
                 package("tested", "tested", "/c/tested/Cargo.toml"),
             ],
             "resolve": {"nodes": [
                 {"id": "app", "deps": [dep("used", Value::Null), dep("tested", json!("dev"))]},
                 {"id": "cli", "deps": []},
                 {"id": "chip", "deps": [dep("module", Value::Null)]},
+                {"id": "plugin", "deps": [dep("plugin_dep", Value::Null)]},
                 {"id": "used", "deps": []},
                 {"id": "module", "deps": []},
+                {"id": "plugin_dep", "deps": []},
                 {"id": "tested", "deps": []},
             ]},
         });
@@ -373,7 +411,7 @@ mod tests {
             .into_iter()
             .filter_map(|p| p["name"].as_str())
             .collect();
-        assert_eq!(names, ["used", "module"]);
+        assert_eq!(names, ["used", "module", "plugin-dep"]);
         Ok(())
     }
 }
