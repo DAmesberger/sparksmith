@@ -580,5 +580,18 @@ fn the_bench_answering_as_recommended_goes_past_an_item_and_records_the_cards() 
             .join(crate::engine::bench::SCORE_FILE),
     )?;
     assert!(kept.contains("\"by\": \"primary\""), "{kept}");
+    // And the project the run left, drafts included, for a check of the
+    // part itself.
+    let project = sparksmith_io::persistence::read_project(
+        &work
+            .path()
+            .join("recommended")
+            .join("exr6-sck")
+            .join(crate::engine::bench::PROJECT_FILE),
+    )?;
+    assert!(
+        serde_json::to_string(&project)?.contains("EXR-6DBVR"),
+        "the made part is in the kept project"
+    );
     Ok(())
 }

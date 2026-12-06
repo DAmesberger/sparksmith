@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const CASE_FILE: &str = "case.json";
 /// A case's score, written beside its kept run.
 pub const SCORE_FILE: &str = "score.json";
+/// The project as the case's run left it, drafts included, beside its
+/// score: what an independent check of the part reads.
+pub const PROJECT_FILE: &str = "project.sparksmith";
 
 /// Which part of the corpus a case belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -821,6 +824,12 @@ pub fn run_corpus(
             std::fs::remove_dir_all(&dir)?;
         } else {
             std::fs::write(dir.join(SCORE_FILE), serde_json::to_vec_pretty(&scored)?)?;
+            sparksmith_io::persistence::save_project(
+                &dir.join(PROJECT_FILE),
+                &session.engine().to_file(),
+                None,
+            )
+            .map_err(|why| crate::Error::Config(format!("the case's project: {why}")))?;
         }
         scores.push(scored);
     }
