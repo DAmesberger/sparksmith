@@ -40,6 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const CASE_FILE: &str = "case.json";
 /// A case's score, written beside its kept run.
 pub const SCORE_FILE: &str = "score.json";
+/// The project as the case's run left it, drafts included, beside its
+/// score: what an independent check of the part reads.
+pub const PROJECT_FILE: &str = "project.sparksmith";
 
 /// Which part of the corpus a case belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,37 @@ pub enum Split {
     Dev,
     /// What nobody tunes on: its cases give totals only.
     Held,
+}
+
+/// How the bench's person answers what reaches it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answers {
+    /// A decision with the case's truth; an item only when its data names
+    /// a decision with a truth (else the run waits).
+    #[default]
+    Truth,
+    /// Every card as it recommends itself, for measuring a run headless
+    /// to its end: a decision with its recommended value, an item with its
+    /// layout's primary action and nothing changed. Never the case's
+    /// truth, so a decision answered this way scores as the model left it.
+    Recommended,
+}
+
+/// A card that reached the bench's person, and how it was answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    /// `decision` or `item`.
+    pub card: String,
+    /// The decision's id, or the item's layout.
+    pub what: String,
+    /// The value chosen, or the item's action; empty when it was not
+    /// answered (the run waited).
+    pub chosen: String,
+    /// Where the answer came from: `truth`, `recommended`, `first` (the
+    /// first candidate, when the recommended value is none of them),
+    /// `primary` (the item's primary action), or `none`.
+    pub by: String,
 }
 
 /// What one decision should come to.
@@ -229,11 +263,27 @@ pub struct CaseScore {
     pub requests: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt tokens written to and read from the provider's cache, as its
+    /// replies report them (not in `input_tokens`); what a run costs needs
+    /// them.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub seconds: u32,
     /// Of its output, the reasoning and the answer (reasoning tokens when
     /// the server reports them, characters of each always).
     #[serde(default)]
     pub reasoning: super::drive::Reasoning,
+    /// The cards that reached the bench's person, in order, and how each
+    /// was answered.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cards: Vec<Card>,
+    /// Why the run failed, when the host ended it (its files could not be
+    /// attached, the module failed); a plugin's own failure is in its
+    /// summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// Score a run on `case` from what it left: its ledger against the
@@ -311,12 +361,19 @@ pub fn score(
         requests: measured.totals.requests,
         input_tokens: measured.totals.input_tokens,
         output_tokens: measured.totals.output_tokens,
+        cache_write_tokens: outcome.facts.cache_write_tokens,
+        cache_read_tokens: outcome.facts.cache_read_tokens,
         reasoning: measured.reasoning,
         seconds: outcome
             .facts
             .elapsed_seconds
             .round()
             .clamp(0.0, f64::from(u32::MAX)) as u32,
+        cards: Vec::new(),
+        why: match &outcome.end {
+            End::Failed(why) => Some(why.clone()),
+            _ => None,
+        },
     }
 }
 
@@ -325,20 +382,68 @@ pub fn score(
 /// the person. An item that waits and whose data names the decision it
 /// answers (`"decision": id`) is answered with the action whose id is that
 /// decision's truth. An item it cannot answer leaves the run waiting.
+/// With [`Answers::Recommended`] it answers every card as the card
+/// recommends itself, never with the truth. Either way it records each card
+/// that reached it ([`Card`]).
 pub struct Oracle<'a> {
     case: &'a Case,
     /// What is open and answered: the id, the action, its values.
     asked: Vec<(u32, String, Value)>,
+    answers: Answers,
+    /// Each item layout's primary action (else its first), by layout name.
+    primary: BTreeMap<String, String>,
+    /// The cards that reached it, in order.
+    pub cards: Vec<Card>,
 }
 
 impl<'a> Oracle<'a> {
+    /// Answers with the case's truth ([`Answers::Truth`]).
     pub fn new(case: &'a Case) -> Self {
         Self {
             case,
             asked: Vec::new(),
+            answers: Answers::Truth,
+            primary: BTreeMap::new(),
+            cards: Vec::new(),
         }
     }
+
+    /// Answers as `answers` says; an item's primary action is read from
+    /// `bundle`'s item layouts.
+    pub fn answering(case: &'a Case, answers: Answers, bundle: &Bundle) -> Self {
+        let primary = bundle
+            .data
+            .iter()
+            .filter_map(|(path, bytes)| {
+                let name = path.strip_prefix(ITEM_LAYOUTS)?.strip_suffix(".json")?;
+                let layout: Value = serde_json::from_slice(bytes).ok()?;
+                let actions = layout["actions"].as_array()?;
+                let action = actions
+                    .iter()
+                    .find(|a| a["primary"] == true)
+                    .or(actions.first())?;
+                Some((name.to_owned(), action["id"].as_str()?.to_owned()))
+            })
+            .collect();
+        Self {
+            answers,
+            primary,
+            ..Self::new(case)
+        }
+    }
+
+    fn card(&mut self, card: &str, what: &str, chosen: &str, by: &str) {
+        self.cards.push(Card {
+            card: card.into(),
+            what: what.into(),
+            chosen: chosen.into(),
+            by: by.into(),
+        });
+    }
 }
+
+/// Where a bundle keeps its item layouts, one `<name>.json` each.
+const ITEM_LAYOUTS: &str = "data/items/";
 
 impl Person for Oracle<'_> {
     fn show(&mut self, shown: &Shown<'_>) {
@@ -349,30 +454,54 @@ impl Person for Oracle<'_> {
                 recommended,
             } => {
                 let has = |value: &str| decision.candidates.iter().any(|c| c.value == value);
-                let value = match self.case.expected(&decision.id) {
-                    Some(truth) if has(&truth.value) => truth.value.clone(),
-                    _ if has(recommended) => (*recommended).to_owned(),
-                    _ => decision
-                        .candidates
-                        .first()
-                        .map(|c| c.value.clone())
-                        .unwrap_or_default(),
+                let truth = match self.answers {
+                    Answers::Truth => self.case.expected(&decision.id),
+                    Answers::Recommended => None,
                 };
+                let (value, by) = match truth {
+                    Some(truth) if has(&truth.value) => (truth.value.clone(), "truth"),
+                    _ if has(recommended) => ((*recommended).to_owned(), "recommended"),
+                    _ => (
+                        decision
+                            .candidates
+                            .first()
+                            .map(|c| c.value.clone())
+                            .unwrap_or_default(),
+                        "first",
+                    ),
+                };
+                self.card("decision", &decision.id, &value, by);
                 self.asked.retain(|(open, _, _)| open != id);
                 self.asked
                     .push((*id, "choose".into(), json!({"value": value})));
             }
             Shown::Item {
-                id, data, waits, ..
+                id,
+                layout,
+                data,
+                waits,
+                ..
             } => {
                 self.asked.retain(|(open, _, _)| open != id);
-                let truth = data["decision"]
-                    .as_str()
-                    .and_then(|decision| self.case.expected(decision));
-                if *waits != Waits::No
-                    && let Some(truth) = truth
-                {
-                    self.asked.push((*id, truth.value.clone(), json!({})));
+                if *waits == Waits::No {
+                    return;
+                }
+                let answer = match self.answers {
+                    Answers::Truth => data["decision"]
+                        .as_str()
+                        .and_then(|decision| self.case.expected(decision))
+                        .map(|truth| (truth.value.clone(), "truth")),
+                    Answers::Recommended => self
+                        .primary
+                        .get(*layout)
+                        .map(|action| (action.clone(), "primary")),
+                };
+                match answer {
+                    Some((action, by)) => {
+                        self.card("item", layout, &action, by);
+                        self.asked.push((*id, action, json!({})));
+                    }
+                    None => self.card("item", layout, "", "none"),
                 }
             }
         }
@@ -634,6 +763,8 @@ pub struct Corpus<'a> {
     /// The person's measurements log each case's run appends its line to
     /// ([`super::measure::LOG_FILE`]); none: nothing is logged.
     pub log: Option<&'a Path>,
+    /// How the bench's person answers the cards.
+    pub answers: Answers,
 }
 
 /// Run every case of `corpus` on `backend`, each on a session of its own
@@ -681,6 +812,7 @@ pub fn run_corpus(
         let keep = Some(dir.clone());
         let mut session = fresh()?;
         set_up(&case, &mut session, &corpus.grant).map_err(crate::Error::Config)?;
+        let mut oracle = Oracle::answering(&case, corpus.answers, corpus.bundle);
         let outcome = run_plugin(
             PluginRun {
                 bundle: corpus.bundle,
@@ -697,18 +829,33 @@ pub fn run_corpus(
             },
             backend,
             &mut session,
-            &mut Oracle::new(&case),
+            &mut oracle,
             cancel,
         )?;
-        let record = std::fs::read_to_string(dir.join(super::RECORD_FILE))?;
+        // A run that ended before its first step (its files could not be
+        // attached: an image-only datasheet for a model without vision) kept
+        // no record: scored as failed with nothing spent, and the corpus goes
+        // on.
+        let record = match std::fs::read_to_string(dir.join(super::RECORD_FILE)) {
+            Ok(text) => text,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(why) => return Err(why.into()),
+        };
         let measured = super::measure::measure(
             &super::measure::read_record(&record).map_err(crate::Error::Config)?,
         );
-        let scored = score(&case, &outcome, &measured);
+        let mut scored = score(&case, &outcome, &measured);
+        scored.cards = oracle.cards;
         if passing {
             std::fs::remove_dir_all(&dir)?;
         } else {
             std::fs::write(dir.join(SCORE_FILE), serde_json::to_vec_pretty(&scored)?)?;
+            sparksmith_io::persistence::save_project(
+                &dir.join(PROJECT_FILE),
+                &session.engine().to_file(),
+                None,
+            )
+            .map_err(|why| crate::Error::Config(format!("the case's project: {why}")))?;
         }
         scores.push(scored);
     }

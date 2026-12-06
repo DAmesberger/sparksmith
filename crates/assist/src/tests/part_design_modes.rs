@@ -481,3 +481,117 @@ fn a_default_the_person_is_asked_for_is_cited_on_the_page_that_prints_it() -> Fa
     );
     Ok(())
 }
+
+/// The bench's answers, run as the bench runs a case: on the case whose
+/// defaults break the part's rules, the defaults item opens and names no
+/// decision. Answered with the truth, the bench has nothing to answer it
+/// with and the run waits there, as the headless ESP32 run did. Answered
+/// as the cards recommend themselves, the item gets its primary action
+/// with nothing changed, the run goes on to its end, and every card that
+/// came up is recorded with what was chosen and why.
+#[test]
+fn the_bench_answering_as_recommended_goes_past_an_item_and_records_the_cards() -> Fallible {
+    use crate::engine::bench::{Answers, Corpus, run_corpus};
+    let work = tempfile::tempdir()?;
+    let case = work.path().join("cases").join("exr6-sck");
+    std::fs::create_dir_all(&case)?;
+    let sheet = datasheet_with(&work, "SOT-23-6", SCK_TABLE)?;
+    std::fs::copy(&sheet, case.join("exr6.pdf"))?;
+    std::fs::write(
+        case.join("case.json"),
+        json!({"id": "exr6-sck", "split": "dev",
+            "inputs": {"datasheets": ["exr6.pdf"], "part": "Exemplar EXR-6DBVR"},
+            "truth": [{"decision": "package/generator", "value": "tabbed", "source": "the drawing"}]})
+        .to_string(),
+    )?;
+    let replies = || {
+        let sck = |id: &str| defaults(id, &[("3", "SCK", "SCK"), ("6", "SCK", "SCK")]);
+        vec![
+            pages("a1", 2),
+            package("a2", "SOT-23-6"),
+            values("a3", 0.95),
+            two_function_rows("p1"),
+            sck("d1"),
+            sck("d2"),
+            sck("d3"),
+            sck("d4"),
+            says("dm", "device-modes", json!({"modes": []})),
+            says("ar", "pin-rules", json!({"rules": []})),
+            says("am", "marking-page", json!({"page": 0})),
+        ]
+    };
+    let bundle = bundle()?;
+    let mut config = local_config(131_072)?;
+    config.reach = crate::chat::ChatLibrary::locate()?.plugin_reach;
+    let folders = vec![case];
+    let score = |answers: Answers, out: &str| -> Fallible<crate::engine::bench::CaseScore> {
+        let mut backend = openai(replies(), &config);
+        let scores = run_corpus(
+            &Corpus {
+                bundle: &bundle,
+                config: &config,
+                named: None,
+                grant: config.reach.grant(),
+                cases: &folders,
+                out: Some(&work.path().join(out)),
+                log: None,
+                answers,
+            },
+            &mut backend,
+            &mut || Ok(profiled_session()),
+            None,
+            &AtomicBool::new(false),
+        )?;
+        scores.into_iter().next().ok_or_else(|| "no score".into())
+    };
+    let defaults_card = |s: &crate::engine::bench::CaseScore| {
+        s.cards
+            .iter()
+            .find(|c| c.card == "item" && c.what == "defaults")
+            .cloned()
+    };
+
+    let truth = score(Answers::Truth, "truth")?;
+    assert_eq!(truth.ended, "waiting", "{truth:?}");
+    let card = defaults_card(&truth).ok_or("no defaults card")?;
+    assert_eq!((card.chosen.as_str(), card.by.as_str()), ("", "none"));
+
+    let recommended = score(Answers::Recommended, "recommended")?;
+    assert_ne!(recommended.ended, "waiting", "{recommended:?}");
+    let card = defaults_card(&recommended).ok_or("no defaults card")?;
+    assert_eq!(
+        (card.chosen.as_str(), card.by.as_str()),
+        ("apply", "primary")
+    );
+    // Every card is answered, and no decision with the case's truth.
+    assert!(
+        recommended
+            .cards
+            .iter()
+            .all(|c| c.by != "none" && c.by != "truth"),
+        "{:?}",
+        recommended.cards
+    );
+    // The cards are kept with the case's score.
+    let kept = std::fs::read_to_string(
+        work.path()
+            .join("recommended")
+            .join("exr6-sck")
+            .join(crate::engine::bench::SCORE_FILE),
+    )?;
+    assert!(kept.contains("\"by\": \"primary\""), "{kept}");
+    // And the project the run left, drafts included, for a check of the
+    // part itself.
+    let project = sparksmith_io::persistence::read_project(
+        &work
+            .path()
+            .join("recommended")
+            .join("exr6-sck")
+            .join(crate::engine::bench::PROJECT_FILE),
+    )?;
+    assert!(
+        serde_json::to_string(&project)?.contains("EXR-6DBVR"),
+        "the made part is in the kept project"
+    );
+    Ok(())
+}

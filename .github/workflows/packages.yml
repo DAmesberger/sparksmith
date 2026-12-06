@@ -12,6 +12,8 @@ on:
           - '["ubuntu-22.04"]'
           - '["ubuntu-22.04", "windows-latest"]'
           - '["ubuntu-22.04", "windows-latest", "macos-15"]'
+          - '["mac-build"]'
+          - '["ubuntu-22.04", "windows-latest", "mac-build"]'
 permissions:
   contents: read
 jobs:
@@ -34,7 +36,9 @@ jobs:
           fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup show active-toolchain
+      # Our own Mac keeps its build between runs; GitHub's runners start clean.
       - uses: Swatinem/rust-cache@v2
+        if: runner.environment == 'github-hosted'
         with:
           cache-all-crates: true
           cache-on-failure: true
