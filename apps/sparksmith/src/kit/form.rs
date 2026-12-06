@@ -649,6 +649,14 @@ pub fn note(ui: &mut Ui, text: &str) -> Response {
     ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.form_dim)).wrap())
 }
 
+/// [`note`] on one line: cut with an ellipsis where the room ends, the whole
+/// text on hover. For a line that shares a row with controls (a header's
+/// state beside its buttons), so it never runs under them.
+pub fn note_line(ui: &mut Ui, text: &str) -> Response {
+    let t = Tokens::get();
+    ui.add(egui::Label::new(RichText::new(text).size(t.font_small).color(t.form_dim)).truncate())
+}
+
 /// Persisted disclosure with an uppercase caption, a rule and an optional
 /// count badge (upstream `layout::section_count`). Returns `add`'s result
 /// when open.

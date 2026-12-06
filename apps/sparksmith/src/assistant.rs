@@ -563,7 +563,9 @@ impl Assistant {
                     .font(type_face::semibold(t.font_heading))
                     .color(t.text),
             );
-            kit::note(ui, self.conversation.state.label());
+            // The buttons first, from the right: the state takes the room
+            // left beside them and is cut there, whole on hover, so it never
+            // runs under them.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, "close", "Close the assistant").clicked() {
                     actions.push(Action::Close);
@@ -582,6 +584,9 @@ impl Assistant {
                 if icon_button(ui, "display", tip).clicked() {
                     actions.push(Action::Dock(other));
                 }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    kit::note_line(ui, self.conversation.state.label());
+                });
             });
         });
         match &self.conversation.state {

@@ -925,3 +925,50 @@ fn another_clients_open_ends_the_conversation() -> Fallible {
     assert!(ax.app.assistant.history.is_empty());
     Ok(())
 }
+
+/// The header's state never runs under its buttons: at the column's
+/// default width (360 points, near its narrowest) the longest state is cut
+/// beside the Dock, Fold and Close buttons, and says itself whole on hover.
+#[test]
+fn a_long_state_in_the_header_stops_short_of_its_buttons() -> Fallible {
+    let mut ax = chat(SMALL, vec![])?;
+    ax.key_with(egui::Key::A, shift_command());
+    ax.app.assistant.conversation.state = State::Window;
+    ax.settle();
+    let state = ax.find_prefix(Role::Label, "Waiting for you")?;
+    let buttons = [
+        "Dock the assistant left",
+        "Fold the assistant",
+        "Close the assistant",
+    ]
+    .into_iter()
+    .map(|name| ax.find(Role::Button, name))
+    .collect::<Result<Vec<_>, _>>()?;
+    let first = buttons
+        .iter()
+        .map(|b| b.rect.left())
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        state.rect.right() <= first + 0.5,
+        "the state {:?} runs under the buttons from {first}:\n{}",
+        state.rect,
+        ax.dump()
+    );
+    // Cut, not wrapped: one line, level with the buttons.
+    assert!(
+        state.rect.height() < buttons[0].rect.height() + 0.5,
+        "{:?}",
+        state.rect
+    );
+    // The whole text on hover.
+    ax.hover(state.center());
+    ax.settle();
+    assert!(
+        ax.texts
+            .iter()
+            .any(|t| t == "Waiting for you to answer the window's question"),
+        "{:?}",
+        ax.texts
+    );
+    Ok(())
+}
