@@ -942,3 +942,56 @@ fn a_run_is_held_to_the_person_s_limits_and_a_plugin_cannot_set_its_own() -> Fal
     assert!(why.contains("limits"), "{why}");
     Ok(())
 }
+
+/// A case whose run ends before its first step (its datasheet cannot be
+/// attached) keeps no record: it is scored as failed with the host's
+/// reason and nothing spent, and the corpus goes on to the next case.
+#[test]
+fn a_case_that_cannot_start_is_scored_failed_and_the_corpus_goes_on() -> Fallible {
+    use crate::engine::bench::{Corpus, run_corpus};
+    let dir = tempfile::tempdir()?;
+    let bundle = plugin(&dir.path().join("plugin"), |_| {})?;
+    let mut folders = Vec::new();
+    for (id, sheet) in [("a", "missing.pdf"), ("b", "exr22.pdf")] {
+        let folder = dir.path().join("corpus").join(id);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(
+            folder.join("exr22.pdf"),
+            crate::fixtures::text_pdf(&["EXR-22 PIN TABLE PIN 1 GND PIN 2 VCC", ""]),
+        )?;
+        std::fs::write(
+            folder.join("case.json"),
+            json!({"id": id, "split": "dev",
+                "inputs": {"datasheets": [sheet], "part": "EXR-22",
+                    "terminals": 5, "check": "project.bom", "apply": "project.rename"},
+                "truth": [{"decision": "pins/table", "value": "5", "source": "counted"}]})
+            .to_string(),
+        )?;
+        folders.push(folder);
+    }
+    let config = local_config(131_072)?;
+    let mut backend = openai(vec![count("a1", json!(5))], &config);
+    let scores = run_corpus(
+        &Corpus {
+            bundle: &bundle,
+            config: &config,
+            named: None,
+            grant: caller(&config),
+            cases: &folders,
+            out: Some(&dir.path().join("runs")),
+            log: None,
+            answers: Default::default(),
+        },
+        &mut backend,
+        &mut || Ok(profiled_session()),
+        None,
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(scores.len(), 2, "the corpus went on");
+    let (a, b) = (&scores[0], &scores[1]);
+    assert_eq!((a.ended.as_str(), a.requests), ("failed", 0), "{a:?}");
+    assert!(a.why.as_deref().is_some_and(|w| !w.is_empty()), "{a:?}");
+    assert_eq!(b.ended, "made", "{b:?}");
+    assert!(b.why.is_none());
+    Ok(())
+}

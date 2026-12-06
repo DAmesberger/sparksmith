@@ -263,6 +263,13 @@ pub struct CaseScore {
     pub requests: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Prompt tokens written to and read from the provider's cache, as its
+    /// replies report them (not in `input_tokens`); what a run costs needs
+    /// them.
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub seconds: u32,
     /// Of its output, the reasoning and the answer (reasoning tokens when
     /// the server reports them, characters of each always).
@@ -272,6 +279,11 @@ pub struct CaseScore {
     /// was answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cards: Vec<Card>,
+    /// Why the run failed, when the host ended it (its files could not be
+    /// attached, the module failed); a plugin's own failure is in its
+    /// summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
 }
 
 /// Score a run on `case` from what it left: its ledger against the
@@ -349,6 +361,8 @@ pub fn score(
         requests: measured.totals.requests,
         input_tokens: measured.totals.input_tokens,
         output_tokens: measured.totals.output_tokens,
+        cache_write_tokens: outcome.facts.cache_write_tokens,
+        cache_read_tokens: outcome.facts.cache_read_tokens,
         reasoning: measured.reasoning,
         seconds: outcome
             .facts
@@ -356,6 +370,10 @@ pub fn score(
             .round()
             .clamp(0.0, f64::from(u32::MAX)) as u32,
         cards: Vec::new(),
+        why: match &outcome.end {
+            End::Failed(why) => Some(why.clone()),
+            _ => None,
+        },
     }
 }
 
@@ -814,7 +832,15 @@ pub fn run_corpus(
             &mut oracle,
             cancel,
         )?;
-        let record = std::fs::read_to_string(dir.join(super::RECORD_FILE))?;
+        // A run that ended before its first step (its files could not be
+        // attached: an image-only datasheet for a model without vision) kept
+        // no record: scored as failed with nothing spent, and the corpus goes
+        // on.
+        let record = match std::fs::read_to_string(dir.join(super::RECORD_FILE)) {
+            Ok(text) => text,
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(why) => return Err(why.into()),
+        };
         let measured = super::measure::measure(
             &super::measure::read_record(&record).map_err(crate::Error::Config)?,
         );
