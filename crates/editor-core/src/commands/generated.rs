@@ -485,6 +485,17 @@ pub(crate) fn generate(
                 )));
             }
             refuse_older(document, &description, part)?;
+            if let Some(other) = library.generated.iter().find(|g| {
+                g.from.version == description.version
+                    && g.root.id != root.id
+                    && g.from.key().is_ok_and(|k| k == key)
+            }) {
+                return Err(Error::Invalid(format!(
+                    "generated.replaces: {} already has those parameters at version {}",
+                    generated::describe(library, other),
+                    description.version
+                )));
+            }
             let mut lineages = Vec::with_capacity(part.expansion.len());
             for r in &part.expansion {
                 let latest = library
@@ -643,10 +654,34 @@ pub(crate) fn generate(
     };
     let mut ids: Vec<DefinitionId> = lineages.iter().map(|(id, _)| *id).collect();
     let bases: Vec<Option<Revision>> = lineages.iter().map(|(_, base)| *base).collect();
-    let previous_ids = replaced
-        .as_ref()
-        .map(|(_, _, _, ids)| ids.clone())
-        .unwrap_or_default();
+    // The replaced part's key map as the latest revisions hold it: a key one
+    // of them retired takes a fresh id, and no counter goes back
+    // (`KeyIds::onto`; the same rule publishing checks).
+    let previous_ids = match &replaced {
+        Some((_, _, _, ids)) => {
+            let library = &project.library;
+            let mut bases = Vec::with_capacity(expansion.len());
+            for (r, (_, base)) in expansion.iter().zip(&lineages) {
+                let Some(revision) = base else {
+                    continue;
+                };
+                let (_, body) = library
+                    .definition(DefinitionRef {
+                        revision: *revision,
+                        ..*r
+                    })
+                    .ok_or_else(|| {
+                        Error::NotFound(format!(
+                            "generated.replaces: {} revision {revision} is gone",
+                            r.id
+                        ))
+                    })?;
+                bases.push(body);
+            }
+            ids.onto(&bases.iter().collect::<Vec<_>>())
+        }
+        None => expand::KeyIds::default(),
+    };
     let model_again = package_model.clone();
     let (mut definitions, key_ids) = generated::expand_at(
         &made.generation,

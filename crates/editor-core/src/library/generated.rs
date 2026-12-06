@@ -617,8 +617,9 @@ pub fn failure(failure: &Failure) -> Error {
 
 /// Structural rules of the records (`Library::validate`): bounded, each
 /// root and expansion revision held with the kinds of its scope, every
-/// revision made by one part only, each key once, ABI 1, and every module
-/// packed as a module, so the project reopens offline.
+/// revision made by one part only, each `(key, version)` owned by at most one
+/// root lineage, ABI 1, and every module packed as a module, so the project
+/// reopens offline.
 pub fn validate(library: &Library) -> Result<()> {
     if library.generated.len() > MAX_GENERATED {
         return Err(Error::Limit(format!(
@@ -626,7 +627,7 @@ pub fn validate(library: &Library) -> Result<()> {
         )));
     }
     let mut made: BTreeSet<DefinitionRef> = BTreeSet::new();
-    let mut keys = BTreeSet::new();
+    let mut keys: BTreeMap<(PartKey, u32), DefinitionId> = BTreeMap::new();
     for part in library.generated.iter() {
         let name = describe(library, part);
         if part.from.abi != v1::ABI {
@@ -677,10 +678,17 @@ pub fn validate(library: &Library) -> Result<()> {
             )));
         }
         part.from.ids.validate()?;
-        if !keys.insert((part.from.key()?, part.from.version)) {
-            return Err(Error::Invalid(format!(
-                "generated.record: {name} is recorded twice by one version of a generator with the same parameters"
-            )));
+        let key = (part.from.key()?, part.from.version);
+        match keys.get(&key) {
+            Some(&owner) if owner != part.root.id => {
+                return Err(Error::Invalid(format!(
+                    "generated.record: {name} is recorded twice by one version of a generator with the same parameters"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                keys.insert(key, part.root.id);
+            }
         }
         let Some(asset) = library.assets.iter().find(|a| a.hash == part.from.module) else {
             return Err(Error::Invalid(format!(

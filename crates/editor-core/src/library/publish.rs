@@ -31,8 +31,10 @@ pub(super) fn object(definition: DefinitionId, local: u32) -> ObjectRef {
     ObjectRef::LibraryObject { definition, local }
 }
 
-/// Local IDs and the counter of a body, for kinds that allocate them.
-fn local_scope(body: &Definition) -> Option<(Vec<u32>, u32)> {
+/// Local IDs and the counter of a body, for kinds that allocate them: what
+/// the identity rules below, and a regeneration's key map
+/// (`generated::expand::KeyIds::onto`), read.
+pub(super) fn local_scope(body: &Definition) -> Option<(Vec<u32>, u32)> {
     match body {
         Definition::Component(d) => Some((d.local_ids(), d.next_local)),
         Definition::Symbol(d) => Some((d.local_ids(), d.next_local)),
