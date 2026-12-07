@@ -110,6 +110,11 @@ pub enum Route {
     Submit,
     /// `GET /v1/account/parts?limit=&offset=`: [`crate::publish::PartList`].
     MyParts(Page),
+    /// `GET /v1/account/shard`: the account's private versions as one
+    /// [`crate::documents::Shard`], as `/v1/shards/{sha256}` gives a public
+    /// one; an account without private versions gets an empty one, not
+    /// 404. Never kept by any cache.
+    AccountShard,
     /// `POST /v1/parts/{publisher}/{name}/visibility`:
     /// [`crate::publish::VisibilityRequest`].
     PartVisibility(EntryId),
@@ -199,6 +204,7 @@ impl Route {
             | Self::Bundle(_)
             | Self::Account
             | Self::MyParts(_)
+            | Self::AccountShard
             | Self::ReviewQueue(_)
             | Self::MyProjects(_)
             | Self::Revisions(..)
@@ -233,6 +239,7 @@ impl Route {
             Self::Publisher => "/v1/publisher".into(),
             Self::Submit => "/v1/parts".into(),
             Self::MyParts(_) => "/v1/account/parts".into(),
+            Self::AccountShard => "/v1/account/shard".into(),
             Self::PartVisibility(id) => format!("{}/visibility", part(id)),
             Self::Withdraw(id) => format!("{}/withdraw", part(id)),
             Self::DeleteVersion(e) => format!("{}/{}", part(&e.id), e.version),
@@ -299,6 +306,7 @@ impl Route {
             | Self::Publisher
             | Self::Submit
             | Self::MyParts(_)
+            | Self::AccountShard
             | Self::PartVisibility(_)
             | Self::Withdraw(_)
             | Self::DeleteVersion(_)
@@ -331,7 +339,7 @@ impl Route {
     pub fn max_reply(&self) -> u64 {
         match self {
             Self::Index => MAX_INDEX_BYTES,
-            Self::Shard(_) => MAX_SHARD_BYTES,
+            Self::Shard(_) | Self::AccountShard => MAX_SHARD_BYTES,
             Self::Search(_) => MAX_SEARCH_BYTES,
             Self::Bundle(_) => MAX_BUNDLE_BYTES,
             Self::MyParts(_) | Self::ReviewQueue(_) | Self::MyProjects(_) | Self::Revisions(..) => {
@@ -414,6 +422,7 @@ impl Route {
             "publisher" => Self::Publisher,
             "parts" => Self::Submit,
             "account/parts" => Self::MyParts(page(query)?),
+            "account/shard" => Self::AccountShard,
             "admin/review" => Self::ReviewQueue(page(query)?),
             "account/projects" => Self::MyProjects(page(query)?),
             "reports" => Self::Notice,

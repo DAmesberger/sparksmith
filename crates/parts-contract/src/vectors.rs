@@ -37,6 +37,8 @@ pub const EXPORT: &[u8] = include_bytes!("../vectors/export.json");
 pub const REMOVED: &[u8] = include_bytes!("../vectors/removed.json");
 /// 403: the private allowance is used up.
 pub const PRIVATE_ALLOWANCE: &[u8] = include_bytes!("../vectors/private-allowance.json");
+/// `GET /v1/account/shard` of an account without private versions.
+pub const ACCOUNT_SHARD: &[u8] = include_bytes!("../vectors/account-shard.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
