@@ -2061,9 +2061,8 @@ const GRID_VOIDS: usize = 16;
 /// `_width`) removes the contacts inside it whole, before the body exists;
 /// cut-outs a grid does not need repeat the first. The body (substrate and
 /// moulding as one block) of `body_length` × `body_width` × `body_height`
-/// stands on the balls, or over the lands, which stand `land_proud` (a
-/// third of their thickness) below its underside so no land shares its
-/// bottom plane, cut round each land by a pattern of one cut with the
+/// stands on the balls, or on the lands, whose faces lie flush with its
+/// underside (as the no-lead LGA's, after ADXL343 CC-14-1), cut round each land by a pattern of one cut with the
 /// contacts' counts (nothing names the pattern's bodies) and filled again
 /// over every cut-out; its top stays at `body_height`. Its
 /// top edges are rounded by `edge_round`, and a dimple of `mark_radius`,
@@ -2113,18 +2112,6 @@ pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
         param("mark_radius", "0.24 mm", "mm", "A1 dimple radius"),
         param("mark_depth", "0.03 mm", "mm", "A1 dimple depth"),
     ];
-    if !balls {
-        // The plated land's face stands proud of the substrate's underside
-        // (est.), so the part seats on its lands and no land shares the
-        // body's bottom plane (flush, the two faces z-fight round every
-        // land).
-        rows.push(param(
-            "land_proud",
-            "contact_height / 3",
-            "mm",
-            "how far the lands stand proud of the body's underside",
-        ));
-    }
     // The saved cut-out: rows B–C, columns 2–4 (half a pitch outside the
     // contacts there).
     let saved_void = ["-1.2 mm", "-0.8 mm", "2.4 mm", "1.6 mm"];
@@ -2185,13 +2172,11 @@ pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
             );
         }
     }
-    // On balls the body stands on them; over lands its underside lies
-    // `land_proud` above the seating plane and its top at `body_height`.
-    let (base, height) = if balls {
-        ("contact_height", "body_height")
-    } else {
-        ("land_proud", "body_height - land_proud")
-    };
+    // On balls the body stands on them; over lands its underside is the
+    // seating plane, flush with the lands' faces, and its top is at
+    // `body_height`.
+    let base = if balls { "contact_height" } else { "0 mm" };
+    let height = "body_height";
     run(
         &mut s,
         "solid.box",
@@ -2217,9 +2202,9 @@ pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
                 run(
                     &mut s,
                     "solid.box",
-                    json!({"corner": [void(k, "x"), void(k, "y"), "land_proud"],
+                    json!({"corner": [void(k, "x"), void(k, "y"), "0 mm"],
                         "length": void(k, "length"), "width": void(k, "width"),
-                        "height": "contact_height - land_proud", "operation": "join", "targets": ["body"],
+                        "height": "contact_height", "operation": "join", "targets": ["body"],
                         "name": format!("void {k} fill")}),
                 );
             }

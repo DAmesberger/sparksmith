@@ -53,11 +53,12 @@ use sparksmith_generator_sdk::{Generator, export_generator};
 const PRESETS: &str = include_str!("../presets.json");
 
 /// The generator's version (`Description::version`): 4 sets the marking
-/// text at the height its preset gives (`marking_height`); 5 stands a land
-/// grid's lands proud of the body (the part files' `land_proud`).
-/// 6: the SDK's pin table (`pin_table`) and part numbers
-/// (`part_numbers`).
-const VERSION: u32 = 7;
+/// text at the height its preset gives (`marking_height`); 5 stood a land
+/// grid's lands proud of the body. 6: the SDK's pin table (`pin_table`)
+/// and part numbers (`part_numbers`). 7: the board mask expansion
+/// (03aaeb76). 8: a land grid's lands lie flush with the body again
+/// (band-aid audit finding 12: the stand-off had no source).
+const VERSION: u32 = 8;
 
 /// Most rows or columns of one grid (the host's grid form allows as many).
 const MAX_SIDE: i64 = 64;
@@ -708,10 +709,9 @@ mod parts {
 /// The package's 3D model: one of the bundle's four part files (balls or
 /// lands, full or with cut-outs), every parameter given. A body (substrate
 /// and moulding as one block) of `body_length` × `body_width` ×
-/// `body_height` stands on the balls (`contact_height` high) or over the
-/// lands, which are set into its underside (`contact_height` is then the
-/// land's thickness) and stand a third of their thickness proud of it (the
-/// file's `land_proud`), its top `body_height` above the seating plane;
+/// `body_height` stands on the balls (`contact_height` high) or on the
+/// lands, which are set into its underside flush with it (`contact_height`
+/// is then the land's thickness), its top `body_height` above the seating plane;
 /// its top edges are rounded and a dimple marks the A1 corner.
 fn model(d: &Dims) -> v1::Model {
     let [bl, bw, bh] = d.body;

@@ -631,9 +631,9 @@ fn generated_parts_carry_their_presets_marking() -> TestResult {
 /// draws exactly one lead body per land, each over its own land: the
 /// land's centre lies inside the lead's plan and the lead is centred on it
 /// across its row (a four-sided file once drew one side's leads twice,
-/// 0.25 mm apart along the lead). A land grid's lands stand proud of the
-/// body, its underside clear of the seating plane (flush lands drew both
-/// faces on one plane).
+/// 0.25 mm apart along the lead). A land grid's lands are flush with the
+/// body's underside: both lie on the seating plane, as the no-lead LGA's
+/// (after ADXL343 CC-14-1).
 #[test]
 fn every_gull_wing_and_grid_preset_draws_one_lead_per_land() -> TestResult {
     use sparksmith_core::library::BodyRole;
@@ -728,10 +728,18 @@ fn every_gull_wing_and_grid_preset_draws_one_lead_per_land() -> TestResult {
                 .find(|b| b.name == "body")
                 .ok_or("no body")?;
             assert!(
-                body.bounds_mm[0][2] > 1e-3,
-                "{preset}: the body's underside at {} mm, on the lands' plane",
+                body.bounds_mm[0][2].abs() < 1e-6,
+                "{preset}: the body's underside at {} mm, not the seating plane",
                 body.bounds_mm[0][2]
             );
+            for lead in &leads {
+                assert!(
+                    lead.bounds_mm[0][2].abs() < 1e-6,
+                    "{preset}: land {} at {} mm, not flush with the body",
+                    lead.name,
+                    lead.bounds_mm[0][2]
+                );
+            }
         }
     }
     Ok(())
