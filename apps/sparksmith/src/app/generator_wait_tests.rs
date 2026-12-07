@@ -64,3 +64,70 @@ fn stop_ends_the_wait_and_the_next_command_runs() -> Fallible {
     assert_eq!(ax.app.engine.revision(), before + 1);
     Ok(())
 }
+
+/// The person's confirmed change in "My parts" goes through the session's
+/// front door, as an agent's would: met with the online library still
+/// answering, it waits off the window's thread and then runs, once.
+#[test]
+fn a_part_change_runs_through_the_session_once_answered() -> Fallible {
+    use crate::online_library::PartAction;
+    use sparksmith_automation::session::online::{
+        EntryId, OnlineAccount, OnlineReport, OnlineSource, SignOut, Visibility,
+    };
+    use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Registry(Mutex<Vec<(String, Visibility)>>);
+    impl OnlineSource for Registry {
+        fn name(&self) -> String {
+            "parts.test".into()
+        }
+        fn search(&self, _: &str, _: usize) -> Result<OnlineReport, String> {
+            Ok(OnlineReport::default())
+        }
+        fn bundle(
+            &self,
+            _: LibraryId,
+            _: SourceLineageId,
+            _: Option<Revision>,
+        ) -> Result<Option<sparksmith_core::library::bundle::Bundle>, String> {
+            Ok(None)
+        }
+        fn account(&self) -> Result<OnlineAccount, String> {
+            Ok(OnlineAccount::default())
+        }
+        fn sign_out(&self) -> Result<SignOut, String> {
+            Ok(SignOut::default())
+        }
+        fn set_visibility(&self, id: &EntryId, visibility: Visibility) -> Result<(), String> {
+            let mut changed = self.0.lock().map_err(|e| e.to_string())?;
+            changed.push((id.to_string(), visibility));
+            Ok(())
+        }
+    }
+    let mut ax = Ax::new(Workspace::Schematic)?;
+    let ctx = ax.ctx.clone();
+    let registry = Arc::new(Registry::default());
+    let online = ax
+        .app
+        .generators
+        .online
+        .source(registry.clone() as Arc<dyn OnlineSource>);
+    ax.app.assistant.session.set_online(Some(online));
+    ax.app
+        .run_part_call(PartAction::MakePublic("maker/ex-private".into()).call());
+    assert!(
+        ax.app.generators.is_waiting(),
+        "the window's thread never waits"
+    );
+    while ax.app.generators.is_waiting() {
+        ax.app.serve_generator_wait(&ctx);
+        std::thread::yield_now();
+    }
+    let changed = registry.0.lock().map(|c| c.clone()).unwrap_or_default();
+    assert_eq!(
+        changed,
+        vec![("maker/ex-private".to_owned(), Visibility::Public)]
+    );
+    Ok(())
+}

@@ -171,6 +171,12 @@ impl Surface for Session {
                         params,
                     );
                 }
+                if let Some(words) = crate::session::online_parts::ask_words(
+                    self.online_source().as_deref(),
+                    &target.request,
+                ) {
+                    question.why = words;
+                }
                 match cx.asker.ask(&question) {
                     Answer::Allow => {}
                     Answer::Deny => return Err(Box::new(question.denied())),

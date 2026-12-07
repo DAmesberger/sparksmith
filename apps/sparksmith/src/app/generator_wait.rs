@@ -32,6 +32,9 @@ pub(super) enum Waiting {
     /// A call of the chat or of a workflow run; `allowed`: the person
     /// allowed it on its card.
     Chat { request: ToolRequest, allowed: bool },
+    /// The person's change of one of their online parts, as a session
+    /// entry and its parameters.
+    Part { entry: &'static str, params: Value },
 }
 
 impl Waiting {
@@ -104,6 +107,7 @@ impl GeneratorWait {
                 Waiting::Chat { request, .. } => {
                     let _ = request.reply.send(Called::refused(stopped()));
                 }
+                Waiting::Part { .. } => {}
             }
         }
         self.end();
@@ -169,12 +173,65 @@ impl App {
                     self.run_live(request, *admitted, busy, asked);
                 }
                 Waiting::Chat { request, allowed } => self.run_chat_call(ctx, request, allowed),
+                Waiting::Part { entry, params } => self.run_part_call((entry, params)),
             }
         }
         if self.generators.waiting.is_empty() {
             self.generators.runtime.trim();
             self.generators.online.forget();
         }
+    }
+
+    /// The person's confirmed change of one of their online parts
+    /// (Settings › Libraries › My parts), through the session's front door
+    /// as any caller's: met with the online library still answering, it
+    /// waits and runs again. Then "My parts" is read again.
+    pub(super) fn run_part_call(&mut self, (entry, params): (&'static str, Value)) {
+        use sparksmith_automation::front::{Call, CallCx, NoOne, Principal, Surface};
+        let _ = self.generators.take_met();
+        let path = self.files.path().map(std::path::Path::to_path_buf);
+        let call = Call {
+            entry: entry.into(),
+            params: params.clone(),
+            project: None,
+            expected_revision: None,
+            dry_run: false,
+            confirm: None,
+            turn: None,
+            job: false,
+        };
+        let result = self
+            .assistant
+            .session
+            .lend(&mut self.engine, path.as_deref(), |session| {
+                session.call(
+                    CallCx {
+                        who: Principal::Person,
+                        asker: &mut NoOne,
+                        verbose: false,
+                        window: None,
+                    },
+                    call,
+                )
+            });
+        if self.generators.take_met() {
+            self.generators.hold(Waiting::Part { entry, params });
+            return;
+        }
+        match result {
+            Ok(_) => {
+                let id = params["id"].as_str().unwrap_or_default();
+                let done = if entry == "library.withdraw_part" {
+                    format!("{id} is withdrawn")
+                } else {
+                    format!("{id} is public now")
+                };
+                self.say(Level::Ok, done);
+            }
+            Err(error) => self.say(Level::Warning, error.message),
+        }
+        self.sources
+            .account_action(&crate::online_library::AccountAction::ReadMyParts);
     }
 
     /// Work the application bar offers Stop for, in words.

@@ -452,6 +452,15 @@ pub enum Request {
     /// then record the origins with `library.promote`.
     #[serde(rename = "library.publish_to_registry")]
     PublishToRegistry(online_publish::RegistryPublishParams),
+    /// The account's own parts in the online library.
+    #[serde(rename = "library.my_parts")]
+    MyParts(NoParams),
+    /// Make one of the account's private parts public.
+    #[serde(rename = "library.set_part_visibility")]
+    SetPartVisibility(online_parts::PartVisibilityParams),
+    /// Withdraw one of the account's parts.
+    #[serde(rename = "library.withdraw_part")]
+    WithdrawPart(online_parts::WithdrawPartParams),
     /// Read another project file and apply `library.import` with one exact
     /// revision and its closure: one undo step.
     #[serde(rename = "library.import_from_project")]
@@ -671,6 +680,9 @@ declare_requests! {
     PlaceFrom "library.place_from_folder" Edit "Place from a folder" [in library, reach(Files), returns(placed_from)],
     Publish "library.publish_to_folder" Ask "Publish to a folder" [in library, reach(Files), returns(promoted)],
     PublishToRegistry "library.publish_to_registry" Ask "Publish to the online library" [in library, long, reach(Network), since(6, 9), returns(promoted)],
+    MyParts "library.my_parts" Read "Your parts in the online library" [in library, reach(Network), since(6, 10)],
+    SetPartVisibility "library.set_part_visibility" Ask "Make your part public" [in library, short, reach(Network), since(6, 10)],
+    WithdrawPart "library.withdraw_part" Ask "Withdraw your part" [in library, short, reach(Network), since(6, 10)],
     ImportFromProject "library.import_from_project" Ask "Import from another project" [in library, returns(imported)],
     ImportSvg "library.import_svg" Ask "Import SVG artwork" [in library, returns(graphics_edited)],
     OpenPreview "library.open_preview" Read "Preview a folder entry" [in library, link, reach(Files)],
@@ -1020,6 +1032,21 @@ impl Request {
                 PublishToRegistry,
                 "Publish a published project revision and its closure to the online library, public or private; the person confirms.",
                 "Publish a published project revision (root) and its closure to the online library as publisher/name@version: every member's publish findings must pass, then the bundle is built as library.promote_preview builds it (fresh lineage ids as for library.publish_to_folder), its entry manifest written (title defaults to the root's name; licence to CC0-1.0), signed with this computer's publisher key (made and registered on first use; publisher names the account's publisher name on the first publish, fixed after) and uploaded with the visibility: public (anyone can download it; it can be withdrawn but never deleted), private (the owner only, within the plan's allowance) or link (unlisted, on plans that allow it). Then library.promote records the origins as one undo step. Needs a sign-in. The reply's registry row says the gate state (queued, passed or refused with its findings) and trust. A refusal (sign-in, publisher name, plan, allowance, quota, gate) is the registry's own words and changes nothing. A dry run checks the findings and says what publishing would do, without the network.",
+            ),
+            entry!(
+                MyParts,
+                "List your own parts in the online library: visibility, where each stands in the gate, its findings and trust.",
+                "List the signed-in account's own parts in the online library, newest first: each version's id, version, title, visibility (public, private or link), gate state (queued, passed or refused, with the gate's findings in the app's codes and words), trust once public (community or reviewed) and moderation (hidden, withdrawn or removed). When the registry cannot be asked, the list this computer last read, with offline saying when and why. Needs a sign-in; refused without a registry turned on.",
+            ),
+            entry!(
+                SetPartVisibility,
+                "Make one of your private parts public in the online library; the person confirms.",
+                "Make one of the account's private parts (id: publisher/name) public in the online library: anyone can then find and download it under its licence, and it cannot be made private again, only withdrawn. visibility must be public: no other change is offered now. The person confirms in plain words. A refusal (not the owner, already public, plan) is the registry's own words and changes nothing.",
+            ),
+            entry!(
+                WithdrawPart,
+                "Withdraw one of your parts from the online library; the person confirms.",
+                "Withdraw one of the account's parts (id: publisher/name) from the online library: it leaves search and takes no new downloads; projects that already use it keep their copy. A public part cannot be deleted. The person confirms in plain words. A refusal is the registry's own words and changes nothing.",
             ),
             entry!(
                 ImportSvg,
@@ -2068,6 +2095,9 @@ impl Session {
             Request::ImportFromProject(params) => return self.import_from_project(params),
             Request::Publish(params) => return self.publish(params),
             Request::PublishToRegistry(params) => return self.publish_to_registry(params),
+            Request::MyParts(_) => return self.my_parts(),
+            Request::SetPartVisibility(params) => return self.set_part_visibility(&params),
+            Request::WithdrawPart(params) => return self.withdraw_part(&params),
             Request::ImportSvg(params) => return self.import_svg(params),
             Request::OpenPreview(params) => return self.open_preview(params),
             Request::PinoutSchema(_) => return self.pinout_schema(),
@@ -2651,6 +2681,7 @@ pub mod mechanical_parts;
 pub mod metadata;
 mod models;
 pub mod online;
+pub mod online_parts;
 pub mod online_publish;
 pub mod part_files;
 pub mod paths;

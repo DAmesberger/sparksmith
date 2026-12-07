@@ -826,6 +826,19 @@ impl OnlineSource for RegistryClient {
     fn publish(&self, publication: Publication) -> Result<OnlinePart, String> {
         RegistryClient::publish(self, publication)
     }
+    fn my_parts(&self) -> Result<sparksmith_automation::session::online::MyParts, String> {
+        RegistryClient::my_parts(self)
+    }
+    fn set_visibility(
+        &self,
+        id: &sparksmith_parts_contract::publish::EntryId,
+        visibility: sparksmith_parts_contract::publish::Visibility,
+    ) -> Result<(), String> {
+        RegistryClient::set_visibility(self, id, visibility)
+    }
+    fn withdraw(&self, id: &sparksmith_parts_contract::publish::EntryId) -> Result<(), String> {
+        RegistryClient::withdraw(self, id)
+    }
 }
 
 /// What the worker reports.
@@ -852,7 +865,7 @@ pub enum RegistryEvent {
     Account(AccountEvent),
     /// "My parts": the account's parts, after a read, a visibility change
     /// or a withdrawal (`Err`: why that failed).
-    MyParts(Result<publish::MyParts, String>),
+    MyParts(Result<sparksmith_automation::session::online::MyParts, String>),
 }
 
 /// What became of the sign-in. `attempt` tells a sign-in's events from an
@@ -1081,30 +1094,13 @@ impl RegistryWorker {
         self.parts(|client| client.my_parts());
     }
 
-    /// Change the visibility of the account's entry `id`, then read "My
-    /// parts" again.
-    pub fn set_visibility(
-        &self,
-        id: sparksmith_parts_contract::publish::EntryId,
-        visibility: sparksmith_parts_contract::publish::Visibility,
-    ) {
-        self.parts(move |client| {
-            client.set_visibility(&id, visibility)?;
-            client.my_parts()
-        });
-    }
-
-    /// Withdraw the account's entry `id`, then read "My parts" again.
-    pub fn withdraw(&self, id: sparksmith_parts_contract::publish::EntryId) {
-        self.parts(move |client| {
-            client.withdraw(&id)?;
-            client.my_parts()
-        });
-    }
-
     fn parts(
         &self,
-        request: impl FnOnce(&RegistryClient) -> Result<publish::MyParts, String> + Send + 'static,
+        request: impl FnOnce(
+            &RegistryClient,
+        ) -> Result<sparksmith_automation::session::online::MyParts, String>
+        + Send
+        + 'static,
     ) {
         if !self.run(Work::MyParts, |client| {
             RegistryEvent::MyParts(request(client))

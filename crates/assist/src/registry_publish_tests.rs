@@ -496,7 +496,7 @@ fn public_and_private_parts_are_published_and_listed() -> TestResult {
     let mine = client.my_parts()?;
     assert_eq!(mine.total, 2);
     let words: Vec<(&str, Visibility)> = mine
-        .rows
+        .parts
         .iter()
         .map(|r| (r.id.as_str(), r.visibility))
         .collect();
@@ -521,11 +521,26 @@ fn public_and_private_parts_are_published_and_listed() -> TestResult {
     client.withdraw(&public_id)?;
     let mine = client.my_parts()?;
     let withdrawn = mine
-        .rows
+        .parts
         .iter()
         .find(|r| r.id == "maker/ex-public")
         .ok_or("gone")?;
     assert_eq!(withdrawn.moderation, Some(Moderation::Withdrawn));
+    assert_eq!(mine.offline, None);
+
+    // With the registry down, the list last read, saying so; signed out,
+    // none.
+    _registry.up.store(false, Ordering::SeqCst);
+    let kept = client.my_parts()?;
+    assert_eq!(kept.parts, mine.parts);
+    assert!(
+        kept.offline
+            .is_some_and(|o| o.read_at > 0 && !o.reason.is_empty())
+    );
+    _registry.up.store(true, Ordering::SeqCst);
+    client.sign_out()?;
+    _registry.up.store(false, Ordering::SeqCst);
+    assert!(client.my_parts().is_err(), "signed out, no list is kept");
     Ok(())
 }
 
@@ -596,7 +611,7 @@ fn gate_findings_are_shown() -> TestResult {
         "Pad 3 lands no pin and is not a typed no-connect."
     );
     let listed = client.my_parts()?;
-    assert_eq!(listed.rows.first().map(|r| r.gate), Some(Gate::Refused));
+    assert_eq!(listed.parts.first().map(|r| r.gate), Some(Gate::Refused));
     Ok(())
 }
 

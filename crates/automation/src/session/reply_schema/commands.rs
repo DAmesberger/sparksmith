@@ -2,7 +2,7 @@
 //! command must declare its output here before it can pass the catalog gate.
 use super::{Builder, array, assistant, generators, object, required};
 use crate::session::{
-    online::{OnlineAccount, OnlinePart, SignOut as SignOutReport},
+    online::{MyParts as MyPartsReport, OnlineAccount, OnlinePart, SignOut as SignOutReport},
     sources::SourceInfo,
 };
 use serde_json::{Value, json};
@@ -167,6 +167,30 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
             );
             json!({"anyOf":[done, rehearsed]})
         }
+        MyParts => {
+            let mut r = cx.typed::<MyPartsReport>();
+            required(&mut r, "registry", text.clone());
+            r
+        }
+        SetPartVisibility => object(
+            &[
+                ("registry", text.clone()),
+                ("id", text.clone()),
+                (
+                    "visibility",
+                    cx.typed::<crate::session::online::Visibility>(),
+                ),
+            ],
+            &[],
+        ),
+        WithdrawPart => object(
+            &[
+                ("registry", text.clone()),
+                ("id", text.clone()),
+                ("withdrawn", json!({"const": true})),
+            ],
+            &[],
+        ),
         ImportSvg => {
             let mut r = cx.edit();
             required(
