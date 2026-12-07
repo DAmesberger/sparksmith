@@ -43,5 +43,88 @@ pub const MAX_USER_CODE: usize = 32;
 /// recipient to support).
 pub const MAX_TARGET_BYTES: usize = 8000;
 
+// Publishing (contract 1.1).
+
+/// Bytes of an entry manifest's canonical encoding: a closure of
+/// [`MAX_BUNDLE_RECORDS`] record hashes, [`MAX_ASSETS`] assets and the
+/// longest texts fit.
+pub const MAX_MANIFEST_BYTES: u64 = 320 * 1024;
+/// Characters of a publisher slug.
+pub const MAX_PUBLISHER: usize = 39;
+/// Characters of an entry's or a project's name.
+pub const MAX_NAME: usize = 64;
+/// Characters of an entry's title.
+pub const MAX_TITLE: usize = 200;
+/// Characters of an entry's summary.
+pub const MAX_SUMMARY: usize = 2000;
+/// Aliases one entry lists.
+pub const MAX_ALIASES: usize = 32;
+/// Characters of an alias, a manufacturer or an MPN.
+pub const MAX_LABEL: usize = 128;
+/// Generators one manifest pins.
+pub const MAX_GENERATORS: usize = 16;
+/// Bytes of an SPDX licence expression.
+pub const MAX_SPDX: usize = 256;
+/// Characters of the reason a review or moderation gives.
+pub const MAX_REASON: usize = 2000;
+/// Findings one gate result lists.
+pub const MAX_FINDINGS: usize = 256;
+/// Characters of one finding's message.
+pub const MAX_FINDING_MESSAGE: usize = 1000;
+/// Bytes of a submission: a bundle reply's bound and the manifest.
+pub const MAX_SUBMISSION_BYTES: u64 = MAX_BUNDLE_BYTES + MAX_MANIFEST_BYTES + 64 * 1024;
+/// Bytes of a list reply (my parts, the review queue, projects, revisions).
+pub const MAX_LIST_BYTES: u64 = 4 * 1024 * 1024;
+/// Rows one list reply holds.
+pub const MAX_LIST_ROWS: usize = 500;
+/// Rows of a list that gives no limit.
+pub const DEFAULT_LIST_ROWS: usize = 50;
+
+// Projects (contract 1.1). A plan's own limits are smaller or equal; they
+// are the server's data (`account::PlanLimits`), these are what any reader
+// accepts.
+
+/// Bytes of one project revision (a saved `.sparksmith` file).
+pub const MAX_PROJECT_BYTES: usize = 256 * 1024 * 1024;
+/// Bytes of a project's GLB preview.
+pub const MAX_PREVIEW_MODEL_BYTES: usize = 32 * 1024 * 1024;
+/// Bytes of one PNG render.
+pub const MAX_RENDER_BYTES: usize = 8 * 1024 * 1024;
+/// Lines of a BOM.
+pub const MAX_BOM_LINES: usize = 10_000;
+/// Designators of all lines of a BOM together.
+pub const MAX_BOM_DESIGNATORS: usize = 100_000;
+/// Values one BOM line prints.
+pub const MAX_BOM_VALUES: usize = 16;
+/// Characters of a designator.
+pub const MAX_DESIGNATOR: usize = 32;
+/// Bytes of a BOM's JSON.
+pub const MAX_BOM_BYTES: u64 = 8 * 1024 * 1024;
+/// Characters of the machine name a revision was uploaded from.
+pub const MAX_MACHINE: usize = 80;
+/// Bytes of a project revision upload: the file, the previews as base64
+/// and the BOM.
+pub const MAX_PROJECT_UPLOAD_BYTES: u64 = (MAX_PROJECT_BYTES.div_ceil(3) * 4
+    + MAX_PREVIEW_MODEL_BYTES.div_ceil(3) * 4
+    + 2 * MAX_RENDER_BYTES.div_ceil(3) * 4) as u64
+    + MAX_BOM_BYTES
+    + 64 * 1024;
+/// Bytes of a share page's data.
+pub const MAX_SHARE_BYTES: u64 = MAX_BOM_BYTES + 64 * 1024;
+
+// Reports and export (contract 1.1).
+
+/// Characters of a reporter's name.
+pub const MAX_REPORTER_NAME: usize = 200;
+/// Characters of an email address (RFC 5321, 4.5.3.1.3).
+pub const MAX_EMAIL: usize = 254;
+/// Bytes of a report.
+pub const MAX_REPORT_BYTES: u64 = 64 * 1024;
+/// Bytes of an account's export.
+pub const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
+const _: () =
+    assert!(MAX_BUNDLE_RECORDS * 67 + MAX_ASSETS * 512 + 64 * 1024 < MAX_MANIFEST_BYTES as usize);
+const _: () = assert!(MAX_LIST_ROWS >= DEFAULT_LIST_ROWS);

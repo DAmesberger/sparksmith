@@ -181,13 +181,42 @@ fn approved() -> DeviceTokenReply {
 
 /// `GET /v1/account` of the fixture registry.
 fn account_reply() -> Account {
+    use sparksmith_parts_contract::account::{Plan, PlanLimits, Role, Usage};
+    use sparksmith_parts_contract::publish::{Publisher, PublisherSlug};
+    let (key, _) = sparksmith_parts_contract::sign::sign_for_test(PUBLISHER_SEED, b"");
     Account {
         id: "a1".into(),
         email: "maker@example.com".into(),
         display_name: String::new(),
         providers: vec!["email".into()],
+        role: Role::User,
+        plan: Plan::Free,
+        publisher: PublisherSlug::parse("maker").map(|slug| {
+            Box::new(Publisher {
+                slug,
+                keys: vec![key],
+            })
+        }),
+        limits: Some(Box::new(PlanLimits {
+            private_parts: Some(25),
+            private_projects: Some(1),
+            link: false,
+            storage_bytes: 1 << 30,
+            revision_bytes: 64 << 20,
+            gate_per_day: 20,
+        })),
+        usage: Some(Box::new(Usage {
+            private_parts: 3,
+            private_projects: 1,
+            storage_bytes: 52_428_800,
+            gate_today: 2,
+        })),
     }
 }
+
+/// The test publisher's and the test registry's signing seeds.
+const PUBLISHER_SEED: [u8; 32] = [7; 32];
+const REGISTRY_SEED: [u8; 32] = [9; 32];
 
 impl Registry {
     /// The accounts contract's routes, then the catalog's.
@@ -210,6 +239,9 @@ impl Registry {
             Err(Refused::Query(message)) => {
                 return (400, vec![], error_body(codes::CATALOG_QUERY, &message));
             }
+            Err(Refused::Invalid(message)) => {
+                return (400, vec![], error_body(codes::REQUEST_INVALID, &message));
+            }
             Err(Refused::NotFound) => {
                 return (404, vec![], error_body(codes::NOT_FOUND, "no such thing"));
             }
@@ -219,7 +251,27 @@ impl Registry {
                 b.push(serde_json::from_slice(body).unwrap_or_default());
             }
         };
+        if route.auth() == sparksmith_parts_contract::route::Auth::Required && !bearer {
+            return (401, vec![], error_body(codes::AUTH_REQUIRED, "Sign in"));
+        }
+        if route.role().is_some() {
+            return (403, vec![], error_body(codes::AUTH_ROLE, "Reviewers only"));
+        }
         match route {
+            Route::MyParts(_) => {
+                let list = sparksmith_parts_contract::publish::PartList {
+                    total: 0,
+                    rows: Vec::new(),
+                };
+                return (200, vec![], json(&list));
+            }
+            Route::MyProjects(_) => {
+                let list = sparksmith_parts_contract::project::ProjectList {
+                    total: 0,
+                    rows: Vec::new(),
+                };
+                return (200, vec![], json(&list));
+            }
             Route::DeviceCode => {
                 keep(body);
                 return (200, vec![], json(&device_code()));
@@ -350,6 +402,355 @@ impl Registry {
 /// revoke.
 const SPEND: &str = "ssp_fixturespend0123456789abcdefghijklmnopqrst";
 
+/// The publishing, project and report vectors, and what `cases.json` says
+/// of them.
+struct Publishing {
+    files: Vec<(&'static str, Vec<u8>)>,
+    routes: Vec<Route>,
+    refused: Vec<(String, String)>,
+    digest: sparksmith_core::ids::ContentHash,
+    publisher_key: sparksmith_parts_contract::sign::Ed25519Key,
+    registry_key: sparksmith_parts_contract::sign::Ed25519Key,
+}
+
+/// The fixture's Part as the test publisher submits it and as the test
+/// registry countersigns it, and the documents around it.
+fn publishing_vectors(
+    registry: &Registry,
+) -> std::result::Result<Publishing, Box<dyn std::error::Error>> {
+    use sparksmith_core::library::bundle::content_hash;
+    use sparksmith_core::library::registry::{
+        Content, ContentAsset, Derived, MANIFEST_FORMAT, Manifest, ManifestReview, Signatures,
+        Signed,
+    };
+    use sparksmith_parts_contract::legal::{
+        AccountExport, DataReport, EXPORT_FORMAT, ExportedProject, Notice, ReportReceipt, Reported,
+    };
+    use sparksmith_parts_contract::project::{
+        BOM_FORMAT, Bom, BomLine, BomValue, OwnerRevision, Previews, ProjectList, ProjectRef,
+        ProjectRow, ProjectUpload, RevisionInfo, RevisionList, ShareFile, SharePage,
+    };
+    use sparksmith_parts_contract::publish::{
+        EntryId, EntryKind, EntryName, EntryRef, EntryVersion, GateState, ModerationAction,
+        ModerationRequest, Page, PartList, PartRow, PublisherRequest, PublisherSlug,
+        ReviewDecision, ReviewRequest, Spdx, Submission, Text, Trust, Visibility,
+        VisibilityRequest,
+    };
+    use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature, sign_for_test};
+    fn text<const N: usize>(s: &str) -> std::result::Result<Text<N>, String> {
+        Text::new(s).ok_or_else(|| format!("{s} is too long"))
+    }
+    let bundle = closure(&registry.bundle, registry.bundle.root);
+    let id = EntryId::parse("maker/ex-r0603").ok_or("id")?;
+    let version = EntryVersion::parse("1.0.0").ok_or("version")?;
+    let mut manifest = Manifest {
+        format: MANIFEST_FORMAT,
+        id: id.clone(),
+        version,
+        kind: EntryKind::Part,
+        title: text("ExampleCo EX-R0603 resistor")?,
+        summary: text("A 0603 chip resistor of the fixture registry.")?,
+        aliases: vec![text("EX-R0603")?],
+        manufacturer: Some(text("ExampleCo")?),
+        mpn: Some(text("EX-R0603")?),
+        content: Content {
+            root: bundle.root,
+            records: bundle
+                .records
+                .iter()
+                .map(content_hash)
+                .collect::<std::result::Result<_, _>>()?,
+            assets: bundle
+                .assets
+                .iter()
+                .map(|a| ContentAsset {
+                    sha256: a.hash,
+                    media_type: a.media_type.clone(),
+                    bytes: a.data.as_slice().len() as u64,
+                    licence: Spdx::parse("CC-BY-4.0"),
+                })
+                .collect(),
+        },
+        generators: Vec::new(),
+        licence: Spdx::parse("MIT OR Apache-2.0").ok_or("spdx")?,
+        derived: None,
+        review: None,
+        signatures: Signatures {
+            publisher: Signed {
+                key: Ed25519Key([0; 32]),
+                sig: Ed25519Signature([0; 64]),
+            },
+            registry: None,
+        },
+    };
+    let (publisher_key, sig) = sign_for_test(PUBLISHER_SEED, &manifest.publisher_message()?);
+    manifest.signatures.publisher = Signed {
+        key: publisher_key,
+        sig,
+    };
+    manifest.check_content(&bundle)?;
+    let submitted = manifest.clone();
+    let digest = manifest.digest()?;
+    manifest.derived = Some(Derived {
+        glb: Some(bytes_hash(b"the fixture's model")),
+        ..Derived::default()
+    });
+    manifest.review = Some(ManifestReview {
+        trust: Trust::Community,
+        at: 1_765_100_000,
+    });
+    let (registry_key, sig) = sign_for_test(REGISTRY_SEED, &manifest.registry_message()?);
+    manifest.signatures.registry = Some(Signed {
+        key: registry_key,
+        sig,
+    });
+    manifest.verify_registry(&[registry_key])?;
+
+    let row = PartRow {
+        id: id.clone(),
+        version,
+        digest,
+        title: text("ExampleCo EX-R0603 resistor")?,
+        visibility: Visibility::Public,
+        gate: GateState::Passed,
+        findings: Vec::new(),
+        trust: Some(Trust::Community),
+        moderation: None,
+        submitted_at: 1_765_000_000,
+    };
+    let project = ProjectRef {
+        publisher: PublisherSlug::parse("maker").ok_or("slug")?,
+        project: EntryName::parse("blinky").ok_or("name")?,
+    };
+    let file = b"an original .sparksmith file of the fixture".to_vec();
+    let first = RevisionInfo {
+        sha256: bytes_hash(b"the parent revision"),
+        parent: None,
+        bytes: 40,
+        uploaded_at: 1_765_000_000,
+    };
+    let latest = RevisionInfo {
+        sha256: bytes_hash(&file),
+        parent: Some(first.sha256),
+        bytes: file.len() as u64,
+        uploaded_at: 1_765_200_000,
+    };
+    let owned = |revision: &RevisionInfo| -> std::result::Result<OwnerRevision, String> {
+        Ok(OwnerRevision {
+            revision: revision.clone(),
+            machine: text("bench")?,
+        })
+    };
+    let bom = Bom {
+        format: BOM_FORMAT,
+        lines: vec![BomLine {
+            designators: vec![text("R1")?, text("R2")?],
+            quantity: 2,
+            manufacturer: Some(text("ExampleCo")?),
+            mpn: Some(text("EX-R0603")?),
+            values: vec![BomValue {
+                label: text("Resistance")?,
+                text: text("10 kΩ")?,
+            }],
+            part: Some(EntryRef {
+                id: id.clone(),
+                version,
+            }),
+            fitted: true,
+        }],
+    };
+    let licence = Spdx::parse("CC-BY-4.0");
+    let upload = ProjectUpload {
+        parent: Some(first.sha256),
+        machine: text("bench")?,
+        visibility: Visibility::Public,
+        licence: licence.clone(),
+        download: true,
+        file: sparksmith_parts_contract::hash::base64_encode(&file),
+        previews: Previews {
+            model: sparksmith_parts_contract::hash::base64_encode(b"glTF"),
+            top: sparksmith_parts_contract::hash::base64_encode(b"\x89PNG top"),
+            bottom: sparksmith_parts_contract::hash::base64_encode(b"\x89PNG bottom"),
+            bom: bom.clone(),
+        },
+    };
+    let history = vec![owned(&latest)?, owned(&first)?];
+    let notice = Notice {
+        reported: Reported::Part {
+            id: id.clone(),
+            version: Some(version),
+        },
+        reason: text("The symbol copies a drawing from a book I hold the rights to.")?,
+        reporter_name: text("A. Reporter")?,
+        reporter_email: text("reporter@example.com")?,
+        good_faith: true,
+    };
+    let data_report = DataReport {
+        part: EntryRef {
+            id: id.clone(),
+            version,
+        },
+        reason: text("Pin 2 is not the datasheet's pin 2 (page 3).")?,
+    };
+    let page = Page::default();
+    let removed = ErrorBody::new(codes::CONTENT_REMOVED, "Removed for legal reasons.");
+    let private = ErrorBody::new(
+        codes::QUOTA_PRIVATE,
+        "Your plan holds 25 private parts and all are used. Make one public or delete one.",
+    );
+    let files = vec![
+        ("manifest.json", manifest.encode()?),
+        (
+            "submission.json",
+            json(&Submission {
+                manifest: submitted,
+                bundle,
+                visibility: Visibility::Public,
+            }),
+        ),
+        (
+            "publisher-request.json",
+            json(&PublisherRequest {
+                slug: project.publisher.clone(),
+                key: publisher_key,
+            }),
+        ),
+        (
+            "part-list.json",
+            json(&PartList {
+                total: 1,
+                rows: vec![row.clone()],
+            }),
+        ),
+        (
+            "visibility-request.json",
+            json(&VisibilityRequest {
+                visibility: Visibility::Private,
+            }),
+        ),
+        (
+            "review-request.json",
+            json(&ReviewRequest {
+                decision: ReviewDecision::Promote,
+                reason: text("Every pin matches the datasheet's table on page 3.")?,
+            }),
+        ),
+        (
+            "moderation-request.json",
+            json(&ModerationRequest {
+                action: ModerationAction::Remove,
+                reason: text("A court order names this entry.")?,
+            }),
+        ),
+        ("project-upload.json", json(&upload)),
+        (
+            "revisions.json",
+            json(&RevisionList {
+                total: 2,
+                revisions: history.clone(),
+            }),
+        ),
+        (
+            "projects.json",
+            json(&ProjectList {
+                total: 1,
+                rows: vec![ProjectRow {
+                    project: project.clone(),
+                    visibility: Visibility::Public,
+                    latest: owned(&latest)?,
+                    revisions: 2,
+                }],
+            }),
+        ),
+        (
+            "share.json",
+            json(&SharePage {
+                project: project.clone(),
+                title: text("Blinky")?,
+                revision: latest.clone(),
+                licence,
+                download: true,
+                bom,
+            }),
+        ),
+        ("notice.json", json(&notice)),
+        ("data-report.json", json(&data_report)),
+        (
+            "receipt.json",
+            json(&ReportReceipt {
+                id: text("r-0001")?,
+                received_at: 1_765_300_000,
+            }),
+        ),
+        (
+            "export.json",
+            json(&AccountExport {
+                format: EXPORT_FORMAT,
+                account: account_reply(),
+                parts: vec![row],
+                projects: vec![ExportedProject {
+                    project: project.clone(),
+                    visibility: Visibility::Public,
+                    revisions: history,
+                }],
+                notices: Vec::new(),
+                data_reports: vec![data_report],
+            }),
+        ),
+        ("removed.json", removed.bytes()),
+        ("private-allowance.json", private.bytes()),
+    ];
+    let entry = EntryRef {
+        id: id.clone(),
+        version,
+    };
+    let routes = vec![
+        Route::Publisher,
+        Route::Submit,
+        Route::MyParts(page),
+        Route::PartVisibility(id.clone()),
+        Route::Withdraw(id.clone()),
+        Route::DeleteVersion(entry.clone()),
+        Route::ReviewQueue(page),
+        Route::Review(entry),
+        Route::ModeratePart(id),
+        Route::ModerateProject(project.clone()),
+        Route::MyProjects(page),
+        Route::Revisions(project.clone(), page),
+        Route::UploadRevision(project.clone()),
+        Route::ProjectFile(project.clone(), latest.sha256),
+        Route::DeleteProject(project.clone()),
+        Route::Share(project.clone()),
+        Route::ShareFile(project.clone(), ShareFile::Model),
+        Route::ShareFile(project, ShareFile::Project),
+        Route::Notice,
+        Route::DataReport,
+        Route::Export,
+    ];
+    let line = |method: &str, target: &str| (method.to_owned(), target.to_owned());
+    let refused = vec![
+        line("GET", "/v1/publisher"),
+        line("POST", "/v1/parts/Maker/ex-r0603/visibility"),
+        line("POST", "/v1/parts/maker/ex--r0603/withdraw"),
+        line("DELETE", "/v1/parts/maker/ex-r0603/1.0"),
+        line("DELETE", "/v1/parts/maker/ex-r0603/1.01.0"),
+        line("POST", "/v1/admin/parts/maker/ex-r0603/v1.0.0/review"),
+        line("GET", "/v1/account/parts?limit=many"),
+        line("GET", "/v1/projects/maker/blinky/revisions/ABC"),
+        line("GET", "/v1/share/maker/blinky/model.gltf"),
+        line("GET", "/v1/share/m/blinky"),
+        line("DELETE", "/v1/share/maker/blinky"),
+    ];
+    Ok(Publishing {
+        files,
+        routes,
+        refused,
+        digest,
+        publisher_key,
+        registry_key,
+    })
+}
+
 /// The parts contract's example documents (`crates/parts-contract/vectors`)
 /// are what the core and the fixture registry write, byte for byte. Set
 /// `SPARKSMITH_BLESS=1` to rewrite them after a deliberate change.
@@ -366,7 +767,8 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
     });
     let mut rate_limited = ErrorBody::new(codes::RATE_LIMITED, "Too many");
     rate_limited.retry_after = Some(300);
-    let routes = [
+    let publishing = publishing_vectors(&registry)?;
+    let mut routes = vec![
         Route::Index,
         Route::Shard(bytes_hash(&registry.shard_bytes)),
         search.clone(),
@@ -376,6 +778,7 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
         Route::Account,
         Route::Revoke,
     ];
+    routes.extend(publishing.routes);
     let line = |method: &str, target: String| (method.to_owned(), target);
     let cases = vectors::Cases {
         shard: bytes_hash(&registry.shard_bytes),
@@ -409,57 +812,46 @@ fn the_contract_vectors_are_what_the_core_writes() -> TestResult {
             line("GET", "/v1/search?q=ok&limit=many".into()),
             line("GET", format!("/v1/search?q={}", "x".repeat(513))),
             line("DELETE", "/v1/account".into()),
-        ],
+        ]
+        .into_iter()
+        .chain(publishing.refused)
+        .collect(),
+        manifest: publishing.digest,
+        publisher_key: publishing.publisher_key,
+        registry_key: publishing.registry_key,
     };
-    let files: [(&str, &[u8], Vec<u8>); 11] = [
-        (
-            "index.json",
-            vectors::INDEX,
-            registry.answer(&Route::Index).1,
-        ),
-        ("shard.json", vectors::SHARD, registry.shard_bytes.clone()),
-        ("search.json", vectors::SEARCH, registry.answer(&search).1),
-        (
-            "bundle.json",
-            vectors::BUNDLE,
-            registry.answer(&Route::Bundle(root)).1,
-        ),
+    let mut files: Vec<(&str, Vec<u8>)> = vec![
+        ("index.json", registry.answer(&Route::Index).1),
+        ("shard.json", registry.shard_bytes.clone()),
+        ("search.json", registry.answer(&search).1),
+        ("bundle.json", registry.answer(&Route::Bundle(root)).1),
         (
             "code-request.json",
-            vectors::CODE_REQUEST,
             json(&DeviceCodeRequest {
                 client_name: "Sparksmith on bench".into(),
             }),
         ),
-        ("code.json", vectors::CODE, json(&device_code())),
+        ("code.json", json(&device_code())),
         (
             "token-request.json",
-            vectors::TOKEN_REQUEST,
             json(&DeviceTokenRequest {
                 device_code: device_code().device_code,
             }),
         ),
-        ("token.json", vectors::TOKEN, json(&approved())),
-        ("account.json", vectors::ACCOUNT, json(&account_reply())),
-        (
-            "rate-limited.json",
-            vectors::RATE_LIMITED,
-            rate_limited.bytes(),
-        ),
-        (
-            "cases.json",
-            vectors::CASES,
-            serde_json::to_vec_pretty(&cases)?,
-        ),
+        ("token.json", json(&approved())),
+        ("account.json", json(&account_reply())),
+        ("rate-limited.json", rate_limited.bytes()),
+        ("cases.json", serde_json::to_vec_pretty(&cases)?),
     ];
+    files.extend(publishing.files);
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../parts-contract/vectors");
     let bless = std::env::var_os("SPARKSMITH_BLESS").is_some();
-    for (name, held, written) in files {
+    for (name, written) in files {
         if bless {
             std::fs::write(folder.join(name), &written)?;
         } else {
             assert!(
-                held == written.as_slice(),
+                std::fs::read(folder.join(name))? == written,
                 "vectors/{name} is not what the core writes; SPARKSMITH_BLESS=1 rewrites it"
             );
         }
@@ -1220,15 +1612,7 @@ fn signing_out_revokes_and_forgets_the_token() -> TestResult {
     let store = Arc::new(Memory::default());
     store.set(account::SERVICE, &url, TOKEN)?;
     let client = client_with(&url, None, &store)?;
-    assert_eq!(
-        client.refresh_account()?,
-        Some(Account {
-            id: "a1".into(),
-            email: "maker@example.com".into(),
-            display_name: String::new(),
-            providers: vec!["email".into()],
-        })
-    );
+    assert_eq!(client.refresh_account()?, Some(account_reply()));
     let out = client.sign_out()?;
     assert!(
         out.was_signed_in && out.revoked && out.problem.is_none(),

@@ -1,0 +1,295 @@
+//! Projects online: revisions of a saved `.sparksmith` file, the previews
+//! the app makes when it syncs, the typed BOM and the share page's data
+//! (`docs/parts-contract.md`, "Projects").
+//!
+//! A revision is named by the SHA-256 of the file's bytes and names its
+//! parent; the server refuses one whose parent is not the project's latest
+//! ([`crate::status::codes::PROJECT_DIVERGED`]), so nothing is overwritten.
+use crate::hash::base64_decode;
+use crate::ids::ContentHash;
+use crate::limits::{
+    MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_LIST_ROWS,
+    MAX_MACHINE, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_RENDER_BYTES, MAX_TITLE,
+};
+use crate::publish::{EntryName, EntryRef, PublisherSlug, Spdx, Text, Visibility};
+use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+/// The `format` of a [`Bom`].
+pub const BOM_FORMAT: u32 = 1;
+
+/// A project of a publisher: `/{publisher}/{project}` in its routes and on
+/// its share page.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub publisher: PublisherSlug,
+    pub project: EntryName,
+}
+
+/// `POST /v1/projects/{publisher}/{project}/revisions`: one saved file and
+/// its previews. The project takes the visibility, licence and download
+/// choice of its latest upload. The same bytes as the latest revision add
+/// none and only change those settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectUpload {
+    /// The revision this file was saved over; `None` for a project's first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ContentHash>,
+    /// The machine it comes from, as the owner's history shows it.
+    pub machine: Text<MAX_MACHINE>,
+    pub visibility: Visibility,
+    /// Any licence, `LicenseRef-…` included (all rights reserved too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    /// Whether the share page offers the file for download.
+    pub download: bool,
+    /// The `.sparksmith` file, standard padded base64.
+    pub file: String,
+    pub previews: Previews,
+}
+
+/// What the app makes of a revision when it syncs. The server checks them
+/// and re-encodes the renders before it serves them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Previews {
+    /// The board as binary glTF from the board plan's mesher, base64.
+    pub model: String,
+    /// Top and bottom renders, PNG, base64.
+    pub top: String,
+    pub bottom: String,
+    pub bom: Bom,
+}
+
+/// The decoded bytes of an upload, each within its bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadBytes {
+    pub file: Vec<u8>,
+    pub model: Vec<u8>,
+    pub top: Vec<u8>,
+    pub bottom: Vec<u8>,
+}
+
+impl ProjectUpload {
+    /// Decode the file and previews, refusing text that is not canonical
+    /// base64 and anything over its bound; check the BOM. A plan's own
+    /// smaller bound is the server's to apply.
+    pub fn decode(&self) -> Result<UploadBytes> {
+        let bytes = |text: &str, max: usize, what: &str| {
+            if text.len() > max.div_ceil(3) * 4 {
+                return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
+            }
+            let data = base64_decode(text)
+                .ok_or_else(|| Error::Invalid(format!("{what} is not standard base64")))?;
+            if data.len() > max {
+                return Err(Error::TooLarge(format!("{what} exceeds {max} bytes")));
+            }
+            Ok(data)
+        };
+        self.previews.bom.check()?;
+        Ok(UploadBytes {
+            file: bytes(&self.file, MAX_PROJECT_BYTES, "the project file")?,
+            model: bytes(&self.previews.model, MAX_PREVIEW_MODEL_BYTES, "the model")?,
+            top: bytes(&self.previews.top, MAX_RENDER_BYTES, "the top render")?,
+            bottom: bytes(&self.previews.bottom, MAX_RENDER_BYTES, "the bottom render")?,
+        })
+    }
+}
+
+/// One revision of a project, as anyone who may see the project may see
+/// it. It has no machine name: that is the owner's alone
+/// ([`OwnerRevision`]), so no public reply can carry one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionInfo {
+    /// SHA-256 of the file's bytes.
+    pub sha256: ContentHash,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<ContentHash>,
+    pub bytes: u64,
+    /// Seconds since the Unix epoch.
+    pub uploaded_at: u64,
+}
+
+/// A revision as its owner sees it: the reply to an upload and a row of
+/// [`RevisionList`]. Only the owner's routes send it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerRevision {
+    pub revision: RevisionInfo,
+    /// The machine it came from; often a person's name.
+    pub machine: Text<MAX_MACHINE>,
+}
+
+/// `GET /v1/projects/{publisher}/{project}/revisions` (the owner's): one
+/// page, newest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevisionList {
+    pub total: usize,
+    pub revisions: Vec<OwnerRevision>,
+}
+
+/// One of the account's projects (the owner's).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectRow {
+    pub project: ProjectRef,
+    pub visibility: Visibility,
+    pub latest: OwnerRevision,
+    /// Revisions in its history.
+    pub revisions: usize,
+}
+
+/// `GET /v1/account/projects`: one page, the latest change first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectList {
+    pub total: usize,
+    pub rows: Vec<ProjectRow>,
+}
+
+impl RevisionList {
+    pub fn check(&self) -> Result<()> {
+        rows(self.revisions.len())
+    }
+}
+
+impl ProjectList {
+    pub fn check(&self) -> Result<()> {
+        rows(self.rows.len())
+    }
+}
+
+fn rows(n: usize) -> Result<()> {
+    if n > MAX_LIST_ROWS {
+        return Err(Error::TooLarge(format!(
+            "a list holds at most {MAX_LIST_ROWS} rows"
+        )));
+    }
+    Ok(())
+}
+
+/// A project's bill of materials as its share page shows it: what the app's
+/// `project.bom` reports under the active variant, in words, with the
+/// registry entry each line's Part came from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bom {
+    /// [`BOM_FORMAT`].
+    pub format: u32,
+    pub lines: Vec<BomLine>,
+}
+
+/// Instances that buy the same thing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomLine {
+    /// In designator order.
+    pub designators: Vec<Text<MAX_DESIGNATOR>>,
+    pub quantity: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manufacturer: Option<Text<MAX_LABEL>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpn: Option<Text<MAX_LABEL>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<BomValue>,
+    /// The registry entry the line's Part was imported from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<EntryRef>,
+    /// Not fitted (do not populate) lines are listed, not bought.
+    pub fitted: bool,
+}
+
+/// One value printed on a line (`Resistance` `10 kΩ`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BomValue {
+    pub label: Text<MAX_LABEL>,
+    pub text: Text<MAX_LABEL>,
+}
+
+impl Bom {
+    /// Refuse another format and anything over a bound.
+    pub fn check(&self) -> Result<()> {
+        if self.format != BOM_FORMAT {
+            return Err(Error::Invalid(format!(
+                "BOM format {} is not supported ({BOM_FORMAT} is)",
+                self.format
+            )));
+        }
+        if self.lines.len() > MAX_BOM_LINES {
+            return Err(Error::TooLarge(format!(
+                "a BOM has at most {MAX_BOM_LINES} lines"
+            )));
+        }
+        let designators: usize = self.lines.iter().map(|l| l.designators.len()).sum();
+        if designators > MAX_BOM_DESIGNATORS {
+            return Err(Error::TooLarge(format!(
+                "a BOM has at most {MAX_BOM_DESIGNATORS} designators"
+            )));
+        }
+        if self.lines.iter().any(|l| l.values.len() > MAX_BOM_VALUES) {
+            return Err(Error::TooLarge(format!(
+                "a BOM line prints at most {MAX_BOM_VALUES} values"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `GET /v1/share/{publisher}/{project}`: what the read-only page of a
+/// public or link project shows. Its files are [`ShareFile`]s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharePage {
+    pub project: ProjectRef,
+    pub title: Text<MAX_TITLE>,
+    /// The revision shown.
+    pub revision: RevisionInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    /// Whether [`ShareFile::Project`] is offered.
+    pub download: bool,
+    pub bom: Bom,
+}
+
+/// A file of a share page, of its shown revision; served as itself, not as
+/// JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ShareFile {
+    /// `model.glb`
+    Model,
+    /// `top.png`
+    Top,
+    /// `bottom.png`
+    Bottom,
+    /// `project.sparksmith`, when the owner offers it.
+    Project,
+}
+
+impl ShareFile {
+    pub const ALL: [Self; 4] = [Self::Model, Self::Top, Self::Bottom, Self::Project];
+
+    /// Its last path segment.
+    pub fn file_name(self) -> &'static str {
+        match self {
+            Self::Model => "model.glb",
+            Self::Top => "top.png",
+            Self::Bottom => "bottom.png",
+            Self::Project => "project.sparksmith",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|f| f.file_name() == name)
+    }
+
+    /// Its `content-type`.
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Model => "model/gltf-binary",
+            Self::Top | Self::Bottom => "image/png",
+            Self::Project => "application/octet-stream",
+        }
+    }
+
+    /// Bytes of it.
+    pub fn max_bytes(self) -> usize {
+        match self {
+            Self::Model => MAX_PREVIEW_MODEL_BYTES,
+            Self::Top | Self::Bottom => MAX_RENDER_BYTES,
+            Self::Project => MAX_PROJECT_BYTES,
+        }
+    }
+}

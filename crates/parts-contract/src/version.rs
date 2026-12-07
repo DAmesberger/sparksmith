@@ -17,7 +17,14 @@
 //! These need a new major, its routes beside the old ones: removing or
 //! renaming a field, parameter, code or route; another type, meaning or
 //! required sign-in; a field that becomes required; another content hash;
-//! a smaller limit.
+//! a smaller limit; a new value of a closed word set (a role, plan,
+//! visibility, trust, moderation, gate state or decision), which a reader
+//! refuses.
+//!
+//! The entry manifest (the core's `library::registry`) is read strictly in
+//! both directions, as records are: its signatures cover its canonical
+//! bytes, so a reader that dropped a field could not check them. A field
+//! added to it needs a new manifest `format`.
 //!
 //! Strictness, per direction. A **client** reading a reply ignores unknown
 //! fields, refuses a missing or mistyped field it needs, and refuses another
@@ -30,8 +37,9 @@
 
 /// The contract this crate is: the major is on the wire, the minor is not.
 pub const MAJOR: u32 = 1;
-/// Counts the additions made within [`MAJOR`].
-pub const MINOR: u32 = 0;
+/// Counts the additions made within [`MAJOR`]. 1: publishing, roles, plans,
+/// projects, reports and the account export.
+pub const MINOR: u32 = 1;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

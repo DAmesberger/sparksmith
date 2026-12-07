@@ -7812,6 +7812,7 @@ dependencies = [
 name = "sparksmith-parts-contract"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "ed25519-dalek",
  "schemars",
  "serde",
  "serde_json",

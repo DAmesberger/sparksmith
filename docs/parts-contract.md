@@ -2,20 +2,28 @@
 
 `crates/parts-contract` (package `sparksmith-parts-contract`) is the wire contract between Sparksmith and an online parts library: what the client (`sparksmith_assist::registry`, the mirror in `sparksmith_io::registry_mirror`) and a server both build against, so each route, document, limit and hash is written once. The client and the test registry in `crates/assist/src/registry_tests.rs` use it; neither defines a wire shape of its own.
 
-It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no clock, no async, and it builds for wasm (`cargo xtask wasm`). It depends on `serde`, `serde_json` and `sha2` (`schemars` behind the `schema` feature, which the core turns on). The core takes its plain shared types from it (library, lineage and revision ids, `SourceRevision`, `ContentHash`, `Hidden`, the hashes and base64 of assets, the bundle and search bounds), so a server links the editor only if it searches or checks parts itself (`catalog::Index`, `validate_bundle`).
+It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no clock, no async, and it builds for wasm (`cargo xtask wasm`). It depends on `serde`, `serde_json`, `sha2` and `ed25519-dalek` (verification only; `schemars` behind the `schema` feature, which the core turns on). The core takes its plain shared types from it (library, lineage and revision ids, `SourceRevision`, `ContentHash`, `Hidden`, the hashes and base64 of assets, the bundle and search bounds, entry ids, versions, licences and keys), so a server links the editor only if it searches or checks parts itself (`catalog::Index`, `validate_bundle`, the entry manifest).
 
 ## What it fixes
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` (this crate's, never on the wire), and the compatibility rule |
-| `route` | `Route`: every route's method, path and query, sign-in (`Auth`), reply and request bounds, `Caching`; `Route::parse` for a server, `Route::target` for the client |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 1 (this crate's, never on the wire), and the compatibility rule |
+| `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards, search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
-| `account` | device sign-in requests and replies, polling, the account, bearer headers |
+| `account` | device sign-in requests and replies, polling, the account with its role, plan, publisher, plan limits and usage, bearer headers |
+| `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
+| `project` | project revision uploads with their previews, the owner's revision history and project list, the typed BOM, the share page and its files |
+| `legal` | the legal notice and the wrong-data report, their receipt, the account export |
+| `sign` | Ed25519 keys and signatures, and their verification |
 | `status` | what each status means, the error body and its codes, `Retry-After` |
 | `limits` | every bound, as data |
 | `hash` | how shard, asset and record hashes are computed; base64 of assets |
 | `vectors`, `conformance` | committed example documents and a server's conformance test (feature `test-fixtures`) |
+
+The entry manifest itself is the core's (`library::registry::Manifest`); the contract's submission is generic over it and the core's bundle.
+
+### Catalog and sign-in
 
 | Route | Sign-in | Reply bound | Caching |
 | --- | --- | --- | --- |
@@ -26,23 +34,74 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 | `POST /v1/device/code`, `POST /v1/device/token` | never | 64 KiB | never kept |
 | `GET /v1/account`, `DELETE /v1/auth/token` | always | 64 KiB | never kept |
 
-The client sends no conditional request and reads no caching header; the caching column says what a server may let be kept (`Caching::header`).
+### Publishing
+
+| Route | Body, reply | Sign-in |
+| --- | --- | --- |
+| `POST /v1/publisher` | `PublisherRequest` (name and a public key), `Publisher` | always |
+| `POST /v1/parts` | `Submission` (manifest, bundle, visibility; a bundle reply's bound and the manifest's), 202 and its `PartRow` | always |
+| `GET /v1/account/parts?limit=&offset=` | `PartList` | always |
+| `POST /v1/parts/{publisher}/{name}/visibility` | `VisibilityRequest` | always, the owner |
+| `POST /v1/parts/{publisher}/{name}/withdraw` | none | always, the owner |
+| `DELETE /v1/parts/{publisher}/{name}/{version}` | none; a private version only | always, the owner |
+| `GET /v1/admin/review?limit=&offset=` | `PartList` | reviewer or admin |
+| `POST /v1/admin/parts/{publisher}/{name}/{version}/review` | `ReviewRequest` (promote or reject, a reason) | reviewer or admin |
+| `POST /v1/admin/parts/{publisher}/{name}/moderation` | `ModerationRequest` (hide, withdraw, remove, restore; a reason) | admin |
+| `POST /v1/admin/projects/{publisher}/{project}/moderation` | `ModerationRequest` | admin |
+
+A publisher name is a slug (2–39 lower-case letters and digits, words joined by single `-`), chosen once. Which names are reserved or impersonate someone is the server's data. Each machine registers its own key with `POST /v1/publisher`; the name in a later request must be the account's. Plan limits (`PlanLimits`: private parts and projects, `link`, storage, revision size, gate submissions per day) are rows of the server's plans file; the account reply carries its own row and its `Usage`. A private allowance of `null` is no limit, and the field is required, so a missing one never reads as no limit.
+
+Visibility is `public`, `private` or `link`; trust (public versions that passed the gate) `community` or `reviewed`, which is also the review word a shard and a search row carry; moderation `hidden`, `withdrawn` or `removed`. Removed content answers 410 `content.removed` on every route that would serve it, with the error body as its tombstone; its bytes are gone.
+
+### Projects
+
+| Route | Body, reply | Sign-in | Caching |
+| --- | --- | --- | --- |
+| `GET /v1/account/projects?limit=&offset=` | `ProjectList` | always | never kept |
+| `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=` | `RevisionList` | the owner | never kept |
+| `POST /v1/projects/{publisher}/{project}/revisions` | `ProjectUpload` (the file and previews as base64, the BOM), `OwnerRevision` | the owner | never kept |
+| `GET /v1/projects/{publisher}/{project}/revisions/{sha256}` | the file's bytes (`application/octet-stream`) | the owner | immutable, private |
+| `DELETE /v1/projects/{publisher}/{project}` | none | the owner | never kept |
+| `GET /v1/share/{publisher}/{project}` | `SharePage` | never | revalidate |
+| `GET /v1/share/{publisher}/{project}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
+
+A revision is named by the SHA-256 of the file and names its parent; an upload whose parent is not the latest revision is refused with 409 `project.diverged`, and nothing is overwritten. The project takes the visibility, licence and download choice of its latest upload. The machine name is the owner's alone: it is only in `OwnerRevision`, which only the owner's routes send; `RevisionInfo`, which a share page carries, has no field for it.
+
+### Reports and the account's data
+
+| Route | Body, reply | Sign-in |
+| --- | --- | --- |
+| `POST /v1/reports` | `Notice` (what, why, the reporter's name and email, the good-faith statement), `ReportReceipt` | never |
+| `POST /v1/reports/data` | `DataReport` (an entry version and what is wrong), `ReportReceipt` | always |
+| `GET /v1/account/export` | `AccountExport` (the account, its part rows, its projects with their histories, its reports) | always |
+
+The client sends no conditional request and reads no caching header; the caching column says what a server may let be kept (`Caching::header`). Routes not in a caching column are never kept.
+
+## Errors
+
+Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409) and `content.removed` (410). Each message says in plain words what to do, over a quota what to delete.
+
+## The entry manifest
+
+`sparksmith_core::library::registry::Manifest` is one published version of an entry: its id (`publisher/name`), version (`major.minor.patch`), kind, title, summary, aliases, manufacturer and MPN, the bundle it names (root, record hashes in order, assets with media type, size and an optional own licence), the generator bundles its recipes need, the data's SPDX licence, and, set by the registry, its previews (`derived`) and trust (`review`). It is canonical JSON in the generator ABI's encoding (keys sorted, no whitespace, integers only, NFC, absent values left out), at most 320 KiB, and read strictly: `Manifest::decode` accepts only the bytes `Manifest::encode` writes, so a field added to it needs a new manifest `format`.
+
+The publisher signs the core (the manifest without `derived`, `review` and `signatures`, `publisher_message`) with Ed25519; the registry countersigns the whole manifest but its own signature (`registry_message`). The digest, the manifest's identity, is the SHA-256 of the core, so it stays the same through review. `check_content` holds a manifest to its bundle. Category, style, package shape, typed fields and completeness are derived from the bundle into the registry's shards, not repeated in the manifest.
 
 ## Compatibility
 
-Within a major a new minor may add an optional field, query parameter, route, error code or review word, and raise a bound a reader accepts. A reader ignores what it does not know; an unknown code is read by its status, an unknown review word as not reviewed. Removing or renaming anything, another type or meaning, a newly required field, another hash or a smaller bound need a new major, served beside the old one. A client refuses another `format`, naming it. Records inside a bundle are read strictly in both directions, since a dropped field would change the content hash.
+Within a major a new minor may add an optional field, query parameter, route, error code or review word, and raise a bound a reader accepts. A reader ignores what it does not know; an unknown code is read by its status, an unknown review word as not reviewed. Removing or renaming anything, another type or meaning, a newly required field, another hash, a smaller bound or a new value of a closed word set (role, plan, visibility, trust, moderation, gate state, decision) need a new major, served beside the old one. A client refuses another `format`, naming it. Records inside a bundle and the entry manifest are read strictly in both directions, since a dropped field would change a content hash or break a signature.
 
 A shard entry's `glb` is sent by the server; its meaning is not stated, and the client does not read it.
 
 ## Hashes
 
-A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of its decoded bytes (`data` is standard padded base64, and only the canonical text is accepted), a record by the SHA-256 of its canonical JSON: what `serde_json` writes for the core's `RevisionRecord` (compact, fields in declared order, `float_roundtrip`, without `preserve_order` or `arbitrary_precision`). A bundle is accepted only when it is the asked root and every record hashes to the content hash its shard lists for that revision.
+A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of its decoded bytes (`data` is standard padded base64, and only the canonical text is accepted), a record by the SHA-256 of its canonical JSON: what `serde_json` writes for the core's `RevisionRecord` (compact, fields in declared order, `float_roundtrip`, without `preserve_order` or `arbitrary_precision`). A bundle is accepted only when it is the asked root and every record hashes to the content hash its shard lists for that revision. A manifest's digest is the SHA-256 of its canonical core; a project revision's the SHA-256 of the file.
 
 ## Example documents and the conformance test
 
-`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal and `cases.json` (the shard's, records' and assets' hashes, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would.
+`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
 
-`conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
+`conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, the publishing routes' refusal without a sign-in, the account's parts and projects, the admin routes' refusal without a role, an unknown share page, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
 
 ## Taking it in a server
 

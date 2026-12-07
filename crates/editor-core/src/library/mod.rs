@@ -31,6 +31,7 @@ mod part;
 pub mod part_refs;
 pub mod pinout;
 mod publish;
+pub mod registry;
 pub mod sample_parts;
 pub mod showcase_parts;
 pub mod standard_fields;

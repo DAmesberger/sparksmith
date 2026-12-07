@@ -1,12 +1,17 @@
 //! Every route: its method, path and query, whether it takes a sign-in, its
 //! limits and what may be kept of its reply.
+use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
-    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_INDEX_BYTES, MAX_QUERY,
-    MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_TARGET_BYTES,
+    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES,
+    MAX_LIST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
+    MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
+use crate::project::{ProjectRef, ShareFile};
+use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
 
-/// The media type of every request and reply body.
+/// The media type of every request and reply body but the files a
+/// [`Route::reply_media_type`] names.
 pub const MEDIA_TYPE: &str = "application/json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +101,60 @@ pub enum Route {
     Account,
     /// `DELETE /v1/auth/token`
     Revoke,
+    /// `POST /v1/publisher`: [`crate::publish::PublisherRequest`], replies
+    /// [`crate::publish::Publisher`].
+    Publisher,
+    /// `POST /v1/parts`: [`crate::publish::Submission`], replies 202 and
+    /// its [`crate::publish::PartRow`].
+    Submit,
+    /// `GET /v1/account/parts?limit=&offset=`: [`crate::publish::PartList`].
+    MyParts(Page),
+    /// `POST /v1/parts/{publisher}/{name}/visibility`:
+    /// [`crate::publish::VisibilityRequest`].
+    PartVisibility(EntryId),
+    /// `POST /v1/parts/{publisher}/{name}/withdraw` (the owner's).
+    Withdraw(EntryId),
+    /// `DELETE /v1/parts/{publisher}/{name}/{version}`: a private version.
+    DeleteVersion(EntryRef),
+    /// `GET /v1/admin/review?limit=&offset=`: [`crate::publish::PartList`].
+    ReviewQueue(Page),
+    /// `POST /v1/admin/parts/{publisher}/{name}/{version}/review`:
+    /// [`crate::publish::ReviewRequest`].
+    Review(EntryRef),
+    /// `POST /v1/admin/parts/{publisher}/{name}/moderation`:
+    /// [`crate::publish::ModerationRequest`].
+    ModeratePart(EntryId),
+    /// `POST /v1/admin/projects/{publisher}/{project}/moderation`:
+    /// [`crate::publish::ModerationRequest`].
+    ModerateProject(ProjectRef),
+    /// `GET /v1/account/projects?limit=&offset=`:
+    /// [`crate::project::ProjectList`].
+    MyProjects(Page),
+    /// `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=`:
+    /// [`crate::project::RevisionList`].
+    Revisions(ProjectRef, Page),
+    /// `POST /v1/projects/{publisher}/{project}/revisions`:
+    /// [`crate::project::ProjectUpload`], replies its
+    /// [`crate::project::OwnerRevision`].
+    UploadRevision(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}`: the
+    /// file's bytes, for its owner.
+    ProjectFile(ProjectRef, ContentHash),
+    /// `DELETE /v1/projects/{publisher}/{project}`: the project and every
+    /// revision, for good.
+    DeleteProject(ProjectRef),
+    /// `GET /v1/share/{publisher}/{project}`: [`crate::project::SharePage`].
+    Share(ProjectRef),
+    /// `GET /v1/share/{publisher}/{project}/{file}`: one [`ShareFile`].
+    ShareFile(ProjectRef, ShareFile),
+    /// `POST /v1/reports`: a [`crate::legal::Notice`], replies a
+    /// [`crate::legal::ReportReceipt`].
+    Notice,
+    /// `POST /v1/reports/data`: a [`crate::legal::DataReport`], replies a
+    /// [`crate::legal::ReportReceipt`].
+    DataReport,
+    /// `GET /v1/account/export`: [`crate::legal::AccountExport`].
+    Export,
 }
 
 /// Why a request is no route of the contract.
@@ -105,47 +164,153 @@ pub enum Refused {
     NotFound,
     /// 400 [`crate::status::codes::CATALOG_QUERY`], and why.
     Query(String),
+    /// 400 [`crate::status::codes::REQUEST_INVALID`]: a list's query, and
+    /// why.
+    Invalid(String),
 }
 
 impl Route {
     pub fn method(&self) -> Method {
         match self {
-            Self::DeviceCode | Self::DeviceToken => Method::Post,
-            Self::Revoke => Method::Delete,
-            Self::Index | Self::Shard(_) | Self::Search(_) | Self::Bundle(_) | Self::Account => {
-                Method::Get
+            Self::DeviceCode
+            | Self::DeviceToken
+            | Self::Publisher
+            | Self::Submit
+            | Self::PartVisibility(_)
+            | Self::Withdraw(_)
+            | Self::Review(_)
+            | Self::ModeratePart(_)
+            | Self::ModerateProject(_)
+            | Self::UploadRevision(_)
+            | Self::Notice
+            | Self::DataReport => Method::Post,
+            Self::Revoke | Self::DeleteVersion(_) | Self::DeleteProject(_) => Method::Delete,
+            Self::Index
+            | Self::Shard(_)
+            | Self::Search(_)
+            | Self::Bundle(_)
+            | Self::Account
+            | Self::MyParts(_)
+            | Self::ReviewQueue(_)
+            | Self::MyProjects(_)
+            | Self::Revisions(..)
+            | Self::ProjectFile(..)
+            | Self::Share(_)
+            | Self::ShareFile(..)
+            | Self::Export => Method::Get,
+        }
+    }
+
+    /// The request's path, without its query.
+    pub fn path(&self) -> String {
+        let part = |id: &EntryId| format!("/v1/parts/{}/{}", id.publisher, id.name);
+        let project = |p: &ProjectRef| format!("/v1/projects/{}/{}", p.publisher, p.project);
+        let share = |p: &ProjectRef| format!("/v1/share/{}/{}", p.publisher, p.project);
+        let admin = |e: &EntryRef| {
+            format!(
+                "/v1/admin/parts/{}/{}/{}",
+                e.id.publisher, e.id.name, e.version
+            )
+        };
+        match self {
+            Self::Index => "/v1/index".into(),
+            Self::Shard(hash) => format!("/v1/shards/{hash}"),
+            Self::Search(_) => "/v1/search".into(),
+            Self::Bundle(root) => format!("/v1/bundles/{}/{}", root.lineage, root.revision.0),
+            Self::DeviceCode => "/v1/device/code".into(),
+            Self::DeviceToken => "/v1/device/token".into(),
+            Self::Account => "/v1/account".into(),
+            Self::Revoke => "/v1/auth/token".into(),
+            Self::Publisher => "/v1/publisher".into(),
+            Self::Submit => "/v1/parts".into(),
+            Self::MyParts(_) => "/v1/account/parts".into(),
+            Self::PartVisibility(id) => format!("{}/visibility", part(id)),
+            Self::Withdraw(id) => format!("{}/withdraw", part(id)),
+            Self::DeleteVersion(e) => format!("{}/{}", part(&e.id), e.version),
+            Self::ReviewQueue(_) => "/v1/admin/review".into(),
+            Self::Review(e) => format!("{}/review", admin(e)),
+            Self::ModeratePart(id) => {
+                format!("/v1/admin/parts/{}/{}/moderation", id.publisher, id.name)
             }
+            Self::ModerateProject(p) => format!(
+                "/v1/admin/projects/{}/{}/moderation",
+                p.publisher, p.project
+            ),
+            Self::MyProjects(_) => "/v1/account/projects".into(),
+            Self::Revisions(p, _) | Self::UploadRevision(p) => {
+                format!("{}/revisions", project(p))
+            }
+            Self::ProjectFile(p, hash) => format!("{}/revisions/{hash}", project(p)),
+            Self::DeleteProject(p) => project(p),
+            Self::Share(p) => share(p),
+            Self::ShareFile(p, file) => format!("{}/{}", share(p), file.file_name()),
+            Self::Notice => "/v1/reports".into(),
+            Self::DataReport => "/v1/reports/data".into(),
+            Self::Export => "/v1/account/export".into(),
         }
     }
 
     /// The request's path and query.
     pub fn target(&self) -> String {
+        let page = |path: String, page: &Page| {
+            format!("{path}?limit={}&offset={}", page.limit, page.offset)
+        };
         match self {
-            Self::Index => "/v1/index".into(),
-            Self::Shard(hash) => format!("/v1/shards/{hash}"),
             Self::Search(query) => format!(
                 "/v1/search?q={}&limit={}&offset={}",
                 percent_encode(&query.text),
                 query.limit,
                 query.offset
             ),
-            Self::Bundle(root) => format!("/v1/bundles/{}/{}", root.lineage, root.revision.0),
-            Self::DeviceCode => "/v1/device/code".into(),
-            Self::DeviceToken => "/v1/device/token".into(),
-            Self::Account => "/v1/account".into(),
-            Self::Revoke => "/v1/auth/token".into(),
+            Self::MyParts(p)
+            | Self::ReviewQueue(p)
+            | Self::MyProjects(p)
+            | Self::Revisions(_, p) => page(self.path(), p),
+            _ => self.path(),
         }
     }
 
     pub fn auth(&self) -> Auth {
         match self {
             Self::Bundle(_) => Auth::WhenSignedIn,
-            Self::Account | Self::Revoke => Auth::Required,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
             | Self::DeviceCode
-            | Self::DeviceToken => Auth::Public,
+            | Self::DeviceToken
+            | Self::Share(_)
+            | Self::ShareFile(..)
+            | Self::Notice => Auth::Public,
+            Self::Account
+            | Self::Revoke
+            | Self::Publisher
+            | Self::Submit
+            | Self::MyParts(_)
+            | Self::PartVisibility(_)
+            | Self::Withdraw(_)
+            | Self::DeleteVersion(_)
+            | Self::ReviewQueue(_)
+            | Self::Review(_)
+            | Self::ModeratePart(_)
+            | Self::ModerateProject(_)
+            | Self::MyProjects(_)
+            | Self::Revisions(..)
+            | Self::UploadRevision(_)
+            | Self::ProjectFile(..)
+            | Self::DeleteProject(_)
+            | Self::DataReport
+            | Self::Export => Auth::Required,
+        }
+    }
+
+    /// Whether it needs the reviewer or admin role (403
+    /// [`crate::status::codes::AUTH_ROLE`] without it). Moderation is the
+    /// admin's; the review queue is a reviewer's too.
+    pub fn role(&self) -> Option<Role> {
+        match self {
+            Self::ReviewQueue(_) | Self::Review(_) => Some(Role::Reviewer),
+            Self::ModeratePart(_) | Self::ModerateProject(_) => Some(Role::Admin),
+            _ => None,
         }
     }
 
@@ -156,26 +321,63 @@ impl Route {
             Self::Shard(_) => MAX_SHARD_BYTES,
             Self::Search(_) => MAX_SEARCH_BYTES,
             Self::Bundle(_) => MAX_BUNDLE_BYTES,
-            Self::DeviceCode | Self::DeviceToken | Self::Account | Self::Revoke => {
-                MAX_ACCOUNT_BYTES
+            Self::MyParts(_) | Self::ReviewQueue(_) | Self::MyProjects(_) | Self::Revisions(..) => {
+                MAX_LIST_BYTES
             }
+            Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
+            Self::Share(_) => MAX_SHARE_BYTES,
+            Self::ShareFile(_, file) => file.max_bytes() as u64,
+            Self::Export => MAX_EXPORT_BYTES,
+            Self::DeviceCode
+            | Self::DeviceToken
+            | Self::Account
+            | Self::Revoke
+            | Self::Publisher
+            | Self::Submit
+            | Self::PartVisibility(_)
+            | Self::Withdraw(_)
+            | Self::DeleteVersion(_)
+            | Self::Review(_)
+            | Self::ModeratePart(_)
+            | Self::ModerateProject(_)
+            | Self::UploadRevision(_)
+            | Self::DeleteProject(_)
+            | Self::Notice
+            | Self::DataReport => MAX_ACCOUNT_BYTES,
         }
     }
 
     /// Bytes of its request body.
     pub fn max_request(&self) -> u64 {
-        match self.method() {
-            Method::Post => MAX_ACCOUNT_BYTES,
-            Method::Get | Method::Delete => 0,
+        match self {
+            Self::Submit => MAX_SUBMISSION_BYTES,
+            Self::UploadRevision(_) => MAX_PROJECT_UPLOAD_BYTES,
+            Self::Notice | Self::DataReport => MAX_REPORT_BYTES,
+            _ => match self.method() {
+                Method::Post => MAX_ACCOUNT_BYTES,
+                Method::Get | Method::Delete => 0,
+            },
         }
     }
 
     pub fn caching(&self) -> Caching {
         match self {
-            Self::Index | Self::Search(_) => Caching::Revalidate,
+            Self::Index | Self::Search(_) | Self::Share(_) | Self::ShareFile(..) => {
+                Caching::Revalidate
+            }
             Self::Shard(_) => Caching::Immutable,
-            Self::Bundle(_) => Caching::ImmutablePrivate,
-            Self::DeviceCode | Self::DeviceToken | Self::Account | Self::Revoke => Caching::Never,
+            Self::Bundle(_) | Self::ProjectFile(..) => Caching::ImmutablePrivate,
+            _ => Caching::Never,
+        }
+    }
+
+    /// The `content-type` of its successful reply. Every refusal is
+    /// [`MEDIA_TYPE`].
+    pub fn reply_media_type(&self) -> &'static str {
+        match self {
+            Self::ProjectFile(..) => ShareFile::Project.media_type(),
+            Self::ShareFile(_, file) => file.media_type(),
+            _ => MEDIA_TYPE,
         }
     }
 
@@ -193,11 +395,18 @@ impl Route {
             "device/token" => Self::DeviceToken,
             "account" => Self::Account,
             "auth/token" => Self::Revoke,
-            other => item(other).ok_or(Refused::NotFound)?,
+            "publisher" => Self::Publisher,
+            "parts" => Self::Submit,
+            "account/parts" => Self::MyParts(page(query)?),
+            "admin/review" => Self::ReviewQueue(page(query)?),
+            "account/projects" => Self::MyProjects(page(query)?),
+            "reports" => Self::Notice,
+            "reports/data" => Self::DataReport,
+            "account/export" => Self::Export,
+            other => item(method, other, query)?.ok_or(Refused::NotFound)?,
         };
         // One spelling per path: `/r01` and `/R1` are not `/1`.
-        let exact = matches!(route, Self::Search(_)) || route.target() == path;
-        if exact && route.method().as_str() == method {
+        if route.path() == path && route.method().as_str() == method {
             Ok(route)
         } else {
             Err(Refused::NotFound)
@@ -205,16 +414,74 @@ impl Route {
     }
 }
 
-/// A shard's or a bundle's path, after the prefix.
-fn item(path: &str) -> Option<Route> {
-    if let Some(hash) = path.strip_prefix("shards/") {
-        return ContentHash::parse(hash).map(Route::Shard);
+/// A route whose path names something, after the prefix.
+fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Route>, Refused> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let entry = |publisher: &str, name: &str| {
+        Some(EntryId {
+            publisher: PublisherSlug::parse(publisher)?,
+            name: EntryName::parse(name)?,
+        })
+    };
+    let project = |publisher: &str, name: &str| {
+        Some(ProjectRef {
+            publisher: PublisherSlug::parse(publisher)?,
+            project: EntryName::parse(name)?,
+        })
+    };
+    let version = |id: Option<EntryId>, version: &str| {
+        Some(EntryRef {
+            id: id?,
+            version: EntryVersion::parse(version)?,
+        })
+    };
+    Ok(match segments.as_slice() {
+        ["shards", hash] => ContentHash::parse(hash).map(Route::Shard),
+        ["bundles", lineage, revision] => (|| {
+            Some(Route::Bundle(SourceRevision {
+                lineage: SourceLineageId::parse(lineage)?,
+                revision: Revision(revision.parse().ok()?),
+            }))
+        })(),
+        ["parts", p, n, "visibility"] => entry(p, n).map(Route::PartVisibility),
+        ["parts", p, n, "withdraw"] => entry(p, n).map(Route::Withdraw),
+        ["parts", p, n, v] => version(entry(p, n), v).map(Route::DeleteVersion),
+        ["admin", "parts", p, n, "moderation"] => entry(p, n).map(Route::ModeratePart),
+        ["admin", "parts", p, n, v, "review"] => version(entry(p, n), v).map(Route::Review),
+        ["admin", "projects", p, n, "moderation"] => project(p, n).map(Route::ModerateProject),
+        ["projects", p, n] => project(p, n).map(Route::DeleteProject),
+        ["projects", p, n, "revisions"] => match project(p, n) {
+            Some(r) if method == Method::Post.as_str() => Some(Route::UploadRevision(r)),
+            Some(r) => Some(Route::Revisions(r, page(query)?)),
+            None => None,
+        },
+        ["projects", p, n, "revisions", hash] => project(p, n)
+            .zip(ContentHash::parse(hash))
+            .map(|(r, h)| Route::ProjectFile(r, h)),
+        ["share", p, n] => project(p, n).map(Route::Share),
+        ["share", p, n, file] => project(p, n)
+            .zip(ShareFile::parse(file))
+            .map(|(r, f)| Route::ShareFile(r, f)),
+        _ => None,
+    })
+}
+
+/// A list's page: `limit` (at most what the server holds to) and `offset`.
+fn page(query: &str) -> std::result::Result<Page, Refused> {
+    let mut out = Page::default();
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        let number = || {
+            value
+                .parse::<u64>()
+                .map_err(|_| Refused::Invalid(format!("{name} is not a number")))
+        };
+        match name {
+            "limit" => out.limit = number()?,
+            "offset" => out.offset = number()?,
+            _ => {}
+        }
     }
-    let (lineage, revision) = path.strip_prefix("bundles/")?.split_once('/')?;
-    Some(Route::Bundle(SourceRevision {
-        lineage: SourceLineageId::parse(lineage)?,
-        revision: Revision(revision.parse().ok()?),
-    }))
+    Ok(out)
 }
 
 fn search_query(query: &str) -> std::result::Result<SearchQuery, Refused> {

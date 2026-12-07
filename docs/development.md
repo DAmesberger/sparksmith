@@ -43,7 +43,7 @@ Navigation: scroll zooms; middle-drag pans; right-drag orbits in 3D. Cmd/Ctrl+S 
 | Crate | Responsibility |
 | --- | --- |
 | `sparksmith-core` | Pure, wasm-compatible document: revisioned library definitions and drafts, component instances and symbol occurrences, schematic, persistent nets, layout, impact plans, completeness findings, typed `Operation`s and `Query`s, the one `Engine` (shared undo, engine-owned drafts), file format, typed errors and check findings. |
-| `sparksmith-parts-contract` | The wire contract with an online parts library: routes, documents, limits, content hashes, sign-in, its version rule, committed example documents and a conformance test a server runs ([parts contract](parts-contract.md)). A leaf: no I/O, no clock, wasm-compatible; the core takes its identities and bounds from it. |
+| `sparksmith-parts-contract` | The wire contract with an online parts library: routes, documents, limits, content hashes, sign-in, publishing, projects, reports, signature verification, its version rule, committed example documents and a conformance test a server runs ([parts contract](parts-contract.md)). A leaf: no I/O, no clock, wasm-compatible; the core takes its identities and bounds from it. |
 | `sparksmith-items` | The item layouts a plugin shows (the app's components bound to the plugin's data), their answers and drawings, with their load checks: serde only, read by the automation session (`workflow::items`) and drawn by the UI toolkit ([decision engine](decision-engine.md#items)). |
 | `sparksmith-io` | Bounded reads, atomic writes, crash recovery. |
 | `sparksmith-solidcraft` | Builds the native Solidcraft model through a typed facade over Solidcraft's command API. |

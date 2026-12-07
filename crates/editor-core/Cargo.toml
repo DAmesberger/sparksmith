@@ -33,4 +33,6 @@ qrcodegen = "1.8"
 datamatrix = { version = "0.3", default-features = false }
 
 [dev-dependencies]
+# The test signer of `library::registry`'s tests.
+sparksmith-parts-contract = { workspace = true, features = ["schema", "test-fixtures"] }
 rqrr = { version = "0.10", default-features = false }

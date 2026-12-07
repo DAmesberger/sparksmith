@@ -2,6 +2,7 @@
 //! documents are written by the core, which a test of the client holds them
 //! to; a server's test reads and writes the same bytes.
 use crate::ids::ContentHash;
+use crate::sign::Ed25519Key;
 use serde::{Deserialize, Serialize};
 
 pub const INDEX: &[u8] = include_bytes!("../vectors/index.json");
@@ -15,6 +16,27 @@ pub const TOKEN: &[u8] = include_bytes!("../vectors/token.json");
 pub const ACCOUNT: &[u8] = include_bytes!("../vectors/account.json");
 pub const RATE_LIMITED: &[u8] = include_bytes!("../vectors/rate-limited.json");
 pub const CASES: &[u8] = include_bytes!("../vectors/cases.json");
+/// The fixture Part's manifest, countersigned (canonical bytes).
+pub const MANIFEST: &[u8] = include_bytes!("../vectors/manifest.json");
+/// Its submission: the publisher-signed manifest, the bundle, public.
+pub const SUBMISSION: &[u8] = include_bytes!("../vectors/submission.json");
+pub const PUBLISHER_REQUEST: &[u8] = include_bytes!("../vectors/publisher-request.json");
+pub const PART_LIST: &[u8] = include_bytes!("../vectors/part-list.json");
+pub const VISIBILITY_REQUEST: &[u8] = include_bytes!("../vectors/visibility-request.json");
+pub const REVIEW_REQUEST: &[u8] = include_bytes!("../vectors/review-request.json");
+pub const MODERATION_REQUEST: &[u8] = include_bytes!("../vectors/moderation-request.json");
+pub const PROJECT_UPLOAD: &[u8] = include_bytes!("../vectors/project-upload.json");
+pub const REVISIONS: &[u8] = include_bytes!("../vectors/revisions.json");
+pub const PROJECTS: &[u8] = include_bytes!("../vectors/projects.json");
+pub const SHARE: &[u8] = include_bytes!("../vectors/share.json");
+pub const NOTICE: &[u8] = include_bytes!("../vectors/notice.json");
+pub const DATA_REPORT: &[u8] = include_bytes!("../vectors/data-report.json");
+pub const RECEIPT: &[u8] = include_bytes!("../vectors/receipt.json");
+pub const EXPORT: &[u8] = include_bytes!("../vectors/export.json");
+/// 410: the tombstone of removed content.
+pub const REMOVED: &[u8] = include_bytes!("../vectors/removed.json");
+/// 403: the private allowance is used up.
+pub const PRIVATE_ALLOWANCE: &[u8] = include_bytes!("../vectors/private-allowance.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -30,6 +52,12 @@ pub struct Cases {
     pub routes: Vec<(String, String)>,
     /// Request lines that are none.
     pub refused: Vec<(String, String)>,
+    /// The digest of [`MANIFEST`]: SHA-256 of its publisher-signed core.
+    pub manifest: ContentHash,
+    /// The key [`MANIFEST`]'s publisher signed with.
+    pub publisher_key: Ed25519Key,
+    /// The key the registry countersigned [`MANIFEST`] with.
+    pub registry_key: Ed25519Key,
 }
 
 pub fn cases() -> serde_json::Result<Cases> {

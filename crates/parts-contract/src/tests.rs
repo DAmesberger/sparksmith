@@ -255,3 +255,199 @@ fn base64_round_trips_and_rejects_noise() {
     assert_eq!(base64_decode("Zm9"), None);
     assert_eq!(base64_decode("Zm9="), None, "stray bits under padding");
 }
+
+/// A JSON document reads as `T` and writes back byte for byte.
+fn round_trips<T: serde::de::DeserializeOwned + serde::Serialize>(bytes: &[u8]) -> Fallible {
+    let value: T = serde_json::from_slice(bytes)?;
+    assert_eq!(
+        serde_json::to_vec(&value)?,
+        bytes,
+        "{}",
+        String::from_utf8_lossy(bytes)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
+    use crate::legal::{AccountExport, DataReport, Notice, ReportReceipt};
+    use crate::project::{ProjectList, ProjectUpload, RevisionList, SharePage};
+    use crate::publish::{
+        ModerationRequest, PartList, PublisherRequest, ReviewRequest, Submission, VisibilityRequest,
+    };
+    round_trips::<Submission<Box<RawValue>, Box<RawValue>>>(vectors::SUBMISSION)?;
+    round_trips::<PublisherRequest>(vectors::PUBLISHER_REQUEST)?;
+    round_trips::<PartList>(vectors::PART_LIST)?;
+    round_trips::<VisibilityRequest>(vectors::VISIBILITY_REQUEST)?;
+    round_trips::<ReviewRequest>(vectors::REVIEW_REQUEST)?;
+    round_trips::<ModerationRequest>(vectors::MODERATION_REQUEST)?;
+    round_trips::<ProjectUpload>(vectors::PROJECT_UPLOAD)?;
+    round_trips::<RevisionList>(vectors::REVISIONS)?;
+    round_trips::<ProjectList>(vectors::PROJECTS)?;
+    round_trips::<SharePage>(vectors::SHARE)?;
+    round_trips::<Notice>(vectors::NOTICE)?;
+    round_trips::<DataReport>(vectors::DATA_REPORT)?;
+    round_trips::<ReportReceipt>(vectors::RECEIPT)?;
+    round_trips::<AccountExport>(vectors::EXPORT)?;
+    let upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
+    assert!(!upload.decode()?.file.is_empty());
+    let account = decode_account(vectors::ACCOUNT)?;
+    assert!(account.publisher.is_some() && account.limits.is_some());
+    // The tombstone and the allowance refusal are error bodies.
+    let removed = ErrorBody::read(vectors::REMOVED);
+    assert_eq!(removed.error.code, crate::status::codes::CONTENT_REMOVED);
+    assert_eq!(removed.bytes(), vectors::REMOVED);
+    let private = ErrorBody::read(vectors::PRIVATE_ALLOWANCE);
+    assert_eq!(private.error.code, crate::status::codes::QUOTA_PRIVATE);
+    // The submission's manifest is the countersigned one's core.
+    let submission: Submission<Value, Value> = serde_json::from_slice(vectors::SUBMISSION)?;
+    assert!(submission.manifest.get("review").is_none());
+    assert_eq!(
+        submission.manifest["signatures"]["publisher"],
+        serde_json::from_slice::<Value>(vectors::MANIFEST)?["signatures"]["publisher"]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_manifest_vector_is_canonical_and_its_signatures_verify() -> Fallible {
+    use crate::sign::{Ed25519Signature, verify};
+    // For a manifest (integers only) `serde_json`'s compact output of a
+    // `Value` is the canonical encoding, keys sorted: a server that links
+    // no core can check the signatures too.
+    let cases = vectors::cases()?;
+    let manifest: Value = serde_json::from_slice(vectors::MANIFEST)?;
+    assert_eq!(serde_json::to_vec(&manifest)?, vectors::MANIFEST);
+    let signature = |who: &str| -> Result<Ed25519Signature, Box<dyn std::error::Error>> {
+        let text = manifest["signatures"][who]["sig"]
+            .as_str()
+            .ok_or("no sig")?;
+        Ok(Ed25519Signature::parse(text).ok_or("not a signature")?)
+    };
+    let mut core = manifest.clone();
+    let mut unsigned = manifest.clone();
+    if let (Some(core), Some(signatures)) =
+        (core.as_object_mut(), unsigned["signatures"].as_object_mut())
+    {
+        for key in ["derived", "review", "signatures"] {
+            core.remove(key);
+        }
+        signatures.remove("registry");
+    }
+    let core = serde_json::to_vec(&core)?;
+    assert_eq!(
+        bytes_hash(&core),
+        cases.manifest,
+        "the digest is the core's"
+    );
+    assert!(verify(
+        &cases.publisher_key,
+        &core,
+        &signature("publisher")?
+    ));
+    let whole = serde_json::to_vec(&unsigned)?;
+    assert!(verify(&cases.registry_key, &whole, &signature("registry")?));
+    // Not the other way round, and not over other bytes.
+    assert!(!verify(
+        &cases.registry_key,
+        &core,
+        &signature("publisher")?
+    ));
+    assert!(!verify(
+        &cases.publisher_key,
+        &whole,
+        &signature("publisher")?
+    ));
+    Ok(())
+}
+
+#[test]
+fn publishing_words_are_strict() -> Fallible {
+    use crate::account::PlanLimits;
+    use crate::project::Bom;
+    use crate::publish::{EntryId, EntryVersion, PublisherSlug, Spdx, Text};
+    for good in ["ti", "maker", "a-b-1"] {
+        assert!(PublisherSlug::parse(good).is_some(), "{good}");
+    }
+    let long = "x".repeat(40);
+    for bad in ["t", "Maker", "a--b", "-a", "a-", "a_b", "é", long.as_str()] {
+        assert!(PublisherSlug::parse(bad).is_none(), "{bad}");
+    }
+    assert!(EntryId::parse("maker/1n4148").is_some());
+    assert!(EntryId::parse("maker/a/b").is_none());
+    assert_eq!(
+        EntryVersion::parse("10.0.3").map(|v| v.to_string()),
+        Some("10.0.3".into())
+    );
+    for bad in [
+        "1.0",
+        "1.0.0.0",
+        "01.0.0",
+        "1.+0.0",
+        "1..0",
+        "v1.0.0",
+        "4294967296.0.0",
+    ] {
+        assert!(EntryVersion::parse(bad).is_none(), "{bad}");
+    }
+    assert!(Spdx::parse("MIT OR Apache-2.0").is_some());
+    assert!(Spdx::parse("MIT; rm").is_none());
+    assert!(Spdx::parse(" ").is_none());
+    assert!(Text::<3>::new("abc").is_some() && Text::<3>::new("abcd").is_none());
+    assert!(serde_json::from_str::<Text<3>>("\"äöüß\"").is_err());
+    // A plan's private allowance is never read as "no limit" when missing.
+    let full = r#"{"private_parts":25,"private_projects":null,"link":false,"storage_bytes":1,"revision_bytes":1,"gate_per_day":20}"#;
+    let limits: PlanLimits = serde_json::from_str(full)?;
+    assert_eq!(
+        (limits.private_parts, limits.private_projects),
+        (Some(25), None)
+    );
+    let missing = full.replace("\"private_parts\":25,", "");
+    assert!(serde_json::from_str::<PlanLimits>(&missing).is_err());
+    // Closed word sets refuse words they do not hold.
+    assert!(serde_json::from_str::<crate::publish::Visibility>("\"unlisted\"").is_err());
+    let bom: Bom = serde_json::from_str(r#"{"format":2,"lines":[]}"#)?;
+    assert!(matches!(bom.check(), Err(Error::Invalid(_))));
+    Ok(())
+}
+
+#[test]
+fn a_project_upload_is_refused_over_its_bounds() -> Fallible {
+    use crate::project::ProjectUpload;
+    let mut upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
+    upload.previews.top = "not base64!".into();
+    assert!(matches!(upload.decode(), Err(Error::Invalid(_))));
+    upload.previews.top = "A".repeat(crate::limits::MAX_RENDER_BYTES.div_ceil(3) * 4 + 4);
+    assert!(matches!(upload.decode(), Err(Error::TooLarge(_))));
+    Ok(())
+}
+
+#[test]
+fn routes_say_who_may_ask_and_what_may_be_kept() -> Fallible {
+    use crate::account::Role;
+    use crate::route::{Auth, Caching, Method};
+    let cases = vectors::cases()?;
+    let open = [Route::Notice, Route::DeviceCode, Route::DeviceToken];
+    for (method, target) in &cases.routes {
+        let route = Route::parse(method, target).map_err(|e| format!("{target}: {e:?}"))?;
+        // Every write carries a sign-in but a legal notice and sign-in
+        // itself; nothing an account owns is kept by a shared cache.
+        if route.method() != Method::Get && !open.contains(&route) {
+            assert_eq!(route.auth(), Auth::Required, "{target}");
+        }
+        if route.auth() == Auth::Required {
+            assert!(
+                matches!(route.caching(), Caching::Never | Caching::ImmutablePrivate),
+                "{target}"
+            );
+        }
+        assert!(route.max_request() == 0 || route.method() != Method::Get);
+    }
+    let moderation = Route::parse("POST", "/v1/admin/parts/maker/ex-r0603/moderation");
+    assert_eq!(moderation.map(|r| r.role()), Ok(Some(Role::Admin)));
+    assert_eq!(
+        Route::parse("GET", "/v1/account/parts?limit=x"),
+        Err(Refused::Invalid("limit is not a number".into()))
+    );
+    Ok(())
+}

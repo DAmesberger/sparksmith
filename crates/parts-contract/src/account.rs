@@ -6,7 +6,10 @@
 //! `verification_uri_complete` (else `verification_uri`), then polls at
 //! `interval` seconds, [`SLOW_DOWN_SECONDS`] longer after each "slow down",
 //! until it is approved, declined or `expires_in` seconds have passed.
+//!
+//! The account also says its role, plan, publisher, plan limits and usage.
 use crate::limits::{MAX_ACCOUNT_BYTES, MAX_CLIENT_NAME, MAX_USER_CODE};
+use crate::publish::Publisher;
 use crate::status::{ErrorBody, codes};
 use crate::{Error, Result, decode, lenient};
 use serde::{Deserialize, Serialize};
@@ -119,6 +122,81 @@ pub struct Account {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub providers: Vec<String>,
+    /// What the account may do on the site; `user` from a server that does
+    /// not say.
+    #[serde(default)]
+    pub role: Role,
+    /// Its plan; `free` from a server that does not say.
+    #[serde(default)]
+    pub plan: Plan,
+    /// Its publisher, once it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<Box<Publisher>>,
+    /// What its plan allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Box<PlanLimits>>,
+    /// What it uses of that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Box<Usage>>,
+}
+
+/// What an account may do beyond its own content. Granted only on the
+/// server's command line, never on the web.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    User,
+    /// Reviews the queue.
+    Reviewer,
+    /// Reviews, moderates and owns the `sparksmith` publisher.
+    Admin,
+}
+
+/// An account's plan. What each allows is the server's data
+/// ([`PlanLimits`]), never code.
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Plan {
+    #[default]
+    Free,
+    Personal,
+    Team,
+}
+
+/// What one plan allows: a row of the server's plans file, and the
+/// account's `limits`. A server reads every number from that file.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlanLimits {
+    /// Private parts the account may hold (an entry counts once, whatever
+    /// its versions); `null` is no limit. Required, so a missing field never
+    /// reads as no limit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub private_parts: Option<u32>,
+    /// Private projects the account may hold; `null` is no limit.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub private_projects: Option<u32>,
+    /// Whether parts and projects may be shared by link (unlisted).
+    pub link: bool,
+    /// Bytes of part uploads and project revisions together.
+    pub storage_bytes: u64,
+    /// Bytes of one project revision, at most
+    /// [`crate::limits::MAX_PROJECT_BYTES`].
+    pub revision_bytes: u64,
+    /// Versions the account may submit to the gate per UTC day.
+    pub gate_per_day: u32,
+}
+
+/// What an account uses of its [`PlanLimits`].
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Usage {
+    pub private_parts: u32,
+    pub private_projects: u32,
+    pub storage_bytes: u64,
+    /// Versions submitted today (UTC).
+    pub gate_today: u32,
 }
 
 impl Account {
@@ -135,7 +213,7 @@ impl Account {
 /// One answer to `POST /v1/device/token`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DevicePoll {
-    Approved(DeviceTokenReply),
+    Approved(Box<DeviceTokenReply>),
     /// Not confirmed yet.
     Pending,
     /// Polled too fast.
@@ -150,7 +228,11 @@ impl DevicePoll {
     /// Read an answer. 429 is "slow down" whatever its body says.
     pub fn read(status: u16, bytes: &[u8]) -> Result<Self> {
         Ok(match status {
-            200..=299 => Self::Approved(decode(bytes, MAX_ACCOUNT_BYTES, "a sign-in reply")?),
+            200..=299 => Self::Approved(Box::new(decode(
+                bytes,
+                MAX_ACCOUNT_BYTES,
+                "a sign-in reply",
+            )?)),
             429 => Self::SlowDown,
             _ => match ErrorBody::read(bytes).error.code.as_str() {
                 codes::DEVICE_PENDING => Self::Pending,

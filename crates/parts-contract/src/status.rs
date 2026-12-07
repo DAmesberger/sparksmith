@@ -6,7 +6,11 @@
 //! | 400 | refused; on a poll, not approved yet ([`codes`]) | shows the message |
 //! | 401 on a public route | the server is closed to the public | says so; never asks for a sign-in |
 //! | 401 on a route with a bearer | no sign-in, or a token the server does not know | forgets the token, asks to sign in |
+//! | 403 | not allowed: the role, the plan, the allowance, the owner ([`codes`]) | shows the message |
 //! | 404 | no such thing | shows the message |
+//! | 409 | conflicts with what is stored ([`codes`]) | shows the message |
+//! | 410 | removed for legal reasons ([`codes::CONTENT_REMOVED`]) | shows the message; never retries |
+//! | 413 | larger than the plan allows | shows the message |
 //! | 429 | too many requests | says when to try again ([`retry_after`]); a poll slows down |
 //! | any other from 300 | refused | shows the message, else the status |
 //!
@@ -51,6 +55,53 @@ pub mod codes {
     pub const DEVICE_EXPIRED: &str = "device.expired";
     /// 400 on a poll: declined.
     pub const DEVICE_DENIED: &str = "device.denied";
+
+    // Publishing, projects and reports (contract 1.1). A refusal over a
+    // limit names the limit and what to delete in its message.
+
+    /// 400: a body that is not the JSON the route takes, or over a bound.
+    pub const REQUEST_INVALID: &str = "request.invalid";
+    /// 403: the route needs the reviewer or admin role.
+    pub const AUTH_ROLE: &str = "auth.role";
+    /// 403: an admin action, and the sign-in is older than the server
+    /// allows; sign in again.
+    pub const AUTH_STALE: &str = "auth.stale";
+    /// 403: the plan does not allow this visibility (`link` on Free).
+    pub const PLAN_VISIBILITY: &str = "plan.visibility";
+    /// 403: the plan's private allowance (parts or projects) is used up.
+    pub const QUOTA_PRIVATE: &str = "quota.private";
+    /// 403: the plan's storage is used up.
+    pub const QUOTA_STORAGE: &str = "quota.storage";
+    /// 413: a project revision larger than the plan allows.
+    pub const QUOTA_REVISION: &str = "quota.revision";
+    /// 429: the plan's submissions to the gate for today are used up;
+    /// `retry_after` runs to the next UTC midnight.
+    pub const QUOTA_GATE: &str = "quota.gate";
+    /// 403: publishing needs a publisher name first (`POST /v1/publisher`).
+    pub const PUBLISHER_REQUIRED: &str = "publisher.required";
+    /// 403: a reserved name, or one that impersonates a manufacturer, a
+    /// distributor or Sparksmith (the server's data).
+    pub const PUBLISHER_RESERVED: &str = "publisher.reserved";
+    /// 409: another account has that name, or had it.
+    pub const PUBLISHER_TAKEN: &str = "publisher.taken";
+    /// 409: the account already has another publisher name.
+    pub const PUBLISHER_FIXED: &str = "publisher.fixed";
+    /// 400: the manifest's publisher signature does not verify with a key
+    /// of the account's publisher.
+    pub const SIGNATURE_INVALID: &str = "signature.invalid";
+    /// 400: the manifest and the bundle disagree (root, records, assets).
+    pub const MANIFEST_MISMATCH: &str = "manifest.mismatch";
+    /// 403: the entry or project belongs to another publisher.
+    pub const NOT_OWNER: &str = "entry.not_owner";
+    /// 409: that version is published already; a fix is a new version.
+    pub const ENTRY_EXISTS: &str = "entry.exists";
+    /// 409: a public entry stays public and cannot be deleted; withdraw it.
+    pub const ENTRY_PUBLIC: &str = "entry.public";
+    /// 409: the upload's parent is not the project's latest revision: the
+    /// project changed on another machine. Nothing was overwritten.
+    pub const PROJECT_DIVERGED: &str = "project.diverged";
+    /// 410: removed for legal reasons; the bytes are gone for good.
+    pub const CONTENT_REMOVED: &str = "content.removed";
 }
 
 impl ErrorBody {

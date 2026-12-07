@@ -13,7 +13,11 @@
 //! | [`version`] | the contract's version and what may change within it |
 //! | [`route`] | every route: method, path, query, sign-in, limits, caching |
 //! | [`documents`] | index, shard, search reply, bundle reply |
-//! | [`account`] | device sign-in, account, token |
+//! | [`account`] | device sign-in, account, token, role, plan and its limits |
+//! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
+//! | [`project`] | project revisions, previews, BOM, share page |
+//! | [`legal`] | legal notices, wrong-data reports, the account export |
+//! | [`sign`] | Ed25519 keys and signature verification |
 //! | [`status`] | statuses, error bodies and their codes |
 //! | [`limits`] | every bound, as data |
 //! | [`ids`], [`hash`] | identities, content hashes, asset text |
@@ -23,8 +27,12 @@ pub mod account;
 pub mod documents;
 pub mod hash;
 pub mod ids;
+pub mod legal;
 pub mod limits;
+pub mod project;
+pub mod publish;
 pub mod route;
+pub mod sign;
 pub mod status;
 pub mod version;
 
@@ -77,6 +85,25 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8], limit: u64, what: &str) 
         return Err(Error::TooLarge(format!("{what} exceeds {limit} bytes")));
     }
     Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Decode a request body of `route` within its bound (a server's side).
+/// The document's own `check`, where it has one, is the caller's next step.
+pub fn decode_request<T: DeserializeOwned>(route: &route::Route, bytes: &[u8]) -> Result<T> {
+    decode(
+        bytes,
+        route.max_request(),
+        &format!("the body of {}", route.path()),
+    )
+}
+
+/// Decode a JSON reply of `route` within its bound (a client's side).
+pub fn decode_reply<T: DeserializeOwned>(route: &route::Route, bytes: &[u8]) -> Result<T> {
+    decode(
+        bytes,
+        route.max_reply(),
+        &format!("the reply of {}", route.path()),
+    )
 }
 
 /// A field a reader only passes on or ignores: any value of another type

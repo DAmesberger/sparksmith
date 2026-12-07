@@ -6,6 +6,7 @@
 //! [`run`] changes nothing on the server but what it is given to spend: the
 //! sign-in codes it asks for and [`Setup::spend`]. A check whose setup is
 //! missing is reported as skipped, never as passed.
+use crate::account::Role;
 use crate::account::{
     DeviceCodeRequest, DevicePoll, DeviceTokenRequest, Token, bearer, decode_account, decode_code,
 };
@@ -15,6 +16,8 @@ use crate::ids::{ContentHash, LibraryId, Revision, SourceLineageId, SourceRevisi
 use crate::limits::{
     MAX_ASSETS, MAX_BUNDLE_RECORDS, MAX_CATALOG_BYTES, MAX_LIBRARY_NAME, MAX_MEDIA_TYPE, MAX_QUERY,
 };
+use crate::project::{ProjectList, ProjectRef};
+use crate::publish::{EntryName, Page, PartList, PublisherSlug};
 use crate::route::{MEDIA_TYPE, Method, Route, SearchQuery};
 use crate::status::{ErrorBody, codes};
 use serde::Deserialize;
@@ -131,6 +134,12 @@ const CHECKS: &[(&str, Check)] = &[
     ("account without a sign-in", |r| r.account_without_sign_in()),
     ("sign-in code", |r| r.sign_in_code()),
     ("sign-in polls", |r| r.polls()),
+    ("publishing without a sign-in", |r| {
+        r.publishing_without_sign_in()
+    }),
+    ("my parts and projects", |r| r.mine()),
+    ("admin routes without the role", |r| r.without_role()),
+    ("unknown share", |r| r.unknown_share()),
     ("revoke", |r| r.revoke()),
 ];
 
@@ -576,6 +585,88 @@ impl Run<'_> {
             })?;
         }
         Ok(())
+    }
+
+    fn publishing_without_sign_in(&mut self) -> Checked {
+        let routes = [
+            Route::Publisher,
+            Route::Submit,
+            Route::MyParts(Page::default()),
+            Route::MyProjects(Page::default()),
+            Route::ReviewQueue(Page::default()),
+            Route::DataReport,
+            Route::Export,
+        ];
+        for route in routes {
+            let body = (route.method() == Method::Post).then(|| b"{}".to_vec());
+            let reply = self.ask(&route, None, body)?;
+            let place = route.target();
+            ensure(reply.status == 401, || {
+                format!("{place}: status {}, not 401", reply.status)
+            })?;
+            let error = ErrorBody::read(&reply.body).error;
+            ensure(error.code == codes::AUTH_REQUIRED, || {
+                format!(
+                    "{place}: code {:?}, not {:?}",
+                    error.code,
+                    codes::AUTH_REQUIRED
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn mine(&mut self) -> Checked {
+        let token = needed(self.setup.token, "token")?;
+        let page = Page {
+            limit: 5,
+            offset: 0,
+        };
+        let route = Route::MyParts(page);
+        let parts: PartList = crate::decode_reply(&route, &self.ok(&route, Some(token))?)?;
+        parts.check()?;
+        ensure(parts.rows.len() as u64 <= page.limit, || {
+            format!(
+                "{} part rows, and {} were asked for",
+                parts.rows.len(),
+                page.limit
+            )
+        })?;
+        let route = Route::MyProjects(page);
+        let projects: ProjectList = crate::decode_reply(&route, &self.ok(&route, Some(token))?)?;
+        projects.check()?;
+        ensure(projects.rows.len() as u64 <= page.limit, || {
+            format!(
+                "{} project rows, and {} were asked for",
+                projects.rows.len(),
+                page.limit
+            )
+        })
+    }
+
+    fn without_role(&mut self) -> Checked {
+        let token = needed(self.setup.token, "token")?;
+        let account = decode_account(&self.ok(&Route::Account, Some(token))?)?;
+        if account.role != Role::User {
+            return Err(Stop::Skip("the setup's token has a role".into()));
+        }
+        self.refused(
+            &Route::ReviewQueue(Page::default()),
+            Some(token),
+            403,
+            codes::AUTH_ROLE,
+        )
+    }
+
+    fn unknown_share(&mut self) -> Checked {
+        let (Some(publisher), Some(project)) = (
+            PublisherSlug::parse("no-such-publisher"),
+            EntryName::parse("no-such-project"),
+        ) else {
+            return Err(Stop::Fail("a slug the contract refuses".into()));
+        };
+        let route = Route::Share(ProjectRef { publisher, project });
+        self.refused(&route, None, 404, codes::NOT_FOUND)
     }
 
     fn revoke(&mut self) -> Checked {
