@@ -17,12 +17,12 @@
 use crate::document_version::DocumentVersion;
 use crate::library_sources::{BundlePurpose, FolderPick, ReadBundle};
 use sparksmith_assist::registry::account::{self, DeviceCode, Known};
-use sparksmith_assist::registry::publish::MyParts;
 use sparksmith_assist::registry::{
     AccountEvent, DEBOUNCE, RegistryClient, RegistryEvent, RegistryWorker,
 };
 use sparksmith_assist::settings::Network;
-use sparksmith_automation::session::online::{EntryId, OnlineReport, Visibility};
+use sparksmith_automation::session::online::MyParts;
+use sparksmith_automation::session::online::OnlineReport;
 use sparksmith_core::library::bundle::SourceRevision;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -145,23 +145,24 @@ pub enum PartAction {
 }
 
 impl PartAction {
-    pub fn id(&self) -> &str {
+    /// What the person confirms, in plain words: the words an agent's call
+    /// asks in.
+    pub fn question(&self, registry: &str) -> String {
+        use sparksmith_automation::session::online_parts::{make_public_words, withdraw_words};
         match self {
-            Self::MakePublic(id) | Self::Withdraw(id) => id,
+            Self::MakePublic(id) => make_public_words(id, registry),
+            Self::Withdraw(id) => withdraw_words(id, registry),
         }
     }
 
-    /// What the person confirms, in plain words.
-    pub fn question(&self) -> String {
+    /// The session call that makes the change.
+    pub fn call(&self) -> (&'static str, serde_json::Value) {
         match self {
-            Self::MakePublic(id) => format!(
-                "Make {id} public? Anyone can then find and download it under its licence, \
-                 and it cannot be made private again, only withdrawn."
+            Self::MakePublic(id) => (
+                "library.set_part_visibility",
+                serde_json::json!({"id": id, "visibility": "public"}),
             ),
-            Self::Withdraw(id) => format!(
-                "Withdraw {id}? It leaves search and takes no new downloads; projects that \
-                 already use it keep their copy. A public part cannot be deleted."
-            ),
+            Self::Withdraw(id) => ("library.withdraw_part", serde_json::json!({"id": id})),
         }
     }
 }
@@ -345,17 +346,10 @@ impl OnlineLibrary {
         self.worker.my_parts();
     }
 
-    /// Do a change the person confirmed, then read "My parts" again.
-    pub fn part_action(&mut self, action: &PartAction) {
-        let Some(id) = EntryId::parse(action.id()) else {
-            self.my_parts = MyPartsView::Failed(format!("{} is no entry id", action.id()));
-            return;
-        };
+    /// A change the person confirmed is under way (the window runs it
+    /// through the session); the list is read again when it ends.
+    pub fn part_started(&mut self) {
         self.my_parts = MyPartsView::Reading;
-        match action {
-            PartAction::MakePublic(_) => self.worker.set_visibility(id, Visibility::Public),
-            PartAction::Withdraw(_) => self.worker.withdraw(id),
-        }
     }
 
     fn account_event(&mut self, event: AccountEvent) {

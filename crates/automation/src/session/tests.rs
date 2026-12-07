@@ -338,8 +338,10 @@ fn catalog_matches_the_request_type() -> TestResult {
     // then library.compare_lands and library.value_on_page.
     // then library.compare_pins; then library.explain_rules and library.rule_sweep;
     // then assist.review_report; then assist.pinout_rows; then
-    // library.source.personal; then library.publish_to_registry.
-    assert_eq!(catalog.len(), 84);
+    // library.source.personal; then library.publish_to_registry; then
+    // library.my_parts, library.set_part_visibility and
+    // library.withdraw_part.
+    assert_eq!(catalog.len(), 87);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
@@ -1036,6 +1038,8 @@ fn every_document_changing_request_requires_an_expected_revision() {
         "library.source.enable",
         "library.favourite",
         "library.sign_out",
+        "library.set_part_visibility",
+        "library.withdraw_part",
         "firmware.export",
         "library.inspect_model_file",
         "schematic.export_pdf",

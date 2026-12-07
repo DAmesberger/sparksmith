@@ -15,6 +15,7 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
 | `project` | project revision uploads with their previews, the owner's revision history and project list, the typed BOM, the share page and its files |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
+| `library` | the library id of every part a registry publishes, from its host |
 | `sign` | Ed25519 keys and signatures, and their verification |
 | `status` | what each status means, the error body and its codes, `Retry-After` |
 | `limits` | every bound, as data |
@@ -96,6 +97,10 @@ The publisher signs the core (the manifest without `derived`, `review` and `sign
 Within a major a new minor may add an optional field, query parameter, route, error code or review word, and raise a bound a reader accepts. A reader ignores what it does not know; an unknown code is read by its status, an unknown review word as not reviewed. Removing or renaming anything, another type or meaning, a newly required field, another hash, a smaller bound or a new value of a closed word set (role, visibility, trust, moderation, gate state, decision) need a new major, served beside the old one. A client refuses another `format`, naming it. Records inside a bundle and the entry manifest are read strictly in both directions, since a dropped field would change a content hash or break a signature.
 
 A shard entry's `glb` is sent by the server; its meaning is not stated, and the client does not read it.
+
+## Library ids
+
+Every part published to one registry, public, link or private, is in one library: `library::registry_library(base_url)`, the first 16 bytes of the SHA-256 of `sparksmith registry library`, a line feed and the registry's host (`library::registry_host`: the base URL's authority, lower-case, without user information, the scheme's default port, a path or a trailing slash; `parts.sparksmith.io`). A submission's bundle carries it, and a server refuses another (400 `request.invalid`). The shard of the registry's published parts and every account's private shard (`GET /v1/account/shard`) list their versions under it, so a part keeps its library, and every copy placed from it its origin, when its visibility changes; a client checks a bundle against the shard that lists it. Folder libraries a registry also serves keep their own ids.
 
 ## Hashes
 

@@ -119,8 +119,9 @@ pub(crate) struct LibrariesPage {
     pub account_note: Option<(String, bool)>,
     /// What the person asked of the sign-in this frame.
     pub account_action: Option<AccountAction>,
-    /// "My parts" while signed in; `None` otherwise.
-    pub my_parts: Option<crate::online_library::MyPartsView>,
+    /// The registry's name and "My parts" while signed in; `None`
+    /// otherwise.
+    pub my_parts: Option<(String, crate::online_library::MyPartsView)>,
     /// A change to one of the person's parts waiting for their Confirm.
     pub confirm: Option<crate::online_library::PartAction>,
 }
@@ -734,7 +735,7 @@ impl super::App {
             .sources
             .online()
             .filter(|o| matches!(o.account(), crate::online_library::AccountView::SignedIn(_)))
-            .map(|o| o.my_parts().clone());
+            .map(|o| (o.name(), o.my_parts().clone()));
         if page.my_parts.is_none() {
             page.confirm = None;
         }
@@ -825,7 +826,9 @@ impl super::App {
             Some(AccountAction::CancelPart) => libraries.confirm = None,
             Some(AccountAction::Part(part)) => {
                 libraries.confirm = None;
-                self.sources.account_action(&AccountAction::Part(part));
+                self.sources
+                    .account_action(&AccountAction::Part(part.clone()));
+                self.run_part_call(part.call());
             }
             Some(AccountAction::OpenBrowser(url)) => {
                 if !crate::online_library::open_in_browser(&url) {
@@ -1018,9 +1021,9 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         page.account_action =
             account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
     }
-    if let Some(parts) = &page.my_parts {
-        page.account_action =
-            my_parts_rows(ui, parts, page.confirm.as_ref()).or(page.account_action.take());
+    if let Some((registry, parts)) = &page.my_parts {
+        page.account_action = my_parts_rows(ui, registry, parts, page.confirm.as_ref())
+            .or(page.account_action.take());
     }
     if let Some((note, problem)) = &page.account_note {
         kit::status(
@@ -1047,6 +1050,7 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
 /// confirmed in words first. What was pressed.
 fn my_parts_rows(
     ui: &mut egui::Ui,
+    registry: &str,
     view: &crate::online_library::MyPartsView,
     confirm: Option<&crate::online_library::PartAction>,
 ) -> Option<AccountAction> {
@@ -1071,10 +1075,17 @@ fn my_parts_rows(
         }
         V::Read(parts) => parts,
     };
-    if parts.rows.is_empty() {
+    if let Some(offline) = &parts.offline {
+        kit::status(
+            ui,
+            &format!("{} Your parts as last read.", offline.reason),
+            kit::Tone::Warning,
+        );
+    }
+    if parts.parts.is_empty() {
         kit::status(ui, "You have not published any parts yet.", kit::Tone::Dim);
     }
-    for part in &parts.rows {
+    for part in &parts.parts {
         let visibility = match part.visibility {
             Visibility::Public => "public",
             Visibility::Private => "private",
@@ -1093,7 +1104,9 @@ fn my_parts_rows(
         let offer = match (part.moderation, part.gate, part.visibility) {
             (None, Gate::Refused, _) | (Some(_), ..) => None,
             (None, _, Visibility::Public) => Some(PartAction::Withdraw(part.id.clone())),
-            (None, _, _) => Some(PartAction::MakePublic(part.id.clone())),
+            (None, _, Visibility::Private) => Some(PartAction::MakePublic(part.id.clone())),
+            // Unlisted parts come with the Personal plan.
+            (None, _, Visibility::Link) => None,
         };
         let label = offer.as_ref().map(|o| match o {
             PartAction::MakePublic(_) => "Make public",
@@ -1116,7 +1129,7 @@ fn my_parts_rows(
             );
         }
         if let Some(asked) = confirm.filter(|c| offer.as_ref() == Some(*c)) {
-            kit::status(ui, &asked.question(), kit::Tone::Warning);
+            kit::status(ui, &asked.question(registry), kit::Tone::Warning);
             kit::actions(ui, |ui| {
                 let yes = match asked {
                     PartAction::MakePublic(_) => "Yes, make it public",
@@ -1236,7 +1249,7 @@ mod tests {
                 events,
                 ..Default::default()
             },
-            |ui| action = my_parts_rows(ui, view, confirm),
+            |ui| action = my_parts_rows(ui, "parts.test", view, confirm),
         );
         let nodes = out
             .platform_output
@@ -1304,9 +1317,8 @@ mod tests {
     #[test]
     fn my_parts_lists_each_part_and_confirms_a_change() -> Result<(), Box<dyn std::error::Error>> {
         use crate::online_library::{MyPartsView, PartAction};
-        use sparksmith_assist::registry::publish::MyParts;
         use sparksmith_automation::session::online::{
-            Gate, GateWords, OnlinePart, Trust, Visibility,
+            Gate, GateWords, MyParts, OnlinePart, Trust, Visibility,
         };
         let row = |id: &str, visibility, gate, trust| OnlinePart {
             id: id.into(),
@@ -1324,9 +1336,12 @@ mod tests {
             message: "Pad 3 lands no pin.".into(),
         });
         let view = MyPartsView::Read(MyParts {
-            total: 3,
-            rows: vec![
+            total: 4,
+            offline: None,
+            parts: vec![
                 row("maker/ex-private", Visibility::Private, Gate::Passed, None),
+                // Unlisted parts come with the Personal plan: no action yet.
+                row("maker/ex-link", Visibility::Link, Gate::Passed, None),
                 row(
                     "maker/ex-public",
                     Visibility::Public,

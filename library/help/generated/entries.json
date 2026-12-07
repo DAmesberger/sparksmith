@@ -2653,6 +2653,20 @@
     }
   },
   {
+    "id": "entry/library.my_parts",
+    "title": "Your parts in the online library",
+    "summary": "List your own parts in the online library: visibility, where each stands in the gate, its findings and trust.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.new_draft",
     "title": "New draft",
     "summary": "Reserve a new lineage of any kind and draft it.",
@@ -3017,6 +3031,20 @@
     }
   },
   {
+    "id": "entry/library.set_part_visibility",
+    "title": "Make your part public",
+    "summary": "Make one of your private parts public in the online library; the person confirms.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "9a94c67dfa4c5b60",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.set_symbol_conventions",
     "title": "Set symbol conventions",
     "summary": "Replace the project's symbol drawing conventions, such as the resistor style new generated symbols use.",
@@ -3181,6 +3209,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "89ffe1277003338b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/library.withdraw_part",
+    "title": "Withdraw your part",
+    "summary": "Withdraw one of your parts from the online library; the person confirms.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "bc9b30557f5e40af",
       "examples": []
     }
   },

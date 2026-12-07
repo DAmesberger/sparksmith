@@ -20,7 +20,9 @@ use super::account::{SIGN_IN_NEEDED, retry_in};
 use super::{Failed, RegistryClient, Reply, Request};
 use crate::model::Secret;
 use ed25519_dalek::{Signer, SigningKey};
-use sparksmith_automation::session::online::{OnlinePart, Publication, Publishing};
+use sparksmith_automation::session::online::{
+    MyParts, Offline, OnlinePart, Publication, Publishing,
+};
 use sparksmith_core::ids::LibraryId;
 use sparksmith_core::library::bundle::SourceRevision;
 use sparksmith_core::library::registry::Signed;
@@ -50,12 +52,16 @@ pub const PUBLISHER_NEEDED: &str = "Your account has no publisher name yet. Choo
 /// The snapshot name of the mirrored private index.
 const PRIVATE_SNAPSHOT: &str = "private";
 
-/// The account's own parts: a page of rows, in the app's words.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MyParts {
-    /// Rows before the page's limit.
-    pub total: usize,
-    pub rows: Vec<OnlinePart>,
+/// The last list of the account's parts this computer read, beside the
+/// mirror: what `library.my_parts` says while the registry cannot be asked.
+/// Signing out removes it.
+const MY_PARTS_FILE: &str = "my-parts.json";
+
+/// [`MY_PARTS_FILE`]: the list and when it was read.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeptParts {
+    read_at: u64,
+    parts: MyParts,
 }
 
 impl RegistryClient {
@@ -126,7 +132,19 @@ impl RegistryClient {
     /// A signed-in request of a publishing route: `body` POSTed, or a GET
     /// without one. A token the registry refuses is forgotten.
     fn signed(&self, route: &Route, body: Option<&serde_json::Value>) -> Result<Reply, String> {
-        let token = self.token().ok_or(SIGN_IN_NEEDED)?;
+        self.ask_signed(route, body)?
+    }
+
+    /// [`Self::signed`], telling apart a registry that could not be reached
+    /// (the outer `Err`) from its answer, a refusal included.
+    fn ask_signed(
+        &self,
+        route: &Route,
+        body: Option<&serde_json::Value>,
+    ) -> Result<Result<Reply, String>, String> {
+        let Some(token) = self.token() else {
+            return Ok(Err(SIGN_IN_NEEDED.into()));
+        };
         let request = match route.method() {
             sparksmith_parts_contract::route::Method::Get => Request::Read(Some(&token)),
             _ => Request::Write(&token, body),
@@ -137,12 +155,12 @@ impl RegistryClient {
             .map_err(|e: Failed| String::from(e))?;
         if reply.status == 401 {
             self.token_refused();
-            return Err(SIGN_IN_NEEDED.into());
+            return Ok(Err(SIGN_IN_NEEDED.into()));
         }
         if reply.status >= 300 {
-            return Err(self.publish_refusal(&reply));
+            return Ok(Err(self.publish_refusal(&reply)));
         }
-        Ok(reply)
+        Ok(Ok(reply))
     }
 
     /// The account, as the registry says it now.
@@ -249,27 +267,65 @@ impl RegistryClient {
         Ok(row.into())
     }
 
-    /// One page of the account's parts (`GET /v1/account/parts`), newest
-    /// first.
-    pub fn my_parts_page(&self, page: Page) -> Result<PartList, String> {
-        let route = Route::MyParts(page);
-        let reply = self.signed(&route, None)?;
+    /// The account's parts, newest first (`GET /v1/account/parts`, its
+    /// first page), in the app's words: "My parts". Kept beside the
+    /// mirror; while the registry cannot be reached, the list last kept,
+    /// saying so.
+    pub fn my_parts(&self) -> Result<MyParts, String> {
+        let route = Route::MyParts(Page {
+            limit: MAX_LIST_ROWS as u64,
+            offset: 0,
+        });
+        let reply = match self.ask_signed(&route, None) {
+            Ok(answered) => answered?,
+            Err(unreached) => return self.kept_parts(unreached),
+        };
         let list: PartList = sparksmith_parts_contract::decode_reply(&route, &reply.bytes)
             .map_err(|_| "the registry's list of your parts is unreadable")?;
         list.check().map_err(|e| e.to_string())?;
-        Ok(list)
+        let parts = MyParts {
+            total: list.total,
+            parts: list.rows.into_iter().map(OnlinePart::from).collect(),
+            offline: None,
+        };
+        // Best effort: the list is answered either way.
+        if let (Some(m), Ok(bytes)) = (
+            &self.mirror,
+            serde_json::to_vec(&KeptParts {
+                read_at: mirror::now(),
+                parts: parts.clone(),
+            }),
+        ) {
+            let _ = std::fs::create_dir_all(m.root())
+                .map_err(sparksmith_io::Error::from)
+                .and_then(|()| {
+                    sparksmith_io::persistence::atomic_write(&m.root().join(MY_PARTS_FILE), &bytes)
+                });
+        }
+        Ok(parts)
     }
 
-    /// The account's parts, in the app's words: "My parts".
-    pub fn my_parts(&self) -> Result<MyParts, String> {
-        let list = self.my_parts_page(Page {
-            limit: MAX_LIST_ROWS as u64,
-            offset: 0,
-        })?;
-        Ok(MyParts {
-            total: list.total,
-            rows: list.rows.into_iter().map(OnlinePart::from).collect(),
-        })
+    /// The list last kept, saying why it is not today's; `why` when none.
+    fn kept_parts(&self, why: String) -> Result<MyParts, String> {
+        let Some(m) = &self.mirror else {
+            return Err(why);
+        };
+        let path = m.root().join(MY_PARTS_FILE);
+        let small = std::fs::metadata(&path)
+            .is_ok_and(|meta| meta.len() <= sparksmith_parts_contract::limits::MAX_LIST_BYTES);
+        let kept = small
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<KeptParts>(&bytes).ok());
+        let Some(kept) = kept else {
+            return Err(why);
+        };
+        let mut parts = kept.parts;
+        parts.offline = Some(Offline {
+            read_at: kept.read_at,
+            reason: why,
+        });
+        Ok(parts)
     }
 
     /// Make the account's entry `id` public, private or unlisted
@@ -414,6 +470,10 @@ impl RegistryClient {
         }
         if let Some(m) = &self.mirror {
             m.private().remove().map_err(|e| e.to_string())?;
+            match std::fs::remove_file(m.root().join(MY_PARTS_FILE)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+                _ => {}
+            }
         }
         Ok(())
     }

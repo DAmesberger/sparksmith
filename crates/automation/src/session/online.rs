@@ -161,6 +161,28 @@ pub struct OnlinePart {
     pub moderation: Option<Moderation>,
 }
 
+/// The account's own parts, as `library.my_parts` reports them.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct MyParts {
+    /// Versions the registry holds for the account; `parts` may list fewer.
+    pub total: usize,
+    /// Newest first.
+    pub parts: Vec<OnlinePart>,
+    /// Set when the registry could not be asked: `parts` is the list as
+    /// this computer last read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline: Option<Offline>,
+}
+
+/// Why a list is the last one read, and from when.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct Offline {
+    /// When the list was read, in seconds since the Unix epoch.
+    pub read_at: u64,
+    /// Why the registry could not be asked now.
+    pub reason: String,
+}
+
 impl From<PartRow> for OnlinePart {
     fn from(row: PartRow) -> Self {
         Self {
@@ -224,6 +246,22 @@ pub trait OnlineSource: Send + Sync {
     /// upload it. A refusal is the registry's message.
     fn publish(&self, publication: Publication) -> Result<OnlinePart, String> {
         let _ = publication;
+        Err(no_uploads(&self.name()))
+    }
+    /// The account's own parts, newest first; the last list read when the
+    /// registry cannot be asked. Needs a sign-in.
+    fn my_parts(&self) -> Result<MyParts, String> {
+        Err(no_uploads(&self.name()))
+    }
+    /// Change the visibility of the account's entry `id`. A refusal is the
+    /// registry's message.
+    fn set_visibility(&self, id: &EntryId, visibility: Visibility) -> Result<(), String> {
+        let _ = (id, visibility);
+        Err(no_uploads(&self.name()))
+    }
+    /// Withdraw the account's entry `id`: out of search, no new downloads.
+    fn withdraw(&self, id: &EntryId) -> Result<(), String> {
+        let _ = id;
         Err(no_uploads(&self.name()))
     }
 }

@@ -28,6 +28,7 @@ pub mod documents;
 pub mod hash;
 pub mod ids;
 pub mod legal;
+pub mod library;
 pub mod limits;
 pub mod project;
 pub mod publish;

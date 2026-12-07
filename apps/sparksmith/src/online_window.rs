@@ -6,8 +6,8 @@
 //! ends the request. On any other thread a request waits where it is asked.
 use sparksmith_automation::cancel::Cancel;
 use sparksmith_automation::session::online::{
-    OnlineAccount, OnlinePart, OnlineReport, OnlineSource, Publication, PublisherSlug, Publishing,
-    SignOut,
+    EntryId, MyParts, OnlineAccount, OnlinePart, OnlineReport, OnlineSource, Publication,
+    PublisherSlug, Publishing, SignOut, Visibility,
 };
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
 use sparksmith_core::library::bundle::Bundle;
@@ -25,6 +25,9 @@ enum Request {
     Publishing(Option<PublisherSlug>),
     /// Boxed: a publication carries a whole bundle.
     Publish(Box<Publication>),
+    MyParts,
+    SetVisibility(EntryId, Visibility),
+    Withdraw(EntryId),
 }
 
 #[derive(Clone)]
@@ -34,6 +37,8 @@ enum Answer {
     SignOut(Result<SignOut, String>),
     Publishing(Result<Publishing, String>),
     Publish(Result<OnlinePart, String>),
+    MyParts(Result<MyParts, String>),
+    Changed(Result<(), String>),
 }
 
 impl Answer {
@@ -44,6 +49,8 @@ impl Answer {
             Request::SignOut => Self::SignOut(Err(why.to_owned())),
             Request::Publishing(_) => Self::Publishing(Err(why.to_owned())),
             Request::Publish(_) => Self::Publish(Err(why.to_owned())),
+            Request::MyParts => Self::MyParts(Err(why.to_owned())),
+            Request::SetVisibility(..) | Request::Withdraw(_) => Self::Changed(Err(why.to_owned())),
         }
     }
 }
@@ -220,6 +227,36 @@ impl OnlineSource for WindowSource {
         let ask = move |s: &dyn OnlineSource| Answer::Publish(s.publish(publication));
         match self.calls.answer(request, &self.source, ask)? {
             Answer::Publish(answer) => answer,
+            _ => Err(RUNNING.into()),
+        }
+    }
+
+    fn my_parts(&self) -> Result<MyParts, String> {
+        let ask = |s: &dyn OnlineSource| Answer::MyParts(s.my_parts());
+        match self.calls.answer(Request::MyParts, &self.source, ask)? {
+            Answer::MyParts(answer) => answer,
+            _ => Err(RUNNING.into()),
+        }
+    }
+
+    fn set_visibility(&self, id: &EntryId, visibility: Visibility) -> Result<(), String> {
+        let request = Request::SetVisibility(id.clone(), visibility);
+        let asked = id.clone();
+        let ask = move |s: &dyn OnlineSource| Answer::Changed(s.set_visibility(&asked, visibility));
+        match self.calls.answer(request, &self.source, ask)? {
+            Answer::Changed(answer) => answer,
+            _ => Err(RUNNING.into()),
+        }
+    }
+
+    fn withdraw(&self, id: &EntryId) -> Result<(), String> {
+        let asked = id.clone();
+        let ask = move |s: &dyn OnlineSource| Answer::Changed(s.withdraw(&asked));
+        match self
+            .calls
+            .answer(Request::Withdraw(id.clone()), &self.source, ask)?
+        {
+            Answer::Changed(answer) => answer,
             _ => Err(RUNNING.into()),
         }
     }
