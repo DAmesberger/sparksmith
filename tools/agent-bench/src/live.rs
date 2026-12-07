@@ -50,7 +50,12 @@ impl Operator {
             return Err("set the bench request, output, total token and time allowances".into());
         }
         let mut profile = ModelProfile::anthropic(&self.pricing.model);
-        profile.effort = Some(self.effort.clone());
+        let level = match self.effort.as_str() {
+            "none" | "minimal" => sparksmith_assist::model::reasoning::Reasoning::Off,
+            word => sparksmith_assist::model::reasoning::Reasoning::parse(word)
+                .ok_or("effort must be one of off, none, minimal, low, medium, high")?,
+        };
+        profile.reasoning = sparksmith_assist::model::reasoning::ReasoningSetting::anthropic(level);
         profile.output.per_request = self.max_output_per_request;
         profile.output.after_cut = self.max_output_per_request;
         profile.capabilities.server_fallback = false;
@@ -305,6 +310,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 3,
             timeout: None,
+            reasoning: None,
         };
         assert!(paid.send(&request).is_err());
         observe.join().map_err(|_| "loopback peer failed")??;
