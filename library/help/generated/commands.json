@@ -1642,7 +1642,7 @@
   {
     "id": "command/pcb.fill",
     "title": "Fill",
-    "summary": "Draw a copper fill outline; switch to Layout to draw",
+    "summary": "Draw a copper fill outline",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -1719,7 +1719,7 @@
   {
     "id": "command/pcb.keepout",
     "title": "Keepout",
-    "summary": "Draw an area copper may not enter; switch to Layout to draw",
+    "summary": "Draw an area copper may not enter",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -3440,7 +3440,7 @@
   {
     "id": "command/pcb.place",
     "title": "Place component",
-    "summary": "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place",
+    "summary": "Place a part without pins (fiducial, mounting hole, logo) on the board",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -3539,7 +3539,7 @@
   {
     "id": "command/pcb.route",
     "title": "Route",
-    "summary": "Route copper from a pad; switch to Layout to route",
+    "summary": "Route copper from a pad",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -3612,7 +3612,7 @@
   {
     "id": "command/pcb.text",
     "title": "Text",
-    "summary": "Write text on the top or bottom silkscreen; switch to Layout to place",
+    "summary": "Write text on the top or bottom silkscreen",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -3653,7 +3653,7 @@
   {
     "id": "command/pcb.tune",
     "title": "Tune length",
-    "summary": "Meander a track to its length target; switch to Layout to tune",
+    "summary": "Meander a track to its length target; route a track first",
     "since": "0.1.0",
     "facts": {
       "kind": "command",
@@ -3716,7 +3716,7 @@
   {
     "id": "command/pcb.via",
     "title": "Via",
-    "summary": "Place a through via on a net; switch to Layout to place",
+    "summary": "Place a through via on a net",
     "since": "0.1.0",
     "facts": {
       "kind": "command",

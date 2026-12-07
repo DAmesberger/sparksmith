@@ -127,7 +127,11 @@ pub fn line(ui: &mut Ui, line: &str) -> Response {
 pub fn footer(ui: &mut Ui, buttons: &[FooterButton<'_>]) -> Option<usize> {
     let mut clicked = None;
     // Right-aligned, wrapping to another row where the column is narrow.
+    // Extend wrap_mode keeps each button label on one line so a tight row
+    // wraps the whole button onto the next row instead of squashing "Deny"
+    // into one character per line.
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true), |ui| {
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
         for (index, b) in buttons.iter().enumerate().rev() {
             let style = match (b.primary, b.enabled) {
                 (_, false) => Button::Enabled(false),
@@ -668,6 +672,27 @@ pub fn compact_row<R>(ui: &mut Ui, title: &str, error: Option<&str>, control: im
     inner
 }
 
+/// One question on a question card: its title full-width on its own line, the control at full
+/// width below it, and any error underneath. Keeps the `LABEL` tag for assistive technology and
+/// scenario drivers.
+pub fn question_row<R>(ui: &mut Ui, title: &str, error: Option<&str>, control: impl FnOnce(&mut Ui) -> R) -> R {
+    let t = Tokens::get();
+    ui.add_space(t.space_4);
+    ui.add(egui::Label::new(RichText::new(title).font(type_face::semibold(t.font_label)).color(t.form_ink)).wrap());
+    ui.add_space(t.space_2);
+    let info = egui::UiStackInfo::default().with_tag_value(LABEL, title.to_owned());
+    let inner = ui
+        .scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+            ui.set_width(dimension(ui.available_width()));
+            control(ui)
+        })
+        .inner;
+    if let Some(error) = error {
+        text(ui, error, Text::Error(error));
+    }
+    inner
+}
+
 /// An option of a question on the chat's question card (§3.4): its title, a short plain
 /// explanation, and whether the model recommends it.
 #[derive(Clone, Copy, Debug)]
@@ -690,9 +715,37 @@ fn option_rows(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], m
     let mut clicked = None;
     let title_font = type_face::medium(t.font_label);
     let about_font = egui::FontId::proportional(t.font_small);
+    let full_width = dimension(ui.available_width());
+    let mark_width = t.font_label * 1.4;
+    let words_width = (full_width - 2.0 * t.space_4 - mark_width).max(1.0);
+    let pad_y = t.space_4;
     for (index, option) in options.iter().enumerate() {
         let on = chosen.iter().any(|c| c == option.value);
-        let (rect, response) = ui.allocate_exact_size(vec2(dimension(ui.available_width()), row_height()), egui::Sense::click());
+        let title_galley = ui.painter().layout(option.title.to_owned(), title_font.clone(), t.form_ink, words_width);
+        let mut rest_parts = Vec::new();
+        if option.recommended {
+            rest_parts.push("recommended");
+        }
+        if !option.about.is_empty() {
+            rest_parts.push(option.about);
+        }
+        let rest = rest_parts.join(" · ");
+        // Keep compact one-line rows when there is no explanation and title + tag fit together.
+        let single_line = if option.about.is_empty() && title_galley.rows.len() <= 1 {
+            let tag_width =
+                if rest.is_empty() { 0.0 } else { t.space_6 + ui.painter().layout_no_wrap(rest.clone(), about_font.clone(), t.form_dim).size().x };
+            title_galley.size().x + tag_width <= words_width
+        } else {
+            false
+        };
+        let rest_galley = (!single_line && !rest.is_empty()).then(|| ui.painter().layout(rest.clone(), about_font.clone(), t.form_dim, words_width));
+        let height = if single_line {
+            row_height()
+        } else {
+            let text_h = title_galley.size().y + rest_galley.as_ref().map_or(0.0, |g| t.space_2 + g.size().y);
+            (text_h + 2.0 * pad_y).max(row_height())
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(full_width, height), egui::Sense::click());
         let lit = highlighted == Some(index) || response.hovered();
         if lit {
             ui.painter().rect_filled(rect, t.radius_sm, t.selected_bg);
@@ -705,36 +758,42 @@ fn option_rows(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], m
             (true, false) => "☐",
         };
         let inner = rect.shrink2(vec2(t.space_4, 0.0));
-        let mark_width = t.font_label * 1.4;
         let mark_ink = if on { t.form_primary } else { t.form_dim };
-        crate::kit::text::paint_text(
-            ui,
-            egui::Rect::from_min_size(inner.min, vec2(mark_width, inner.height())),
-            mark,
-            about_font.clone(),
-            mark_ink,
-            false,
-        );
-        let words = egui::Rect::from_min_max(egui::pos2(inner.left() + mark_width, inner.top()), inner.max);
-        let title_width = ui.painter().layout_no_wrap(option.title.to_owned(), title_font.clone(), ink).size().x;
-        let title_rect = egui::Rect::from_min_size(words.min, vec2(title_width.min(words.width()), words.height()));
-        crate::kit::text::paint_text(ui, title_rect, option.title, title_font.clone(), ink, false);
-        let mut rest = Vec::new();
-        if option.recommended {
-            rest.push("recommended");
-        }
-        if !option.about.is_empty() {
-            rest.push(option.about);
-        }
-        let rest = rest.join(" · ");
-        let gap = t.space_6;
-        let rest_rect = egui::Rect::from_min_max(egui::pos2(title_rect.right() + gap, words.top()), words.max);
-        let mut cut = title_width > words.width();
-        if !rest.is_empty() && rest_rect.width() > 0.0 {
-            crate::kit::text::paint_text(ui, rest_rect, &rest, about_font.clone(), t.form_dim, false);
-            cut |= ui.painter().layout_no_wrap(rest.clone(), about_font.clone(), t.form_dim).size().x > rest_rect.width();
+        if single_line {
+            crate::kit::text::paint_text(
+                ui,
+                egui::Rect::from_min_size(inner.min, vec2(mark_width, inner.height())),
+                mark,
+                about_font.clone(),
+                mark_ink,
+                false,
+            );
+            let words = egui::Rect::from_min_max(egui::pos2(inner.left() + mark_width, inner.top()), inner.max);
+            let title_width = title_galley.size().x;
+            let title_rect = egui::Rect::from_min_size(words.min, vec2(title_width.min(words.width()), words.height()));
+            crate::kit::text::paint_text(ui, title_rect, option.title, title_font.clone(), ink, false);
+            if !rest.is_empty() {
+                let rest_rect = egui::Rect::from_min_max(egui::pos2(title_rect.right() + t.space_6, words.top()), words.max);
+                crate::kit::text::paint_text(ui, rest_rect, &rest, about_font.clone(), t.form_dim, false);
+            }
         } else {
-            cut |= !rest.is_empty();
+            let first_line_h = title_galley.rows.first().map_or(t.font_label, |r| r.height()).max(t.font_label);
+            let top = rect.top() + pad_y;
+            crate::kit::text::paint_text(
+                ui,
+                egui::Rect::from_min_size(egui::pos2(inner.left(), top), vec2(mark_width, first_line_h)),
+                mark,
+                about_font.clone(),
+                mark_ink,
+                false,
+            );
+            let words_x = inner.left() + mark_width;
+            let title_painted = ui.painter().layout(option.title.to_owned(), title_font.clone(), ink, words_width);
+            let title_h = title_painted.size().y;
+            ui.painter().galley(egui::pos2(words_x, top), title_painted, ink);
+            if let Some(rest_galley) = rest_galley {
+                ui.painter().galley(egui::pos2(words_x, top + title_h + t.space_2), rest_galley, t.form_dim);
+            }
         }
         let label = option.title;
         response.widget_info(|| {
@@ -743,12 +802,6 @@ fn option_rows(ui: &mut Ui, options: &[QuestionOption<'_>], chosen: &[String], m
             info.selected = Some(on);
             info
         });
-        let response = if cut {
-            let full = if rest.is_empty() { option.title.to_owned() } else { format!("{} · {rest}", option.title) };
-            response.on_hover_text(full)
-        } else {
-            response
-        };
         if response.clicked() {
             clicked = Some(index);
         }

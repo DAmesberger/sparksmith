@@ -408,6 +408,17 @@ pub fn pill(ui: &mut Ui, level: Option<Level>, text: &str) -> PillResponse {
 /// of: a spinner while it runs (`level` `None`), else the severity glyph.
 /// It names the work; it has no action, and the view stays usable.
 pub fn status_chip(ui: &mut Ui, level: Option<Level>, text: &str) {
+    chip(ui, level, true, text);
+}
+
+/// A small chip for a steady state (such as `Not published`): a severity
+/// glyph when `level` is `Some`, or a static neutral dot when `None`.
+/// Never animates a spinner.
+pub fn state_chip(ui: &mut Ui, level: Option<Level>, text: &str) {
+    chip(ui, level, false, text);
+}
+
+fn chip(ui: &mut Ui, level: Option<Level>, spin_when_none: bool, text: &str) {
     let t = Tokens::get();
     let ctx = ui.ctx().clone();
     let frame = Container::new(&ctx, Surface::Toast)
@@ -424,8 +435,16 @@ pub fn status_chip(ui: &mut Ui, level: Option<Level>, text: &str) {
                     );
                     severity_glyph(ui.painter(), glyph.center(), t.font_small, level);
                 }
-                None => {
+                None if spin_when_none => {
                     ui.add(egui::Spinner::new().size(t.font_small));
+                }
+                None => {
+                    let (glyph, _) = ui.allocate_exact_size(
+                        vec2(t.font_label, t.font_label),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .circle_filled(glyph.center(), t.font_small * 0.28, t.text_dim);
                 }
             }
             ui.add(

@@ -39,7 +39,7 @@ pub use item_row::*;
 pub use pick::{PickResponse, PickRow, Tick, pick_row};
 pub use rows::*;
 pub use search::*;
-pub use toast::{PillResponse, pill, status_chip};
+pub use toast::{PillResponse, pill, state_chip, status_chip};
 pub use tree::*;
 pub use {dialog::DialogPanel, issues::issue_line, severity::severity_glyph};
 
@@ -105,13 +105,26 @@ pub fn navigation_bar_height() -> f32 {
 }
 
 /// The canvas's one dim hint line at its bottom-left corner, `inset` from
-/// the edges. It ends before the centred canvas buttons (fit view and view
-/// options, at most two), with an ellipsis when cut; the full text stays in
-/// the editor's own hover help.
+/// the edges. It ends before the centred canvas buttons (at most two in
+/// Schematic and Part editors), with an ellipsis when cut; the full text
+/// stays in the editor's own hover help.
 pub fn canvas_hint(painter: &Painter, rect: Rect, inset: f32, text: &str) {
+    canvas_hint_clearing(painter, rect, inset, 2, text);
+}
+
+/// [`canvas_hint`], clearing a centred navigation bar of `nav_buttons`
+/// buttons (e.g. four in PCB Layout / 3D).
+pub fn canvas_hint_clearing(
+    painter: &Painter,
+    rect: Rect,
+    inset: f32,
+    nav_buttons: u8,
+    text: &str,
+) {
     let t = Tokens::get();
-    // Half the widest navigation bar (two buttons) and a gap.
-    let buttons = t.control_height + 1.5 * t.space_4 + t.space_8;
+    // Half the navigation bar (`n * control_height + (n + 1) * space_4`) plus a gap.
+    let n = f32::from(nav_buttons);
+    let buttons = 0.5 * (n * t.control_height + (n + 1.0) * t.space_4) + t.space_8;
     let left = rect.left() + inset;
     let width = (rect.center().x - buttons - left).max(0.0);
     let mut job = egui::text::LayoutJob::simple_singleline(

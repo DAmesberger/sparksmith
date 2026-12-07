@@ -229,7 +229,11 @@ fn value(asked: &Asked) -> Result<Value, String> {
         }
         Kind::Text { .. } => {
             if text.is_empty() {
-                Err("write a few words".into())
+                if is_optional_text(&asked.question) {
+                    Ok(Value::String(String::new()))
+                } else {
+                    Err("write a few words".into())
+                }
             } else if text.len() > MAX_ANSWER {
                 Err(format!("at most {MAX_ANSWER} characters"))
             } else {
@@ -237,6 +241,31 @@ fn value(asked: &Asked) -> Result<Value, String> {
             }
         }
     }
+}
+
+/// Whether a short-text question may be left blank: either its `recommended`
+/// value is explicitly empty (`""`) or its title/text marks it optional or
+/// conditional ("optional", "leave blank", "if enclosing", "if any", etc.).
+fn is_optional_text(question: &Question) -> bool {
+    if matches!(&question.kind, Kind::Text { recommended: Some(r) } if r.trim().is_empty()) {
+        return true;
+    }
+    let hay = match &question.text {
+        Some(text) => format!("{} {text}", question.title).to_ascii_lowercase(),
+        None => question.title.to_ascii_lowercase(),
+    };
+    const MARKERS: [&str; 9] = [
+        "optional",
+        "leave blank",
+        "leave empty",
+        "if any",
+        "if applicable",
+        "if needed",
+        "if so",
+        "(if ",
+        "if you ",
+    ];
+    MARKERS.iter().any(|m| hay.contains(m))
 }
 
 /// `asked`'s answer as the summary shows it.
@@ -352,7 +381,7 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
                 text,
                 error: own_error,
             } = asked;
-            cards::compact_row(ui, &question.title, error.as_deref(), |ui| {
+            cards::question_row(ui, &question.title, error.as_deref(), |ui| {
                 ui.vertical(|ui| {
                     if let Some(words) = question.text.as_deref().filter(|w| !w.is_empty()) {
                         cards::note(ui, words);
@@ -533,6 +562,25 @@ mod tests {
             card.answers().and_then(|a| a.get("every").cloned()),
             Some(json!(2.5))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_and_conditional_text_questions_allow_blank() -> Result<(), serde_json::Error> {
+        let params: AskParams = serde_json::from_value(json!({"questions": [
+            {"id": "mount", "title": "Mounting", "type": "single",
+             "options": [{"value": "bare", "title": "Bare PCB"}, {"value": "box", "title": "Box"}],
+             "recommended": "bare"},
+            {"id": "size", "title": "Box size (if boxed)", "type": "text"},
+            {"id": "notes", "title": "Notes", "type": "text", "recommended": ""}
+        ]}))?;
+        let mut card = QuestionCard::new("card-2".into(), &params);
+        let answers = card.answers();
+        assert_eq!(
+            answers.map(Value::Object),
+            Some(json!({"mount": "bare", "size": "", "notes": ""}))
+        );
+        assert_eq!(card.summary(), "Mounting: Bare PCB");
         Ok(())
     }
 }

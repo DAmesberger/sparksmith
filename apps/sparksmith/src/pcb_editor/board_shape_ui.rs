@@ -779,10 +779,11 @@ impl PcbEditor {
             .as_ref()
             .and_then(|l| l.report.as_ref())
             .map_or_else(|| "Not solved".to_owned(), dims::status_text);
-        kit::canvas_hint(
+        kit::canvas_hint_clearing(
             &painter,
             rect,
             t.space_16,
+            4,
             &format!(
                 "Board shape · {} · {status}{}",
                 tool.label(),

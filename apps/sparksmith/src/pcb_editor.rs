@@ -1360,24 +1360,46 @@ impl PcbEditor {
                         Button::new("route", "trace", "Route")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Route)
-                            .tip("Route copper from a pad; switch to Layout to route"),
+                            .tip(if self.view_3d {
+                                "Route copper from a pad; switch to Layout to route"
+                            } else {
+                                "Route copper from a pad"
+                            }),
                         Button::new("via", "circle", "Via")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Via)
-                            .tip("Place a through via on a net; switch to Layout to place"),
+                            .tip(if self.view_3d {
+                                "Place a through via on a net; switch to Layout to place"
+                            } else {
+                                "Place a through via on a net"
+                            }),
                         Button::new("tune", "dimension", "Tune")
                             .enabled(!self.view_3d && !engine.project().tracks.is_empty())
                             .selected(self.tool == Tool::Tune)
-                            .tip("Meander a track to its length target; switch to Layout to tune"),
+                            .tip(if self.view_3d {
+                                "Meander a track to its length target; switch to Layout to tune"
+                            } else if engine.project().tracks.is_empty() {
+                                "Meander a track to its length target; route a track first"
+                            } else {
+                                "Meander a track to its length target"
+                            }),
                         Button::new("dimension", "dimension", "Dimension")
                             .selected(self.tool == Tool::Dimension)
                             .tip("Dimension a part to a face, edge, hole or board edge"),
                         Button::new("board-shape", "sketch", "Shape")
                             .enabled(!self.view_3d)
-                            .tip("Edit the board outline, cutouts and named edges as a sketch"),
+                            .tip(if self.view_3d {
+                                "Edit the board outline, cutouts and named edges as a sketch; switch to Layout to edit"
+                            } else {
+                                "Edit the board outline, cutouts and named edges as a sketch"
+                            }),
                         Button::new("place", "component", "Place")
                             .enabled(!self.view_3d)
-                            .tip("Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"),
+                            .tip(if self.view_3d {
+                                "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
+                            } else {
+                                "Place a part without pins (fiducial, mounting hole, logo) on the board"
+                            }),
                         Button::new("place-part", "component", "3D part")
                             .selected(self.part_chooser.is_open())
                             .tip("Place a parametric 3D part (nut, spacer, heatsink) from a part file"),
@@ -1389,15 +1411,27 @@ impl PcbEditor {
                         Button::new("fill", "polygon", "Fill")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Fill)
-                            .tip("Draw a copper fill outline; switch to Layout to draw"),
+                            .tip(if self.view_3d {
+                                "Draw a copper fill outline; switch to Layout to draw"
+                            } else {
+                                "Draw a copper fill outline"
+                            }),
                         Button::new("keepout", "suppress", "Keepout")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Keepout)
-                            .tip("Draw an area copper may not enter; switch to Layout to draw"),
+                            .tip(if self.view_3d {
+                                "Draw an area copper may not enter; switch to Layout to draw"
+                            } else {
+                                "Draw an area copper may not enter"
+                            }),
                         Button::new("text", "list", "Text")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Text)
-                            .tip("Write text on the top or bottom silkscreen; switch to Layout to place"),
+                            .tip(if self.view_3d {
+                                "Write text on the top or bottom silkscreen; switch to Layout to place"
+                            } else {
+                                "Write text on the top or bottom silkscreen"
+                            }),
                         Button::new("refill", "update", "Refill")
                             .enabled(!engine.project().fills.is_empty())
                             .tip("Compute the copper of every fill from the board as it is now"),
@@ -2516,10 +2550,11 @@ impl PcbEditor {
             );
         }
         let focus = crate::keys::labelled(ui.ctx(), self.focus.label(), "pcb.layer-focus");
-        kit::canvas_hint(
+        kit::canvas_hint_clearing(
             &painter,
             rect,
             t.space_16,
+            4,
             &format!(
                 "{} · {} copper · {focus} · grid 0.5 mm · {} airwires{}",
                 match self.tool {
