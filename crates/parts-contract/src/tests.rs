@@ -472,3 +472,48 @@ fn routes_say_who_may_ask_and_what_may_be_kept() -> Fallible {
     );
     Ok(())
 }
+
+/// The published parts' library is the server's deployed one, derived from
+/// the host alone: the same for every spelling of one registry's URL.
+#[test]
+fn a_registry_library_is_its_host() {
+    use crate::library::{registry_host, registry_library};
+    let ids = |url: &str| registry_library(url).map(|id| id.to_string());
+    assert_eq!(
+        ids("https://parts.sparksmith.io").as_deref(),
+        Some("bcc1df0b3b057def2ac910a6913985c2")
+    );
+    for same in [
+        "https://Parts.Sparksmith.io/",
+        "https://parts.sparksmith.io:443",
+        "http://parts.sparksmith.io",
+        "https://parts.sparksmith.io/v1?x#y",
+    ] {
+        assert_eq!(
+            registry_host(same).as_deref(),
+            Some("parts.sparksmith.io"),
+            "{same}"
+        );
+    }
+    assert_eq!(
+        ids("http://localhost:8787").as_deref(),
+        Some("891a66a0ac6a32cdc5d8ae27cbac2b11")
+    );
+    assert_ne!(
+        ids("https://parts.sparksmith.io:8443"),
+        ids("https://parts.sparksmith.io")
+    );
+    assert_eq!(
+        registry_host("http://[::1]:8787").as_deref(),
+        Some("[::1]:8787")
+    );
+    for refused in [
+        "ftp://parts.example",
+        "https://",
+        "https://:443",
+        "https://me@parts.example",
+        "parts.example",
+    ] {
+        assert_eq!(registry_library(refused), None, "{refused}");
+    }
+}
