@@ -21,8 +21,10 @@
 //! built-in one is copied to edit, and the text is checked when it is
 //! saved.
 use crate::kit;
+use crate::online_library::{AccountAction, AccountView};
 use sparksmith_assist::AssistLibrary;
 use sparksmith_assist::http::Silence;
+use sparksmith_assist::model::account::{self, AccountAi};
 use sparksmith_assist::model::context::Reported;
 use sparksmith_assist::model::{Checked, Endpoint, KeySource, Secret, keys};
 use sparksmith_assist::profile as run_profile;
@@ -42,6 +44,7 @@ pub(crate) struct Keyring {
     has: fn(&Endpoint) -> bool,
     store: fn(&Endpoint, &Secret) -> Result<(), String>,
     delete: fn(&Endpoint) -> Result<bool, String>,
+    has_account: fn(&str) -> bool,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -60,12 +63,30 @@ impl Keyring {
         (self.has)(endpoint)
     }
 
+    /// Whether it holds a signed-in Sparksmith account token for `registry_url`.
+    pub(crate) fn has_account(&self, registry_url: &str) -> bool {
+        (self.has_account)(registry_url)
+    }
+
     #[cfg_attr(test, allow(dead_code))]
     const SYSTEM: Self = Self {
         has: keys::keychain_has,
         store: system_store,
         delete: system_delete,
+        has_account: keys::account_token_has,
     };
+}
+
+/// Fetches `GET /v1/account/ai` off the UI thread: the registry base URL and
+/// silence wait.
+pub(crate) type AccountAiFetcher = fn(&str, Silence) -> Result<AccountAi, String>;
+
+#[cfg_attr(test, allow(dead_code))]
+fn system_account_ai(registry_url: &str, silence: Silence) -> Result<AccountAi, String> {
+    let token = keys::account_token_get(registry_url)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| account::SIGNED_OUT_NOTE.to_owned())?;
+    account::fetch_account_ai(registry_url, &token, silence).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -77,6 +98,25 @@ pub(crate) mod test_keyring {
 
     thread_local! {
         pub(crate) static KEYS: RefCell<BTreeMap<String, String>> = RefCell::default();
+        pub(crate) static ACCOUNT_SIGNED_IN: RefCell<bool> = const { RefCell::new(false) };
+    }
+
+    /// Stand-in `GET /v1/account/ai` response shared with background test threads.
+    pub(crate) static ACCOUNT_AI: std::sync::Mutex<Option<Result<AccountAi, String>>> =
+        std::sync::Mutex::new(None);
+
+    pub(crate) fn set_account_ai(reply: Option<Result<AccountAi, String>>) {
+        if let Ok(mut slot) = ACCOUNT_AI.lock() {
+            *slot = reply;
+        }
+    }
+
+    pub(crate) fn fetch_account_ai(_registry_url: &str, _: Silence) -> Result<AccountAi, String> {
+        ACCOUNT_AI
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .unwrap_or_else(|| Err(account::SIGNED_OUT_NOTE.to_owned()))
     }
 
     fn has(e: &Endpoint) -> bool {
@@ -91,8 +131,16 @@ pub(crate) mod test_keyring {
     fn delete(e: &Endpoint) -> Result<bool, String> {
         Ok(KEYS.with(|k| k.borrow_mut().remove(e.base()).is_some()))
     }
+    fn has_account(_registry_url: &str) -> bool {
+        ACCOUNT_SIGNED_IN.with(|s| *s.borrow())
+    }
 
-    pub(crate) const MEMORY: Keyring = Keyring { has, store, delete };
+    pub(crate) const MEMORY: Keyring = Keyring {
+        has,
+        store,
+        delete,
+        has_account,
+    };
 
     /// What the stand-in server reports of a model's context, by model id.
     /// Shared by every thread, since Test connection runs on its own; a
@@ -137,7 +185,17 @@ pub(crate) mod test_keyring {
         _: Silence,
     ) -> Result<Checked, String> {
         let local = setting.endpoint().is_ok_and(|e| e.is_loopback());
-        if key.is_some() || local {
+        let account_ok = setting.provider == Wire::SparksmithAccount
+            && ACCOUNT_AI
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .map(account::is_alpha3_enabled)
+                })
+                .unwrap_or(false);
+        if key.is_some() || local || account_ok {
             let model = setting.model.trim().to_owned();
             let context = REPORTS.lock().ok().and_then(|all| all.get(&model).copied());
             let reasoning = REASONING
@@ -169,9 +227,18 @@ fn system_check(
 ) -> Result<Checked, String> {
     let mut profile = setting.model_profile().map_err(|e| e.to_string())?;
     profile.silence = silence;
-    let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
+    let endpoint = if setting.provider == Wire::SparksmithAccount {
+        let base = account::relay_base_url(&setting.base_url);
+        Endpoint::parse(&base).map_err(|e| e.to_string())?
+    } else {
+        setting.endpoint().map_err(|e| e.to_string())?
+    };
     let key = match typed {
         Some(key) => Some(key),
+        None if setting.provider == Wire::SparksmithAccount => {
+            keys::account_token_get(sparksmith_io::settings::DEFAULT_REGISTRY_URL)
+                .map_err(|e| e.to_string())?
+        }
         None if endpoint.check_key_allowed().is_ok() => {
             KeySource::Keychain.resolve(&endpoint).ok().flatten()
         }
@@ -181,15 +248,35 @@ fn system_check(
 }
 
 /// Whether the chat can use what is set up: a model connection with its
-/// key (in the keychain, or for Anthropic in `ANTHROPIC_API_KEY`), or a
-/// server on this computer. Why not, in the person's words.
+/// key (in the keychain, or for Anthropic in `ANTHROPIC_API_KEY`), a signed-in
+/// Sparksmith account, or a server on this computer. Why not, in the person's
+/// words.
 pub(crate) fn readiness(settings: &AssistSettings, keyring: Keyring) -> Result<(), String> {
+    readiness_for(
+        settings,
+        keyring,
+        sparksmith_io::settings::DEFAULT_REGISTRY_URL,
+    )
+}
+
+pub(crate) fn readiness_for(
+    settings: &AssistSettings,
+    keyring: Keyring,
+    registry_url: &str,
+) -> Result<(), String> {
     let Some(setting) = settings.run_endpoint() else {
         return Err(NOT_CONNECTED.into());
     };
     setting
         .model_profile()
         .map_err(|_| NOT_CONNECTED.to_owned())?;
+    if setting.provider == Wire::SparksmithAccount {
+        return if keyring.has_account(registry_url) {
+            Ok(())
+        } else {
+            Err(account::SIGNED_OUT_NOTE.into())
+        };
+    }
     let endpoint = setting.endpoint().map_err(|_| NOT_CONNECTED.to_owned())?;
     let env = setting.provider == Wire::Anthropic
         && cfg!(not(test))
@@ -493,12 +580,44 @@ impl State {
     }
 }
 
+/// State of `GET /v1/account/ai` in Settings › AI.
+enum AccountCredit {
+    Idle,
+    Loading(std::sync::mpsc::Receiver<Result<AccountAi, String>>, Cancel),
+    Ready(AccountAi),
+    Failed(String),
+}
+
+/// Snapshot of the online library's sign-in handed in each frame by
+/// `settings_window`.
+struct AccountSnapshot {
+    registry_url: String,
+    view: Option<AccountView>,
+    may_sign_in: bool,
+}
+
+impl Default for AccountSnapshot {
+    fn default() -> Self {
+        Self {
+            registry_url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+            view: None,
+            may_sign_in: true,
+        }
+    }
+}
+
 /// Settings › AI's state while the Settings window is open.
 pub(crate) struct AiPage {
     /// The config folder; none: the user's, found when the page is read.
     config: Option<PathBuf>,
     keyring: Keyring,
     checker: Checker,
+    account_fetcher: AccountAiFetcher,
+    account: AccountSnapshot,
+    #[cfg(test)]
+    account_override: bool,
+    credit: AccountCredit,
+    account_action: Option<AccountAction>,
     state: Option<State>,
     /// Connection is to show, opened and in view, with the key field
     /// focused (the chat's Connect a model…).
@@ -519,6 +638,15 @@ impl Default for AiPage {
             checker: system_check,
             #[cfg(test)]
             checker: test_keyring::check,
+            #[cfg(not(test))]
+            account_fetcher: system_account_ai,
+            #[cfg(test)]
+            account_fetcher: test_keyring::fetch_account_ai,
+            account: AccountSnapshot::default(),
+            #[cfg(test)]
+            account_override: false,
+            credit: AccountCredit::Idle,
+            account_action: None,
             state: None,
             focus: 0,
             connected: false,
@@ -540,6 +668,62 @@ impl AiPage {
     /// typed and not saved goes with the form.
     pub fn reset(&mut self) {
         self.state = None;
+        if let AccountCredit::Loading(_, cancel) = &self.credit {
+            cancel.set();
+        }
+        self.credit = AccountCredit::Idle;
+    }
+
+    /// Updates the current online account sign-in snapshot for built-in AI.
+    pub fn set_account(
+        &mut self,
+        registry_url: String,
+        view: Option<AccountView>,
+        may_sign_in: bool,
+    ) {
+        #[cfg(test)]
+        if self.account_override {
+            return;
+        }
+        self.apply_account(registry_url, view, may_sign_in);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_account(
+        &mut self,
+        registry_url: String,
+        view: Option<AccountView>,
+        may_sign_in: bool,
+    ) {
+        self.account_override = true;
+        self.apply_account(registry_url, view, may_sign_in);
+    }
+
+    fn apply_account(
+        &mut self,
+        registry_url: String,
+        view: Option<AccountView>,
+        may_sign_in: bool,
+    ) {
+        let was_signed_in = matches!(self.account.view, Some(AccountView::SignedIn(_)));
+        let now_signed_in = matches!(view, Some(AccountView::SignedIn(_)));
+        let url_changed = self.account.registry_url != registry_url;
+        if was_signed_in != now_signed_in || url_changed {
+            if let AccountCredit::Loading(_, cancel) = &self.credit {
+                cancel.set();
+            }
+            self.credit = AccountCredit::Idle;
+        }
+        self.account = AccountSnapshot {
+            registry_url,
+            view,
+            may_sign_in,
+        };
+    }
+
+    /// Any sign-in button clicked inside Settings › AI › Connection.
+    pub fn take_account_action(&mut self) -> Option<AccountAction> {
+        self.account_action.take()
     }
 
     /// The config folder Settings › AI reads and writes: the page's own
@@ -624,10 +808,15 @@ impl AiPage {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let keyring = self.keyring;
         let checker = self.checker;
+        let account_fetcher = self.account_fetcher;
         let focus = self.focus > 0;
         self.focus = self.focus.saturating_sub(1);
         let mut connected = false;
-        let state = self.state();
+        let config = self.config_dir();
+        let state = self.state.get_or_insert_with(|| State::read(config));
+        let account = &self.account;
+        let credit = &mut self.credit;
+        let account_action = &mut self.account_action;
         if let Some(why) = &state.refusal {
             kit::refusal_wrapped(ui, why);
         }
@@ -654,7 +843,19 @@ impl AiPage {
             kit::open_section(ui, CONNECTION);
         }
         kit::section(ui, CONNECTION, "Connection", true, None, |ui| {
-            connected = connection(ui, state, &settings, &shipped, keyring, checker, focus);
+            connected = connection(
+                ui,
+                state,
+                &settings,
+                &shipped,
+                keyring,
+                checker,
+                account_fetcher,
+                account,
+                credit,
+                account_action,
+                focus,
+            );
         });
         // Everything else is folded until the person opens it.
         let count = settings.endpoints.len() + settings.agents.len();
@@ -712,6 +913,7 @@ fn key_field_id() -> egui::Id {
 
 /// Connection: what the chat uses, in as few fields as it takes. Whether
 /// it saved what the chat uses.
+#[allow(clippy::too_many_arguments)]
 fn connection(
     ui: &mut egui::Ui,
     state: &mut State,
@@ -719,6 +921,10 @@ fn connection(
     shipped: &Shipped,
     keyring: Keyring,
     checker: Checker,
+    account_fetcher: AccountAiFetcher,
+    account: &AccountSnapshot,
+    credit: &mut AccountCredit,
+    account_action: &mut Option<AccountAction>,
     focus: bool,
 ) -> bool {
     let mut quick = match state.quick.take() {
@@ -751,6 +957,21 @@ fn connection(
     }
     let saved = match quick.choice {
         Choice::Agent(index) => agent_choice(ui, state, settings, shipped, index),
+        Choice::Model(_) | Choice::Saved(_) if quick.draft.provider == Wire::SparksmithAccount => {
+            sparksmith_account_choice(
+                ui,
+                state,
+                settings,
+                shipped,
+                keyring,
+                checker,
+                account_fetcher,
+                account,
+                credit,
+                account_action,
+                &mut quick,
+            )
+        }
         Choice::Model(_) | Choice::Saved(_) => model_choice(
             ui, state, settings, shipped, keyring, checker, &mut quick, focus,
         ),
@@ -764,6 +985,253 @@ fn connection(
         quick.check = check;
     }
     state.quick = Some(quick);
+    saved
+}
+
+fn start_account_ai(
+    ctx: &egui::Context,
+    fetcher: AccountAiFetcher,
+    registry_url: &str,
+    silence: Silence,
+) -> AccountCredit {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cancel = Cancel::default();
+    let stop = cancel.clone();
+    let ctx = ctx.clone();
+    let url = registry_url.to_owned();
+    if std::thread::Builder::new()
+        .name("account-ai".into())
+        .spawn(move || {
+            let reply = stop.scope(|| fetcher(&url, silence));
+            let _ = tx.send(reply);
+            ctx.request_repaint();
+        })
+        .is_err()
+    {
+        return AccountCredit::Failed("Could not start the account credit check".into());
+    }
+    AccountCredit::Loading(rx, cancel)
+}
+
+/// Built-in Sparksmith account provider: sign-in is the whole setup; displays
+/// prepaid balance & monthly spend from `GET /v1/account/ai` and enforces the
+/// Alpha 3 credit gate (`allowed && balance_neur > 0`).
+#[allow(clippy::too_many_arguments)]
+fn sparksmith_account_choice(
+    ui: &mut egui::Ui,
+    state: &mut State,
+    settings: &AssistSettings,
+    shipped: &Shipped,
+    keyring: Keyring,
+    checker: Checker,
+    account_fetcher: AccountAiFetcher,
+    account_snap: &AccountSnapshot,
+    credit: &mut AccountCredit,
+    account_action: &mut Option<AccountAction>,
+    quick: &mut Quick,
+) -> bool {
+    let signed_in_name = match &account_snap.view {
+        Some(AccountView::SignedIn(name)) => Some(name.clone()),
+        _ => None,
+    };
+    let signed_in = signed_in_name.is_some() || keyring.has_account(&account_snap.registry_url);
+
+    if !signed_in {
+        match &account_snap.view {
+            Some(AccountView::Reading) => {
+                kit::status(ui, "Reading your Sparksmith account…", kit::Tone::Dim);
+            }
+            Some(AccountView::Requesting | AccountView::Code(_)) => {
+                kit::status(
+                    ui,
+                    "Confirm sign-in in your browser (see Settings › Libraries)…",
+                    kit::Tone::Dim,
+                );
+            }
+            _ => {
+                kit::note(ui, account::SIGNED_OUT_NOTE);
+                if account_snap.may_sign_in {
+                    kit::actions(ui, |ui| {
+                        if kit::primary(ui, "Sign in…", true).clicked() {
+                            *account_action = Some(AccountAction::SignIn);
+                        }
+                    });
+                } else {
+                    kit::status(
+                        ui,
+                        "Turn on the online library in Settings › Libraries to sign in.",
+                        kit::Tone::Dim,
+                    );
+                }
+            }
+        }
+        return false;
+    }
+
+    // Signed in: show account, fetch balance & monthly spend on first frame.
+    let who = signed_in_name
+        .flatten()
+        .unwrap_or_else(|| "Signed in".to_owned());
+    kit::value_row(ui, "Account", &who);
+
+    if matches!(credit, AccountCredit::Idle) {
+        let silence = Network::silence(settings.network_or(shipped).account);
+        *credit = start_account_ai(
+            ui.ctx(),
+            account_fetcher,
+            &account_snap.registry_url,
+            silence,
+        );
+    }
+    if let AccountCredit::Loading(rx, _) = credit {
+        match rx.try_recv() {
+            Ok(Ok(ai)) => *credit = AccountCredit::Ready(ai),
+            Ok(Err(why)) => *credit = AccountCredit::Failed(why),
+            Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *credit = AccountCredit::Failed(
+                    "The account credit check ended without an answer".into(),
+                );
+            }
+        }
+    }
+
+    // Poll any in-flight Test connection.
+    if let Check::Running(rx, _) = &quick.check {
+        match rx.try_recv() {
+            Ok(Ok(checked)) => quick.check = Check::Passed(checked, false),
+            Ok(Err(why)) => quick.check = Check::Failed(why),
+            Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                quick.check = Check::Failed("The test ended without an answer".into());
+            }
+        }
+    }
+
+    let mut refresh = false;
+    let mut use_it = false;
+    let mut test = false;
+    let mut stop = false;
+    let running = matches!(quick.check, Check::Running(..));
+
+    let active = quick
+        .at
+        .and_then(|at| settings.endpoints.get(at))
+        .is_some_and(|e| e.provider == Wire::SparksmithAccount && *e == quick.draft)
+        && settings.run_endpoint().map(|r| &r.name) == Some(&quick.draft.name)
+        && settings
+            .connection
+            .as_deref()
+            .is_none_or(|c| c == quick.draft.name);
+
+    match credit {
+        AccountCredit::Idle | AccountCredit::Loading(..) => {
+            kit::status(ui, "Reading your AI credit balance…", kit::Tone::Dim);
+        }
+        AccountCredit::Failed(why) => {
+            kit::refusal_wrapped(ui, why);
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Try again", Button::Normal).clicked() {
+                    refresh = true;
+                }
+            });
+        }
+        AccountCredit::Ready(ai) => {
+            let balance = if ai.available_neur < ai.balance_neur {
+                format!(
+                    "{} ({} free)",
+                    account::format_eur(ai.balance_neur),
+                    account::format_eur(ai.available_neur)
+                )
+            } else {
+                account::format_eur(ai.balance_neur)
+            };
+            kit::value_row(ui, "Balance", &balance);
+            kit::value_row(ui, "This month", &account::format_eur(ai.month_neur));
+
+            let enabled = account::is_alpha3_enabled(ai);
+            let disabled_reason = if !ai.allowed {
+                kit::status(ui, account::NOT_ALLOWED_NOTE, kit::Tone::Warning);
+                Some(account::NOT_ALLOWED_NOTE)
+            } else if ai.balance_neur <= 0 {
+                kit::status(ui, account::ZERO_CREDIT_NOTE, kit::Tone::Warning);
+                Some(account::ZERO_CREDIT_NOTE)
+            } else {
+                None
+            };
+
+            kit::actions(ui, |ui| {
+                let response = kit::primary(ui, "Use Sparksmith account", enabled && !active);
+                use_it = response.clicked();
+                if let Some(why) = disabled_reason {
+                    response.on_disabled_hover_text(why);
+                }
+                if ui_kit::button(ui, "Test connection", Button::Enabled(enabled && !running))
+                    .on_hover_text(TEST_TIP)
+                    .clicked()
+                {
+                    test = true;
+                }
+                if running && ui_kit::button(ui, "Stop", Button::Normal).clicked() {
+                    stop = true;
+                }
+                if ui_kit::button(ui, "Refresh", Button::Normal).clicked() {
+                    refresh = true;
+                }
+            });
+
+            if active && enabled {
+                kit::note(ui, "Set: the chat uses your Sparksmith account.");
+            }
+        }
+    }
+
+    if refresh {
+        let silence = Network::silence(settings.network_or(shipped).account);
+        *credit = start_account_ai(
+            ui.ctx(),
+            account_fetcher,
+            &account_snap.registry_url,
+            silence,
+        );
+    }
+    if stop && let Check::Running(_, cancel) = &quick.check {
+        cancel.set();
+        quick.check = Check::Idle;
+    }
+    if test {
+        let silence = Network::silence(settings.network_or(shipped).check);
+        quick.check = start_check(ui.ctx(), checker, &quick.draft, "", silence);
+        ui.ctx().request_repaint();
+    }
+    match &quick.check {
+        Check::Idle => {}
+        Check::Running(..) => {
+            kit::note(ui, "Waiting for the model's answer…");
+        }
+        Check::Passed(checked, _) => {
+            kit::status(
+                ui,
+                &format!("Connected: {} answered.", checked.model),
+                kit::Tone::Note,
+            );
+        }
+        Check::Failed(why) => {
+            kit::refusal_wrapped(ui, &format!("Test failed: {why}"));
+        }
+    }
+
+    if !use_it {
+        return false;
+    }
+    let mut edit = EndpointEdit {
+        at: quick.at,
+        draft: quick.draft.clone(),
+        key: String::new(),
+        stored: false,
+    };
+    let saved = save_endpoint(state, settings, keyring, &mut edit, true);
+    quick.at = edit.at;
     saved
 }
 
@@ -1455,14 +1923,15 @@ fn endpoint_form(
         &[
             (Wire::Anthropic, "Anthropic".to_owned()),
             (Wire::Openai, "OpenAI or compatible".to_owned()),
+            (Wire::SparksmithAccount, "Sparksmith account".to_owned()),
         ],
     );
     if d.provider != before {
         // What an OpenAI-compatible model can do is declared, starting
-        // from the shipped preset's values; the Messages API declares its
-        // own.
+        // from the shipped preset's values; the Messages API and Sparksmith
+        // account declare their own.
         d.capabilities = match d.provider {
-            Wire::Anthropic => None,
+            Wire::Anthropic | Wire::SparksmithAccount => None,
             Wire::Openai => shipped
                 .endpoint_presets
                 .iter()
@@ -1551,23 +2020,27 @@ fn endpoint_form(
         );
     }
     reasoning_page::rows(ui, d);
-    let key_state = if edit.stored {
-        "Stored in the system keychain"
+    if d.provider == Wire::SparksmithAccount {
+        kit::value_row(ui, "API key", "Uses your signed-in Sparksmith account");
     } else {
-        "None stored"
-    };
-    kit::value_row(ui, "API key", key_state);
-    kit::row(ui, "New API key", |ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut edit.key)
-                .password(true)
-                .hint_text("Type to store or replace")
-                .desired_width(ui.available_width()),
-        )
-    })
-    .on_hover_text(
-        "Kept in the system keychain for this base URL when you save, and never shown again. Leave empty for a server that takes none.",
-    );
+        let key_state = if edit.stored {
+            "Stored in the system keychain"
+        } else {
+            "None stored"
+        };
+        kit::value_row(ui, "API key", key_state);
+        kit::row(ui, "New API key", |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut edit.key)
+                    .password(true)
+                    .hint_text("Type to store or replace")
+                    .desired_width(ui.available_width()),
+            )
+        })
+        .on_hover_text(
+            "Kept in the system keychain for this base URL when you save, and never shown again. Leave empty for a server that takes none.",
+        );
+    }
     let mut close = false;
     kit::actions(ui, |ui| {
         if kit::primary(ui, "Save", true).clicked() {

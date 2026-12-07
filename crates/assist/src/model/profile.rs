@@ -18,16 +18,20 @@ pub enum Provider {
     /// OpenAI-compatible chat completions: Ollama, LM Studio, `llama-server`,
     /// OpenAI, OpenRouter or any such URL.
     OpenAiCompatible,
+    /// Built-in Sparksmith account relay (OpenAI-compatible with Sparksmith
+    /// account bearer authentication and prepaid euro credits).
+    SparksmithAccount,
 }
 
 impl Provider {
-    /// `anthropic` or `openai` (the CLI flag).
+    /// `anthropic`, `openai`, or `sparksmith` (the CLI flag).
     pub fn parse(text: &str) -> Result<Self> {
         match text {
             "anthropic" => Ok(Self::Anthropic),
             "openai" => Ok(Self::OpenAiCompatible),
+            "sparksmith" | "account" => Ok(Self::SparksmithAccount),
             other => Err(Error::Config(format!(
-                "provider {other:?}: use anthropic or openai (any OpenAI-compatible endpoint)"
+                "provider {other:?}: use anthropic, openai, or sparksmith"
             ))),
         }
     }
@@ -36,13 +40,14 @@ impl Provider {
         match self {
             Self::Anthropic => "Anthropic Messages",
             Self::OpenAiCompatible => "OpenAI-compatible",
+            Self::SparksmithAccount => "Sparksmith account",
         }
     }
 
     pub(super) fn auth_style(self) -> AuthStyle {
         match self {
             Self::Anthropic => AuthStyle::ApiKeyHeader,
-            Self::OpenAiCompatible => AuthStyle::Bearer,
+            Self::OpenAiCompatible | Self::SparksmithAccount => AuthStyle::Bearer,
         }
     }
 }
@@ -159,6 +164,42 @@ impl ModelProfile {
             },
             output: OutputLimits::for_context(context_tokens),
             reasoning: super::reasoning::ReasoningSetting::none(),
+            silence: Silence::default(),
+            count_silence: Silence::default(),
+        }
+    }
+
+    /// Built-in Sparksmith account relay profile: GLM 5.3 via the relay with
+    /// `reasoning_effort: low`, prompt caching, and tool calling enabled.
+    pub fn sparksmith_account(model: &str) -> Self {
+        let model = model.trim();
+        let model = if model.is_empty() {
+            super::account::SPARKSMITH_AI_MODEL
+        } else {
+            model
+        };
+        Self {
+            harness_profile: None,
+            provider: Provider::SparksmithAccount,
+            model: model.to_owned(),
+            capabilities: Capabilities {
+                tool_calling: true,
+                vision: false,
+                caching: true,
+                adaptive_thinking: false,
+                server_fallback: false,
+                context_tokens: super::account::SPARKSMITH_AI_CONTEXT,
+            },
+            output: OutputLimits {
+                per_request: 16_384,
+                after_cut: 32_768,
+            },
+            reasoning: super::reasoning::ReasoningSetting {
+                control: super::reasoning::ReasoningControl::Effort {
+                    off_word: "none".into(),
+                },
+                default: Some(super::reasoning::Reasoning::Low),
+            },
             silence: Silence::default(),
             count_silence: Silence::default(),
         }

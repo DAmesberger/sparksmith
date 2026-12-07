@@ -1145,3 +1145,101 @@ fn advanced_reasoning_rows_and_test_connection_verdict_are_shown() -> Fallible {
     test_keyring::report_reasoning(MODEL, None);
     Ok(())
 }
+
+/// Built-in "Sparksmith account" provider: sign-in is the whole setup (no API
+/// key field), shows native balance & monthly spend, blocks at zero balance
+/// (Alpha 3 credit gate), and activates in one click when funded.
+#[test]
+fn sparksmith_account_provider_shows_balance_and_gates_zero_credit() -> Fallible {
+    let mut ax = settings_at(LARGE)?;
+    let shipped = Shipped::locate()?;
+    let idx = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.provider == Wire::SparksmithAccount)
+        .ok_or("a Sparksmith account preset")?;
+
+    // 1. Signed out: shows clear sign-in words and Sign in button, no API key.
+    test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = false);
+    test_keyring::set_account_ai(None);
+    ax.app.settings_window.ai.set_test_account(
+        "https://parts.sparksmith.io".into(),
+        Some(AccountView::SignedOut),
+        true,
+    );
+    {
+        let state = page(&mut ax)?;
+        let settings = state.settings.clone()?;
+        state.quick = Some(Quick::open(
+            Choice::Model(idx),
+            state,
+            &settings,
+            &shipped,
+            test_keyring::MEMORY,
+        ));
+    }
+    ax.settle();
+    assert!(!ax.has(Role::PasswordInput, "API key"), "{}", ax.dump());
+    assert!(
+        ax.texts.iter().any(|t| t == account::SIGNED_OUT_NOTE),
+        "{:?}",
+        ax.texts
+    );
+    assert!(ax.has(Role::Button, "Sign in…"), "{}", ax.dump());
+
+    // 2. Signed in with €0.00 balance: shows €0.00 + warning and disables activation.
+    test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = true);
+    test_keyring::set_account_ai(Some(Ok(AccountAi {
+        balance_neur: 0,
+        available_neur: 0,
+        month_neur: 0,
+        allowed: true,
+        ..AccountAi::default()
+    })));
+    ax.app.settings_window.ai.set_test_account(
+        "https://parts.sparksmith.io".into(),
+        Some(AccountView::SignedIn(Some("ada@example.com".into()))),
+        true,
+    );
+    ax.until("zero balance rendered", |ax| {
+        ax.texts.iter().any(|t| t == "€0.00")
+    })?;
+    assert!(
+        ax.texts.iter().any(|t| t == account::ZERO_CREDIT_NOTE),
+        "{:?}",
+        ax.texts
+    );
+    assert!(
+        ax.find(Role::Button, "Use Sparksmith account")?.disabled,
+        "Alpha 3 gate must disable activation at €0.00"
+    );
+
+    // 3. Funded account (€4.82 balance, €0.18 this month): enables 1-click activation.
+    test_keyring::set_account_ai(Some(Ok(AccountAi {
+        balance_neur: 4_820_000_000,
+        available_neur: 4_820_000_000,
+        month_neur: 180_000_000,
+        allowed: true,
+        ..AccountAi::default()
+    })));
+    press(&mut ax, "Refresh")?;
+    ax.until("funded balance rendered", |ax| {
+        ax.texts.iter().any(|t| t == "€4.82") && ax.texts.iter().any(|t| t == "€0.18")
+    })?;
+    assert!(
+        !ax.find(Role::Button, "Use Sparksmith account")?.disabled,
+        "funded account must enable activation"
+    );
+    press(&mut ax, "Use Sparksmith account")?;
+    ax.settle();
+    let saved = stored::read(&stored::user_file(&ax.dir.path().join("config")))?;
+    assert_eq!(saved.connection.as_deref(), Some("Sparksmith account"));
+    assert_eq!(
+        saved.run_endpoint().map(|e| e.provider),
+        Some(Wire::SparksmithAccount)
+    );
+
+    test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = false);
+    test_keyring::set_account_ai(None);
+    Ok(())
+}

@@ -84,6 +84,15 @@ impl<'de> Deserialize<'de> for Given {
                     .map(Given::Whole)
                     .map_err(|_| E::custom("too large"))
             }
+            fn visit_f64<E>(self, _: f64) -> Result<Given, E> {
+                Ok(Given::Other)
+            }
+            fn visit_unit<E>(self) -> Result<Given, E> {
+                Ok(Given::Other)
+            }
+            fn visit_none<E>(self) -> Result<Given, E> {
+                Ok(Given::Other)
+            }
             fn visit_str<E>(self, v: &str) -> Result<Given, E> {
                 Ok(Given::Text(v.to_string()))
             }
@@ -154,6 +163,21 @@ impl<'de> Deserialize<'de> for One {
                     value: false,
                     bare: true,
                 })
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<One, E> {
+                Ok(One {
+                    value: false,
+                    bare: true,
+                })
+            }
+            fn visit_unit<E>(self) -> Result<One, E> {
+                Ok(One::default())
+            }
+            fn visit_none<E>(self) -> Result<One, E> {
+                Ok(One::default())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<One, E> {
+                Ok(One::default())
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<One, A::Error> {
                 let mut one = One::default();
@@ -456,5 +480,22 @@ mod tests {
         given.insert("span".to_string(), Given::Whole(2_800_000));
         let refused = convert(&given, &lengths).err().unwrap_or_default();
         assert!(refused.contains("span: 2800000 has no unit"), "{refused}");
+    }
+
+    #[test]
+    fn null_in_package_values_decodes_and_refuses_cleanly() -> Result<(), String> {
+        let raw =
+            r#"{"pitch": null, "body_length": {"min": null, "max": "3.05 mm"}, "span": "2.80 mm"}"#;
+        let given: BTreeMap<String, Given> = crate::decoded(raw, "test")?;
+        assert_eq!(given.get("pitch"), Some(&Given::Other));
+        let refused = convert(
+            &given,
+            &["pitch".into(), "body_length".into(), "span".into()],
+        )
+        .err()
+        .unwrap_or_default();
+        assert!(refused.contains("pitch:"), "{refused}");
+        assert!(!refused.contains("span:"), "{refused}");
+        Ok(())
     }
 }

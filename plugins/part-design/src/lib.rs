@@ -499,8 +499,16 @@ pub struct State {
     /// The lead pitch as the drawing states it, a length in text with its
     /// unit; empty when the drawing states none.
     pub pitch: String,
-    /// The presets that carry the code, for the person's choice.
+    /// The current page of presets for the person's choice (at most
+    /// [`CHOICES_SHOWN`], so state stays bounded regardless of catalog size).
     pub choices: Vec<Choice>,
+    /// Total fitting (or near-fit) presets across all pages.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub choices_total: u32,
+    /// Held reply handle of `library.match_generators`, for reading further
+    /// pages when the person asks for more presets.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub match_handle: String,
     /// No preset fits, and [`Self::choices`] are the near fits: what each
     /// misses, in the same order (`pitch`). Empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -995,7 +1003,8 @@ fn pages_to_read(pages: &Pages) -> String {
 fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
     let near = !state.near.is_empty();
     let from = (state.choice_page as usize).saturating_mul(CHOICES_SHOWN);
-    let left = state.choices.len().saturating_sub(from + CHOICES_SHOWN);
+    let total = (state.choices_total as usize).max(from.saturating_add(state.choices.len()));
+    let left = total.saturating_sub(from + CHOICES_SHOWN);
     let drawing = Candidate {
         value: FROM_DRAWING.into(),
         title: if near {
@@ -1017,7 +1026,6 @@ fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> 
             .choices
             .iter()
             .enumerate()
-            .skip(from)
             .take(CHOICES_SHOWN)
             .map(|(at, choice)| {
                 let misses = state.near.get(at).map_or("", String::as_str);
@@ -1200,6 +1208,18 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        "match-page" => Request::Data {
+            id: entry.id,
+            file: state.match_handle.clone(),
+            want: vec![
+                "/presets/*/fits".into(),
+                "/presets/*/generator".into(),
+                "/presets/*/preset".into(),
+                "/near/*/generator".into(),
+                "/near/*/preset".into(),
+                "/near/*/misses".into(),
+            ],
+        },
         "describe" => call(
             "library.generators",
             if state.preset.is_empty() {
@@ -1837,6 +1857,10 @@ fn decided(
         .iter()
         .find(|offered| offered.value() == choice)
         .cloned();
+    state.choices.clear();
+    state.near.clear();
+    state.choices_total = 0;
+    state.match_handle.clear();
     match taken {
         // The generator as a tool: its parameters first, then the values
         // the drawing states.
@@ -2596,6 +2620,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 terminals: 0,
                 pitch: String::new(),
                 choices: Vec::new(),
+                choices_total: 0,
+                match_handle: String::new(),
                 near: Vec::new(),
                 form: String::new(),
                 family: None,
@@ -3619,6 +3645,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 (what, refusal) if what.starts_with("mode-") => {
                     modes::replied(&mut state, what, &view, refusal.map(|r| r.message))
                 }
+                // A failed page read falls back to the choices card as-is.
+                ("match-page", Some(_)) => ask(&mut state, "choose", Phase::Choosing),
                 (what, Some(refusal)) => {
                     let stage = stage_of(state.phase);
                     failed(
@@ -3727,7 +3755,8 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         requests
                     }
                 }
-                ("match", None) => {
+                ("match", None) | ("match-page", None) => {
+                    let paging = entry.what == "match-page";
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct Matched {
@@ -3753,7 +3782,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     // The near fits, when no preset fits: each column the same length.
                     let near_whole = matched.near_generators.len() == matched.near_presets.len()
                         && matched.near_generators.len() == matched.near_misses.len();
-                    let near: Vec<(Choice, String)> =
+                    let near_all: Vec<(Choice, String)> =
                         if whole && near_whole && !matched.fits.contains(&true) {
                             matched
                                 .near_generators
@@ -3767,11 +3796,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         } else {
                             Vec::new()
                         };
-                    // Every fitting preset, in the engine's order: the card
-                    // pages through them all, none dropped.
+                    // Keep only the current page of CHOICES_SHOWN presets in
+                    // state; further pages are read from `match_handle` on
+                    // demand, so state stays bounded regardless of catalog size.
+                    if !paging {
+                        state.choice_page = 0;
+                        state.match_handle = handle;
+                    }
+                    let from = (state.choice_page as usize).saturating_mul(CHOICES_SHOWN);
                     state.near.clear();
-                    state.choice_page = 0;
-                    state.choices = if whole {
+                    let all_fits: Vec<Choice> = if whole {
                         matched
                             .fits
                             .iter()
@@ -3782,7 +3816,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     } else {
                         Vec::new()
                     };
-                    match (whole, state.choices.len()) {
+                    state.choices_total = all_fits.len() as u32;
+                    state.choices = all_fits
+                        .into_iter()
+                        .skip(from)
+                        .take(CHOICES_SHOWN)
+                        .collect();
+                    match (whole, state.choices_total) {
                         (false, _) => decided(
                             &mut state,
                             FROM_DRAWING,
@@ -3792,8 +3832,10 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         ),
                         // Presets the code names that miss one value:
                         // offered beside the drawing, which is recommended.
-                        (true, 0) if !near.is_empty() => {
-                            let (choices, misses) = near.into_iter().unzip();
+                        (true, 0) if !near_all.is_empty() => {
+                            state.choices_total = near_all.len() as u32;
+                            let (choices, misses) =
+                                near_all.into_iter().skip(from).take(CHOICES_SHOWN).unzip();
                             state.choices = choices;
                             state.near = misses;
                             ask(&mut state, "choose", Phase::Choosing)
@@ -3815,7 +3857,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                                 Confidence::Medium,
                             )
                         }
-                        (true, 1) => {
+                        (true, 1) if !paging => {
                             let choice = state.choices[0].value();
                             let (why, confidence) = if state.code_none {
                                 (
@@ -4604,9 +4646,13 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
             let offered =
                 choice == FROM_DRAWING || state.choices.iter().any(|c| c.value() == choice);
             let requests = if choice == MORE_CHOICES {
-                // The next page of fitting presets.
+                // The next page of fitting presets, read from the held reply.
                 state.choice_page = state.choice_page.saturating_add(1);
-                ask(&mut state, "choose", Phase::Choosing)
+                if state.match_handle.is_empty() {
+                    ask(&mut state, "choose", Phase::Choosing)
+                } else {
+                    ask(&mut state, "match-page", Phase::Choosing)
+                }
             } else if offered {
                 decided(
                     &mut state,

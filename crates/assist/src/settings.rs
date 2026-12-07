@@ -187,6 +187,8 @@ pub enum Wire {
     Anthropic,
     /// OpenAI-compatible chat completions.
     Openai,
+    /// Built-in Sparksmith account relay (signed-in bearer token, prepaid credits).
+    SparksmithAccount,
 }
 
 impl Wire {
@@ -194,6 +196,7 @@ impl Wire {
         match self {
             Self::Anthropic => Provider::Anthropic,
             Self::Openai => Provider::OpenAiCompatible,
+            Self::SparksmithAccount => Provider::SparksmithAccount,
         }
     }
 }
@@ -257,11 +260,13 @@ impl EndpointSetting {
     }
 
     /// The model as a run takes it: the Messages API's own capabilities,
-    /// or what was declared for an OpenAI-compatible one.
+    /// the built-in Sparksmith account relay's capabilities, or what was
+    /// declared for an OpenAI-compatible one.
     pub fn model_profile(&self) -> Result<ModelProfile> {
         let model = self.model.trim();
         let mut profile = match self.provider {
             Wire::Anthropic => ModelProfile::anthropic(model),
+            Wire::SparksmithAccount => ModelProfile::sparksmith_account(model),
             Wire::Openai => {
                 let Some(c) = &self.capabilities else {
                     return Err(Error::Config(format!(
@@ -320,7 +325,11 @@ impl EndpointSetting {
         }
         self.endpoint().map_err(|e| e.to_string())?;
         let model = self.model.trim();
-        if model.is_empty() || model.len() > MAX_MODEL || model.chars().any(char::is_control) {
+        let empty_ok = self.provider == Wire::SparksmithAccount;
+        if (!empty_ok && model.is_empty())
+            || model.len() > MAX_MODEL
+            || model.chars().any(char::is_control)
+        {
             return Err(format!(
                 "endpoint {}: give the model id, at most {MAX_MODEL} bytes",
                 self.name
@@ -346,6 +355,7 @@ impl EndpointSetting {
                 (_, C::None | C::Custom { .. })
                     | (Wire::Anthropic, C::Anthropic)
                     | (Wire::Openai, C::Effort { .. } | C::TemplateFlag { .. })
+                    | (Wire::SparksmithAccount, C::Effort { .. })
             );
             if !fits {
                 return Err(format!(
@@ -356,7 +366,7 @@ impl EndpointSetting {
         }
         let Some(c) = &self.capabilities else {
             return match self.provider {
-                Wire::Anthropic => Ok(()),
+                Wire::Anthropic | Wire::SparksmithAccount => Ok(()),
                 Wire::Openai => Err(format!(
                     "endpoint {}: declare what the model can do",
                     self.name

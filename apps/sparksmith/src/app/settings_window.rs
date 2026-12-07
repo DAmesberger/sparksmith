@@ -800,6 +800,12 @@ impl super::App {
             check_now: false,
         };
         self.libraries_page();
+        let reg_url = self.sources.registry_setting().url;
+        let account_view = self.settings_window.libraries.account.clone();
+        let may_sign_in = self.settings_window.libraries.may_sign_in;
+        self.settings_window
+            .ai
+            .set_account(reg_url, account_view, may_sign_in);
         let (action, reveal_changed, waiver_changed, profile_changed) = self.settings_window.show(
             ctx,
             &self.registry,
@@ -819,8 +825,10 @@ impl super::App {
         if self.settings_window.updates.check_now {
             self.check_updates();
         }
+        let ai_account_action = self.settings_window.ai.take_account_action();
         let libraries = &mut self.settings_window.libraries;
-        match libraries.account_action.take() {
+        let pending_action = libraries.account_action.take().or(ai_account_action);
+        match pending_action {
             Some(AccountAction::Copy(code)) => ctx.copy_text(code),
             Some(AccountAction::Confirm(asked)) => libraries.confirm = Some(asked),
             Some(AccountAction::CancelPart) => libraries.confirm = None,

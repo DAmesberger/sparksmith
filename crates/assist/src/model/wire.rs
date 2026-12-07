@@ -12,6 +12,14 @@ use std::time::Duration;
 
 /// Largest response body read.
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum retries on HTTP 429 (rate limit / resource exhausted).
+const MAX_429_RETRIES: usize = 3;
+/// Longest single `Retry-After` wait we sleep before surfacing 429 to the caller.
+const MAX_429_SINGLE_WAIT: Duration = Duration::from_secs(15);
+/// Longest cumulative 429 backoff across one request.
+const MAX_429_TOTAL_WAIT: Duration = Duration::from_secs(30);
+/// Cancellation poll interval while waiting between 429 retries.
+const RETRY_CANCEL_POLL: Duration = Duration::from_millis(50);
 /// Who a silent request waited for, in words.
 const MODEL: &str = "the model";
 
@@ -93,7 +101,88 @@ struct Http {
 /// What a streaming request's thread says.
 enum Step {
     Event(SseEvent),
+    RateLimited {
+        retry_after: Option<Duration>,
+        error: Error,
+    },
     End(Result<Streamed>),
+}
+
+/// What a non-streaming POST's thread says.
+enum PostStep {
+    Done(Result<Value>),
+    RateLimited {
+        retry_after: Option<Duration>,
+        error: Error,
+    },
+}
+
+/// Outcome of one HTTP send attempt before reading the body.
+enum SendOutcome {
+    Ok(ureq::http::Response<ureq::Body>),
+    RateLimited {
+        retry_after: Option<Duration>,
+        error: Error,
+    },
+}
+
+/// Computes the next 429 retry sleep, or `None` if the error should be
+/// surfaced immediately (wait too long or run timeout exhausted).
+fn next_429_wait(
+    attempt: usize,
+    retry_after: Option<Duration>,
+    waited: Duration,
+    started: std::time::Instant,
+    timeout: Option<Duration>,
+) -> Option<Duration> {
+    if attempt >= MAX_429_RETRIES {
+        return None;
+    }
+    let delay = match retry_after {
+        Some(d) if d > MAX_429_SINGLE_WAIT => return None,
+        Some(d) => d,
+        None => Duration::from_secs(1u64 << attempt),
+    };
+    let budget = MAX_429_TOTAL_WAIT.saturating_sub(waited);
+    if delay > budget {
+        return None;
+    }
+    if let Some(limit) = timeout {
+        let remaining = limit.saturating_sub(started.elapsed());
+        if delay >= remaining {
+            return None;
+        }
+    }
+    Some(delay)
+}
+
+/// Sleeps `wait` while polling cancellation; returns `true` if cancelled.
+fn sleep_429(wait: Duration) -> bool {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if sparksmith_automation::cancel::requested() {
+            return true;
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        std::thread::sleep(left.min(RETRY_CANCEL_POLL));
+    }
+}
+
+fn parse_retry_after(response: &ureq::http::Response<ureq::Body>) -> Option<Duration> {
+    let raw = response.headers().get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        return Some(Duration::from_secs_f64(secs_f));
+    }
+    None
 }
 
 fn owned(headers: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -141,21 +230,50 @@ impl Wire for HttpWire {
         body: &Value,
         timeout: Option<Duration>,
     ) -> Result<Value> {
-        let (path, headers, body) = (path.to_owned(), owned(headers), body.clone());
-        let http = self.http.clone();
-        let running = self
-            .agents
-            .start(move |agent, said| {
-                let _ = said.send(http.post(agent, &path, &headers, &body, timeout));
-            })
-            .map_err(Error::Http)?;
-        match running.next() {
-            Next::Step(answer) => {
-                running.done();
-                answer.map(|value| self.clean_value(value))
+        let started = std::time::Instant::now();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0usize;
+        loop {
+            let remaining = match timeout {
+                Some(limit) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(Error::Http("the run's time is used up".into()));
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            let (path, headers, body) = (path.to_owned(), owned(headers), body.clone());
+            let http = self.http.clone();
+            let running = self
+                .agents
+                .start(move |agent, said| {
+                    let _ = said.send(http.post(agent, &path, &headers, &body, remaining));
+                })
+                .map_err(Error::Http)?;
+            match running.next() {
+                Next::Step(PostStep::Done(answer)) => {
+                    running.done();
+                    return answer.map(|value| self.clean_value(value));
+                }
+                Next::Step(PostStep::RateLimited { retry_after, error }) => {
+                    running.done();
+                    let Some(delay) = next_429_wait(attempt, retry_after, waited, started, timeout)
+                    else {
+                        return Err(error);
+                    };
+                    if sleep_429(delay) {
+                        return Err(Error::Http("the request was stopped".into()));
+                    }
+                    waited += delay;
+                    attempt += 1;
+                }
+                Next::Cancelled => return Err(Error::Http("the request was stopped".into())),
+                Next::Gone => {
+                    return Err(Error::Http("the request ended without an answer".into()));
+                }
             }
-            Next::Cancelled => Err(Error::Http("the request was stopped".into())),
-            Next::Gone => Err(Error::Http("the request ended without an answer".into())),
         }
     }
 
@@ -167,37 +285,81 @@ impl Wire for HttpWire {
         timeout: Option<Duration>,
         on: &mut dyn FnMut(SseEvent) -> Result<bool>,
     ) -> Result<Streamed> {
-        let (path, headers, body) = (path.to_owned(), owned(headers), body.clone());
-        let http = self.http.clone();
-        let running = self
-            .agents
-            .start(move |agent, said| {
-                let end = http.post_stream(agent, &path, &headers, &body, timeout, &mut |event| {
-                    Ok(said.send(Step::Event(event)).is_ok())
-                });
-                let _ = said.send(Step::End(end));
-            })
-            .map_err(Error::Http)?;
-        // Dropping `running` on a stop closes the connection.
-        loop {
-            match running.next() {
-                Next::Cancelled => return Ok(Streamed::Stopped),
-                Next::Gone => {
-                    return Err(Error::Http("the request ended without an answer".into()));
-                }
-                Next::Step(Step::Event(event)) => {
-                    let more =
-                        on(event).map_err(|e| Error::Http(self.http.clean(&e.to_string())))?;
-                    if !more {
-                        return Ok(Streamed::Stopped);
+        let started = std::time::Instant::now();
+        let mut waited = Duration::ZERO;
+        let mut attempt = 0usize;
+        'retry: loop {
+            let remaining = match timeout {
+                Some(limit) => {
+                    let left = limit.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        return Err(Error::Http("the run's time is used up".into()));
                     }
+                    Some(left)
                 }
-                Next::Step(Step::End(end)) => {
-                    running.done();
-                    return Ok(match end? {
-                        Streamed::Whole(value) => Streamed::Whole(self.clean_value(value)),
-                        other => other,
-                    });
+                None => None,
+            };
+            let (path_owned, headers_owned, body_owned) =
+                (path.to_owned(), owned(headers), body.clone());
+            let http = self.http.clone();
+            let running = self
+                .agents
+                .start(move |agent, said| {
+                    match http.post_stream(
+                        agent,
+                        &path_owned,
+                        &headers_owned,
+                        &body_owned,
+                        remaining,
+                        &mut |event| Ok(said.send(Step::Event(event)).is_ok()),
+                    ) {
+                        Ok(end) => {
+                            let _ = said.send(Step::End(Ok(end)));
+                        }
+                        Err(StreamStartErr::RateLimited { retry_after, error }) => {
+                            let _ = said.send(Step::RateLimited { retry_after, error });
+                        }
+                        Err(StreamStartErr::Other(err)) => {
+                            let _ = said.send(Step::End(Err(err)));
+                        }
+                    }
+                })
+                .map_err(Error::Http)?;
+            // Dropping `running` on a stop closes the connection.
+            loop {
+                match running.next() {
+                    Next::Cancelled => return Ok(Streamed::Stopped),
+                    Next::Gone => {
+                        return Err(Error::Http("the request ended without an answer".into()));
+                    }
+                    Next::Step(Step::Event(event)) => {
+                        let more =
+                            on(event).map_err(|e| Error::Http(self.http.clean(&e.to_string())))?;
+                        if !more {
+                            return Ok(Streamed::Stopped);
+                        }
+                    }
+                    Next::Step(Step::RateLimited { retry_after, error }) => {
+                        running.done();
+                        let Some(delay) =
+                            next_429_wait(attempt, retry_after, waited, started, timeout)
+                        else {
+                            return Err(error);
+                        };
+                        if sleep_429(delay) {
+                            return Ok(Streamed::Stopped);
+                        }
+                        waited += delay;
+                        attempt += 1;
+                        continue 'retry;
+                    }
+                    Next::Step(Step::End(end)) => {
+                        running.done();
+                        return Ok(match end? {
+                            Streamed::Whole(value) => Streamed::Whole(self.clean_value(value)),
+                            other => other,
+                        });
+                    }
                 }
             }
         }
@@ -307,10 +469,16 @@ impl Http {
         headers: &[(String, String)],
         body: &Value,
         timeout: Option<Duration>,
-    ) -> Result<Value> {
-        let mut response = self.send(agent, path, headers, body, timeout)?;
-        let text = self.read_text(&mut response)?;
-        reply_value(&text)
+    ) -> PostStep {
+        let mut response = match self.send(agent, path, headers, body, timeout) {
+            Ok(SendOutcome::Ok(r)) => r,
+            Ok(SendOutcome::RateLimited { retry_after, error }) => {
+                return PostStep::RateLimited { retry_after, error };
+            }
+            Err(err) => return PostStep::Done(Err(err)),
+        };
+        let result = self.read_text(&mut response).and_then(|t| reply_value(&t));
+        PostStep::Done(result)
     }
 
     fn post_stream(
@@ -321,8 +489,14 @@ impl Http {
         body: &Value,
         timeout: Option<Duration>,
         on: &mut dyn FnMut(SseEvent) -> Result<bool>,
-    ) -> Result<Streamed> {
-        let mut response = self.send(agent, path, headers, body, timeout)?;
+    ) -> std::result::Result<Streamed, StreamStartErr> {
+        let mut response = match self.send(agent, path, headers, body, timeout) {
+            Ok(SendOutcome::Ok(r)) => r,
+            Ok(SendOutcome::RateLimited { retry_after, error }) => {
+                return Err(StreamStartErr::RateLimited { retry_after, error });
+            }
+            Err(err) => return Err(StreamStartErr::Other(err)),
+        };
         let events = response
             .headers()
             .get("content-type")
@@ -330,13 +504,17 @@ impl Http {
             .is_some_and(|v| v.contains("text/event-stream"));
         if !events {
             // Not a stream: one reply, or events under another type.
-            let text = self.read_text(&mut response)?;
+            let text = self
+                .read_text(&mut response)
+                .map_err(StreamStartErr::Other)?;
             return match serde_json::from_str::<Value>(&text) {
                 Ok(value) => Ok(Streamed::Whole(value)),
                 Err(_) => {
                     let stopped =
                         stream::read_sse(&mut text.as_bytes(), &|line| line.to_owned(), on)
-                            .map_err(|e| Error::Http(self.clean(&e.to_string())))?;
+                            .map_err(|e| {
+                                StreamStartErr::Other(Error::Http(self.clean(&e.to_string())))
+                            })?;
                     Ok(if stopped {
                         Streamed::Stopped
                     } else {
@@ -357,7 +535,11 @@ impl Http {
             Err(Error::Io(error)) if http::silent_io(&error) => {
                 return Ok(Streamed::Silent(self.silence.why(MODEL)));
             }
-            Err(error) => return Err(Error::Http(self.clean(&error.to_string()))),
+            Err(error) => {
+                return Err(StreamStartErr::Other(Error::Http(
+                    self.clean(&error.to_string()),
+                )));
+            }
         };
         Ok(if stopped {
             Streamed::Stopped
@@ -412,7 +594,8 @@ impl Http {
         reply_value(&text)
     }
 
-    /// Send one POST: the response with a success status, or the error.
+    /// Send one POST: the response with a success status, a retryable 429,
+    /// or an error.
     fn send(
         &self,
         agent: &ureq::Agent,
@@ -420,7 +603,7 @@ impl Http {
         headers: &[(String, String)],
         body: &Value,
         timeout: Option<Duration>,
-    ) -> Result<ureq::http::Response<ureq::Body>> {
+    ) -> Result<SendOutcome> {
         let url = format!("{}{path}", self.endpoint.base());
         let silence = self.silence.after;
         let mut request = agent
@@ -452,15 +635,25 @@ impl Http {
                 message: "the endpoint redirected the request; give the final URL".into(),
             });
         }
+        if status == 429 {
+            let retry_after = parse_retry_after(&response);
+            let text = self.read_text(&mut response)?;
+            let value = serde_json::from_str::<Value>(&text);
+            let error = Error::Api {
+                status,
+                message: self.clean(&error_message(status, value.as_ref().ok(), &text)),
+            };
+            return Ok(SendOutcome::RateLimited { retry_after, error });
+        }
         if status >= 400 {
             let text = self.read_text(&mut response)?;
             let value = serde_json::from_str::<Value>(&text);
             return Err(Error::Api {
                 status,
-                message: self.clean(&error_message(value.as_ref().ok(), &text)),
+                message: self.clean(&error_message(status, value.as_ref().ok(), &text)),
             });
         }
-        Ok(response)
+        Ok(SendOutcome::Ok(response))
     }
 
     /// The whole body as text, bounded, without the key: a server that
@@ -476,14 +669,36 @@ impl Http {
     }
 }
 
+enum StreamStartErr {
+    RateLimited {
+        retry_after: Option<Duration>,
+        error: Error,
+    },
+    Other(Error),
+}
+
 fn reply_value(text: &str) -> Result<Value> {
     serde_json::from_str::<Value>(text)
         .map_err(|e| Error::Protocol(format!("the reply is not JSON: {e}")))
 }
 
-/// The message of an error body, in any of the common shapes.
-fn error_message(value: Option<&Value>, text: &str) -> String {
+/// The message of an error body, in any of the common shapes. Recognizes
+/// Sparksmith AI relay error codes (`ai.*`, `account.suspended`) so the app
+/// shows clear human wording on zero balance or sign-in errors.
+fn error_message(status: u16, value: Option<&Value>, text: &str) -> String {
     const MAX: usize = 2000;
+    if let Some(v) = value {
+        let error = &v["error"];
+        let code = error["code"].as_str().or_else(|| v["code"].as_str());
+        let raw_msg = error["message"]
+            .as_str()
+            .or_else(|| error.as_str())
+            .or_else(|| v["message"].as_str())
+            .unwrap_or("");
+        if let Some(friendly) = super::account::explain_ai_error(status, code, raw_msg) {
+            return friendly;
+        }
+    }
     let found = value.and_then(|v| {
         let error = &v["error"];
         if let Some(message) = error["message"].as_str() {
@@ -1057,10 +1272,10 @@ mod tests {
     #[test]
     fn error_shapes_of_local_servers_are_read() {
         let v = json!({"error": "model not found"});
-        assert_eq!(error_message(Some(&v), ""), "model not found");
+        assert_eq!(error_message(404, Some(&v), ""), "model not found");
         let v = json!({"error": {"message": "too long", "type": "invalid"}});
-        assert_eq!(error_message(Some(&v), ""), "invalid: too long");
-        assert_eq!(error_message(None, " bad gateway "), "bad gateway");
+        assert_eq!(error_message(400, Some(&v), ""), "invalid: too long");
+        assert_eq!(error_message(502, None, " bad gateway "), "bad gateway");
     }
 
     fn stream_of(wire: &mut HttpWire) -> Result<(Streamed, Vec<String>)> {
@@ -1094,8 +1309,12 @@ mod tests {
         assert_eq!(streamed, Streamed::Whole(json!({"whole": true})));
         assert!(seen.is_empty());
         let _ = handle.join();
-        // An error status is an error before any event.
-        let (base, handle) = server(http("429 Too Many Requests", r#"{"error": "slow down"}"#))?;
+        // An error status is an error before any event (a 429 whose
+        // Retry-After exceeds the retry cap surfaces immediately).
+        let (base, handle) = server(
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 60\r\ncontent-type: application/json\r\ncontent-length: 22\r\nconnection: close\r\n\r\n{\"error\": \"slow down\"}"
+                .to_owned(),
+        )?;
         let mut wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
         let error = stream_of(&mut wire).err();
         assert!(
@@ -1103,6 +1322,78 @@ mod tests {
             "{error:?}"
         );
         let _ = handle.join();
+        Ok(())
+    }
+
+    /// Multiple responses served in order, one per accepted connection.
+    fn server_seq(replies: Vec<String>) -> Result<(String, std::thread::JoinHandle<usize>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let base = format!("http://{}", listener.local_addr()?);
+        let handle = std::thread::spawn(move || {
+            let mut served = 0usize;
+            for reply in replies {
+                let Some(mut stream) = crate::http::test_server::accept_within(
+                    &listener,
+                    crate::http::test_server::WAIT,
+                ) else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = std::io::Read::read(&mut stream, &mut buf);
+                let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+                let _ = std::io::Write::flush(&mut stream);
+                served += 1;
+            }
+            served
+        });
+        Ok((base, handle))
+    }
+
+    #[test]
+    fn a_429_is_retried_honoring_retry_after_and_succeeds() -> Result<()> {
+        let rate_429 = || {
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"error\": \"busy429\"}"
+                .to_owned()
+        };
+        // Non-streaming POST: 429, 429, then 200.
+        let (base, handle) = server_seq(vec![
+            rate_429(),
+            rate_429(),
+            http("200 OK", r#"{"ok": true}"#),
+        ])?;
+        let mut wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
+        let reply = wire.post("/chat", &[], &json!({}), None)?;
+        assert_eq!(reply["ok"], true);
+        assert_eq!(handle.join().unwrap_or(0), 3);
+
+        // Streaming POST: 429, then SSE stream.
+        let (base, handle) = server_seq(vec![
+            rate_429(),
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: recovered\n\n"
+                .to_owned(),
+        ])?;
+        let mut wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
+        let (streamed, seen) = stream_of(&mut wire)?;
+        assert_eq!(streamed, Streamed::Done);
+        assert_eq!(seen, vec!["recovered"]);
+        assert_eq!(handle.join().unwrap_or(0), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_429_retries_surface_api_429() -> Result<()> {
+        let rate_429 = || {
+            "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: 20\r\nconnection: close\r\n\r\n{\"error\": \"busy429\"}"
+                .to_owned()
+        };
+        let (base, handle) = server_seq(vec![rate_429(), rate_429(), rate_429(), rate_429()])?;
+        let mut wire = HttpWire::new(Endpoint::parse(&base)?, None, AuthStyle::Bearer)?;
+        let err = wire.post("/chat", &[], &json!({}), None).err();
+        assert!(
+            matches!(err, Some(Error::Api { status: 429, .. })),
+            "{err:?}"
+        );
+        assert_eq!(handle.join().unwrap_or(0), 4);
         Ok(())
     }
 

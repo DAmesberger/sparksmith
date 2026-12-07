@@ -57,6 +57,12 @@ pub(super) fn current(d: &EndpointSetting) -> ReasoningSetting {
     d.reasoning.clone().unwrap_or_else(|| match d.provider {
         Wire::Anthropic => ReasoningSetting::anthropic(Reasoning::High),
         Wire::Openai => ReasoningSetting::none(),
+        Wire::SparksmithAccount => ReasoningSetting {
+            control: ReasoningControl::Effort {
+                off_word: "none".into(),
+            },
+            default: Some(Reasoning::Low),
+        },
     })
 }
 
@@ -76,6 +82,11 @@ pub(super) fn rows(ui: &mut egui::Ui, d: &mut EndpointSetting) {
                 Kind::TemplateFlag,
                 "Thinking switch in the chat template".to_owned(),
             ),
+            (Kind::Custom, "Fields of your own".to_owned()),
+            (Kind::None, "None".to_owned()),
+        ],
+        Wire::SparksmithAccount => vec![
+            (Kind::Effort, "Reasoning effort".to_owned()),
             (Kind::Custom, "Fields of your own".to_owned()),
             (Kind::None, "None".to_owned()),
         ],

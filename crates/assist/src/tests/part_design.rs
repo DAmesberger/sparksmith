@@ -2712,6 +2712,13 @@ fn every_fitting_preset_can_be_offered_and_the_card_says_how_many_more() -> Fall
             .all(|v| v == "more" || v == "none" || !first.contains(v)),
         "{second:?}"
     );
+    // Keeping only the active page of presets keeps state well under 24 KiB
+    // even when every shipped preset fits.
+    let peak = peak_state(&ran.record);
+    assert!(
+        peak > 0 && peak + 8 * 1024 <= 24 * 1024,
+        "match_generators state peaked at {peak} bytes"
+    );
     Ok(())
 }
 

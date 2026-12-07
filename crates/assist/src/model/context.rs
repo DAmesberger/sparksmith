@@ -113,6 +113,7 @@ pub fn read(wire: &mut dyn Wire, provider: Provider, model: &str) -> Option<Repo
             let value = wire.get(&path, false, &headers).ok()?;
             found(from_anthropic(&value), Source::Anthropic)
         }
+        Provider::SparksmithAccount => None,
         Provider::OpenAiCompatible => {
             let vllm = wire
                 .get("/models", false, &[])

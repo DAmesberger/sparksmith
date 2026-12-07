@@ -46,6 +46,9 @@ pub enum KeySource {
     Env(String),
     /// The system keychain's entry for this connection's endpoint.
     Keychain,
+    /// The signed-in Sparksmith account bearer token stored in the system
+    /// keychain under [`crate::registry::account::SERVICE`] for `registry_url`.
+    SparksmithAccount { registry_url: String },
 }
 
 impl KeySource {
@@ -68,6 +71,15 @@ impl KeySource {
                         "no key in the system keychain for {}",
                         endpoint.base()
                     ))
+                })
+            }
+            Self::SparksmithAccount { registry_url } => {
+                endpoint.check_key_allowed()?;
+                account_token_get(registry_url)?.map(Some).ok_or_else(|| {
+                    Error::Config(
+                        "Sign in to your Sparksmith account in Settings › Libraries to use built-in AI."
+                            .into(),
+                    )
                 })
             }
         }
@@ -147,6 +159,25 @@ pub fn keychain_delete(endpoint: &Endpoint) -> Result<bool> {
 /// Whether this connection has a key, without reading it into anything else.
 pub fn keychain_has(endpoint: &Endpoint) -> bool {
     matches!(keychain_get(endpoint), Ok(Some(_)))
+}
+
+/// Reads the signed-in Sparksmith account bearer token from the system keychain
+/// (stored by `registry::account` under `crate::registry::account::SERVICE` for
+/// the online library's canonical base URL).
+pub fn account_token_get(registry_url: &str) -> Result<Option<Secret>> {
+    let reg = Endpoint::parse(registry_url)?;
+    if !reg.allows_credentials() {
+        return Ok(None);
+    }
+    Ok(Keychain
+        .get(crate::registry::account::SERVICE, reg.base())?
+        .and_then(|text| Secret::new(&text)))
+}
+
+/// Whether the system keychain holds a Sparksmith account sign-in token for
+/// `registry_url`.
+pub fn account_token_has(registry_url: &str) -> bool {
+    matches!(account_token_get(registry_url), Ok(Some(_)))
 }
 
 #[cfg(test)]

@@ -112,6 +112,20 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
             let profile = ModelProfile::openai_compatible(&model, context);
             (profile, base, KeySource::None)
         }
+        Provider::SparksmithAccount => {
+            let model = flags.model.unwrap_or_default();
+            let base = flags
+                .base_url
+                .unwrap_or_else(|| sparksmith_assist::model::account::relay_base_url(""));
+            let mut profile = ModelProfile::sparksmith_account(&model);
+            if let Some(context) = flags.context {
+                profile.capabilities.context_tokens = context;
+            }
+            let key = KeySource::SparksmithAccount {
+                registry_url: sparksmith_io::settings::DEFAULT_REGISTRY_URL.to_owned(),
+            };
+            (profile, base, key)
+        }
     };
     if let Some(n) = flags.max_output {
         let after = OutputLimits::for_context(profile.capabilities.context_tokens).after_cut;
@@ -174,6 +188,7 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
     let wire = match provider {
         Provider::Anthropic => ai::Wire::Anthropic,
         Provider::OpenAiCompatible => ai::Wire::Openai,
+        Provider::SparksmithAccount => ai::Wire::SparksmithAccount,
     };
     profile.silence = Silence {
         after: flags

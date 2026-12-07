@@ -15,6 +15,7 @@
 //! [`Delta`]s as they arrive and checks between them whether the person
 //! pressed Stop; the reply it returns is the one a whole response would
 //! have given.
+pub mod account;
 pub mod anthropic;
 pub mod context;
 pub mod endpoint;
@@ -303,7 +304,9 @@ pub fn connect_with_key(
     let http = wire::HttpWire::new(endpoint.clone(), key, auth)?;
     Ok(match profile.provider {
         Provider::Anthropic => Box::new(anthropic::AnthropicBackend::new(profile.clone(), http)),
-        Provider::OpenAiCompatible => Box::new(openai::OpenAiBackend::new(profile.clone(), http)),
+        Provider::OpenAiCompatible | Provider::SparksmithAccount => {
+            Box::new(openai::OpenAiBackend::new(profile.clone(), http))
+        }
     })
 }
 
@@ -399,7 +402,9 @@ pub fn check_connection(
     let http = wire::HttpWire::new(endpoint.clone(), key.clone(), auth)?;
     let model = match profile.provider {
         Provider::Anthropic => check_on(&mut anthropic::AnthropicBackend::new(lean_profile, http)),
-        Provider::OpenAiCompatible => check_on(&mut openai::OpenAiBackend::new(lean_profile, http)),
+        Provider::OpenAiCompatible | Provider::SparksmithAccount => {
+            check_on(&mut openai::OpenAiBackend::new(lean_profile, http))
+        }
     }?;
     use wire::Wire as _;
     let mut asking = wire::HttpWire::new(endpoint.clone(), key.clone(), auth)?;
@@ -417,7 +422,7 @@ pub fn check_connection(
                 Provider::Anthropic => {
                     check_reasoning(&mut anthropic::AnthropicBackend::new(probe, http))
                 }
-                Provider::OpenAiCompatible => {
+                Provider::OpenAiCompatible | Provider::SparksmithAccount => {
                     check_reasoning(&mut openai::OpenAiBackend::new(probe, http))
                 }
             })

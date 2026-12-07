@@ -51,6 +51,17 @@
       }
     },
     {
+      "title": "Sparksmith account",
+      "endpoint": {
+        "name": "Sparksmith account",
+        "provider": "sparksmith_account",
+        "base_url": "https://ai.sparksmith.io/v1",
+        "model": "zai-org/GLM-5.3",
+        "timeout_minutes": 30,
+        "reasoning": {"control": "effort", "default": "low"}
+      }
+    },
+    {
       "title": "A model on this computer (Ollama, LM Studio…)",
       "endpoint": {
         "name": "Local model",

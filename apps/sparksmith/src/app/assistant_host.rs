@@ -242,6 +242,7 @@ impl App {
         }
         let page = &self.settings_window.ai;
         let keyring = page.keyring();
+        let registry_url = self.sources.registry_setting().url;
         let (settings, shipped, _) = ai_settings(page.config_dir())?;
         super::settings_ai::readiness(&settings, keyring)?;
         let setting = settings
@@ -251,15 +252,22 @@ impl App {
         let profile = setting
             .waiting_profile(&shipped, &settings.network_or(&shipped))
             .map_err(|e| e.to_string())?;
-        let endpoint = setting.endpoint().map_err(|e| e.to_string())?;
-        let key = if endpoint.check_key_allowed().is_ok() && keyring.has(&endpoint) {
+        let endpoint = if profile.provider == Provider::SparksmithAccount {
+            let effective = sparksmith_assist::model::account::relay_base_url(&setting.base_url);
+            sparksmith_assist::model::Endpoint::parse(&effective).map_err(|e| e.to_string())?
+        } else {
+            setting.endpoint().map_err(|e| e.to_string())?
+        };
+        let key = if profile.provider == Provider::SparksmithAccount {
+            KeySource::SparksmithAccount { registry_url }
+        } else if endpoint.check_key_allowed().is_ok() && keyring.has(&endpoint) {
             KeySource::Keychain
         } else if endpoint.is_loopback() || endpoint.is_unencrypted() {
             KeySource::None
         } else {
             match profile.provider {
                 Provider::Anthropic => KeySource::Env("ANTHROPIC_API_KEY".into()),
-                Provider::OpenAiCompatible => KeySource::None,
+                Provider::OpenAiCompatible | Provider::SparksmithAccount => KeySource::None,
             }
         };
         let connection = Connection { endpoint, key };
