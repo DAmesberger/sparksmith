@@ -7,9 +7,11 @@
 //! `interval` seconds, [`SLOW_DOWN_SECONDS`] longer after each "slow down",
 //! until it is approved, declined or `expires_in` seconds have passed.
 //!
-//! The account also says its role, plan, publisher, plan limits and usage.
+//! The account also says its role, its plan (id, name and limits, all the
+//! server's data), its publisher and its usage.
+use crate::limits::MAX_PLAN_NAME;
 use crate::limits::{MAX_ACCOUNT_BYTES, MAX_CLIENT_NAME, MAX_USER_CODE};
-use crate::publish::Publisher;
+use crate::publish::{PlanId, Publisher, Text};
 use crate::status::{ErrorBody, codes};
 use crate::{Error, Result, decode, lenient};
 use serde::{Deserialize, Serialize};
@@ -126,16 +128,13 @@ pub struct Account {
     /// not say.
     #[serde(default)]
     pub role: Role,
-    /// Its plan; `free` from a server that does not say.
-    #[serde(default)]
-    pub plan: Plan,
+    /// Its plan: id, name and what it allows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<Box<Plan>>,
     /// Its publisher, once it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publisher: Option<Box<Publisher>>,
-    /// What its plan allows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limits: Option<Box<PlanLimits>>,
-    /// What it uses of that.
+    /// What it uses of its plan's limits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<Box<Usage>>,
 }
@@ -153,21 +152,18 @@ pub enum Role {
     Admin,
 }
 
-/// An account's plan. What each allows is the server's data
-/// ([`PlanLimits`]), never code.
-#[derive(
-    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Plan {
-    #[default]
-    Free,
-    Personal,
-    Team,
+/// A plan, as the server's plans file defines it and an account carries
+/// it. Plans are data: their ids and names change with pricing, so a client
+/// shows `name` and reads `limits`, and never interprets `id`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Plan {
+    pub id: PlanId,
+    /// For people.
+    pub name: Text<MAX_PLAN_NAME>,
+    pub limits: PlanLimits,
 }
 
-/// What one plan allows: a row of the server's plans file, and the
-/// account's `limits`. A server reads every number from that file.
+/// What one plan allows. A server reads every number from its plans file.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlanLimits {
     /// Private parts the account may hold (an entry counts once, whatever

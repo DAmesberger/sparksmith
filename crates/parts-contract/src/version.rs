@@ -17,9 +17,12 @@
 //! These need a new major, its routes beside the old ones: removing or
 //! renaming a field, parameter, code or route; another type, meaning or
 //! required sign-in; a field that becomes required; another content hash;
-//! a smaller limit; a new value of a closed word set (a role, plan,
-//! visibility, trust, moderation, gate state or decision), which a reader
-//! refuses.
+//! a smaller limit; a new value of a closed word set (a role, visibility,
+//! trust, moderation, gate state or decision), which a reader refuses.
+//!
+//! Plans are not a word set but data: a server may add, rename or drop a
+//! plan and change its limits within a major. A client shows a plan's name
+//! and reads its limits; it never interprets the plan's id.
 //!
 //! The entry manifest (the core's `library::registry`) is read strictly in
 //! both directions, as records are: its signatures cover its canonical

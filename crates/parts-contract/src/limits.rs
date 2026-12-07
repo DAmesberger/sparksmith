@@ -51,6 +51,10 @@ pub const MAX_TARGET_BYTES: usize = 8000;
 pub const MAX_MANIFEST_BYTES: u64 = 320 * 1024;
 /// Characters of a publisher slug.
 pub const MAX_PUBLISHER: usize = 39;
+/// Characters of a plan's id.
+pub const MAX_PLAN_ID: usize = 32;
+/// Characters of a plan's name.
+pub const MAX_PLAN_NAME: usize = 64;
 /// Characters of an entry's or a project's name.
 pub const MAX_NAME: usize = 64;
 /// Characters of an entry's title.

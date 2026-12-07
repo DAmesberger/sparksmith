@@ -128,6 +128,15 @@ slug!(
     "a name"
 );
 
+slug!(
+    /// A plan's id in the server's plans file (`free`, `personal`, …).
+    /// Data, never a word a client interprets.
+    PlanId,
+    1,
+    crate::limits::MAX_PLAN_ID,
+    "a plan id"
+);
+
 /// An entry: `publisher/name`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]

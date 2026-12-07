@@ -13,7 +13,7 @@
 //! | [`version`] | the contract's version and what may change within it |
 //! | [`route`] | every route: method, path, query, sign-in, limits, caching |
 //! | [`documents`] | index, shard, search reply, bundle reply |
-//! | [`account`] | device sign-in, account, token, role, plan and its limits |
+//! | [`account`] | device sign-in, account, token, role, plan (data) and its limits |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | project revisions, previews, BOM, share page |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |

@@ -182,29 +182,37 @@ fn approved() -> DeviceTokenReply {
 /// `GET /v1/account` of the fixture registry.
 fn account_reply() -> Account {
     use sparksmith_parts_contract::account::{Plan, PlanLimits, Role, Usage};
-    use sparksmith_parts_contract::publish::{Publisher, PublisherSlug};
+    use sparksmith_parts_contract::publish::{PlanId, Publisher, PublisherSlug, Text};
     let (key, _) = sparksmith_parts_contract::sign::sign_for_test(PUBLISHER_SEED, b"");
+    let plan = PlanId::parse("free")
+        .zip(Text::new("Free"))
+        .map(|(id, name)| {
+            Box::new(Plan {
+                id,
+                name,
+                limits: PlanLimits {
+                    private_parts: Some(25),
+                    private_projects: Some(1),
+                    link: false,
+                    storage_bytes: 1 << 30,
+                    revision_bytes: 64 << 20,
+                    gate_per_day: 20,
+                },
+            })
+        });
     Account {
         id: "a1".into(),
         email: "maker@example.com".into(),
         display_name: String::new(),
         providers: vec!["email".into()],
         role: Role::User,
-        plan: Plan::Free,
+        plan,
         publisher: PublisherSlug::parse("maker").map(|slug| {
             Box::new(Publisher {
                 slug,
                 keys: vec![key],
             })
         }),
-        limits: Some(Box::new(PlanLimits {
-            private_parts: Some(25),
-            private_projects: Some(1),
-            link: false,
-            storage_bytes: 1 << 30,
-            revision_bytes: 64 << 20,
-            gate_per_day: 20,
-        })),
         usage: Some(Box::new(Usage {
             private_parts: 3,
             private_projects: 1,
@@ -712,7 +720,7 @@ fn publishing_vectors(
         Route::Withdraw(id.clone()),
         Route::DeleteVersion(entry.clone()),
         Route::ReviewQueue(page),
-        Route::Review(entry),
+        Route::Review(entry.clone()),
         Route::ModeratePart(id),
         Route::ModerateProject(project.clone()),
         Route::MyProjects(page),
@@ -726,10 +734,12 @@ fn publishing_vectors(
         Route::Notice,
         Route::DataReport,
         Route::Export,
+        Route::Manifest(entry),
     ];
     let line = |method: &str, target: &str| (method.to_owned(), target.to_owned());
     let refused = vec![
         line("GET", "/v1/publisher"),
+        line("POST", "/v1/entries/maker/ex-r0603/1.0.0/manifest"),
         line("POST", "/v1/parts/Maker/ex-r0603/visibility"),
         line("POST", "/v1/parts/maker/ex--r0603/withdraw"),
         line("DELETE", "/v1/parts/maker/ex-r0603/1.0"),

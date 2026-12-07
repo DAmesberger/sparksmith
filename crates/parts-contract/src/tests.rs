@@ -292,7 +292,7 @@ fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
     let upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
     assert!(!upload.decode()?.file.is_empty());
     let account = decode_account(vectors::ACCOUNT)?;
-    assert!(account.publisher.is_some() && account.limits.is_some());
+    assert!(account.publisher.is_some() && account.plan.is_some());
     // The tombstone and the allowance refusal are error bodies.
     let removed = ErrorBody::read(vectors::REMOVED);
     assert_eq!(removed.error.code, crate::status::codes::CONTENT_REMOVED);
@@ -443,6 +443,15 @@ fn routes_say_who_may_ask_and_what_may_be_kept() -> Fallible {
         }
         assert!(route.max_request() == 0 || route.method() != Method::Get);
     }
+    // The manifest vector is the reply of its manifest route.
+    let manifest = Route::parse("GET", "/v1/entries/maker/ex-r0603/1.0.0/manifest")
+        .map_err(|e| format!("{e:?}"))?;
+    assert_eq!(manifest.auth(), Auth::WhenSignedIn);
+    let entry: Value = crate::decode_reply(&manifest, vectors::MANIFEST)?;
+    assert_eq!(
+        (entry["id"].as_str(), entry["version"].as_str()),
+        (Some("maker/ex-r0603"), Some("1.0.0"))
+    );
     let moderation = Route::parse("POST", "/v1/admin/parts/maker/ex-r0603/moderation");
     assert_eq!(moderation.map(|r| r.role()), Ok(Some(Role::Admin)));
     assert_eq!(

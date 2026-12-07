@@ -4,8 +4,9 @@ use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
     DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES,
-    MAX_LIST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
-    MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
+    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
+    MAX_REPORT_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES,
+    MAX_TARGET_BYTES,
 };
 use crate::project::{ProjectRef, ShareFile};
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
@@ -155,6 +156,13 @@ pub enum Route {
     DataReport,
     /// `GET /v1/account/export`: [`crate::legal::AccountExport`].
     Export,
+    /// `GET /v1/entries/{publisher}/{name}/{version}/manifest`: the
+    /// version's entry manifest, its canonical bytes as the registry last
+    /// signed them (countersigned once it passed the gate). Anyone may ask
+    /// for a public or link version; a private one answers its owner only,
+    /// and 404 to anyone else, with `Cache-Control: private, no-store`. Its
+    /// trust and previews may change after review, so it is revalidated.
+    Manifest(EntryRef),
 }
 
 /// Why a request is no route of the contract.
@@ -197,7 +205,8 @@ impl Route {
             | Self::ProjectFile(..)
             | Self::Share(_)
             | Self::ShareFile(..)
-            | Self::Export => Method::Get,
+            | Self::Export
+            | Self::Manifest(_) => Method::Get,
         }
     }
 
@@ -247,6 +256,10 @@ impl Route {
             Self::Notice => "/v1/reports".into(),
             Self::DataReport => "/v1/reports/data".into(),
             Self::Export => "/v1/account/export".into(),
+            Self::Manifest(e) => format!(
+                "/v1/entries/{}/{}/{}/manifest",
+                e.id.publisher, e.id.name, e.version
+            ),
         }
     }
 
@@ -272,7 +285,7 @@ impl Route {
 
     pub fn auth(&self) -> Auth {
         match self {
-            Self::Bundle(_) => Auth::WhenSignedIn,
+            Self::Bundle(_) | Self::Manifest(_) => Auth::WhenSignedIn,
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
@@ -328,6 +341,7 @@ impl Route {
             Self::Share(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
+            Self::Manifest(_) => MAX_MANIFEST_BYTES,
             Self::DeviceCode
             | Self::DeviceToken
             | Self::Account
@@ -362,9 +376,11 @@ impl Route {
 
     pub fn caching(&self) -> Caching {
         match self {
-            Self::Index | Self::Search(_) | Self::Share(_) | Self::ShareFile(..) => {
-                Caching::Revalidate
-            }
+            Self::Index
+            | Self::Search(_)
+            | Self::Share(_)
+            | Self::ShareFile(..)
+            | Self::Manifest(_) => Caching::Revalidate,
             Self::Shard(_) => Caching::Immutable,
             Self::Bundle(_) | Self::ProjectFile(..) => Caching::ImmutablePrivate,
             _ => Caching::Never,
@@ -437,6 +453,7 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
     };
     Ok(match segments.as_slice() {
         ["shards", hash] => ContentHash::parse(hash).map(Route::Shard),
+        ["entries", p, n, v, "manifest"] => version(entry(p, n), v).map(Route::Manifest),
         ["bundles", lineage, revision] => (|| {
             Some(Route::Bundle(SourceRevision {
                 lineage: SourceLineageId::parse(lineage)?,

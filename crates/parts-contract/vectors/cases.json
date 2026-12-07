@@ -130,6 +130,10 @@
     [
       "GET",
       "/v1/account/export"
+    ],
+    [
+      "GET",
+      "/v1/entries/maker/ex-r0603/1.0.0/manifest"
     ]
   ],
   "refused": [
@@ -184,6 +188,10 @@
     [
       "GET",
       "/v1/publisher"
+    ],
+    [
+      "POST",
+      "/v1/entries/maker/ex-r0603/1.0.0/manifest"
     ],
     [
       "POST",
