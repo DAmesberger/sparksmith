@@ -48,8 +48,9 @@ pub const MAX_WIDTH: f32 = 560.0;
 pub const DEFAULT_WIDTH: f32 = 360.0;
 /// The folded column: a strip with the state dot.
 pub const STRIP_WIDTH: f32 = 30.0;
-/// The composer's lines before it scrolls.
+/// The composer's minimum and maximum visible lines before it scrolls.
 const COMPOSER_ROWS: usize = 3;
+const COMPOSER_MAX_ROWS: usize = 6;
 /// The longest message the composer sends, in bytes.
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
 /// The most files one message carries.
@@ -430,7 +431,8 @@ impl Assistant {
         self.refresh_mentions(ui.ctx(), now, cards.attached());
         // The composer keeps its room at the bottom; the transcript takes
         // the rest and follows the newest item.
-        let composer = composer_height(ui, !self.files.is_empty())
+        let edit_rows = self.composer_rows(ui);
+        let composer = composer_height(ui, !self.files.is_empty(), edit_rows)
             + self.slash_height()
             + self.mention_height();
         let transcript = (ui.available_height() - composer).max(t.control_height * 2.0);
@@ -478,14 +480,30 @@ impl Assistant {
             crate::run_blocks::drawn(&ctx, at)
         });
         crate::run_blocks::steer(&ctx, self.steer);
-        if actions.iter().any(|a| matches!(a, Action::Send)) {
+        if actions.iter().any(|a| {
+            matches!(
+                a,
+                Action::Send
+                    | Action::Question { .. }
+                    | Action::Card(_)
+                    | Action::Answer { .. }
+                    | Action::Continue(_)
+            )
+        }) {
             self.follow = true;
         }
         kit::rule(ui);
         self.slash_menu(ui, cards, &mut actions);
         self.mention_menu(ui);
-        self.composer(ui, now, &mut actions);
+        self.composer(ui, now, edit_rows, &mut actions);
         actions
+    }
+
+    /// Resume following the end of the transcript (e.g. when a new or updated
+    /// workflow card is placed at the bottom).
+    pub(crate) fn follow_end(&mut self) {
+        self.follow = true;
+        self.steer = None;
     }
 
     /// Whether the chat's own scroll (a reveal, a step brought into view)
@@ -689,7 +707,7 @@ impl Assistant {
                     }
                 }
                 Item::Run(key) => self.blocks.show_key(ui, *key, engine),
-                Item::Condensed { line, record } | Item::Nudged { line, note: record } => {
+                Item::Condensed { line, record } => {
                     kit::rule(ui);
                     if disclosure(ui, open, line, "", None).clicked() {
                         toggled = Some(index);
@@ -922,7 +940,22 @@ impl Assistant {
             .retain(|p| text.contains(&format!("@{}", mentions::file_name(p))));
     }
 
-    fn composer(&mut self, ui: &mut Ui, now: &Now, actions: &mut Vec<Action>) {
+    /// Visible rows for the composer input, growing smoothly with content up
+    /// to [`COMPOSER_MAX_ROWS`] before scrolling internally so `Send`/`Stop`
+    /// never clip off-screen.
+    fn composer_rows(&self, ui: &Ui) -> usize {
+        let width = (ui.available_width() - Tokens::get().space_8 * 2.0).max(40.0);
+        let char_w = (ui.text_style_height(&egui::TextStyle::Body) * 0.52).max(5.0);
+        let per_line = (width / char_w).floor().max(1.0) as usize;
+        let visual: usize = self
+            .composer
+            .split('\n')
+            .map(|line| (line.chars().count().max(1)).div_ceil(per_line))
+            .sum();
+        visual.clamp(COMPOSER_ROWS, COMPOSER_MAX_ROWS)
+    }
+
+    fn composer(&mut self, ui: &mut Ui, now: &Now, edit_rows: usize, actions: &mut Vec<Action>) {
         let t = Tokens::get();
         kit::note(ui, &now.context);
         let id = Self::composer_id();
@@ -972,19 +1005,29 @@ impl Assistant {
                 }
             }
         }
-        let edit = egui::TextEdit::multiline(&mut self.composer)
-            .id(id)
-            .hint_text(if answering {
-                "Answer the card, or in your own words here"
-            } else {
-                "Ask about this design… @ adds a file"
-            })
-            .desired_rows(COMPOSER_ROWS)
-            .desired_width(ui.available_width())
-            .char_limit(MAX_MESSAGE_BYTES);
-        if ui.add(edit).changed() {
-            self.chip_paths(ui.ctx(), false);
-        }
+        let line = ui.text_style_height(&egui::TextStyle::Body);
+        let edit_height = line * edit_rows as f32 + t.space_8 * 2.0;
+        let min_edit_height = line * COMPOSER_ROWS as f32 + t.space_8 * 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt("assistant-composer-scroll")
+            .max_height(edit_height)
+            .min_scrolled_height(min_edit_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut self.composer)
+                    .id(id)
+                    .hint_text(if answering {
+                        "Answer the card, or in your own words here"
+                    } else {
+                        "Ask about this design… @ adds a file"
+                    })
+                    .desired_rows(edit_rows)
+                    .desired_width(ui.available_width())
+                    .char_limit(MAX_MESSAGE_BYTES);
+                if ui.add(edit).changed() {
+                    self.chip_paths(ui.ctx(), false);
+                }
+            });
         ui.add_space(t.space_2);
         kit::actions(ui, |ui| {
             if busy {
@@ -999,14 +1042,12 @@ impl Assistant {
             }
             if self.conversation.state == State::Running {
                 let usage = &self.conversation.usage;
+                let seconds = usage.seconds.max(self.conversation.elapsed_seconds());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
                 kit::note(
                     ui,
-                    &usage_line(
-                        usage.requests,
-                        usage.tokens,
-                        usage.seconds,
-                        usage.usage_estimated,
-                    ),
+                    &usage_line(usage.requests, usage.tokens, seconds, usage.usage_estimated),
                 );
             }
         });
@@ -1024,13 +1065,13 @@ pub const TRY_AGAIN_MESSAGE: &str =
     "The connection went silent before you were done. Continue where you stopped.";
 
 /// The height the composer, its chips and its context line take.
-fn composer_height(ui: &Ui, chips: bool) -> f32 {
+fn composer_height(ui: &Ui, chips: bool, edit_rows: usize) -> f32 {
     let t = Tokens::get();
     let line = ui.text_style_height(&egui::TextStyle::Body);
     let chips = if chips { t.control_height } else { 0.0 };
     chips
         + t.font_small * 1.6
-        + line * COMPOSER_ROWS as f32
+        + line * edit_rows as f32
         + t.space_8 * 2.0
         + t.space_4
         + t.control_height
@@ -1415,24 +1456,27 @@ fn summary(ui: &mut Ui, card: &TurnSummary, now: &Now, last: bool, actions: &mut
             && !split
             && (now.content_revision..=now.revision).contains(&card.after)
             && now.undo_label.as_deref() == Some(card.label.as_str());
-        kit::actions(ui, |ui| {
-            if ui_kit::button(ui, "Undo turn", Button::Enabled(undoable)).clicked() {
-                actions.push(Action::UndoTurn(card.id));
-            }
-            if ui_kit::button(ui, "Show", Button::Enabled(!card.show.is_empty())).clicked() {
-                actions.push(Action::Show(card.id));
-            }
-            if let Some(limit) = &card.limit
-                && ui_kit::button(
-                    ui,
-                    if limit.silence { TRY_AGAIN } else { CONTINUE },
-                    Button::Enabled(last && !limit.continued),
-                )
-                .clicked()
-            {
-                actions.push(Action::Continue(card.id));
-            }
-        });
+        let has_show = !card.show.is_empty();
+        if changed || has_show || card.limit.is_some() {
+            kit::actions(ui, |ui| {
+                if changed && ui_kit::button(ui, "Undo turn", Button::Enabled(undoable)).clicked() {
+                    actions.push(Action::UndoTurn(card.id));
+                }
+                if has_show && ui_kit::button(ui, "Show", Button::Enabled(true)).clicked() {
+                    actions.push(Action::Show(card.id));
+                }
+                if let Some(limit) = &card.limit
+                    && ui_kit::button(
+                        ui,
+                        if limit.silence { TRY_AGAIN } else { CONTINUE },
+                        Button::Enabled(last && !limit.continued),
+                    )
+                    .clicked()
+                {
+                    actions.push(Action::Continue(card.id));
+                }
+            });
+        }
     });
 }
 

@@ -1087,11 +1087,10 @@ fn summary_card(
         others: Vec::new(),
         issues_new,
         issues_resolved,
-        new_issues: new
-            .iter()
-            .filter_map(|f| f["message"].as_str().map(str::to_owned))
-            .take(NAMED_ISSUES)
-            .collect(),
+        new_issues: dedup_issue_messages(
+            new.iter().filter_map(|f| f["message"].as_str()),
+            NAMED_ISSUES,
+        ),
         usage: outcome.usage,
         before: turn.revision,
         after: engine.revision(),
@@ -1239,6 +1238,33 @@ fn collection(path: &str) -> String {
     capital(&words)
 }
 
+/// Deduplicate issue messages in first-seen order, appending `(×N)` when the
+/// same message repeats, and cap at `limit` unique lines.
+fn dedup_issue_messages<'a>(
+    messages: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> Vec<String> {
+    let mut counts: Vec<(&'a str, usize)> = Vec::new();
+    for msg in messages {
+        if let Some((_, count)) = counts.iter_mut().find(|(m, _)| *m == msg) {
+            *count += 1;
+        } else {
+            counts.push((msg, 1));
+        }
+    }
+    counts
+        .into_iter()
+        .take(limit)
+        .map(|(msg, count)| {
+            if count > 1 {
+                format!("{msg} (×{count})")
+            } else {
+                msg.to_owned()
+            }
+        })
+        .collect()
+}
+
 fn capital(text: &str) -> String {
     let mut chars = text.chars();
     chars
@@ -1301,6 +1327,32 @@ mod tests {
         assert_eq!(
             Kind::of(&q("library.publish_to_folder", Vec::new())),
             Kind::PublishLibrary
+        );
+    }
+
+    #[test]
+    fn duplicate_new_issues_collapse_with_counts() {
+        let msgs = [
+            "Unrouted connection on net GND",
+            "Silkscreen overlaps pad",
+            "Unrouted connection on net GND",
+            "Unrouted connection on net GND",
+            "Board outline missing",
+        ];
+        assert_eq!(
+            dedup_issue_messages(msgs, 5),
+            vec![
+                "Unrouted connection on net GND (×3)",
+                "Silkscreen overlaps pad",
+                "Board outline missing",
+            ]
+        );
+        assert_eq!(
+            dedup_issue_messages(msgs, 2),
+            vec![
+                "Unrouted connection on net GND (×3)",
+                "Silkscreen overlaps pad",
+            ]
         );
     }
 }

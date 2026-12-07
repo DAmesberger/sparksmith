@@ -21,7 +21,11 @@ impl Package<'_> {
     pub(super) fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         let app = dir.join(format!("{}.app", product::NAME));
         let contents = app.join("Contents");
-        self.programs(&contents.join("MacOS"))?;
+        let macos_bin = contents.join("MacOS");
+        self.programs(&macos_bin)?;
+        for (_, binary) in super::PROGRAMS {
+            super::macos_dylibs::sanitize_binary(&macos_bin.join(binary))?;
+        }
         let resources = contents.join("Resources");
         self.library(&resources.join("library"))?;
         self.examples(&resources.join("examples"))?;

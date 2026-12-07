@@ -187,12 +187,6 @@ pub enum Item {
         line: String,
         record: String,
     },
-    /// Where the harness asked the model to act or ask the person after a
-    /// long read without a change: its line, and the note it sent.
-    Nudged {
-        line: String,
-        note: String,
-    },
 }
 
 /// The transcript, its state and the use of the turn running.
@@ -202,6 +196,9 @@ pub struct Conversation {
     pub state: State,
     /// Use of the turn running so far.
     pub usage: Use,
+    /// When the running turn started, so the live timer ticks every second
+    /// even before the first whole minute elapses.
+    started: Option<std::time::Instant>,
     /// The tokens of every turn that ended, as the provider reported them.
     pub spent: Usage,
     pub spent_estimated: bool,
@@ -219,6 +216,7 @@ impl Default for Conversation {
             items: Vec::new(),
             state: State::Idle,
             usage: Use::default(),
+            started: None,
             spent: Usage::default(),
             spent_estimated: false,
             limits: None,
@@ -247,6 +245,39 @@ impl Conversation {
         }
     }
 
+    /// Move an existing workflow card `key` to the end of the transcript so
+    /// an updated offer surfaces where the person is looking.
+    pub fn move_workflow_to_end(&mut self, key: u64) {
+        let Some(pos) = self
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Workflow(k) if *k == key))
+        else {
+            return;
+        };
+        if pos + 1 == self.items.len() {
+            return;
+        }
+        let item = self.items.remove(pos);
+        for slot in [&mut self.reply_at, &mut self.reasoning_at] {
+            if let Some(i) = slot {
+                if *i == pos {
+                    *slot = None;
+                } else if *i > pos {
+                    *i -= 1;
+                }
+            }
+        }
+        self.items.push(item);
+    }
+
+    /// Wall-clock seconds elapsed since the current turn started, or `0.0`
+    /// when idle.
+    pub fn elapsed_seconds(&self) -> f64 {
+        self.started
+            .map_or(0.0, |since| since.elapsed().as_secs_f64())
+    }
+
     /// A message sent: a turn starts.
     pub fn sent(&mut self, text: String, context: String, attachments: Vec<String>) {
         self.push(Item::You {
@@ -256,6 +287,7 @@ impl Conversation {
         });
         self.state = State::Running;
         self.usage = Use::default();
+        self.started = Some(std::time::Instant::now());
         self.reply_at = None;
         self.reasoning_at = None;
     }
@@ -299,14 +331,9 @@ impl Conversation {
                     "Older tool replies the model had read were cleared; it asks again when it needs them.".into()
                 }),
             }),
-            Event::Nudged { tokens: read, note } => self.push(Item::Nudged {
-                line: format!(
-                    "Asked the model to make the change or ask you · {} tokens read without a change",
-                    tokens(read)
-                ),
-                note,
-            }),
-            Event::Response { .. } | Event::Warning(_) => {}
+            // Internal harness nudges stay in diagnostics/traces rather than
+            // cluttering the user's chat transcript.
+            Event::Nudged { .. } | Event::Response { .. } | Event::Warning(_) => {}
         }
     }
 
@@ -429,6 +456,7 @@ impl Conversation {
                 continued: false,
             });
         }
+        self.started = None;
         self.state = match end {
             chat::End::Answered => State::Idle,
             chat::End::Stopped => State::Stopped,

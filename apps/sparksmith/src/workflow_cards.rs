@@ -205,6 +205,8 @@ pub(crate) struct WorkflowCards {
     next_key: u64,
     /// Keys added since [`Self::take_new`].
     fresh: Vec<u64>,
+    /// Keys of existing waiting cards updated in place since [`Self::take_updated`].
+    updated: Vec<u64>,
     /// What the person chose that the chat's run host carries out (W2):
     /// Accept and continue, Just chat, a run's answers, Stop.
     pub outbox: Vec<CardAction>,
@@ -275,6 +277,12 @@ impl WorkflowCards {
         std::mem::take(&mut self.fresh)
     }
 
+    /// The keys of existing waiting cards updated in place since last asked,
+    /// so the chat moves them to the bottom and scrolls them into view.
+    pub(crate) fn take_updated(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.updated)
+    }
+
     /// Draw the card `key` where the transcript holds it; answers what the
     /// person chose. A card dropped from the conversation draws nothing.
     pub(crate) fn show_key(&mut self, ui: &mut egui::Ui, key: u64) -> Option<CardAction> {
@@ -296,16 +304,21 @@ impl WorkflowCards {
     pub(crate) fn show_offer(&mut self, offer: Offer) -> String {
         let offer = self.filled(offer);
         let fields = self.offer_fields(&offer);
-        let waiting = self.items.iter_mut().rev().find_map(|item| match item {
-            Item::Offer {
-                card,
-                offer: old,
-                fields: own,
-                state: State::Waiting,
-            } if old.workflow == offer.workflow => Some((card.clone(), old, own)),
-            _ => None,
-        });
-        if let Some((card, old, own)) = waiting {
+        let waiting = self
+            .items
+            .iter_mut()
+            .enumerate()
+            .rev()
+            .find_map(|(idx, item)| match item {
+                Item::Offer {
+                    card,
+                    offer: old,
+                    fields: own,
+                    state: State::Waiting,
+                } if old.workflow == offer.workflow => Some((idx, card.clone(), old, own)),
+                _ => None,
+            });
+        if let Some((idx, card, old, own)) = waiting {
             for field in fields {
                 let name = input_name(&field.card);
                 if !offer.inputs.contains_key(&name) {
@@ -321,6 +334,11 @@ impl WorkflowCards {
             old.missing = offer.missing;
             if !offer.why.is_empty() {
                 old.why = offer.why;
+            }
+            if let Some(&key) = self.keys.get(idx)
+                && !self.updated.contains(&key)
+            {
+                self.updated.push(key);
             }
             self.open_requested = true;
             return card;

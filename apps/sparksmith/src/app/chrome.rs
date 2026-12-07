@@ -123,7 +123,8 @@ pub(super) fn browser_range(room: f32, overlay: bool) -> std::ops::RangeInclusiv
 pub(super) fn layout(area: Rect, mode: BrowserMode, width: f32) -> Layout {
     let t = Tokens::get();
     let area = area.shrink(SHELL_GAP);
-    let card = t.form_card_width.min(area.width() * 0.4).max(0.0);
+    let extra = ((area.width() - 1000.0) * 0.12).clamp(0.0, 56.0);
+    let card = (t.form_card_width + extra).min(area.width() * 0.4).max(0.0);
     let inspector = Rect::from_min_max(pos2(area.right() - card, area.top()), area.max);
     let docked = docks(area.width(), card);
     let shown = match mode {

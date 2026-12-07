@@ -105,10 +105,19 @@ impl App {
                 );
             }
         }
+        let mut surfaced = false;
         for key in self.workflow_cards.take_new() {
             self.assistant
                 .conversation
                 .push(crate::assistant::Item::Workflow(key));
+            surfaced = true;
+        }
+        for key in self.workflow_cards.take_updated() {
+            self.assistant.conversation.move_workflow_to_end(key);
+            surfaced = true;
+        }
+        if surfaced {
+            self.assistant.follow_end();
         }
         if std::mem::take(&mut self.workflow_cards.open_requested) {
             self.assistant.open = true;

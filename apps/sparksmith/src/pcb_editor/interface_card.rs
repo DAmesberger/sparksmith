@@ -1131,7 +1131,7 @@ impl PcbEditor {
         let linking = self.interface.linking.is_some();
         kit::section(ui, "pcb-interface", "Interface", true, Some(count), |ui| {
             kit::row(ui, "Status", |ui| {
-                kit::status_chip(ui, state.level(), &state.words());
+                kit::state_chip(ui, state.level(), &state.words());
             });
             kit::row(ui, "Published", |ui| {
                 let summary = match (&design, shown.list.published) {

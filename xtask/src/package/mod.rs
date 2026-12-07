@@ -11,6 +11,8 @@
 //! `dist` profile. Nothing is published. The licence gates run first. `docs/packages.md` has the rest.
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod macos_dylibs;
 mod notices;
 #[cfg(any(target_os = "macos", test))]
 mod signing;
