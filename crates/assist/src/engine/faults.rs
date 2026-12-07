@@ -649,6 +649,26 @@ pub fn find_runs(root: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// The run's portable name below `root`, always joining path segments with
+/// `/` so reports and JSON match across operating systems.
+pub fn run_name(root: &Path, run: &Path) -> String {
+    let below = run.strip_prefix(root).unwrap_or(run);
+    let segments: Vec<String> = below
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if !segments.is_empty() {
+        segments.join("/")
+    } else {
+        run.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+}
+
 /// The sorted faults as tables: the runs per model, the top kinds per model
 /// with what each suggests, the groups, and what no rule took.
 pub fn table(sorted: &Sorted, top: usize) -> String {

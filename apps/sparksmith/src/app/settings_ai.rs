@@ -934,6 +934,32 @@ fn model_choice(
             .connection
             .as_deref()
             .is_none_or(|c| c == quick.draft.name);
+    // Poll a running connection check before drawing the action buttons so
+    // the frame that displays the verdict also re-enables Test connection
+    // and hides Stop.
+    if let Check::Running(rx, _) = &quick.check {
+        match rx.try_recv() {
+            Ok(Ok(checked)) => {
+                // A new connection's context is its shipped choice's, so
+                // the server's value goes in; a saved one's may be the
+                // person's, so it is only offered ([`context_rows`]).
+                let filled = quick.at.is_none()
+                    && match (&checked.context, quick.draft.capabilities.as_mut()) {
+                        (Some(reported), Some(c)) if c.context_tokens != reported.tokens => {
+                            c.context_tokens = reported.tokens;
+                            true
+                        }
+                        _ => false,
+                    };
+                quick.check = Check::Passed(checked, filled);
+            }
+            Ok(Err(why)) => quick.check = Check::Failed(why),
+            Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                quick.check = Check::Failed("The test ended without an answer".into());
+            }
+        }
+    }
     let running = matches!(quick.check, Check::Running(..));
     let mut save = false;
     let mut test = false;
@@ -976,29 +1002,7 @@ fn model_choice(
     if test {
         let silence = Network::silence(settings.network_or(shipped).check);
         quick.check = start_check(ui.ctx(), checker, &quick.draft, &quick.key, silence);
-    }
-    if let Check::Running(rx, _) = &quick.check {
-        match rx.try_recv() {
-            Ok(Ok(checked)) => {
-                // A new connection's context is its shipped choice's, so
-                // the server's value goes in; a saved one's may be the
-                // person's, so it is only offered ([`context_rows`]).
-                let filled = quick.at.is_none()
-                    && match (&checked.context, quick.draft.capabilities.as_mut()) {
-                        (Some(reported), Some(c)) if c.context_tokens != reported.tokens => {
-                            c.context_tokens = reported.tokens;
-                            true
-                        }
-                        _ => false,
-                    };
-                quick.check = Check::Passed(checked, filled);
-            }
-            Ok(Err(why)) => quick.check = Check::Failed(why),
-            Err(std::sync::mpsc::TryRecvError::Empty) => ui.ctx().request_repaint(),
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                quick.check = Check::Failed("The test ended without an answer".into());
-            }
-        }
+        ui.ctx().request_repaint();
     }
     match &quick.check {
         Check::Idle => {}

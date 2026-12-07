@@ -713,10 +713,8 @@ fn faults_count_per_model_stage_and_subject() -> Result<(), String> {
     assert_eq!(found.len(), 3);
     for folder in &found {
         let seen = inspect(folder, &Options::default());
-        let name = folder
-            .strip_prefix(root.path())
-            .map_err(|e| e.to_string())?;
-        runs.push(sort_run(&seen, &rules, &name.to_string_lossy(), None));
+        let name = faults::run_name(root.path(), folder);
+        runs.push(sort_run(&seen, &rules, &name, None));
     }
     let sorted = sort(runs, &rules);
     let cut = sorted

@@ -9,7 +9,7 @@ use sparksmith_assist::engine::inspect::{self, Inspection, Options};
 use sparksmith_core::product::SHORT_NAME as CLI;
 use sparksmith_io::shipped::{Shelf, ShippedLibrary};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub const USAGE: &str = "run-inspect RUN_DIR [--step N] [--json]
                                    one plugin run (an app run's folder or a bench case's) as a
@@ -114,19 +114,6 @@ pub fn inspect(args: &[String]) -> Result<()> {
     }
 }
 
-/// The run's name below the folder it was found in.
-fn run_name(root: &Path, run: &Path) -> String {
-    let below = run.strip_prefix(root).unwrap_or(run);
-    let name = below.to_string_lossy().into_owned();
-    if name.is_empty() {
-        run.file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    } else {
-        name
-    }
-}
-
 /// `run-faults DIR... [--corpus DIR] [--rules FILE]... [--top N] [--json]`.
 pub fn faults(args: &[String]) -> Result<()> {
     let usage = || format!("usage: {CLI} {USAGE}");
@@ -197,10 +184,10 @@ pub fn faults(args: &[String]) -> Result<()> {
                     root.file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    run_name(root, &folder)
+                    faults::run_name(root, &folder)
                 )
             } else {
-                run_name(root, &folder)
+                faults::run_name(root, &folder)
             };
             runs.push(faults::sort_run(&inspection, &rules, &name, case.as_ref()));
             all_rules = all_rules.then(rules);
