@@ -1,6 +1,6 @@
 # Decision engine: plugins in the AI flow
 
-**Status:** milestones M1 and M2 built but for E2; M3 under way; M4 and the extension slices to come (§9). Built: the contract (E0, [decision engine](../decision-engine.md)), the host loop (E1, `crates/assist/src/engine/`), the chat's components, the run block with its larger window, and the views (E3–E5), the bench and the measurement of every run (T1), the part plugin from the library lookup to publishing (P1–P6, `plugins/part-design/`), the KiCad translator as entries (K0) and the KiCad-import plugin (K1, `plugins/kicad-import/`). A plugin runs in the window's chat as one block, on the person's model, with every run kept and measured. The plugins' bundles ship in the library, `library/assist/workflows/<id>/`, beside the workflows; their sources and corpus stay in `plugins/<id>/`. A person's copy runs in place of a shipped one only when its version is newer, and is named either way; `library/assist/workflows/versions.lock` (`cargo xtask workflows --check`) holds each bundle's version to its files and its `needs` to the entries it calls. The spike in `spikes/decision-engine/` is not product. Estimates are agent hours. Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [extension surface](../extension-surface.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [generator plugins](../generator-plugins.md).
+**Status:** milestones M1 and M2 built but for E2; M3 under way; M4 and the extension slices to come (§9). Built: the contract (E0, [decision engine](../decision-engine.md)), the host loop (E1, `crates/assist/src/engine/`), the chat's components, the run block with its larger window, and the views (E3–E5), the bench and the measurement of every run (T1), the part plugin from the library lookup to publishing (P1–P6, `plugins/part-design/`), the KiCad translator as entries (K0) and the KiCad-import plugin (K1, `plugins/kicad-import/`). A plugin runs in the window's chat as one block, on the person's model, with every run kept and measured. The plugins' bundles ship in the library, `library/assist/workflows/<id>/`, beside the workflows; their sources and corpus stay in `plugins/<id>/`. A person's copy runs in place of a shipped one only when its version is newer, and is named either way; `library/assist/workflows/versions.lock` (`cargo xtask workflows --check`) holds each bundle's version to its files and its `needs` to the entries it calls. Estimates are agent hours. Related: [agent harness](agent-harness.md), [extension ABI](extension-abi-design.md), [extension surface](../extension-surface.md), [assistant panel](../assistant-panel.md), [workflow format](../workflow-format.md), [generator plugins](../generator-plugins.md).
 
 The founder's brief (25 November 2026): "we need the decision engine now. it should be invoked like skills are, but with neurosymbolic options. so basically we have plugins that can plug into the AI flow, and get triggered like skills are. but they can have custom logic, loops, etc, etc. (basically custom harnesses). one of them should be part design, one of them should be kicad import, etc, etc."
 
@@ -827,34 +827,3 @@ About 60–89 hours. X1 and X3 are independent of the rest; X5 and resident runs
 - A store or sharing of third-party plugins.
 - Model requests answered through MCP sampling.
 - Fine-tuning. The corpus and the per-decision scores are what it would need first.
-
-## Appendix: the spike
-
-`spikes/decision-engine/` is its own small workspace, so no workspace member, gate or lock file of the product changes. `module/` is the plugin, written on the contract's wire types (`sparksmith_generator_abi::step`, [the contract](../decision-engine.md)): a toy part design that reads two pages as a parallel group, asks the model for a pin table, checks it with a rule of its own and an engine check, asks again with the refusal while the harness's policy allows, hands it to the person when not, lets the person choose the generator, records its settled decisions in the host's ledger, names an undo step and makes the part. `host/` drives it on `sparksmith_generators::WasmiRuntime` with `Limits::DEFAULT`, through `Loaded::invoke_raw`, with the ABI's own `Invoke` envelope (`step::invoke`), and holds every output to `Output::check`.
-
-Measured on 25 November 2026 on the shared build machine (under load, so the times are a range; fuel is exact). The module has no imports and no float instruction (it loads under the host's strict configuration), and loads and compiles in 7–10 ms.
-
-| Scenario | Checks | Result |
-|---|---|---|
-| A. The full run: the engine check refuses twice, the person chooses the generator | Ends made; three model requests, the second and third carrying the refusal; three checks, one generate; one card; the host's ledger holds the pin table, twice verified, and the person's choice; the state holds no decision; one undo step named | Pass, 11 steps |
-| B. Replay of the 11 recorded events, no model, no surface | Each reply byte-identical; each step's fuel equal; again in a second runtime | Pass |
-| C. Stop while the second check is out | Ends cancelled; nothing open; nothing made; a late reply changes nothing | Pass |
-| D. The host dies with a model request out; the state is written to a file, a new runtime loads the module and reads it | `resume` says again exactly what was open and leaves the state as it was; the run ends in scenario A's final state byte for byte; the part is made once | Pass |
-| E. The two page reads answered in the other order | The same final state, byte for byte | Pass |
-| F. The harness's policy allows two attempts instead of three | The person is asked about the pin table, then the generator; the go-ahead is in the ledger | Pass |
-| G. The model gives four pins for five terminals | The plugin's own rule refuses before any engine call; asked again; checked once | Pass |
-| H. Cost, 25 runs each | See below | Measured |
-| I. Past the contract's bounds | 22 and 23 kB of ballast run; with 24 kB the host refuses the output: "The plugin's state is 24582 bytes, more than the 24576 a step carries"; a 30 kB start event is refused by the module | As the contract says |
-| J. The host's description check | `describe_raw` gives the ABI's description with one capability `step` of effect none; `describe` refuses it: "The plugin offers no \"generate-part\" capability" | One check to relax (slice E1) |
-
-| State carried | Fuel per step | Time per step (median) | Memory at the end |
-|---|---|---|---|
-| 0.6 KB (the toy's own) | 2.08–2.82 M; the 11-step run 27.6 M | 1.3–1.4 ms | 1.18 MiB |
-| 1.6 KB | 4.7–5.5 M | 1.9–2.1 ms | 1.18 MiB |
-| 8.6 KB | 22.8–29.5 M | 6.0–6.3 ms | 1.25 MiB |
-| 16.6 KB | 43.6–56.9 M | 10.6–11.4 ms | 1.31 MiB |
-| 22.6 KB | 59.1–77.5 M (15 % of the bound) | 13.8–14.7 ms | 1.38 MiB |
-
-The bound is 500 M fuel and 32 MiB. The time includes creating the instance, which every step does.
-
-**What the spike does not test:** a real model or surface; harness selection; `want` views of real replies; `data`, `sub`, items, open items, signals and the `changed` event (the toy answers these by doing nothing); a state near the cap made of many small records instead of one ballast string, which will cost more per kilobyte, so slice E1 repeats the measurement with a real plugin; the same run under the wasm32 build of the host.

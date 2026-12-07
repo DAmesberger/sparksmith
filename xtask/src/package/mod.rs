@@ -227,6 +227,7 @@ impl Package<'_> {
         self.programs(&dir.join("bin"))?;
         let share = dir.join("share");
         self.library(&share.join(product::SHORT_NAME).join("library"))?;
+        self.examples(&share.join(product::SHORT_NAME).join("examples"))?;
         self.licences(&share.join("doc").join(product::SHORT_NAME))?;
         let place = |source: PathBuf, target: PathBuf| copy(&source, &target);
         place(
@@ -294,6 +295,7 @@ impl Package<'_> {
     fn make(&self, dir: &Path, out: &Path, name: &str) -> Result<Vec<PathBuf>> {
         self.programs(dir)?;
         self.library(&dir.join("library"))?;
+        self.examples(&dir.join("examples"))?;
         self.licences(&dir.join("licences"))?;
         copy(
             &self.root.join("packaging/windows/file-type.ps1"),
@@ -341,6 +343,13 @@ impl Package<'_> {
             copy(&self.root.join(file), &dir.join(inside))?;
         }
         Ok(())
+    }
+
+    /// The bundled example board project so new users can open a real board
+    /// immediately from File > Open Example or the welcome card.
+    pub(super) fn examples(&self, dir: &Path) -> Result<()> {
+        const REL: &str = "esp32-s31-devboard/esp32-s31-devboard.sparksmith";
+        copy(&self.root.join("examples").join(REL), &dir.join(REL))
     }
 
     fn licences(&self, dir: &Path) -> Result<()> {

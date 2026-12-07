@@ -252,6 +252,10 @@ jobs:
 
   draft:
     needs: [version, sign]
+    if: |
+      always() &&
+      needs.version.result == 'success' &&
+      needs.sign.result == 'success'
     runs-on: ubuntu-22.04
     permissions:
       contents: write

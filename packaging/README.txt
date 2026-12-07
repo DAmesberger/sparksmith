@@ -5,6 +5,9 @@ An alpha: until the first release a newer version may refuse older project files
 
 START
 @START@
+Nothing requires an account or an AI key. To explore a real board right away,
+choose File > Open Example (or click Open ESP32-S31 example on the welcome
+card), press D for 3D, Ctrl+P / Cmd+P for commands, and F1 for offline help.
 
 NEEDS
 @NEEDS@
@@ -17,8 +20,9 @@ SPARKSMITH_CONFIG_DIR, SPARKSMITH_RECOVERY_DIR and SPARKSMITH_CACHE_DIR move
 them. Your projects are where you saved them.
 
 UPDATE
-Sparksmith does not look for updates. Put a newer package in this one's place;
-settings, recovery files and projects stay.
+Release packages check GitHub Releases for updates (Help > Check for Updates)
+and update in place on Linux and Windows. You can also replace this folder with
+a newer package; settings, recovery files and projects stay.
 
 REMOVE
 @REMOVE@

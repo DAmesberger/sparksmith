@@ -24,6 +24,7 @@ mod settings_window;
 mod shortcut_sheet;
 mod system_windows;
 mod update_host;
+mod welcome;
 mod window_host;
 pub(crate) mod window_state;
 mod workflow_host;
@@ -214,6 +215,9 @@ pub struct App {
     /// the error when the newer model failed. It is drawn after the issues
     /// badge, beside it.
     updating: Option<(egui::Rect, Option<String>)>,
+    /// First-launch welcome card over the empty canvas, carrying the engine
+    /// revision it was shown for so any edit dismisses it.
+    welcome: Option<u64>,
 }
 
 impl App {
@@ -243,11 +247,12 @@ impl App {
         let mut files = FileUi::new(cc, &engine);
         // `sparksmith FILE.sparksmith` opens that project through the file
         // workflow.
-        if let Some(path) = std::env::args_os()
+        let opened_arg = std::env::args_os()
             .skip(1)
             .map(PathBuf::from)
-            .find(|p| crate::open_documents::is_openable(p))
-        {
+            .find(|p| crate::open_documents::is_openable(p));
+        let welcome = opened_arg.is_none();
+        if let Some(path) = opened_arg {
             files.request(crate::open_documents::action(path));
         }
         // Files opened from Finder wake the UI (src/open_documents.rs).
@@ -332,7 +337,7 @@ impl App {
                 0.0,
             );
         }
-        Ok(Self::with_parts(
+        let mut app = Self::with_parts(
             &cc.egui_ctx,
             viewport::Viewport::new(render_state, &cc.egui_ctx),
             Parts {
@@ -346,7 +351,9 @@ impl App {
                 #[cfg(target_os = "macos")]
                 native_menu,
             },
-        ))
+        );
+        app.welcome = welcome.then(|| app.engine.revision());
+        Ok(app)
     }
 
     /// The app around what [`Self::new`] set up (a window's; a test's has
@@ -450,6 +457,7 @@ impl App {
             recent: Default::default(),
             recent_seen: None,
             updating: None,
+            welcome: None,
         }
     }
 
@@ -1518,6 +1526,7 @@ impl App {
             pending_import,
             after_commit,
             updating,
+            welcome,
             #[cfg(target_os = "macos")]
             menu_runs,
             ctx,
@@ -1567,6 +1576,7 @@ impl App {
             recent_seen: _,
         } = self;
         *opening = engine.opening();
+        *welcome = None;
         sources.forget_project();
         part.document_opened();
         pcb.document_opened();

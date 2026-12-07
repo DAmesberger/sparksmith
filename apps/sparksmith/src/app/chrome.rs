@@ -407,6 +407,33 @@ impl App {
                             blocks.show_larger(ui, engine);
                         },
                     );
+                } else if self.welcome == Some(self.engine.revision())
+                    && !self.files.prompting()
+                    && !self.files.busy()
+                    && !self.palette.is_open()
+                    && !self.settings_window.is_open()
+                {
+                    let has_example = super::welcome::example_board_path().is_some();
+                    if let Some(choice) = super::welcome::show(&ctx, layout.canvas, has_example) {
+                        self.welcome = None;
+                        match choice {
+                            super::welcome::Choice::OpenExample => self.open_example_board(),
+                            super::welcome::Choice::FirstBoardGuide => {
+                                self.window().show_workspace(Workspace::Schematic);
+                                self.help.open_topic("guide/first-board");
+                            }
+                            super::welcome::Choice::OpenProject => {
+                                self.files.request(crate::file_ui::Action::Open);
+                            }
+                            super::welcome::Choice::ConnectAi => {
+                                self.settings_window.ai.focus_connection();
+                                if !self.settings_window.is_open() {
+                                    self.settings_window.toggle();
+                                }
+                            }
+                            super::welcome::Choice::Dismiss => {}
+                        }
+                    }
                 }
                 if let Some(rect) = layout.browser {
                     let summary = browser::summary(&self.engine);

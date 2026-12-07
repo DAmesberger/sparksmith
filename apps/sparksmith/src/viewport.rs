@@ -130,6 +130,11 @@ pub struct Viewport {
     /// The selected object's pick identities among `highlighted`, drawn in
     /// the strong selection tint (the rest are its net's).
     selected: Vec<u64>,
+    /// Ring group per `selected` pick identity: bodies and pads of the same
+    /// selected part share one group so selection rings measure the whole
+    /// part instead of ringing every pad individually. Empty means each
+    /// selected pick identity is its own ring group.
+    selected_groups: Vec<u64>,
     /// The model-space bounds of each selected object on a shown layer,
     /// which the selection rings project each frame: made once per
     /// selection, model and layers ([`Self::forget_rings`]), never per
@@ -287,6 +292,7 @@ impl Viewport {
             bounds: Self::initial_bounds(),
             highlighted: vec![],
             selected: vec![],
+            selected_groups: vec![],
             ring_boxes: Default::default(),
             slot: Arc::new(Mutex::new(None)),
             key: next_key(),
@@ -732,10 +738,24 @@ impl Viewport {
 
     /// [`Self::highlight`] with `selected` (the picked object's identities,
     /// also in `ids`) drawn in a stronger tint than the rest (its net).
+    #[cfg(test)]
     pub fn highlight_selected(&mut self, ids: Vec<u64>, selected: Vec<u64>) {
-        if self.highlighted != ids || self.selected != selected {
+        self.highlight_selected_grouped(ids, selected, Vec::new());
+    }
+
+    /// [`Self::highlight_selected`] with a ring group per `selected` pick
+    /// identity (e.g. one group per selected part so its body and pads merge
+    /// into one selection-ring bounding box).
+    pub fn highlight_selected_grouped(
+        &mut self,
+        ids: Vec<u64>,
+        selected: Vec<u64>,
+        groups: Vec<u64>,
+    ) {
+        if self.highlighted != ids || self.selected != selected || self.selected_groups != groups {
             self.highlighted = ids;
             self.selected = selected;
+            self.selected_groups = groups;
             self.forget_rings();
             self.publish_highlight();
         }
@@ -770,14 +790,19 @@ impl Viewport {
         let Some(model) = self.model.as_ref().filter(|_| !self.selected.is_empty()) else {
             return Vec::new();
         };
-        let selected: std::collections::HashSet<u64> = self.selected.iter().copied().collect();
+        let group_of: std::collections::HashMap<u64, u64> = self
+            .selected
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id, self.selected_groups.get(i).copied().unwrap_or(id)))
+            .collect();
         let mut at: std::collections::HashMap<u64, usize> = Default::default();
         let mut boxes: Vec<Aabb3> = Vec::new();
         for g in model.geometry.iter().filter(|g| self.layers.shows(g)) {
-            let Some(item) = g.item.filter(|i| selected.contains(i)) else {
+            let Some(&group) = g.item.and_then(|i| group_of.get(&i)) else {
                 continue;
             };
-            let index = *at.entry(item).or_insert_with(|| {
+            let index = *at.entry(group).or_insert_with(|| {
                 boxes.push(Aabb3::EMPTY);
                 boxes.len() - 1
             });
