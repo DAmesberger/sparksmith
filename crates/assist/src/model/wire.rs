@@ -689,6 +689,7 @@ mod tests {
                 messages: &[],
                 max_output_tokens: 100,
                 timeout: None,
+                reasoning: None,
             };
             let mut shown = String::new();
             let reply = backend.stream(
@@ -757,6 +758,7 @@ mod tests {
                     messages: &[],
                     max_output_tokens: 100,
                     timeout: None,
+                    reasoning: None,
                 };
                 let mut shown = String::new();
                 let reply = backend.stream(
@@ -834,6 +836,7 @@ mod tests {
                     messages: &[],
                     max_output_tokens: 100,
                     timeout: None,
+                    reasoning: None,
                 };
                 let mut deltas = Vec::new();
                 let result = if streamed {
@@ -900,6 +903,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 100,
             timeout: None,
+            reasoning: None,
         };
         let error = backend
             .stream(
@@ -950,6 +954,7 @@ mod tests {
                 messages: &[],
                 max_output_tokens: 100,
                 timeout: None,
+                reasoning: None,
             };
             let (mut text, mut thinking) = (String::new(), String::new());
             backend.stream(
@@ -1270,6 +1275,7 @@ mod tests {
                     messages: &[],
                     max_output_tokens: 100,
                     timeout: None,
+                    reasoning: None,
                 };
                 let ended = backend.stream(&request, &mut |_| {}, &AtomicBool::new(false));
                 let _ = handle.join();

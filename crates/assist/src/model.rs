@@ -21,13 +21,14 @@ pub mod endpoint;
 pub mod keys;
 pub mod openai;
 pub mod profile;
+pub mod reasoning;
 pub mod record;
 pub mod redact;
 pub mod stream;
 pub mod wire;
 
-use crate::Result;
 use crate::usage::Usage;
+use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::AtomicBool;
@@ -171,6 +172,9 @@ pub struct ModelRequest<'a> {
     /// The run's time left, when the person limits it; none: the reply is
     /// waited for until it is there or the call is cancelled.
     pub timeout: Option<Duration>,
+    /// How much this request reasons; none: the connection's default
+    /// ([`reasoning::ReasoningSetting::level`]).
+    pub reasoning: Option<reasoning::Reasoning>,
 }
 
 impl ModelRequest<'_> {
@@ -312,6 +316,70 @@ pub const CHECK_OUTPUT_TOKENS: u32 = 16;
 pub struct Checked {
     pub model: String,
     pub context: Option<context::Reported>,
+    /// Whether the connection's reasoning control works; none: it sends
+    /// nothing, so nothing was asked.
+    pub reasoning: Option<ReasoningCheck>,
+}
+
+/// What the reasoning check found: the same short question at off and at
+/// high, and whether reasoning came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReasoningCheck {
+    /// None at off, some at high.
+    Works,
+    /// None either way: the control had no effect.
+    NoEffect,
+    /// Some even at off.
+    AlwaysOn,
+    /// A request at off or at high was refused, with its status.
+    Refused(u16),
+}
+
+/// Output tokens each request of the reasoning check may take.
+pub const REASONING_CHECK_TOKENS: u32 = 64;
+
+/// Ask the same short question at off and at high on `backend` (whose
+/// profile carries the connection's control), and say whether reasoning
+/// came back: reasoning tokens the server counts, or reasoning text.
+pub fn check_reasoning(backend: &mut dyn ModelBackend) -> ReasoningCheck {
+    let messages = [Message {
+        role: Role::User,
+        content: vec![Part::text("Think briefly, then reply with OK.")],
+    }];
+    let mut ask = |level| {
+        backend.send(&ModelRequest {
+            system: "This is a reasoning check.",
+            tools: &[],
+            messages: &messages,
+            max_output_tokens: REASONING_CHECK_TOKENS,
+            timeout: None,
+            reasoning: Some(level),
+        })
+    };
+    let reasoned = |reply: &ModelReply| {
+        reply.usage.reasoning_tokens > 0
+            || reply
+                .content
+                .iter()
+                .any(|p| matches!(p, Part::Reasoning { text, .. } if !text.trim().is_empty()))
+    };
+    let refused = |e: &Error| match e {
+        Error::Api { status, .. } => *status,
+        _ => 0,
+    };
+    let off = match ask(reasoning::Reasoning::Off) {
+        Ok(reply) => reasoned(&reply),
+        Err(e) => return ReasoningCheck::Refused(refused(&e)),
+    };
+    let high = match ask(reasoning::Reasoning::High) {
+        Ok(reply) => reasoned(&reply),
+        Err(e) => return ReasoningCheck::Refused(refused(&e)),
+    };
+    match (off, high) {
+        (false, true) => ReasoningCheck::Works,
+        (false, false) => ReasoningCheck::NoEffect,
+        (true, _) => ReasoningCheck::AlwaysOn,
+    }
 }
 
 /// Check that `endpoint` answers as `profile` with `key`: one short request
@@ -326,18 +394,40 @@ pub fn check_connection(
     key: Option<Secret>,
 ) -> Result<Checked> {
     profile.check()?;
-    let lean = lean(profile);
+    let lean_profile = lean(profile);
     let auth = profile.provider.auth_style();
     let http = wire::HttpWire::new(endpoint.clone(), key.clone(), auth)?;
     let model = match profile.provider {
-        Provider::Anthropic => check_on(&mut anthropic::AnthropicBackend::new(lean, http)),
-        Provider::OpenAiCompatible => check_on(&mut openai::OpenAiBackend::new(lean, http)),
+        Provider::Anthropic => check_on(&mut anthropic::AnthropicBackend::new(lean_profile, http)),
+        Provider::OpenAiCompatible => check_on(&mut openai::OpenAiBackend::new(lean_profile, http)),
     }?;
     use wire::Wire as _;
-    let mut asking = wire::HttpWire::new(endpoint, key, auth)?;
+    let mut asking = wire::HttpWire::new(endpoint.clone(), key.clone(), auth)?;
     asking.set_silence(profile.silence);
     let context = context::read(&mut asking, profile.provider, profile.model.trim());
-    Ok(Checked { model, context })
+    // The reasoning check keeps the connection's control and thinking, and
+    // nothing else of the run's.
+    let reasoning = (profile.reasoning.control != reasoning::ReasoningControl::None)
+        .then(|| {
+            let mut probe = lean(profile);
+            probe.reasoning = profile.reasoning.clone();
+            probe.capabilities.adaptive_thinking = profile.capabilities.adaptive_thinking;
+            let http = wire::HttpWire::new(endpoint, key, auth)?;
+            Ok::<_, Error>(match profile.provider {
+                Provider::Anthropic => {
+                    check_reasoning(&mut anthropic::AnthropicBackend::new(probe, http))
+                }
+                Provider::OpenAiCompatible => {
+                    check_reasoning(&mut openai::OpenAiBackend::new(probe, http))
+                }
+            })
+        })
+        .transpose()?;
+    Ok(Checked {
+        model,
+        context,
+        reasoning,
+    })
 }
 
 /// `profile` without reasoning, effort, caching or fallbacks.
@@ -346,7 +436,7 @@ fn lean(profile: &ModelProfile) -> ModelProfile {
     lean.capabilities.adaptive_thinking = false;
     lean.capabilities.caching = false;
     lean.capabilities.server_fallback = false;
-    lean.effort = None;
+    lean.reasoning = reasoning::ReasoningSetting::none();
     lean
 }
 
@@ -362,6 +452,7 @@ fn check_on(backend: &mut dyn ModelBackend) -> Result<String> {
         messages: &messages,
         max_output_tokens: CHECK_OUTPUT_TOKENS,
         timeout: None,
+        reasoning: None,
     })?;
     Ok(reply.model)
 }
@@ -370,6 +461,55 @@ fn check_on(backend: &mut dyn ModelBackend) -> Result<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The reasoning check asks at off and at high through the connection's
+    /// control, and reads reasoning from the reply's text or its counted
+    /// tokens.
+    #[test]
+    fn the_reasoning_check_compares_off_and_high() {
+        use reasoning::{Budgets, ReasoningControl, ReasoningSetting};
+        let answer = |reasoning: Option<&str>, tokens: u64| {
+            let mut message = json!({"role": "assistant", "content": "OK"});
+            if let Some(text) = reasoning {
+                message["reasoning_content"] = json!(text);
+            }
+            json!({"model": "m", "choices": [{"message": message, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 9, "completion_tokens": 3,
+                    "completion_tokens_details": {"reasoning_tokens": tokens}}})
+        };
+        let mut profile = ModelProfile::openai_compatible("m", 32_768);
+        profile.reasoning = ReasoningSetting {
+            control: ReasoningControl::TemplateFlag {
+                budget_field: None,
+                budgets: Budgets::default(),
+            },
+            default: None,
+        };
+        let run = |replies: Vec<Value>| {
+            let mut backend =
+                openai::OpenAiBackend::new(profile.clone(), wire::ScriptedWire::new(replies));
+            let verdict = check_reasoning(&mut backend);
+            let flags: Vec<Value> = backend
+                .wire
+                .posts
+                .iter()
+                .map(|(_, _, body, _)| body["chat_template_kwargs"]["enable_thinking"].clone())
+                .collect();
+            (verdict, flags)
+        };
+        let (verdict, flags) = run(vec![answer(None, 0), answer(Some("Let me see."), 0)]);
+        assert_eq!(verdict, ReasoningCheck::Works);
+        assert_eq!(flags, [json!(false), json!(true)]);
+        assert_eq!(
+            run(vec![answer(None, 0), answer(None, 0)]).0,
+            ReasoningCheck::NoEffect
+        );
+        assert_eq!(
+            run(vec![answer(None, 12), answer(None, 40)]).0,
+            ReasoningCheck::AlwaysOn,
+            "counted tokens at off"
+        );
+    }
 
     /// The connection check is one short request: no tools, no reasoning,
     /// no effort, a few output tokens; it names the model that answered.

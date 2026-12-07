@@ -100,11 +100,29 @@ pub(crate) mod test_keyring {
     pub(crate) static REPORTS: std::sync::Mutex<BTreeMap<String, Reported>> =
         std::sync::Mutex::new(BTreeMap::new());
 
+    /// What the stand-in server reports of the reasoning check, by model id.
+    pub(crate) static REASONING: std::sync::Mutex<
+        BTreeMap<String, sparksmith_assist::model::ReasoningCheck>,
+    > = std::sync::Mutex::new(BTreeMap::new());
+
     /// The stand-in server reports `reported` for `model`, or nothing.
     pub(crate) fn report(model: &str, reported: Option<Reported>) {
         if let Ok(mut all) = REPORTS.lock() {
             match reported {
                 Some(r) => all.insert(model.to_owned(), r),
+                None => all.remove(model),
+            };
+        }
+    }
+
+    /// The stand-in server reports `verdict` for `model`'s reasoning check.
+    pub(crate) fn report_reasoning(
+        model: &str,
+        verdict: Option<sparksmith_assist::model::ReasoningCheck>,
+    ) {
+        if let Ok(mut all) = REASONING.lock() {
+            match verdict {
+                Some(v) => all.insert(model.to_owned(), v),
                 None => all.remove(model),
             };
         }
@@ -122,7 +140,15 @@ pub(crate) mod test_keyring {
         if key.is_some() || local {
             let model = setting.model.trim().to_owned();
             let context = REPORTS.lock().ok().and_then(|all| all.get(&model).copied());
-            Ok(Checked { model, context })
+            let reasoning = REASONING
+                .lock()
+                .ok()
+                .and_then(|all| all.get(&model).copied());
+            Ok(Checked {
+                model,
+                context,
+                reasoning,
+            })
         } else {
             Err("401: invalid x-api-key".into())
         }
@@ -320,6 +346,7 @@ impl Quick {
                 model: String::new(),
                 timeout_minutes: None,
                 capabilities: None,
+                reasoning: None,
             });
         Self {
             choice,
@@ -984,6 +1011,10 @@ fn model_choice(
                 &format!("Connected: {} answered.", checked.model),
                 kit::Tone::Note,
             );
+            if let Some(check) = checked.reasoning {
+                let (words, tone) = reasoning_page::check_words(check);
+                kit::status(ui, &words, tone);
+            }
             let (reported, filled) = (checked.context, *filled);
             if let Some(tokens) = context_rows(ui, &quick.draft, reported, filled)
                 && let Some(c) = quick.draft.capabilities.as_mut()
@@ -1110,7 +1141,7 @@ fn context_rows(
     used.then_some(r.tokens)
 }
 
-const TEST_TIP: &str = "One request of a few tokens (at most 16 in reply), with no tools and no reasoning, so it costs next to nothing. A model on this computer costs nothing. Then it asks the server what context it gives the model (vLLM, llama.cpp, a LiteLLM proxy and Anthropic say; others do not), which costs no tokens.";
+const TEST_TIP: &str = "One request of a few tokens (at most 16 in reply), with no tools and no reasoning, so it costs next to nothing. A model on this computer costs nothing. Then it asks the server what context it gives the model (vLLM, llama.cpp, a LiteLLM proxy and Anthropic say; others do not), which costs no tokens. Where the connection has a reasoning control, two more short requests (at most 64 tokens of reply each), one at off and one at high, check that it works: a few hundred tokens on a hosted model.";
 
 /// The masked API key field with Paste and Show (the typed key only).
 fn key_row(ui: &mut egui::Ui, quick: &mut Quick, focus: bool) {
@@ -1433,6 +1464,12 @@ fn endpoint_form(
                 .iter()
                 .find_map(|p| p.endpoint.capabilities.clone()),
         };
+        // The first shipped choice of that kind says how it takes reasoning.
+        d.reasoning = shipped
+            .endpoint_presets
+            .iter()
+            .find(|p| p.endpoint.provider == d.provider)
+            .and_then(|p| p.endpoint.reasoning.clone());
     }
     let parsed = d.endpoint();
     let url = kit::checked_text_row(
@@ -1509,6 +1546,7 @@ fn endpoint_form(
             "Without PDF reading the datasheets' text is sent; pages go as images only to a model that takes them. A model that can't call tools can't be used by the chat.",
         );
     }
+    reasoning_page::rows(ui, d);
     let key_state = if edit.stored {
         "Stored in the system keychain"
     } else {
@@ -1942,6 +1980,9 @@ fn models(profile: &sparksmith_assist::profile::RunProfile) -> String {
 
 #[path = "settings_plugins.rs"]
 mod plugins_page;
+
+#[path = "settings_reasoning.rs"]
+mod reasoning_page;
 
 #[cfg(test)]
 #[path = "settings_ai_tests.rs"]

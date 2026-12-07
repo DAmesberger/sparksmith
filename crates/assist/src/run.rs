@@ -57,6 +57,9 @@ pub struct RunConfig {
     /// The plugin run limits the person set, by plugin id (Settings ›
     /// Plugins); a plugin not here runs under the defaults.
     pub plugins: BTreeMap<String, PluginLimits>,
+    /// A bench case's reasoning level per prompt name, over the harness's;
+    /// empty: the harness decides.
+    pub reasoning_by_prompt: BTreeMap<String, crate::model::reasoning::Reasoning>,
 }
 
 impl RunConfig {
@@ -83,6 +86,7 @@ impl RunConfig {
             budget: Budget::default(),
             reach: shipped.reach.clone(),
             plugins: BTreeMap::new(),
+            reasoning_by_prompt: BTreeMap::new(),
         })
     }
 
@@ -435,6 +439,9 @@ pub(crate) struct Conversation<'a> {
     /// reads the refusal and sends the call again corrected. Given to a
     /// step whose only call is its answer.
     pub(crate) retry_refused_answer: u32,
+    /// How much each request reasons; none: the harness loop's level, else
+    /// the connection's default.
+    pub(crate) reasoning: Option<crate::model::reasoning::Reasoning>,
 }
 
 /// What drives conversations, shared by a workflow's model steps: the
@@ -471,7 +478,9 @@ pub(crate) fn converse(
         document_tokens,
         max_requests,
         mut retry_refused_answer,
+        reasoning,
     } = conversation;
+    let reasoning = reasoning.or(harness.reasoning);
     let mut request_budget = Budget {
         max_requests,
         ..*budget
@@ -565,6 +574,7 @@ pub(crate) fn converse(
             messages: &messages,
             max_output_tokens: limit,
             timeout: allowance.duration,
+            reasoning,
         };
         let prompt_tokens = if first {
             // Count exactly when the backend can; otherwise the estimate.
@@ -631,6 +641,7 @@ pub(crate) fn converse(
             cache_write_tokens: reply.usage.cache_write_tokens,
             cache_read_tokens: reply.usage.cache_read_tokens,
             output_tokens: reply.usage.output_tokens,
+            reasoning_tokens: reply.usage.reasoning_tokens,
             seconds,
             tools: Vec::new(),
         });

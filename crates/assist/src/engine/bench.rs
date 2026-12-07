@@ -120,6 +120,10 @@ pub struct Case {
     /// never a starter set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<SetupCall>,
+    /// Per-prompt reasoning overrides for this case (`prompt_name -> level`),
+    /// taking precedence over the harness policies and connection default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning: BTreeMap<String, crate::model::reasoning::Reasoning>,
 }
 
 /// One entry a case calls to set its project up.
@@ -822,12 +826,16 @@ pub fn run_corpus(
         let mut session = fresh()?;
         set_up(&case, &mut session, &corpus.grant).map_err(crate::Error::Config)?;
         let mut oracle = Oracle::answering(&case, corpus.answers, corpus.bundle);
+        let mut config = corpus.config.clone();
+        config
+            .reasoning_by_prompt
+            .extend(case.reasoning.iter().map(|(k, v)| (k.clone(), *v)));
         let outcome = run_plugin(
             PluginRun {
                 bundle: corpus.bundle,
                 inputs: case.inputs.clone(),
                 grant: corpus.grant.clone(),
-                config: corpus.config,
+                config: &config,
                 named: corpus.named,
                 via: String::new(),
                 window: false,

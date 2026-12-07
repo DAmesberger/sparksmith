@@ -384,6 +384,48 @@ fn listed(problems: Vec<Problem>, what: &str) -> Result<(), String> {
     Err(format!("{what}: {}", list.join("; ")))
 }
 
+/// How much one model request reasons: the harness picks it per step, and
+/// each connection turns it into its own server's request fields.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Reasoning {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl Reasoning {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    /// The level's word, as files write it.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// The level a word names.
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|l| l.word() == word)
+    }
+}
+
 /// One way a decision may be answered.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -408,6 +450,10 @@ pub enum Method {
         /// Whether the request may use the harness's read entries.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         tools: bool,
+        /// How much this step's requests reason; absent: the harness
+        /// loop's level, else the connection's default.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<Reasoning>,
     },
     /// A card.
     Person,

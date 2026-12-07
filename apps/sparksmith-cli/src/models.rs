@@ -30,7 +30,8 @@ use std::time::{Duration, Instant};
 pub const USAGE: &str = "model flags (design-body, plugin-bench):
               [--provider anthropic|openai] [--base-url URL] [--model ID] [--key none|keychain|env:NAME]
               [--context-tokens N] [--max-output-tokens N] [--vision yes|no]
-              [--tools yes|no] [--effort LEVEL] [--request-timeout SECONDS|none]
+              [--tools yes|no] [--effort off|low|medium|high]
+              [--reasoning-control none|effort|template-flag|anthropic] [--request-timeout SECONDS|none]
               [--max-requests N] [--max-tokens N] [--max-seconds N]
               [--profile NAME] [--record FILE.jsonl | --replay FILE.jsonl]
   llm-key set|delete|status --base-url URL
@@ -50,6 +51,7 @@ struct Flags {
     vision: Option<bool>,
     tools: Option<bool>,
     effort: Option<String>,
+    reasoning_control: Option<String>,
     /// How long the model may send nothing.
     request_timeout: Option<Option<Duration>>,
     profile: Option<String>,
@@ -124,15 +126,48 @@ fn configure(flags: Flags, shipped: &AssistLibrary) -> Result<(RunConfig, Connec
     if let Some(v) = flags.tools {
         profile.capabilities.tool_calling = v;
     }
-    if let Some(effort) = flags.effort {
-        let allowed: &[&str] = match provider {
-            Provider::Anthropic => &["low", "medium", "high", "xhigh", "max"],
-            Provider::OpenAiCompatible => &["none", "minimal", "low", "medium", "high"],
-        };
-        if !allowed.contains(&effort.as_str()) {
-            return Err(format!("--effort is one of {}", allowed.join(", ")).into());
+    use sparksmith_assist::model::reasoning::{Reasoning, ReasoningControl};
+    // `--effort` is the level a request gets when the harness names none;
+    // "none" and "minimal" are off, in that server's word.
+    let (level, off_word) = match flags.effort.as_deref() {
+        None => (None, "none"),
+        Some(word @ ("none" | "minimal")) => (Some(Reasoning::Off), word),
+        Some(word) => match Reasoning::parse(word) {
+            Some(level) => (Some(level), "none"),
+            None => {
+                return Err("--effort is one of off, none, minimal, low, medium, high".into());
+            }
+        },
+    };
+    let control = match flags.reasoning_control.as_deref() {
+        Some("none") => Some(ReasoningControl::None),
+        Some("effort") => Some(ReasoningControl::Effort {
+            off_word: off_word.into(),
+        }),
+        Some("template-flag") => Some(ReasoningControl::TemplateFlag {
+            budget_field: None,
+            budgets: Default::default(),
+        }),
+        Some("anthropic") => Some(ReasoningControl::Anthropic),
+        Some(_) => {
+            return Err(
+                "--reasoning-control is one of none, effort, template-flag, anthropic".into(),
+            );
         }
-        profile.effort = Some(effort);
+        // An OpenAI-compatible server given a level takes it as
+        // `reasoning_effort`, as before.
+        None if level.is_some() && provider == Provider::OpenAiCompatible => {
+            Some(ReasoningControl::Effort {
+                off_word: off_word.into(),
+            })
+        }
+        None => None,
+    };
+    if let Some(control) = control {
+        profile.reasoning.control = control;
+    }
+    if level.is_some() {
+        profile.reasoning.default = level;
     }
     let endpoint = Endpoint::parse(&base)?;
     let settings = ai::Shipped::locate()?;
@@ -188,6 +223,7 @@ impl ModelFlags {
             "--vision" => flags.vision = Some(yes_no(f, &value)?),
             "--tools" => flags.tools = Some(yes_no(f, &value)?),
             "--effort" => flags.effort = Some(value),
+            "--reasoning-control" => flags.reasoning_control = Some(value),
             "--request-timeout" => {
                 flags.request_timeout = Some(match value.as_str() {
                     "none" => None,

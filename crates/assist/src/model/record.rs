@@ -349,6 +349,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 1,
             timeout: None,
+            reasoning: None,
         }
     }
 

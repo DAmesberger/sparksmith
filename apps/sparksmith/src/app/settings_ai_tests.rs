@@ -1057,3 +1057,91 @@ fn test_connection_fills_the_context_the_server_reports() -> Fallible {
     report(None);
     Ok(())
 }
+
+/// Settings › AI › Advanced shows the reasoning control and usual reasoning
+/// rows, and Test connection displays the reasoning check verdict.
+#[test]
+fn advanced_reasoning_rows_and_test_connection_verdict_are_shown() -> Fallible {
+    use sparksmith_assist::model::ReasoningCheck;
+    use sparksmith_assist::model::reasoning::{Reasoning, ReasoningControl, ReasoningSetting};
+    const MODEL: &str = "qwen-reasoning-ui-test";
+    let mut ax = settings_at(LARGE)?;
+    let shipped = Shipped::locate()?;
+    let local = shipped
+        .endpoint_presets
+        .iter()
+        .position(|p| p.endpoint.endpoint().is_ok_and(|e| e.is_loopback()))
+        .ok_or("a local choice")?;
+    {
+        let state = page(&mut ax)?;
+        let settings = state.settings.clone()?;
+        let mut quick = Quick::open(
+            Choice::Model(local),
+            state,
+            &settings,
+            &shipped,
+            test_keyring::MEMORY,
+        );
+        quick.draft.model = MODEL.into();
+        quick.draft.reasoning = Some(ReasoningSetting {
+            control: ReasoningControl::Effort {
+                off_word: "none".into(),
+            },
+            default: Some(Reasoning::Medium),
+        });
+        state.quick = Some(quick);
+    }
+    ax.settle();
+
+    test_keyring::report_reasoning(MODEL, Some(ReasoningCheck::Works));
+    press(&mut ax, "Test connection")?;
+    ax.until("reasoning works verdict", |ax| {
+        ax.texts
+            .iter()
+            .any(|t| t == "Reasoning: works. None at off, some at high.")
+    })?;
+
+    test_keyring::report_reasoning(MODEL, Some(ReasoningCheck::NoEffect));
+    press(&mut ax, "Test connection")?;
+    ax.until("reasoning no effect verdict", |ax| {
+        ax.texts
+            .iter()
+            .any(|t| t.starts_with("Reasoning: had no effect."))
+    })?;
+
+    test_keyring::report_reasoning(MODEL, Some(ReasoningCheck::AlwaysOn));
+    press(&mut ax, "Test connection")?;
+    ax.until("reasoning always on verdict", |ax| {
+        ax.texts
+            .iter()
+            .any(|t| t.starts_with("Reasoning: always on."))
+    })?;
+
+    // Under Advanced, the endpoint editor exposes Reasoning control, Usual
+    // reasoning, and the control-specific rows.
+    unfold(&mut ax, "Advanced")?;
+    {
+        let state = page(&mut ax)?;
+        let mut draft = shipped.endpoint_presets[local].endpoint.clone();
+        draft.model = MODEL.into();
+        draft.reasoning = Some(ReasoningSetting {
+            control: ReasoningControl::Effort {
+                off_word: "none".into(),
+            },
+            default: Some(Reasoning::Medium),
+        });
+        state.editing = Some(Editing::Endpoint(Box::new(EndpointEdit {
+            at: None,
+            draft,
+            key: String::new(),
+            stored: false,
+        })));
+    }
+    ax.settle();
+    for label in ["Reasoning control", "Usual reasoning", "Word for off"] {
+        scroll_to(&mut ax, Role::Label, label)?;
+    }
+
+    test_keyring::report_reasoning(MODEL, None);
+    Ok(())
+}

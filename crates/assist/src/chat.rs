@@ -445,6 +445,7 @@ pub fn turn(
             messages: history,
             max_output_tokens: allowance.output_within(profile.output.per_request),
             timeout: allowance.duration,
+            reasoning: None,
         };
         let received = match (crate::request::Driver {
             backend,

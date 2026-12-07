@@ -458,6 +458,7 @@ impl AppHost<'_> {
                     // Without tools a step has one request; a refused
                     // answer gets one more, to send it corrected.
                     retry_refused_answer: u32::from(ask.tools.is_empty()),
+                    reasoning: step_reasoning(&self.config, &self.harness.policies, ask.prompt),
                 },
             );
             self.document_facts = std::mem::take(&mut context.facts);
@@ -543,6 +544,7 @@ impl AppHost<'_> {
     /// A model request answered, for the record's next rows.
     fn note_model(&mut self, ask: &ModelAsk<'_>, answered: &ModelAnswered, ms: f64, cached: bool) {
         use sha2::{Digest, Sha256};
+        let (reasoning_level, reasoning_sent) = self.reasoning_for(ask.prompt);
         self.models.push(super::measure::ModelRow {
             record: "model".into(),
             after: self.written as u64,
@@ -570,7 +572,29 @@ impl AppHost<'_> {
             cached,
             sent_chars: answered.sent_chars,
             turns: answered.turns.clone(),
+            reasoning_level,
+            reasoning_sent,
         });
+    }
+
+    /// The resolved reasoning level and wire fields for `prompt`.
+    fn reasoning_for(
+        &self,
+        prompt: &str,
+    ) -> (Option<crate::model::reasoning::Reasoning>, Option<Value>) {
+        let asked = step_reasoning(&self.config, &self.harness.policies, prompt)
+            .or(self.loop_settings.reasoning);
+        let effective = self.config.profile.reasoning.level(asked);
+        let sent = self.config.profile.reasoning.apply(
+            &mut serde_json::json!({}),
+            effective,
+            self.config.profile.capabilities.adaptive_thinking,
+        );
+        let sent = sent
+            .as_object()
+            .is_some_and(|m| !m.is_empty())
+            .then_some(sent);
+        (effective, sent)
     }
 
     /// Keep what a host needs to go on with the run, and the new rows of
@@ -693,6 +717,9 @@ impl Host for AppHost<'_> {
                 ask.samples.to_string(),
             ];
             parts.extend(ask.context.iter().map(|value| shown(value)));
+            if let (_, Some(sent)) = self.reasoning_for(ask.prompt) {
+                parts.push(sent.to_string());
+            }
             let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
             request_key(&self.config.profile.model, &parts)
         });
@@ -1120,6 +1147,16 @@ fn go(
     });
     let legacy = backend.legacy_tools();
     let facts = run::run_facts(&config, backend);
+    let default_reasoning = config.profile.reasoning.default;
+    let default_sent = config.profile.reasoning.apply(
+        &mut serde_json::json!({}),
+        default_reasoning,
+        config.profile.capabilities.adaptive_thinking,
+    );
+    let default_sent = default_sent
+        .as_object()
+        .is_some_and(|m| !m.is_empty())
+        .then_some(default_sent);
     let arm = super::measure::RunRow {
         record: "run".into(),
         plugin: on.plugin.clone(),
@@ -1130,6 +1167,8 @@ fn go(
         harness_digest: on.harness_digest.clone(),
         model: on.model.clone(),
         capabilities: facts.capabilities.clone(),
+        reasoning: default_reasoning,
+        reasoning_sent: default_sent,
     };
     let mut inputs = on.given.clone();
     let mut host = AppHost {
@@ -1614,4 +1653,30 @@ fn attach(
         session.attach_documents(Some(store));
     })
     .ok_or_else(|| "the documents could not be attached".to_owned())
+}
+
+/// The reasoning level of a plugin step's requests, by its prompt: the
+/// bench case's for that prompt (`RunConfig::reasoning_by_prompt`), else
+/// the policy method's that asks it; none: the harness loop's, else the
+/// connection's default.
+pub(crate) fn step_reasoning(
+    config: &RunConfig,
+    policies: &crate::workflow::plugin::Policies,
+    prompt: &str,
+) -> Option<crate::model::reasoning::Reasoning> {
+    use crate::workflow::plugin::Method;
+    config.reasoning_by_prompt.get(prompt).copied().or_else(|| {
+        policies
+            .decisions
+            .values()
+            .flat_map(|policy| &policy.methods)
+            .find_map(|method| match method {
+                Method::Model {
+                    prompt: asks,
+                    reasoning,
+                    ..
+                } if asks == prompt => *reasoning,
+                _ => None,
+            })
+    })
 }

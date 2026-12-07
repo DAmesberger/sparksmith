@@ -60,6 +60,12 @@ pub struct RunRow {
     pub model: String,
     /// The connection's declared capabilities, as the run's facts say them.
     pub capabilities: String,
+    /// The connection's default reasoning level, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// The fields the connection's reasoning control sends at its default level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
 }
 
 /// One model request and what it answered.
@@ -105,6 +111,12 @@ pub struct ModelRow {
     /// ended (empty in records made before they were kept).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turns: Vec<super::drive::Turn>,
+    /// The reasoning level resolved for this model request, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<crate::model::reasoning::Reasoning>,
+    /// The wire fields the connection's reasoning control added to the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
 }
 
 fn is_zero_u64(n: &u64) -> bool {
@@ -591,6 +603,12 @@ pub struct LogLine {
     pub harness_digest: String,
     pub model: String,
     pub capabilities: String,
+    /// The connection's default reasoning level, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// The fields the connection's reasoning control sends at its default level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
     /// The day the run ended, `YYYY-MM-DD`.
     pub day: String,
     pub outcome: String,
@@ -615,6 +633,8 @@ impl LogLine {
             harness_digest: run.harness_digest.clone(),
             model: run.model.clone(),
             capabilities: run.capabilities.clone(),
+            reasoning: run.reasoning,
+            reasoning_sent: run.reasoning_sent.clone(),
             day: day.to_owned(),
             outcome: measure.outcome.clone(),
             path: measure.path.clone(),
