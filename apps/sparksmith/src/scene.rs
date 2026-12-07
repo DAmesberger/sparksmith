@@ -680,6 +680,8 @@ impl SceneController {
     ) {
         let mut ids = Vec::new();
         let mut selected = Vec::new();
+        let mut ring_groups = Vec::new();
+        let mut part_groups: std::collections::HashMap<Id, u64> = Default::default();
         // What following the net keeps solid: the net's bodies and the
         // selected ones, while a net or a track or via is chosen (not what
         // a row only lights).
@@ -696,6 +698,13 @@ impl SceneController {
                     .is_some_and(|b| net.is_some_and(|n| b.nets.contains(&n)));
             if picked {
                 selected.push(s.pick_id);
+                // Bodies and pads of the same selected part share one ring
+                // group so small pads do not draw rings over a visible part.
+                let group = match s.instance {
+                    Some(instance) => *part_groups.entry(instance).or_insert(s.pick_id),
+                    None => s.pick_id,
+                };
+                ring_groups.push(group);
                 copper |= s.track.is_some() || s.via.is_some();
             }
             if picked || on_net {
@@ -705,7 +714,8 @@ impl SceneController {
                 ids.push(s.pick_id);
             }
         }
-        self.viewport.highlight_selected(ids, selected);
+        self.viewport
+            .highlight_selected_grouped(ids, selected, ring_groups);
         self.viewport
             .set_focus(if copper { focus } else { Vec::new() });
     }

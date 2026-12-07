@@ -130,6 +130,60 @@ fn rings_follow_the_selection_and_the_layers() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
+/// Selecting a multi-pad part merges its body and pads into one ring group:
+/// when the part itself is visible on screen, its small pads get no rings,
+/// and when zoomed far out the whole part gets one ring rather than one per
+/// pad.
+#[test]
+fn a_selected_part_rings_as_one_object_not_per_pad() -> Result<(), Box<dyn std::error::Error>> {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let project = crate::model_scene::tests::demo_project()?;
+    let model = sparksmith_solidcraft::project::build_flat(
+        &project,
+        &Default::default(),
+        None,
+        sparksmith_solidcraft::project::Flat::Meshed,
+    )?;
+    // Find a placed part with at least a package body and two pads.
+    let mut by_part: std::collections::BTreeMap<sparksmith_core::Id, Vec<u64>> = Default::default();
+    for s in &model.sources {
+        if let Some(instance) = s.instance {
+            by_part.entry(instance).or_default().push(s.pick_id);
+        }
+    }
+    let (_, part_picks) = by_part
+        .into_iter()
+        .max_by_key(|(_, ids)| ids.len())
+        .filter(|(_, ids)| ids.len() >= 3)
+        .ok_or("demo board has no multi-pad part")?;
+
+    let mut viewport = Viewport::detached();
+    viewport.set_model(crate::model_scene::build(model.geometry, &model.stack)?);
+    viewport.fit();
+    let (w, h) = (800.0, 600.0);
+
+    // At a distance where individual pads are small on screen but the part
+    // itself is large, ungrouped selection rings the small pads while grouped
+    // selection draws none.
+    let group = vec![part_picks[0]; part_picks.len()];
+    viewport.highlight_selected(part_picks.clone(), part_picks.clone());
+    assert!(
+        !viewport.selection_rings(w, h).is_empty(),
+        "expected ungrouped small pads to ring in fitted view"
+    );
+    viewport.highlight_selected_grouped(part_picks.clone(), part_picks.clone(), group);
+    assert!(
+        viewport.selection_rings(w, h).is_empty(),
+        "grouped part whose body is visible should not ring its pads"
+    );
+
+    // Zoomed far out so the entire part is tiny: one ring for the part, not
+    // one per pad.
+    viewport.camera.distance *= 20.0;
+    assert_eq!(viewport.selection_rings(w, h).len(), 1);
+    Ok(())
+}
+
 /// The per-frame selection work of the 3D view with thousands of selected
 /// tracks: the rings a redraw asks for while the camera moves (selection
 /// and model unchanged). Reports; holds no time bar.
