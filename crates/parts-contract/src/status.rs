@@ -6,12 +6,14 @@
 //! | 400 | refused; on a poll, not approved yet ([`codes`]) | shows the message |
 //! | 401 on a public route | the server is closed to the public | says so; never asks for a sign-in |
 //! | 401 on a route with a bearer | no sign-in, or a token the server does not know | forgets the token, asks to sign in |
+//! | 402 | not enough AI credit ([`codes::AI_NO_CREDIT`]) | shows the message |
 //! | 403 | not allowed: the role, the plan, the allowance, the owner ([`codes`]) | shows the message |
 //! | 404 | no such thing | shows the message |
 //! | 409 | conflicts with what is stored ([`codes`]) | shows the message |
 //! | 410 | removed for legal reasons ([`codes::CONTENT_REMOVED`]) | shows the message; never retries |
 //! | 413 | larger than the plan allows | shows the message |
 //! | 429 | too many requests | says when to try again ([`retry_after`]); a poll slows down |
+//! | 502 | the AI provider failed; nothing was charged ([`codes::AI_UNAVAILABLE`]) | shows the message |
 //! | 507 | the account's private shard is over its bound ([`codes::SHARD_TOO_LARGE`]) | shows the message |
 //! | any other from 300 | refused | shows the message, else the status |
 //!
@@ -116,6 +118,23 @@ pub mod codes {
     /// 403: the manifest is signed with a key the account revoked, or a
     /// revoked key is registered again; the app makes a new key.
     pub const KEY_REVOKED: &str = "publisher.key_revoked";
+
+    // AI credit and search with AI (contract 1.4).
+
+    /// 403: the account is suspended; the message says why.
+    pub const ACCOUNT_SUSPENDED: &str = "account.suspended";
+    /// 401 on an AI route: no sign-in, or a token the server does not know.
+    pub const AI_NOT_SIGNED_IN: &str = "ai.not_signed_in";
+    /// 402: not enough free AI credit for the request; the message says how
+    /// much is free.
+    pub const AI_NO_CREDIT: &str = "ai.no_credit";
+    /// 403: the account's plan does not include AI.
+    pub const AI_PLAN: &str = "ai.plan";
+    /// 404: this server has search with AI switched off.
+    pub const AI_OFF: &str = "ai.off";
+    /// 502: the AI provider could not be reached or answered nonsense;
+    /// nothing was charged. Trying again later may work.
+    pub const AI_UNAVAILABLE: &str = "ai.unavailable";
 }
 
 impl ErrorBody {

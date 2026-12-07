@@ -48,6 +48,14 @@
       "/v1/auth/token"
     ],
     [
+      "GET",
+      "/v1/account/ai"
+    ],
+    [
+      "POST",
+      "/v1/search/ai"
+    ],
+    [
       "POST",
       "/v1/publisher"
     ],
@@ -196,6 +204,14 @@
     [
       "DELETE",
       "/v1/account"
+    ],
+    [
+      "GET",
+      "/v1/search/ai"
+    ],
+    [
+      "POST",
+      "/v1/account/ai"
     ],
     [
       "GET",

@@ -45,7 +45,9 @@ pub const MAJOR: u32 = 1;
 /// shard (`GET /v1/account/shard`). 3: publisher keys listed and revoked
 /// (`GET /v1/publisher/keys`, `POST /v1/publisher/keys/{key}/revoke`,
 /// `publisher.key_revoked`), and the export's keys, apps and part files.
-pub const MINOR: u32 = 3;
+/// 4: AI credit and search with AI (`GET /v1/account/ai`,
+/// `POST /v1/search/ai`, the `ai.*` codes, `account.suspended`).
+pub const MINOR: u32 = 4;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

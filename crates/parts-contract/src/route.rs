@@ -103,6 +103,12 @@ pub enum Route {
     Account,
     /// `DELETE /v1/auth/token`
     Revoke,
+    /// `GET /v1/account/ai`: [`crate::ai::AccountAi`] (1.4).
+    AccountAi,
+    /// `POST /v1/search/ai`: [`crate::ai::SearchAiRequest`], replies
+    /// [`crate::ai::SearchAiReply`]; charged to the account's AI credit
+    /// (1.4).
+    SearchAi,
     /// `POST /v1/publisher`: [`crate::publish::PublisherRequest`], replies
     /// [`crate::publish::Publisher`].
     Publisher,
@@ -193,6 +199,7 @@ impl Route {
         match self {
             Self::DeviceCode
             | Self::DeviceToken
+            | Self::SearchAi
             | Self::Publisher
             | Self::RevokeKey(_)
             | Self::Submit
@@ -210,6 +217,7 @@ impl Route {
             | Self::Search(_)
             | Self::Bundle(_)
             | Self::Account
+            | Self::AccountAi
             | Self::PublisherKeys
             | Self::MyParts(_)
             | Self::AccountShard
@@ -244,6 +252,8 @@ impl Route {
             Self::DeviceToken => "/v1/device/token".into(),
             Self::Account => "/v1/account".into(),
             Self::Revoke => "/v1/auth/token".into(),
+            Self::AccountAi => "/v1/account/ai".into(),
+            Self::SearchAi => "/v1/search/ai".into(),
             Self::Publisher => "/v1/publisher".into(),
             Self::PublisherKeys => "/v1/publisher/keys".into(),
             Self::RevokeKey(key) => format!("/v1/publisher/keys/{key}/revoke"),
@@ -313,6 +323,8 @@ impl Route {
             | Self::Notice => Auth::Public,
             Self::Account
             | Self::Revoke
+            | Self::AccountAi
+            | Self::SearchAi
             | Self::Publisher
             | Self::PublisherKeys
             | Self::RevokeKey(_)
@@ -366,6 +378,8 @@ impl Route {
             | Self::DeviceToken
             | Self::Account
             | Self::Revoke
+            | Self::AccountAi
+            | Self::SearchAi
             | Self::Publisher
             | Self::PublisherKeys
             | Self::RevokeKey(_)
@@ -433,6 +447,8 @@ impl Route {
             "device/token" => Self::DeviceToken,
             "account" => Self::Account,
             "auth/token" => Self::Revoke,
+            "account/ai" => Self::AccountAi,
+            "search/ai" => Self::SearchAi,
             "publisher" => Self::Publisher,
             "publisher/keys" => Self::PublisherKeys,
             "parts" => Self::Submit,

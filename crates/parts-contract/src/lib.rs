@@ -14,6 +14,7 @@
 //! | [`route`] | every route: method, path, query, sign-in, limits, caching |
 //! | [`documents`] | index, shard, search reply, bundle reply |
 //! | [`account`] | device sign-in, account, token, role, plan (data) and its limits |
+//! | [`ai`] | AI credit and search with AI |
 //! | [`publish`] | publishers, entries, visibility, trust, moderation, submissions, review |
 //! | [`project`] | project revisions, previews, BOM, share page |
 //! | [`legal`] | legal notices, wrong-data reports, the account export |
@@ -24,6 +25,7 @@
 //! | `vectors`, `conformance` | example documents and the server's test (feature `test-fixtures`) |
 #![forbid(unsafe_code)]
 pub mod account;
+pub mod ai;
 pub mod documents;
 pub mod hash;
 pub mod ids;

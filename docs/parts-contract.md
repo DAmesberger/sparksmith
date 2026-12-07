@@ -8,10 +8,11 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 3 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 4 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards, search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
 | `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data), publisher and usage, bearer headers |
+| `ai` | the account's AI credit and search with AI, money in nano-euros |
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
 | `project` | project revision uploads with their previews, the owner's revision history and project list, the typed BOM, the share page and its files |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
@@ -60,6 +61,15 @@ A publisher name is a slug (2–39 lower-case letters and digits, words joined b
 
 Visibility is `public`, `private` or `link`; trust (public versions that passed the gate) `community` or `reviewed`, which is also the review word a shard and a search row carry; moderation `hidden`, `withdrawn` or `removed`. Removed content answers 410 `content.removed` on every route that would serve it, with the error body as its tombstone; its bytes are gone.
 
+### AI credit and search with AI (since 1.4)
+
+| Route | Body, reply | Sign-in |
+| --- | --- | --- |
+| `GET /v1/account/ai` | none, `AccountAi`: the balance, what is free of it, this month's spending, the latest requests (time, model, tokens, cost; never what was asked or answered), the latest credits, the list prices to show and whether search with AI is on; never kept | always |
+| `POST /v1/search/ai` | `SearchAiRequest` (a part described in one line), `SearchAiReply`: the query to run as an ordinary search, how it reads, whether it fell back to the text as typed, whether it came from the cache, what it cost and the balance after; never kept | always |
+
+AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request needs free credit or is refused with 402 `ai.no_credit`. The server works out what a request costs; a client shows the amounts it is given and never computes a price. `POST /v1/search/ai` charges nothing when the text is a query already or a plain search finds enough (`needed: false`), and nothing for a text asked before (`cached: true`). Purposes and credit kinds are open words, shown as they are. The relay's own routes that reserve and settle credit are internal to the server and not part of this contract.
+
 ### Projects
 
 | Route | Body, reply | Sign-in | Caching |
@@ -88,7 +98,7 @@ The client sends no conditional request and reads no caching header; the caching
 
 ## Errors
 
-Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409), `content.removed` (410), `shard.too_large` (507: the account's private shard would exceed its 64 MiB bound; since 1.2) and `publisher.key_revoked` (403: a revoked key signed the upload, or is registered again; since 1.3). Each message says in plain words what to do, over a quota what to delete.
+Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409), `content.removed` (410), `shard.too_large` (507: the account's private shard would exceed its 64 MiB bound; since 1.2) `publisher.key_revoked` (403: a revoked key signed the upload, or is registered again; since 1.3), and since 1.4 `account.suspended` (403, the message says why), `ai.not_signed_in` (401, as `auth.required`), `ai.no_credit` (402), `ai.plan` (403: the plan does not include AI), `ai.off` (404: search with AI is switched off on this server) and `ai.unavailable` (502: the AI provider failed; nothing was charged). Each message says in plain words what to do, over a quota what to delete.
 
 ## The entry manifest
 
@@ -112,7 +122,7 @@ A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of 
 
 ## Example documents and the conformance test
 
-`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal, an empty account shard, a publisher key list and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
+`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal, an empty account shard, a publisher key list, the AI credit and search-with-AI documents, a no-credit refusal and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
 
 `conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, the publishing routes' refusal without a sign-in, the account's parts, private shard, publisher keys and projects, the admin routes' refusal without a role, an unknown share page, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
 

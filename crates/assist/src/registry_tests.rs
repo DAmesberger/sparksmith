@@ -8,6 +8,7 @@ use account::{Account, Known, Poll};
 use sparksmith_core::catalog::source_catalog;
 use sparksmith_core::ids::{DefinitionKind, DefinitionRef};
 use sparksmith_parts_contract::account::{DeviceCodeReply, DeviceTokenReply, Token, read_bearer};
+use sparksmith_parts_contract::ai::{SearchAiReply, SearchAiRequest};
 use sparksmith_parts_contract::documents::{ShardEntry, ShardInfo};
 use sparksmith_parts_contract::hash::bytes_hash;
 use sparksmith_parts_contract::limits::MAX_SEARCH_ROWS;
@@ -198,6 +199,60 @@ fn publisher_keys(account: &Account) -> sparksmith_parts_contract::publish::Publ
                 revoked_at: None,
             })
             .collect(),
+    }
+}
+
+/// `GET /v1/account/ai` of an account with test credit, after one search
+/// with AI and one assistant request.
+fn account_ai() -> sparksmith_parts_contract::ai::AccountAi {
+    use sparksmith_parts_contract::ai::{AccountAi, AiCredit, AiPrice, AiRequest, AiSearchInfo};
+    let request = |at, model: &str, tokens: [u64; 3], cost_neur, purpose: &str| AiRequest {
+        at,
+        model: Some(model.into()),
+        input_tokens: Some(tokens[0]),
+        cached_input_tokens: Some(tokens[1]),
+        output_tokens: Some(tokens[2]),
+        cost_neur,
+        purpose: Some(purpose.into()),
+    };
+    let price = |model: &str, input: &str, cached_input: &str, output: &str| AiPrice {
+        model: model.into(),
+        input: input.into(),
+        cached_input: cached_input.into(),
+        output: output.into(),
+    };
+    AccountAi {
+        balance_neur: 1_991_700_800,
+        available_neur: 1_991_700_800,
+        month_neur: 8_299_200,
+        month_start: 1_764_547_200,
+        allowed: true,
+        recent: vec![
+            request(
+                1_765_200_300,
+                "zai-org/GLM-5.3",
+                [8_200, 6_000, 1_400],
+                8_206_800,
+                "assistant",
+            ),
+            request(
+                1_765_200_000,
+                "zai-org/GLM-5.3-Flash",
+                [596, 0, 16],
+                92_400,
+                "search",
+            ),
+        ],
+        credits: vec![AiCredit {
+            at: 1_765_100_000,
+            kind: "grant".into(),
+            amount_neur: 2_000_000_000,
+        }],
+        prices: vec![
+            price("zai-org/GLM-5.3", "0.882", "0.2212", "3.528"),
+            price("zai-org/GLM-5.3-Flash", "0.14", "0.035", "0.56"),
+        ],
+        search: Some(AiSearchInfo { few_results: 1 }),
     }
 }
 
@@ -638,6 +693,10 @@ fn publishing_vectors(
         reason: text("Pin 2 is not the datasheet's pin 2 (page 3).")?,
     };
     let page = Page::default();
+    let no_credit = ErrorBody::new(
+        codes::AI_NO_CREDIT,
+        "There is no AI credit on your account. AI through your Sparksmith account is paid ahead in euros and stops at zero; your own key or a local model in the app still works.",
+    );
     let removed = ErrorBody::new(codes::CONTENT_REMOVED, "Removed for legal reasons.");
     let private = ErrorBody::new(
         codes::QUOTA_PRIVATE,
@@ -767,12 +826,38 @@ fn publishing_vectors(
         ("removed.json", removed.bytes()),
         ("private-allowance.json", private.bytes()),
         ("account-shard.json", registry.account_shard()),
+        ("account-ai.json", json(&account_ai())),
+        (
+            "search-ai-request.json",
+            json(&SearchAiRequest {
+                text: "a 10k resistor in 0603".into(),
+            }),
+        ),
+        (
+            "search-ai.json",
+            json(&SearchAiReply {
+                needed: true,
+                query: "resistor pkg:0603 res:10k".into(),
+                chips: vec![
+                    "“resistor”".into(),
+                    "package 0603".into(),
+                    "resistance 10 kΩ".into(),
+                ],
+                fell_back: false,
+                cached: false,
+                cost_neur: 92_400,
+                balance_neur: Some(1_999_907_600),
+            }),
+        ),
+        ("no-credit.json", no_credit.bytes()),
     ];
     let entry = EntryRef {
         id: id.clone(),
         version,
     };
     let routes = vec![
+        Route::AccountAi,
+        Route::SearchAi,
         Route::Publisher,
         Route::PublisherKeys,
         Route::RevokeKey(publisher_key),
@@ -801,6 +886,8 @@ fn publishing_vectors(
     ];
     let line = |method: &str, target: &str| (method.to_owned(), target.to_owned());
     let refused = vec![
+        line("GET", "/v1/search/ai"),
+        line("POST", "/v1/account/ai"),
         line("GET", "/v1/publisher"),
         line("GET", &format!("/v1/publisher/keys/{publisher_key}/revoke")),
         line(
