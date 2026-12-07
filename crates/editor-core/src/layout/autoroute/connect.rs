@@ -1,0 +1,2059 @@
+//! Goal-directed single-net & differential-pair routing (`layout.route_connect`,
+//! Slice A2): topological A* over `RouteSpace`, funnel waypoint extraction, and
+//! copper realization **strictly** through the existing push-and-shove
+//! `router::plan` and `router::pair_plan`.
+use super::funnel;
+use super::topo::{
+    self, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
+};
+use crate::diagnostics::{Error, ObjectRef, Result};
+use crate::geometry::Point;
+use crate::ids::{Endpoint, Id};
+use crate::layout::connectivity::CopperGraph;
+use crate::layout::limits::BoardRules;
+use crate::layout::pair::{self, PairHead, PairStepRequest, PairStyle, PairVias};
+use crate::layout::posture::Posture;
+use crate::layout::route_space::RouteSpace;
+use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepRequest};
+use crate::layout::{self, ViaRequest, WorldPad, apply_routes, via_class};
+use crate::model::fill::FillRegion;
+use crate::model::{CopperLayer, Project, Track, ViaSpan};
+use crate::rules::signal::{DiffPair, DiffPairId};
+use crate::rules::{ClassLayer, ClassSpan};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Default counted A* expansion budget per connection.
+pub const DEFAULT_MAX_EXPANSIONS: usize = 24_000;
+/// Default equivalent length penalty per via, mm.
+pub const DEFAULT_VIA_COST_MM: f64 = 10.0;
+/// Default multiplier for routing on reference plane layers.
+pub const DEFAULT_PLANE_FACTOR: f64 = 3.5;
+/// Default multiplier for non-preferred layers when preferences exist.
+pub const DEFAULT_NON_PREFERRED_FACTOR: f64 = 1.6;
+/// Default discount inside user/floorplan corridor portals.
+pub const DEFAULT_CORRIDOR_DISCOUNT: f64 = 0.7;
+
+/// `layout.route_connect`: goal-directed routing of one single-ended net or
+/// differential pair, with zero coordinates required.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConnectRequest {
+    /// Route one single-ended net (mutually exclusive with `pair`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Id>,
+    /// Route a differential pair (mutually exclusive with `net`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<DiffPairId>,
+    /// Optional start terminal; when paired with `to`, routes only that
+    /// connection instead of all open connections on the net.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Endpoint>,
+    /// Optional end terminal (requires `from`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Endpoint>,
+    /// Optional track width override, mm (defaults to the net class / rules).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<f64>,
+    /// Soft layer preference (hard restrictions come from the net class).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prefer_layers: Vec<CopperLayer>,
+    /// Soft corridor hints naming portals as returned by `layout.route_space`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corridor: Vec<String>,
+    /// Maximum layer-change vias allowed per connection (bounded by net class).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vias: Option<u32>,
+    /// Maximum detour factor accepted (at least 1.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_detour: Option<f64>,
+    /// Detailed routing mode (`shove` default, or `walkaround` / `ignore`).
+    #[serde(default)]
+    pub mode: RouteMode,
+}
+
+/// Summary returned by `layout.route_connect`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ConnectReport {
+    pub routed: bool,
+    pub connections_routed: usize,
+    pub connections_remaining: usize,
+    pub tracks_added: usize,
+    pub vias_added: usize,
+    pub shoved_tracks: usize,
+    pub length_mm: f64,
+    pub detour_factor: f64,
+    pub layers_used: Vec<CopperLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker: Option<ObjectRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<CutReport>,
+}
+
+/// Allowed layers and remaining via budget for `net` from its net class and
+/// stackup.
+pub fn net_constraints(
+    project: &Project,
+    net: Id,
+    max_vias_override: Option<u32>,
+) -> Result<(Vec<CopperLayer>, u32)> {
+    let stack = project.stackup.layers();
+    let class = layout::net_class(project, net).and_then(|c| project.rules.class(c));
+    let allowed_layers: Vec<CopperLayer> = match class.and_then(|c| c.layers.as_ref()) {
+        Some(list) => stack
+            .iter()
+            .copied()
+            .filter(|l| list.contains(&ClassLayer::from(*l)))
+            .collect(),
+        None => stack,
+    };
+    if allowed_layers.is_empty() {
+        return Err(Error::Invalid(format!(
+            "layout.route_connect: net {} has no allowed layers in this stackup",
+            project.net_name(net)
+        )));
+    }
+    let existing_vias = project.vias.iter().filter(|v| v.net == net).count() as u32;
+    let class_vias = match class.and_then(|c| c.vias.as_ref()) {
+        Some(v) => {
+            let allows_through = v
+                .spans
+                .as_ref()
+                .is_none_or(|s| s.contains(&ClassSpan::Through));
+            if !allows_through {
+                0
+            } else if let Some(max) = v.max {
+                max.saturating_sub(existing_vias)
+            } else {
+                u32::MAX
+            }
+        }
+        None => u32::MAX,
+    };
+    let budget = match max_vias_override {
+        Some(m) => m.min(class_vias),
+        None => class_vias.min(4),
+    };
+    Ok((allowed_layers, budget))
+}
+
+/// Copper layers marked as reference planes in the stackup or carrying a
+/// board-wide fill of another net (routing signals on them carries a penalty).
+pub fn plane_layers_for(project: &Project, own_nets: &[Id]) -> BTreeSet<CopperLayer> {
+    let mut planes = BTreeSet::new();
+    let layers = project.stackup.layers();
+    for (i, &l) in layers.iter().enumerate() {
+        if project.stackup.copper.get(i).is_some_and(|c| c.plane) {
+            planes.insert(l);
+        }
+    }
+    for fill in &project.fills {
+        if fill.region == FillRegion::Board && fill.net.is_some_and(|n| !own_nets.contains(&n)) {
+            planes.insert(fill.layer);
+        }
+    }
+    planes
+}
+
+/// Board-wide fill layers belonging to `net` (e.g. GND plane on Inner 1, +3V3
+/// plane on Inner 2).
+pub fn own_plane_layers(project: &Project, net: Id) -> Vec<CopperLayer> {
+    let mut layers = Vec::new();
+    for fill in &project.fills {
+        if fill.region == FillRegion::Board
+            && fill.net == Some(net)
+            && !layers.contains(&fill.layer)
+        {
+            layers.push(fill.layer);
+        }
+    }
+    layers
+}
+
+/// Resolve portal name hints (`"J1 pad 7|R4 pad 1"`) to `(layer, portal_id)`.
+pub fn resolve_corridor_portals(
+    space: &RouteSpace,
+    names: &[String],
+) -> BTreeSet<(CopperLayer, u32)> {
+    let mut out = BTreeSet::new();
+    if names.is_empty() {
+        return out;
+    }
+    for ls in &space.layers {
+        for p in &ls.portals {
+            if p.is_constraint {
+                continue;
+            }
+            let pname = ls.portal_name(p);
+            if names.iter().any(|n| n == &pname) {
+                out.insert((ls.layer, p.id));
+            }
+        }
+    }
+    out
+}
+
+/// Compute the exact `RouteEditSet` delta transforming `before`'s tracks and
+/// vias into `after`'s tracks and vias.
+pub fn diff_route_edits(before: &Project, after: &Project) -> layout::RouteEditSet {
+    let mut edits = layout::RouteEditSet::default();
+    let after_tracks: BTreeMap<Id, &Track> = after.tracks.iter().map(|t| (t.id, t)).collect();
+    let before_track_ids: BTreeSet<Id> = before.tracks.iter().map(|t| t.id).collect();
+    for t in &before.tracks {
+        match after_tracks.get(&t.id) {
+            None => edits.remove.push(t.id),
+            Some(nt) if *nt != t => edits.replace.push((*nt).clone()),
+            _ => {}
+        }
+    }
+    for t in &after.tracks {
+        if !before_track_ids.contains(&t.id) {
+            edits.add.push(layout::RouteRequest {
+                net: t.net,
+                start: t.start,
+                end: t.end,
+                width: t.width,
+                layer: t.layer,
+            });
+        }
+    }
+
+    let after_vias: BTreeMap<Id, &crate::model::Via> =
+        after.vias.iter().map(|v| (v.id, v)).collect();
+    let before_via_ids: BTreeSet<Id> = before.vias.iter().map(|v| v.id).collect();
+    for v in &before.vias {
+        if let Some(nv) = after_vias.get(&v.id)
+            && euclid(v.position, nv.position) > 1e-9
+        {
+            edits.move_vias.push(layout::ViaMove {
+                id: v.id,
+                position: nv.position,
+            });
+        }
+    }
+    for v in &after.vias {
+        if !before_via_ids.contains(&v.id) {
+            edits.vias.push(ViaRequest {
+                net: v.net,
+                position: v.position,
+                drill: v.drill,
+                diameter: v.diameter,
+                span: v.span,
+                tented: v.tented,
+                fill: v.fill,
+            });
+        }
+    }
+    edits
+}
+
+/// Pure planning form of `layout.route_connect`: computes the exact
+/// `RouteEditSet` (applied as one `layout.route_apply` undo step) and
+/// `ConnectReport` without mutating `project`.
+pub fn plan_route_connect(
+    project: &Project,
+    request: &RouteConnectRequest,
+) -> Result<(Option<layout::RouteEditSet>, ConnectReport)> {
+    let mut candidate = project.clone();
+    let report = route_connect(&mut candidate, request)?;
+    let edits = diff_route_edits(project, &candidate);
+    let has_changes = !edits.add.is_empty()
+        || !edits.replace.is_empty()
+        || !edits.remove.is_empty()
+        || !edits.vias.is_empty()
+        || !edits.move_vias.is_empty();
+    Ok((has_changes.then_some(edits), report))
+}
+
+/// Execute `layout.route_connect` on `project` (commits all copper atomically
+/// on `project` when any connection succeeds; leaves `project` untouched and
+/// returns an error if invalid or zero connections can be made when requested).
+pub fn route_connect(
+    project: &mut Project,
+    request: &RouteConnectRequest,
+) -> Result<ConnectReport> {
+    validate_request(project, request)?;
+    if let Some(pair_id) = request.pair {
+        route_pair_connect(project, pair_id, request)
+    } else if let Some(net) = request.net {
+        route_single_net_connect(project, net, request)
+    } else {
+        Err(Error::Invalid(
+            "layout.route_connect: specify either `net` or `pair`".into(),
+        ))
+    }
+}
+
+fn validate_request(project: &Project, request: &RouteConnectRequest) -> Result<()> {
+    match (request.net, request.pair) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(Error::Invalid(
+                "layout.route_connect: specify exactly one of `net` or `pair`".into(),
+            ));
+        }
+        (Some(net), None) => {
+            if project.net(net).is_none() {
+                return Err(Error::NotFound(format!(
+                    "layout.route_connect: unknown net {net}"
+                )));
+            }
+        }
+        (None, Some(pair_id)) => {
+            if project.rules.diff_pair(pair_id).is_none() {
+                return Err(Error::NotFound(
+                    "diff_pair.missing: that pair no longer exists".into(),
+                ));
+            }
+        }
+    }
+    if request.from.is_some() != request.to.is_some() {
+        return Err(Error::Invalid(
+            "layout.route_connect: `from` and `to` must be given together".into(),
+        ));
+    }
+    if let Some(w) = request.width
+        && !(w.is_finite() && (0.05..=5.0).contains(&w))
+    {
+        return Err(Error::Invalid(
+            "layout.route_connect: width must be 0.05–5 mm".into(),
+        ));
+    }
+    if let Some(d) = request.max_detour
+        && !(d.is_finite() && d >= 1.0)
+    {
+        return Err(Error::Invalid(
+            "layout.route_connect: max_detour must be at least 1".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Route one single-ended net (either one explicit `[from, to]` endpoint pair
+/// or every open airwire on the net).
+fn route_single_net_connect(
+    project: &mut Project,
+    net: Id,
+    request: &RouteConnectRequest,
+) -> Result<ConnectReport> {
+    let class = layout::net_class(project, net);
+    let width = request
+        .width
+        .unwrap_or_else(|| project.rules.track_width(class).value);
+    let (allowed_layers, initial_via_budget) = net_constraints(project, net, request.max_vias)?;
+
+    let mut work = project.clone();
+    let tracks_before = work.tracks.len();
+    let vias_before = work.vias.len();
+    let mut shoved_total = 0usize;
+    let mut routed_count = 0usize;
+    let mut total_len = 0.0;
+    let mut total_straight = 0.0;
+    let mut layers_used: BTreeSet<CopperLayer> = BTreeSet::new();
+    let mut last_blocked: Option<String> = None;
+    let mut last_blocker: Option<ObjectRef> = None;
+    let mut last_cuts: Vec<CutReport> = Vec::new();
+
+    // Explicit endpoint pair?
+    if let (Some(from_ep), Some(to_ep)) = (request.from, request.to) {
+        let graph = CopperGraph::of(&work);
+        let pad_a = graph
+            .pads()
+            .iter()
+            .find(|p| p.net == net && p.terminal == from_ep)
+            .cloned()
+            .ok_or_else(|| {
+                Error::NotFound("layout.route_connect: `from` pad not found on net".into())
+            })?;
+        let pad_b = graph
+            .pads()
+            .iter()
+            .find(|p| p.net == net && p.terminal == to_ep)
+            .cloned()
+            .ok_or_else(|| {
+                Error::NotFound("layout.route_connect: `to` pad not found on net".into())
+            })?;
+
+        let outcome = connect_pad_pair(
+            &mut work,
+            net,
+            width,
+            &pad_a,
+            &pad_b,
+            &allowed_layers,
+            &request.prefer_layers,
+            &request.corridor,
+            initial_via_budget,
+            request.max_detour,
+            request.mode,
+            &PortalPricing::default(),
+            None,
+        );
+        match outcome {
+            SingleOutcome::Routed {
+                length_mm,
+                straight_mm,
+                shoved,
+                layers,
+            } => {
+                routed_count = 1;
+                total_len += length_mm;
+                total_straight += straight_mm;
+                shoved_total += shoved;
+                layers_used.extend(layers);
+            }
+            SingleOutcome::Blocked {
+                reason,
+                blocker,
+                cuts,
+            } => {
+                return Ok(ConnectReport {
+                    routed: false,
+                    connections_routed: 0,
+                    connections_remaining: 1,
+                    blocked: Some(reason),
+                    blocker,
+                    cuts,
+                    ..Default::default()
+                });
+            }
+        }
+    } else {
+        // Plane-filled net optimization: if `net` has a board-wide fill layer
+        // (e.g. GND on Inner 1, +3V3 on Inner 2), first fan out SMD pads on
+        // other layers with short legal via stubs onto the fill layer.
+        let own_planes = own_plane_layers(&work, net);
+        if !own_planes.is_empty() && initial_via_budget > 0 {
+            let (fan_count, fan_len, fan_layers) =
+                fanout_smd_pads_to_plane(&mut work, net, width, &own_planes, request.mode);
+            routed_count += fan_count;
+            total_len += fan_len;
+            total_straight += fan_len;
+            layers_used.extend(fan_layers);
+        }
+
+        // Route remaining open airwires for this net (skipping pads already
+        // tied to an own plane fill when `own_planes` covers them).
+        let max_iters = 128;
+        let mut failed_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for _ in 0..max_iters {
+            let graph = CopperGraph::of(&work);
+            if !own_planes.is_empty() && graph.pad_groups(&work, net) <= 1 {
+                break;
+            }
+            let airwires: Vec<(WorldPad, WorldPad)> = graph
+                .airwires()
+                .into_iter()
+                .filter(|(a, _)| a.net == net)
+                .filter(|(a, b)| {
+                    if own_planes.is_empty() {
+                        return true;
+                    }
+                    // If both pads are already connected to an own plane layer
+                    // via copper/through-hole, a refill joins them.
+                    !(pad_reaches_any_layer(&work, &graph, a, &own_planes)
+                        && pad_reaches_any_layer(&work, &graph, b, &own_planes))
+                })
+                .collect();
+            if airwires.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for (pad_a, pad_b) in airwires {
+                let key = (
+                    pad_a.instance as usize ^ (pad_a.pad.0 as usize).rotate_left(16),
+                    pad_b.instance as usize ^ (pad_b.pad.0 as usize).rotate_left(16),
+                );
+                if failed_pairs.contains(&key) {
+                    continue;
+                }
+                let (_, via_budget) = net_constraints(&work, net, request.max_vias)?;
+                let outcome = connect_pad_pair(
+                    &mut work,
+                    net,
+                    width,
+                    &pad_a,
+                    &pad_b,
+                    &allowed_layers,
+                    &request.prefer_layers,
+                    &request.corridor,
+                    via_budget,
+                    request.max_detour,
+                    request.mode,
+                    &PortalPricing::default(),
+                    None,
+                );
+                match outcome {
+                    SingleOutcome::Routed {
+                        length_mm,
+                        straight_mm,
+                        shoved,
+                        layers,
+                    } => {
+                        routed_count += 1;
+                        total_len += length_mm;
+                        total_straight += straight_mm;
+                        shoved_total += shoved;
+                        layers_used.extend(layers);
+                        progressed = true;
+                        break; // Recompute CopperGraph airwires after each connection.
+                    }
+                    SingleOutcome::Blocked {
+                        reason,
+                        blocker,
+                        cuts,
+                    } => {
+                        failed_pairs.insert(key);
+                        last_blocked = Some(reason);
+                        last_blocker = blocker;
+                        last_cuts = cuts;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    let final_graph = CopperGraph::of(&work);
+    let own_planes = own_plane_layers(&work, net);
+    let remaining = if !own_planes.is_empty() {
+        final_graph.pad_groups(&work, net).saturating_sub(1)
+    } else {
+        final_graph
+            .airwires()
+            .into_iter()
+            .filter(|(a, _)| a.net == net)
+            .count()
+    };
+
+    let tracks_added = work.tracks.len().saturating_sub(tracks_before);
+    let vias_added = work.vias.len().saturating_sub(vias_before);
+    if tracks_added > 0 || vias_added > 0 {
+        *project = work;
+    }
+
+    let detour = if total_straight > 0.05 {
+        (total_len / total_straight).max(1.0)
+    } else {
+        1.0
+    };
+
+    Ok(ConnectReport {
+        routed: remaining == 0,
+        connections_routed: routed_count,
+        connections_remaining: remaining,
+        tracks_added,
+        vias_added,
+        shoved_tracks: shoved_total,
+        length_mm: round3(total_len),
+        detour_factor: round3(detour),
+        layers_used: layers_used.into_iter().collect(),
+        blocked: if remaining > 0 { last_blocked } else { None },
+        blocker: if remaining > 0 { last_blocker } else { None },
+        cuts: if remaining > 0 { last_cuts } else { Vec::new() },
+    })
+}
+
+/// Whether `pad`'s current copper island already has a pad or via on any layer
+/// in `target_layers`.
+fn pad_reaches_any_layer(
+    project: &Project,
+    graph: &CopperGraph,
+    pad: &WorldPad,
+    target_layers: &[CopperLayer],
+) -> bool {
+    if target_layers.iter().any(|&l| pad.on(l)) {
+        return true;
+    }
+    let stack = project.stackup.layers();
+    let Some(pad_idx) = graph
+        .pads()
+        .iter()
+        .position(|p| p.instance == pad.instance && p.pad == pad.pad)
+    else {
+        return false;
+    };
+    let Some(island) = graph
+        .islands()
+        .into_iter()
+        .find(|isl| isl.pads.contains(&pad_idx))
+    else {
+        return false;
+    };
+    for &pidx in &island.pads {
+        if let Some(other) = graph.pads().get(pidx)
+            && target_layers.iter().any(|&l| other.on(l))
+        {
+            return true;
+        }
+    }
+    for &vid in &island.vias {
+        if let Some(via) = project.via(vid)
+            && target_layers.iter().any(|&l| via.on(l, &stack))
+        {
+            return true;
+        }
+    }
+    for &tid in &island.tracks {
+        if let Some(t) = project.tracks.iter().find(|t| t.id == tid)
+            && target_layers.contains(&t.layer)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Drop short legal fanout stub + through-via from SMD pads of a plane-filled
+/// net (`GND`, `+3V3`) onto the net's board-wide fill layer, strictly through
+/// `router::plan`.
+pub(crate) fn fanout_smd_pads_to_plane(
+    work: &mut Project,
+    net: Id,
+    width: f64,
+    own_planes: &[CopperLayer],
+    mode: RouteMode,
+) -> (usize, f64, Vec<CopperLayer>) {
+    let Some(&target_plane) = own_planes.first() else {
+        return (0, 0.0, Vec::new());
+    };
+    let class = layout::net_class(work, net);
+    let (drill, diameter) = work.rules.via_size(class).value;
+    let min_width = work.rules.track_width_min(class).value;
+    let fan_w = width.min(0.4).max(min_width);
+    let tented = work.rules.effective().mask.tent_vias;
+
+    let mut connected = 0usize;
+    let mut length_mm = 0.0;
+    let mut layers_used = BTreeSet::new();
+
+    // Collect SMD pads of `net` that don't yet reach `own_planes`.
+    let graph = CopperGraph::of(work);
+    let smd_pads: Vec<WorldPad> = graph
+        .pads()
+        .iter()
+        .filter(|p| p.net == net && !p.through)
+        .filter(|p| !pad_reaches_any_layer(work, &graph, p, own_planes))
+        .cloned()
+        .collect();
+
+    if smd_pads.is_empty() {
+        return (0, 0.0, Vec::new());
+    }
+
+    // Check candidate via sites from RouteSpace + local radial offsets.
+    let space = RouteSpace::of(work);
+    let mut local_offsets: Vec<Point> = Vec::new();
+    for dist in [0.55, 0.85, 1.2, 1.65, 2.2] {
+        let d = dist * std::f64::consts::FRAC_1_SQRT_2;
+        local_offsets.extend([
+            [dist, 0.0],
+            [-dist, 0.0],
+            [0.0, dist],
+            [0.0, -dist],
+            [d, d],
+            [-d, d],
+            [d, -d],
+            [-d, -d],
+        ]);
+    }
+
+    for pad in smd_pads {
+        let pad_layer = CopperLayer::from(pad.layer);
+        // Re-check if an earlier via on an adjacent pad already joined this pad.
+        let g_now = CopperGraph::of(work);
+        if pad_reaches_any_layer(work, &g_now, &pad, own_planes) {
+            continue;
+        }
+        // Check net-class via allowance before placing a via.
+        if via_class::check_change(work, net, target_plane, true).is_err() {
+            break;
+        }
+        let mut candidates: Vec<Point> = Vec::new();
+        for &off in &local_offsets {
+            candidates.push([pad.position[0] + off[0], pad.position[1] + off[1]]);
+        }
+        // Also include the 6 closest verified via sites from RouteSpace.
+        let mut nearby_sites: Vec<(f64, Point)> = space
+            .via_sites
+            .iter()
+            .filter(|s| s.max_diameter_mm + 1e-6 >= diameter)
+            .map(|s| (euclid(pad.position, s.position), s.position))
+            .filter(|(d, _)| *d <= 4.5)
+            .collect();
+        nearby_sites.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, pt) in nearby_sites.into_iter().take(6) {
+            candidates.push(pt);
+        }
+
+        let index = RouteIndex::of(work);
+        for cand in candidates {
+            let via_req = ViaRequest {
+                net,
+                position: cand,
+                drill,
+                diameter,
+                span: ViaSpan::Through,
+                tented,
+                fill: crate::model::ViaFill::None,
+            };
+            let step_req = RouteStepRequest {
+                net,
+                width: fan_w,
+                layer: pad_layer,
+                head: pad.position,
+                to: cand,
+                posture: Posture::Diagonal,
+                flipped: false,
+                via: Some(via_req),
+                via_layer: Some(target_plane),
+                mode,
+                move_vias: true,
+                max_detour: Some(2.5),
+            };
+            let plan = router::plan(work, &index, &step_req);
+            if plan.reached && plan.via_placed {
+                let mut probe = work.clone();
+                if apply_routes(&mut probe, plan.edits).is_ok() {
+                    *work = probe;
+                    connected += 1;
+                    length_mm += euclid(pad.position, cand);
+                    layers_used.insert(pad_layer);
+                    layers_used.insert(target_plane);
+                    break;
+                }
+            }
+        }
+    }
+
+    (connected, length_mm, layers_used.into_iter().collect())
+}
+
+/// Outcome of routing one single-ended pad-to-pad connection.
+#[derive(Clone, Debug)]
+pub enum SingleOutcome {
+    Routed {
+        length_mm: f64,
+        straight_mm: f64,
+        shoved: usize,
+        layers: Vec<CopperLayer>,
+    },
+    Blocked {
+        reason: String,
+        blocker: Option<ObjectRef>,
+        cuts: Vec<CutReport>,
+    },
+}
+
+/// Route one pad-to-pad connection on `work`, using `RouteSpace` topological A*
+/// + funnel waypoints + `router::plan` push-and-shove realization.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_pad_pair(
+    work: &mut Project,
+    net: Id,
+    width: f64,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    allowed_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    corridor: &[String],
+    max_vias: u32,
+    max_detour: Option<f64>,
+    mode: RouteMode,
+    pricing: &PortalPricing,
+    precomputed_path: Option<&TopoPath>,
+) -> SingleOutcome {
+    let start_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| pad_a.on(l))
+        .collect();
+    let end_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| pad_b.on(l))
+        .collect();
+    if start_layers.is_empty() || end_layers.is_empty() {
+        return SingleOutcome::Blocked {
+            reason: format!(
+                "No allowed layer reaches both pads of {}",
+                work.net_name(net)
+            ),
+            blocker: None,
+            cuts: Vec::new(),
+        };
+    }
+
+    let class = layout::net_class(work, net);
+    let (via_drill, via_diameter) = work.rules.via_size(class).value;
+    let tented = work.rules.effective().mask.tent_vias;
+    let planes = plane_layers_for(work, &[net]);
+    let straight_mm = euclid(pad_a.position, pad_b.position);
+
+    let space = RouteSpace::of(work);
+    let aux = SpaceGraphAux::of(&space);
+    let rules = BoardRules::of(work);
+    let corridor_portals = resolve_corridor_portals(&space, corridor);
+
+    let mut params = TopoParams {
+        net,
+        pair_nets: None,
+        width,
+        via_diameter,
+        allowed_layers: allowed_layers.to_vec(),
+        prefer_layers: prefer_layers.to_vec(),
+        plane_layers: planes,
+        max_vias,
+        via_cost: DEFAULT_VIA_COST_MM,
+        plane_layer_factor: DEFAULT_PLANE_FACTOR,
+        non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+        corridor_portals,
+        corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+        banned_portals: BTreeSet::new(),
+        banned_vias: BTreeSet::new(),
+        max_expansions: DEFAULT_MAX_EXPANSIONS,
+    };
+
+    let pad_a_obj = Some(ObjectRef::Pad {
+        instance: pad_a.instance,
+        pad: pad_a.pad,
+    });
+    let pad_b_obj = Some(ObjectRef::Pad {
+        instance: pad_b.instance,
+        pad: pad_b.pad,
+    });
+
+    // Attempt 0: if caller provided a global negotiated path (from Slice A4a),
+    // realize it first!
+    if let Some(gpath) = precomputed_path
+        && let Ok((cand, len, shoved, layers)) = realize_topo_path(
+            work,
+            &space,
+            &rules,
+            &params,
+            gpath,
+            net,
+            width,
+            via_drill,
+            via_diameter,
+            tented,
+            mode,
+            max_detour,
+            straight_mm,
+        )
+    {
+        *work = cand;
+        return SingleOutcome::Routed {
+            length_mm: len,
+            straight_mm,
+            shoved,
+            layers,
+        };
+    }
+
+    let mut last_reason = String::new();
+    let mut last_blocker: Option<ObjectRef> = None;
+    let mut last_cuts: Vec<CutReport> = Vec::new();
+
+    // Up to 5 topological attempts (banning the exact blocking object's portals
+    // or failed via site on each retry), plus a direct push-and-shove fallback
+    // when both pads share a layer.
+    for attempt in 0..5usize {
+        if attempt >= 1 && max_vias > 0 {
+            // Encourage hopping to an alternate layer when the primary layer
+            // is blocked by earlier copper.
+            params.via_cost = 1.5;
+        }
+        let topo_res = topo::find_path(
+            &space,
+            &aux,
+            &rules,
+            pad_a.position,
+            &start_layers,
+            pad_a_obj,
+            pad_b.position,
+            &end_layers,
+            pad_b_obj,
+            &params,
+            pricing,
+        );
+        match topo_res {
+            TopoOutcome::Found(tpath) => {
+                match realize_topo_path(
+                    work,
+                    &space,
+                    &rules,
+                    &params,
+                    &tpath,
+                    net,
+                    width,
+                    via_drill,
+                    via_diameter,
+                    tented,
+                    mode,
+                    max_detour,
+                    straight_mm,
+                ) {
+                    Ok((cand, len, shoved, layers)) => {
+                        *work = cand;
+                        return SingleOutcome::Routed {
+                            length_mm: len,
+                            straight_mm,
+                            shoved,
+                            layers,
+                        };
+                    }
+                    Err((reason, blocker, failed_via)) => {
+                        last_reason = reason;
+                        last_blocker = blocker;
+                        let mut banned_any = false;
+                        if let Some(vid) = failed_via {
+                            banned_any |= params.banned_vias.insert(vid);
+                        }
+                        if let Some(obj) = blocker {
+                            // Ban every portal touching the actual blocking
+                            // obstacle so the next A* pass routes around it or
+                            // switches layer!
+                            for ls in &space.layers {
+                                for p in &ls.portals {
+                                    let touches_a = ls
+                                        .obstacles
+                                        .get(p.obs_a as usize)
+                                        .is_some_and(|o| o.object == Some(obj));
+                                    let touches_b = ls
+                                        .obstacles
+                                        .get(p.obs_b as usize)
+                                        .is_some_and(|o| o.object == Some(obj));
+                                    if touches_a || touches_b {
+                                        banned_any |=
+                                            params.banned_portals.insert((ls.layer, p.id));
+                                    }
+                                }
+                            }
+                        }
+                        if !banned_any {
+                            if let Some(mid_portal) = tpath.legs.first().and_then(|l| {
+                                l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                            }) {
+                                params.banned_portals.insert(mid_portal);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            TopoOutcome::Blocked { cuts } => {
+                last_cuts = cuts;
+                last_reason = format!(
+                    "No topological corridor for {} between ({:.2}, {:.2}) and ({:.2}, {:.2})",
+                    work.net_name(net),
+                    pad_a.position[0],
+                    pad_a.position[1],
+                    pad_b.position[0],
+                    pad_b.position[1]
+                );
+                break;
+            }
+        }
+    }
+
+    // Fallback: if both pads share a legal layer, try direct push-and-shove /
+    // walkaround through `router::plan` (push-and-shove can clear tracks that
+    // appeared as fixed walls in the static triangulation!).
+    let shared: Vec<CopperLayer> = start_layers
+        .iter()
+        .copied()
+        .filter(|l| end_layers.contains(l))
+        .collect();
+    for layer in shared {
+        for &try_mode in &[mode, RouteMode::Walkaround] {
+            for &flipped in &[false, true] {
+                let mut cand = work.clone();
+                let index = RouteIndex::of(&cand);
+                let req = RouteStepRequest {
+                    net,
+                    width,
+                    layer,
+                    head: pad_a.position,
+                    to: pad_b.position,
+                    posture: Posture::Diagonal,
+                    flipped,
+                    via: None,
+                    via_layer: None,
+                    mode: try_mode,
+                    move_vias: true,
+                    max_detour,
+                };
+                let plan = router::plan(&cand, &index, &req);
+                if plan.reached {
+                    let len = edits_length(&plan.edits, net);
+                    let shoved = plan.shoved.len();
+                    if apply_routes(&mut cand, plan.edits).is_ok() {
+                        *work = cand;
+                        return SingleOutcome::Routed {
+                            length_mm: len,
+                            straight_mm,
+                            shoved,
+                            layers: vec![layer],
+                        };
+                    }
+                } else if last_reason.is_empty()
+                    && let Some(msg) = plan.blocked
+                {
+                    last_reason = msg;
+                    last_blocker = plan.blocker;
+                }
+            }
+        }
+    }
+
+    SingleOutcome::Blocked {
+        reason: if last_reason.is_empty() {
+            format!("Unable to route {}", work.net_name(net))
+        } else {
+            last_reason
+        },
+        blocker: last_blocker,
+        cuts: last_cuts,
+    }
+}
+
+/// Realize a topological path (`TopoPath`) into concrete copper strictly via
+/// `router::plan` and `apply_routes` on a cloned candidate project.
+#[allow(clippy::too_many_arguments)]
+fn realize_topo_path(
+    base: &Project,
+    space: &RouteSpace,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    path: &TopoPath,
+    net: Id,
+    width: f64,
+    via_drill: f64,
+    via_diameter: f64,
+    tented: bool,
+    mode: RouteMode,
+    max_detour: Option<f64>,
+    straight_mm: f64,
+) -> std::result::Result<
+    (Project, f64, usize, Vec<CopperLayer>),
+    (String, Option<ObjectRef>, Option<u32>),
+> {
+    let mut cand = base.clone();
+    let mut total_len = 0.0;
+    let mut total_shoved = 0usize;
+    let mut layers_used = BTreeSet::new();
+
+    let Some(first_leg) = path.legs.first() else {
+        return Err(("Empty topological path".into(), None, None));
+    };
+    let mut cur_pt = first_leg.start;
+    let mut cur_layer = first_leg.layer;
+    layers_used.insert(cur_layer);
+
+    for (li, leg) in path.legs.iter().enumerate() {
+        let waypoints = match space.layers.get(leg.layer_idx) {
+            Some(ls) => funnel::pull_string(ls, leg, rules, params),
+            None => vec![leg.start, leg.end],
+        };
+        let has_via = li < path.vias.len();
+        let stop_at = if has_via {
+            waypoints.len().saturating_sub(1)
+        } else {
+            waypoints.len()
+        };
+
+        // Walk intermediate same-layer waypoints via `router::plan`.
+        for &wp in waypoints.iter().take(stop_at).skip(1) {
+            if euclid(cur_pt, wp) < 0.03 {
+                continue;
+            }
+            match step_same_layer(&mut cand, net, width, cur_layer, cur_pt, wp, mode) {
+                Ok((end_pt, len, shoved)) => {
+                    cur_pt = end_pt;
+                    total_len += len;
+                    total_shoved += shoved;
+                }
+                Err((msg, blocker)) => return Err((msg, blocker, None)),
+            }
+        }
+
+        // If this leg ends in a layer-change via, place the via through
+        // `router::plan` (probing a small ring of nearby offsets if needed).
+        if let Some(&(via_pos, _, next_layer, via_site_id)) = path.vias.get(li) {
+            let next_target = path.legs.get(li + 1).map_or(via_pos, |nl| {
+                space
+                    .layers
+                    .get(nl.layer_idx)
+                    .and_then(|ls| funnel::pull_string(ls, nl, rules, params).get(1).copied())
+                    .unwrap_or(nl.end)
+            });
+            match step_layer_change(
+                &mut cand,
+                net,
+                width,
+                cur_layer,
+                next_layer,
+                cur_pt,
+                via_pos,
+                next_target,
+                via_drill,
+                via_diameter,
+                tented,
+                mode,
+            ) {
+                Ok((end_pt, len, shoved)) => {
+                    cur_pt = end_pt;
+                    cur_layer = next_layer;
+                    layers_used.insert(cur_layer);
+                    total_len += len;
+                    total_shoved += shoved;
+                }
+                Err((msg, blocker)) => return Err((msg, blocker, Some(via_site_id))),
+            }
+        }
+    }
+
+    // Ensure final endpoint is reached.
+    if let Some(last_leg) = path.legs.last()
+        && euclid(cur_pt, last_leg.end) >= 0.03
+    {
+        match step_same_layer(&mut cand, net, width, cur_layer, cur_pt, last_leg.end, mode) {
+            Ok((end_pt, len, shoved)) => {
+                cur_pt = end_pt;
+                total_len += len;
+                total_shoved += shoved;
+            }
+            Err((msg, blocker)) => return Err((msg, blocker, None)),
+        }
+    }
+
+    if let Some(last_leg) = path.legs.last()
+        && euclid(cur_pt, last_leg.end) > 0.05
+    {
+        return Err((
+            "Detailed router stopped short of destination pad".into(),
+            None,
+            None,
+        ));
+    }
+
+    if let Some(limit) = max_detour
+        && straight_mm > 0.1
+        && total_len / straight_mm > limit
+    {
+        return Err((
+            format!(
+                "route.detour: path is {:.2}× straight line; limit is {:.2}",
+                total_len / straight_mm,
+                limit
+            ),
+            None,
+            None,
+        ));
+    }
+
+    Ok((
+        cand,
+        total_len,
+        total_shoved,
+        layers_used.into_iter().collect(),
+    ))
+}
+
+fn step_same_layer(
+    cand: &mut Project,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    from: Point,
+    to: Point,
+    mode: RouteMode,
+) -> std::result::Result<(Point, f64, usize), (String, Option<ObjectRef>)> {
+    let mut last_err = String::new();
+    let mut last_blocker = None;
+
+    // Try direct shove (both elbow flips), then walkaround (both flips).
+    let modes: &[RouteMode] = if mode == RouteMode::Shove {
+        &[RouteMode::Shove, RouteMode::Walkaround]
+    } else {
+        &[mode]
+    };
+    let index = RouteIndex::of(cand);
+    for &m in modes {
+        for &flipped in &[false, true] {
+            let req = RouteStepRequest {
+                net,
+                width,
+                layer,
+                head: from,
+                to,
+                posture: Posture::Diagonal,
+                flipped,
+                via: None,
+                via_layer: None,
+                mode: m,
+                move_vias: true,
+                max_detour: None,
+            };
+            let plan = router::plan(cand, &index, &req);
+            if plan.reached {
+                let len = edits_length(&plan.edits, net);
+                let shoved = plan.shoved.len();
+                let end = plan.end;
+                let mut trial = cand.clone();
+                if apply_routes(&mut trial, plan.edits).is_ok() {
+                    *cand = trial;
+                    return Ok((end, len, shoved));
+                }
+            } else {
+                if let Some(b) = plan.blocked {
+                    last_err = b;
+                }
+                if plan.blocker.is_some() {
+                    last_blocker = plan.blocker;
+                }
+            }
+        }
+    }
+
+    // Two-stage partial progress fallback: if `router::plan` made meaningful
+    // forward progress toward `to`, commit that progress and step once more.
+    let req = RouteStepRequest {
+        net,
+        width,
+        layer,
+        head: from,
+        to,
+        posture: Posture::Diagonal,
+        flipped: false,
+        via: None,
+        via_layer: None,
+        mode,
+        move_vias: true,
+        max_detour: None,
+    };
+    let partial: RoutePlan = router::plan(cand, &index, &req);
+    if !partial.edits.add.is_empty() && euclid(partial.end, to) + 0.1 < euclid(from, to) {
+        let mut trial = cand.clone();
+        let len1 = edits_length(&partial.edits, net);
+        let shoved1 = partial.shoved.len();
+        let mid_pt = partial.end;
+        if apply_routes(&mut trial, partial.edits).is_ok() {
+            let idx2 = RouteIndex::of(&trial);
+            for &flipped in &[false, true] {
+                let req2 = RouteStepRequest {
+                    net,
+                    width,
+                    layer,
+                    head: mid_pt,
+                    to,
+                    posture: Posture::Diagonal,
+                    flipped,
+                    via: None,
+                    via_layer: None,
+                    mode,
+                    move_vias: true,
+                    max_detour: None,
+                };
+                let plan2 = router::plan(&trial, &idx2, &req2);
+                if plan2.reached {
+                    let len2 = edits_length(&plan2.edits, net);
+                    let shoved2 = plan2.shoved.len();
+                    let end = plan2.end;
+                    if apply_routes(&mut trial, plan2.edits).is_ok() {
+                        *cand = trial;
+                        return Ok((end, len1 + len2, shoved1 + shoved2));
+                    }
+                }
+            }
+        }
+    }
+
+    Err((
+        if last_err.is_empty() {
+            "Segment blocked during detailed routing".into()
+        } else {
+            last_err
+        },
+        last_blocker,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_layer_change(
+    cand: &mut Project,
+    net: Id,
+    width: f64,
+    from_layer: CopperLayer,
+    to_layer: CopperLayer,
+    head: Point,
+    via_pos: Point,
+    _next_target: Point,
+    drill: f64,
+    diameter: f64,
+    tented: bool,
+    mode: RouteMode,
+) -> std::result::Result<(Point, f64, usize), (String, Option<ObjectRef>)> {
+    let offsets: &[Point] = &[
+        [0.0, 0.0],
+        [0.35, 0.0],
+        [-0.35, 0.0],
+        [0.0, 0.35],
+        [0.0, -0.35],
+        [0.35, 0.35],
+        [-0.35, 0.35],
+        [0.35, -0.35],
+        [-0.35, -0.35],
+        [0.7, 0.0],
+        [-0.7, 0.0],
+        [0.0, 0.7],
+        [0.0, -0.7],
+        [0.7, 0.7],
+        [-0.7, 0.7],
+        [0.7, -0.7],
+        [-0.7, -0.7],
+        [1.1, 0.0],
+        [-1.1, 0.0],
+        [0.0, 1.1],
+        [0.0, -1.1],
+    ];
+
+    let index = RouteIndex::of(cand);
+    let mut last_err = String::new();
+    let mut last_blocker = None;
+    let modes: &[RouteMode] = if mode == RouteMode::Shove {
+        &[RouteMode::Shove, RouteMode::Walkaround]
+    } else {
+        &[mode]
+    };
+
+    for &off in offsets {
+        let vpos = [via_pos[0] + off[0], via_pos[1] + off[1]];
+        let via_req = ViaRequest {
+            net,
+            position: vpos,
+            drill,
+            diameter,
+            span: ViaSpan::Through,
+            tented,
+            fill: crate::model::ViaFill::None,
+        };
+        for &m in modes {
+            for &flipped in &[false, true] {
+                let req = RouteStepRequest {
+                    net,
+                    width,
+                    layer: from_layer,
+                    head,
+                    to: vpos,
+                    posture: Posture::Diagonal,
+                    flipped,
+                    via: Some(via_req),
+                    via_layer: Some(to_layer),
+                    mode: m,
+                    move_vias: true,
+                    max_detour: None,
+                };
+                let plan = router::plan(cand, &index, &req);
+                if plan.reached && plan.via_placed {
+                    let len = edits_length(&plan.edits, net);
+                    let shoved = plan.shoved.len();
+                    let mut trial = cand.clone();
+                    if apply_routes(&mut trial, plan.edits).is_ok() {
+                        *cand = trial;
+                        return Ok((vpos, len, shoved));
+                    }
+                } else {
+                    if let Some(b) = plan.blocked {
+                        last_err = b;
+                    }
+                    if plan.blocker.is_some() {
+                        last_blocker = plan.blocker;
+                    }
+                }
+            }
+        }
+    }
+
+    Err((
+        if last_err.is_empty() {
+            "Unable to place layer-change via".into()
+        } else {
+            last_err
+        },
+        last_blocker,
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Differential pair goal-directed routing (`router::pair_plan`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn route_pair_connect(
+    project: &mut Project,
+    pair_id: DiffPairId,
+    request: &RouteConnectRequest,
+) -> Result<ConnectReport> {
+    let pair =
+        project.rules.diff_pair(pair_id).cloned().ok_or_else(|| {
+            Error::NotFound("diff_pair.missing: that pair no longer exists".into())
+        })?;
+    let (allowed_layers, _) = net_constraints(project, pair.positive, request.max_vias)?;
+
+    let mut work = project.clone();
+    let tracks_before = work.tracks.len();
+    let vias_before = work.vias.len();
+    let mut shoved_total = 0usize;
+    let mut routed_count = 0usize;
+    let mut total_len = 0.0;
+    let mut total_straight = 0.0;
+    let mut layers_used = BTreeSet::new();
+    let mut last_blocked = None;
+    let mut last_blocker = None;
+    let mut last_cuts = Vec::new();
+
+    // 1. Join duplicate pads on the same component instance (e.g. USB-C A6/B6
+    //    D+ and A7/B7 D-) with short single-ended legs first.
+    join_duplicate_pair_pads(&mut work, &pair, &allowed_layers, request.mode);
+
+    // 2. Build open coupled connections between component instances carrying
+    //    both halves of the differential pair.
+    let pair_edges = open_pair_instance_edges(&work, &pair);
+    for (start_pads, end_pads) in pair_edges {
+        let (_, via_budget) = net_constraints(&work, pair.positive, request.max_vias)?;
+        match connect_pair_endpoints(
+            &mut work,
+            &pair,
+            &start_pads,
+            &end_pads,
+            &allowed_layers,
+            &request.prefer_layers,
+            &request.corridor,
+            request.width,
+            via_budget,
+            request.mode,
+            &PortalPricing::default(),
+            None,
+        ) {
+            SingleOutcome::Routed {
+                length_mm,
+                straight_mm,
+                shoved,
+                layers,
+            } => {
+                routed_count += 1;
+                total_len += length_mm;
+                total_straight += straight_mm;
+                shoved_total += shoved;
+                layers_used.extend(layers);
+            }
+            SingleOutcome::Blocked {
+                reason,
+                blocker,
+                cuts,
+            } => {
+                last_blocked = Some(reason);
+                last_blocker = blocker;
+                last_cuts = cuts;
+            }
+        }
+    }
+
+    // 3. Finish any remaining half-connections (such as tight interleaved
+    //    connector break-outs or duplicate-pin jumpers) with single-ended
+    //    `router::plan` legs at the pair's impedance width.
+    for net in [pair.positive, pair.negative] {
+        let style = pair::style(&work, pair.positive, allowed_layers[0]);
+        let w = request.width.unwrap_or(style.width);
+        let mut failed_half: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for _ in 0..16 {
+            let graph = CopperGraph::of(&work);
+            let airwires: Vec<(WorldPad, WorldPad)> = graph
+                .airwires()
+                .into_iter()
+                .filter(|(a, _)| a.net == net)
+                .collect();
+            if airwires.is_empty() {
+                break;
+            }
+            let mut progressed = false;
+            for (pa, pb) in airwires {
+                let key = (
+                    pa.instance as usize ^ (pa.pad.0 as usize).rotate_left(16),
+                    pb.instance as usize ^ (pb.pad.0 as usize).rotate_left(16),
+                );
+                if failed_half.contains(&key) {
+                    continue;
+                }
+                let (_, via_budget) = net_constraints(&work, net, request.max_vias)?;
+                match connect_pad_pair(
+                    &mut work,
+                    net,
+                    w,
+                    &pa,
+                    &pb,
+                    &allowed_layers,
+                    &request.prefer_layers,
+                    &request.corridor,
+                    via_budget,
+                    request.max_detour,
+                    request.mode,
+                    &PortalPricing::default(),
+                    None,
+                ) {
+                    SingleOutcome::Routed {
+                        length_mm,
+                        straight_mm,
+                        shoved,
+                        layers,
+                    } => {
+                        routed_count += 1;
+                        total_len += length_mm;
+                        total_straight += straight_mm;
+                        shoved_total += shoved;
+                        layers_used.extend(layers);
+                        progressed = true;
+                        break;
+                    }
+                    SingleOutcome::Blocked {
+                        reason,
+                        blocker,
+                        cuts,
+                    } => {
+                        failed_half.insert(key);
+                        last_blocked = Some(reason);
+                        last_blocker = blocker;
+                        last_cuts = cuts;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    let final_graph = CopperGraph::of(&work);
+    let remaining = final_graph
+        .airwires()
+        .into_iter()
+        .filter(|(a, _)| a.net == pair.positive || a.net == pair.negative)
+        .count();
+
+    let tracks_added = work.tracks.len().saturating_sub(tracks_before);
+    let vias_added = work.vias.len().saturating_sub(vias_before);
+    if tracks_added > 0 || vias_added > 0 {
+        *project = work;
+    }
+
+    let detour = if total_straight > 0.05 {
+        (total_len / total_straight).max(1.0)
+    } else {
+        1.0
+    };
+
+    Ok(ConnectReport {
+        routed: remaining == 0,
+        connections_routed: routed_count,
+        connections_remaining: remaining,
+        tracks_added,
+        vias_added,
+        shoved_tracks: shoved_total,
+        length_mm: round3(total_len),
+        detour_factor: round3(detour),
+        layers_used: layers_used.into_iter().collect(),
+        blocked: if remaining > 0 { last_blocked } else { None },
+        blocker: if remaining > 0 { last_blocker } else { None },
+        cuts: if remaining > 0 { last_cuts } else { Vec::new() },
+    })
+}
+
+/// Join duplicate pads of the same net on one component instance (e.g. a USB-C
+/// receptacle's duplicate D+ and D- pins) before coupled pair routing.
+fn join_duplicate_pair_pads(
+    work: &mut Project,
+    pair: &DiffPair,
+    allowed_layers: &[CopperLayer],
+    mode: RouteMode,
+) {
+    for net in [pair.positive, pair.negative] {
+        let class = layout::net_class(work, net);
+        let style = pair::style(work, pair.positive, allowed_layers[0]);
+        let w = style.width.min(work.rules.track_width(class).value);
+        for _ in 0..8 {
+            let graph = CopperGraph::of(work);
+            let same_inst = graph
+                .airwires()
+                .into_iter()
+                .find(|(a, b)| a.net == net && a.instance == b.instance);
+            let Some((pa, pb)) = same_inst else { break };
+            let (_, via_budget) = net_constraints(work, net, Some(2)).unwrap_or((Vec::new(), 2));
+            let res = connect_pad_pair(
+                work,
+                net,
+                w,
+                &pa,
+                &pb,
+                allowed_layers,
+                &[],
+                &[],
+                via_budget,
+                None,
+                mode,
+                &PortalPricing::default(),
+                None,
+            );
+            if !matches!(res, SingleOutcome::Routed { .. }) {
+                break;
+            }
+        }
+    }
+}
+
+/// Find Prim-MST edges between component instances that carry both halves of
+/// `pair` and are not yet joined on both halves in `CopperGraph`.
+pub(crate) fn open_pair_instance_edges(
+    project: &Project,
+    pair: &DiffPair,
+) -> Vec<([WorldPad; 2], [WorldPad; 2])> {
+    let graph = CopperGraph::of(project);
+    let mut by_inst: BTreeMap<Id, (Vec<WorldPad>, Vec<WorldPad>)> = BTreeMap::new();
+    for pad in graph.pads() {
+        if pad.net == pair.positive {
+            by_inst.entry(pad.instance).or_default().0.push(pad.clone());
+        } else if pad.net == pair.negative {
+            by_inst.entry(pad.instance).or_default().1.push(pad.clone());
+        }
+    }
+    let mut insts: Vec<(Id, [WorldPad; 2], Point)> = Vec::new();
+    for (inst, (pos_pads, neg_pads)) in by_inst {
+        if pos_pads.is_empty() || neg_pads.is_empty() {
+            continue;
+        }
+        // Pick the closest `[pos, neg]` pad pair on this instance.
+        let mut best: Option<(f64, WorldPad, WorldPad)> = None;
+        for pp in &pos_pads {
+            for np in &neg_pads {
+                let d = euclid(pp.position, np.position);
+                if best.as_ref().is_none_or(|b| d < b.0) {
+                    best = Some((d, pp.clone(), np.clone()));
+                }
+            }
+        }
+        if let Some((_, pp, np)) = best {
+            let center = [
+                0.5 * (pp.position[0] + np.position[0]),
+                0.5 * (pp.position[1] + np.position[1]),
+            ];
+            insts.push((inst, [pp, np], center));
+        }
+    }
+    if insts.len() < 2 {
+        return Vec::new();
+    }
+
+    // Check which instances are already connected on BOTH halves in CopperGraph.
+    let islands = graph.islands();
+    let island_of_pad = |pad: &WorldPad| -> Option<usize> {
+        let idx = graph
+            .pads()
+            .iter()
+            .position(|p| p.instance == pad.instance && p.pad == pad.pad)?;
+        islands.iter().position(|isl| isl.pads.contains(&idx))
+    };
+
+    let n = insts.len();
+    let mut in_tree = vec![false; n];
+    in_tree[0] = true;
+    let mut edges = Vec::new();
+    for _ in 1..n {
+        let mut best_edge: Option<(f64, usize, usize)> = None;
+        for i in 0..n {
+            if !in_tree[i] {
+                continue;
+            }
+            for j in 0..n {
+                if in_tree[j] {
+                    continue;
+                }
+                let d = euclid(insts[i].2, insts[j].2);
+                if best_edge.is_none_or(|b| d < b.0) {
+                    best_edge = Some((d, i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best_edge else { break };
+        in_tree[j] = true;
+        let already_joined = island_of_pad(&insts[i].1[0]) == island_of_pad(&insts[j].1[0])
+            && island_of_pad(&insts[i].1[1]) == island_of_pad(&insts[j].1[1])
+            && island_of_pad(&insts[i].1[0]).is_some();
+        if !already_joined {
+            edges.push((insts[i].1.clone(), insts[j].1.clone()));
+        }
+    }
+    edges
+}
+
+/// Route one coupled differential-pair link `[start_p, start_n] -> [end_p, end_n]`
+/// using `RouteSpace` topological A* + funnel waypoints + `router::pair_plan`.
+#[allow(clippy::too_many_arguments)]
+pub fn connect_pair_endpoints(
+    work: &mut Project,
+    pair: &DiffPair,
+    start_pads: &[WorldPad; 2],
+    end_pads: &[WorldPad; 2],
+    allowed_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    corridor: &[String],
+    width_override: Option<f64>,
+    max_vias: u32,
+    mode: RouteMode,
+    pricing: &PortalPricing,
+    precomputed_path: Option<&TopoPath>,
+) -> SingleOutcome {
+    let nets = [pair.positive, pair.negative];
+    let start_pts = [start_pads[0].position, start_pads[1].position];
+    let end_pts = [end_pads[0].position, end_pads[1].position];
+    let start_center = midpoint(start_pts[0], start_pts[1]);
+    let end_center = midpoint(end_pts[0], end_pts[1]);
+    let straight_mm = euclid(start_center, end_center);
+
+    let start_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| start_pads[0].on(l) && start_pads[1].on(l))
+        .collect();
+    let end_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| end_pads[0].on(l) && end_pads[1].on(l))
+        .collect();
+    if start_layers.is_empty() || end_layers.is_empty() {
+        return SingleOutcome::Blocked {
+            reason: format!("No allowed layer reaches both ends of pair {}", pair.name),
+            blocker: None,
+            cuts: Vec::new(),
+        };
+    }
+
+    let style_on = |project: &Project, layer: CopperLayer| -> PairStyle {
+        let mut s = pair::style(project, pair.positive, layer);
+        if let Some(w) = width_override {
+            s.width = w;
+        }
+        s.fan_width = pair::fan_width(project, pair.positive, start_pts, s.width)
+            .min(pair::fan_width(project, pair.positive, end_pts, s.width));
+        s
+    };
+
+    let ref_style = style_on(work, start_layers[0]);
+    let envelope = 2.0 * ref_style.width + ref_style.gap;
+    let class = layout::net_class(work, pair.positive);
+    let (drill, diameter) = work.rules.via_size(class).value;
+    let vpitch = pair::via_pitch(work, nets, drill, diameter, ref_style);
+    let planes = plane_layers_for(work, &nets);
+
+    let space = RouteSpace::of(work);
+    let aux = SpaceGraphAux::of(&space);
+    let rules = BoardRules::of(work);
+    let corridor_portals = resolve_corridor_portals(&space, corridor);
+
+    let params = TopoParams {
+        net: pair.positive,
+        pair_nets: Some(nets),
+        width: envelope,
+        via_diameter: vpitch + diameter,
+        allowed_layers: allowed_layers.to_vec(),
+        prefer_layers: prefer_layers.to_vec(),
+        plane_layers: planes,
+        max_vias,
+        via_cost: DEFAULT_VIA_COST_MM * 2.0,
+        plane_layer_factor: DEFAULT_PLANE_FACTOR,
+        non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+        corridor_portals,
+        corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+        banned_portals: BTreeSet::new(),
+        banned_vias: BTreeSet::new(),
+        max_expansions: DEFAULT_MAX_EXPANSIONS,
+    };
+
+    let mut last_reason = String::new();
+    let mut last_blocker = None;
+    let mut last_cuts = Vec::new();
+
+    // Try precomputed global path (A4a), then topological A*, then direct pair_plan.
+    let mut candidate_paths: Vec<TopoPath> = Vec::new();
+    if let Some(gp) = precomputed_path {
+        candidate_paths.push(gp.clone());
+    }
+    match topo::find_path(
+        &space,
+        &aux,
+        &rules,
+        start_center,
+        &start_layers,
+        None,
+        end_center,
+        &end_layers,
+        None,
+        &params,
+        pricing,
+    ) {
+        TopoOutcome::Found(tp) => candidate_paths.push(tp),
+        TopoOutcome::Blocked { cuts } => last_cuts = cuts,
+    }
+
+    for tp in &candidate_paths {
+        match realize_pair_topo_path(
+            work, &space, &rules, &params, tp, nets, start_pts, end_pts, &style_on, drill,
+            diameter, mode,
+        ) {
+            Ok((cand, len, shoved, layers)) => {
+                *work = cand;
+                return SingleOutcome::Routed {
+                    length_mm: len,
+                    straight_mm,
+                    shoved,
+                    layers,
+                };
+            }
+            Err((reason, blocker)) => {
+                last_reason = reason;
+                last_blocker = blocker;
+            }
+        }
+    }
+
+    // Fallback: direct `router::pair_plan` on any shared allowed layer.
+    for &layer in start_layers.iter().filter(|l| end_layers.contains(l)) {
+        for &try_mode in &[mode, RouteMode::Walkaround] {
+            for &flipped in &[false, true] {
+                let mut cand = work.clone();
+                let index = RouteIndex::of(&cand);
+                let req = PairStepRequest {
+                    nets,
+                    layer,
+                    style: style_on(&cand, layer),
+                    posture: Posture::Diagonal,
+                    flipped,
+                    head: PairHead::at(start_pts[0], start_pts[1]),
+                    last: None,
+                    via: None,
+                    to: end_center,
+                    finish: Some(end_pts),
+                };
+                let plan = router::pair_plan(&cand, &index, &req, try_mode, true);
+                if plan.reached {
+                    let len = edits_length(&plan.step.edits, nets[0]);
+                    let shoved = plan.shoved.len();
+                    if apply_routes(&mut cand, plan.step.edits).is_ok() {
+                        *work = cand;
+                        return SingleOutcome::Routed {
+                            length_mm: len,
+                            straight_mm,
+                            shoved,
+                            layers: vec![layer],
+                        };
+                    }
+                } else if let Some(b) = plan.blocked {
+                    last_reason = b;
+                    last_blocker = plan.blocker;
+                }
+            }
+        }
+    }
+
+    SingleOutcome::Blocked {
+        reason: if last_reason.is_empty() {
+            format!("Unable to route differential pair {}", pair.name)
+        } else {
+            last_reason
+        },
+        blocker: last_blocker,
+        cuts: last_cuts,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realize_pair_topo_path(
+    base: &Project,
+    space: &RouteSpace,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    path: &TopoPath,
+    nets: [Id; 2],
+    start_pts: [Point; 2],
+    end_pts: [Point; 2],
+    style_on: &dyn Fn(&Project, CopperLayer) -> PairStyle,
+    drill: f64,
+    diameter: f64,
+    mode: RouteMode,
+) -> std::result::Result<(Project, f64, usize, Vec<CopperLayer>), (String, Option<ObjectRef>)> {
+    let mut cand = base.clone();
+    let Some(first_leg) = path.legs.first() else {
+        return Err(("Empty pair path".into(), None));
+    };
+    let mut head = PairHead::at(start_pts[0], start_pts[1]);
+    let mut cur_layer = first_leg.layer;
+    let mut last_tracks: Option<[Track; 2]> = None;
+    let mut total_len = 0.0;
+    let mut total_shoved = 0usize;
+    let mut layers_used = BTreeSet::new();
+    layers_used.insert(cur_layer);
+
+    let tented = cand.rules.effective().mask.tent_vias;
+
+    // Flatten `(layer, waypoint, via_before_this_step, is_final)` targets.
+    let mut targets: Vec<(CopperLayer, Point, Option<PairVias>, bool)> = Vec::new();
+    for (li, leg) in path.legs.iter().enumerate() {
+        let wps = match space.layers.get(leg.layer_idx) {
+            Some(ls) => funnel::pull_string(ls, leg, rules, params),
+            None => vec![leg.start, leg.end],
+        };
+        let is_last_leg = li + 1 == path.legs.len();
+        let via_entry = if li > 0 { path.vias.get(li - 1) } else { None };
+        for (wi, &wp) in wps.iter().enumerate().skip(1) {
+            let is_first_after_via = wi == 1 && via_entry.is_some();
+            let pair_via = if is_first_after_via {
+                via_entry.map(|&(vpos, prev_layer, to_layer, _)| {
+                    let s_to = style_on(&cand, to_layer);
+                    let s_from = style_on(&cand, prev_layer);
+                    let pitch = pair::via_pitch(&cand, nets, drill, diameter, s_to)
+                        .max(pair::via_pitch(&cand, nets, drill, diameter, s_from));
+                    PairVias {
+                        at: vpos,
+                        drill,
+                        diameter,
+                        tented,
+                        fill: crate::model::ViaFill::None,
+                        pitch,
+                        layer: to_layer,
+                        style: s_to,
+                    }
+                })
+            } else {
+                None
+            };
+            let is_final = is_last_leg && wi + 1 == wps.len();
+            targets.push((leg.layer, wp, pair_via, is_final));
+        }
+    }
+
+    for (target_layer, wp, pair_via, is_final) in targets {
+        let finish = is_final.then_some(end_pts);
+        let mut stepped = false;
+        let mut step_err = String::new();
+        let mut step_blocker = None;
+
+        let index = RouteIndex::of(&cand);
+        let modes: &[RouteMode] = if mode == RouteMode::Shove {
+            &[RouteMode::Shove, RouteMode::Walkaround]
+        } else {
+            &[mode]
+        };
+        for &m in modes {
+            for &flipped in &[false, true] {
+                let req = PairStepRequest {
+                    nets,
+                    layer: cur_layer,
+                    style: style_on(&cand, cur_layer),
+                    posture: Posture::Diagonal,
+                    flipped,
+                    head,
+                    last: last_tracks.clone(),
+                    via: pair_via,
+                    to: wp,
+                    finish,
+                };
+                let plan = router::pair_plan(&cand, &index, &req, m, true);
+                if plan.reached {
+                    let len = edits_length(&plan.step.edits, nets[0]);
+                    let shoved = plan.shoved.len();
+                    let next_head = plan.step.head;
+                    let next_layer = plan.step.layer;
+                    let mut trial = cand.clone();
+                    if apply_routes(&mut trial, plan.step.edits).is_ok() {
+                        cand = trial;
+                        head = next_head;
+                        cur_layer = next_layer;
+                        layers_used.insert(cur_layer);
+                        total_len += len;
+                        total_shoved += shoved;
+                        last_tracks = find_last_pair_tracks(&cand, nets, head);
+                        stepped = true;
+                        break;
+                    }
+                } else {
+                    if let Some(b) = plan.blocked {
+                        step_err = b;
+                    }
+                    if plan.blocker.is_some() {
+                        step_blocker = plan.blocker;
+                    }
+                }
+            }
+            if stepped {
+                break;
+            }
+        }
+        if !stepped {
+            return Err((
+                if step_err.is_empty() {
+                    format!("Pair step blocked on {}", target_layer.name())
+                } else {
+                    step_err
+                },
+                step_blocker,
+            ));
+        }
+    }
+
+    Ok((
+        cand,
+        total_len,
+        total_shoved,
+        layers_used.into_iter().collect(),
+    ))
+}
+
+fn find_last_pair_tracks(project: &Project, nets: [Id; 2], head: PairHead) -> Option<[Track; 2]> {
+    head.coupled?;
+    let find = |net: Id, end: Point| {
+        project
+            .tracks
+            .iter()
+            .rev()
+            .find(|t| t.net == net && euclid(t.end, end) < 1e-9)
+            .cloned()
+    };
+    Some([find(nets[0], head.ends[0])?, find(nets[1], head.ends[1])?])
+}
+
+fn edits_length(edits: &layout::RouteEditSet, net: Id) -> f64 {
+    edits
+        .add
+        .iter()
+        .filter(|r| r.net == net)
+        .map(|r| euclid(r.start, r.end))
+        .sum()
+}
+
+fn midpoint(a: Point, b: Point) -> Point {
+    [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])]
+}
+
+fn euclid(a: Point, b: Point) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}

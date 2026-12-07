@@ -105,7 +105,7 @@
   {"name":"wire.set_path","class":"edit","schema":"705ecb1ce27bb5a3","reply":"fee32be143d03588","fields":[["corners","73d1f761686fc06c"],["from","846e8bebc4584c84"],["to","846e8bebc4584c84"],["wire","9295ea67127970c6"]],"required":["wire"]},
   {"name":"wire.set_radius","class":"edit","schema":"e42e553e7eecee31","reply":"fee32be143d03588","fields":[["index","2edcfeee1addbd20"],["radius","9bb62b1d9da95c32"],["wire","9295ea67127970c6"]],"required":["index","radius","wire"]}
  ]},
- {"id": "layout", "version": "5.2", "digest": "sha256:784c14ca58ec339f800cd1047a5847bd13654ed42da56422e7ff7a7ca41a1a5e", "entries": [
+ {"id": "layout", "version": "5.3", "digest": "sha256:5803ce66571693454a97a8cae0ad22440bb8e95bac7e7484fdb019919aff7c74", "entries": [
   {"name":"block.board_lock","class":"edit","schema":"fa335cc3e694ebc0","reply":"fee32be143d03588","fields":[["ids","6eed743aac2b3e81"],["locked","90c3f0cfcf6ff8f0"]],"required":["ids","locked"]},
   {"name":"block.board_move","class":"edit","schema":"d5173502033f7b9b","reply":"fee32be143d03588","fields":[["by","3ce97cc28d0ed7f7"],["flip","e3ce44acd037492c"],["id","9295ea67127970c6"],["turn_deg","357133641c82f95d"]],"required":["id"]},
   {"name":"board.edit","class":"edit","schema":"61a6f30290e0b1f2","reply":"43023c62d743a9b1","fields":[["edits","162f1d8bbf2ef47c"]],"required":["edits"]},
@@ -149,6 +149,7 @@
   {"name":"layout.remove_part","class":"edit","schema":"d0db1335626b7e65","reply":"fee32be143d03588","fields":[["instance","9295ea67127970c6"]],"required":["instance"]},
   {"name":"layout.route","class":"edit","schema":"3c87657af8d29399","reply":"fee32be143d03588","fields":[["request","e0d414dce619ad44"]],"required":["request"]},
   {"name":"layout.route_apply","class":"edit","schema":"9cb1b6a3b2c2f966","reply":"fee32be143d03588","fields":[["edits","dd992aff8d3277a5"]],"required":["edits"]},
+  {"name":"layout.route_connect","class":"edit","schema":"6ccb6fbdb8d5242d","reply":"9a75be3d87e0fbd0","fields":[["corridor","1e052309e6b92305"],["dry_run","e3ce44acd037492c"],["expected_revision","9295ea67127970c6"],["from","1938599835cf7ae3"],["max_detour","9650f3108e6ff860"],["max_vias","178b2cc08ce4e9d4"],["mode","4823945726a7aa3b"],["net","c5454bd7e46f4b53"],["pair","3b67158582ea34e4"],["prefer_layers","e92b53a500d2bfe8"],["to","1938599835cf7ae3"],["width","9650f3108e6ff860"]],"required":["expected_revision"]},
   {"name":"layout.route_layer_change","class":"edit","schema":"24a88de168420aef","reply":"b7a67686f2942119","fields":[["request","e3b3f73f84622b97"]],"required":["request"]},
   {"name":"layout.route_pair","class":"edit","schema":"40b1d78f24bcca75","reply":"fee32be143d03588","fields":[["request","ea8261ad69b45651"]],"required":["request"]},
   {"name":"layout.route_preview","class":"read","schema":"892f04d3b3e05b4d","reply":"828189ad11c908f7","fields":[["request","400d4d26f4316662"]],"required":["request"]},
@@ -172,6 +173,7 @@
   {"name":"layout.track_set","class":"edit","schema":"adc104abc5a2a161","reply":"fee32be143d03588","fields":[["id","9295ea67127970c6"],["layer","44da98f3e5c1edd4"],["width","39567f81986650c0"]],"required":["id"]},
   {"name":"layout.tune_length","class":"edit","schema":"aafa0f8c78f2a7f6","reply":"fee32be143d03588","fields":[["request","5109858549613bab"]],"required":["request"]},
   {"name":"layout.tune_preview","class":"read","schema":"aafa0f8c78f2a7f6","reply":"02245b408423f63c","fields":[["request","5109858549613bab"]],"required":["request"]},
+  {"name":"layout.unroute","class":"edit","schema":"ae5936a2a28ab0ad","reply":"23ca092186176560","fields":[["all","e3ce44acd037492c"],["dry_run","e3ce44acd037492c"],["expected_revision","9295ea67127970c6"],["nets","6eed743aac2b3e81"],["pair","3b67158582ea34e4"],["tracks","6eed743aac2b3e81"],["vias","6eed743aac2b3e81"]],"required":["expected_revision"]},
   {"name":"layout.use_stackup","class":"edit","schema":"263c8ab4b98598b7","reply":"fee32be143d03588","fields":[["moves","473d0ba31dba4d1f"],["stackup","f186891b5656c9ae"]],"required":["stackup"]},
   {"name":"layout.via_delete","class":"edit","schema":"244adef7c3868093","reply":"fee32be143d03588","fields":[["id","9295ea67127970c6"]],"required":["id"]},
   {"name":"layout.via_lock","class":"edit","schema":"07f4ac02b6cea050","reply":"fee32be143d03588","fields":[["id","9295ea67127970c6"],["locked","90c3f0cfcf6ff8f0"]],"required":["id","locked"]},

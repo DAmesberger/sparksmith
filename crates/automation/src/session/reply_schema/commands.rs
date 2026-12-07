@@ -367,6 +367,8 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         ViewContext | ViewOpen => assistant::view_context(cx),
         ViewSelect => assistant::view_select(cx),
         TurnBegin | TurnEnd => assistant::turn_begin(cx),
+        RouteConnect => cx.typed::<super::super::autoroute::RouteConnectReply>(),
+        Unroute => cx.typed::<super::super::autoroute::UnrouteReply>(),
         Generators => generators::generators(cx),
         BodyFit => generators::body_fit(cx),
         MakeBody => generators::make_body(cx),

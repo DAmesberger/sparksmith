@@ -618,6 +618,15 @@ pub enum Request {
     /// Turns: close one, with what it did.
     #[serde(rename = "project.turn_end")]
     TurnEnd(turns::TurnEndParams),
+    /// Route one single-ended net or differential pair by goal over the
+    /// topological space model, committing as one undo step.
+    #[serde(rename = "layout.route_connect")]
+    RouteConnect(autoroute::RouteConnectParams),
+    /// Remove unlocked routed copper for named nets, a differential pair,
+    /// explicit ids, or the whole board, preserving locked copper, as one undo
+    /// step.
+    #[serde(rename = "layout.unroute")]
+    Unroute(autoroute::UnrouteParams),
 }
 
 // A new request chooses its permission class here. `project.apply` and
@@ -724,6 +733,8 @@ declare_requests! {
     ViewOpen "view.open" Show "Open a workspace or view" [in view, reach(Window), needs(Window), since(1, 0)],
     TurnBegin "project.turn_begin" Read "Begin a turn" [since(6, 2)],
     TurnEnd "project.turn_end" Read "End a turn" [since(6, 2)],
+    RouteConnect "layout.route_connect" Edit "Route one net or pair by goal" [in layout, since(5, 3)],
+    Unroute "layout.unroute" Edit "Remove unlocked routed copper" [in layout, since(5, 3)],
 }
 
 impl Request {
@@ -1276,6 +1287,16 @@ impl Request {
                 TurnEnd,
                 "Close a turn.",
                 "Close the turn turn and report its handle and label. Not a document change.",
+            ),
+            entry!(
+                RouteConnect,
+                "Route one single-ended net or differential pair by goal with zero coordinates, as one undo step.",
+                "Run topological A* over the per-layer space model, extract clearance-inset funnel waypoints, and realize copper strictly through the push-and-shove router as one undo step. Returns structured cut and blocker diagnostics when blocked; supports dry_run.",
+            ),
+            entry!(
+                Unroute,
+                "Remove unlocked routed tracks and vias for named nets, a pair, explicit ids, or the whole board, as one undo step.",
+                "Delete unlocked routed copper matching the selection in one undo step while keeping locked tracks and vias intact; supports dry_run.",
             ),
         ]
         .into_iter()
@@ -2148,6 +2169,8 @@ impl Session {
             }
             Request::TurnBegin(params) => return self.turns.begin(params).map_err(Error::refused),
             Request::TurnEnd(params) => return self.turns.end(&params).map_err(Error::refused),
+            Request::RouteConnect(params) => return self.route_connect(params),
+            Request::Unroute(params) => return self.unroute(params),
         }
         Ok(self.document_reply())
     }
@@ -2635,6 +2658,7 @@ pub fn schemas() -> Value {
 
 mod assembly_link;
 pub mod assist;
+pub mod autoroute;
 pub mod body;
 pub mod discovery;
 mod firmware;

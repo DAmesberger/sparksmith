@@ -1663,6 +1663,20 @@
     }
   },
   {
+    "id": "entry/layout.route_connect",
+    "title": "Route one net or pair by goal",
+    "summary": "Route one single-ended net or differential pair by goal with zero coordinates, as one undo step.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6ccb6fbdb8d5242d",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.route_layer_change",
     "title": "Change layer while routing",
     "summary": "Route to a via, change layer there and route on, as one undo step; the outcome names the via (`Outcome::ViaAdded`).",
@@ -1996,6 +2010,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "aafa0f8c78f2a7f6",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.unroute",
+    "title": "Remove unlocked routed copper",
+    "summary": "Remove unlocked routed tracks and vias for named nets, a pair, explicit ids, or the whole board, as one undo step.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "ae5936a2a28ab0ad",
       "examples": []
     }
   },
