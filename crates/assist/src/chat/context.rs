@@ -811,6 +811,7 @@ pub fn summarise(
         messages: &messages,
         max_output_tokens,
         timeout: None,
+        reasoning: None,
     };
     let reply = send(&request)?;
     if reply.stop != StopReason::EndTurn {

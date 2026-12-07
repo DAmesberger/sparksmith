@@ -131,6 +131,7 @@ impl Host for World {
             },
             samples: Vec::new(),
             reasoning: super::drive::Reasoning::default(),
+            ..ModelAnswered::default()
         }
     }
 
@@ -1086,6 +1087,7 @@ impl Host for Answering {
             usage: Usage::default(),
             samples: Vec::new(),
             reasoning: super::drive::Reasoning::default(),
+            ..ModelAnswered::default()
         }
     }
     fn show(&mut self, _shown: &Shown<'_>) {}

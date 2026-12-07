@@ -216,9 +216,11 @@ pub fn request_body(
         "max_tokens"
     };
     body[field] = json!(request.max_output_tokens);
-    if let Some(effort) = &profile.effort {
-        body["reasoning_effort"] = json!(effort);
-    }
+    // The level last, so a custom level's fields win.
+    let level = profile.reasoning.level(request.reasoning);
+    profile
+        .reasoning
+        .apply(&mut body, level, profile.capabilities.adaptive_thinking);
     Ok(body)
 }
 
@@ -1080,6 +1082,7 @@ mod tests {
             messages: &messages,
             max_output_tokens: 777,
             timeout: None,
+            reasoning: None,
         };
         let body = request_body(&profile(), &request, false)?;
         assert_eq!(body["max_tokens"], 777);
@@ -1120,6 +1123,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 777,
             timeout: None,
+            reasoning: None,
         }
     }
 
@@ -1293,6 +1297,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 777,
             timeout: None,
+            reasoning: None,
         };
         backend.send(&request)?;
         let (path, _, first, _) = &backend.wire.posts[0];

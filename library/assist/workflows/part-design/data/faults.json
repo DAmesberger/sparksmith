@@ -1,0 +1,188 @@
+{
+  "format": 1,
+  "notes": ["note"],
+  "subject": "part",
+  "kinds": [
+    {
+      "kind": "info.person_choice",
+      "title": "The note repeats the person's choice for the next ask",
+      "ignore": true,
+      "when": [
+        {"source": "note", "any": ["The person chose"]}
+      ]
+    },
+    {
+      "kind": "verify.not_on_page",
+      "title": "A quote or value is not printed on the page the answer cites",
+      "suggests": "Ask the model to copy the words exactly as the page prints them and to cite the page they are on; show one cited quote in the example.",
+      "when": [
+        {"source": "note", "any": ["not printed on page", "is not written on the pages", "not one of the documents given", "quote is not printed"]},
+        {"source": "verifier", "any": ["not printed on page", "is not written on the pages"]},
+        {"source": "end", "any": ["not printed on page", "is not written on the pages", "not one of the documents given"]}
+      ]
+    },
+    {
+      "kind": "verify.part_number",
+      "title": "The part number is not printed as given",
+      "suggests": "Tell the model to give the part number as the page prints it, as text, and the page it is on.",
+      "when": [
+        {"source": "note", "any": ["is not the part number", "as a part number"]},
+        {"source": "end", "any": ["is not the part number", "as a part number"]}
+      ]
+    },
+    {
+      "kind": "verify.nothing_to_check",
+      "title": "The verifier had nothing to hold the answer to",
+      "suggests": "The answer named no page or value the verifier could read (or the pages lack it): make the prompt require the page and the printed words for each value.",
+      "when": [
+        {"source": "verifier", "any": ["print no package code", "states no length", "stated no value to hold", "prints no type for this pin", "no text to search"]}
+      ]
+    },
+    {
+      "kind": "verify.value_format",
+      "title": "A value does not read in the form printed (unit, number)",
+      "suggests": "Ask for each length with its unit exactly as printed (\"0.95 mm\", not \"(0.95)\"), and a number as its digits.",
+      "when": [
+        {"source": "note", "any": ["is not a length as printed", "give the value as a number", "is not a length (a number with"]},
+        {"source": "call_refusal", "code": "library.value_on_page"},
+        {"source": "call_refusal", "code": "malformed_request", "any": ["is not a length"]}
+      ]
+    },
+    {
+      "kind": "generator.refused_values",
+      "title": "The generator refused the values (inconsistent or unknown)",
+      "suggests": "The values given do not make a package the generator can build: list the generator's parameters with their meaning in the prompt, and say which drawing dimension each one is.",
+      "when": [
+        {"source": "call_refusal", "code": "param.*"},
+        {"source": "note", "any": ["The generator refused these values"]}
+      ]
+    },
+    {
+      "kind": "chunk.rows_outside",
+      "title": "Rows outside the chunk asked for",
+      "suggests": "Repeat the chunk's first and last row in the prompt and say that rows outside it are refused; smaller chunks help a model that drifts.",
+      "when": [
+        {"source": "note", "any": ["give only the pins in rows", "is not one of them", "Give the rows", "Rows outside rows"]},
+        {"source": "verifier", "by": "pin-count", "any": ["The rows from"]}
+      ]
+    },
+    {
+      "kind": "verify.type_against_table",
+      "title": "A pin's direction conflicts with the type the table prints",
+      "suggests": "Give the table's type code map in the prompt and ask for the direction the printed type allows.",
+      "when": [
+        {"source": "note", "any": ["is printed as type"]},
+        {"source": "verifier", "any": ["is printed as type"]}
+      ]
+    },
+    {
+      "kind": "verify.count_mismatch",
+      "title": "The rows or terminals do not number the package",
+      "suggests": "Tell the model how many terminals the package has and that every number appears once.",
+      "when": [
+        {"source": "note", "any": ["do not number the package", "terminals with no row"]},
+        {"source": "verifier", "by": "package-count"},
+        {"source": "verifier", "by": "pin-count", "any": ["Terminals with no row"]}
+      ]
+    },
+    {
+      "kind": "rules.unstated",
+      "title": "A pin rule names what its source does not state",
+      "suggests": "Ask the model to name in a rule only the pins and functions its quote names, with their names as printed.",
+      "when": [
+        {"source": "note", "any": ["a rule names only what its source states", "has no function"]}
+      ]
+    },
+    {
+      "kind": "modes.state_word",
+      "title": "A mode's quote does not give the state as a word",
+      "suggests": "Ask for each strapping state as the table's own word, with the quote that gives it.",
+      "when": [
+        {"source": "note", "any": ["does not give the state", "as words of their own"]}
+      ]
+    },
+    {
+      "kind": "pins.default_function",
+      "title": "A default function the table does not state",
+      "suggests": "Ask the model to name the function the table's words select, among those it gave the pin.",
+      "when": [
+        {"source": "note", "any": ["name the function those words select"]}
+      ]
+    },
+    {
+      "kind": "vote.disagree",
+      "title": "The samples of a vote did not agree",
+      "suggests": "More samples, or a clearer question, for this kind.",
+      "when": [
+        {"source": "verifier", "by": "vote"}
+      ]
+    },
+    {
+      "kind": "verify.refused_silently",
+      "title": "A verifier refused without saying why",
+      "suggests": "A plugin fault: the verifier should say what it held the answer to.",
+      "when": [
+        {"source": "verifier", "by": "printed-on-page"},
+        {"source": "verifier", "by": "held-to-drawing"},
+        {"source": "verifier", "by": "cases"}
+      ]
+    },
+    {
+      "kind": "rules.engine_check",
+      "title": "The engine's check of a pin rule disagrees with it",
+      "suggests": "The rule's kind does not match what the quote states (a requirement that is only a condition): give the rule kinds' meanings in the prompt.",
+      "when": [
+        {"source": "verifier", "by": "engine"}
+      ]
+    },
+    {
+      "kind": "marking.no_line",
+      "title": "The marking answer gave no line, or not the words that name it",
+      "suggests": "Tell the model to give the marking's lines, or page 0 when the page has none, and to quote the heading that names the marking.",
+      "when": [
+        {"source": "note", "any": ["Give at least one line", "name the marking"]}
+      ]
+    },
+    {
+      "kind": "generator.recorded_twice",
+      "title": "The same generated part was recorded twice",
+      "suggests": "A plugin fault: a retry generated the part again with the same parameters; reuse the revision it made.",
+      "when": [
+        {"source": "call_refusal", "code": "generated.record"}
+      ]
+    },
+    {
+      "kind": "run.stage_failed",
+      "title": "A stage failed and ended the run",
+      "suggests": "The stage's own faults, earlier in the run, say why.",
+      "when": [
+        {"source": "end", "any": ["stage failed"]}
+      ]
+    },
+    {
+      "kind": "publish.blocked",
+      "title": "Publishing was refused",
+      "suggests": "An issue of the made part blocks publishing: look at the issue the refusal names.",
+      "when": [
+        {"source": "call_refusal", "code": "conflict"},
+        {"source": "end", "any": ["Not published", "not published"]}
+      ]
+    },
+    {
+      "kind": "package.no_generator",
+      "title": "No generator makes the package",
+      "suggests": "Not a model fault: the package is worked out from the drawing.",
+      "when": [
+        {"source": "end", "any": ["no generator makes the package"]}
+      ]
+    },
+    {
+      "kind": "pins.next",
+      "title": "The run ended after the package, before the pins",
+      "suggests": "Not a fault of this run's answers: the plugin's stages after the package did not run.",
+      "when": [
+        {"source": "end", "any": ["The pins come next"]}
+      ]
+    }
+  ]
+}

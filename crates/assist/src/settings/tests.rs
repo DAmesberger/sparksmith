@@ -17,6 +17,7 @@ fn local(name: &str) -> EndpointSetting {
             context_tokens: 65_536,
             output_tokens: None,
         }),
+        reasoning: None,
     }
 }
 

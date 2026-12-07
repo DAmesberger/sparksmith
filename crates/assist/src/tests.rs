@@ -293,6 +293,7 @@ fn converse_on(
             document_tokens: 0,
             max_requests: config.budget.max_requests,
             retry_refused_answer: 0,
+            reasoning: None,
         },
     );
     facts.elapsed_seconds = started.elapsed().as_secs_f64();
@@ -417,6 +418,7 @@ fn the_run_s_tool_definitions_are_mcp_s_bytes() -> Fallible {
             messages: &[],
             max_output_tokens: 1,
             timeout: None,
+            reasoning: None,
         },
     );
     for (sent, served) in body["tools"].as_array().into_iter().flatten().zip(&served) {

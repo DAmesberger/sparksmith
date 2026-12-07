@@ -1,0 +1,192 @@
+{
+  "format": 1,
+  "kinds": [
+    {
+      "kind": "schema.missing_field",
+      "title": "The answer lacks a required field",
+      "suggests": "Name every required field in the prompt's answer section and show it in an example; for a model that keeps dropping one, make the field's help say when it is empty rather than absent.",
+      "when": [
+        {"source": "model_refusal", "any": ["add the field", "needs `"]},
+        {"source": "turn_refusal", "any": ["add the field", "needs `"]}
+      ]
+    },
+    {
+      "kind": "schema.extra_field",
+      "title": "The answer has a field the schema does not have",
+      "suggests": "Say in the prompt that the answer has exactly the listed fields and nothing else (no note, summary or confidence); keep the example answer free of extra fields.",
+      "when": [
+        {"source": "model_refusal", "any": ["remove the field", "not a field of this answer", "has no field", "unknown field"]},
+        {"source": "turn_refusal", "any": ["remove the field", "not a field of this answer", "has no field", "unknown field"]}
+      ]
+    },
+    {
+      "kind": "schema.call_shape",
+      "title": "The answering call is malformed",
+      "suggests": "Show the answering call's exact shape (step and result) in the system text; a model that wraps or renames it needs the example verbatim.",
+      "when": [
+        {"source": "model_refusal", "any": ["arguments.invalid"]},
+        {"source": "turn_refusal", "code": "arguments.invalid"}
+      ]
+    },
+    {
+      "kind": "output.cut_off",
+      "title": "The model's output was cut off at the token limit",
+      "suggests": "Raise the output limit for this model or shrink the answer (fewer rows per chunk); tell a reasoning model to decide sooner.",
+      "when": [
+        {"source": "model_refusal", "any": ["cut off at the output limit"]},
+        {"source": "fact", "code": "request.cut_off"},
+        {"source": "end", "any": ["stopped at the output limit", "cut off at the output limit"]}
+      ]
+    },
+    {
+      "kind": "tools.stopped",
+      "title": "The model stopped calling tools (answered in text, or ended its turn)",
+      "suggests": "Tell the model in the system text that only the answering call counts; with a model that writes the answer as text, give it one more request (the loop's retry) or a shorter prompt.",
+      "when": [
+        {"source": "model_refusal", "any": ["cap reached", "ended without a report", "gave no answer."]},
+        {"source": "fact", "code": "request.no_tool_call"}
+      ]
+    },
+    {
+      "kind": "tools.not_allowed",
+      "title": "A call the run's reach does not allow",
+      "suggests": "Leave the entry out of what the prompt mentions, or raise the plugin's reach if the step needs it.",
+      "when": [
+        {"source": "call_refusal", "code": "gate.*"},
+        {"source": "turn_refusal", "code": "gate.*"},
+        {"source": "model_refusal", "any": ["gate.module"]}
+      ]
+    },
+    {
+      "kind": "handle.unknown",
+      "title": "A handle the run does not hold",
+      "suggests": "The plugin passed on an empty or stale handle: a plugin fault, usually after an earlier step failed; look at the step before.",
+      "when": [
+        {"source": "call_refusal", "any": ["is not one this run holds", "holds nothing at"]},
+        {"source": "call_refusal", "code": "assist.unknown_handle"},
+        {"source": "verifier", "any": ["is not one this run holds"]}
+      ]
+    },
+    {
+      "kind": "request.malformed",
+      "title": "A call's parameters were refused as malformed",
+      "suggests": "A value the model gave did not read as the entry's type (a length without its unit, 'none' for a length): ask for the value as printed with its unit, or let the field be absent.",
+      "when": [
+        {"source": "call_refusal", "code": "malformed_request"},
+        {"source": "call_refusal", "code": "invalid_input"}
+      ]
+    },
+    {
+      "kind": "loop.same_answer",
+      "title": "The run went round: the same answer in the same state",
+      "suggests": "The plugin asked again and the model answered the same: give the retry what changed (the refusal's words) or stop after the attempts the policy allows.",
+      "when": [
+        {"source": "end", "any": ["same answer in the same state"]}
+      ]
+    },
+    {
+      "kind": "loop.same_ask",
+      "title": "The model was asked the same thing again and again",
+      "suggests": "Nothing new reached the model between the asks (and a cache answers the same each time): bound this path's retries by the policy's attempts, and tell the retry what was refused.",
+      "when": [
+        {"source": "fact", "code": "ask.repeated"}
+      ]
+    },
+    {
+      "kind": "loop.same_item",
+      "title": "The same card was shown again and again",
+      "suggests": "The answer to the card changed nothing the plugin shows next: close the item, or end the path, once it is answered.",
+      "when": [
+        {"source": "fact", "code": "item.repeated"}
+      ]
+    },
+    {
+      "kind": "limit.steps",
+      "title": "The run reached its step limit",
+      "suggests": "A run this long is going round: look at the stage with the most retries.",
+      "when": [
+        {"source": "end", "any": ["steps, the most this plugin may take"]}
+      ]
+    },
+    {
+      "kind": "limit.content",
+      "title": "The run reached its content limit",
+      "suggests": "Replies and answers kept behind handles grew past the limit: ask for smaller views, or fewer retries.",
+      "when": [
+        {"source": "end", "any": ["of replies, answers and files"]}
+      ]
+    },
+    {
+      "kind": "attachment.no_vision",
+      "title": "An attachment the model cannot read (no vision)",
+      "suggests": "The document needs images and the model declares none: use a model with vision for scanned datasheets, or give the text.",
+      "when": [
+        {"source": "end", "any": ["not declared to take images"]}
+      ]
+    },
+    {
+      "kind": "plugin.rule_broken",
+      "title": "The plugin broke a rule of the wire",
+      "suggests": "A plugin fault, not the model's: fix the module.",
+      "when": [
+        {"source": "end", "any": ["The plugin gave the id", "The plugin closed", "ended the run with requests still open", "asked for nothing", "module refused it, broke a bound", "requests open that nothing answers"]}
+      ]
+    },
+    {
+      "kind": "decision.overwritten",
+      "title": "A decision was answered again with another value",
+      "suggests": "A later step replaced an earlier answer: check that the retry was meant to replace it, and that a settled answer is not lost.",
+      "when": [
+        {"source": "fact", "code": "decision.overwritten"}
+      ]
+    },
+    {
+      "kind": "value.made_up",
+      "title": "A value wrong against the truth while a verifier passed it",
+      "suggests": "The verifier let a wrong value through: tighten it (quote and value both on the cited page), and ask the model to quote before it answers.",
+      "when": [
+        {"source": "fact", "code": "value.made_up"}
+      ]
+    },
+    {
+      "kind": "value.wrong",
+      "title": "A value wrong against the truth, no verifier passing it",
+      "suggests": "Add a verifier for this kind, or have the policy ask the person when none passes.",
+      "when": [
+        {"source": "fact", "code": "value.wrong"}
+      ]
+    },
+    {
+      "kind": "model.no_answer",
+      "title": "The model gave no answer that fits (other reasons)",
+      "suggests": "Read the refusal's words in the inspector; extend the rules with the kind they show.",
+      "when": [
+        {"source": "model_refusal", "code": "model.no_answer"}
+      ]
+    },
+    {
+      "kind": "run.waiting",
+      "title": "The run waits for a person",
+      "suggests": "Not a fault: a card nobody answered (or the app closed while it waited).",
+      "when": [
+        {"source": "end", "code": "waiting*"}
+      ]
+    },
+    {
+      "kind": "run.end_unknown",
+      "title": "How the run ended was not kept",
+      "suggests": "Not a fault of the harness: the record stops without an end (an older build, a run still going, or a process that was killed). Keep the run's folder whole.",
+      "when": [
+        {"source": "end", "code": "unknown*"}
+      ]
+    },
+    {
+      "kind": "run.stopped",
+      "title": "The person stopped the run",
+      "ignore": true,
+      "when": [
+        {"source": "end", "code": "person*"}
+      ]
+    }
+  ]
+}

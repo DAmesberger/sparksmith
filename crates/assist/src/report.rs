@@ -129,12 +129,19 @@ pub struct RequestFacts {
     pub cache_write_tokens: u64,
     pub cache_read_tokens: u64,
     pub output_tokens: u64,
+    /// Reasoning tokens reported for this request (0 when none reported).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reasoning_tokens: u64,
     /// How long the response took.
     #[serde(default)]
     pub seconds: f64,
     /// The tools it called, in order (`name!` when the call failed or was
     /// not run).
     pub tools: Vec<String>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Fill in what the runner measured once a run has stopped.

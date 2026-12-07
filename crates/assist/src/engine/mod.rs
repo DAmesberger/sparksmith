@@ -15,20 +15,24 @@
 pub mod bench;
 mod bundle;
 mod drive;
+pub mod faults;
 pub mod held;
 mod host;
+pub mod inspect;
 pub mod measure;
 mod run;
 mod store;
 mod view;
 
 #[cfg(test)]
+mod lab_tests;
+#[cfg(test)]
 mod tests;
 
 pub use bundle::{Bundle, Chosen, Harness, How};
 pub use drive::{
-    Called, End, Host, ModelAnswered, ModelAsk, Shown, Start, WINDOW_BUSY, Waited, WindowWait,
-    resume, start,
+    Called, Condensing, End, Host, ModelAnswered, ModelAsk, RefusedCall, Shown, Start, Turn,
+    WINDOW_BUSY, Waited, WindowWait, resume, start,
 };
 pub use host::{
     CHILD_IDS, CHILDREN_FOLDER, MAX_CHILDREN, Person, PluginOutcome, PluginRun, RECORD_FILE,

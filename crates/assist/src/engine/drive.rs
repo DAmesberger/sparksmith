@@ -79,6 +79,69 @@ pub struct ModelAnswered {
     /// Of its output, the reasoning and the answer.
     #[serde(default)]
     pub reasoning: Reasoning,
+    /// Characters the model was sent beside the system text: the filled
+    /// prompt and the context; 0 from a host that does not count them.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sent_chars: u64,
+    /// Each sample's conversation, in the order asked: its requests, the
+    /// calls refused in it, its condensings and why it ended. Empty from a
+    /// host that keeps none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<Turn>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Most refused calls a [`Turn`] keeps, and the characters of each reply.
+pub const TURN_REFUSED: usize = 16;
+pub const TURN_REPLY_CHARS: usize = 2048;
+
+/// One sample's conversation with the model, as the record keeps it.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Turn {
+    /// Each request sent: why it stopped, its tokens (cache written and
+    /// read apart), its time and the tools it called (`name!` refused).
+    #[serde(default)]
+    pub requests: Vec<crate::report::RequestFacts>,
+    /// The calls refused or not run, in order, with what the model read
+    /// (at most [`TURN_REFUSED`], each reply at most [`TURN_REPLY_CHARS`]).
+    #[serde(default)]
+    pub refused: Vec<RefusedCall>,
+    /// Each time what the model is sent was condensed.
+    #[serde(default)]
+    pub condensed: Vec<Condensing>,
+    /// Why the conversation ended, in the loop's words (`step answered`,
+    /// `cap reached: …`).
+    #[serde(default)]
+    pub stop: String,
+}
+
+/// A call the model made that was refused or never ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RefusedCall {
+    /// The request of the conversation it was made in, from 1.
+    pub request: u32,
+    pub tool: String,
+    /// What the model read back, cut to [`TURN_REPLY_CHARS`].
+    pub reply: String,
+}
+
+/// One condensing of what the model is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Condensing {
+    pub cleared: u64,
+    pub before_tokens: u64,
+    pub after_tokens: u64,
+}
+
+/// `text` cut to at most `chars` characters, marked when cut.
+pub(crate) fn cut_text(text: &str, chars: usize) -> String {
+    match text.char_indices().nth(chars) {
+        None => text.to_owned(),
+        Some((at, _)) => format!("{}…", &text[..at]),
+    }
 }
 
 /// Something a plugin shows.

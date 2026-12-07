@@ -35,6 +35,7 @@ The contract of the [design](design/decision-engine.md) (slice E0), with the hos
 | A run and the loop that drives it | `engine::{Run, Stepper, Host, start, resume, replay}` | `crates/assist/src/engine/run.rs`, `drive.rs`, `store.rs`, `view.rs` | `engine/tests.rs` |
 | A plugin's files; the app as the host | `engine::{Bundle, Harness, Chosen, Person, PluginRun, run_plugin, resume_plugin}` | `crates/assist/src/engine/bundle.rs`, `host.rs` | `crates/assist/src/tests/plugin_run.rs` |
 | The part-design plugin | `sparksmith-gen-part-design` and its bundle (manifest, method, harnesses), with the module committed in the bundle, and its corpus cases (`cases/<id>/`: `case.json` with the truth, the made-up datasheet's text in `pages.json`, a scripted model's answers in `answers.json`) | `plugins/part-design/` (the crate and the cases), `library/assist/workflows/part-design/` (the bundle the library ships) | `crates/assist/src/tests/part_design.rs`, which also runs the cases through the bench with its oracle as the person; `cargo xtask generators check` holds the module to its source and the manifest to the module's hash |
+| A run's folder as one timeline; its problems sorted into kinds | `engine::inspect::{inspect, Inspection, Problem}`, `engine::faults::{Rules, sort_run, sort}`; the rules in `library/assist/faults.json` and a bundle's `data/faults.json` | `crates/assist/src/engine/inspect.rs`, `faults.rs`; the commands in `apps/sparksmith-cli/src/run_inspect.rs` | `crates/assist/src/engine/lab_tests.rs` |
 | A test plugin | `sparksmith-gen-step-fixture`: a toy part design; its built module is committed and loaded by the tests as data | `crates/step-fixture/` | `cargo xtask generators check` holds the module to its source |
 
 `step.rs` is behind the ABI crate's feature `step`, and so are the SDK's and the host's parts for harness plugins. A harness plugin and its host turn the feature on and a generator module leaves it off. That keeps the shipped generator modules the bytes they are: without the feature gate the same 20 modules build about 3.3 KB smaller each, and `cargo xtask generators check` refuses them.
@@ -296,7 +297,18 @@ A run's record is JSON lines in the recording format the loop already writes (`c
  "requests": [{"call": {"…": "…"}}], "fuel": 2178555, "ms": 1.4}
 ```
 
-A run that is given a folder keeps two files there after every step: `record.jsonl`, these rows, and `run.json`, what a host needs to go on after a restart: the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, what started the run and its inputs, and the run itself (the state, what is open, the ledger, the content behind handles). A run goes on only on the plugin, module, harness and model it started with. The model's replies are recorded by the loop's own recording; joining the two files into one is slice T1's. The app keeps each chat run in its data folder (`runs/run-<started>-<n>/` under `UserDirs::data_from_env`: `$XDG_DATA_HOME/sparksmith`, `~/Library/Application Support/sparksmith`, `%LOCALAPPDATA%\sparksmith\data`), never in the project or a repository, since the record holds the model's replies; beside the two files it writes `items.json`, the plugin's title and every item layout of the bundle by name, so the run's items draw the same after the bundle changed or was removed (`RunBlock::from_folder`). A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
+A run that is given a folder keeps two files there after every step: `record.jsonl`, these rows, and `run.json`, what a host needs to go on after a restart: the plugin's id, version and digest, the module's hash, the harness and its digest, the model id, what started the run and its inputs, and the run itself (the state, what is open, the ledger, the content behind handles). A run goes on only on the plugin, module, harness and model it started with.
+
+The record's rows (`engine::measure::{RunRow, ModelRow, EndRow}`, `engine::StepRow`), each named by its `record` field:
+
+| Row | When | Holds |
+|---|---|---|
+| `run` | First | The arm: plugin, version, bundle, module and harness by hash, the model, its declared capabilities, and when configured the connection's default `reasoning` level and `reasoning_sent` fields |
+| `step` | Each step | The event, the requests, the state's hash and size, fuel and time |
+| `model` | Before the step that answers a model request | The prompt, schema, samples, values and the context's hashes; every answer whole and where the others broke; the usage, per sample too, and the reasoning (tokens/chars, plus `reasoning_level` and `reasoning_sent` when resolved); the time; whether the cache answered it; `sent_chars`, the filled prompt and context sent; and `turns`, each sample's conversation (`engine::Turn`): every request sent with why it stopped, its tokens (cache written, cache read and `reasoning_tokens` apart), its time and the tools it called (`name!` refused), the calls refused or not run with what the model read back (at most 16, each cut to 2,048 characters), each condensing, and why the conversation ended |
+| `end` | Once the run stops, whoever stopped it | The outcome, who ended it (`plugin`, `host` or `waiting`), the plugin's summary or the host's reason in its words, the steps, the wall time, the tokens of every request with cache written and read, and the run's warnings. A run that stopped before its first step (a document it could not attach) writes the `run` row and this one, so it too says what ran and why it ended. A run resumed after a restart appends; its last `end` row holds |
+
+The app keeps each chat run in its data folder (`runs/run-<started>-<n>/` under `UserDirs::data_from_env`: `$XDG_DATA_HOME/sparksmith`, `~/Library/Application Support/sparksmith`, `%LOCALAPPDATA%\sparksmith\data`), never in the project or a repository, since the record holds the model's replies; beside the two files it writes `items.json`, the plugin's title and every item layout of the bundle by name, so the run's items draw the same after the bundle changed or was removed (`RunBlock::from_folder`). A replay feeds the `event` of each step row to the module and must get the same `state_sha256` and `requests`; it calls no model and no entry.
 
 ## The bench
 
@@ -313,9 +325,9 @@ Measuring a harness on a corpus (`crates/assist/src/engine/bench.rs`, slice T1).
    {"decision": "package/pitch", "value": "950000", "tolerance": 1000, "source": "p.31"}]}
 ```
 
-`split` is `train` (what a harness is tuned on), `dev` (what a change is judged on) or `held` (what nobody tunes on). A truth names a decision by its id, where `*` stands for one segment; the first that fits holds. `tolerance` is for whole numbers.
+`split` is `train` (what a harness is tuned on), `dev` (what a change is judged on) or `held` (what nobody tunes on). A truth names a decision by its id, where `*` stands for one segment; the first that fits holds. `tolerance` is for whole numbers. An optional `"reasoning": {"<prompt>": "off"|"low"|"medium"|"high"}` map overrides the reasoning level for named prompts (taking precedence over the policy method's `reasoning`, the harness `loop.reasoning`, and the connection default).
 
-A case whose run ends before its first step (its files cannot be attached, for example an image-only datasheet for a model without vision) keeps no record; it is scored `failed` with the host's reason (`why`) and nothing spent, and the corpus goes on.
+A case whose run ends before its first step (its files cannot be attached, for example an image-only datasheet for a model without vision) keeps a record of its `run` and `end` rows only; it is scored `failed` with the host's reason (`why`) and nothing spent, and the corpus goes on.
 
 **A mark** per decision with a truth (`bench::mark`): `person` when the person answered it, `unverified` when no verifier passed, else `right` or `wrong` against the truth. A case is right when its run ended made, every truth has its decision, and none is wrong or unverified. The bench's person (`bench::Oracle`) answers a decision that reaches it with the truth, so the run goes on. An item that waits is answered when its data names the decision it stands for (`"decision": id`): with the action whose id is that decision's truth. An item the oracle cannot answer leaves the run waiting. With `--answers recommended` (headless measurement only; the app never answers for the person) it answers every card as the card recommends itself and never with the truth: a decision with its recommended value (the first candidate when that is none of them), an item that waits with its layout's primary action and nothing changed. A decision answered so still counts as `person`. Either way each case's score keeps the cards that came up, in order, with what was chosen and where the answer came from (`cards`: `truth`, `recommended`, `first`, `primary`, `none` for a card left unanswered, or `stall` for one that came back unchanged more than five times: answered no more, it leaves the run waiting, so a loop cannot spend the run's steps).
 
@@ -323,7 +335,50 @@ A case whose run ends before its first step (its files cannot be attached, for e
 
 **The command** runs a corpus on a configured model: `sparksmith plugin-bench WORKFLOW --corpus DIR --out NEW_DIR [--harness NAME] [--cache DIR] [--write-results yes] [--answers truth|recommended] [--record FILE]`, with the model options of `design-part`. Each case runs on a project of its own; its run (`run.json`, `record.jsonl`), its score (`score.json`) and the project the run left, drafts included (`project.sparksmith`, for a check of the part itself) are kept under `NEW_DIR/<case id>/`. It prints the table and the results, and with `--write-results yes` writes `results.json` into the harness that ran (a person's own harness in their folder, else the plugin's). `--record FILE` also writes every model request's reply to FILE, to read what a model actually sent. Nothing is uploaded.
 
-**The cache** (`bench::ModelCache`, `FolderCache`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
+**The cache** (`bench::ModelCache`, `FolderCache`, which keeps each answer with its `turns`): a run given one answers a model request from it when the model, the system text, the prompt file, the values, the context, the schema, the tools and the number of samples are the same as for a request asked before. After a change to a prompt or a policy, a corpus run asks the model only for the requests that changed.
+
+## Inspecting a run
+
+`engine::inspect::inspect(folder, options)` reads a run's folder (an app run's or a bench case's) into one `Inspection`, a timeline the app can show and the command prints. It joins the record, the kept run (the ledger, what was open, the content behind handles) and the bench's `score.json` when there is one:
+
+- **The arm**: plugin, version, harness and module by hash, the model, and what the start told the plugin of the host (vision, window). **The subject**: the bench case, else the run input a plugin's fault rules name (`subject`), else its first text input.
+- **Each step**: its stage (the model prompt the step asks or answers, else the last one asked; `start` before any), the event in one line, each request in one line, the model request its event answers (prompt, schema, samples, the how-manieth ask of that prompt, its values as excerpts and their size, its context, the characters sent, the requests sent and tokens with cache and reasoning, time, whether the cache answered, each sample's conversation), the decisions it recorded, and every problem it shows (`inspect::Problem`, below).
+- **The cards**: each decision and waiting item shown, what it recommended, and the step, action and values the person answered with.
+- **The summary**: the outcome, who ended the run and why, what it spent (steps, model asks, requests, refused samples, refused calls, verifier refusals, condensings, tokens spent and reused from the cache, model and step time, wall time), what was open at the end, the ledger by status, and **where the attempts went**: the same counts per stage, with the asks of a prompt beyond its first as `retries`.
+- **One step whole** (`options.step`): its row, the model row it joins, and the content of every handle it names, cut to 64 KiB each.
+
+A record of an older build reads too: what it lacks (the run, model or end rows, the conversations) is named in `notes`. Without an end row, how the run ended comes from its `done`, else the kept run's end, else it is **inferred** from what it left, and marked so: only cards open is `waiting`; with a call or model request open, the guard against a run that goes round for ever counts each answer it lets through (`met` in `run.json`), so as many as the answers the record delivered means the host stopped the next answer (the guard, or a limit for a run long enough to reach one), and one more means the plugin's step failed on it.
+
+**Bounded.** The record is read a line at a time; a line over 32 MiB is skipped and named. A step keeps excerpts only (a message whole up to 1,200 characters), at most 100,000 steps are kept and the rest counted, and a `run.json` over 256 MiB is not read. Text that looks like a secret (an API key, a bearer token) is shown as `[redacted]`.
+
+**Problems** (`inspect::Source`): `model_refusal` (a sample with no fitting answer), `call_refusal` (a call or data read refused, with its code), `verifier` (a recorded answer's verifier that did not pass, with its note), `turn_refusal` (a call refused inside a model request, from the conversations), `note` (a value of a model request the plugin fills with what went wrong before; which values are notes is the plugin's rules'), `end` (the host's reason, or the summary of a run that did not end made), and `fact`, the record's own shape: `decision.overwritten` (a decision answered again with another value by anyone but the person), `request.cut_off` (a request stopped at the output limit), `request.no_tool_call` (a request that ended its turn calling nothing), and with a truth `value.made_up` and `value.wrong`.
+
+## Sorting failures
+
+`engine::faults` sorts every problem of a run into a kind and counts the kinds over a folder of runs, per model, stage and subject.
+
+**The rules are data**, `faults.json` (`faults::Rules`): the app's generic rules in `library/assist/faults.json` (what any host says: schema refusals, output cut off, tools not called, the loop guard, limits, an attachment the model cannot read, a broken wire rule, a decision overwritten, values made up) and a plugin's own in its bundle's `data/faults.json` (what its verifiers and notes say; the part-design plugin's: quotes not on the page, values not in the printed form, the generator refusing values, rows outside the chunk, types against the table, counts, rules naming what their source does not state). A plugin's kinds are tried before the app's, and `--rules` files before both.
+
+```json
+{"format": 1, "notes": ["note"], "subject": "part",
+ "kinds": [{"kind": "chunk.rows_outside", "title": "Rows outside the chunk asked for",
+            "suggests": "Repeat the chunk's first and last row in the prompt …",
+            "when": [{"source": "note", "any": ["give only the pins in rows"]},
+                     {"source": "verifier", "by": "pin-count", "any": ["The rows from"]}]}]}
+```
+
+A kind (`group.name`, lower case, unique in its file) takes a problem when any of its conditions holds: the same `source`, and each of `code` and `by` (the verifier, the note's value, the tool) exact or a prefix ending in `*`, at least one word of `any` and every word of `all` in the message (any case). The first kind that takes a problem holds. A problem no kind takes is `unsorted.<source>` and is listed with an example, so the rules grow from what runs say. An `ignore` kind takes context that is no fault (a note that only repeats the person's choice) and is counted apart. A file is at most 1 MiB, 512 kinds, 32 conditions a kind.
+
+**Nothing is counted twice**: a note or an end whose words repeat a problem the run already showed (the note that repeats the refusal it retries after, a failed run's summary) is left out and counted as a repeat.
+
+**Made-up values** need a truth: given the corpus, each bench case's `case.json` truth is held against the run's ledger (`bench::holds`); a decision not answered by the person whose value is wrong while a verifier passed it is `value.made_up`, wrong with none passing `value.wrong`.
+
+**The result** (`faults::Sorted`): per model the runs and their outcomes; per kind its title, what it suggests changing in the harness, its count, the runs that show it and its count per model; per model, stage, subject and kind the count, the runs (64 named) and an example; what no rule took; and each run's faults with their step and stage.
+
+**The commands**, which read only what runs left, call nothing and send nothing:
+
+- `sparksmith run-inspect RUN_DIR [--step N] [--json]` prints the summary, where the attempts went, the cards and the timeline; `--step N` that step's whole text; `--json` the `Inspection`.
+- `sparksmith run-faults DIR... [--corpus DIR] [--rules FILE]... [--top N] [--json]` finds every run folder under the folders (a folder with `record.jsonl`, `run.json` or `score.json`, at most 8 below and 10,000 in all, links not followed), sorts each with the rules of its plugin (installed) and the app's, and prints the runs per model, the top kinds per model, the counts by model, stage and subject, what each kind suggests and what no rule took; `--json` the `Sorted`.
 
 ## Who owns what
 
@@ -335,7 +390,7 @@ A case whose run ends before its first step (its files cannot be attached, for e
 | K0 translator as entries | `crates/kicad`, `crates/automation/src/kicad_import.rs`, `kicad_models/`, the catalog | Everything above |
 | P1–P6 part design | `plugins/part-design/`: the plugin's crate and its corpus cases, its bundle in `library/assist/workflows/part-design/`, one module per stage (`pins.rs`, `modes.rs`, `rules.rs`, `marking.rs`, `publish.rs`) handing on through `next`; the engine entries its verifiers call, each in its own module of the catalog | The wire; another stage's module |
 | K1, K2 KiCad import | `plugins/kicad-import/`, its bundle in `library/assist/workflows/kicad-import/` | The translator's entries (K0); part design |
-| T1, T3 | `crates/assist/src/engine/bench.rs`, the bench's command, the card's tuned line | The wire |
+| T1, T3 | `crates/assist/src/engine/bench.rs`, the bench's command, the card's tuned line; the record's model and end rows, `inspect.rs`, `faults.rs`, the generic `faults.json` and the inspect and faults commands | The wire |
 | X1 to X6 | The places, the signals, the contributions' registration in the app | The wire, except to add a signal's name here |
 
 A slice that needs a wire or file-format change makes it here first, with its test, and says so in its report.

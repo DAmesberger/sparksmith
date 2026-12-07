@@ -97,8 +97,9 @@ pub struct ModelProfile {
     pub model: String,
     pub capabilities: Capabilities,
     pub output: OutputLimits,
-    /// The effort or reasoning level, when one is set.
-    pub effort: Option<String>,
+    /// How this connection sends a request's reasoning level, and the
+    /// level a request gets when the harness names none.
+    pub reasoning: super::reasoning::ReasoningSetting,
     /// How long the model may send nothing before a request is given up.
     pub silence: Silence,
     /// The same for counting a prompt's tokens.
@@ -131,7 +132,9 @@ impl ModelProfile {
                 per_request: 32_000,
                 after_cut: 64_000,
             },
-            effort: Some("high".into()),
+            reasoning: super::reasoning::ReasoningSetting::anthropic(
+                super::reasoning::Reasoning::High,
+            ),
             silence: Silence::default(),
             count_silence: Silence::default(),
         }
@@ -155,7 +158,7 @@ impl ModelProfile {
                 context_tokens,
             },
             output: OutputLimits::for_context(context_tokens),
-            effort: None,
+            reasoning: super::reasoning::ReasoningSetting::none(),
             silence: Silence::default(),
             count_silence: Silence::default(),
         }

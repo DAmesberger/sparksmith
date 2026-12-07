@@ -41,6 +41,10 @@ pub struct HarnessProfile {
     condense: Condense,
     nudge: Nudge,
     pub recover: Recover,
+    /// How much each request of this loop reasons; none: the connection's
+    /// default. A plugin's policy method may name its own.
+    #[serde(default)]
+    pub reasoning: Option<crate::model::reasoning::Reasoning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]

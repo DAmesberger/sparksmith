@@ -122,6 +122,10 @@ pub struct Case {
     /// never a starter set.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<SetupCall>,
+    /// Per-prompt reasoning overrides for this case (`prompt_name -> level`),
+    /// taking precedence over the harness policies and connection default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reasoning: BTreeMap<String, crate::model::reasoning::Reasoning>,
 }
 
 /// One entry a case calls to set its project up.
@@ -233,16 +237,25 @@ pub fn mark(decision: &Decision, truth: &Truth) -> Option<Mark> {
     if decision.status == Status::Unverified {
         return Some(Mark::Unverified);
     }
-    let same = answer.value == truth.value
+    Some(if holds(&answer.value, truth) {
+        Mark::Right
+    } else {
+        Mark::Wrong
+    })
+}
+
+/// Whether `value` is what `truth` says: the same text, or a whole number
+/// within its tolerance.
+pub fn holds(value: &str, truth: &Truth) -> bool {
+    value == truth.value
         || match (
             truth.tolerance,
-            answer.value.parse::<i64>(),
+            value.parse::<i64>(),
             truth.value.parse::<i64>(),
         ) {
             (Some(tolerance), Ok(got), Ok(wanted)) => got.abs_diff(wanted) <= tolerance,
             _ => false,
-        };
-    Some(if same { Mark::Right } else { Mark::Wrong })
+        }
 }
 
 /// What a run on one case came to.
@@ -844,12 +857,16 @@ pub fn run_corpus(
         let mut session = fresh()?;
         set_up(&case, &mut session, &corpus.grant).map_err(crate::Error::Config)?;
         let mut oracle = Oracle::answering(&case, corpus.answers, corpus.bundle);
+        let mut config = corpus.config.clone();
+        config
+            .reasoning_by_prompt
+            .extend(case.reasoning.iter().map(|(k, v)| (k.clone(), *v)));
         let outcome = run_plugin(
             PluginRun {
                 bundle: corpus.bundle,
                 inputs: case.inputs.clone(),
                 grant: corpus.grant.clone(),
-                config: corpus.config,
+                config: &config,
                 named: corpus.named,
                 via: String::new(),
                 window: false,
@@ -865,8 +882,8 @@ pub fn run_corpus(
         )?;
         // A run that ended before its first step (its files could not be
         // attached: an image-only datasheet for a model without vision) kept
-        // no record: scored as failed with nothing spent, and the corpus goes
-        // on.
+        // only its run and end rows, or none from an older build: scored as
+        // failed with nothing spent, and the corpus goes on.
         let record = match std::fs::read_to_string(dir.join(super::RECORD_FILE)) {
             Ok(text) => text,
             Err(why) if why.kind() == std::io::ErrorKind::NotFound => String::new(),

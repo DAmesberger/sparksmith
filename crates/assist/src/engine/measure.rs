@@ -10,8 +10,9 @@
 //! one `run` row (the arm: the plugin, its bundle, module and harness by
 //! hash, the model and its declared capabilities), the `step` rows
 //! ([`StepRow`]) and a `model` row for every model request answered
-//! ([`ModelRow`]: the request, the full answers, what each sample cost and
-//! the time it took).
+//! ([`ModelRow`]: the request, the full answers, what each sample cost, the
+//! time it took and each sample's conversation), and the `end` row once the
+//! run stops ([`EndRow`]: how it ended and who ended it, in their words).
 //!
 //! **Tokens per decision add up.** Every model answer's usage goes, whole,
 //! to the next `record` request the plugin makes that names a decision
@@ -59,6 +60,12 @@ pub struct RunRow {
     pub model: String,
     /// The connection's declared capabilities, as the run's facts say them.
     pub capabilities: String,
+    /// The connection's default reasoning level, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// The fields the connection's reasoning control sends at its default level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
 }
 
 /// One model request and what it answered.
@@ -95,6 +102,52 @@ pub struct ModelRow {
     /// usage is what the first answer cost.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cached: bool,
+    /// Characters sent beside the system text: the filled prompt and the
+    /// context (0 in records made before it was kept).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub sent_chars: u64,
+    /// Each sample's conversation: its requests with why each stopped and
+    /// its tokens, the calls refused in it, its condensings and why it
+    /// ended (empty in records made before they were kept).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub turns: Vec<super::drive::Turn>,
+    /// The reasoning level resolved for this model request, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_level: Option<crate::model::reasoning::Reasoning>,
+    /// The wire fields the connection's reasoning control added to the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// How the run ended, the record's last row: written once the run stops,
+/// whoever stopped it, so a run the host ended (a broken rule, a limit, a
+/// document that could not be attached) says why.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EndRow {
+    /// Always `end`.
+    pub record: String,
+    /// `made`, `partial`, `cancelled` or `failed` as the plugin ended it,
+    /// `failed` when the host ended it, `waiting` when it waits for a
+    /// person nobody is.
+    pub outcome: String,
+    /// `plugin` (its `done`), `host` (a rule, a bound or a limit) or
+    /// `waiting`.
+    pub by: String,
+    /// The plugin's summary, or the host's reason in its words.
+    pub why: String,
+    pub steps: u64,
+    /// Wall time of the whole run, seconds.
+    pub seconds: f64,
+    /// Every model request's tokens, cache written and read apart.
+    pub usage: crate::usage::Usage,
+    pub requests: u32,
+    /// What the run's facts warn of (a prompt the server may have cut).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A run's record, read.
@@ -103,6 +156,7 @@ pub struct Record {
     pub run: Option<RunRow>,
     pub steps: Vec<StepRow>,
     pub models: Vec<ModelRow>,
+    pub end: Option<EndRow>,
 }
 
 /// Read a record's rows. A row of a kind this build does not know is
@@ -125,6 +179,7 @@ pub fn read_record(text: &str) -> Result<Record, String> {
                 .models
                 .push(serde_json::from_value(value).map_err(at)?),
             Some("run") => record.run = Some(serde_json::from_value(value).map_err(at)?),
+            Some("end") => record.end = Some(serde_json::from_value(value).map_err(at)?),
             other => {
                 return Err(format!(
                     "record line {}: a row of kind {other:?}, which this build does not read",
@@ -525,6 +580,12 @@ pub fn measure(record: &Record) -> Measure {
             out.groups.model_ms += request.ms;
         }
     }
+    // A run the host ended has no `done`: its end row says how it ended.
+    if out.outcome.is_empty()
+        && let Some(end) = &record.end
+    {
+        out.outcome = end.outcome.clone();
+    }
     out.requests = asked;
     out.decisions = decisions;
     out
@@ -542,6 +603,12 @@ pub struct LogLine {
     pub harness_digest: String,
     pub model: String,
     pub capabilities: String,
+    /// The connection's default reasoning level, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// The fields the connection's reasoning control sends at its default level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_sent: Option<Value>,
     /// The day the run ended, `YYYY-MM-DD`.
     pub day: String,
     pub outcome: String,
@@ -566,6 +633,8 @@ impl LogLine {
             harness_digest: run.harness_digest.clone(),
             model: run.model.clone(),
             capabilities: run.capabilities.clone(),
+            reasoning: run.reasoning,
+            reasoning_sent: run.reasoning_sent.clone(),
             day: day.to_owned(),
             outcome: measure.outcome.clone(),
             path: measure.path.clone(),
@@ -683,6 +752,7 @@ mod tests {
                 ),
             ],
             models: Vec::new(),
+            end: None,
         };
         let measured = measure(&record);
         let of = |id: &str| measured.decisions.iter().find(|d| d.id == id).cloned();
@@ -709,6 +779,7 @@ mod tests {
                 cached: true,
                 ..ModelRow::default()
             }],
+            end: None,
         };
         let measured = measure(&record);
         let six = |requests, input_tokens, output_tokens| Spent {
@@ -748,6 +819,7 @@ mod tests {
                 ),
             ],
             models: Vec::new(),
+            end: None,
         };
         let measured = measure(&record);
         let spent = |id: &str| {

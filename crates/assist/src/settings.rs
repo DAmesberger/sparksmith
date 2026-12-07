@@ -237,6 +237,12 @@ pub struct EndpointSetting {
     /// needs it, and the Messages API declares its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Declared>,
+    /// How a request's reasoning level reaches this server, and the level a
+    /// request gets when the harness names none (Settings › AI); none:
+    /// what such a connection has always sent (the Messages API's thinking
+    /// at high effort, nothing to an OpenAI-compatible server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::model::reasoning::ReasoningSetting>,
 }
 
 /// A connection's wait, as a request takes it.
@@ -277,6 +283,9 @@ impl EndpointSetting {
             }
         };
         profile.harness_profile.clone_from(&self.harness_profile);
+        if let Some(reasoning) = &self.reasoning {
+            profile.reasoning = reasoning.clone();
+        }
         if let Some(wait) = self.timeout_minutes {
             profile.silence = reply_silence(wait);
         }
@@ -327,6 +336,23 @@ impl EndpointSetting {
                 MINUTES_RANGE.start(),
                 MINUTES_RANGE.end()
             ));
+        }
+        if let Some(r) = &self.reasoning {
+            use crate::model::reasoning::ReasoningControl as C;
+            r.check()
+                .map_err(|why| format!("endpoint {}: {why}", self.name))?;
+            let fits = matches!(
+                (self.provider, &r.control),
+                (_, C::None | C::Custom { .. })
+                    | (Wire::Anthropic, C::Anthropic)
+                    | (Wire::Openai, C::Effort { .. } | C::TemplateFlag { .. })
+            );
+            if !fits {
+                return Err(format!(
+                    "endpoint {}: that reasoning control is not for this kind of server",
+                    self.name
+                ));
+            }
         }
         let Some(c) = &self.capabilities else {
             return match self.provider {

@@ -176,6 +176,7 @@ impl Driver<'_> {
             messages: request.messages,
             max_output_tokens: request.max_output_tokens,
             timeout: allowance.duration,
+            reasoning: None,
         };
         let n = self.tally.requests.saturating_add(1);
         (self.events)(Event::Request {
@@ -343,6 +344,7 @@ mod tests {
                 messages: &[],
                 max_output_tokens: 100,
                 timeout: None,
+                reasoning: None,
             };
             assert_eq!(driver.send(&request, 10, false).is_err(), fail);
             assert!(matches!(
@@ -393,6 +395,7 @@ mod tests {
                 messages: &[],
                 max_output_tokens: 10,
                 timeout: None,
+                reasoning: None,
             };
             assert!(driver.send(&request, 10, false).is_err());
             assert_eq!(model.calls, 0);

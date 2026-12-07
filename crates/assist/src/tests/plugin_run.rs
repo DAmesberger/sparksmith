@@ -332,6 +332,30 @@ fn a_plugin_runs_on_the_session_through_the_front_door_and_is_kept() -> Fallible
     let module = runtime.load(&bundle.module).map_err(|f| f.to_string())?;
     replay(&module, &rows)?;
     assert!(keep.join(RUN_FILE).is_file());
+
+    // The record ends with how the run ended, keeps each model request's
+    // conversation, and reads as one timeline.
+    let record =
+        crate::engine::measure::read_record(&std::fs::read_to_string(keep.join(RECORD_FILE))?)?;
+    let end = record.end.ok_or("no end row")?;
+    assert_eq!((end.outcome.as_str(), end.by.as_str()), ("made", "plugin"));
+    assert_eq!(end.steps, ran.chat.steps);
+    assert!(
+        record
+            .models
+            .iter()
+            .all(|m| m.sent_chars > 0 && m.turns.len() == m.samples as usize)
+    );
+    let seen = crate::engine::inspect::inspect(&keep, &Default::default());
+    assert_eq!(seen.summary.steps, ran.chat.steps);
+    assert_eq!(seen.summary.outcome, "made");
+    assert_eq!(seen.cards.len(), 1);
+    assert!(seen.cards[0].answered_at.is_some());
+    assert!(seen.steps.iter().any(|s| {
+        s.model
+            .as_ref()
+            .is_some_and(|m| m.turns.first().is_some_and(|t| t.stop == "step answered"))
+    }));
     Ok(())
 }
 

@@ -150,12 +150,6 @@ pub fn request_body(profile: &ModelProfile, request: &ModelRequest<'_>) -> Value
         "tools": tools,
         "messages": messages,
     });
-    if caps.adaptive_thinking {
-        body["thinking"] = json!({"type": "adaptive"});
-    }
-    if let Some(effort) = &profile.effort {
-        body["output_config"] = json!({"effort": effort});
-    }
     if caps.caching {
         // Automatic caching of the growing conversation tail.
         body["cache_control"] = json!({"type": "ephemeral"});
@@ -163,6 +157,11 @@ pub fn request_body(profile: &ModelProfile, request: &ModelRequest<'_>) -> Value
     if caps.server_fallback {
         body["fallbacks"] = json!("default");
     }
+    // The level last, so a custom level's fields win.
+    let level = profile.reasoning.level(request.reasoning);
+    profile
+        .reasoning
+        .apply(&mut body, level, caps.adaptive_thinking);
     body
 }
 
@@ -634,6 +633,7 @@ mod tests {
             messages: &messages,
             max_output_tokens: 32_000,
             timeout: None,
+            reasoning: None,
         };
         let expected = json!({
             "model": "claude-opus-5-5",
@@ -671,7 +671,7 @@ mod tests {
         p.capabilities.caching = false;
         p.capabilities.adaptive_thinking = false;
         p.capabilities.server_fallback = false;
-        p.effort = None;
+        p.reasoning = crate::model::reasoning::ReasoningSetting::none();
         let messages = [Message {
             role: Role::User,
             content: vec![Part::Document {
@@ -688,6 +688,7 @@ mod tests {
                 messages: &messages,
                 max_output_tokens: 10,
                 timeout: None,
+                reasoning: None,
             },
         );
         for key in ["thinking", "output_config", "cache_control", "fallbacks"] {
@@ -708,6 +709,7 @@ mod tests {
             messages: &[],
             max_output_tokens: 100,
             timeout: None,
+            reasoning: None,
         }
     }
 
