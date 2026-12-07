@@ -289,6 +289,7 @@ fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
     round_trips::<DataReport>(vectors::DATA_REPORT)?;
     round_trips::<ReportReceipt>(vectors::RECEIPT)?;
     round_trips::<AccountExport>(vectors::EXPORT)?;
+    round_trips::<crate::publish::PublisherKeys>(vectors::PUBLISHER_KEYS)?;
     let upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
     assert!(!upload.decode()?.file.is_empty());
     let account = decode_account(vectors::ACCOUNT)?;

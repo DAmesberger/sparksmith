@@ -42,8 +42,10 @@
 pub const MAJOR: u32 = 1;
 /// Counts the additions made within [`MAJOR`]. 1: publishing, roles, plans,
 /// projects, reports and the account export. 2: the account's private
-/// shard (`GET /v1/account/shard`).
-pub const MINOR: u32 = 2;
+/// shard (`GET /v1/account/shard`). 3: publisher keys listed and revoked
+/// (`GET /v1/publisher/keys`, `POST /v1/publisher/keys/{key}/revoke`,
+/// `publisher.key_revoked`), and the export's keys, apps and part files.
+pub const MINOR: u32 = 3;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

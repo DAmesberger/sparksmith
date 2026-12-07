@@ -33,6 +33,8 @@ pub const NOTICE: &[u8] = include_bytes!("../vectors/notice.json");
 pub const DATA_REPORT: &[u8] = include_bytes!("../vectors/data-report.json");
 pub const RECEIPT: &[u8] = include_bytes!("../vectors/receipt.json");
 pub const EXPORT: &[u8] = include_bytes!("../vectors/export.json");
+/// `GET /v1/publisher/keys` (1.3).
+pub const PUBLISHER_KEYS: &[u8] = include_bytes!("../vectors/publisher-keys.json");
 /// 410: the tombstone of removed content.
 pub const REMOVED: &[u8] = include_bytes!("../vectors/removed.json");
 /// 403: the private allowance is used up.

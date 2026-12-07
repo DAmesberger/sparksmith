@@ -52,6 +52,14 @@
       "/v1/publisher"
     ],
     [
+      "GET",
+      "/v1/publisher/keys"
+    ],
+    [
+      "POST",
+      "/v1/publisher/keys/ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c/revoke"
+    ],
+    [
       "POST",
       "/v1/parts"
     ],
@@ -192,6 +200,14 @@
     [
       "GET",
       "/v1/publisher"
+    ],
+    [
+      "GET",
+      "/v1/publisher/keys/ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c/revoke"
+    ],
+    [
+      "POST",
+      "/v1/publisher/keys/EA4A6C63E29C520ABEF5507B132EC5F9954776AEBEBE7B92421EEA691446D22C/revoke"
     ],
     [
       "POST",

@@ -5,7 +5,7 @@
 use crate::account::Account;
 use crate::limits::{MAX_EMAIL, MAX_REASON, MAX_REPORTER_NAME};
 use crate::project::{OwnerRevision, ProjectRef};
-use crate::publish::{EntryId, EntryRef, PartRow, Text, Visibility};
+use crate::publish::{EntryId, EntryRef, PartRow, PublisherKey, Text, Visibility};
 use serde::{Deserialize, Serialize};
 
 /// The `format` of an [`AccountExport`].
@@ -41,7 +41,9 @@ pub struct Notice {
 }
 
 /// `POST /v1/reports/data`: wrong part data (a pin, a value), for the
-/// review queue; not a legal notice. Needs a sign-in.
+/// review queue; not a legal notice. Needs a sign-in. An entry a registry
+/// serves from a library folder, not published by version, is reported as
+/// version `0.0.0`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataReport {
     pub part: EntryRef,
@@ -78,4 +80,37 @@ pub struct AccountExport {
     /// Notices sent while signed in to the account.
     pub notices: Vec<Notice>,
     pub data_reports: Vec<DataReport>,
+    /// Every key the account's publisher has had (1.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publisher_keys: Vec<PublisherKey>,
+    /// The apps signed in to the account (1.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<ConnectedApp>,
+    /// Where each part version's own files are fetched, as route targets
+    /// on the same server (1.3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_files: Vec<PartFiles>,
+}
+
+/// An app signed in to the account, in an [`AccountExport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedApp {
+    /// The name it signed in under.
+    pub name: Text<{ crate::limits::MAX_CLIENT_NAME }>,
+    /// Seconds since the Unix epoch.
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+}
+
+/// The route targets of one part version's files, in an [`AccountExport`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartFiles {
+    pub part: EntryRef,
+    /// `GET /v1/entries/{publisher}/{name}/{version}/manifest`.
+    pub manifest: String,
+    /// `GET /v1/bundles/{lineage}/{revision}`: its records and assets;
+    /// absent for a version the gate did not pass, or one removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }

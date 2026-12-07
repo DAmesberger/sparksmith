@@ -10,6 +10,7 @@ use crate::limits::{
 };
 use crate::project::{ProjectRef, ShareFile};
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
+use crate::sign::Ed25519Key;
 
 /// The media type of every request and reply body but the files a
 /// [`Route::reply_media_type`] names.
@@ -105,6 +106,11 @@ pub enum Route {
     /// `POST /v1/publisher`: [`crate::publish::PublisherRequest`], replies
     /// [`crate::publish::Publisher`].
     Publisher,
+    /// `GET /v1/publisher/keys`: [`crate::publish::PublisherKeys`] (1.3).
+    PublisherKeys,
+    /// `POST /v1/publisher/keys/{key}/revoke`: no body; the key signs no
+    /// new upload (1.3).
+    RevokeKey(Ed25519Key),
     /// `POST /v1/parts`: [`crate::publish::Submission`], replies 202 and
     /// its [`crate::publish::PartRow`].
     Submit,
@@ -188,6 +194,7 @@ impl Route {
             Self::DeviceCode
             | Self::DeviceToken
             | Self::Publisher
+            | Self::RevokeKey(_)
             | Self::Submit
             | Self::PartVisibility(_)
             | Self::Withdraw(_)
@@ -203,6 +210,7 @@ impl Route {
             | Self::Search(_)
             | Self::Bundle(_)
             | Self::Account
+            | Self::PublisherKeys
             | Self::MyParts(_)
             | Self::AccountShard
             | Self::ReviewQueue(_)
@@ -237,6 +245,8 @@ impl Route {
             Self::Account => "/v1/account".into(),
             Self::Revoke => "/v1/auth/token".into(),
             Self::Publisher => "/v1/publisher".into(),
+            Self::PublisherKeys => "/v1/publisher/keys".into(),
+            Self::RevokeKey(key) => format!("/v1/publisher/keys/{key}/revoke"),
             Self::Submit => "/v1/parts".into(),
             Self::MyParts(_) => "/v1/account/parts".into(),
             Self::AccountShard => "/v1/account/shard".into(),
@@ -304,6 +314,8 @@ impl Route {
             Self::Account
             | Self::Revoke
             | Self::Publisher
+            | Self::PublisherKeys
+            | Self::RevokeKey(_)
             | Self::Submit
             | Self::MyParts(_)
             | Self::AccountShard
@@ -355,6 +367,8 @@ impl Route {
             | Self::Account
             | Self::Revoke
             | Self::Publisher
+            | Self::PublisherKeys
+            | Self::RevokeKey(_)
             | Self::Submit
             | Self::PartVisibility(_)
             | Self::Withdraw(_)
@@ -420,6 +434,7 @@ impl Route {
             "account" => Self::Account,
             "auth/token" => Self::Revoke,
             "publisher" => Self::Publisher,
+            "publisher/keys" => Self::PublisherKeys,
             "parts" => Self::Submit,
             "account/parts" => Self::MyParts(page(query)?),
             "account/shard" => Self::AccountShard,
@@ -462,6 +477,7 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
     };
     Ok(match segments.as_slice() {
         ["shards", hash] => ContentHash::parse(hash).map(Route::Shard),
+        ["publisher", "keys", key, "revoke"] => Ed25519Key::parse(key).map(Route::RevokeKey),
         ["entries", p, n, v, "manifest"] => version(entry(p, n), v).map(Route::Manifest),
         ["bundles", lineage, revision] => (|| {
             Some(Route::Bundle(SourceRevision {
