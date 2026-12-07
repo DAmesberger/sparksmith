@@ -236,7 +236,7 @@ fn a_dry_run_says_what_publishing_would_do_and_uploads_nothing() -> TestResult {
     assert_eq!(reply["accepted"], true, "{reply}");
     let confirm = reply["confirm"].as_str().ok_or("no confirm")?;
     assert!(confirm.contains("public on parts.test"), "{confirm}");
-    assert!(confirm.contains("MIT OR Apache-2.0"), "{confirm}");
+    assert!(confirm.contains("CC0-1.0"), "{confirm}");
     assert!(uploads.sent().is_empty());
     assert_eq!(session.engine().revision(), revision);
     Ok(())
@@ -259,7 +259,7 @@ fn an_agent_asks_the_person_in_plain_words() -> TestResult {
     let grant = Grant::new(Mode::AutoAllowEdits, []);
     let mut asker = Keeps(Vec::new());
     for (visibility, words) in [
-        ("public", "public on parts.test under MIT OR Apache-2.0"),
+        ("public", "public on parts.test under CC0-1.0"),
         ("private", "as a private part: only your account sees it"),
     ] {
         let refused = session.call(

@@ -36,9 +36,10 @@ use sparksmith_parts_contract::publish::{
 };
 use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature};
 
-/// The data licence a part carries unless the person chooses another: the
-/// licence of everything the Sparksmith team publishes.
-pub const DEFAULT_LICENCE: &str = "MIT OR Apache-2.0";
+/// The data licence a part carries unless the person chooses another
+/// (founder decision, 7 December 2026): public domain, so anyone may use the
+/// part's data without conditions.
+pub const DEFAULT_LICENCE: &str = "CC0-1.0";
 
 /// `library.publish_to_registry`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -63,8 +64,9 @@ pub struct RegistryPublishParams {
     pub title: Option<String>,
     #[serde(default)]
     pub summary: Option<String>,
-    /// The data's SPDX licence; MIT OR Apache-2.0 when omitted. Parts stay
-    /// permissive: the registry refuses a copyleft licence.
+    /// The data's SPDX licence: CC0-1.0 when omitted, or another permissive
+    /// one (CC-BY-4.0, MIT, Apache-2.0, MIT OR Apache-2.0, ...). The
+    /// registry refuses a copyleft licence.
     #[serde(default)]
     pub licence: Option<Spdx>,
     /// The account's publisher name, needed on its first publish only and
