@@ -207,3 +207,35 @@ fn offline_indexes_belong_to_the_exact_registry_origin() -> Result<()> {
     );
     Ok(())
 }
+
+/// The account's private parts live in a mirror of their own beside the
+/// public one, and removing it leaves the public catalog alone.
+#[test]
+fn the_private_mirror_is_kept_apart_and_removed_whole() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (bundle, _, bytes, hash) = fixture(dir.path())?;
+    let mirror = Mirror::open(dir.path(), "http://localhost:8787")?;
+    mirror.store_shard(&bytes, hash)?;
+    let private = mirror.private();
+    assert_eq!(private.root(), mirror.root().join("private"));
+    let shard = private.store_shard(&bytes, hash)?;
+    private.store_bundle(&bundle, &shard.catalog)?;
+    assert!(private.bundle(bundle.root, &shard.catalog)?.is_some());
+    assert!(private.remove()?);
+    assert!(!private.root().exists());
+    assert!(!private.remove()?, "nothing left to remove");
+    assert!(mirror.has_shard(hash), "the public catalog stays");
+    Ok(())
+}
+
+/// A registry is one library, named the same on every computer, by its
+/// origin: the same host and port give the same id, another gives another.
+#[test]
+fn a_registry_library_follows_its_origin() -> Result<()> {
+    let one = registry_library("https://Parts.Example/")?;
+    assert_eq!(registry_library("https://parts.example:443")?, one);
+    assert_ne!(registry_library("https://parts.example:8443")?, one);
+    assert_ne!(registry_library("http://parts.example")?, one);
+    assert!(registry_library("ftp://parts.example").is_err());
+    Ok(())
+}

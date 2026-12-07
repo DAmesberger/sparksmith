@@ -7424,7 +7424,9 @@ name = "sparksmith-assist"
 version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.22.1",
+ "ed25519-dalek",
  "gethostname",
+ "getrandom 0.3.4",
  "hayro",
  "keyring",
  "pdf-extract",

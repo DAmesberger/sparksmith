@@ -243,6 +243,11 @@ impl Session {
                 "can_redo": self.engine.can_redo(),
             }));
         }
+        // Publishing to the online library: its findings and what it would
+        // do, without the network.
+        if let Request::PublishToRegistry(params) = &request {
+            return self.rehearse_publish_to_registry(params);
+        }
         // Only what changes the engine alone: a folder import, for one,
         // also notes a recent in the person's settings.
         let pure = matches!(

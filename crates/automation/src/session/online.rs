@@ -12,13 +12,19 @@ use serde_json::{Value, json};
 use sparksmith_core::catalog::{Hit, term_spans};
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
 use sparksmith_core::library::bundle::Bundle;
+use sparksmith_core::library::registry::Manifest;
 use sparksmith_parts_contract::documents::Review;
+/// The contract's words a host needs about publishing.
+pub use sparksmith_parts_contract::publish::{
+    EntryId, Moderation, PublisherSlug, Trust, Visibility,
+};
+use sparksmith_parts_contract::publish::{GateState, PartRow};
 use std::sync::Arc;
 
 /// Said when no registry is installed.
-const NO_REGISTRY: &str = "no online registry is turned on (Settings › Libraries)";
+pub(super) const NO_REGISTRY: &str = "no online registry is turned on (Settings › Libraries)";
 
-fn refused(message: String) -> crate::Error {
+pub(super) fn refused(message: String) -> crate::Error {
     crate::Error::Document(sparksmith_core::Error::Invalid(message))
 }
 
@@ -98,6 +104,94 @@ pub struct SignOut {
     pub problem: Option<String>,
 }
 
+/// Where a part the person uploads goes: the registry's library (one per
+/// registry host) and the account's publisher name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publishing {
+    pub library: LibraryId,
+    pub publisher: PublisherSlug,
+}
+
+/// A part ready to upload: its manifest (the host makes the publisher's
+/// signature with the key it keeps), the bundle it names and who may see it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Publication {
+    pub manifest: Manifest,
+    pub bundle: Bundle,
+    pub visibility: Visibility,
+}
+
+/// Where an uploaded version stands in the registry's automatic gate.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Gate {
+    /// Waiting for its turn.
+    Queued,
+    /// Passed: a public version is listed as Community.
+    Passed,
+    /// Refused, with the findings that say why.
+    Refused,
+}
+
+/// One finding of the registry's gate: the app's own code and words.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct GateWords {
+    pub code: String,
+    pub message: String,
+}
+
+/// One version of one of the person's own parts in the registry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub struct OnlinePart {
+    /// `publisher/name`.
+    pub id: String,
+    /// `major.minor.patch`.
+    pub version: String,
+    pub title: String,
+    pub visibility: Visibility,
+    pub gate: Gate,
+    /// Why the gate refused it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<GateWords>,
+    /// A public version that passed the gate: community or reviewed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<Trust>,
+    /// Hidden, withdrawn or removed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moderation: Option<Moderation>,
+}
+
+impl From<PartRow> for OnlinePart {
+    fn from(row: PartRow) -> Self {
+        Self {
+            id: row.id.to_string(),
+            version: row.version.to_string(),
+            title: row.title.to_string(),
+            visibility: row.visibility,
+            gate: match row.gate {
+                GateState::Queued => Gate::Queued,
+                GateState::Passed => Gate::Passed,
+                GateState::Refused => Gate::Refused,
+            },
+            findings: row
+                .findings
+                .into_iter()
+                .map(|f| GateWords {
+                    code: f.code.to_string(),
+                    message: f.message.to_string(),
+                })
+                .collect(),
+            trust: row.trust,
+            moderation: row.moderation,
+        }
+    }
+}
+
+/// Said by a registry that takes no uploads.
+fn no_uploads(name: &str) -> String {
+    format!("{name} takes no uploads")
+}
+
 /// What a host gives a session to search and fetch from an online
 /// registry. Calls block; the session runs them on its own thread.
 pub trait OnlineSource: Send + Sync {
@@ -118,6 +212,20 @@ pub trait OnlineSource: Send + Sync {
     /// Revoke the sign-in at the registry (best effort) and remove it from
     /// this computer.
     fn sign_out(&self) -> Result<SignOut, String>;
+    /// Where an upload goes: the registry's library and the account's
+    /// publisher name, or `chosen` for the account's first publish (a name
+    /// is fixed once chosen). Needs a sign-in.
+    fn publishing(&self, chosen: Option<&PublisherSlug>) -> Result<Publishing, String> {
+        let _ = chosen;
+        Err(no_uploads(&self.name()))
+    }
+    /// Sign `publication`'s manifest with this computer's publisher key
+    /// (made, kept in the system keychain and registered on first use) and
+    /// upload it. A refusal is the registry's message.
+    fn publish(&self, publication: Publication) -> Result<OnlinePart, String> {
+        let _ = publication;
+        Err(no_uploads(&self.name()))
+    }
 }
 
 /// Whether `text` asks for online rows: an unquoted `src:online` term.
@@ -135,6 +243,11 @@ impl Session {
     /// with `src:online`.
     pub fn set_online(&mut self, online: Option<Arc<dyn OnlineSource>>) {
         self.online = online;
+    }
+
+    /// The online registry the host installed, if any.
+    pub fn online_source(&self) -> Option<Arc<dyn OnlineSource>> {
+        self.online.clone()
     }
 
     /// Add the registry's rows to a `library.search` reply when the text

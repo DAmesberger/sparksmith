@@ -447,6 +447,11 @@ pub enum Request {
     /// bundle, then record the origins with `library.promote`.
     #[serde(rename = "library.publish_to_folder")]
     Publish(PublishParams),
+    /// Publish a project revision and its closure to the online library:
+    /// check it, build the bundle and its manifest, sign and upload it,
+    /// then record the origins with `library.promote`.
+    #[serde(rename = "library.publish_to_registry")]
+    PublishToRegistry(online_publish::RegistryPublishParams),
     /// Read another project file and apply `library.import` with one exact
     /// revision and its closure: one undo step.
     #[serde(rename = "library.import_from_project")]
@@ -665,6 +670,7 @@ declare_requests! {
     ImportFrom "library.import_from_folder" Edit "Import from a folder" [in library, reach(Files), returns(imported)],
     PlaceFrom "library.place_from_folder" Edit "Place from a folder" [in library, reach(Files), returns(placed_from)],
     Publish "library.publish_to_folder" Ask "Publish to a folder" [in library, reach(Files), returns(promoted)],
+    PublishToRegistry "library.publish_to_registry" Ask "Publish to the online library" [in library, long, reach(Network), since(6, 9), returns(promoted)],
     ImportFromProject "library.import_from_project" Ask "Import from another project" [in library, returns(imported)],
     ImportSvg "library.import_svg" Ask "Import SVG artwork" [in library, returns(graphics_edited)],
     OpenPreview "library.open_preview" Read "Preview a folder entry" [in library, link, reach(Files)],
@@ -1009,6 +1015,11 @@ impl Request {
                 Publish,
                 "Promote a published project revision and its closure to a writable library folder.",
                 "Promote a published project revision and its closure to a writable library source: compute library.promote_preview with fresh lineage ids (random unless fresh supplies them, as a recorded session does so that a replay reproduces the folder and origins; too few refuses before anything is written), write the records and assets to the folder (an existing rNNNN.json with other content refuses the write before anything is written), then apply library.promote, which records the origins as one undo step. Returns the written and unchanged record paths.",
+            ),
+            entry!(
+                PublishToRegistry,
+                "Publish a published project revision and its closure to the online library, public or private; the person confirms.",
+                "Publish a published project revision (root) and its closure to the online library as publisher/name@version: every member's publish findings must pass, then the bundle is built as library.promote_preview builds it (fresh lineage ids as for library.publish_to_folder), its entry manifest written (title defaults to the root's name; licence to MIT OR Apache-2.0), signed with this computer's publisher key (made and registered on first use; publisher names the account's publisher name on the first publish, fixed after) and uploaded with the visibility: public (anyone can download it; it can be withdrawn but never deleted), private (the owner only, within the plan's allowance) or link (unlisted, on plans that allow it). Then library.promote records the origins as one undo step. Needs a sign-in. The reply's registry row says the gate state (queued, passed or refused with its findings) and trust. A refusal (sign-in, publisher name, plan, allowance, quota, gate) is the registry's own words and changes nothing. A dry run checks the findings and says what publishing would do, without the network.",
             ),
             entry!(
                 ImportSvg,
@@ -2056,6 +2067,7 @@ impl Session {
             }
             Request::ImportFromProject(params) => return self.import_from_project(params),
             Request::Publish(params) => return self.publish(params),
+            Request::PublishToRegistry(params) => return self.publish_to_registry(params),
             Request::ImportSvg(params) => return self.import_svg(params),
             Request::OpenPreview(params) => return self.open_preview(params),
             Request::PinoutSchema(_) => return self.pinout_schema(),
@@ -2639,6 +2651,7 @@ pub mod mechanical_parts;
 pub mod metadata;
 mod models;
 pub mod online;
+pub mod online_publish;
 pub mod part_files;
 pub mod paths;
 mod pinout;

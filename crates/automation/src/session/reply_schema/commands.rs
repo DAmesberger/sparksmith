@@ -2,7 +2,7 @@
 //! command must declare its output here before it can pass the catalog gate.
 use super::{Builder, array, assistant, generators, object, required};
 use crate::session::{
-    online::{OnlineAccount, SignOut as SignOutReport},
+    online::{OnlineAccount, OnlinePart, SignOut as SignOutReport},
     sources::SourceInfo,
 };
 use serde_json::{Value, json};
@@ -139,6 +139,33 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
                 ),
             );
             r
+        }
+        PublishToRegistry => {
+            let finding = array(object(
+                &[
+                    ("item", text.clone()),
+                    ("code", text.clone()),
+                    ("message", text.clone()),
+                ],
+                &[],
+            ));
+            let mut done = cx.edit();
+            required(&mut done, "root", cx.typed::<library::SourceRevision>());
+            required(&mut done, "digest", text.clone());
+            required(&mut done, "registry", cx.typed::<OnlinePart>());
+            done["properties"]["publish_findings"] = finding.clone();
+            let rehearsed = object(
+                &[
+                    ("dry_run", json!({"const":true})),
+                    ("accepted", flag.clone()),
+                    ("confirm", text.clone()),
+                    ("blocking", texts.clone()),
+                    ("publish_findings", finding),
+                    ("revision", id.clone()),
+                ],
+                &[],
+            );
+            json!({"anyOf":[done, rehearsed]})
         }
         ImportSvg => {
             let mut r = cx.edit();
