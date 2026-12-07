@@ -14,8 +14,10 @@
 //! 3. **Does a generator fit?** An engine check, the one matching there is:
 //!    `library.match_generators` says which presets carry the code and have
 //!    the terminal count. One: it is taken. Several: the person chooses.
-//!    None: the package is worked out from scratch (a later step of the
-//!    flow; the run ends there for now).
+//!    None: the package goes to its drawing; a preset the code names
+//!    that misses one value is offered beside the drawing (a near fit).
+//!    Working it out from the drawing is not built yet: the run ends
+//!    there, saying the package was not made.
 //! 4. **The generator as a tool.** The model reads the values the drawing
 //!    states and gives them by the generator's parameter keys; the
 //!    generator makes the component, symbol, package, footprint, binding
@@ -50,6 +52,7 @@ macro_rules! decode {
 }
 
 mod devmodes;
+mod forms;
 mod lengths;
 mod marking;
 mod modes;
@@ -111,9 +114,11 @@ const MAX_QUOTE: usize = 160;
 const APPLY: &str = "apply";
 const KEEP: &str = "keep";
 
-/// The value of the generator decision when no generator makes the
-/// package: it is worked out from the drawing.
-pub const FROM_SCRATCH: &str = "none";
+/// The value of the generator decision when no preset makes the package:
+/// it goes to its drawing.
+pub const FROM_DRAWING: &str = "none";
+/// The result's `path` when the package went to its drawing.
+pub const PATH_FROM_DRAWING: &str = "from-drawing";
 /// The fitting generators a card shows at once; the card says how many
 /// more fit and offers the next ones. None is ever dropped.
 const CHOICES_SHOWN: usize = 12;
@@ -122,7 +127,7 @@ const CHOICES_SHOWN: usize = 12;
 /// least one agrees and none differs; unverified, naming each difference,
 /// otherwise. None for a preset the package code chose.
 fn held_to_drawing(state: &State) -> Option<Decision> {
-    if !state.code_none || state.generator.is_empty() {
+    if !state.code_none || state.generator.is_empty() || state.family.is_some() {
         return None;
     }
     let mut agree = Vec::new();
@@ -496,6 +501,25 @@ pub struct State {
     pub pitch: String,
     /// The presets that carry the code, for the person's choice.
     pub choices: Vec<Choice>,
+    /// No preset fits, and [`Self::choices`] are the near fits: what each
+    /// misses, in the same order (`pitch`). Empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near: Vec<String>,
+    /// The package's form as the model read it off the drawing (a key of
+    /// `data/maps/forms.json`); empty when it gave none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub form: String,
+    /// No preset makes the package: the family that makes its form, with
+    /// no preset. None on the generator path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<forms::Family>,
+    /// Where the made lands come from on that route: `printed` (the land
+    /// pattern the datasheet prints) or `estimate` (the generator's own),
+    /// with why for an estimate.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lands_basis: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lands_why: String,
     /// The pages print no package code (a module): the generator is found
     /// by the part number.
     #[serde(default)]
@@ -549,6 +573,10 @@ pub struct State {
     pub unchecked: Vec<String>,
     /// By compared value: the page's words around a stated length.
     pub printed: BTreeMap<String, String>,
+    /// Length parameters read off the drawing (when made from a family with
+    /// no preset), in nanometres, to hold against the drawing page.
+    #[serde(default)]
+    pub drawn_check: Vec<(String, i64)>,
     /// Whether the person is asked when the made lands differ from what
     /// the land pattern states (the values' policy: `unverified` is `ask`).
     pub ask_lands: bool,
@@ -887,7 +915,9 @@ const DESCRIBED: [&str; 8] = [
 /// values request, which keys are lengths, and the preset's own lengths.
 type Described = (String, Vec<String>, BTreeMap<String, i64>);
 
-fn described(view: &str) -> Result<Described, String> {
+/// With no preset (`preset` false) no preset's values are listed or
+/// kept: the first preset the reply carries is not this part's.
+fn described(view: &str, preset: bool) -> Result<Described, String> {
     #[derive(Default, Deserialize)]
     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
     struct View {
@@ -920,7 +950,11 @@ fn described(view: &str) -> Result<Described, String> {
         (view.keys, view.labels, view.kinds, view.presets)
     };
     // The preset asked for is the one with its values.
-    let preset = presets.into_iter().next().unwrap_or_default();
+    let preset = if preset {
+        presets.into_iter().next().unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
     let (list, lengths) = lengths::listed(&keys, &labels, &kinds, &preset);
     // Its lengths, to hold a preset found by the part number to the
     // drawing's values.
@@ -959,47 +993,86 @@ fn pages_to_read(pages: &Pages) -> String {
 }
 
 fn generator_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
+    let near = !state.near.is_empty();
     let from = (state.choice_page as usize).saturating_mul(CHOICES_SHOWN);
     let left = state.choices.len().saturating_sub(from + CHOICES_SHOWN);
-    let mut candidates: Vec<Candidate> = state
-        .choices
-        .iter()
-        .skip(from)
-        .take(CHOICES_SHOWN)
-        .map(|choice| Candidate {
-            value: choice.value(),
-            title: format!("{} · preset {}", choice.generator, choice.preset),
-            evidence: vec![Evidence {
-                source: Source::Check,
-                reference: "library.match_generators".into(),
-                page: 0,
-                location: choice.preset.clone(),
-                quote: state.code.clone(),
-            }],
-        })
-        .collect();
+    let drawing = Candidate {
+        value: FROM_DRAWING.into(),
+        title: if near {
+            "Work the package out from its drawing".into()
+        } else {
+            "None of these: work the package out from its drawing".into()
+        },
+        evidence: Vec::new(),
+    };
+    // With near fits the drawing comes first: it is recommended, since a
+    // near preset differs from the drawing by what it misses.
+    let mut candidates: Vec<Candidate> = if near {
+        vec![drawing.clone()]
+    } else {
+        Vec::new()
+    };
+    candidates.extend(
+        state
+            .choices
+            .iter()
+            .enumerate()
+            .skip(from)
+            .take(CHOICES_SHOWN)
+            .map(|(at, choice)| {
+                let misses = state.near.get(at).map_or("", String::as_str);
+                Candidate {
+                    value: choice.value(),
+                    title: if near {
+                        format!(
+                            "{} · preset {}: misses the {misses} read off the drawing",
+                            choice.generator, choice.preset
+                        )
+                    } else {
+                        format!("{} · preset {}", choice.generator, choice.preset)
+                    },
+                    evidence: vec![Evidence {
+                        source: Source::Check,
+                        reference: "library.match_generators".into(),
+                        page: 0,
+                        location: choice.preset.clone(),
+                        quote: if near {
+                            format!("{} (misses: {misses})", state.code)
+                        } else {
+                            state.code.clone()
+                        },
+                    }],
+                }
+            }),
+    );
     if left > 0 {
         candidates.push(Candidate {
             value: MORE_CHOICES.into(),
             title: format!(
-                "{left} more presets fit: show the next {}",
+                "{left} more presets {}: show the next {}",
+                if near { "come near" } else { "fit" },
                 left.min(CHOICES_SHOWN)
             ),
             evidence: Vec::new(),
         });
     }
-    candidates.push(Candidate {
-        value: FROM_SCRATCH.into(),
-        title: "None: work the package out from the drawing".into(),
-        evidence: Vec::new(),
-    });
+    if !near {
+        candidates.push(drawing);
+    }
     Decision {
         id: "package/generator".into(),
         kind: KIND_GENERATOR.into(),
-        question: format!(
-            "Which generator makes the package {} of {}?",
-            state.code, state.part
-        ),
+        question: if near {
+            format!(
+                "No preset fits the package {} of {}. Work it out from its drawing, or take a preset that misses one value?",
+                state.code, state.part
+            )
+        } else {
+            format!(
+                "Which generator makes the package {} of {}?",
+                state.code, state.part
+            )
+        },
         candidates,
         answer,
         status,
@@ -1121,6 +1194,9 @@ fn request_for(state: &State, entry: &Open) -> Request {
                     "/presets/*/fits",
                     "/presets/*/generator",
                     "/presets/*/preset",
+                    "/near/*/generator",
+                    "/near/*/preset",
+                    "/near/*/misses",
                 ],
             )
         }
@@ -1156,7 +1232,7 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ("note", state.note.clone()),
                 ("params", state.param_list.clone()),
                 ("part", state.part.clone()),
-                ("preset", state.preset.clone()),
+                ("preset", preset_words(state)),
             ]),
             context: vec![if state.values_text.is_empty() {
                 state.text.clone()
@@ -1265,6 +1341,37 @@ fn request_for(state: &State, entry: &Open) -> Request {
                 ],
             )
         }
+        "drawn" => {
+            // One length read off the drawing against the drawing's page.
+            #[derive(Serialize)]
+            #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+            struct OnPage<'a> {
+                document: &'a str,
+                page: u32,
+                unit: &'a str,
+                value: String,
+            }
+            let nm = state
+                .drawn_check
+                .get(entry.sheet as usize)
+                .map_or(0, |(_, nm)| *nm);
+            call(
+                "library.value_on_page",
+                json(&OnPage {
+                    document: &state.pages.document,
+                    page: state.pages.drawing,
+                    unit: "mm",
+                    value: values::mm(nm),
+                }),
+                &[
+                    "/found",
+                    "/page_text",
+                    "/words",
+                    "/matches/*/words",
+                    "/elsewhere",
+                ],
+            )
+        }
         what if what.starts_with("mode-") => {
             modes::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
@@ -1285,6 +1392,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
         what if what.starts_with("pin") || what.starts_with("drafts-") => {
             pins::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
         }
+        "forms" => Request::Data {
+            id: entry.id,
+            file: forms::FILE.into(),
+            want: vec![format!("/forms/{}", state.form)],
+        },
         "values-edit" => values::item(state, entry.id),
         what if what.starts_with("pub-") => {
             publish::request(state, what, entry.id).unwrap_or(Request::Close { id: entry.id })
@@ -1292,7 +1404,11 @@ fn request_for(state: &State, entry: &Open) -> Request {
         "values-ask" => Request::Decide {
             id: entry.id,
             decision: values_decision(state, None, Status::Person),
-            recommended: PRESET_VALUES.into(),
+            recommended: if state.preset.is_empty() {
+                EDIT_VALUES.into()
+            } else {
+                PRESET_VALUES.into()
+            },
         },
         "differ" => Request::Item {
             id: entry.id,
@@ -1304,11 +1420,17 @@ fn request_for(state: &State, entry: &Open) -> Request {
         _ => Request::Decide {
             id: entry.id,
             decision: generator_decision(state, None, Status::Person),
-            recommended: state
-                .choices
-                .first()
-                .map(Choice::value)
-                .unwrap_or_else(|| FROM_SCRATCH.into()),
+            // The drawing when only near fits are offered; else the first
+            // preset that fits.
+            recommended: if state.near.is_empty() {
+                state
+                    .choices
+                    .first()
+                    .map(Choice::value)
+                    .unwrap_or_else(|| FROM_DRAWING.into())
+            } else {
+                FROM_DRAWING.into()
+            },
         },
     }
 }
@@ -1534,13 +1656,23 @@ pub fn next(state: &mut State, after: Option<Stage>) -> Vec<Request> {
     done(state)
 }
 
+/// The path the package took, as the result names it: made by a preset's
+/// generator, or by a family from its drawing with no preset.
+pub fn package_path(state: &State) -> &'static str {
+    if state.family.is_some() {
+        PATH_FROM_DRAWING
+    } else {
+        "generator"
+    }
+}
+
 /// End the run with its result, each stage's outcome in it. Partial
 /// until publishing exists, which decides whether the part is made; the
 /// summary sentence is written in one place, as the run ends ([`step`]).
 pub fn done(state: &mut State) -> Vec<Request> {
     let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
+    let result = result(state, package_path(state), &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
 }
 
@@ -1675,7 +1807,7 @@ fn result(state: &State, path: &str, generator: &str, preset: &str) -> String {
 }
 
 /// The generator is decided (`choice` is a candidate's value, a
-/// `generator/preset` or [`FROM_SCRATCH`]): record it, and go on to the
+/// `generator/preset` or [`FROM_DRAWING`]): record it, and go on to the
 /// generator's values, or end where the package must be worked out from
 /// the drawing.
 fn decided(
@@ -1687,7 +1819,7 @@ fn decided(
 ) -> Vec<Request> {
     // A preset found by the part number alone stays unverified until the
     // drawing's values are held to it ([`held_to_drawing`]).
-    let status = if state.code_none && by.starts_with("check:") && choice != FROM_SCRATCH {
+    let status = if state.code_none && by.starts_with("check:") && choice != FROM_DRAWING {
         Status::Unverified
     } else {
         Status::Settled
@@ -1713,17 +1845,196 @@ fn decided(
             state.preset = taken.preset;
             requests.extend(ask(state, "describe", Phase::Describing));
         }
-        // Working a package out from the drawing is a later step of the
-        // flow: what is decided so far is kept.
+        // The package goes to its drawing: the family that makes its form,
+        // with no preset. A form not read, or one no family makes, ends
+        // the run saying the package was not made.
+        None if !state.form.is_empty() => {
+            requests.extend(ask(state, "forms", Phase::Describing));
+        }
         None => {
-            let summary = format!(
-                "{}: no generator makes the package {}; it is worked out from the drawing.",
-                state.part, state.code
-            );
-            let result = result(state, "from-scratch", FROM_SCRATCH, "");
-            requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
+            requests.extend(unmade_from_drawing(
+                state,
+                "the drawing's form was not read".into(),
+            ));
         }
     }
+    requests
+}
+
+/// What the land pattern states, in nanometres, by the operand names of
+/// `data/maps/forms.json` (`pitch`, `row_span`, `pad_width`, `pad_length`,
+/// `ep_width`, `ep_length`), from the `stated` view of the values answer.
+/// The model gives millimetres as printed.
+fn stated_numbers(view: &str) -> Result<BTreeMap<String, i64>, String> {
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Value {
+        #[serde(default)]
+        value: Option<lengths::Shown>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Size {
+        #[serde(default)]
+        width: Option<lengths::Shown>,
+        #[serde(default)]
+        length: Option<lengths::Shown>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct Stated {
+        #[serde(default)]
+        pitch: Option<Value>,
+        #[serde(default)]
+        row_span: Option<Value>,
+        #[serde(default)]
+        pad: Option<Size>,
+        #[serde(default)]
+        exposed_pad: Option<Size>,
+    }
+    #[derive(Default, Deserialize)]
+    #[serde(crate = "sparksmith_generator_sdk::step::serde")]
+    struct View {
+        #[serde(rename = "/stated", default)]
+        stated: Option<Stated>,
+    }
+    let stated = crate::decoded::<View>(view, "the engine's reply")?
+        .stated
+        .unwrap_or_default();
+    let mut out = BTreeMap::new();
+    let mut put = |name: &str, shown: Option<&lengths::Shown>| {
+        if let Some(nm) = shown.and_then(|s| lengths::length_nm(&s.0)) {
+            out.insert(name.to_string(), nm);
+        }
+    };
+    put(
+        "pitch",
+        stated.pitch.as_ref().and_then(|v| v.value.as_ref()),
+    );
+    put(
+        "row_span",
+        stated.row_span.as_ref().and_then(|v| v.value.as_ref()),
+    );
+    put(
+        "pad_width",
+        stated.pad.as_ref().and_then(|s| s.width.as_ref()),
+    );
+    put(
+        "pad_length",
+        stated.pad.as_ref().and_then(|s| s.length.as_ref()),
+    );
+    put(
+        "ep_width",
+        stated.exposed_pad.as_ref().and_then(|s| s.width.as_ref()),
+    );
+    put(
+        "ep_length",
+        stated.exposed_pad.as_ref().and_then(|s| s.length.as_ref()),
+    );
+    Ok(out)
+}
+
+/// A package no preset makes: the land pattern the datasheet prints as
+/// the family's own land parameters (`data/maps/forms.json`), added to the
+/// values read; where it prints none, or not every value a land parameter
+/// needs, the lands are the generator's estimate, and why is kept for the
+/// values' decision.
+fn from_land_pattern(state: &mut State, stated: &BTreeMap<String, i64>) {
+    let Some(family) = state.family.clone() else {
+        return;
+    };
+    match forms::lands(&family, stated, &state.read_params) {
+        Ok(lands) if !lands.is_empty() => {
+            state.read_params.extend(lands);
+            if !state.asked_params.is_empty() {
+                state.asked_params = codec::hex(&codec::sha256(
+                    json(&lengths::Bare(&state.read_params)).as_bytes(),
+                ));
+            }
+            state.lands_basis = "printed".into();
+            state.lands_why.clear();
+        }
+        Ok(_) => {
+            state.lands_basis = "estimate".into();
+            state.lands_why = format!(
+                "the generator {} takes no land pattern as parameters",
+                family.generator
+            );
+        }
+        Err(_) if stated.is_empty() => {
+            state.lands_basis = "estimate".into();
+            state.lands_why = "the datasheet prints no land pattern that was read".into();
+        }
+        Err(absent) => {
+            state.lands_basis = "estimate".into();
+            state.lands_why = pins::cut(format!(
+                "the land pattern read does not give {}",
+                absent.join(", ")
+            ));
+        }
+    }
+}
+
+/// Where the lands of a package no preset makes come from, in words.
+fn lands_words(state: &State) -> String {
+    if state.lands_basis == "printed" {
+        "its lands are the land pattern the datasheet prints".into()
+    } else {
+        let why = if state.lands_why.is_empty() {
+            "the datasheet prints no land pattern that was read"
+        } else {
+            state.lands_why.as_str()
+        };
+        format!(
+            "{why}, so its lands are the generator's estimate (the project's land rules of thumb, not a source), unverified"
+        )
+    }
+}
+
+/// The preset as the values request names it; with none, what that asks
+/// of the model: every value from the drawing, the family's required ones
+/// above all.
+fn preset_words(state: &State) -> String {
+    match &state.family {
+        Some(family) if state.preset.is_empty() => format!(
+            "none: no preset makes this package, so no preset's value holds; give every value the drawing states, and these above all: {}",
+            family.required.join(", ")
+        ),
+        _ => state.preset.clone(),
+    }
+}
+
+/// The family decision of a package no preset makes (`package/family`).
+fn family_decision(state: &State, answer: Option<Answer>, status: Status) -> Decision {
+    Decision {
+        id: "package/family".into(),
+        kind: KIND_GENERATOR.into(),
+        question: format!(
+            "No preset makes the package {} of {}: which generator family makes its form?",
+            state.code, state.part
+        ),
+        candidates: Vec::new(),
+        answer,
+        status,
+    }
+}
+
+/// No family makes the package from its drawing: the question stays open
+/// in the ledger, and the run ends saying the package was not made, and
+/// why.
+fn unmade_from_drawing(state: &mut State, why: String) -> Vec<Request> {
+    let summary = cut_to(
+        &format!(
+            "{}: no preset makes the package {}, and it was not made from its drawing: {why}.",
+            state.part, state.code
+        ),
+        limits::NAME_BYTES,
+    );
+    let mut requests = vec![Request::Record {
+        decisions: vec![family_decision(state, None, Status::Open)],
+    }];
+    let result = result(state, PATH_FROM_DRAWING, FROM_DRAWING, "");
+    requests.extend(end(state, Phase::Done, Outcome::Partial, summary, result));
     requests
 }
 
@@ -1891,7 +2202,10 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
         _ => (false, state.unchecked.join("; ")),
     };
     let lands_ok = ok;
-    let ok = lands_ok && printed;
+    // With no preset, lands that are the generator's estimate stay
+    // unverified, whatever else the page bears out.
+    let estimate = state.family.is_some() && state.lands_basis != "printed";
+    let ok = lands_ok && printed && !estimate;
     let settled = decision(
         "package/values",
         KIND_VALUES,
@@ -1926,11 +2240,23 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
                     state.generator
                 )
             },
-            vec![
-                verified("generator-accepts", true, ""),
-                verified("stated-on-page", printed, &on_page),
-                verified("lands-match-drawing", lands_ok, note),
-            ],
+            {
+                let mut checks = vec![
+                    verified("generator-accepts", true, ""),
+                    verified("stated-on-page", printed, &on_page),
+                    verified("lands-match-drawing", lands_ok, note),
+                ];
+                // No preset: whether the lands are the printed land pattern
+                // or the generator's estimate, said plainly.
+                if state.family.is_some() {
+                    checks.push(verified(
+                        "lands-from-land-pattern",
+                        state.lands_basis == "printed",
+                        &lands_words(state),
+                    ));
+                }
+                checks
+            },
             if ok {
                 Confidence::High
             } else {
@@ -1943,7 +2269,15 @@ fn made(state: &mut State, lands: &str, ok: bool, note: &str) -> Vec<Request> {
             Status::Unverified
         },
     );
-    let summary = if ok {
+    let summary = if state.family.is_some() && state.lands_basis != "printed" {
+        format!(
+            "{}: the package {} was made by the generator {} with no preset, from the drawing's values; {}.",
+            state.part,
+            state.code,
+            state.generator,
+            lands_words(state)
+        )
+    } else if ok {
         format!(
             "{}: the package {} was made by the generator {}, and its lands are what the drawing states.",
             state.part, state.code, state.generator
@@ -2082,31 +2416,42 @@ fn values_decision(state: &State, answer: Option<Answer>, status: Status) -> Dec
     Decision {
         id: "package/values".into(),
         kind: KIND_VALUES.into(),
-        question: pins::cut(format!(
-            "{} Make the package with the preset {}'s own values, give the values yourself, or leave it unmade?",
-            values_trouble(state),
-            state.preset
-        )),
-        candidates: vec![
-            Candidate {
+        // With no preset there are no preset's values to fall back on.
+        question: pins::cut(if state.preset.is_empty() {
+            format!(
+                "{} No preset makes this package: give the values yourself, or leave it unmade?",
+                values_trouble(state)
+            )
+        } else {
+            format!(
+                "{} Make the package with the preset {}'s own values, give the values yourself, or leave it unmade?",
+                values_trouble(state),
+                state.preset
+            )
+        }),
+        candidates: [
+            (!state.preset.is_empty()).then(|| Candidate {
                 value: PRESET_VALUES.into(),
                 title: pins::cut(format!(
                     "Make it with the preset {}'s values; the lands are then held to the drawing",
                     state.preset
                 )),
                 evidence: vec![refusal.clone(), drawing.clone()],
-            },
-            Candidate {
+            }),
+            Some(Candidate {
                 value: EDIT_VALUES.into(),
                 title: "Give the values myself, in a table beside the drawing".into(),
                 evidence: vec![refusal.clone(), drawing.clone()],
-            },
-            Candidate {
+            }),
+            Some(Candidate {
                 value: UNMADE.into(),
                 title: "Leave the package unmade".into(),
                 evidence: vec![refusal, drawing],
-            },
-        ],
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
         answer,
         status,
     }
@@ -2251,6 +2596,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 terminals: 0,
                 pitch: String::new(),
                 choices: Vec::new(),
+                near: Vec::new(),
+                form: String::new(),
+                family: None,
+                lands_basis: String::new(),
+                lands_why: String::new(),
                 code_none: false,
                 preset_lengths: BTreeMap::new(),
                 choice_page: 0,
@@ -2272,6 +2622,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 not_printed: Vec::new(),
                 unchecked: Vec::new(),
                 printed: BTreeMap::new(),
+                drawn_check: Vec::new(),
                 preset_only: false,
                 values_by_generator: false,
                 person_params: BTreeMap::new(),
@@ -2999,7 +3350,25 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             state.values_by_generator = false;
                             values_refused(&mut state, why)
                         }
-                        Ok(params) => {
+                        Ok(mut params) => {
+                            // No preset: the form decides its own choices, and
+                            // a value the family needs that the model left out
+                            // goes back, never to a generator default.
+                            if let Some(family) = &state.family {
+                                for (key, value) in &family.set {
+                                    params.insert(key.clone(), lengths::Param::Text(value.clone()));
+                                }
+                                let missing = forms::missing(family, &params);
+                                if !missing.is_empty() {
+                                    state.values_by_generator = false;
+                                    let why = format!(
+                                        "No preset makes this package, so these values must come from the drawing, and the answer leaves them out: {}. Give each as the drawing prints it.",
+                                        missing.join(", ")
+                                    );
+                                    let requests = values_refused(&mut state, why);
+                                    return Ok((state, requests));
+                                }
+                            }
                             // The generator makes a part once per set of
                             // parameters: when only what the land pattern
                             // states has changed, the made lands are
@@ -3096,11 +3465,39 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         );
                         return Ok((state, requests));
                     }
+                    // No preset: hold each length read off the drawing to the
+                    // drawing's page, and turn a printed land pattern into the
+                    // family's own land parameters (otherwise the generator's
+                    // estimate).
+                    state.drawn_check.clear();
+                    if state.family.is_some() {
+                        state.drawn_check = state
+                            .read_params
+                            .iter()
+                            .filter_map(|(k, v)| match v {
+                                lengths::Param::Whole(nm)
+                                    if state.lengths.iter().any(|l| l == k) =>
+                                {
+                                    Some((k.clone(), *nm))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let numbers = match refusal {
+                            None => stated_numbers(&view)?,
+                            Some(_) => BTreeMap::new(),
+                        };
+                        from_land_pattern(&mut state, &numbers);
+                    }
                     for (at, given) in given.iter().enumerate() {
                         if *given {
                             let entry = open(&mut state, "printed", u32::try_from(at).unwrap_or(0));
                             requests.push(request_for(&state, &entry));
                         }
+                    }
+                    for at in 0..state.drawn_check.len() {
+                        let entry = open(&mut state, "drawn", u32::try_from(at).unwrap_or(0));
+                        requests.push(request_for(&state, &entry));
                     }
                     if requests.is_empty() {
                         state.on_page = "none".into();
@@ -3109,7 +3506,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         requests
                     }
                 }
-                ("printed", refusal) => {
+                ("printed" | "drawn", refusal) => {
                     #[derive(Default, Deserialize)]
                     #[serde(crate = "sparksmith_generator_sdk::step::serde")]
                     struct OnPage {
@@ -3124,10 +3521,20 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         #[serde(rename = "/elsewhere", default)]
                         elsewhere: Vec<u32>,
                     }
-                    let (what, _, name) = STATED
-                        .get(entry.sheet as usize)
-                        .copied()
-                        .unwrap_or_default();
+                    let is_drawn = entry.what == "drawn";
+                    let (what, name) = if is_drawn {
+                        let key = state
+                            .drawn_check
+                            .get(entry.sheet as usize)
+                            .map_or("", |(k, _)| k.as_str());
+                        (key, key)
+                    } else {
+                        let (what, _, name) = STATED
+                            .get(entry.sheet as usize)
+                            .copied()
+                            .unwrap_or_default();
+                        (what, name)
+                    };
                     match refusal {
                         // The engine could not take the value as a number.
                         Some(refusal) => {
@@ -3135,9 +3542,14 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         }
                         None => {
                             let on: OnPage = crate::decoded(&view, "the engine's reply")?;
-                            // The drawing's page counts too where the land
+                            // The other package page counts too where the land
                             // pattern has a page of its own.
-                            let other = on.elsewhere.contains(&state.pages.drawing);
+                            let other = if is_drawn {
+                                state.pages.land_pattern > 0
+                                    && on.elsewhere.contains(&state.pages.land_pattern)
+                            } else {
+                                on.elsewhere.contains(&state.pages.drawing)
+                            };
                             // A drawing prints its numbers bare, under a note
                             // that its dimensions are in millimetres: the
                             // number printed on the page, without its unit
@@ -3162,7 +3574,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             }
                         }
                     }
-                    if state.open.iter().any(|o| o.what == "printed") {
+                    if state
+                        .open
+                        .iter()
+                        .any(|o| o.what == "printed" || o.what == "drawn")
+                    {
                         Vec::new()
                     } else if !state.not_printed.is_empty() {
                         state.on_page = "missing".into();
@@ -3171,10 +3587,16 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             // The model read a value the page does not
                             // print: it reads again, with the page's say.
                             state.attempt += 1;
-                            state.note = format!(
-                                "What you gave as stated by the land pattern is not printed on page {} ({told}). Read the values off the land pattern again, as printed.",
-                                stated_page(&state.pages)
-                            );
+                            let page = stated_page(&state.pages);
+                            state.note = if state.family.is_some() {
+                                format!(
+                                    "What you read off the drawing or land pattern is not printed on page {page} ({told}). Read the values again, as printed.",
+                                )
+                            } else {
+                                format!(
+                                    "What you gave as stated by the land pattern is not printed on page {page} ({told}). Read the values off the land pattern again, as printed.",
+                                )
+                            };
                             ask(&mut state, "values", Phase::Values)
                         } else {
                             make_or_compare(&mut state)
@@ -3315,6 +3737,12 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         generators: Vec<String>,
                         #[serde(rename = "/presets/*/preset", default)]
                         presets: Vec<String>,
+                        #[serde(rename = "/near/*/generator", default)]
+                        near_generators: Vec<String>,
+                        #[serde(rename = "/near/*/preset", default)]
+                        near_presets: Vec<String>,
+                        #[serde(rename = "/near/*/misses", default)]
+                        near_misses: Vec<Vec<String>>,
                     }
                     let matched: Matched = crate::decoded(&view, "the engine's reply")?;
                     // A list that was cut, or columns that do not pair up,
@@ -3322,8 +3750,26 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     let whole = !cut
                         && matched.fits.len() == matched.generators.len()
                         && matched.fits.len() == matched.presets.len();
+                    // The near fits, when no preset fits: each column the same length.
+                    let near_whole = matched.near_generators.len() == matched.near_presets.len()
+                        && matched.near_generators.len() == matched.near_misses.len();
+                    let near: Vec<(Choice, String)> =
+                        if whole && near_whole && !matched.fits.contains(&true) {
+                            matched
+                                .near_generators
+                                .into_iter()
+                                .zip(matched.near_presets)
+                                .zip(matched.near_misses)
+                                .map(|((generator, preset), misses)| {
+                                    (Choice { generator, preset }, misses.join(", "))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                     // Every fitting preset, in the engine's order: the card
                     // pages through them all, none dropped.
+                    state.near.clear();
                     state.choice_page = 0;
                     state.choices = if whole {
                         matched
@@ -3339,11 +3785,19 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                     match (whole, state.choices.len()) {
                         (false, _) => decided(
                             &mut state,
-                            FROM_SCRATCH,
+                            FROM_DRAWING,
                             "check:library.match_generators",
                             "The presets could not be read whole, so none is taken.".into(),
                             Confidence::Low,
                         ),
+                        // Presets the code names that miss one value:
+                        // offered beside the drawing, which is recommended.
+                        (true, 0) if !near.is_empty() => {
+                            let (choices, misses) = near.into_iter().unzip();
+                            state.choices = choices;
+                            state.near = misses;
+                            ask(&mut state, "choose", Phase::Choosing)
+                        }
                         (true, 0) => {
                             let why = if state.code_none {
                                 format!(
@@ -3355,7 +3809,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                             };
                             decided(
                                 &mut state,
-                                FROM_SCRATCH,
+                                FROM_DRAWING,
                                 "check:library.match_generators",
                                 why,
                                 Confidence::Medium,
@@ -3389,9 +3843,56 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         _ => ask(&mut state, "choose", Phase::Choosing),
                     }
                 }
+                // The family that makes the form, from the bundle's forms.
+                ("forms", refusal) => {
+                    let family = match refusal {
+                        None if !cut => crate::decoded::<BTreeMap<String, Option<forms::Family>>>(
+                            &view,
+                            "the bundle's forms",
+                        )?
+                        .into_values()
+                        .next()
+                        .flatten(),
+                        _ => None,
+                    };
+                    match family {
+                        Some(family) if !family.generator.is_empty() => {
+                            let why = pins::cut(format!(
+                                "No preset makes the package {}; the drawing shows the form {}, which the generator {} makes with no preset (data/maps/forms.json).",
+                                state.code, state.form, family.generator
+                            ));
+                            let settled = family_decision(
+                                &state,
+                                Some(answer(
+                                    &family.generator,
+                                    "rule:forms",
+                                    why,
+                                    Vec::new(),
+                                    Confidence::Medium,
+                                )),
+                                Status::Settled,
+                            );
+                            state.generator = family.generator.clone();
+                            state.preset.clear();
+                            state.family = Some(family);
+                            let mut requests = vec![Request::Record {
+                                decisions: vec![settled],
+                            }];
+                            requests.extend(ask(&mut state, "describe", Phase::Describing));
+                            requests
+                        }
+                        _ => {
+                            let why = format!(
+                                "no generator family of the bundle makes the form {}",
+                                state.form
+                            );
+                            unmade_from_drawing(&mut state, why)
+                        }
+                    }
+                }
                 ("describe", None) => {
                     state.described = handle;
-                    let (list, lengths, own) = described(&view)?;
+                    let (list, lengths, own) = described(&view, !state.preset.is_empty())?;
                     state.param_list = list;
                     state.lengths = lengths;
                     state.preset_lengths = own;
@@ -3778,10 +4279,23 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         terminals: Option<u32>,
                         #[serde(default)]
                         pitch: String,
+                        #[serde(default)]
+                        form: String,
                     }
                     let package = answers
                         .first()
                         .and_then(|text| codec::read::<Package>(text.as_bytes(), limit).ok());
+                    if let Some(package) = &package {
+                        // A form longer than any key names none.
+                        let form = package.form.trim();
+                        // A key is lower-case words joined by hyphens; any
+                        // other text names no form.
+                        let key = form.len() <= forms::MAX_FORM
+                            && form
+                                .chars()
+                                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+                        state.form = if key { form.to_string() } else { String::new() };
+                    }
                     let limit = state.attempts_code;
                     match package {
                         // A 0 is no count: a guess in place of "not stated".
@@ -4017,7 +4531,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 }
                 let chosen: Chosen = crate::decoded(&values, "the person's answer")?;
                 let requests = match chosen.value.as_str() {
-                    PRESET_VALUES => {
+                    PRESET_VALUES if !state.preset.is_empty() => {
                         state.preset_only = true;
                         ask(&mut state, "make", Phase::Making)
                     }
@@ -4088,7 +4602,7 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                 .map(|chosen| chosen.value)
                 .unwrap_or_default();
             let offered =
-                choice == FROM_SCRATCH || state.choices.iter().any(|c| c.value() == choice);
+                choice == FROM_DRAWING || state.choices.iter().any(|c| c.value() == choice);
             let requests = if choice == MORE_CHOICES {
                 // The next page of fitting presets.
                 state.choice_page = state.choice_page.saturating_add(1);

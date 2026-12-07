@@ -764,7 +764,7 @@ fn finished(state: &mut State, folder: &str) -> Vec<Request> {
     // The summary is written as the run ends, with the open count.
     let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
+    let result = result(state, crate::package_path(state), &generator, &preset);
     end(state, Phase::Done, Outcome::Made, summary, result)
 }
 
@@ -1102,7 +1102,7 @@ fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
     );
     let summary = String::new();
     let (generator, preset) = (state.generator.clone(), state.preset.clone());
-    let result = result(state, "generator", &generator, &preset);
+    let result = result(state, crate::package_path(state), &generator, &preset);
     end(state, Phase::Done, Outcome::Partial, summary, result)
 }
 

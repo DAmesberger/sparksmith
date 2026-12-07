@@ -206,6 +206,14 @@ pub(crate) struct Assessed {
     pub(crate) preset: String,
     pub(crate) fits: bool,
     pub(crate) why: String,
+    /// The criteria asked that it fails, each once, in the order checked:
+    /// `terminals`, `pitch`, `lands`, `package`, `part_number`.
+    pub(crate) misses: Vec<&'static str>,
+    /// No preset fits, and this one misses a single criterion other than
+    /// the terminal count while the code or the part number names it: a
+    /// near fit, which a caller may offer beside working the package out
+    /// from its drawing.
+    pub(crate) near: bool,
 }
 
 /// Letters and digits only, upper case: how names compare.
@@ -848,6 +856,7 @@ impl Presets {
             super::check_cancelled()?;
             let mut fits = true;
             let mut why = Vec::new();
+            let mut misses: Vec<&'static str> = Vec::new();
             if let Some(terminals) = ask.terminals {
                 let n = candidate.lands.len();
                 if n != terminals && by_mpn(candidate) > 0 {
@@ -859,6 +868,7 @@ impl Presets {
                     ));
                 } else if n != terminals {
                     fits = false;
+                    misses.push("terminals");
                     why.push(format!("{n} lands, not {terminals}"));
                 }
             }
@@ -872,6 +882,7 @@ impl Presets {
                     |own: Option<f64>| own.is_some_and(|own| (own - pitch).abs() <= PITCH_MM);
                 if !(near(lead) || near(least)) {
                     fits = false;
+                    misses.push("pitch");
                     why.push(match (lead, least) {
                         (Some(lead), Some(least)) if (lead - least).abs() > PITCH_MM => format!(
                             "pitch {lead:.3} mm (lands {least:.3} mm apart), not {pitch} mm"
@@ -887,10 +898,12 @@ impl Presets {
                 match lands::fit(imported, &candidate.lands, candidate.tolerance_nm) {
                     None => {
                         fits = false;
+                        misses.push("lands");
                         why.push("its lands do not pair with these".to_owned());
                     }
                     Some(fit) if fit.error_nm > fit.tolerance_nm => {
                         fits = false;
+                        misses.push("lands");
                         why.push(format!(
                             "land centres up to {:.3} mm off, {:.3} mm allowed",
                             fit.error_nm / 1e6,
@@ -900,6 +913,7 @@ impl Presets {
                     Some(fit) => match lead_off_land(pads, candidate, &fit.placement) {
                         Some((lead, miss)) => {
                             fits = false;
+                            misses.push("lands");
                             why.push(format!("lead {lead} misses its land by {miss:.3} mm"));
                         }
                         None => why.push(format!("lands fit within {:.3} mm", fit.error_nm / 1e6)),
@@ -913,6 +927,8 @@ impl Presets {
                     preset: candidate.preset.clone(),
                     fits,
                     why: String::new(),
+                    misses,
+                    near: false,
                 },
                 why,
             ));
@@ -943,6 +959,7 @@ impl Presets {
                         format!("named {package}")
                     } else {
                         assessed.fits = false;
+                        assessed.misses.push("package");
                         format!("not named {package}")
                     };
                     why.insert(0, said);
@@ -954,6 +971,7 @@ impl Presets {
                             why.insert(0, format!("named by the part number {mpn}"));
                         } else {
                             assessed.fits = false;
+                            assessed.misses.push("part_number");
                             why.insert(0, format!("not named by the part number {mpn}"));
                         }
                     } else if length > 0 {
@@ -964,6 +982,12 @@ impl Presets {
                     why.push("nothing asked rules it out".to_owned());
                 }
                 assessed.why = why.join("; ");
+                // Near: one criterion missed, never the count, by a preset the
+                // code or the part number names; settled below, once it is
+                // known whether any preset fits.
+                assessed.near = !assessed.fits
+                    && matches!(assessed.misses.as_slice(), [one] if *one != "terminals")
+                    && ((ask.package.is_some() && named(candidate)) || by_mpn(candidate) > 0);
                 (
                     named(candidate)
                         || (ask.package.is_none() && longest > 0 && by_mpn(candidate) == longest),
@@ -975,6 +999,11 @@ impl Presets {
         // code names first, then those that fit, each group in the
         // library's order (the sort is stable).
         out.sort_by_key(|(named, assessed)| (!*named, !assessed.fits));
+        if out.iter().any(|(_, a)| a.fits) {
+            for (_, assessed) in &mut out {
+                assessed.near = false;
+            }
+        }
         let out: Vec<Assessed> = out.into_iter().map(|(_, assessed)| assessed).collect();
         // Without lands, what is asked chooses only when exactly one preset
         // fits it; several are never picked between silently.

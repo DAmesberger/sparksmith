@@ -180,7 +180,7 @@ A signal is told once per window frame at most, with the latest values. `changed
 
 Methods: `{"rule": id}`, `{"check": entry}`, `{"generate": {generator, verify}}`, `{"model": {prompt, schema, samples?, agree?, tools?}}`, `"person"`. `pass` names verifiers the manifest declares for that kind. `unverified` is `mark`, `ask` or `block`: the plugin's own policy, which the module carries out with the means the host has (the ledger's status; the engine's marks through ordinary entries). The host reads a policy only to check it against the manifest and to hand it to the module.
 
-**`results.json`** (`plugin::Results`): `harness`, `model`, `context_tokens`, `vision`, `harness_digest`, `module_sha256`, `corpus`, `measured` (`YYYY-MM-DD`), `kinds` (kind → `{right, wrong, person, unverified}`), `dev` and `held` (`{cases, right}`), `medians` (`{requests, input_tokens, output_tokens, seconds}`), and `branches`: the same medians by the path a case took, with the cases on each (part design: `generator`, `from-scratch`, `reused`).
+**`results.json`** (`plugin::Results`): `harness`, `model`, `context_tokens`, `vision`, `harness_digest`, `module_sha256`, `corpus`, `measured` (`YYYY-MM-DD`), `kinds` (kind → `{right, wrong, person, unverified}`), `dev` and `held` (`{cases, right}`), `medians` (`{requests, input_tokens, output_tokens, seconds}`), and `branches`: the same medians by the path a case took, with the cases on each (part design: `generator`, `from-drawing`, `reused`).
 
 **Which harness a run takes** (`plugin::select`, in this order). No model is refused.
 

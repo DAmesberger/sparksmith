@@ -222,6 +222,22 @@ pub(super) struct MatchReply {
     /// Why none is chosen.
     #[serde(skip_serializing_if = "Option::is_none")]
     unchosen: Option<String>,
+    /// When no preset fits: those that miss one criterion other than the
+    /// terminal count and that the code or the part number names, in the
+    /// rows' order, at most [`MAX_NEAR`]. Empty when any preset fits.
+    near: Vec<NearRow>,
+}
+
+/// The near fits a reply lists at most.
+const MAX_NEAR: usize = 32;
+
+#[derive(Serialize, JsonSchema)]
+struct NearRow {
+    generator: String,
+    preset: String,
+    /// The one criterion it misses (`pitch`, `lands`, `package`, `part_number`).
+    misses: Vec<&'static str>,
+    why: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -231,6 +247,9 @@ struct MatchRow {
     preset: String,
     fits: bool,
     why: String,
+    /// The criteria asked that it fails (`terminals`, `pitch`, `lands`,
+    /// `package`, `part_number`); empty when it fits.
+    misses: Vec<&'static str>,
 }
 
 /// `kicad.compare_copper`.
@@ -556,6 +575,17 @@ impl Session {
             .presets
             .assess(engine, &ask)
             .map_err(|why| refused("kicad.match", why))?;
+        let near = rows
+            .iter()
+            .filter(|a| a.near)
+            .take(MAX_NEAR)
+            .map(|a| NearRow {
+                generator: a.generator.clone(),
+                preset: a.preset.clone(),
+                misses: a.misses.clone(),
+                why: a.why.clone(),
+            })
+            .collect();
         let reply = MatchReply {
             presets: rows
                 .into_iter()
@@ -565,8 +595,10 @@ impl Session {
                     preset: a.preset,
                     fits: a.fits,
                     why: a.why,
+                    misses: a.misses,
                 })
                 .collect(),
+            near,
             chosen: chosen.as_ref().ok().cloned(),
             unchosen: chosen.err(),
         };

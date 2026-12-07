@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "part-design",
-  "version": "0.36",
+  "version": "0.37",
   "title": "Part design",
   "summary": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
   "intents": [
@@ -13,7 +13,7 @@
   "needs": [
     {"module": "project", "major": 11, "minor": 1},
     {"module": "library", "major": 6, "minor": 7},
-    {"module": "generators", "major": 4, "minor": 1},
+    {"module": "generators", "major": 4, "minor": 3},
     {"module": "assist", "major": 2, "minor": 5}
   ],
   "reach": {"project": "read", "library": "ask", "generators": "edit", "assist": "read"},
@@ -49,14 +49,14 @@
   },
   "module": {
     "file": "part-design.wasm",
-    "sha256": "37872c5acbb0564654839a5e1391148c3462074138ec3f01907b9bd0a65d0fd9"
+    "sha256": "21a72bdd09eda36f8e5b5ca70f9e1dc64f9fc8a6436f8a0c729a4e2f58c417aa"
   },
   "decisions": [
     {"kind": "part.known", "title": "Whether a library has the part already"},
     {"kind": "pages", "title": "The pages that hold what the part needs", "verifiers": ["page-in-document"]},
     {"kind": "package.code", "title": "The package's code", "verifiers": ["written-on-page"]},
     {"kind": "package.generator", "title": "The generator that makes the package"},
-    {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing"]},
+    {"kind": "package.values", "title": "The values the drawing states for the package", "verifiers": ["generator-accepts", "stated-on-page", "lands-match-drawing", "lands-from-land-pattern"]},
     {"kind": "package.lands", "title": "The drawing's values or the generated lands"},
     {"kind": "pin.table", "title": "The pins and their functions", "verifiers": ["pin-count", "on-page", "role-capacity", "pin-preview"]},
     {"kind": "pin.direction", "title": "Which way each function of a pin goes", "verifiers": ["type-direction", "vote", "person"]},

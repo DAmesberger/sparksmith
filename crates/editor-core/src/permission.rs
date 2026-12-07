@@ -58,7 +58,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "generators",
-        (4, 2),
+        (4, 3),
         "Generators",
         "Generator modules and the parts they make.",
     ),

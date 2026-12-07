@@ -1096,3 +1096,67 @@ fn a_count_never_rules_out_the_preset_the_part_number_names() -> Fallible {
     assert!(rows.iter().any(|r| r["fits"] == true), "{unnamed}");
     Ok(())
 }
+
+/// Each row names the criteria it missed, and the presets that miss exactly
+/// one of them, never the terminal count, are listed apart as near fits:
+/// SOT-23-6 with six terminals on a 0.5 mm pitch fits no preset, and the
+/// 0.95 mm SOT-23-6 preset is near, missing the pitch alone. A row that
+/// fits misses nothing.
+#[test]
+fn a_preset_that_misses_one_criterion_is_a_near_fit() -> Fallible {
+    let mut session = Session::fixture(Engine::default());
+    let matched = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23-6".into()),
+        terminals: Some(6),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.5mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let rows = matched["presets"].as_array().ok_or("presets")?;
+    assert!(rows.iter().all(|r| r["fits"] == false), "{matched}");
+    let row = rows
+        .iter()
+        .find(|r| r["preset"] == "tabbed-sot-23-6")
+        .ok_or("the SOT-23-6 row")?;
+    assert_eq!(row["misses"], serde_json::json!(["pitch"]), "{row}");
+    let near = matched["near"].as_array().ok_or("near")?;
+    let found = near
+        .iter()
+        .find(|n| n["preset"] == "tabbed-sot-23-6")
+        .ok_or("the SOT-23-6 preset is near")?;
+    assert_eq!(found["generator"], "tabbed", "{found}");
+    assert_eq!(found["misses"], serde_json::json!(["pitch"]), "{found}");
+    assert!(
+        found["why"].as_str().is_some_and(|w| w.contains("pitch")),
+        "{found}"
+    );
+    // A preset the code does not name is no near fit, though it misses
+    // the pitch alone (a 6-terminal DFN on 0.65 mm).
+    assert!(
+        !near.iter().any(|n| n["preset"] == "no-lead-dfn-6-2x2-0.65"),
+        "{matched}"
+    );
+    // A near fit never misses the count, and misses one criterion only.
+    assert!(
+        near.iter().all(|n| n["misses"]
+            .as_array()
+            .is_some_and(|m| m.len() == 1 && m[0] != "terminals")),
+        "{matched}"
+    );
+    // A row that fits misses nothing, and nothing is near when one fits.
+    let fitting = session.execute(Request::MatchGenerators(MatchParams {
+        package: Some("SOT-23-6".into()),
+        terminals: Some(6),
+        pitch: Some(serde_json::from_value(serde_json::json!("0.95mm"))?),
+        ..MatchParams::default()
+    }))?;
+    let rows = fitting["presets"].as_array().ok_or("presets")?;
+    assert!(
+        rows.iter()
+            .filter(|r| r["fits"] == true)
+            .all(|r| r["misses"] == serde_json::json!([])),
+        "{fitting}"
+    );
+    assert!(rows.iter().any(|r| r["fits"] == true), "{fitting}");
+    assert_eq!(fitting["near"], serde_json::json!([]), "{fitting}");
+    Ok(())
+}
