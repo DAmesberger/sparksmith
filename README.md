@@ -117,4 +117,6 @@ Open the PCB workspace, press **D** to switch between layout and 3D, and **Ctrl+
 
 Licensed under the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option, like Solidcraft. Third-party notices are in [NOTICE](NOTICE) and [ATTRIBUTION.md](ATTRIBUTION.md).
 
+The shipped part library in [`library/`](library) is dedicated to the public domain under CC0-1.0, apart from the compiled generator plugins and the assistant and help texts; see [library/LICENSE.md](library/LICENSE.md). The name and logo are covered by [TRADEMARKS.md](TRADEMARKS.md).
+
 This is an independent clean-room implementation. It uses public specifications and permissively licensed dependencies, and contains no code or library data from GPL-family or commercial EDA tools. Manufacturer CAD data is used only like a datasheet, with its source and licence recorded.
