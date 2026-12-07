@@ -3511,6 +3511,11 @@ fn steps(state: Option<State>, event: Event) -> Result<(State, Vec<Request>), St
                         )
                     } else if compared.ok {
                         made(&mut state, "match", true, "")
+                    } else if state.preset_only || !state.person_params.is_empty() {
+                        // The person chose these values on the values card
+                        // (the preset's own, or their own): the choice stands,
+                        // with the mismatch recorded.
+                        made(&mut state, "mismatch", false, &told)
                     } else if state.ask_lands {
                         // The person sees what differs beside the land
                         // pattern's page, and says which stands.
