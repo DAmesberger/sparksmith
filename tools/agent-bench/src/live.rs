@@ -96,6 +96,45 @@ impl Operator {
         })
     }
 }
+/// A live arm on an OpenAI-compatible endpoint, for comparing other
+/// providers' models on the same tasks. It has no rate card: the trace's
+/// provider usage is what the operator prices. The limits are the app's
+/// shipped run limits (40 requests, 200 000 output tokens, 4 000 000
+/// tokens, 45 minutes); `AGENT_BENCH_MAX_REQUESTS` raises the requests,
+/// and `AGENT_BENCH_EFFORT` sends that `reasoning_effort` word.
+pub fn openai_arm(base_url: &str, model: &str, key_var: &str, detail: SchemaDetail) -> Result<Arm> {
+    let mut profile = ModelProfile::openai_compatible(model, OPENAI_CONTEXT);
+    if let Ok(word) = std::env::var("AGENT_BENCH_EFFORT") {
+        profile.reasoning =
+            serde_json::from_value(serde_json::json!({"control": "effort", "default": word}))?;
+        profile.reasoning.check()?;
+    }
+    profile.check()?;
+    let endpoint = Endpoint::parse(base_url)?;
+    let key = KeySource::Env(key_var.into()).resolve(&endpoint)?;
+    let backend = model::connect_with_key(&profile, &endpoint, key)?;
+    let requests = match std::env::var("AGENT_BENCH_MAX_REQUESTS") {
+        Ok(text) => text.parse()?,
+        Err(_) => 40,
+    };
+    Ok(Arm {
+        runner: "live-openai".into(),
+        backend,
+        profile,
+        budget: Budget {
+            max_requests: Some(requests),
+            max_total_tokens: Some(4_000_000),
+            max_output_tokens: Some(200_000),
+            max_duration: Some(Duration::from_secs(45 * 60)),
+        },
+        detail,
+        reports_usage: true,
+    })
+}
+
+/// The context an OpenAI-compatible arm declares.
+const OPENAI_CONTEXT: u64 = 1_048_576;
+
 struct Paid {
     inner: Box<dyn ModelBackend>,
     pricing: PriceBudget,

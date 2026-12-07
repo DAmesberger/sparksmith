@@ -289,6 +289,13 @@ fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
     round_trips::<DataReport>(vectors::DATA_REPORT)?;
     round_trips::<ReportReceipt>(vectors::RECEIPT)?;
     round_trips::<AccountExport>(vectors::EXPORT)?;
+    round_trips::<crate::publish::PublisherKeys>(vectors::PUBLISHER_KEYS)?;
+    round_trips::<crate::ai::AccountAi>(vectors::ACCOUNT_AI)?;
+    round_trips::<crate::ai::SearchAiRequest>(vectors::SEARCH_AI_REQUEST)?;
+    round_trips::<crate::ai::SearchAiReply>(vectors::SEARCH_AI)?;
+    let no_credit = ErrorBody::read(vectors::NO_CREDIT);
+    assert_eq!(no_credit.error.code, crate::status::codes::AI_NO_CREDIT);
+    assert_eq!(no_credit.bytes(), vectors::NO_CREDIT);
     let upload: ProjectUpload = serde_json::from_slice(vectors::PROJECT_UPLOAD)?;
     assert!(!upload.decode()?.file.is_empty());
     let account = decode_account(vectors::ACCOUNT)?;

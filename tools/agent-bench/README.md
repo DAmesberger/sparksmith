@@ -9,6 +9,12 @@ cargo xtask agent-bench scripted two-header target/change-a full
 cargo xtask agent-bench scripted subcircuit-wiring target/wiring-a input
 ```
 
+A live run on an OpenAI-compatible endpoint takes the key from the named environment variable and the app's shipped run limits (`AGENT_BENCH_MAX_REQUESTS` raises the request limit; `AGENT_BENCH_EFFORT` sends a `reasoning_effort` level). It keeps no rate card: price the finish row's provider usage yourself.
+
+```sh
+cargo run -p sparksmith-agent-bench -- openai subcircuit-wiring target/live-a https://host/v1 MODEL KEY_VAR
+```
+
 Each run writes `trace.jsonl` and `revised.sparksmith`. The final JSON line reports the reopened project's verification result, document revision, saved file digest and measurements. A verifier failure also makes the command exit unsuccessfully. In the two-header task the model must save its changes. In the board-build task the bench materializes the documented generic starting recipe as `start.sparksmith` in the new run folder. It saves the board again after the turn for inspection.
 
 The trace records neutral model replies and verb calls in order. Request bytes count the UTF-8 tool definitions, system text and serialized messages sent to the model, the same convention used by the board-chat regression. In-process call bytes count the request and response envelopes. Model-visible reply bytes count the actual tool-result text in the chat history. A malformed call refused in the chat has zero transport bytes. A retry repeats a previously refused call with the same arguments.

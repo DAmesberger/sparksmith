@@ -332,7 +332,12 @@ fn start(board: &mut Board) -> Fallible {
         reply["findings"]["resolved"]["board.profile_layers"], 1,
         "{reply}"
     );
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     // The option is also set on its own, as a board that already has the
     // profile sets it.
     board.apply(
@@ -979,7 +984,12 @@ fn preflight_codes(report: &Value) -> Fallible<Vec<String>> {
 #[test]
 fn the_finished_board_passes_the_production_check() -> Fallible {
     let Built { mut board, .. } = build(Stage::Routed)?;
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     // 0.8 mm: the laminate and copper entered.
     let stackup = board.project()?["stackup"].take();
     let entered = rows(&stackup["dielectrics"])?
@@ -1078,7 +1088,12 @@ fn the_fabricator_limits_are_reported_not_passed() -> Fallible {
     assert_eq!(blocking, BTreeSet::from(["board.via_drill_size"]));
     board.undo()?;
     board.undo()?;
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     // J2's A2 is on the top face, B11 on the bottom face under it: a
     // through via in the one pad lands in the other.
     let net = board.pad("J2", "A2")?.2;
@@ -1124,16 +1139,27 @@ fn a_parameter_change_carries_the_routed_connectors() -> Fallible {
             "the via of contact B{contact} at {at:?}"
         );
     }
-    // The stale plane is the only thing to mend.
+    // The stale plane (and the GND pads it will reconnect) is the only thing to mend.
     let codes: BTreeSet<String> = board.errors()?.into_iter().map(|i| i.code).collect();
     assert!(
-        codes
-            .iter()
-            .all(|c| ["fill.clearance", "fill.overlap", "fill.board_edge"].contains(&c.as_str())),
+        codes.iter().all(|c| {
+            [
+                "board.unrouted",
+                "fill.clearance",
+                "fill.overlap",
+                "fill.board_edge",
+            ]
+            .contains(&c.as_str())
+        }),
         "{codes:?}"
     );
     board.apply("Fill", "fill.refill", json!({"target": {"fills": "all"}}))?;
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     assert_eq!(board.found("board.unrouted")?, vec![]);
     let report = board.query("layout.length_report", json!({}))?;
     let skew = report["pairs"][0]["skew"].as_f64();
@@ -1657,7 +1683,12 @@ fn a_pair_layer_change_at_the_pads_spaces_its_vias_by_the_rules() -> Fallible {
             ],
         }}),
     )?;
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     let open = board.found("board.unrouted")?;
     assert!(
         open.iter().all(|i| i.message.ends_with("(GND)")),

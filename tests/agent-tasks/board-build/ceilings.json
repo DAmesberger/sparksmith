@@ -75,6 +75,10 @@
     {
       "change": 40,
       "paid_by": "07ca171a: ten new catalog entries changed the help search corpus, and find's tenth hit for \"place a component on the schematic\" became project.preview_replace, a longer line card, in place of view.open. Checked at 0618bb93: all ten hits are about placing, replacing or removing components, so the new tenth is as relevant as the old; not a search regression"
+    },
+    {
+      "change": 1,
+      "paid_by": "1b145649: five new autorouter entries (layout.route_space, layout.route_connect, layout.unroute, layout.autoroute, layout.route_report) increased the catalog count returned by find by 1 digit (+1 byte)"
     }
   ]
 }

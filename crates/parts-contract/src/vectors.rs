@@ -33,12 +33,21 @@ pub const NOTICE: &[u8] = include_bytes!("../vectors/notice.json");
 pub const DATA_REPORT: &[u8] = include_bytes!("../vectors/data-report.json");
 pub const RECEIPT: &[u8] = include_bytes!("../vectors/receipt.json");
 pub const EXPORT: &[u8] = include_bytes!("../vectors/export.json");
+/// `GET /v1/publisher/keys` (1.3).
+pub const PUBLISHER_KEYS: &[u8] = include_bytes!("../vectors/publisher-keys.json");
 /// 410: the tombstone of removed content.
 pub const REMOVED: &[u8] = include_bytes!("../vectors/removed.json");
 /// 403: the private allowance is used up.
 pub const PRIVATE_ALLOWANCE: &[u8] = include_bytes!("../vectors/private-allowance.json");
 /// `GET /v1/account/shard` of an account without private versions.
 pub const ACCOUNT_SHARD: &[u8] = include_bytes!("../vectors/account-shard.json");
+/// `GET /v1/account/ai` (1.4).
+pub const ACCOUNT_AI: &[u8] = include_bytes!("../vectors/account-ai.json");
+/// `POST /v1/search/ai`: its body and its reply (1.4).
+pub const SEARCH_AI_REQUEST: &[u8] = include_bytes!("../vectors/search-ai-request.json");
+pub const SEARCH_AI: &[u8] = include_bytes!("../vectors/search-ai.json");
+/// 402: not enough AI credit (1.4).
+pub const NO_CREDIT: &[u8] = include_bytes!("../vectors/no-credit.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

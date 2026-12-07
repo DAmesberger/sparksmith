@@ -1749,7 +1749,7 @@
   {
     "id": "entry/layout.route_space",
     "title": "Inspect the routing space model",
-    "summary": "The per-layer topological routing space model: free-space triangulation regions, portals with exact clear width and per-net-class capacity, …",
+    "summary": "Per-layer topological routing space: free regions, portal capacities and candidate via sites.",
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "entry",
