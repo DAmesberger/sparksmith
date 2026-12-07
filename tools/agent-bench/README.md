@@ -9,7 +9,7 @@ cargo xtask agent-bench scripted two-header target/change-a full
 cargo xtask agent-bench scripted subcircuit-wiring target/wiring-a input
 ```
 
-A live run on an OpenAI-compatible endpoint takes the key from the named environment variable and the app's shipped run limits (`AGENT_BENCH_MAX_REQUESTS` raises the request limit). It keeps no rate card: price the finish row's provider usage yourself.
+A live run on an OpenAI-compatible endpoint takes the key from the named environment variable and the app's shipped run limits (`AGENT_BENCH_MAX_REQUESTS` raises the request limit; `AGENT_BENCH_EFFORT` sends a `reasoning_effort` level). It keeps no rate card: price the finish row's provider usage yourself.
 
 ```sh
 cargo run -p sparksmith-agent-bench -- openai subcircuit-wiring target/live-a https://host/v1 MODEL KEY_VAR

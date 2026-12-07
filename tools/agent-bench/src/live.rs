@@ -100,9 +100,15 @@ impl Operator {
 /// providers' models on the same tasks. It has no rate card: the trace's
 /// provider usage is what the operator prices. The limits are the app's
 /// shipped run limits (40 requests, 200 000 output tokens, 4 000 000
-/// tokens, 45 minutes); `AGENT_BENCH_MAX_REQUESTS` raises the requests.
+/// tokens, 45 minutes); `AGENT_BENCH_MAX_REQUESTS` raises the requests,
+/// and `AGENT_BENCH_EFFORT` sends that `reasoning_effort` word.
 pub fn openai_arm(base_url: &str, model: &str, key_var: &str, detail: SchemaDetail) -> Result<Arm> {
-    let profile = ModelProfile::openai_compatible(model, OPENAI_CONTEXT);
+    let mut profile = ModelProfile::openai_compatible(model, OPENAI_CONTEXT);
+    if let Ok(word) = std::env::var("AGENT_BENCH_EFFORT") {
+        profile.reasoning =
+            serde_json::from_value(serde_json::json!({"control": "effort", "default": word}))?;
+        profile.reasoning.check()?;
+    }
     profile.check()?;
     let endpoint = Endpoint::parse(base_url)?;
     let key = KeySource::Env(key_var.into()).resolve(&endpoint)?;
