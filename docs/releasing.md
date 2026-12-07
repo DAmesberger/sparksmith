@@ -11,7 +11,7 @@ A release is made by pushing a tag. The release workflow (`.github/workflows/rel
    ```
 3. The workflow runs:
    - `cargo xtask release-version` checks that the tag is `v` and the workspace version, that the version is semver, and that it is newer than every published release. It stops the run otherwise.
-   - `cargo xtask package --release` builds the packages on Ubuntu 22.04, Windows and macOS (`mac-build`, Developer ID signed and notarized), as [packages](packages.md) describes. `--release` makes their programs check for updates and ignore the test feed (`SPARKSMITH_UPDATE_FEED`).
+   - `cargo xtask package --release` builds the packages on Ubuntu 22.04 and Windows, plus macOS (`mac-build`, Developer ID signed and notarized) once the macOS signing secrets are configured, as [packages](packages.md) describes. `--release` makes their programs check for updates and ignore the test feed (`SPARKSMITH_UPDATE_FEED`).
    - `packaging/smoke.sh` tries each package.
    - A separate `sign` job, the only one that sees the signing key, writes `SHA256SUMS.txt` (one line per package, each listed once) and signs it when the key is set up (below). `cargo xtask update-signing` tells it whether the app expects a signature.
    - A draft release for the tag holds the packages, `SHA256SUMS.txt` and its signature.

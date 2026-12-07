@@ -90,12 +90,20 @@ Driven by hand means a test agent using the window as a designer would, not a ma
 - Lengths are in millimetres. There is no setting for units or language.
 - No ODB++, IPC-2581 or panels. A KiCad project comes in through the assistant only: there is no menu, palette or command-line import.
 - Windows, exFAT drives, network shares, OneDrive folders and other desktops or graphics cards on Linux have not been tried by hand.
-- On macOS, quitting from the Dock ends the app without asking about unsaved work; the recovery snapshot has it.
-- There is no installer: you build it from source.
 
 Open source under MIT OR Apache-2.0. The part models, the exact 3D export and the viewport come from [Solidcraft](https://github.com/tangency-labs/solidcraft), a parametric CAD application in Rust, and the interface code started from its MIT or Apache sources. Its native file format holds the saved 3D model, and its interface conventions shape this one. We are grateful to its authors.
 
-## Quick start
+## Download and install
+
+Pre-release packages are published on [GitHub Releases](https://github.com/DAmesberger/sparksmith/releases). Each archive includes the desktop app, the command line and the shipped library ([packages guide](docs/packages.md)):
+
+- **Linux (`x86_64`, `.tar.xz`)**: unpack and run `bin/sparksmith-desktop`, or `sh install.sh` for a desktop menu entry and `.sparksmith` file association (`sh install.sh --uninstall` removes it). Updates in place from the app.
+- **Windows (`x86_64`, `.zip`)**: extract the folder and run `sparksmith-desktop.exe` (SmartScreen asks on unsigned alpha builds: **More info → Run anyway**). To register `.sparksmith` files for your user, run `powershell -ExecutionPolicy Bypass -File file-type.ps1` (`-Remove` undoes it). Updates in place from the app.
+- **macOS (Apple silicon, `.dmg`)**: signed disk image coming in alpha 3; build from source below today.
+
+Nothing requires an account or an AI key. On first launch, open the included example, press **D** to switch between layout and 3D, **Ctrl+P** (**⌘P** on macOS) to find any command, and **F1** for help (start with [Make your first board](library/help/topics/guides/first-board.md)). To connect Anthropic, OpenAI or a local model server, open **Settings › AI**.
+
+## Build from source
 
 Needs Rust (the toolchain is pinned in `rust-toolchain.toml`) or Nix.
 
@@ -103,8 +111,6 @@ Needs Rust (the toolchain is pinned in `rust-toolchain.toml`) or Nix.
 nix develop    # optional: the pinned toolchain without rustup
 cargo run --locked --profile ci -p sparksmith -- examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith
 ```
-
-Open the PCB workspace, press **D** to switch between layout and 3D, and **Ctrl+P** (⌘P on macOS) to find any command. **F1** opens the help. Start with the guide [Make your first board](library/help/topics/guides/first-board.md).
 
 ## Documentation
 
