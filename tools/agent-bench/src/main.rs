@@ -456,6 +456,33 @@ fn main() -> Result<()> {
                 rest.first().map(Path::new),
             );
         }
+        [command, task, out, base_url, model, key_var, rest @ ..]
+            if command == "openai" && rest.len() <= 1 =>
+        {
+            let task = Task::load(task)?;
+            let detail = match rest {
+                [] => SchemaDetail::Input,
+                [view] => serde_json::from_value(serde_json::json!(view))?,
+                _ => return Err("expected one detail level".into()),
+            };
+            let arm = live::openai_arm(base_url, model, key_var, detail)?;
+            let goal = match task.mark.id.as_str() {
+                "board-build" => Some(format!(
+                    "{}\n\n{}",
+                    task.goal.trim_end(),
+                    fs::read_to_string(
+                        Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("../../tests/agent-tasks/board-build/unattended.txt"),
+                    )?
+                    .trim_end()
+                )),
+                _ => None,
+            };
+            let row =
+                run::run_with_prompt(&task, Path::new(out), arm, false, None, goal.as_deref())?;
+            println!("{}", serde_json::to_string(&row)?);
+            return Ok(());
+        }
         _ => (),
     }
 
@@ -465,7 +492,7 @@ fn main() -> Result<()> {
         return measure(Path::new(dir));
     }
     let [kind, name, dir, rest @ ..] = args.as_slice() else {
-        return Err("usage: cargo xtask agent-bench measure NEW_DIR | compare-drc NEW_DIR | scripted TASK NEW_DIR [line|input|full] | replay TASK NEW_DIR TRACE [line|input|full]".into());
+        return Err("usage: cargo xtask agent-bench measure NEW_DIR | compare-drc NEW_DIR | scripted TASK NEW_DIR [line|input|full] | replay TASK NEW_DIR TRACE [line|input|full] | openai TASK NEW_DIR BASE_URL MODEL KEY_VAR [line|input|full]".into());
     };
     let task = Task::load(name)?;
     let (recording, rest) = match (kind.as_str(), rest) {
