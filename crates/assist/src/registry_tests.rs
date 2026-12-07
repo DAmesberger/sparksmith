@@ -227,6 +227,22 @@ const PUBLISHER_SEED: [u8; 32] = [7; 32];
 const REGISTRY_SEED: [u8; 32] = [9; 32];
 
 impl Registry {
+    /// `GET /v1/account/shard` of an account without private versions: the
+    /// fixture library's catalog with nothing in it.
+    fn account_shard(&self) -> Vec<u8> {
+        let catalog = source_catalog(self.shard.catalog.library, &self.shard.catalog.name, &[]);
+        catalog.map_or_else(
+            |e| error_body(codes::REQUEST_INVALID, &e.to_string()),
+            |catalog| {
+                json(&Shard {
+                    format: FORMAT,
+                    catalog,
+                    entries: Vec::new(),
+                })
+            },
+        )
+    }
+
     /// The accounts contract's routes, then the catalog's.
     fn respond(&self, method: &str, path: &str, auth: Option<&str>, body: &[u8]) -> Answer {
         if let Ok(mut seen) = self.seen.lock() {
@@ -273,6 +289,7 @@ impl Registry {
                 };
                 return (200, vec![], json(&list));
             }
+            Route::AccountShard => return (200, vec![], self.account_shard()),
             Route::MyProjects(_) => {
                 let list = sparksmith_parts_contract::project::ProjectList {
                     total: 0,
@@ -707,6 +724,7 @@ fn publishing_vectors(
         ),
         ("removed.json", removed.bytes()),
         ("private-allowance.json", private.bytes()),
+        ("account-shard.json", registry.account_shard()),
     ];
     let entry = EntryRef {
         id: id.clone(),
@@ -716,6 +734,7 @@ fn publishing_vectors(
         Route::Publisher,
         Route::Submit,
         Route::MyParts(page),
+        Route::AccountShard,
         Route::PartVisibility(id.clone()),
         Route::Withdraw(id.clone()),
         Route::DeleteVersion(entry.clone()),

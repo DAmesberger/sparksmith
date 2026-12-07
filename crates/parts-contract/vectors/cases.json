@@ -60,6 +60,10 @@
       "/v1/account/parts?limit=50&offset=0"
     ],
     [
+      "GET",
+      "/v1/account/shard"
+    ],
+    [
       "POST",
       "/v1/parts/maker/ex-r0603/visibility"
     ],

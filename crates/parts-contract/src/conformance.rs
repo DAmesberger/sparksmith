@@ -10,7 +10,9 @@ use crate::account::Role;
 use crate::account::{
     DeviceCodeRequest, DevicePoll, DeviceTokenRequest, Token, bearer, decode_account, decode_code,
 };
-use crate::documents::{Index, decode_bundle, decode_index, decode_search, decode_shard};
+use crate::documents::{
+    Index, decode_bundle, decode_index, decode_search, decode_shard, parse_shard,
+};
 use crate::hash::{base64_decode, bytes_hash};
 use crate::ids::{ContentHash, LibraryId, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
@@ -137,7 +139,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("publishing without a sign-in", |r| {
         r.publishing_without_sign_in()
     }),
-    ("my parts and projects", |r| r.mine()),
+    ("my parts, private shard and projects", |r| r.mine()),
     ("admin routes without the role", |r| r.without_role()),
     ("unknown share", |r| r.unknown_share()),
     ("revoke", |r| r.revoke()),
@@ -592,6 +594,7 @@ impl Run<'_> {
             Route::Publisher,
             Route::Submit,
             Route::MyParts(Page::default()),
+            Route::AccountShard,
             Route::MyProjects(Page::default()),
             Route::ReviewQueue(Page::default()),
             Route::DataReport,
@@ -632,6 +635,10 @@ impl Run<'_> {
                 page.limit
             )
         })?;
+        // An account's private shard: a shard as a public one is, empty
+        // when it has no private versions, never 404.
+        let route = Route::AccountShard;
+        let _: crate::documents::Shard<CatalogView> = parse_shard(&self.ok(&route, Some(token))?)?;
         let route = Route::MyProjects(page);
         let projects: ProjectList = crate::decode_reply(&route, &self.ok(&route, Some(token))?)?;
         projects.check()?;

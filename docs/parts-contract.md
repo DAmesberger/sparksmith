@@ -8,7 +8,7 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 1 (this crate's, never on the wire), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 2 (this crate's, never on the wire; 2 added the account's private shard), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
 | `documents` | the index, shards, search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
 | `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data), publisher and usage, bearer headers |
@@ -41,6 +41,7 @@ The entry manifest itself is the core's (`library::registry::Manifest`); the con
 | `POST /v1/publisher` | `PublisherRequest` (name and a public key), `Publisher` | always |
 | `POST /v1/parts` | `Submission` (manifest, bundle, visibility; a bundle reply's bound and the manifest's), 202 and its `PartRow` | always |
 | `GET /v1/account/parts?limit=&offset=` | `PartList` | always |
+| `GET /v1/account/shard` | none, the account's private versions as one `Shard` (as `/v1/shards/{sha256}` gives a public one, within its 64 MiB bound; an account without private versions gets an empty one, never 404; 507 `shard.too_large` when it would exceed the bound); `Cache-Control: no-store`, kept by no cache | always |
 | `POST /v1/parts/{publisher}/{name}/visibility` | `VisibilityRequest` | always, the owner |
 | `POST /v1/parts/{publisher}/{name}/withdraw` | none | always, the owner |
 | `DELETE /v1/parts/{publisher}/{name}/{version}` | none; a private version only | always, the owner |
@@ -80,7 +81,7 @@ The client sends no conditional request and reads no caching header; the caching
 
 ## Errors
 
-Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409) and `content.removed` (410). Each message says in plain words what to do, over a quota what to delete.
+Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409), `content.removed` (410) and `shard.too_large` (507: the account's private shard would exceed its 64 MiB bound; since 1.2). Each message says in plain words what to do, over a quota what to delete.
 
 ## The entry manifest
 
@@ -102,9 +103,9 @@ A shard is named by the SHA-256 of the bytes served, an asset by the SHA-256 of 
 
 ## Example documents and the conformance test
 
-`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
+`crates/parts-contract/vectors/` holds an index, a shard, a search reply, a bundle (with one asset), each account document, a rate-limit refusal, a countersigned manifest (the reply of its manifest route) and its submission, each publishing, project and report document, the removal tombstone, a private-allowance refusal, an empty account shard and `cases.json` (the shard's, records' and assets' hashes, the manifest's digest and both keys, the request lines of every route and some that are none). The core writes them: `cargo test -p sparksmith-assist the_contract_vectors` holds them to it, and `SPARKSMITH_BLESS=1` rewrites them after a deliberate change. The contract's own tests read them without the core, as a server's would, and check the manifest's signatures from its JSON alone.
 
-`conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, the publishing routes' refusal without a sign-in, the account's parts and projects, the admin routes' refusal without a role, an unknown share page, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
+`conformance::run(transport, setup)` asks a server, through the caller's transport, what a v1 client depends on: the index and its shards, search pages and refusals, an unknown query parameter, bundles against their shard, the account and its refusals, sign-in codes and polls, the publishing routes' refusal without a sign-in, the account's parts, private shard and projects, the admin routes' refusal without a role, an unknown share page, and revocation. Each check passes, fails or is skipped for want of setup. The test registry passes every check (`the_fixture_registry_passes_the_contracts_conformance_test`).
 
 ## Taking it in a server
 

@@ -12,6 +12,7 @@
 //! | 410 | removed for legal reasons ([`codes::CONTENT_REMOVED`]) | shows the message; never retries |
 //! | 413 | larger than the plan allows | shows the message |
 //! | 429 | too many requests | says when to try again ([`retry_after`]); a poll slows down |
+//! | 507 | the account's private shard is over its bound ([`codes::SHARD_TOO_LARGE`]) | shows the message |
 //! | any other from 300 | refused | shows the message, else the status |
 //!
 //! A redirect is a refusal: the client never follows one, so a bearer never
@@ -102,6 +103,13 @@ pub mod codes {
     pub const PROJECT_DIVERGED: &str = "project.diverged";
     /// 410: removed for legal reasons; the bytes are gone for good.
     pub const CONTENT_REMOVED: &str = "content.removed";
+
+    // The account's private shard (contract 1.2).
+
+    /// 507: the account's private shard (`GET /v1/account/shard`) would
+    /// exceed [`crate::limits::MAX_SHARD_BYTES`]; the message says what to
+    /// delete or make public.
+    pub const SHARD_TOO_LARGE: &str = "shard.too_large";
 }
 
 impl ErrorBody {

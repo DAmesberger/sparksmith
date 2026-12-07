@@ -41,8 +41,9 @@
 /// The contract this crate is: the major is on the wire, the minor is not.
 pub const MAJOR: u32 = 1;
 /// Counts the additions made within [`MAJOR`]. 1: publishing, roles, plans,
-/// projects, reports and the account export.
-pub const MINOR: u32 = 1;
+/// projects, reports and the account export. 2: the account's private
+/// shard (`GET /v1/account/shard`).
+pub const MINOR: u32 = 2;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

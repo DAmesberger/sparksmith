@@ -452,6 +452,18 @@ fn routes_say_who_may_ask_and_what_may_be_kept() -> Fallible {
         (entry["id"].as_str(), entry["version"].as_str()),
         (Some("maker/ex-r0603"), Some("1.0.0"))
     );
+    // The account's private shard is a shard, kept by no cache; an account
+    // without private versions gets an empty one.
+    let mine = Route::parse("GET", "/v1/account/shard").map_err(|e| format!("{e:?}"))?;
+    assert_eq!(mine, Route::AccountShard);
+    assert_eq!(
+        (mine.auth(), mine.caching()),
+        (Auth::Required, Caching::Never)
+    );
+    assert_eq!(mine.caching().header(), "no-store");
+    let shard: crate::documents::Shard<Value> = crate::decode_reply(&mine, vectors::ACCOUNT_SHARD)?;
+    assert_eq!(shard.format, crate::version::FORMAT);
+    assert_eq!(shard.catalog["entries"].as_array().map(Vec::len), Some(0));
     let moderation = Route::parse("POST", "/v1/admin/parts/maker/ex-r0603/moderation");
     assert_eq!(moderation.map(|r| r.role()), Ok(Some(Role::Admin)));
     assert_eq!(
