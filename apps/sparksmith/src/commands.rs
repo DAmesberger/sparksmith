@@ -680,6 +680,7 @@ impl Command {
             },
             Action::Ribbon(Workspace::Pcb, RibbonEvent::Tool(id)) => match id {
                 "route" => "entry/layout.route_apply",
+                "autoroute" => "entry/layout.autoroute",
                 "via" => "entry/layout.add_via",
                 "tune" => "entry/layout.tune_length",
                 "dimension" => "entry/layout.dimension_add",
@@ -1888,6 +1889,15 @@ fn defaults() -> Vec<Command> {
             .chord(Chord::key(K::R))
             .icon("trace")
             .keywords("track trace copper wire"),
+        tool(
+            "pcb.autoroute",
+            "Autoroute board",
+            C::PcbLayout,
+            Workspace::Pcb,
+            "autoroute",
+        )
+        .icon("trace")
+        .keywords("auto route traces connect nets"),
         tool("pcb.via", "Via", C::PcbLayout, Workspace::Pcb, "via")
             .chord(Chord::key(K::V))
             .icon("circle")

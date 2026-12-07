@@ -627,6 +627,15 @@ pub enum Request {
     /// step.
     #[serde(rename = "layout.unroute")]
     Unroute(autoroute::UnrouteParams),
+    /// Autoroute all open connections (or a targeted subset) using PathFinder
+    /// negotiated topological routing and push-and-shove detailed realization
+    /// with selective rip-up and reroute, committing as one undo step.
+    #[serde(rename = "layout.autoroute")]
+    Autoroute(autoroute::AutorouteParams),
+    /// Per-net routing status, layers, lengths, vias, detour factors, and open
+    /// connections for the current board.
+    #[serde(rename = "layout.route_report")]
+    RouteReport(autoroute::RouteReportParams),
 }
 
 // A new request chooses its permission class here. `project.apply` and
@@ -735,6 +744,8 @@ declare_requests! {
     TurnEnd "project.turn_end" Read "End a turn" [since(6, 2)],
     RouteConnect "layout.route_connect" Edit "Route one net or pair by goal" [in layout, since(5, 3)],
     Unroute "layout.unroute" Edit "Remove unlocked routed copper" [in layout, since(5, 3)],
+    Autoroute "layout.autoroute" Edit "Autoroute the board" [in layout, long, since(5, 4)],
+    RouteReport "layout.route_report" Read "Inspect routing completion and stats" [in layout, link, since(5, 4)],
 }
 
 impl Request {
@@ -1297,6 +1308,16 @@ impl Request {
                 Unroute,
                 "Remove unlocked routed tracks and vias for named nets, a pair, explicit ids, or the whole board, as one undo step.",
                 "Delete unlocked routed copper matching the selection in one undo step while keeping locked tracks and vias intact; supports dry_run.",
+            ),
+            entry!(
+                Autoroute,
+                "Autoroute open connections on the board in one undo step using negotiated topological routing and push-and-shove realization.",
+                "Load the named routing profile from library/routing/, run PathFinder negotiated congestion over the per-layer space model (honoring differential pairs first and net-class layer/via rules), realize copper strictly through the push-and-shove router with selective rip-up and reroute, refill stale pours when enabled, and commit as one undo step. Supports dry_run and returns per-net stats, cuts, and findings diff.",
+            ),
+            entry!(
+                RouteReport,
+                "Report per-net routing status, layers, wirelength, vias, detour factors, and remaining open connections.",
+                "Inspect the board's current routing completion and per-net statistics without modifying the document.",
             ),
         ]
         .into_iter()
@@ -2171,6 +2192,8 @@ impl Session {
             Request::TurnEnd(params) => return self.turns.end(&params).map_err(Error::refused),
             Request::RouteConnect(params) => return self.route_connect(params),
             Request::Unroute(params) => return self.unroute(params),
+            Request::Autoroute(params) => return self.autoroute(params),
+            Request::RouteReport(_) => return self.route_report(),
         }
         Ok(self.document_reply())
     }

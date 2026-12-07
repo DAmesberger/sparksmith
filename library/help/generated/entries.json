@@ -1397,6 +1397,20 @@
     }
   },
   {
+    "id": "entry/layout.autoroute",
+    "title": "Autoroute the board",
+    "summary": "Autoroute open connections on the board in one undo step using negotiated topological routing and push-and-shove realization.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "77009f63fc4d66ea",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.delete_objects",
     "title": "Delete several board objects",
     "summary": "Delete several tracks, vias and fills as one undo step (a multi-selection's Delete, or a dangling stub's tracks).",
@@ -1715,6 +1729,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "892f04d3b3e05b4d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.route_report",
+    "title": "Inspect routing completion and stats",
+    "summary": "Report per-net routing status, layers, wirelength, vias, detour factors, and remaining open connections.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2c692f52f8c0092b",
       "examples": []
     }
   },

@@ -1,17 +1,26 @@
 //! Sparksmith Autorouter (`docs/design/autorouter.md` §§4–8):
 //! - Slice A2: goal-directed single-net & differential-pair routing
 //!   (`layout.route_connect`) and clean copper rip-up (`layout.unroute`).
-//! - Uses `route_space` (A1) for topological A* and funnel waypoints, and
-//!   realizes copper strictly through the existing push-and-shove
-//!   `router::plan` and `router::pair_plan`.
+//! - Slice A4a: PathFinder negotiated congestion global topological router
+//!   (`global.rs`) with routing profiles loaded as library data (`profile.rs`).
+//! - Slice A4b: Whole-board detailed realization + selective rip-up and reroute
+//!   (`board.rs`) and per-net status reporting (`report.rs`).
+pub mod board;
 pub mod connect;
 pub mod funnel;
+pub mod global;
+pub mod profile;
+pub mod report;
 pub mod topo;
 pub mod unroute;
 
+pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
 pub use connect::{
     ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,
 };
+pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global};
+pub use profile::RoutingProfile;
+pub use report::{NetRouteRow, NetRouteStatus, RouteReport, route_report};
 pub use topo::{CutObstacle, CutReport};
 pub use unroute::{UnrouteReport, UnrouteRequest};
 
@@ -248,6 +257,99 @@ mod tests {
             assert!(
                 !report.cuts.is_empty(),
                 "expected structured cut diagnostics when blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn autoroute_routes_demo_board_from_scratch_deterministically() {
+        let Ok(engine) = Engine::demo() else {
+            return;
+        };
+        let mut bare = engine.project().clone();
+        bare.tracks.clear();
+        bare.vias.clear();
+
+        let profile = RoutingProfile::default();
+        let brief = AutorouteBrief::default();
+
+        // A4a global negotiated solver converges with zero overuse.
+        let plan = solve_global(&bare, &brief, &profile);
+        assert!(
+            plan.converged && plan.cuts_by_net.is_empty(),
+            "expected converged global plan with zero overused cuts on demo board: {plan:?}"
+        );
+
+        // A4b full board autoroute produces clean pass and byte-identical determinism.
+        let p1 = plan_autoroute(&bare, &brief, &profile);
+        let p2 = plan_autoroute(&bare, &brief, &profile);
+        assert!(p1.is_ok() && p2.is_ok(), "plan_autoroute failed: {p1:?}");
+        if let (Ok(plan1), Ok(plan2)) = (p1, p2) {
+            assert!(
+                plan1.report.clean_pass,
+                "demo board should autoroute cleanly: {:?}",
+                plan1.report
+            );
+            assert_eq!(plan1.report.open_connections, 0);
+            assert!(plan1.report.findings_new.is_empty());
+            assert_eq!(
+                serde_json::to_vec(&plan1.edits).ok(),
+                serde_json::to_vec(&plan2.edits).ok(),
+                "plan_autoroute must be byte-identical across runs"
+            );
+        }
+    }
+
+    #[test]
+    fn autoroute_reports_cuts_without_illegal_copper_when_walled_off() {
+        let Ok(engine) = Engine::demo() else {
+            return;
+        };
+        let mut bare = engine.project().clone();
+        bare.tracks.clear();
+        bare.vias.clear();
+        bare.keepouts.push(crate::model::Keepout {
+            id: 1001,
+            name: "wall".into(),
+            layers: crate::model::fill::KeepoutLayers::All,
+            outline: crate::library::Outline {
+                start: [11.5, 0.0],
+                segments: vec![
+                    crate::library::Segment::Line { to: [12.5, 0.0] },
+                    crate::library::Segment::Line { to: [12.5, 40.0] },
+                    crate::library::Segment::Line { to: [11.5, 40.0] },
+                    crate::library::Segment::Line { to: [11.5, 0.0] },
+                ],
+            },
+            forbid: crate::model::fill::KeepoutRules {
+                tracks: true,
+                vias: true,
+                fills: false,
+                pads: false,
+            },
+        });
+
+        let res = plan_autoroute(
+            &bare,
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+        );
+        assert!(res.is_ok(), "plan_autoroute failed: {res:?}");
+        if let Ok(plan) = res {
+            assert!(
+                !plan.report.clean_pass,
+                "walled-off board cannot achieve a clean pass"
+            );
+            assert!(plan.report.open_connections > 0);
+            assert!(
+                !plan.report.cuts.is_empty(),
+                "infeasible board must report structured cuts: {:?}",
+                plan.report
+            );
+            assert!(
+                plan.report.findings_new.is_empty(),
+                "infeasible autoroute must never commit illegal copper: {:?}",
+                plan.report.findings_new
             );
         }
     }

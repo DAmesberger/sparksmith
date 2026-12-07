@@ -1,0 +1,238 @@
+//! Slice A4a + A4b acceptance tests on the real ESP32-S31 dev board through
+//! the automation `Session` front door (`layout.autoroute` & `layout.route_report`):
+//! - Strips ALL existing tracks & vias from `examples/esp32-s31-devboard` and
+//!   autoroutes the entire 4-layer board from scratch with ZERO coordinates.
+//! - Verifies `dry_run` leaves the board untouched.
+//! - Verifies `clean_pass`, zero open connections, zero DRC copper/clearance/
+//!   keepout/edge/via-class/layer-class findings, `layout.route_report` parity,
+//!   single-undo atomicity, and byte-identical determinism across runs.
+use sparksmith_automation::session::autoroute::{
+    AutorouteParams, AutorouteReply, RouteReportParams, UnrouteParams, UnrouteReply,
+};
+use sparksmith_automation::session::{Request, RevisionParams, Session};
+use sparksmith_core::Engine;
+use sparksmith_core::layout;
+use sparksmith_core::layout::autoroute::{AutorouteBrief, RouteReport, UnrouteRequest};
+use std::path::Path;
+
+type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn load_esp32_session() -> Fallible<Session> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+    Ok(Session::new(engine))
+}
+
+fn strip_all_copper(session: &mut Session) -> Fallible<UnrouteReply> {
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Unroute(UnrouteParams {
+        request: UnrouteRequest {
+            all: true,
+            ..Default::default()
+        },
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    Ok(serde_json::from_value(val)?)
+}
+
+#[test]
+fn esp32_autoroute_from_scratch_clean_pass_and_deterministic() -> Fallible {
+    let mut session = load_esp32_session()?;
+    let stripped = strip_all_copper(&mut session)?;
+    assert!(stripped.report.tracks_removed > 20);
+    assert!(session.engine().project().tracks.is_empty());
+    assert!(session.engine().project().vias.is_empty());
+
+    // Dry-run autoroute computes full report without mutating the board.
+    let rev = session.engine().revision();
+    let dry_val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: true,
+    }))?;
+    let dry_reply: AutorouteReply = serde_json::from_value(dry_val)?;
+    assert!(dry_reply.dry_run);
+    assert!(session.engine().project().tracks.is_empty());
+    assert!(session.engine().project().vias.is_empty());
+
+    // Real whole-board autoroute with ZERO coordinates in one undo step.
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    let reply: AutorouteReply = serde_json::from_value(val)?;
+    assert!(!reply.dry_run);
+
+    eprintln!(
+        "ESP32-S31 scratch autoroute: routed={}/{} open={} tracks={} vias={} length={:.1}mm neg_rounds={} ripup_rounds={} findings_new={} clean_pass={}",
+        reply.report.nets_routed,
+        reply.report.nets_total,
+        reply.report.open_connections,
+        reply.report.total_tracks,
+        reply.report.total_vias,
+        reply.report.total_length_mm,
+        reply.report.negotiation_rounds,
+        reply.report.ripup_rounds,
+        reply.report.findings_new.len(),
+        reply.report.clean_pass,
+    );
+    for line in &reply.report.summary_lines {
+        eprintln!("  summary: {line}");
+    }
+    for net in &reply.report.nets {
+        if net.open_connections > 0 {
+            eprintln!(
+                "  UNROUTED net {} ({}): open={} blocked={:?}",
+                net.name, net.net, net.open_connections, net.blocked
+            );
+        }
+    }
+
+    assert!(
+        reply.report.clean_pass,
+        "expected clean_pass on ESP32-S31 scratch autoroute: open={} findings_new={:?} cuts={:?}",
+        reply.report.open_connections, reply.report.findings_new, reply.report.cuts
+    );
+    assert_eq!(reply.report.open_connections, 0);
+    assert_eq!(reply.report.nets_open, 0);
+    assert!(reply.report.findings_new.is_empty());
+
+    // Independent DRC check directly via sparksmith_core::layout::checks.
+    let project = session.engine().project();
+    let findings: Vec<String> = layout::checks(project, &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code.as_str(),
+                "board.clearance"
+                    | "board.overlap"
+                    | "board.outside_outline"
+                    | "board.edge_clearance"
+                    | "board.unrouted"
+                    | "board.track_width"
+                    | "board.via_drill"
+                    | "board.via_annular"
+                    | "board.via_dangling"
+                    | "board.layer_rule"
+                    | "board.via_rule"
+                    | "keepout.track"
+                    | "keepout.via"
+            )
+        })
+        .map(|f| format!("{}: {}", f.code, f.message))
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "expected zero DRC findings after ESP32-S31 scratch autoroute, got: {findings:?}"
+    );
+
+    // `layout.route_report` agrees with `AutorouteReport`.
+    let rep_val = session.execute(Request::RouteReport(RouteReportParams::default()))?;
+    let rep: RouteReport = serde_json::from_value(rep_val)?;
+    assert_eq!(rep.nets_total, reply.report.nets_total);
+    assert_eq!(rep.nets_routed, reply.report.nets_routed);
+    assert_eq!(rep.open_connections, 0);
+    assert_eq!(rep.total_tracks, reply.report.total_tracks);
+    assert_eq!(rep.total_vias, reply.report.total_vias);
+
+    // Byte-identical determinism across an independent second Session.
+    let mut twin = load_esp32_session()?;
+    let _ = strip_all_copper(&mut twin)?;
+    let twin_rev = twin.engine().revision();
+    let _ = twin.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: twin_rev,
+        dry_run: false,
+    }))?;
+    assert_eq!(
+        serde_json::to_vec(&session.engine().project().tracks)?,
+        serde_json::to_vec(&twin.engine().project().tracks)?,
+        "whole-board autoroute tracks must be byte-identical across runs"
+    );
+    assert_eq!(
+        serde_json::to_vec(&session.engine().project().vias)?,
+        serde_json::to_vec(&twin.engine().project().vias)?,
+        "whole-board autoroute vias must be byte-identical across runs"
+    );
+
+    // Single undo restores the bare stripped board atomically.
+    let undo_rev = session.engine().revision();
+    session.execute(Request::Undo(RevisionParams {
+        expected_revision: undo_rev,
+    }))?;
+    assert!(session.engine().project().tracks.is_empty());
+    assert!(session.engine().project().vias.is_empty());
+
+    Ok(())
+}
+
+#[test]
+fn autoroute_infeasible_walled_board_reports_cuts_and_keeps_copper_legal() -> Fallible {
+    let mut engine = Engine::demo()?;
+    let mut bare = engine.project().clone();
+    bare.tracks.clear();
+    bare.vias.clear();
+    let wall_id = bare.next_id;
+    bare.next_id += 1;
+    bare.keepouts.push(sparksmith_core::model::Keepout {
+        id: wall_id,
+        name: "divider".into(),
+        layers: sparksmith_core::model::fill::KeepoutLayers::All,
+        outline: sparksmith_core::library::Outline {
+            start: [11.5, 0.0],
+            segments: vec![
+                sparksmith_core::library::Segment::Line { to: [12.5, 0.0] },
+                sparksmith_core::library::Segment::Line { to: [12.5, 40.0] },
+                sparksmith_core::library::Segment::Line { to: [11.5, 40.0] },
+                sparksmith_core::library::Segment::Line { to: [11.5, 0.0] },
+            ],
+        },
+        forbid: sparksmith_core::model::fill::KeepoutRules {
+            tracks: true,
+            vias: true,
+            fills: false,
+            pads: false,
+        },
+    });
+    let mut file = engine.to_file();
+    file.project = bare;
+    engine = Engine::from_file(file)?;
+    let mut session = Session::new(engine);
+
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    let reply: AutorouteReply = serde_json::from_value(val)?;
+    assert!(!reply.report.clean_pass);
+    assert!(reply.report.open_connections > 0);
+    assert!(!reply.report.cuts.is_empty());
+    assert!(reply.report.findings_new.is_empty());
+
+    let illegal: Vec<String> = layout::checks(session.engine().project(), &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code.as_str(),
+                "board.clearance"
+                    | "board.overlap"
+                    | "board.outside_outline"
+                    | "board.edge_clearance"
+                    | "keepout.track"
+                    | "keepout.via"
+            )
+        })
+        .map(|f| f.message)
+        .collect();
+    assert!(
+        illegal.is_empty(),
+        "infeasible autoroute must never commit illegal copper: {illegal:?}"
+    );
+    Ok(())
+}

@@ -1361,6 +1361,9 @@ impl PcbEditor {
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Route)
                             .tip("Route copper from a pad; switch to Layout to route"),
+                        Button::new("autoroute", "trace", "Autoroute")
+                            .enabled(!self.view_3d && !engine.project().placements.is_empty())
+                            .tip("Autoroute all open connections on the board; one undo step"),
                         Button::new("via", "circle", "Via")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Via)
@@ -1447,6 +1450,24 @@ impl PcbEditor {
                     self.route.ended = false;
                 }
                 self.tool = Tool::Route;
+            }
+            "autoroute" if self.needs_profile(&engine.project().rules, "Can't autoroute") => {
+                self.end_route();
+                let profile =
+                    sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
+                let brief = layout::autoroute::AutorouteBrief::default();
+                if let Ok(plan) =
+                    layout::autoroute::plan_autoroute(engine.project(), &brief, &profile)
+                    && (!plan.edits.add.is_empty()
+                        || !plan.edits.replace.is_empty()
+                        || !plan.edits.remove.is_empty()
+                        || !plan.edits.vias.is_empty()
+                        || !plan.edits.move_vias.is_empty())
+                {
+                    return Some(Operation::Layout(LayoutCommand::ApplyRoute {
+                        edits: plan.edits,
+                    }));
+                }
             }
             "via" if self.needs_profile(&engine.project().rules, "Can't place a via") => {
                 self.end_route();

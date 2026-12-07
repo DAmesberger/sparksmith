@@ -568,7 +568,7 @@ pub fn find_path(
     let mut legs: Vec<TopoLeg> = Vec::new();
     let mut vias: Vec<(Point, CopperLayer, CopperLayer, u32)> = Vec::new();
 
-    for (i, &(node, edge)) in chain.iter().enumerate() {
+    for &(node, edge) in &chain {
         let Some(ls) = space.layers.get(node.layer_idx) else {
             continue;
         };
@@ -601,7 +601,7 @@ pub fn find_path(
                         regions: vec![node.region],
                         portals: Vec::new(),
                         start: site.position,
-                        end: if i + 1 == chain.len() { end } else { end },
+                        end,
                     });
                 }
             }

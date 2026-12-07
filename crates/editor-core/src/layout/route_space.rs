@@ -2072,9 +2072,11 @@ mod tests {
         track_width: f64,
         clearance: f64,
     ) -> Project {
-        let mut project = Project::default();
-        project.board_size = [40.0, 40.0];
-        project.rules = crate::rules::fixtures::rules().unwrap_or_default();
+        let mut project = Project {
+            board_size: [40.0, 40.0],
+            rules: crate::rules::fixtures::rules().unwrap_or_default(),
+            ..Default::default()
+        };
         for (a, b) in [
             (CopperObject::Track, CopperObject::Via),
             (CopperObject::Track, CopperObject::ViaHole),
@@ -2416,9 +2418,11 @@ mod tests {
     #[test]
     #[ignore]
     fn space_model_10000_vias_timing() {
-        let mut project = Project::default();
-        project.board_size = [200.0, 200.0];
-        project.rules = crate::rules::fixtures::rules().unwrap_or_default();
+        let mut project = Project {
+            board_size: [200.0, 200.0],
+            rules: crate::rules::fixtures::rules().unwrap_or_default(),
+            ..Default::default()
+        };
         project.nets.push(Net {
             id: 1,
             name: "GND".into(),

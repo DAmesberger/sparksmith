@@ -618,9 +618,34 @@ pub(crate) fn fanout_smd_pads_to_plane(
     own_planes: &[CopperLayer],
     mode: RouteMode,
 ) -> (usize, f64, Vec<CopperLayer>) {
-    let Some(&target_plane) = own_planes.first() else {
+    let graph = CopperGraph::of(work);
+    let smd_pads: Vec<WorldPad> = graph
+        .pads()
+        .iter()
+        .filter(|p| p.net == net && !p.through)
+        .filter(|p| !pad_reaches_any_layer(work, &graph, p, own_planes))
+        .cloned()
+        .collect();
+    fanout_specific_pads_to_plane(work, net, width, &smd_pads, own_planes, mode)
+}
+
+/// Drop short legal fanout stub + through-via from an explicit set of SMD pads
+/// (e.g. pads stranded in isolated outer pour islands after refill) onto
+/// `target_planes`, strictly through `router::plan`.
+pub(crate) fn fanout_specific_pads_to_plane(
+    work: &mut Project,
+    net: Id,
+    width: f64,
+    smd_pads: &[WorldPad],
+    target_planes: &[CopperLayer],
+    mode: RouteMode,
+) -> (usize, f64, Vec<CopperLayer>) {
+    let Some(&target_plane) = target_planes.first() else {
         return (0, 0.0, Vec::new());
     };
+    if smd_pads.is_empty() {
+        return (0, 0.0, Vec::new());
+    }
     let class = layout::net_class(work, net);
     let (drill, diameter) = work.rules.via_size(class).value;
     let min_width = work.rules.track_width_min(class).value;
@@ -631,24 +656,10 @@ pub(crate) fn fanout_smd_pads_to_plane(
     let mut length_mm = 0.0;
     let mut layers_used = BTreeSet::new();
 
-    // Collect SMD pads of `net` that don't yet reach `own_planes`.
-    let graph = CopperGraph::of(work);
-    let smd_pads: Vec<WorldPad> = graph
-        .pads()
-        .iter()
-        .filter(|p| p.net == net && !p.through)
-        .filter(|p| !pad_reaches_any_layer(work, &graph, p, own_planes))
-        .cloned()
-        .collect();
-
-    if smd_pads.is_empty() {
-        return (0, 0.0, Vec::new());
-    }
-
     // Check candidate via sites from RouteSpace + local radial offsets.
     let space = RouteSpace::of(work);
     let mut local_offsets: Vec<Point> = Vec::new();
-    for dist in [0.55, 0.85, 1.2, 1.65, 2.2] {
+    for dist in [0.55, 0.85, 1.2, 1.65, 2.2, 3.0] {
         let d = dist * std::f64::consts::FRAC_1_SQRT_2;
         local_offsets.extend([
             [dist, 0.0],
@@ -666,7 +677,7 @@ pub(crate) fn fanout_smd_pads_to_plane(
         let pad_layer = CopperLayer::from(pad.layer);
         // Re-check if an earlier via on an adjacent pad already joined this pad.
         let g_now = CopperGraph::of(work);
-        if pad_reaches_any_layer(work, &g_now, &pad, own_planes) {
+        if pad_reaches_any_layer(work, &g_now, pad, target_planes) {
             continue;
         }
         // Check net-class via allowance before placing a via.
@@ -1023,6 +1034,10 @@ pub fn connect_pad_pair(
     }
 }
 
+type RealizeOk = (Project, f64, usize, Vec<CopperLayer>);
+type RealizeSingleErr = (String, Option<ObjectRef>, Option<u32>);
+type RealizePairErr = (String, Option<ObjectRef>);
+
 /// Realize a topological path (`TopoPath`) into concrete copper strictly via
 /// `router::plan` and `apply_routes` on a cloned candidate project.
 #[allow(clippy::too_many_arguments)]
@@ -1040,10 +1055,7 @@ fn realize_topo_path(
     mode: RouteMode,
     max_detour: Option<f64>,
     straight_mm: f64,
-) -> std::result::Result<
-    (Project, f64, usize, Vec<CopperLayer>),
-    (String, Option<ObjectRef>, Option<u32>),
-> {
+) -> std::result::Result<RealizeOk, RealizeSingleErr> {
     let mut cand = base.clone();
     let mut total_len = 0.0;
     let mut total_shoved = 0usize;
@@ -1894,7 +1906,7 @@ fn realize_pair_topo_path(
     drill: f64,
     diameter: f64,
     mode: RouteMode,
-) -> std::result::Result<(Project, f64, usize, Vec<CopperLayer>), (String, Option<ObjectRef>)> {
+) -> std::result::Result<RealizeOk, RealizePairErr> {
     let mut cand = base.clone();
     let Some(first_leg) = path.legs.first() else {
         return Err(("Empty pair path".into(), None));

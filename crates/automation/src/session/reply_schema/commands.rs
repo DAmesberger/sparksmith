@@ -369,6 +369,8 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         TurnBegin | TurnEnd => assistant::turn_begin(cx),
         RouteConnect => cx.typed::<super::super::autoroute::RouteConnectReply>(),
         Unroute => cx.typed::<super::super::autoroute::UnrouteReply>(),
+        Autoroute => cx.typed::<super::super::autoroute::AutorouteReply>(),
+        RouteReport => cx.typed::<sparksmith_core::layout::autoroute::RouteReport>(),
         Generators => generators::generators(cx),
         BodyFit => generators::body_fit(cx),
         MakeBody => generators::make_body(cx),
