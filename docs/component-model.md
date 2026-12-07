@@ -44,6 +44,8 @@ All fixtures are original synthetic data. Behavior comes from this project's spe
 
 The first rule closes the gap the other two leave: without it, r2 could publish ID 10 with `next_local` 5, r3 could remove 10, and r4 could re-add 10 with a new meaning while passing the base check.
 
+The rule holds for objects made from keys too. A generated part ([generator plugins](generator-plugins.md), G4) and a sketch footprint's pads keep the id of a key they make again from one revision to the next. An object a revision drops is retired with its id. If a later revision makes the same key again, the object is new and takes a fresh id. A revision that drops a pad has already moved the pad's tracks and nets through the update preview as "retired pad". Reviving the old id would join those references back to an object that may have another shape or place, with nothing shown to the person. A fresh id makes the update show it as an added pad.
+
 The illustrative JSON in the spec uses string IDs (`"io-a"`, `"gpio-in"`). These slices use typed numeric local IDs with separate labels, consistent with existing `Endpoint`, net and pad identities. Labels are display text and never identity.
 
 ### Reference graph (acyclic)

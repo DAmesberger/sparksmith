@@ -27,6 +27,9 @@ const OTHER: &[u8] = b"another generator";
 /// Version 2 of the stand-in that inserts a pad, `3` (landing terminal
 /// 1), between pads 1 and 2.
 const INSERTED: &[u8] = b"v2 with a pad inserted";
+/// Version 2 of the stand-in without that pad, as the part was before it:
+/// a regeneration that drops pad 3 again.
+const DROPPED: &[u8] = b"v2 with the inserted pad dropped";
 /// A module whose model names another part file than the host evaluated.
 const OTHER_PART: &[u8] = b"names another part file";
 /// A module whose terminal 1 is a GPIO (an input that can be an output)
@@ -276,7 +279,7 @@ impl GeneratorRuntime for StandIn {
         Ok(Description {
             abi: ABI,
             id: if module == OTHER { "other" } else { "stand-in" }.into(),
-            version: if module == CHANGED || module == INSERTED {
+            version: if module == CHANGED || module == INSERTED || module == DROPPED {
                 2
             } else {
                 1
@@ -1679,5 +1682,207 @@ fn a_stored_pin1_polarity_other_than_the_generation_s_is_refused() -> TestResult
         .err()
         .ok_or("a changed polarity was accepted")?;
     assert_eq!(error.rule(), Some("generated.expansion_changed"), "{error}");
+    Ok(())
+}
+
+/// The pads of footprint `revision` of the part made by `report`, as
+/// (number, local id) in footprint order.
+fn pads_of(engine: &Engine, report: &GenerateReport) -> TestResult<Vec<(String, u32)>> {
+    let footprint = report
+        .revisions
+        .iter()
+        .find(|r| r.kind == crate::ids::DefinitionKind::Footprint)
+        .ok_or("no footprint revision")?;
+    let stored = engine
+        .project()
+        .library
+        .footprints
+        .iter()
+        .find(|f| f.id == footprint.id && f.revision == footprint.revision)
+        .ok_or("no footprint")?;
+    Ok(stored
+        .definition
+        .pads
+        .iter()
+        .map(|p| (p.number.clone(), p.id.0))
+        .collect())
+}
+
+/// Make the part again from `module` at `length`, replacing `root`; it
+/// must publish. Each call gives another length, so no two revisions share
+/// their parameters (going back to them is
+/// [`going_back_to_earlier_parameters_makes_the_next_revision`]).
+fn again(
+    engine: &mut Engine,
+    module: &[u8],
+    root: crate::ids::DefinitionRef,
+    length: i64,
+) -> TestResult<GenerateReport> {
+    let mut update = request(module, GeneratorScope::Component, length);
+    update.replaces = Some(root);
+    let report = generate(engine, update)?;
+    assert!(report.created, "a new revision");
+    assert_eq!(report.replaced, Some(root));
+    Ok(report)
+}
+
+/// A pad a regeneration drops is retired with its id (`docs/component-model.md`,
+/// local IDs never reuse a retired value). When a later regeneration makes
+/// it again it is a new pad with a fresh id, so every revision publishes
+/// and the pads that stayed keep theirs. The part-design run that found
+/// this switched between lands with and without one pad and back.
+#[test]
+fn a_pad_dropped_and_made_again_takes_a_fresh_id_and_every_revision_publishes() -> TestResult {
+    let mut engine = engine();
+    let first = generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    let one = pads_of(&engine, &first)?;
+    let with = again(&mut engine, INSERTED, first.root, 1_700_000)?;
+    let two = pads_of(&engine, &with)?;
+    let inserted = two
+        .iter()
+        .find(|(n, _)| n == "3")
+        .map(|(_, id)| *id)
+        .ok_or("no pad 3")?;
+    let without = again(&mut engine, DROPPED, with.root, 1_800_000)?;
+    assert_eq!(
+        pads_of(&engine, &without)?,
+        one,
+        "pads 1 and 2 keep their ids"
+    );
+    let back = again(&mut engine, INSERTED, without.root, 1_900_000)?;
+    let four = pads_of(&engine, &back)?;
+    let returned = four
+        .iter()
+        .find(|(n, _)| n == "3")
+        .map(|(_, id)| *id)
+        .ok_or("no pad 3 again")?;
+    assert!(
+        returned > inserted,
+        "pad 3 comes back as a new pad: {returned} after the retired {inserted}"
+    );
+    for (number, id) in &one {
+        assert!(
+            four.contains(&(number.clone(), *id)),
+            "pad {number} keeps {id}"
+        );
+    }
+    // Once more without it, and the record of each revision rebuilds on load.
+    again(&mut engine, DROPPED, back.root, 2_000_000)?;
+    verify(&engine.project().library, &mut run)?;
+    Ok(())
+}
+
+/// The same with the pad there first, and a regeneration that names an
+/// older revision of the part than the latest: the next revision builds on
+/// the latest, whose ids it must not reuse.
+#[test]
+fn regenerating_from_an_older_revision_never_reuses_an_id_the_latest_retired() -> TestResult {
+    let mut engine = engine();
+    let first = generate(
+        &mut engine,
+        request(INSERTED, GeneratorScope::Component, 1_600_000),
+    )?;
+    let without = again(&mut engine, DROPPED, first.root, 1_700_000)?;
+    let mut update = request(INSERTED, GeneratorScope::Component, 1_800_000);
+    update.replaces = Some(first.root);
+    let back = generate(&mut engine, update)?;
+    assert_eq!(back.root.revision.0, 3, "the next revision of the lineage");
+    let retired: Vec<u32> = pads_of(&engine, &first)?
+        .into_iter()
+        .filter(|p| !pads_of(&engine, &without).is_ok_and(|w| w.contains(p)))
+        .map(|(_, id)| id)
+        .collect();
+    assert!(!retired.is_empty(), "revision 2 retired pad 3");
+    let returned = pads_of(&engine, &back)?;
+    assert!(
+        returned.iter().all(|(_, id)| !retired.contains(id)),
+        "{returned:?} reuses one of {retired:?}"
+    );
+    verify(&engine.project().library, &mut run)?;
+    Ok(())
+}
+
+/// Make the part again at `length`, replacing `root`.
+fn again_at(
+    engine: &mut Engine,
+    length: i64,
+    root: crate::ids::DefinitionRef,
+) -> crate::Result<GenerateReport> {
+    let mut update = request(MODULE, GeneratorScope::Component, length);
+    update.replaces = Some(root);
+    generate(engine, update)
+}
+
+/// Going back to earlier parameters is a new revision of the same part:
+/// P, then Q, then P again each publish, the first and third revisions
+/// both keep their record, the newest is the part P finds, and the
+/// project opens. The part-design runs that found this changed their mind
+/// about the lands and went back.
+#[test]
+fn going_back_to_earlier_parameters_makes_the_next_revision() -> TestResult {
+    let mut engine = engine();
+    let first = generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    let second = again_at(&mut engine, 2_000_000, first.root)?;
+    let third = again_at(&mut engine, 1_600_000, second.root)?;
+    assert!(third.created, "a new revision");
+    assert_eq!(third.root.id, first.root.id, "the same lineage");
+    assert_eq!(third.root.revision.0, 3);
+    assert_eq!(third.key, first.key, "the same parameters");
+    let library = &engine.project().library;
+    assert_eq!(
+        library.generated.len(),
+        3,
+        "every revision keeps its record"
+    );
+    assert_eq!(
+        generated::find(library, &first.key).map(|p| p.root),
+        Some(third.root),
+        "P finds the newest revision"
+    );
+    verify(library, &mut run)?;
+    // Asked for once more without `replaces`, P is the part held.
+    let held = generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    assert!(!held.created);
+    assert_eq!(held.root, third.root);
+    Ok(())
+}
+
+/// Making one part again from the parameters another part was made from
+/// would leave one key naming two parts: refused before anything is made,
+/// naming the other part, and the document is unchanged.
+#[test]
+fn making_a_part_again_from_another_part_s_parameters_is_refused_naming_it() -> TestResult {
+    let mut engine = engine();
+    let p = generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 1_600_000),
+    )?;
+    let q = generate(
+        &mut engine,
+        request(MODULE, GeneratorScope::Component, 2_000_000),
+    )?;
+    assert_ne!(p.root.id, q.root.id, "two parts");
+    let before = engine.to_file();
+    let error = again_at(&mut engine, 1_600_000, q.root)
+        .err()
+        .ok_or("one key would name two parts")?;
+    assert_eq!(error.rule(), Some("generated.replaces"), "{error}");
+    let name = engine
+        .project()
+        .library
+        .definition(p.root)
+        .map(|(meta, _)| meta.name)
+        .ok_or("no part P")?;
+    assert!(error.to_string().contains(&name), "{error}");
+    assert_eq!(engine.to_file(), before, "nothing changed");
     Ok(())
 }

@@ -8,9 +8,15 @@
 //! **Stable keys (slice B1).** Every generated object has a generation key
 //! (terminal, unit, symbol drawing, package terminal, pad, footprint
 //! drawing), and its local id comes from the map: a key the map holds
-//! keeps its id, a new key takes the next id after every id the map has
-//! ever held. The map never forgets a key, so a key that comes back gets
-//! its old id and no id is ever reused for another key. A part's ids
+//! keeps its id, a new key takes the definition's next id. The map holds
+//! the keys of one revision only. A key a regeneration does not make is
+//! retired with its object: it leaves the map, and its id is never given
+//! again, because each definition's counter ([`KeyCounters`]) only grows.
+//! A key that comes back later is a new object with a fresh id. This is
+//! the library's identity rule (`docs/component-model.md`, "Local IDs
+//! never reuse a retired value"), which publishing checks against the
+//! base revision, so a regeneration starts from the map as the base
+//! revision holds it ([`KeyIds::onto`]). A part's ids
 //! therefore do not depend on the order the module emits things in, and
 //! regenerating with a module that inserts a pad leaves every other pad's
 //! id, and the tracks on it, where they were. For a fresh map the ids
@@ -75,10 +81,11 @@ fn point(p: v1::Point) -> Result<PointNm> {
 pub const MAX_KEYS: usize = 16 * 1024;
 
 /// A generated part's generation keys and the local ids they were given,
-/// one map per definition (each definition numbers its own locals). Keys
-/// carry their kind: `t:` a terminal, `f:` its function (component); `u:` a
-/// unit, `g:UNIT/KEY` a unit's drawing (symbol); `t:` a package terminal
-/// (package); `p:` a pad, `g:` a drawing, `courtyard` (footprint).
+/// one map per definition (each definition numbers its own locals): the
+/// keys of the objects one revision holds. Keys carry their kind: `t:` a
+/// terminal, `f:` its function (component); `u:` a unit, `g:UNIT/KEY` a
+/// unit's drawing (symbol); `t:` a package terminal (package); `p:` a pad,
+/// `g:` a drawing, `courtyard` (footprint).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct KeyIds {
@@ -90,6 +97,47 @@ pub struct KeyIds {
     pub package: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub footprint: BTreeMap<String, u32>,
+    /// Each definition's next id, where it runs past every id its map
+    /// holds: the ids of retired keys stay given.
+    #[serde(default, skip_serializing_if = "KeyCounters::is_empty")]
+    pub next: KeyCounters,
+}
+
+/// Each definition's id counter, recorded only where it is past the
+/// highest id of its map (else 0: the counter is one past that id). It is
+/// the definition's `next_local`.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct KeyCounters {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub component: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub symbol: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub package: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub footprint: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl KeyCounters {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One past the highest id of `map` (1 for an empty map).
+fn after(map: &BTreeMap<String, u32>) -> u32 {
+    map.values().max().map_or(1, |m| m.saturating_add(1))
+}
+
+/// The counter of `map` as recorded: `next` when it is past [`after`],
+/// else 0.
+fn recorded(map: &BTreeMap<String, u32>, next: u32) -> u32 {
+    if next > after(map) { next } else { 0 }
 }
 
 impl KeyIds {
@@ -102,19 +150,24 @@ impl KeyIds {
         self.len() == 0
     }
 
-    /// Bounded, and every id in a namespace used once and nonzero.
+    fn namespaces(&self) -> [(&BTreeMap<String, u32>, u32); 4] {
+        [
+            (&self.component, self.next.component),
+            (&self.symbol, self.next.symbol),
+            (&self.package, self.next.package),
+            (&self.footprint, self.next.footprint),
+        ]
+    }
+
+    /// Bounded, every id in a namespace used once and nonzero, and a
+    /// recorded counter past every id of its map.
     pub fn validate(&self) -> Result<()> {
         if self.len() > MAX_KEYS {
             return Err(Error::Limit(format!(
                 "generated.record: a generated part maps at most {MAX_KEYS} keys"
             )));
         }
-        for map in [
-            &self.component,
-            &self.symbol,
-            &self.package,
-            &self.footprint,
-        ] {
+        for (map, next) in self.namespaces() {
             let mut ids = std::collections::BTreeSet::new();
             for (key, id) in map {
                 if *id == 0 || !ids.insert(*id) || key.is_empty() || key.len() > 2048 {
@@ -124,12 +177,47 @@ impl KeyIds {
                     )));
                 }
             }
+            if next != 0 && next <= after(map) {
+                return Err(Error::Invalid(
+                    "generated.record: a recorded id counter is not past the ids its key map holds"
+                        .into(),
+                ));
+            }
         }
         Ok(())
     }
+
+    /// This map as the next revision of the definitions in `bases` (their
+    /// latest revisions, which publishing checks the next one against)
+    /// starts from: a key whose id a base no longer holds was retired
+    /// there and is forgotten, so it takes a fresh id if it comes back; and
+    /// each counter is at least its base's `next_local`, so no id the base
+    /// ever gave is given again. Objects a person added to a base by hand
+    /// hold ids below its counter too. A definition without a base keeps
+    /// its map.
+    pub fn onto(&self, bases: &[&Definition]) -> KeyIds {
+        let mut out = self.clone();
+        for base in bases {
+            let (map, next) = match base {
+                Definition::Component(_) => (&mut out.component, &mut out.next.component),
+                Definition::Symbol(_) => (&mut out.symbol, &mut out.next.symbol),
+                Definition::Package(_) => (&mut out.package, &mut out.next.package),
+                Definition::Footprint(_) => (&mut out.footprint, &mut out.next.footprint),
+                _ => continue,
+            };
+            let Some((live, base_next)) = super::super::publish::local_scope(base) else {
+                continue;
+            };
+            let floor = (*next).max(after(map)).max(base_next);
+            let live: std::collections::BTreeSet<u32> = live.into_iter().collect();
+            map.retain(|_, id| live.contains(id));
+            *next = recorded(map, floor);
+        }
+        out
+    }
 }
 
-/// Ids of one namespace: the map's, then new ones after every id it holds.
+/// Ids of one namespace: the map's, then new ones from the counter.
 struct Ids {
     map: BTreeMap<String, u32>,
     next: u32,
@@ -138,13 +226,27 @@ struct Ids {
 }
 
 impl Ids {
-    fn new(map: &BTreeMap<String, u32>) -> Self {
-        let next = map.values().max().map_or(1, |m| m.saturating_add(1));
+    /// The ids of `map`, new ones from `next` or past every id of the map,
+    /// whichever is later.
+    fn new(map: &BTreeMap<String, u32>, next: u32) -> Self {
         Self {
             map: map.clone(),
-            next,
+            next: next.max(after(map)),
             given: Default::default(),
         }
+    }
+
+    /// The keys given in this expansion with their ids, and the counter as
+    /// recorded: the map of the revision just made.
+    fn made(&self) -> (BTreeMap<String, u32>, u32) {
+        let map: BTreeMap<String, u32> = self
+            .map
+            .iter()
+            .filter(|(key, _)| self.given.contains(*key))
+            .map(|(key, id)| (key.clone(), *id))
+            .collect();
+        let next = recorded(&map, self.next);
+        (map, next)
     }
 
     /// The id of `key`: the map's, or the next free one.
@@ -173,7 +275,7 @@ impl Ids {
             .ok_or_else(|| refused(format!("{what} \"{key}\" is not declared")))
     }
 
-    /// The definition's next local id: after every id the map holds.
+    /// The definition's next local id: the counter, past every id given.
     fn next_local(&self) -> u32 {
         self.next
     }
@@ -191,26 +293,33 @@ pub fn definitions(
     model: PackageModel,
     ids: &KeyIds,
 ) -> Result<(Vec<(DefinitionId, Definition)>, KeyIds)> {
-    let mut package_terminals = Ids::new(&ids.package);
+    let mut package_terminals = Ids::new(&ids.package, ids.next.package);
     for key in &generation.package.terminals {
         package_terminals.id(format!("t:{key}"))?;
     }
     let package = package(generation, &package_terminals, model)?;
-    let mut pads = Ids::new(&ids.footprint);
+    let mut pads = Ids::new(&ids.footprint, ids.next.footprint);
     let footprint = footprint(generation, refs.package, &package_terminals, &mut pads)?;
     let mut out = Vec::with_capacity(5);
+    let (package_map, package_next) = package_terminals.made();
+    let (footprint_map, footprint_next) = pads.made();
     let mut used = KeyIds {
-        package: package_terminals.map.clone(),
-        footprint: pads.map,
+        package: package_map,
+        footprint: footprint_map,
+        next: KeyCounters {
+            package: package_next,
+            footprint: footprint_next,
+            ..KeyCounters::default()
+        },
         ..KeyIds::default()
     };
     match (refs.component, &generation.component, &generation.symbol) {
         (Some((component_id, symbol_ref, binding_ref)), Some(component), Some(symbol)) => {
-            let mut terminals = Ids::new(&ids.component);
+            let mut terminals = Ids::new(&ids.component, ids.next.component);
             let definition =
                 component_definition(component, symbol_ref, binding_ref, &mut terminals)?;
             out.push((component_id, Definition::Component(definition)));
-            let mut units = Ids::new(&ids.symbol);
+            let mut units = Ids::new(&ids.symbol, ids.next.symbol);
             out.push((
                 symbol_ref.id,
                 Definition::Symbol(symbol_definition(
@@ -237,8 +346,8 @@ pub fn definitions(
                     })
                 })
                 .collect::<Result<_>>()?;
-            used.component = terminals.map;
-            used.symbol = units.map;
+            (used.component, used.next.component) = terminals.made();
+            (used.symbol, used.next.symbol) = units.made();
             out.push((
                 binding_ref.id,
                 Definition::Binding(BindingDefinition {
@@ -255,6 +364,8 @@ pub fn definitions(
             out.push((refs.footprint.id, Definition::Footprint(footprint)));
             used.component = ids.component.clone();
             used.symbol = ids.symbol.clone();
+            used.next.component = ids.next.component;
+            used.next.symbol = ids.next.symbol;
         }
         _ => {
             return Err(refused(
@@ -270,11 +381,11 @@ pub fn definitions(
 /// file. Uses the same ids and geometry conversion as full definition expansion;
 /// callers may compare it before paying for native model evaluation.
 pub fn land_pattern(generation: &v1::Generation) -> Result<Vec<Pad>> {
-    let mut terminals = Ids::new(&BTreeMap::new());
+    let mut terminals = Ids::new(&BTreeMap::new(), 1);
     for key in &generation.package.terminals {
         terminals.id(format!("t:{key}"))?;
     }
-    footprint_pads(generation, &terminals, &mut Ids::new(&BTreeMap::new()))
+    footprint_pads(generation, &terminals, &mut Ids::new(&BTreeMap::new(), 1))
 }
 
 fn direction(d: v1::Direction) -> Direction {
