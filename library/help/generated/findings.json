@@ -1026,7 +1026,7 @@
     "since": "0.1.0",
     "facts": {
       "kind": "finding",
-      "severity": "to_do",
+      "severity": "error",
       "blocks": null,
       "group": "Unrouted connections",
       "fix": "",

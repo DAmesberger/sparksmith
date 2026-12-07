@@ -1365,6 +1365,13 @@ impl PcbEditor {
                             } else {
                                 "Route copper from a pad"
                             }),
+                        Button::new("autoroute", "trace", "Autoroute")
+                            .enabled(!self.view_3d && !engine.project().placements.is_empty())
+                            .tip(if self.view_3d {
+                                "Autoroute all open connections on the board; switch to Layout to autoroute"
+                            } else {
+                                "Autoroute all open connections on the board; one undo step"
+                            }),
                         Button::new("via", "circle", "Via")
                             .enabled(!self.view_3d)
                             .selected(self.tool == Tool::Via)
@@ -1481,6 +1488,24 @@ impl PcbEditor {
                     self.route.ended = false;
                 }
                 self.tool = Tool::Route;
+            }
+            "autoroute" if self.needs_profile(&engine.project().rules, "Can't autoroute") => {
+                self.end_route();
+                let profile =
+                    sparksmith_io::shipped::load_routing_profile("default").unwrap_or_default();
+                let brief = layout::autoroute::AutorouteBrief::default();
+                if let Ok(plan) =
+                    layout::autoroute::plan_autoroute(engine.project(), &brief, &profile)
+                    && (!plan.edits.add.is_empty()
+                        || !plan.edits.replace.is_empty()
+                        || !plan.edits.remove.is_empty()
+                        || !plan.edits.vias.is_empty()
+                        || !plan.edits.move_vias.is_empty())
+                {
+                    return Some(Operation::Layout(LayoutCommand::ApplyRoute {
+                        edits: plan.edits,
+                    }));
+                }
             }
             "via" if self.needs_profile(&engine.project().rules, "Can't place a via") => {
                 self.end_route();
@@ -6266,13 +6291,13 @@ mod tests {
         // Night round 3 (R3-2): the Board slot counts the whole board, so
         // its row lists the board's issues, highlighted net or not.
         assert!(board.whole);
-        // The demo's net between R1 and R2 is unrouted: a To do on R1.
+        // The demo's net between R1 and R2 is unrouted: an Error on R1.
         editor.set_selection(Some(r1), None, None);
         let slot = editor.card(&engine).issues.ok_or("no placement slot")?;
         assert_eq!(slot.label, "on R1");
         assert!(!slot.whole);
-        assert!(slot.counts.to_do >= 1, "{:?}", slot.counts);
-        assert!(slot.counts.to_do <= board.counts.to_do);
+        assert!(slot.counts.error >= 1, "{:?}", slot.counts);
+        assert!(slot.counts.error <= board.counts.error);
         Ok(())
     }
 

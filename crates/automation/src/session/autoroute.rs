@@ -1,0 +1,206 @@
+//! Session handlers for goal-directed routing (`layout.route_connect`),
+//! copper rip-up (`layout.unroute`), whole-board negotiated autorouting
+//! (`layout.autoroute`), and routing status reporting (`layout.route_report`).
+//!
+//! All mutating entries plan purely in `sparksmith-core` and commit their
+//! copper edits through `Engine::apply` / `Engine::apply_all` (`layout.route_apply`,
+//! `layout.delete_objects`, `fill.refill`) as one atomic undo step, returning
+//! structured reports without altering the global `Outcome` union.
+use super::Session;
+use crate::Result;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sparksmith_core::Operation;
+use sparksmith_core::layout::LayoutCommand;
+use sparksmith_core::layout::autoroute::{
+    AutorouteBrief, AutorouteReport, ConnectReport, RouteConnectRequest, RouteReport,
+    RoutingProfile, UnrouteReport, UnrouteRequest, plan_autoroute, plan_route_connect,
+    route_report, unroute,
+};
+use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Parameters for `layout.route_connect`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConnectParams {
+    #[serde(flatten)]
+    pub request: RouteConnectRequest,
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// When true, compute the route and return the report without modifying the board.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Reply for `layout.route_connect`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RouteConnectReply {
+    pub revision: u64,
+    pub report: ConnectReport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Parameters for `layout.unroute`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnrouteParams {
+    #[serde(flatten)]
+    pub request: UnrouteRequest,
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// When true, report what would be removed without modifying the board.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Reply for `layout.unroute`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct UnrouteReply {
+    pub revision: u64,
+    pub report: UnrouteReport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Parameters for `layout.autoroute`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AutorouteParams {
+    #[serde(flatten)]
+    pub brief: AutorouteBrief,
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// When true, run the full autorouter on a fork and return the report
+    /// without modifying the board.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Reply for `layout.autoroute`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AutorouteReply {
+    pub revision: u64,
+    pub report: AutorouteReport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Parameters for `layout.route_report`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteReportParams {}
+
+impl Session {
+    pub(super) fn route_connect(&mut self, params: RouteConnectParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        self.engine.project().rules.require()?;
+        let (edits, report) = plan_route_connect(self.engine.project(), &params.request)?;
+        if !params.dry_run
+            && let Some(edits) = edits
+        {
+            self.engine
+                .apply(rev, Operation::Layout(LayoutCommand::ApplyRoute { edits }))?;
+        }
+        Ok(serde_json::to_value(RouteConnectReply {
+            revision: self.engine.revision(),
+            report,
+            dry_run: params.dry_run,
+        })?)
+    }
+
+    pub(super) fn unroute(&mut self, params: UnrouteParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        let (objects, report) = unroute::plan(self.engine.project(), &params.request)?;
+        if !params.dry_run && (!objects.tracks.is_empty() || !objects.vias.is_empty()) {
+            self.engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::DeleteObjects { objects }),
+            )?;
+        }
+        Ok(serde_json::to_value(UnrouteReply {
+            revision: self.engine.revision(),
+            report,
+            dry_run: params.dry_run,
+        })?)
+    }
+
+    pub(super) fn autoroute(&mut self, params: AutorouteParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        self.engine.project().rules.require()?;
+        let profile = load_profile(&params.brief.profile)?;
+        let plan = plan_autoroute(self.engine.project(), &params.brief, &profile)?;
+
+        if !params.dry_run {
+            let mut ops: Vec<Operation> = Vec::new();
+            if !plan.removed_vias.vias.is_empty() || !plan.removed_vias.tracks.is_empty() {
+                ops.push(Operation::Layout(LayoutCommand::DeleteObjects {
+                    objects: plan.removed_vias,
+                }));
+            }
+            let has_edits = !plan.edits.add.is_empty()
+                || !plan.edits.replace.is_empty()
+                || !plan.edits.remove.is_empty()
+                || !plan.edits.vias.is_empty()
+                || !plan.edits.move_vias.is_empty();
+            if has_edits {
+                ops.push(Operation::Layout(LayoutCommand::ApplyRoute {
+                    edits: plan.edits,
+                }));
+            }
+            if plan.refill_pours && !self.engine.project().fills.is_empty() {
+                ops.push(Operation::Fill(FillCommand::Refill {
+                    target: RefillTarget::Stale,
+                }));
+            }
+            if !ops.is_empty() {
+                self.engine.apply_all_hosted(rev, ops, Default::default())?;
+            }
+        }
+
+        Ok(serde_json::to_value(AutorouteReply {
+            revision: self.engine.revision(),
+            report: plan.report,
+            dry_run: params.dry_run,
+        })?)
+    }
+
+    pub(super) fn route_report(&self) -> Result<Value> {
+        let report: RouteReport =
+            route_report(self.engine.project(), &BTreeMap::new(), &BTreeSet::new());
+        Ok(serde_json::to_value(report)?)
+    }
+}
+
+fn load_profile(id: &str) -> Result<RoutingProfile> {
+    match sparksmith_io::shipped::load_routing_profile(id) {
+        Ok(profile) => Ok(profile),
+        Err(err) if id == "default" => {
+            // Allow headless tests running outside a shipped-library checkout
+            // to fall back to the default profile parameters cleanly.
+            let _ = err;
+            Ok(RoutingProfile::default())
+        }
+        Err(err) => Err(crate::Error::File(err)),
+    }
+}

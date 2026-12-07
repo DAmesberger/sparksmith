@@ -24,6 +24,7 @@ const EPS: f64 = 1e-8;
 pub const WORKING_AREA_MM: [f64; 2] = [-1000.0, 2000.0];
 
 pub mod arrange;
+pub mod autoroute;
 pub mod blocks;
 pub mod board_edge;
 pub mod board_text;
@@ -54,6 +55,7 @@ mod placed;
 pub mod posture;
 pub mod profile_fit;
 pub mod restack;
+pub mod route_space;
 pub mod router;
 pub mod several;
 pub mod showcase;

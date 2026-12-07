@@ -25,6 +25,7 @@ thiserror.workspace = true
 rhai.workspace = true
 sha2.workspace = true
 i_overlay.workspace = true
+spade.workspace = true
 # The readers every export reads its own files back with
 # (`fabrication::readback`).
 sparksmith-fabcheck.workspace = true

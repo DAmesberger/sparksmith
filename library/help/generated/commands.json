@@ -1484,6 +1484,25 @@
     ]
   },
   {
+    "id": "command/pcb.autoroute",
+    "title": "Autoroute board",
+    "summary": "Autoroute all open connections on the board; one undo step",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB › Layout",
+      "default_key": null,
+      "reaches": "entry/layout.autoroute"
+    },
+    "keywords": [
+      "auto",
+      "route",
+      "traces",
+      "connect",
+      "nets"
+    ]
+  },
+  {
     "id": "command/pcb.block-detail",
     "title": "Cycle block detail (by zoom, border, parts, pads and copper)",
     "summary": "PCB › Layout: Cycle block detail (by zoom, border, parts, pads and copper).",

@@ -979,30 +979,30 @@ fn the_card_never_paints_over_itself_in_a_small_column() -> Fallible<()> {
 #[test]
 fn a_header_click_opens_a_folded_group() -> Fallible<()> {
     let engine = Engine::demo()?;
-    let board = report(
+    let schematic = report(
         &engine,
         IssueScope::Area {
-            area: IssueArea::Board,
+            area: IssueArea::Schematic,
         },
     )?;
-    let group = groups(&board, None)
+    let group = groups(&schematic, None)
         .into_iter()
         .find(|g| !opens_by_default(g.level))
         .ok_or("a group that starts folded")?;
-    let row = &board.rows[group.rows[0]];
+    let row = &schematic.rows[group.rows[0]];
     let mut surface = Surface::default();
     surface.open();
     let mut h = Harness::new();
     let (_, painted) = h.frame(Vec::new(), |ui| {
-        surface.card(ui, &engine, Workspace::Pcb, &[])
+        surface.card(ui, &engine, Workspace::Schematic, &[])
     });
     assert!(at(&painted, &row.title).is_none(), "folded at first");
     let header = at(&painted, &group.title.to_uppercase()).ok_or("the header")?;
     h.click(header.center(), |ui| {
-        surface.card(ui, &engine, Workspace::Pcb, &[])
+        surface.card(ui, &engine, Workspace::Schematic, &[])
     });
     let (_, painted) = h.frame(Vec::new(), |ui| {
-        surface.card(ui, &engine, Workspace::Pcb, &[])
+        surface.card(ui, &engine, Workspace::Schematic, &[])
     });
     assert!(at(&painted, &row.title).is_some(), "{painted:?}");
     Ok(())

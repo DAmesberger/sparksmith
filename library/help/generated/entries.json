@@ -1397,6 +1397,20 @@
     }
   },
   {
+    "id": "entry/layout.autoroute",
+    "title": "Autoroute the board",
+    "summary": "Autoroute open connections on the board in one undo step using negotiated topological routing and push-and-shove realization.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "77009f63fc4d66ea",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.delete_objects",
     "title": "Delete several board objects",
     "summary": "Delete several tracks, vias and fills as one undo step (a multi-selection's Delete, or a dangling stub's tracks).",
@@ -1663,6 +1677,20 @@
     }
   },
   {
+    "id": "entry/layout.route_connect",
+    "title": "Route one net or pair by goal",
+    "summary": "Route one single-ended net or differential pair by goal with zero coordinates, as one undo step.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6ccb6fbdb8d5242d",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.route_layer_change",
     "title": "Change layer while routing",
     "summary": "Route to a via, change layer there and route on, as one undo step; the outcome names the via (`Outcome::ViaAdded`).",
@@ -1701,6 +1729,34 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "892f04d3b3e05b4d",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.route_report",
+    "title": "Inspect routing completion and stats",
+    "summary": "Report per-net routing status, layers, wirelength, vias, detour factors, and remaining open connections.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.route_space",
+    "title": "Inspect the routing space model",
+    "summary": "The per-layer topological routing space model: free-space triangulation regions, portals with exact clear width and per-net-class capacity, …",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2aa8691d4e57e5df",
       "examples": []
     }
   },
@@ -1982,6 +2038,20 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "aafa0f8c78f2a7f6",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.unroute",
+    "title": "Remove unlocked routed copper",
+    "summary": "Remove unlocked routed tracks and vias for named nets, a pair, explicit ids, or the whole board, as one undo step.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "ae5936a2a28ab0ad",
       "examples": []
     }
   },
@@ -3544,7 +3614,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "7c5a770930c0170f",
+      "schema_digest": "99798b7f77d19ffe",
       "examples": []
     }
   },

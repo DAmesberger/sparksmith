@@ -1,0 +1,751 @@
+//! Topological A* over the per-layer free-space triangulation (`RouteSpace`).
+//!
+//! Shared by Slice A2 (`layout.route_connect`) and Slice A4a (PathFinder
+//! negotiated global routing): callers supply static parameters plus an
+//! optional portal pricing table (history + present congestion penalties).
+//! Ties are broken deterministically by integer-quantised cost and object id.
+use crate::diagnostics::ObjectRef;
+use crate::geometry::Point;
+use crate::ids::Id;
+use crate::layout::limits::BoardRules;
+use crate::layout::route_space::{LayerSpace, RouteSpace, SpaceObstacle, SpacePortal};
+use crate::model::CopperLayer;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
+
+/// One side of a cut bottleneck portal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CutObstacle {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<ObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Id>,
+}
+
+/// A narrow or blocked portal on the boundary separating reachable regions from
+/// the target: explains why a connection cannot pass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CutReport {
+    pub layer: CopperLayer,
+    pub portal: String,
+    pub clear_width_mm: f64,
+    pub needed_mm: f64,
+    pub side_a: CutObstacle,
+    pub side_b: CutObstacle,
+}
+
+/// Parameters for one topological search.
+#[derive(Clone, Debug)]
+pub struct TopoParams {
+    pub net: Id,
+    /// When routing a differential pair, both nets `[positive, negative]` are
+    /// treated as own copper.
+    pub pair_nets: Option<[Id; 2]>,
+    /// Effective track width (or pair envelope `2*w + gap`), mm.
+    pub width: f64,
+    /// Required via pad diameter (or pair via pitch + via diameter), mm.
+    pub via_diameter: f64,
+    /// Hard-allowed routing layers (from net class / stackup).
+    pub allowed_layers: Vec<CopperLayer>,
+    /// Soft-preferred routing layers (lower cost multiplier).
+    pub prefer_layers: Vec<CopperLayer>,
+    /// Reference plane / pour layers that carry a crossing penalty.
+    pub plane_layers: BTreeSet<CopperLayer>,
+    /// Maximum number of layer-change vias allowed for this connection.
+    pub max_vias: u32,
+    /// Equivalent length penalty per via, mm.
+    pub via_cost: f64,
+    /// Cost multiplier for routing on a plane layer.
+    pub plane_layer_factor: f64,
+    /// Cost multiplier for routing on a non-preferred layer when `prefer_layers` is non-empty.
+    pub non_preferred_factor: f64,
+    /// Soft corridor portals `(layer, portal_id)` that receive `corridor_discount`.
+    pub corridor_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Multiplier (< 1.0) applied inside `corridor_portals`.
+    pub corridor_discount: f64,
+    /// Portals explicitly banned (e.g. after a detailed realization failure).
+    pub banned_portals: BTreeSet<(CopperLayer, u32)>,
+    /// Via sites explicitly banned.
+    pub banned_vias: BTreeSet<u32>,
+    /// Counted expansion budget (deterministic, no wall clocks).
+    pub max_expansions: usize,
+}
+
+impl TopoParams {
+    pub fn own_net(&self, net: Option<Id>) -> bool {
+        let Some(n) = net else { return false };
+        if n == self.net {
+            return true;
+        }
+        self.pair_nets.is_some_and(|[p, m]| n == p || n == m)
+    }
+
+    pub fn layer_factor(&self, layer: CopperLayer) -> f64 {
+        let mut f = 1.0;
+        if self.plane_layers.contains(&layer) {
+            f *= self.plane_layer_factor.max(1.0);
+        }
+        if !self.prefer_layers.is_empty() && !self.prefer_layers.contains(&layer) {
+            f *= self.non_preferred_factor.max(1.0);
+        }
+        f
+    }
+}
+
+/// Optional per-portal extra cost and overuse permission used by PathFinder
+/// global routing (Slice A4a).
+#[derive(Clone, Debug, Default)]
+pub struct PortalPricing {
+    /// Additional cost multiplier/penalty per `(layer_idx, portal_id)`.
+    pub penalties: Vec<Vec<f64>>,
+    /// When true, portals with `clear_width_mm > 0` may be crossed even if
+    /// their static single-net capacity is tight (negotiated congestion
+    /// resolves overuse across rounds).
+    pub allow_overuse: bool,
+}
+
+impl PortalPricing {
+    pub fn penalty(&self, layer_idx: usize, portal_id: u32) -> f64 {
+        self.penalties
+            .get(layer_idx)
+            .and_then(|v| v.get(portal_id as usize))
+            .copied()
+            .unwrap_or(0.0)
+    }
+}
+
+/// Precomputed lookup of candidate via sites per `(layer_idx, region_id)`.
+#[derive(Clone, Debug, Default)]
+pub struct SpaceGraphAux {
+    /// For each layer index in `RouteSpace::layers`, map `region_id -> via_site indices`.
+    pub region_vias: Vec<Vec<Vec<usize>>>,
+}
+
+impl SpaceGraphAux {
+    pub fn of(space: &RouteSpace) -> Self {
+        let mut region_vias: Vec<Vec<Vec<usize>>> = space
+            .layers
+            .iter()
+            .map(|l| vec![Vec::new(); l.regions.len()])
+            .collect();
+        for (vi, site) in space.via_sites.iter().enumerate() {
+            for (li, ls) in space.layers.iter().enumerate() {
+                if let Some(&rid) = site.region_by_layer.get(&ls.layer)
+                    && let Some(slot) = region_vias
+                        .get_mut(li)
+                        .and_then(|v| v.get_mut(rid as usize))
+                {
+                    slot.push(vi);
+                }
+            }
+        }
+        Self { region_vias }
+    }
+}
+
+/// One single-layer leg of a topological route.
+#[derive(Clone, Debug)]
+pub struct TopoLeg {
+    pub layer: CopperLayer,
+    pub layer_idx: usize,
+    pub regions: Vec<u32>,
+    pub portals: Vec<u32>,
+    pub start: Point,
+    pub end: Point,
+}
+
+/// Complete multi-layer topological route.
+#[derive(Clone, Debug)]
+pub struct TopoPath {
+    pub legs: Vec<TopoLeg>,
+    /// `(via_position, from_layer, to_layer, via_site_id)`.
+    pub vias: Vec<(Point, CopperLayer, CopperLayer, u32)>,
+    pub cost: f64,
+}
+
+/// Outcome of a topological search.
+#[derive(Clone, Debug)]
+pub enum TopoOutcome {
+    Found(TopoPath),
+    Blocked { cuts: Vec<CutReport> },
+}
+
+/// Check if `portal` can be traversed by `params` (respecting own-net copper,
+/// constraints, bans, and exact clearance unless `allow_overuse` is set).
+pub fn portal_passable(
+    ls: &LayerSpace,
+    portal: &SpacePortal,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    allow_overuse: bool,
+) -> bool {
+    if params.banned_portals.contains(&(ls.layer, portal.id)) {
+        return false;
+    }
+    let (Some(oa), Some(ob)) = (
+        ls.obstacles.get(portal.obs_a as usize),
+        ls.obstacles.get(portal.obs_b as usize),
+    ) else {
+        return false;
+    };
+    if portal.is_constraint {
+        return params.own_net(oa.net)
+            && params.own_net(ob.net)
+            && !oa.is_keepout
+            && !ob.is_keepout;
+    }
+    if allow_overuse {
+        return portal.clear_width_mm > 0.0;
+    }
+    portal_needed_width(oa, ob, rules, params) <= portal.clear_width_mm
+}
+
+/// Exact clear width (mm) required for `params` to pass between `oa` and `ob`.
+pub fn portal_needed_width(
+    oa: &SpaceObstacle,
+    ob: &SpaceObstacle,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+) -> f64 {
+    let ca = if params.own_net(oa.net) && !oa.is_keepout {
+        0.0
+    } else {
+        oa.clearance_to_track(rules, Some(params.net))
+    };
+    let cb = if params.own_net(ob.net) && !ob.is_keepout {
+        0.0
+    } else {
+        ob.clearance_to_track(rules, Some(params.net))
+    };
+    ca + cb + params.width + 1e-4
+}
+
+fn region_traversable(ls: &LayerSpace, region_id: u32, params: &TopoParams) -> bool {
+    let Some(r) = ls.regions.get(region_id as usize) else {
+        return false;
+    };
+    if r.in_keepout {
+        return false;
+    }
+    match r.inside_obstacle {
+        None => true,
+        Some(obs_id) => ls
+            .obstacles
+            .get(obs_id as usize)
+            .is_some_and(|o| params.own_net(o.net) && !o.is_keepout && !o.is_board_edge),
+    }
+}
+
+/// Collect start or goal regions on `ls` around `point` (including regions
+/// touching own-net obstacles near `point`).
+fn seed_regions(
+    ls: &LayerSpace,
+    point: Point,
+    params: &TopoParams,
+    pad_object: Option<ObjectRef>,
+) -> Vec<u32> {
+    let mut out = BTreeSet::new();
+    if let Some(rid) = ls.locate_region(point)
+        && region_traversable(ls, rid, params)
+    {
+        out.insert(rid);
+    }
+    if let Some(obj) = pad_object {
+        for o in &ls.obstacles {
+            if o.object == Some(obj)
+                && let Some(rids) = ls.obstacle_regions.get(&o.id)
+            {
+                for &rid in rids {
+                    if region_traversable(ls, rid, params) {
+                        out.insert(rid);
+                    }
+                }
+            }
+        }
+    }
+    // Also include regions whose vertices are close to `point` (handles
+    // single-vertex circular pads or endpoints sitting directly on a vertex).
+    for o in &ls.obstacles {
+        if params.own_net(o.net)
+            && o.ring
+                .bounds
+                .is_some_and(|b| b.inflated(0.15).contains(point))
+            && let Some(rids) = ls.obstacle_regions.get(&o.id)
+        {
+            for &rid in rids {
+                if region_traversable(ls, rid, params) {
+                    out.insert(rid);
+                }
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(rid) = ls.nearest_region_for(point, Some(params.net))
+    {
+        out.insert(rid);
+    }
+    out.into_iter().collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct NodeKey {
+    layer_idx: usize,
+    region: u32,
+    vias: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ParentEdge {
+    Start,
+    Portal { prev: NodeKey, portal: u32 },
+    Via { prev: NodeKey, via_idx: usize },
+}
+
+/// Quantise a non-negative f64 cost (mm) into a deterministic integer key
+/// (nanometre resolution) for `BinaryHeap` ordering without float NaN issues.
+fn cost_key(mm: f64) -> u64 {
+    if !mm.is_finite() || mm <= 0.0 {
+        0
+    } else {
+        (mm * 1_000_000.0).min((u64::MAX / 2) as f64) as u64
+    }
+}
+
+fn euclid(a: Point, b: Point) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// Run deterministic topological A* from `start` (on `start_layers`) to `end`
+/// (on `end_layers`) over `space`.
+#[allow(clippy::too_many_arguments)]
+pub fn find_path(
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    rules: &BoardRules<'_>,
+    start: Point,
+    start_layers: &[CopperLayer],
+    start_pad: Option<ObjectRef>,
+    end: Point,
+    end_layers: &[CopperLayer],
+    end_pad: Option<ObjectRef>,
+    params: &TopoParams,
+    pricing: &PortalPricing,
+) -> TopoOutcome {
+    let layer_indices: BTreeMap<CopperLayer, usize> = space
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.layer, i))
+        .collect();
+    let allowed: BTreeSet<usize> = params
+        .allowed_layers
+        .iter()
+        .filter_map(|l| layer_indices.get(l).copied())
+        .collect();
+
+    // Seed start states and goal region sets.
+    let mut start_nodes: Vec<(NodeKey, Point)> = Vec::new();
+    for &l in start_layers {
+        let Some(&li) = layer_indices.get(&l) else {
+            continue;
+        };
+        if !allowed.contains(&li) {
+            continue;
+        }
+        if let Some(ls) = space.layers.get(li) {
+            for rid in seed_regions(ls, start, params, start_pad) {
+                start_nodes.push((
+                    NodeKey {
+                        layer_idx: li,
+                        region: rid,
+                        vias: 0,
+                    },
+                    start,
+                ));
+            }
+        }
+    }
+
+    let mut goal_regions: BTreeSet<(usize, u32)> = BTreeSet::new();
+    for &l in end_layers {
+        let Some(&li) = layer_indices.get(&l) else {
+            continue;
+        };
+        if !allowed.contains(&li) {
+            continue;
+        }
+        if let Some(ls) = space.layers.get(li) {
+            for rid in seed_regions(ls, end, params, end_pad) {
+                goal_regions.insert((li, rid));
+            }
+        }
+    }
+
+    if start_nodes.is_empty() || goal_regions.is_empty() {
+        return TopoOutcome::Blocked { cuts: Vec::new() };
+    }
+
+    let via_cap = params.max_vias.min(4) as u8;
+    let mut best_g: BTreeMap<NodeKey, f64> = BTreeMap::new();
+    let mut parent: BTreeMap<NodeKey, (ParentEdge, Point)> = BTreeMap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, u64, NodeKey)>> = BinaryHeap::new();
+
+    for &(key, pt) in &start_nodes {
+        let layer_penalty = space
+            .layers
+            .get(key.layer_idx)
+            .map_or(0.0, |ls| (params.layer_factor(ls.layer) - 1.0) * 0.25);
+        let g = layer_penalty;
+        let h = euclid(pt, end);
+        best_g.insert(key, g);
+        parent.insert(key, (ParentEdge::Start, pt));
+        heap.push(Reverse((cost_key(g + h), cost_key(g), key)));
+    }
+
+    let mut expansions = 0usize;
+    let mut goal_reached: Option<(NodeKey, f64)> = None;
+
+    while let Some(Reverse((_, g_quant, cur))) = heap.pop() {
+        let Some(&cur_g) = best_g.get(&cur) else {
+            continue;
+        };
+        if cost_key(cur_g) < g_quant {
+            continue;
+        }
+        if goal_regions.contains(&(cur.layer_idx, cur.region)) {
+            let cur_pt = parent.get(&cur).map_or(start, |(_, p)| *p);
+            let final_g = cur_g + euclid(cur_pt, end);
+            goal_reached = Some((cur, final_g));
+            break;
+        }
+        expansions += 1;
+        if expansions > params.max_expansions {
+            break;
+        }
+        let Some(ls) = space.layers.get(cur.layer_idx) else {
+            continue;
+        };
+        let Some(reg) = ls.regions.get(cur.region as usize) else {
+            continue;
+        };
+        let cur_pt = parent.get(&cur).map_or(reg.centroid, |(_, p)| *p);
+        let l_factor = params.layer_factor(ls.layer);
+
+        // 1. Same-layer portal transitions.
+        for &pid in &reg.portals {
+            let Some(portal) = ls.portals.get(pid as usize) else {
+                continue;
+            };
+            let Some(next_reg) = portal.other_region(cur.region) else {
+                continue;
+            };
+            if !region_traversable(ls, next_reg, params) {
+                continue;
+            }
+            if !portal_passable(ls, portal, rules, params, pricing.allow_overuse) {
+                continue;
+            }
+            let mid = portal.midpoint();
+            let step_dist = euclid(cur_pt, mid).max(0.01);
+            let corr = if params.corridor_portals.contains(&(ls.layer, pid)) {
+                params.corridor_discount
+            } else {
+                1.0
+            };
+            let congestion = pricing.penalty(cur.layer_idx, pid);
+            let next_g = cur_g + step_dist * l_factor * corr + congestion;
+            let next_key = NodeKey {
+                layer_idx: cur.layer_idx,
+                region: next_reg,
+                vias: cur.vias,
+            };
+            if best_g.get(&next_key).is_none_or(|&old| next_g + 1e-9 < old) {
+                best_g.insert(next_key, next_g);
+                parent.insert(
+                    next_key,
+                    (
+                        ParentEdge::Portal {
+                            prev: cur,
+                            portal: pid,
+                        },
+                        mid,
+                    ),
+                );
+                let h = euclid(mid, end);
+                heap.push(Reverse((cost_key(next_g + h), cost_key(next_g), next_key)));
+            }
+        }
+
+        // 2. Cross-layer via transitions through candidate via sites in this region.
+        if cur.vias < via_cap
+            && let Some(via_indices) = aux
+                .region_vias
+                .get(cur.layer_idx)
+                .and_then(|v| v.get(cur.region as usize))
+        {
+            for &vi in via_indices {
+                let Some(site) = space.via_sites.get(vi) else {
+                    continue;
+                };
+                if params.banned_vias.contains(&site.id)
+                    || site.max_diameter_mm + 1e-6 < params.via_diameter
+                {
+                    continue;
+                }
+                let step_to_via = euclid(cur_pt, site.position) * l_factor;
+                for (&target_layer, &target_region) in &site.region_by_layer {
+                    let Some(&target_li) = layer_indices.get(&target_layer) else {
+                        continue;
+                    };
+                    if target_li == cur.layer_idx || !allowed.contains(&target_li) {
+                        continue;
+                    }
+                    let Some(target_ls) = space.layers.get(target_li) else {
+                        continue;
+                    };
+                    if !region_traversable(target_ls, target_region, params) {
+                        continue;
+                    }
+                    let next_g = cur_g + step_to_via + params.via_cost;
+                    let next_key = NodeKey {
+                        layer_idx: target_li,
+                        region: target_region,
+                        vias: cur.vias + 1,
+                    };
+                    if best_g.get(&next_key).is_none_or(|&old| next_g + 1e-9 < old) {
+                        best_g.insert(next_key, next_g);
+                        parent.insert(
+                            next_key,
+                            (
+                                ParentEdge::Via {
+                                    prev: cur,
+                                    via_idx: vi,
+                                },
+                                site.position,
+                            ),
+                        );
+                        let h = euclid(site.position, end);
+                        heap.push(Reverse((cost_key(next_g + h), cost_key(next_g), next_key)));
+                    }
+                }
+            }
+        }
+    }
+
+    let Some((end_key, total_cost)) = goal_reached else {
+        let cuts = diagnose_cuts(
+            space,
+            aux,
+            rules,
+            &start_nodes,
+            &allowed,
+            start,
+            end,
+            params,
+        );
+        return TopoOutcome::Blocked { cuts };
+    };
+
+    // Reconstruct path in forward order.
+    let mut chain: Vec<(NodeKey, ParentEdge)> = Vec::new();
+    let mut cursor = end_key;
+    while let Some(&(edge, _)) = parent.get(&cursor) {
+        chain.push((cursor, edge));
+        match edge {
+            ParentEdge::Start => break,
+            ParentEdge::Portal { prev, .. } | ParentEdge::Via { prev, .. } => {
+                cursor = prev;
+            }
+        }
+    }
+    chain.reverse();
+
+    let mut legs: Vec<TopoLeg> = Vec::new();
+    let mut vias: Vec<(Point, CopperLayer, CopperLayer, u32)> = Vec::new();
+
+    for &(node, edge) in &chain {
+        let Some(ls) = space.layers.get(node.layer_idx) else {
+            continue;
+        };
+        match edge {
+            ParentEdge::Start => {
+                legs.push(TopoLeg {
+                    layer: ls.layer,
+                    layer_idx: node.layer_idx,
+                    regions: vec![node.region],
+                    portals: Vec::new(),
+                    start,
+                    end,
+                });
+            }
+            ParentEdge::Portal { portal, .. } => {
+                if let Some(leg) = legs.last_mut() {
+                    leg.portals.push(portal);
+                    leg.regions.push(node.region);
+                }
+            }
+            ParentEdge::Via { via_idx, .. } => {
+                if let Some(site) = space.via_sites.get(via_idx) {
+                    if let Some(prev_leg) = legs.last_mut() {
+                        prev_leg.end = site.position;
+                        vias.push((site.position, prev_leg.layer, ls.layer, site.id));
+                    }
+                    legs.push(TopoLeg {
+                        layer: ls.layer,
+                        layer_idx: node.layer_idx,
+                        regions: vec![node.region],
+                        portals: Vec::new(),
+                        start: site.position,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+    if let Some(last) = legs.last_mut() {
+        last.end = end;
+    }
+
+    TopoOutcome::Found(TopoPath {
+        legs,
+        vias,
+        cost: total_cost,
+    })
+}
+
+/// Find the narrow/blocked portals on the cut frontier separating the regions
+/// reachable from `start_nodes` from the unreachable part of the board.
+#[allow(clippy::too_many_arguments)]
+fn diagnose_cuts(
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    rules: &BoardRules<'_>,
+    start_nodes: &[(NodeKey, Point)],
+    allowed: &BTreeSet<usize>,
+    start: Point,
+    end: Point,
+    params: &TopoParams,
+) -> Vec<CutReport> {
+    let mut visited: BTreeSet<(usize, u32)> = BTreeSet::new();
+    let mut queue: VecDeque<(usize, u32)> = VecDeque::new();
+    for &(k, _) in start_nodes {
+        if visited.insert((k.layer_idx, k.region)) {
+            queue.push_back((k.layer_idx, k.region));
+        }
+    }
+    let layer_indices: BTreeMap<CopperLayer, usize> = space
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (l.layer, i))
+        .collect();
+
+    while let Some((li, rid)) = queue.pop_front() {
+        let Some(ls) = space.layers.get(li) else {
+            continue;
+        };
+        let Some(reg) = ls.regions.get(rid as usize) else {
+            continue;
+        };
+        for &pid in &reg.portals {
+            let Some(p) = ls.portals.get(pid as usize) else {
+                continue;
+            };
+            let Some(other) = p.other_region(rid) else {
+                continue;
+            };
+            if region_traversable(ls, other, params)
+                && portal_passable(ls, p, rules, params, false)
+                && visited.insert((li, other))
+            {
+                queue.push_back((li, other));
+            }
+        }
+        if params.max_vias > 0
+            && let Some(vias) = aux.region_vias.get(li).and_then(|v| v.get(rid as usize))
+        {
+            for &vi in vias {
+                let Some(site) = space.via_sites.get(vi) else {
+                    continue;
+                };
+                if site.max_diameter_mm + 1e-6 < params.via_diameter {
+                    continue;
+                }
+                for (&tl, &tr) in &site.region_by_layer {
+                    if let Some(&tli) = layer_indices.get(&tl)
+                        && allowed.contains(&tli)
+                        && space
+                            .layers
+                            .get(tli)
+                            .is_some_and(|tls| region_traversable(tls, tr, params))
+                        && visited.insert((tli, tr))
+                    {
+                        queue.push_back((tli, tr));
+                    }
+                }
+            }
+        }
+    }
+
+    // Collect non-wall frontier portals separating visited from unvisited free space.
+    let mut candidates: Vec<(f64, u32, CutReport)> = Vec::new();
+    let mut seen_portals: BTreeSet<(usize, u32)> = BTreeSet::new();
+    for &(li, rid) in &visited {
+        let Some(ls) = space.layers.get(li) else {
+            continue;
+        };
+        let Some(reg) = ls.regions.get(rid as usize) else {
+            continue;
+        };
+        for &pid in &reg.portals {
+            if !seen_portals.insert((li, pid)) {
+                continue;
+            }
+            let Some(p) = ls.portals.get(pid as usize) else {
+                continue;
+            };
+            let Some(other) = p.other_region(rid) else {
+                continue;
+            };
+            if visited.contains(&(li, other)) {
+                continue;
+            }
+            let (Some(oa), Some(ob)) = (
+                ls.obstacles.get(p.obs_a as usize),
+                ls.obstacles.get(p.obs_b as usize),
+            ) else {
+                continue;
+            };
+            if p.is_constraint && oa.is_board_edge && ob.is_board_edge {
+                continue;
+            }
+            let needed = portal_needed_width(oa, ob, rules, params);
+            let mid = p.midpoint();
+            let dist_to_line = crate::geometry::segment_distance(mid, start, end);
+            let report = CutReport {
+                layer: ls.layer,
+                portal: ls.portal_name(p),
+                clear_width_mm: (p.clear_width_mm * 10_000.0).round() / 10_000.0,
+                needed_mm: (needed * 10_000.0).round() / 10_000.0,
+                side_a: CutObstacle {
+                    label: oa.label.clone(),
+                    object: oa.object,
+                    net: oa.net,
+                },
+                side_b: CutObstacle {
+                    label: ob.label.clone(),
+                    object: ob.object,
+                    net: ob.net,
+                },
+            };
+            candidates.push((dist_to_line, pid, report));
+        }
+    }
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    candidates.into_iter().take(6).map(|(_, _, c)| c).collect()
+}

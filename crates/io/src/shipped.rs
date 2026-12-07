@@ -62,6 +62,8 @@ pub enum Shelf {
     Generators,
     /// What a new project starts with (`defaults/`).
     Defaults,
+    /// Routing cost profiles and solver budgets (`routing/*.json`).
+    Routing,
     /// Marking artwork artwork templates name by id (`artwork/<id>.svg`):
     /// optional, installed with the library data that holds it (makers'
     /// marks are not part of Sparksmith's own repository).
@@ -85,6 +87,7 @@ impl Shelf {
             Self::Showcase => "showcase",
             Self::Generators => "generators",
             Self::Defaults => "defaults",
+            Self::Routing => "routing",
             Self::Artwork => "artwork",
         }
     }
@@ -239,6 +242,25 @@ impl ShippedLibrary {
         names.sort();
         Ok(names)
     }
+}
+
+/// Load a shipped routing profile (`library/routing/<id>.json`).
+pub fn load_routing_profile(
+    id: &str,
+) -> Result<sparksmith_core::layout::autoroute::RoutingProfile> {
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::Invalid(format!(
+            "routing profile id {id:?} must contain only ASCII letters, digits, '-' or '_'"
+        )));
+    }
+    let shipped = ShippedLibrary::locate()?;
+    let bytes = shipped.read(Shelf::Routing, &format!("{id}.json"), 64 * 1024)?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| Error::Invalid(format!("invalid routing profile {id:?}: {e}")))
 }
 
 /// Where an executable at `exe` may find the library, in search order.

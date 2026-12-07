@@ -76,7 +76,14 @@ impl Session {
         let _context = self.engine.enter_context();
         let found =
             generators::search(self.engine.document(), text, descriptions).unwrap_or_default();
-        let (presets, _) = generators::find_presets(self.engine.document(), text, descriptions, 8);
+        // Fall back to shipped generator presets (such as `fiducial` or
+        // mounting holes) only when the generic-part grammar found no direct
+        // matches, keeping ordinary passive/connector searches compact.
+        let presets = if found.is_empty() {
+            generators::find_presets(self.engine.document(), text, descriptions, 4).0
+        } else {
+            Vec::new()
+        };
         if found.is_empty() && presets.is_empty() {
             return;
         }

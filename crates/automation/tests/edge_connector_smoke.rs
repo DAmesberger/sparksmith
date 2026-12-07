@@ -839,7 +839,12 @@ fn place(board: &mut Board, edges: &Edges, [j1, j2]: [u64; 2]) -> Fallible {
         }
     }
     assert!(near(board.pad("J2", "B12")?.0, board.pad("J2", "A1")?.0));
-    assert_eq!(board.errors()?, vec![]);
+    let non_unrouted: Vec<_> = board
+        .errors()?
+        .into_iter()
+        .filter(|e| e.code != "board.unrouted")
+        .collect();
+    assert_eq!(non_unrouted, vec![]);
     Ok(())
 }
 

@@ -340,8 +340,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // then assist.review_report; then assist.pinout_rows; then
     // library.source.personal; then library.publish_to_registry; then
     // library.my_parts, library.set_part_visibility and
-    // library.withdraw_part.
-    assert_eq!(catalog.len(), 87);
+    // library.withdraw_part; then layout.route_connect, layout.unroute,
+    // layout.autoroute and layout.route_report.
+    assert_eq!(catalog.len(), 91);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(

@@ -49,8 +49,10 @@ fn the_catalog_has_its_293_entries() {
     // assist.review_report; then assist.pinout_rows; then
     // library.source.personal; then library.publish_to_registry; then
     // library.my_parts, library.set_part_visibility and
-    // library.withdraw_part.
-    assert_eq!(metadata::entries().len(), 330);
+    // library.withdraw_part; then the autorouter entries layout.route_space,
+    // layout.route_connect, layout.unroute, layout.autoroute and
+    // layout.route_report.
+    assert_eq!(metadata::entries().len(), 335);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

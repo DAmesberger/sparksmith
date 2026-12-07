@@ -343,6 +343,17 @@ pub fn assign_tips(entries: &[TipEntry<'_>]) -> Vec<String> {
             *tip = Some(pair.iter().collect());
         }
     }
+    // Last resort when every letter of a short title (such as "3D part") is
+    // already taken by single-letter tips: assign the first unused letter.
+    for &i in &order {
+        if let Some(tip @ None) = tips.get_mut(i)
+            && let Some(letter) =
+                ('A'..='Z').find(|c| !taken.contains(c) && !doubles.iter().any(|d| d[0] == *c))
+        {
+            taken.insert(letter);
+            *tip = Some(letter.to_string());
+        }
+    }
     tips.into_iter().map(Option::unwrap_or_default).collect()
 }
 

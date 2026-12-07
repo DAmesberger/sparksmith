@@ -15,6 +15,7 @@ mod no_builtin_data;
 mod package;
 mod raw_keys;
 mod release;
+mod route_space;
 mod test_frames;
 mod ui_containers;
 mod ui_forms;
@@ -157,6 +158,7 @@ fn run() -> Result<()> {
             layers::check()?;
             core_modules::check()?;
             connectivity::check()?;
+            route_space::check()?;
             copper_source::check()?;
             f64_lengths::check()?;
             surface(&["--check".into()])?;
@@ -210,6 +212,7 @@ fn run() -> Result<()> {
         "layers" => layers::check(),
         "core-modules" => core_modules::check(),
         "connectivity" => connectivity::check(),
+        "route-space" => route_space::check(),
         "copper-source" => copper_source::check(),
         "f64-lengths" => f64_lengths::check(),
         "clean-room" => clean_room::check(),
