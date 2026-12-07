@@ -1336,6 +1336,7 @@ impl LibrarySources {
 
     /// Add a folder as a source (enabled, writable) and rescan.
     pub fn add(&mut self, path: PathBuf) -> Result<(), String> {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
         if self.settings.sources.iter().any(|s| s.path == path) {
             return Err(format!("{} is already a library source", path.display()));
         }
@@ -2406,6 +2407,14 @@ mod tests {
         sources.add(library.clone())?;
         assert!(matches!(sources.sources()[0].status, Status::Loading));
         assert!(sources.add(library.clone()).is_err());
+        // Non-canonical spellings (e.g. `..` segments or Windows 8.3 short paths)
+        // resolve to the same canonical source and are refused as duplicates.
+        let alias = library.join(".").join("..").join("team");
+        assert!(sources.add(alias).is_err());
+        assert_eq!(
+            sources.sources()[0].setting.path,
+            std::fs::canonicalize(&library)?
+        );
         sources.wait()?;
         let view = &sources.sources()[0];
         assert_eq!(view.name, "Team parts");
