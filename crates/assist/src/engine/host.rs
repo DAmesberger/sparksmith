@@ -348,7 +348,7 @@ impl AppHost<'_> {
             let logged = self.facts.request_log.len();
             let before = (
                 self.tally.requests,
-                self.tally.usage.input_tokens,
+                self.tally.usage.prompt(),
                 self.tally.usage.output_tokens,
             );
             let open = OpenStep {
@@ -468,7 +468,7 @@ impl AppHost<'_> {
             });
             answered.samples.push(Usage {
                 requests: self.tally.requests.saturating_sub(before.0),
-                input_tokens: self.tally.usage.input_tokens.saturating_sub(before.1),
+                input_tokens: self.tally.usage.prompt().saturating_sub(before.1),
                 output_tokens: self.tally.usage.output_tokens.saturating_sub(before.2),
             });
             turn.requests = self
@@ -513,7 +513,7 @@ impl AppHost<'_> {
         let mut answered = ModelAnswered::default();
         let (requests, input, output) = (
             self.tally.requests,
-            self.tally.usage.input_tokens,
+            self.tally.usage.prompt(),
             self.tally.usage.output_tokens,
         );
         let before = super::drive::Reasoning {
@@ -526,7 +526,7 @@ impl AppHost<'_> {
         }
         answered.usage = Usage {
             requests: self.tally.requests.saturating_sub(requests),
-            input_tokens: self.tally.usage.input_tokens.saturating_sub(input),
+            input_tokens: self.tally.usage.prompt().saturating_sub(input),
             output_tokens: self.tally.usage.output_tokens.saturating_sub(output),
         };
         answered.reasoning = super::drive::Reasoning {

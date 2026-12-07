@@ -149,6 +149,7 @@ impl App {
                     {
                         self.generators.stop_chat();
                         self.files.cancel_run_new();
+                        self.files.cancel_run_save();
                         self.assistant.stop();
                     }
                 }
@@ -552,6 +553,7 @@ impl App {
                         self.preparing = None;
                         self.generators.stop_chat();
                         self.files.cancel_run_new();
+                        self.files.cancel_run_save();
                         self.assistant.stop();
                     }
                 }
@@ -570,7 +572,10 @@ impl App {
             if self.preparing.is_some() {
                 return;
             }
-            if self.assistant.held.is_some() || self.assistant.new_held.is_some() {
+            if self.assistant.held.is_some()
+                || self.assistant.new_held.is_some()
+                || self.assistant.save_held.is_some()
+            {
                 return;
             }
             let Some(job) = &self.assistant.run else {

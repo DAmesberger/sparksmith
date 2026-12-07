@@ -419,20 +419,28 @@ impl App {
                 );
                 kit::hint(
                     ui,
-                    "Edits join your undo history. Files and publishing ask you here.",
+                    "Edits join your undo history. Exports and publishing ask you here; saving stays yours.",
                     "Opening, saving and starting projects stay yours: an assistant cannot do them. An assistant's change is refused while you type, drag or have a menu, dialog or review open. A new token is made each time you turn this on; it stays in a file only you can read.",
                 );
             });
             kit::section(ui, "live-config", "Configuration", true, None, |ui| {
                 kit::note(ui, "Add this server to your assistant's MCP settings:");
-                ui.label(egui::RichText::new(&config).monospace());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&config).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
                 kit::actions(ui, |ui| {
                     if ui_kit::button(ui, "Copy", Button::Enabled(true)).clicked() {
                         copy = Some(config.clone());
                     }
                 });
                 kit::note(ui, "Claude Code:");
-                ui.label(egui::RichText::new(&claude).monospace());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(&claude).monospace())
+                        .wrap()
+                        .selectable(true),
+                );
                 kit::actions(ui, |ui| {
                     if ui_kit::button(ui, "Copy command", Button::Enabled(true)).clicked() {
                         copy = Some(claude.clone());

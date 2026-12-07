@@ -1817,6 +1817,7 @@ impl Session {
                     Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
                 )?)?;
                 if let Some((text, limit)) = searched {
+                    self.add_shipped(&text, &mut reply);
                     self.add_generic(&text, &mut reply);
                     self.add_online(&text, limit, &mut reply);
                 }

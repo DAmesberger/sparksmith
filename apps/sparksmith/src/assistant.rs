@@ -259,6 +259,9 @@ pub struct Assistant {
     /// A run's `project.new` waiting on the person's answer to the
     /// unsaved-changes question, answered once that ends.
     pub new_held: Option<crate::assistant::worker::ToolRequest>,
+    /// A chat/run `project.save` on an untitled project waiting on the native
+    /// Save As dialog, answered once the person picks a file or cancels.
+    pub save_held: Option<crate::assistant::worker::ToolRequest>,
     /// The library browser's generation the session's sources mirror.
     pub mirrored: Option<u64>,
     /// A question card the turn waits on.
@@ -310,6 +313,7 @@ impl Default for Assistant {
             turn: None,
             held: None,
             new_held: None,
+            save_held: None,
             mirrored: None,
             asking: None,
             session: Session::lending(),
@@ -374,9 +378,10 @@ impl Assistant {
         {
             card.answer = Some(questions::Answered::Stopped);
         }
-        // Drop a held `project.new` request so `WindowDesk::ask` unblocks
-        // immediately instead of hanging on a cancelled run.
+        // Drop held `project.new` / `project.save` requests so `WindowDesk::ask`
+        // unblocks immediately instead of hanging on a cancelled run.
         let _ = self.new_held.take();
+        let _ = self.save_held.take();
     }
 
     /// Another project opened: its conversation starts empty, and a turn

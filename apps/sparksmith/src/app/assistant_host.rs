@@ -407,6 +407,7 @@ impl App {
             Action::Stop => {
                 self.generators.stop_chat();
                 self.files.cancel_run_new();
+                self.files.cancel_run_save();
                 self.assistant.stop();
             }
             Action::Answer { id, allow } => self.assistant_answer(ctx, id, allow),
@@ -727,6 +728,21 @@ impl App {
             .as_str()
             .unwrap_or_default()
             .to_owned();
+        // `act project.save` without a path on an untitled project cannot
+        // succeed through the bare gate: open the native Save As dialog
+        // directly (the dialog is both folder picker and permission).
+        if request.verb == sparksmith_assist::verbs::ACT
+            && shown == "project.save"
+            && self.files.path().is_none()
+            && request.input["params"]["path"]
+                .as_str()
+                .is_none_or(|p| p.trim().is_empty())
+            && self.files.ask_save_for_run()
+        {
+            self.assistant.save_held = Some(request);
+            self.assistant.conversation.state = State::Waiting;
+            return;
+        }
         if request.verb == sparksmith_assist::verbs::SHOW
             && shown != ASK
             && !allowed
@@ -839,6 +855,13 @@ impl App {
             self.assistant.new_held = Some(request);
             return;
         }
+        // Auto-follow the workspace the assistant is actively editing when
+        // moving the person's view is allowed without asking (default), so
+        // they watch schematic/PCB changes live instead of staring at an empty
+        // canvas.
+        if self.engine.revision() != from.0 && permissions.view == Rule::Always {
+            self.follow_assistant_edit(&from.1.project);
+        }
         // The chat's own call: what it changed is the turn's.
         if request.run.is_none()
             && let Some(turn) = self.assistant.turn.as_mut()
@@ -927,6 +950,69 @@ impl App {
                 "code": "file.kept", "message": why}})),
         };
         let _ = request.reply.send(called);
+    }
+
+    /// Answer a held `project.save` on an untitled project once the person
+    /// finishes or cancels the native Save As dialog.
+    pub(super) fn serve_run_save(&mut self) {
+        let Some(ended) = self.files.take_run_save() else {
+            return;
+        };
+        let Some(request) = self.assistant.save_held.take() else {
+            return;
+        };
+        self.assistant.conversation.state = State::Running;
+        let revision = self.engine.revision();
+        let called = match ended {
+            Ok(path) => Called {
+                envelope: json!({
+                    "ok": true,
+                    "result": {
+                        "path": path.display().to_string(),
+                        "revision": revision,
+                    }
+                }),
+                before: revision,
+                after: revision,
+            },
+            Err(why) => Called::refused(json!({
+                "ok": false,
+                "error": {
+                    "code": "gate.denied",
+                    "message": why,
+                }
+            })),
+        };
+        let _ = request.reply.send(called);
+    }
+
+    /// Switch the visible workspace when an assistant edit modified Schematic
+    /// or PCB layout objects, so the person sees the work live.
+    fn follow_assistant_edit(&mut self, before: &sparksmith_core::Project) {
+        let after = self.engine.project();
+        let pcb_changed = after.placements != before.placements
+            || after.tracks != before.tracks
+            || after.vias != before.vias
+            || after.fills != before.fills
+            || after.keepouts != before.keepouts
+            || after.board_texts != before.board_texts
+            || after.board_size != before.board_size
+            || after.board_shape != before.board_shape
+            || after.part_dimensions != before.part_dimensions;
+        let schematic_changed = after.sheets != before.sheets
+            || after.instances != before.instances
+            || after.occurrences != before.occurrences
+            || after.wires != before.wires
+            || after.labels != before.labels
+            || after.junctions != before.junctions;
+        if pcb_changed {
+            if self.workspace != super::Workspace::Pcb {
+                self.workspace = super::Workspace::Pcb;
+                self.pcb.set_3d(false);
+            }
+        } else if schematic_changed && self.workspace != super::Workspace::Schematic {
+            self.workspace = super::Workspace::Schematic;
+        }
     }
 
     /// Hold `request` as an Ask card about `question`.

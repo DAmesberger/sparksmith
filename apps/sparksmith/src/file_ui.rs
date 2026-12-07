@@ -658,6 +658,9 @@ pub struct FileUi {
     /// A New asked for a run (an import that makes a new project): the
     /// unsaved-changes question is open for it, then how it ended.
     run_new: RunNew,
+    /// A Save As asked for the assistant on an untitled project: the native
+    /// save dialog is open for it, then the saved path or refusal.
+    run_save: RunSave,
 }
 /// A New asked for a run, through the person's own unsaved-changes
 /// question ([`FileUi::ask_new_for_run`]).
@@ -668,6 +671,15 @@ pub enum RunNew {
     Asking,
     /// The new project was made (`Ok`), or the person kept theirs open.
     Ended(Result<(), String>),
+}
+/// A Save As asked for the assistant on an untitled project
+/// ([`FileUi::ask_save_for_run`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+enum RunSave {
+    #[default]
+    None,
+    Asking,
+    Ended(Result<PathBuf, String>),
 }
 impl FileUi {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Self {
@@ -722,6 +734,7 @@ impl FileUi {
             now: 0.0,
             close_pending: false,
             run_new: RunNew::None,
+            run_save: RunSave::None,
             writing: None,
 
             access: (0.0, PathBuf::new()),
@@ -833,6 +846,38 @@ impl FileUi {
             RunNew::Ended(ended) => Some(ended),
             other => {
                 self.run_new = other;
+                None
+            }
+        }
+    }
+    /// The assistant asks to save an untitled project: open the native Save As
+    /// dialog so the person chooses a file directly instead of typing a raw
+    /// path. `false` when another file operation or prompt is already active.
+    pub fn ask_save_for_run(&mut self) -> bool {
+        if self.busy() || self.prompting() || self.run_save == RunSave::Asking {
+            return false;
+        }
+        self.save(true, None);
+        if self.busy() {
+            self.run_save = RunSave::Asking;
+            true
+        } else {
+            false
+        }
+    }
+    /// Cancel tracking of an assistant-triggered Save As (e.g. on Stop).
+    pub fn cancel_run_save(&mut self) {
+        self.run_save = RunSave::None;
+    }
+    /// How the assistant's Save As ended, once: saved path, or cancelled/failed.
+    pub fn take_run_save(&mut self) -> Option<Result<PathBuf, String>> {
+        if self.run_save == RunSave::Asking && !self.busy() && !self.prompting() {
+            self.run_save = RunSave::Ended(Err("Save cancelled by the person.".to_owned()));
+        }
+        match std::mem::take(&mut self.run_save) {
+            RunSave::Ended(ended) => Some(ended),
+            other => {
+                self.run_save = other;
                 None
             }
         }
@@ -1522,6 +1567,9 @@ impl FileUi {
                         self.controller.unsaved = in_use.copy;
                     }
                     self.controller.cancel(&ticket, Kind::Save);
+                    if self.run_save == RunSave::Asking {
+                        self.run_save = RunSave::Ended(Err(said.clone()));
+                    }
                     self.status = Some((Level::Error, said.clone()));
                     self.not_saved = Some(NotSaved {
                         path,
@@ -1532,6 +1580,9 @@ impl FileUi {
                 }
                 Ok(Wrote::Protected(said)) => {
                     self.controller.cancel(&ticket, Kind::Save);
+                    if self.run_save == RunSave::Asking {
+                        self.run_save = RunSave::Ended(Err(said.clone()));
+                    }
                     self.status = Some((Level::Error, said.clone()));
                     self.not_saved = Some(NotSaved {
                         path,
@@ -1589,6 +1640,9 @@ impl FileUi {
                         if current {
                             self.clear_recovery(false);
                         }
+                        if self.run_save == RunSave::Asking {
+                            self.run_save = RunSave::Ended(Ok(path.clone()));
+                        }
                         if !given.is_empty() {
                             self.effects.push(Effect::FirstSave {
                                 given,
@@ -1602,6 +1656,9 @@ impl FileUi {
                 }
                 Err(error) => {
                     self.controller.cancel(&ticket, Kind::Save);
+                    if self.run_save == RunSave::Asking {
+                        self.run_save = RunSave::Ended(Err(format!("Save failed: {error}")));
+                    }
                     self.status = Some((Level::Error, format!("Save failed: {error}")));
                 }
             },

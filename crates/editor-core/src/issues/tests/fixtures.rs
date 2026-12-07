@@ -116,19 +116,24 @@ fn titles(report: &IssueReport) -> Vec<&str> {
 }
 
 #[test]
-fn the_demo_reports_unrouted_copper_and_missing_parts_as_to_do() -> Fallible<()> {
+fn the_demo_reports_unrouted_copper_as_error_and_missing_parts_as_to_do() -> Fallible<()> {
     let engine = Engine::demo()?;
     let report = well_formed(&engine)?;
+    let errors: Vec<&IssueRow> = report
+        .rows
+        .iter()
+        .filter(|r| r.severity == Severity::Error)
+        .collect();
+    assert!(
+        errors.iter().any(|r| r.group.code == "board.unrouted"),
+        "{:?}",
+        titles(&report)
+    );
     let to_do: Vec<&IssueRow> = report
         .rows
         .iter()
         .filter(|r| r.severity == Severity::ToDo)
         .collect();
-    assert!(
-        to_do.iter().any(|r| r.group.code == "board.unrouted"),
-        "{:?}",
-        titles(&report)
-    );
     let no_part: Vec<&str> = to_do
         .iter()
         .filter(|r| r.group.code == rules::NO_PART)

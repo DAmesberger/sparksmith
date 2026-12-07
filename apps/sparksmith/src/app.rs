@@ -2180,9 +2180,10 @@ impl eframe::App for App {
         open_timing::report(self.open_timing.frame(pcb_3d, std::time::Instant::now()));
         self.scene.receive();
         self.poll_sheet(&ctx);
-        self.refill_fills(&ctx);
         self.file_effects(&ctx);
+        self.refill_fills(&ctx);
         self.serve_run_new();
+        self.serve_run_save();
         self.recent_projects(&ctx);
         // What a generator's answer lets run.
         self.serve_generator_wait(&ctx);

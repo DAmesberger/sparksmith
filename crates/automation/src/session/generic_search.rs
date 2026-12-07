@@ -19,26 +19,79 @@ use sparksmith_core::catalog::generic::{self, generators};
 use sparksmith_core::instances;
 
 impl Session {
-    /// Add the generic parts `text` reads as to a `library.search` reply,
-    /// under `generic`. Nothing is added when it reads as none or no
-    /// generator is shipped.
+    /// Add shipped built-in parts matching `text` (such as `gct-usb4105`
+    /// USB-C receptacle) to a `library.search` reply under `shipped`, so the
+    /// assistant discovers shipped components and mechanical part files
+    /// without guessing `library.part_files`.
+    pub(super) fn add_shipped(&self, text: &str, reply: &mut Value) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let Ok(parts) = super::shipped_parts::builtin_parts() else {
+            return;
+        };
+        let found = parts.find(text);
+        if found.is_empty() {
+            return;
+        }
+        let hits: Vec<Value> = found
+            .into_iter()
+            .map(|part| {
+                if let Some(bundle) = &part.component {
+                    json!({
+                        "name": part.name,
+                        "title": part.title,
+                        "summary": part.summary,
+                        "kind": "component",
+                        "place": {
+                            "op": "library.place_from_folder",
+                            "params": {
+                                "library": bundle.library,
+                                "lineage": bundle.root.lineage,
+                                "revision": bundle.root.revision,
+                            }
+                        }
+                    })
+                } else {
+                    json!({
+                        "name": part.name,
+                        "title": part.title,
+                        "summary": part.summary,
+                        "kind": if part.mechanical { "mechanical" } else { "package_body" },
+                    })
+                }
+            })
+            .collect();
+        reply["shipped"] = Value::Array(hits);
+    }
+
+    /// Add the generic parts and shipped generator presets `text` reads as
+    /// to a `library.search` reply, under `generic`. Nothing is added when
+    /// it reads as none or no generator is shipped.
     pub(super) fn add_generic(&self, text: &str, reply: &mut Value) {
         let descriptions = self.shipped_descriptions();
         if descriptions.is_empty() {
             return;
         }
         let _context = self.engine.enter_context();
-        let Ok(found) = generators::search(self.engine.document(), text, descriptions) else {
-            return;
-        };
-        if found.is_empty() {
+        let found =
+            generators::search(self.engine.document(), text, descriptions).unwrap_or_default();
+        let (presets, _) = generators::find_presets(self.engine.document(), text, descriptions, 8);
+        if found.is_empty() && presets.is_empty() {
             return;
         }
         let project = self.engine.project();
         let library = &project.library;
-        let hints: Vec<Value> = found
+        let mut seen_presets: Vec<(&str, &str)> = Vec::new();
+        let mut hints: Vec<Value> = found
             .iter()
             .map(|candidate| {
+                if let Some(preset) = candidate.preset.as_deref() {
+                    seen_presets.push((candidate.generator.as_str(), preset));
+                }
+                if let Some(preset) = candidate.covers_preset.as_deref() {
+                    seen_presets.push((candidate.generator.as_str(), preset));
+                }
                 let mut hint = json!({
                     "name": candidate.name,
                     "standing": generators::standing_words(&candidate.standing),
@@ -72,7 +125,42 @@ impl Session {
                 hint
             })
             .collect();
-        reply["generic"] = Value::Array(hints);
+        for hit in presets {
+            if seen_presets
+                .iter()
+                .any(|(g, p)| *g == hit.generator && *p == hit.preset)
+            {
+                continue;
+            }
+            let mut hint = json!({
+                "name": hit.name,
+                "generator": hit.generator,
+                "preset": hit.preset,
+                "standing": generators::standing_words(&hit.standing),
+            });
+            if let Some(why) = generators::refusal_of(&hit.standing) {
+                hint["refused"] = json!(why);
+            } else if let Some(component) = generators::component_of(&hit.standing) {
+                hint["component"] = json!(component);
+                if let Some(physical) =
+                    instances::first_choices(project, component).and_then(|c| c.physical)
+                {
+                    hint["physical"] = json!(physical);
+                }
+            } else {
+                hint["make"] = json!({"op": "library.generate_part", "params": {
+                    "generator": hit.generator,
+                    "scope": "component",
+                    "preset": hit.preset,
+                    "params": {},
+                    "name": hit.name,
+                }});
+            }
+            hints.push(hint);
+        }
+        if !hints.is_empty() {
+            reply["generic"] = Value::Array(hints);
+        }
     }
 
     /// The shipped generators' descriptions, read once per session.
@@ -179,5 +267,46 @@ mod tests {
         );
         let third = cached_descriptions(&cache, || Err(refused("generator.pending")));
         assert_eq!(third, second);
+    }
+
+    #[test]
+    fn library_search_finds_shipped_usbc_and_fiducial_generator()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::fixture(sparksmith_core::Engine::demo()?);
+        let usb =
+            session.dispatch(json!({"command": "library.search", "params": {"query": "USB-C"}}));
+        assert_eq!(usb["ok"], true, "{usb}");
+        let shipped = usb["result"]["shipped"]
+            .as_array()
+            .ok_or("expected shipped hits for USB-C")?;
+        assert!(
+            shipped
+                .iter()
+                .any(|h| h["name"] == "gct-usb4105"
+                    && h["place"]["op"] == "library.place_from_folder"),
+            "{shipped:?}"
+        );
+
+        let fid =
+            session.dispatch(json!({"command": "library.search", "params": {"query": "fiducial"}}));
+        assert_eq!(fid["ok"], true, "{fid}");
+        let generic = fid["result"]["generic"]
+            .as_array()
+            .ok_or("expected generic preset hits for fiducial")?;
+        assert!(
+            generic.iter().any(|h| h["generator"] == "fiducial"
+                && h["make"]["op"] == "library.generate_part"),
+            "{generic:?}"
+        );
+
+        // Calling layout.place_part_file on a shipped electrical component must refuse cleanly.
+        let dummy = session.dispatch(json!({
+            "command": "layout.place_part_file",
+            "params": {"expected_revision": session.engine().revision(), "builtin": "gct-usb4105", "position": [10.0, 10.0]}
+        }));
+        assert_eq!(dummy["ok"], false, "{dummy}");
+        let msg = dummy["error"]["message"].as_str().unwrap_or_default();
+        assert!(msg.contains("library.place_from_folder"), "{msg}");
+        Ok(())
     }
 }

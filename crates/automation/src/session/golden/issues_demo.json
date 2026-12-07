@@ -2,9 +2,9 @@
   "report": "issues",
   "result": {
     "counts": {
-      "error": 2,
+      "error": 3,
       "info": 0,
-      "to_do": 3,
+      "to_do": 2,
       "warning": 0
     },
     "coverage": "Publish checks, completeness, electrical rules and board checks",
@@ -67,6 +67,53 @@
         "title": "R2 pin 2 unconnected"
       },
       {
+        "also": [
+          {
+            "blocks": null,
+            "code": "board.unrouted",
+            "message": "Unrouted: R2 pad 1 (N2)",
+            "objects": [
+              {
+                "instance": 10,
+                "kind": "pad",
+                "pad": 1
+              },
+              {
+                "id": 2,
+                "kind": "net"
+              }
+            ]
+          }
+        ],
+        "area": "board",
+        "detail": {
+          "fix": "Route the connection"
+        },
+        "finding": {
+          "blocks": null,
+          "code": "board.unrouted",
+          "message": "Unrouted: R1 pad 2 (N2)",
+          "objects": [
+            {
+              "instance": 8,
+              "kind": "pad",
+              "pad": 2
+            },
+            {
+              "id": 2,
+              "kind": "net"
+            }
+          ]
+        },
+        "group": {
+          "code": "board.unrouted",
+          "key": "",
+          "title": "Unrouted connections"
+        },
+        "severity": "error",
+        "title": "N2: 2 pads unrouted"
+      },
+      {
         "area": "schematic",
         "detail": {
           "cause": "R1 has no Part chosen",
@@ -115,53 +162,6 @@
         },
         "severity": "to_do",
         "title": "R2: no Part"
-      },
-      {
-        "also": [
-          {
-            "blocks": null,
-            "code": "board.unrouted",
-            "message": "Unrouted: R2 pad 1 (N2)",
-            "objects": [
-              {
-                "instance": 10,
-                "kind": "pad",
-                "pad": 1
-              },
-              {
-                "id": 2,
-                "kind": "net"
-              }
-            ]
-          }
-        ],
-        "area": "board",
-        "detail": {
-          "fix": "Route the connection"
-        },
-        "finding": {
-          "blocks": null,
-          "code": "board.unrouted",
-          "message": "Unrouted: R1 pad 2 (N2)",
-          "objects": [
-            {
-              "instance": 8,
-              "kind": "pad",
-              "pad": 2
-            },
-            {
-              "id": 2,
-              "kind": "net"
-            }
-          ]
-        },
-        "group": {
-          "code": "board.unrouted",
-          "key": "",
-          "title": "Unrouted connections"
-        },
-        "severity": "to_do",
-        "title": "N2: 2 pads unrouted"
       }
     ]
   }

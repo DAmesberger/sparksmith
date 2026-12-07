@@ -118,7 +118,7 @@ declare_findings! {
     BoardTrackDangling => ("board.track_dangling", Warning, None, "Track ends joining nothing"),
     BoardTrackWidth => ("board.track_width", Error, None, "Tracks under the minimum width"),
     BoardUnplaced => ("board.unplaced", ToDo, None, "Not placed"),
-    BoardUnrouted => ("board.unrouted", ToDo, None, "Unrouted connections"),
+    BoardUnrouted => ("board.unrouted", Error, None, "Unrouted connections"),
     BoardViaAnnularRing => ("board.via_annular_ring", Error, None, "Thin via annular rings"),
     BoardViaAspectRatio => ("board.via_aspect_ratio", Error, None, "Via aspect ratio too high"),
     BoardViaClass => ("board.via_class", Error, None, "Vias or tracks the net class does not allow"),

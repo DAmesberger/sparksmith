@@ -451,6 +451,14 @@ pub fn place_part_operation(
     params: &PlacePartFileParams,
 ) -> Result<(Operation, PartReport)> {
     let read = read_part(engine, &params.source()?)?;
+    if let Some(builtin) = read.builtin
+        && let Some(bundle) = &builtin.component
+    {
+        return Err(invalid(format!(
+            "shipped part {:?} ({}) is a full electrical component with pins and pads, not a 0-pin mechanical part file; place it with library.place_from_folder {{\"library\": \"{}\", \"lineage\": \"{}\", \"revision\": {}}}",
+            builtin.name, builtin.title, bundle.library, bundle.root.lineage, bundle.root.revision,
+        )));
+    }
     let part = checked(&read.bytes, &params.values)?;
     let lands = match (&params.lands, params.lands_from) {
         (Some(_), Some(_)) => {
