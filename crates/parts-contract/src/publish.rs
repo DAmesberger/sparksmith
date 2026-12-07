@@ -340,11 +340,40 @@ pub struct PublisherRequest {
     pub key: Ed25519Key,
 }
 
-/// An account's publisher: its name and every key it signs with.
+/// An account's publisher: its name and every key it signs with (a
+/// revoked key is not among them).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publisher {
     pub slug: PublisherSlug,
     pub keys: Vec<Ed25519Key>,
+}
+
+/// One of the account's publisher keys, as `GET /v1/publisher/keys` lists
+/// it (contract 1.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherKey {
+    pub key: Ed25519Key,
+    /// The machine it was registered from, as the server knows it (the
+    /// name of the app sign-in that registered it); absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Text<{ crate::limits::MAX_CLIENT_NAME }>>,
+    /// Seconds since the Unix epoch.
+    pub added_at: u64,
+    /// The last upload signed with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<u64>,
+    /// Once revoked, the server refuses every new upload signed with it
+    /// (403 [`crate::status::codes::KEY_REVOKED`]) and does not register
+    /// it again. Versions it signed before stay published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<u64>,
+}
+
+/// `GET /v1/publisher/keys`: every key the account's publisher has had,
+/// oldest first; empty without a publisher.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherKeys {
+    pub keys: Vec<PublisherKey>,
 }
 
 /// `POST /v1/parts`: a signed manifest, the bundle it names and who may

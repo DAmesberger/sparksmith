@@ -139,7 +139,7 @@ const CHECKS: &[(&str, Check)] = &[
     ("publishing without a sign-in", |r| {
         r.publishing_without_sign_in()
     }),
-    ("my parts, private shard and projects", |r| r.mine()),
+    ("my parts, private shard, keys and projects", |r| r.mine()),
     ("admin routes without the role", |r| r.without_role()),
     ("unknown share", |r| r.unknown_share()),
     ("revoke", |r| r.revoke()),
@@ -592,6 +592,8 @@ impl Run<'_> {
     fn publishing_without_sign_in(&mut self) -> Checked {
         let routes = [
             Route::Publisher,
+            Route::PublisherKeys,
+            Route::RevokeKey(crate::sign::Ed25519Key([1; 32])),
             Route::Submit,
             Route::MyParts(Page::default()),
             Route::AccountShard,
@@ -639,6 +641,14 @@ impl Run<'_> {
         // when it has no private versions, never 404.
         let route = Route::AccountShard;
         let _: crate::documents::Shard<CatalogView> = parse_shard(&self.ok(&route, Some(token))?)?;
+        // The publisher's keys: a list, empty without a publisher (1.3).
+        let route = Route::PublisherKeys;
+        let keys: crate::publish::PublisherKeys =
+            crate::decode_reply(&route, &self.ok(&route, Some(token))?)?;
+        ensure(
+            keys.keys.windows(2).all(|w| w[0].added_at <= w[1].added_at),
+            || "publisher keys are not oldest first".into(),
+        )?;
         let route = Route::MyProjects(page);
         let projects: ProjectList = crate::decode_reply(&route, &self.ok(&route, Some(token))?)?;
         projects.check()?;

@@ -110,6 +110,12 @@ pub mod codes {
     /// exceed [`crate::limits::MAX_SHARD_BYTES`]; the message says what to
     /// delete or make public.
     pub const SHARD_TOO_LARGE: &str = "shard.too_large";
+
+    // Publisher keys (contract 1.3).
+
+    /// 403: the manifest is signed with a key the account revoked, or a
+    /// revoked key is registered again; the app makes a new key.
+    pub const KEY_REVOKED: &str = "publisher.key_revoked";
 }
 
 impl ErrorBody {
