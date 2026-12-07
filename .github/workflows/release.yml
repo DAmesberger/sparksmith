@@ -20,6 +20,7 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       prerelease: ${{ steps.check.outputs.prerelease }}
       signed: ${{ steps.signing.outputs.signed }}
+      macos: ${{ steps.macos.outputs.configured }}
     steps:
       - uses: actions/checkout@v4
       - name: Install pinned Rust toolchain
@@ -37,6 +38,16 @@ jobs:
       - name: Whether the app expects signed releases
         id: signing
         run: cargo xtask update-signing >> "$GITHUB_OUTPUT"
+      - name: Whether macOS Developer ID signing secrets are configured
+        id: macos
+        env:
+          MAC_CERTIFICATE_P12: ${{ secrets.MAC_CERTIFICATE_P12 }}
+        run: |
+          if [ -n "$MAC_CERTIFICATE_P12" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
 
   package:
     needs: version
@@ -80,6 +91,7 @@ jobs:
 
   package-macos:
     needs: version
+    if: needs.version.outputs.macos == 'true'
     name: package (macOS)
     runs-on: mac-build
     defaults:
@@ -193,6 +205,11 @@ jobs:
 
   sign:
     needs: [version, package, package-macos]
+    if: |
+      always() &&
+      needs.version.result == 'success' &&
+      needs.package.result == 'success' &&
+      (needs.package-macos.result == 'success' || needs.package-macos.result == 'skipped')
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/download-artifact@v4
