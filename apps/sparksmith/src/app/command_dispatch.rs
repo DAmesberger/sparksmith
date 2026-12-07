@@ -218,6 +218,7 @@ impl App {
 
                 AppCommand::New
                 | AppCommand::Open
+                | AppCommand::OpenExample
                 | AppCommand::Save
                 | AppCommand::SaveAs
                 | AppCommand::Export
@@ -315,7 +316,19 @@ impl App {
     }
 
     fn enter(&mut self, workspace: Workspace) {
+        self.welcome = None;
         self.window().show_workspace(workspace);
+    }
+
+    pub(super) fn open_example_board(&mut self) {
+        self.welcome = None;
+        match super::welcome::example_board_path() {
+            Some(path) => self.files.request(file_ui::Action::OpenCopy(path)),
+            None => self.say(
+                Level::Error,
+                "The bundled example board could not be found beside the shipped library.",
+            ),
+        }
     }
 
     fn app_command(&mut self, ctx: &egui::Context, app: AppCommand) {
@@ -334,6 +347,7 @@ impl App {
             }
             AppCommand::New => self.files.request(file_ui::Action::New),
             AppCommand::Open => self.files.request(file_ui::Action::Open),
+            AppCommand::OpenExample => self.open_example_board(),
 
             AppCommand::Save => self.files.request(file_ui::Action::Save),
             AppCommand::SaveAs => self.files.request(file_ui::Action::SaveAs),

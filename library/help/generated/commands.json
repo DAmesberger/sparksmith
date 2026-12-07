@@ -436,6 +436,26 @@
     }
   },
   {
+    "id": "command/file.open-example",
+    "title": "Open example board",
+    "summary": "Open a .sparksmith project file in place of the document at expected_revision.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "entry/project.open"
+    },
+    "keywords": [
+      "example",
+      "esp32",
+      "reference",
+      "sample",
+      "demo",
+      "starter"
+    ]
+  },
+  {
     "id": "command/file.save",
     "title": "Save project",
     "summary": "Save the project atomically to a .sparksmith file, by default its current path.",

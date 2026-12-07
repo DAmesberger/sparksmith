@@ -456,6 +456,8 @@ pub enum AppCommand {
     Shortcuts,
     New,
     Open,
+    /// Open a copy of the bundled example board.
+    OpenExample,
     /// Empty File › Open Recent.
     ClearRecent,
 
@@ -654,7 +656,7 @@ impl Command {
                 A::Help => "panel/help",
                 A::Shortcuts => "panel/keyboard-shortcuts",
                 A::New => "entry/project.new",
-                A::Open => "entry/project.open",
+                A::Open | A::OpenExample => "entry/project.open",
                 A::Save | A::SaveAs => "entry/project.save",
                 A::Export => "entry/project.export_native",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
@@ -1376,6 +1378,9 @@ fn defaults() -> Vec<Command> {
         app("file.open", "Open project…", A::Open)
             .chord(Chord::cmd(K::O))
             .icon("open"),
+        app("file.open-example", "Open example board", A::OpenExample)
+            .icon("open")
+            .keywords("example esp32 reference sample demo starter"),
         app("file.clear-recent", "Clear recent projects", A::ClearRecent)
             .icon("close")
             .keywords("open recent history forget list"),

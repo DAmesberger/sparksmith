@@ -24,6 +24,7 @@ impl Package<'_> {
         self.programs(&contents.join("MacOS"))?;
         let resources = contents.join("Resources");
         self.library(&resources.join("library"))?;
+        self.examples(&resources.join("examples"))?;
         self.licences(&resources.join("licences"))?;
         let macos = self.root.join("apps/sparksmith/macos");
         copy(&macos.join("AppIcon.icns"), &resources.join("AppIcon.icns"))?;

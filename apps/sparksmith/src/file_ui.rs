@@ -72,6 +72,9 @@ struct Ticket {
 enum Transition {
     New,
     Open(Option<PathBuf>),
+    /// Open an existing file as an untitled copy (`path: None`), so saving
+    /// prompts Save As and never overwrites the source (e.g. bundled examples).
+    OpenCopy(PathBuf),
     Close,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +270,8 @@ pub enum Action {
     New,
     Open,
     OpenPath(PathBuf),
+    /// Open `PathBuf` as an untitled copy (saving prompts Save As).
+    OpenCopy(PathBuf),
     Save,
     SaveAs,
     Export,
@@ -299,7 +304,8 @@ pub enum Effect {
 }
 
 enum Job {
-    Read(Ticket, PathBuf),
+    /// Read a project file; when the `bool` is true, open as an untitled copy.
+    Read(Ticket, PathBuf, bool),
     /// Write the document; replace the file only while it holds the
     /// identity, when one is given. A first save names and identifies it
     /// here, off the UI thread: that reads the whole document.
@@ -322,7 +328,12 @@ enum Job {
 enum Event {
     Startup(Outcome<recovery::Listing>),
     Picked(Ticket, Kind, Option<PathBuf>),
-    Read(Ticket, PathBuf, Outcome<(Box<EditorFile>, DiskIdentity)>),
+    Read(
+        Ticket,
+        PathBuf,
+        bool,
+        Outcome<(Box<EditorFile>, DiskIdentity)>,
+    ),
     Written(Ticket, PathBuf, Outcome<Wrote>),
     PdfExported(Ticket, PathBuf, Arc<Project>, Outcome<Printed>),
     Recovered(Ticket, bool, bool, Outcome<()>),
@@ -491,11 +502,11 @@ fn worker(ctx: egui::Context, recovery: Arc<Recovery>, events: Sender<Event>) ->
         ctx.request_repaint();
         while let Ok(job) = jobs.recv() {
             let result = match job {
-                Job::Read(ticket, path) => {
+                Job::Read(ticket, path, as_copy) => {
                     let value = sparksmith_io::open_project(&path)
                         .map(|(document, id)| (Box::new(document), id))
                         .map_err(|e| e.to_string());
-                    Event::Read(ticket, path, value)
+                    Event::Read(ticket, path, as_copy, value)
                 }
 
                 Job::Write(ticket, path, document, expected, unsaved, protected) => {
@@ -1054,6 +1065,7 @@ impl FileUi {
                     Action::New => Transition::New,
                     Action::Open => Transition::Open(None),
                     Action::OpenPath(path) => Transition::Open(Some(path)),
+                    Action::OpenCopy(path) => Transition::OpenCopy(path),
 
                     _ => Transition::Close,
                 };
@@ -1094,7 +1106,7 @@ impl FileUi {
                 if let Some(ticket) = self.begin(Kind::Open, None) {
                     if let Some(path) = path {
                         match absolute_path(path) {
-                            Ok(path) => self.send(Job::Read(ticket, path)),
+                            Ok(path) => self.send(Job::Read(ticket, path, false)),
                             Err(error) => {
                                 self.controller.cancel(&ticket, Kind::Open);
                                 self.status = Some((Level::Error, error));
@@ -1102,6 +1114,17 @@ impl FileUi {
                         }
                     } else {
                         self.pick(ticket, Kind::Open);
+                    }
+                }
+            }
+            Transition::OpenCopy(path) => {
+                if let Some(ticket) = self.begin(Kind::Open, None) {
+                    match absolute_path(path) {
+                        Ok(path) => self.send(Job::Read(ticket, path, true)),
+                        Err(error) => {
+                            self.controller.cancel(&ticket, Kind::Open);
+                            self.status = Some((Level::Error, error));
+                        }
                     }
                 }
             }
@@ -1465,7 +1488,7 @@ impl FileUi {
                         self.write(ticket, path, expected, WriteProtected::Refuse);
                     }
                     Kind::Open if ticket.stamp == self.controller.current => {
-                        self.send(Job::Read(ticket, path))
+                        self.send(Job::Read(ticket, path, false))
                     }
 
                     Kind::Export if ticket.stamp == self.controller.current => {
@@ -1582,7 +1605,7 @@ impl FileUi {
                     self.status = Some((Level::Error, format!("Save failed: {error}")));
                 }
             },
-            Event::Read(ticket, path, result) => {
+            Event::Read(ticket, path, as_copy, result) => {
                 if !self.controller.accept(&ticket, Kind::Open) {
                     self.status = Some((
                         Level::Warning,
@@ -1593,8 +1616,8 @@ impl FileUi {
                 match result {
                     Ok((document, identity)) => self.effects.push(Effect::Replace {
                         document,
-                        path: Some(path),
-                        identity: Some(identity),
+                        path: (!as_copy).then_some(path),
+                        identity: (!as_copy).then_some(identity),
                         recovered: false,
                         saved: None,
                         for_run: false,
@@ -1742,7 +1765,9 @@ impl FileUi {
         if let Some(transition) = &self.controller.prompt {
             let title = match transition {
                 Transition::Close => "Save changes before quitting?",
-                Transition::New | Transition::Open(_) => "Save changes before continuing?",
+                Transition::New | Transition::Open(_) | Transition::OpenCopy(_) => {
+                    "Save changes before continuing?"
+                }
             };
             let mut choice = None;
             ui_kit::Window::new(egui::Id::unique("file-unsaved"), "status_warning", title)
