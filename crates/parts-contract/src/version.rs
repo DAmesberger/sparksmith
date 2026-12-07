@@ -47,7 +47,9 @@ pub const MAJOR: u32 = 1;
 /// `publisher.key_revoked`), and the export's keys, apps and part files.
 /// 4: AI credit and search with AI (`GET /v1/account/ai`,
 /// `POST /v1/search/ai`, the `ai.*` codes, `account.suspended`).
-pub const MINOR: u32 = 4;
+/// 5: a project's visibility changed without a new revision
+/// (`POST /v1/projects/{publisher}/{project}/visibility`).
+pub const MINOR: u32 = 5;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

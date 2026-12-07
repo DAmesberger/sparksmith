@@ -79,6 +79,7 @@ AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request 
 | `POST /v1/projects/{publisher}/{project}/revisions` | `ProjectUpload` (the file and previews as base64, the BOM), `OwnerRevision` | the owner | never kept |
 | `GET /v1/projects/{publisher}/{project}/revisions/{sha256}` | the file's bytes (`application/octet-stream`) | the owner | immutable, private |
 | `DELETE /v1/projects/{publisher}/{project}` | none | the owner | never kept |
+| `POST /v1/projects/{publisher}/{project}/visibility` | `VisibilityRequest`, replies 204 (since 1.5) | the owner | never kept |
 | `GET /v1/share/{publisher}/{project}` | `SharePage` | never | revalidate |
 | `GET /v1/share/{publisher}/{project}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
 

@@ -874,6 +874,7 @@ fn publishing_vectors(
         Route::MyProjects(page),
         Route::Revisions(project.clone(), page),
         Route::UploadRevision(project.clone()),
+        Route::ProjectVisibility(project.clone()),
         Route::ProjectFile(project.clone(), latest.sha256),
         Route::DeleteProject(project.clone()),
         Route::Share(project.clone()),

@@ -120,6 +120,10 @@
       "/v1/projects/maker/blinky/revisions"
     ],
     [
+      "POST",
+      "/v1/projects/maker/blinky/visibility"
+    ],
+    [
       "GET",
       "/v1/projects/maker/blinky/revisions/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
     ],

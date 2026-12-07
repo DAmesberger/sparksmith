@@ -130,6 +130,9 @@ pub enum Route {
     /// `POST /v1/parts/{publisher}/{name}/visibility`:
     /// [`crate::publish::VisibilityRequest`].
     PartVisibility(EntryId),
+    /// `POST /v1/projects/{publisher}/{project}/visibility`:
+    /// [`crate::publish::VisibilityRequest`], replies 204 (1.5).
+    ProjectVisibility(ProjectRef),
     /// `POST /v1/parts/{publisher}/{name}/withdraw` (the owner's).
     Withdraw(EntryId),
     /// `DELETE /v1/parts/{publisher}/{name}/{version}`: a private version.
@@ -204,6 +207,7 @@ impl Route {
             | Self::RevokeKey(_)
             | Self::Submit
             | Self::PartVisibility(_)
+            | Self::ProjectVisibility(_)
             | Self::Withdraw(_)
             | Self::Review(_)
             | Self::ModeratePart(_)
@@ -278,6 +282,7 @@ impl Route {
             }
             Self::ProjectFile(p, hash) => format!("{}/revisions/{hash}", project(p)),
             Self::DeleteProject(p) => project(p),
+            Self::ProjectVisibility(p) => format!("{}/visibility", project(p)),
             Self::Share(p) => share(p),
             Self::ShareFile(p, file) => format!("{}/{}", share(p), file.file_name()),
             Self::Notice => "/v1/reports".into(),
@@ -332,6 +337,7 @@ impl Route {
             | Self::MyParts(_)
             | Self::AccountShard
             | Self::PartVisibility(_)
+            | Self::ProjectVisibility(_)
             | Self::Withdraw(_)
             | Self::DeleteVersion(_)
             | Self::ReviewQueue(_)
@@ -385,6 +391,7 @@ impl Route {
             | Self::RevokeKey(_)
             | Self::Submit
             | Self::PartVisibility(_)
+            | Self::ProjectVisibility(_)
             | Self::Withdraw(_)
             | Self::DeleteVersion(_)
             | Self::Review(_)
@@ -508,6 +515,7 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["admin", "parts", p, n, v, "review"] => version(entry(p, n), v).map(Route::Review),
         ["admin", "projects", p, n, "moderation"] => project(p, n).map(Route::ModerateProject),
         ["projects", p, n] => project(p, n).map(Route::DeleteProject),
+        ["projects", p, n, "visibility"] => project(p, n).map(Route::ProjectVisibility),
         ["projects", p, n, "revisions"] => match project(p, n) {
             Some(r) if method == Method::Post.as_str() => Some(Route::UploadRevision(r)),
             Some(r) => Some(Route::Revisions(r, page(query)?)),
