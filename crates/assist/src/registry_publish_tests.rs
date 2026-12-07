@@ -5,7 +5,7 @@
 //! parts mirrored for offline search and placing, then removed on
 //! sign-out.
 use super::*;
-use crate::registry::publish::{KEY_SERVICE, PRIVATE_REVIEW, PUBLISHER_NEEDED};
+use crate::registry::publish::{KEY_SERVICE, PUBLISHER_NEEDED};
 use sparksmith_automation::session::online::{Gate, OnlineSource, Publication};
 use sparksmith_core::library::registry::{
     Content, ContentAsset, MANIFEST_FORMAT, Manifest, Signatures, Signed,
@@ -49,6 +49,52 @@ impl Registry {
             account.publisher = publisher.clone().map(Box::new);
         }
         account
+    }
+
+    /// `GET /v1/account/shard`: the account's private versions that passed
+    /// the gate and were not removed, as one shard of their library.
+    fn private_shard(&self) -> Vec<u8> {
+        let uploads = self.uploads();
+        let private: Vec<&(PartRow, Vec<u8>, Bundle)> = uploads
+            .parts
+            .iter()
+            .filter(|(row, ..)| {
+                row.visibility == Visibility::Private
+                    && row.gate != GateState::Refused
+                    && row.moderation != Some(Moderation::Removed)
+            })
+            .collect();
+        let Some((_, _, first)) = private.first() else {
+            drop(uploads);
+            return self.account_shard();
+        };
+        let mut seen = BTreeSet::new();
+        let mut records = Vec::new();
+        for (.., bundle) in &private {
+            for record in &bundle.records {
+                let hash = sparksmith_core::library::bundle::content_hash(record);
+                if hash.is_ok_and(|h| seen.insert(h)) {
+                    records.push(record.clone());
+                }
+            }
+        }
+        let entries = private
+            .iter()
+            .map(|(row, _, bundle)| ShardEntry {
+                lineage: bundle.root.lineage,
+                id: row.id.to_string(),
+                review: "unreviewed".into(),
+                glb: None,
+            })
+            .collect();
+        match source_catalog(first.library, "Fixture registry (private)", &records) {
+            Ok(catalog) => json(&Shard {
+                format: FORMAT,
+                catalog,
+                entries,
+            }),
+            Err(e) => error_body(codes::REQUEST_INVALID, &e.to_string()),
+        }
     }
 
     /// The publishing routes, for a signed-in request; `None` for others.
@@ -172,6 +218,7 @@ impl Registry {
                 };
                 Some((200, vec![], json(&list)))
             }
+            Route::AccountShard => Some((200, vec![], self.private_shard())),
             Route::Manifest(entry) => {
                 let uploads = self.uploads();
                 let found = uploads
@@ -318,14 +365,12 @@ fn publication(
     })
 }
 
+/// The fixture registry, its URL, the keychain and a client signed in to it.
+type SignedIn = (Arc<Registry>, String, Arc<Memory>, RegistryClient);
+
 /// A signed-in client of a fresh fixture registry whose account has no
 /// publisher yet, mirroring under `cache`.
-fn signed_in(
-    cache: &Path,
-) -> std::result::Result<
-    (Arc<Registry>, String, Arc<Memory>, RegistryClient),
-    Box<dyn std::error::Error>,
-> {
+fn signed_in(cache: &Path) -> std::result::Result<SignedIn, Box<dyn std::error::Error>> {
     let registry = registry()?;
     registry.uploads().publisher = Some(None);
     let url = serve(registry.clone())?;
@@ -569,6 +614,13 @@ fn private_parts_are_mirrored_and_removed_on_sign_out() -> TestResult {
     let library = publication.bundle.library;
     client.publish(publication)?;
     assert_eq!(client.sync_private()?, 1);
+    assert!(
+        registry
+            .seen
+            .lock()
+            .is_ok_and(|seen| seen.iter().any(|(line, _)| line == "GET /v1/account/shard")),
+        "the private shard is the registry's"
+    );
 
     registry.up.store(false, Ordering::SeqCst);
     let again = client_with(&url, Some(dir.path()), &store)?;
@@ -579,7 +631,7 @@ fn private_parts_are_mirrored_and_removed_on_sign_out() -> TestResult {
         .find(|r| r.hit.entry.source_lineage == Some(root.lineage))
         .ok_or("the private part is not found offline")?;
     assert_eq!(row.id, "maker/ex-private");
-    assert_eq!(row.review, PRIVATE_REVIEW);
+    assert_eq!(row.review, "unreviewed");
     assert_eq!(row.hit.entry.source, Source::Online(library));
     let bundle = OnlineSource::bundle(&again, library, root.lineage, None)?
         .ok_or("the private part does not place")?;

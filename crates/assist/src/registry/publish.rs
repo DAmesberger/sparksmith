@@ -12,29 +12,27 @@
 //! name the person chose, which is fixed after the first time.
 //!
 //! **Private parts.** The registry's index and search are public and never
-//! name an account's private parts, so this computer builds their catalog
-//! itself from the owner-only routes: the account's part list, each private
-//! version's manifest (its publisher signature checked) and its bundle
-//! (checked against the manifest). The catalog and the bundles are kept in
-//! the mirror's `private/` folder, which signing out removes.
+//! name an account's private parts; `GET /v1/account/shard` (contract 1.2,
+//! owner-only, never cached) gives them as one shard. It and the bundles of
+//! its parts, each checked against it, are kept in the mirror's `private/`
+//! folder, which signing out removes.
 use super::account::{SIGN_IN_NEEDED, retry_in};
 use super::{Failed, RegistryClient, Reply, Request};
 use crate::model::Secret;
 use ed25519_dalek::{Signer, SigningKey};
 use sparksmith_automation::session::online::{OnlinePart, Publication, Publishing};
-use sparksmith_core::catalog::source_catalog;
 use sparksmith_core::ids::LibraryId;
-use sparksmith_core::library::bundle::{Bundle, RevisionRecord, content_hash, validate_bundle};
-use sparksmith_core::library::registry::{Manifest, Signed};
+use sparksmith_core::library::bundle::SourceRevision;
+use sparksmith_core::library::registry::Signed;
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, Shard};
 use sparksmith_parts_contract::account::Account;
-use sparksmith_parts_contract::documents::{self as wire, Index, ShardEntry, ShardInfo};
+use sparksmith_parts_contract::documents::{Index, ShardInfo};
 use sparksmith_parts_contract::hash::bytes_hash;
 use sparksmith_parts_contract::ids::{hex, unhex};
 use sparksmith_parts_contract::limits::{MAX_CATALOG_BYTES, MAX_LIST_ROWS};
 use sparksmith_parts_contract::publish::{
-    EntryId, EntryRef, GateState, Moderation, Page, PartList, PartRow, Publisher, PublisherRequest,
-    PublisherSlug, Submission, Visibility, VisibilityRequest,
+    EntryId, Page, PartList, PartRow, Publisher, PublisherRequest, PublisherSlug, Submission,
+    Visibility, VisibilityRequest,
 };
 use sparksmith_parts_contract::route::Route;
 use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature};
@@ -49,11 +47,8 @@ pub const KEY_SERVICE: &str = "sparksmith-publisher";
 pub const PUBLISHER_NEEDED: &str = "Your account has no publisher name yet. Choose one for \
      your first publish (2–39 lower-case letters and digits, words joined by '-'): it is \
      fixed once chosen.";
-/// The review word a private part's shard entry carries: a private part has
-/// no trust level.
-pub const PRIVATE_REVIEW: &str = "private";
-/// Pages of the account's part list read at most when mirroring.
-const MAX_PAGES: u64 = 64;
+/// The snapshot name of the mirrored private index.
+const PRIVATE_SNAPSHOT: &str = "private";
 
 /// The account's own parts: a page of rows, in the app's words.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -298,134 +293,63 @@ impl RegistryClient {
         Ok(())
     }
 
-    /// Every row of the account's parts, page by page.
-    fn all_rows(&self) -> Result<Vec<PartRow>, String> {
-        let mut rows = Vec::new();
-        for page in 0..MAX_PAGES {
-            let list = self.my_parts_page(Page {
-                limit: MAX_LIST_ROWS as u64,
-                offset: page * MAX_LIST_ROWS as u64,
-            })?;
-            let empty = list.rows.is_empty();
-            rows.extend(list.rows);
-            if empty || rows.len() >= list.total {
-                break;
-            }
-        }
-        Ok(rows)
-    }
-
-    /// A private version's manifest and bundle, each checked: the manifest
-    /// is canonical, its publisher signature verifies and its digest is the
-    /// row's; the bundle is the one it names and valid.
-    fn private_version(&self, row: &PartRow) -> Result<(Manifest, Bundle), String> {
-        let route = Route::Manifest(EntryRef {
-            id: row.id.clone(),
-            version: row.version,
-        });
-        let reply = self.signed(&route, None)?;
-        let manifest = Manifest::decode(&reply.bytes).map_err(|e| e.to_string())?;
-        manifest.verify_publisher().map_err(|e| e.to_string())?;
-        if manifest.digest().map_err(|e| e.to_string())? != row.digest {
-            return Err(format!(
-                "the manifest of {}@{} is not the one listed",
-                row.id, row.version
-            ));
-        }
-        let route = Route::Bundle(manifest.content.root);
-        let reply = self.signed(&route, None)?;
-        let bundle: Bundle = wire::decode_bundle(&reply.bytes).map_err(|e| e.to_string())?;
-        manifest.check_content(&bundle).map_err(|e| e.to_string())?;
-        validate_bundle(&bundle).map_err(|e| e.to_string())?;
-        Ok((manifest, bundle))
-    }
-
-    /// Mirror the account's private parts: read their versions from the
-    /// registry, check them, build their catalog and keep both in the
-    /// mirror's `private/` folder in place of the last ones. Returns how
-    /// many versions it holds.
+    /// Mirror the account's private parts: `GET /v1/account/shard`, kept in
+    /// the mirror's `private/` folder in place of the last one, then each
+    /// part's latest version fetched and checked against it, so it places
+    /// offline too (one that cannot be fetched now is fetched when placed).
+    /// Returns how many parts the shard lists.
     pub fn sync_private(&self) -> Result<usize, String> {
-        let rows: Vec<PartRow> = self
-            .all_rows()?
-            .into_iter()
-            .filter(|r| {
-                r.visibility == Visibility::Private
-                    && r.gate != GateState::Refused
-                    && r.moderation != Some(Moderation::Removed)
+        let reply = self.signed(&Route::AccountShard, None)?;
+        let hash = bytes_hash(&reply.bytes);
+        let private = self.mirror.as_ref().map(Mirror::private);
+        let shard = match &private {
+            Some(m) => {
+                m.remove().map_err(|e| e.to_string())?;
+                m.store_shard(&reply.bytes, hash)
+                    .map_err(|e| e.to_string())?
+            }
+            None => mirror::decode_shard(&reply.bytes, hash).map_err(|e| e.to_string())?,
+        };
+        let roots: BTreeSet<SourceRevision> = shard
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let revision = shard
+                    .catalog
+                    .revisions
+                    .iter()
+                    .filter(|r| r.lineage == entry.lineage)
+                    .map(|r| r.revision)
+                    .max()?;
+                Some(SourceRevision {
+                    lineage: entry.lineage,
+                    revision,
+                })
             })
             .collect();
-        let mut versions = Vec::with_capacity(rows.len());
-        for row in &rows {
-            versions.push((row, self.private_version(row)?));
-        }
-        // One shard per library the bundles name (one per registry host).
-        let libraries: BTreeSet<LibraryId> = versions.iter().map(|(_, (_, b))| b.library).collect();
-        let private = self.mirror.as_ref().map(Mirror::private);
-        if let Some(m) = &private {
-            m.remove().map_err(|e| e.to_string())?;
-        }
-        let mut shards = Vec::new();
-        let mut infos = Vec::new();
-        for library in libraries {
-            let mut seen = BTreeSet::new();
-            let mut records: Vec<RevisionRecord> = Vec::new();
-            let mut entries = Vec::new();
-            let mut bundles = Vec::new();
-            for (row, (_, bundle)) in versions.iter().filter(|(_, (_, b))| b.library == library) {
-                for record in &bundle.records {
-                    if seen.insert(content_hash(record).map_err(|e| e.to_string())?) {
-                        records.push(record.clone());
-                    }
-                }
-                entries.push(ShardEntry {
-                    lineage: bundle.root.lineage,
-                    id: row.id.to_string(),
-                    review: PRIVATE_REVIEW.into(),
-                    glb: None,
-                });
-                bundles.push(bundle);
-            }
-            let name = format!("{} (private)", self.host);
-            let catalog = source_catalog(library, &name, &records).map_err(|e| e.to_string())?;
-            let bytes = serde_json::to_vec(&Shard {
-                format: FORMAT,
-                catalog,
-                entries,
-            })
-            .map_err(|e| e.to_string())?;
-            let hash = bytes_hash(&bytes);
-            let shard = match &private {
-                Some(m) => {
-                    let shard = m.store_shard(&bytes, hash).map_err(|e| e.to_string())?;
-                    for bundle in bundles {
-                        m.store_bundle(bundle, &shard.catalog)
-                            .map_err(|e| e.to_string())?;
-                    }
-                    shard
-                }
-                None => mirror::decode_shard(&bytes, hash).map_err(|e| e.to_string())?,
-            };
-            infos.push(ShardInfo {
-                library,
-                name,
-                sha256: hash,
-                entries: shard.entries.len(),
-            });
-            shards.push(Arc::new(shard));
+        for root in roots {
+            // Best effort: placing fetches it again.
+            let _ = self.checked_bundle(root, &shard.catalog, private.as_ref());
         }
         if let Some(m) = &private {
             let index = Index {
                 format: FORMAT,
-                snapshot: PRIVATE_REVIEW.into(),
-                shards: infos,
+                snapshot: PRIVATE_SNAPSHOT.into(),
+                shards: vec![ShardInfo {
+                    library: shard.catalog.library,
+                    name: shard.catalog.name.clone(),
+                    sha256: hash,
+                    entries: shard.catalog.entries.len(),
+                }],
             };
             m.store_index(&index, mirror::now())
                 .map_err(|e| e.to_string())?;
         }
+        let parts = shard.entries.len();
         if let Ok(mut held) = self.private.lock() {
-            *held = Some(shards);
+            *held = Some(vec![Arc::new(shard)]);
         }
-        Ok(versions.len())
+        Ok(parts)
     }
 
     /// The account's private parts this computer holds: the last ones

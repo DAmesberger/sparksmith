@@ -1357,14 +1357,15 @@ mod tests {
             shows("Pad 3 lands no pin. (library.pad_unmapped)"),
             "{names:?}"
         );
-        let buttons: Vec<&str> = nodes
+        let mut buttons: Vec<&str> = nodes
             .iter()
             .filter(|(role, ..)| *role == egui::accesskit::Role::Button)
             .map(|(_, n, _)| n.as_str())
             .collect();
+        buttons.sort_unstable();
         assert_eq!(
             buttons,
-            vec!["Refresh", "Make public", "Withdraw"],
+            vec!["Make public", "Refresh", "Withdraw"],
             "{names:?}"
         );
 

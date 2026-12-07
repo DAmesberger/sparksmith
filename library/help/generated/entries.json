@@ -2849,6 +2849,20 @@
     }
   },
   {
+    "id": "entry/library.publish_to_registry",
+    "title": "Publish to the online library",
+    "summary": "Publish a published project revision and its closure to the online library, public or private; the person confirms.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "library",
+      "class": "ask",
+      "entry_kind": "action",
+      "schema_digest": "8a09ac610c0197c0",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/library.publish_with_parts",
     "title": "Publish drafts and their Parts",
     "summary": "Publish drafts and republish their component's listed Parts.",
