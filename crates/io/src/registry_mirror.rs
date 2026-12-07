@@ -165,15 +165,12 @@ pub fn host_key(url: &str) -> Result<String> {
     Ok(key)
 }
 
-/// The library a registry is, one per registry host (parts registry design
-/// §2.3): what the bundles of the person's own uploads to it name, derived
-/// from the registry's origin so every computer of theirs names the same.
+/// The library of every part published to the registry at `url`, the
+/// parts contract's (`library::registry_library`).
 pub fn registry_library(url: &str) -> Result<LibraryId> {
     crate::settings::check_registry_url(url)?;
-    let digest = asset_hash(format!("sparksmith-registry {}", origin(url)?).as_bytes());
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.0[..16]);
-    Ok(LibraryId(u128::from_be_bytes(bytes)))
+    sparksmith_parts_contract::library::registry_library(url)
+        .ok_or_else(|| Error::Invalid(format!("{url}: the registry URL names no host")))
 }
 
 /// Seconds since the Unix epoch, 0 before it.

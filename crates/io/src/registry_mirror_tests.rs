@@ -228,14 +228,17 @@ fn the_private_mirror_is_kept_apart_and_removed_whole() -> Result<()> {
     Ok(())
 }
 
-/// A registry is one library, named the same on every computer, by its
-/// origin: the same host and port give the same id, another gives another.
+/// A registry is one library, named the same on every computer by the
+/// contract: the same host gives the same id, another port another.
 #[test]
-fn a_registry_library_follows_its_origin() -> Result<()> {
+fn a_registry_library_follows_its_host() -> Result<()> {
     let one = registry_library("https://Parts.Example/")?;
     assert_eq!(registry_library("https://parts.example:443")?, one);
+    assert_eq!(
+        Some(one),
+        sparksmith_parts_contract::library::registry_library("https://parts.example")
+    );
     assert_ne!(registry_library("https://parts.example:8443")?, one);
-    assert_ne!(registry_library("http://parts.example")?, one);
     assert!(registry_library("ftp://parts.example").is_err());
     Ok(())
 }
