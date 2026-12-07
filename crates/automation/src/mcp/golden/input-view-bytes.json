@@ -199,6 +199,7 @@
   "library.promote_preview": 1106,
   "library.publish": 833,
   "library.publish_to_folder": 1267,
+  "library.publish_to_registry": 2398,
   "library.publish_with_parts": 1503,
   "library.replace_body": 2175,
   "library.rescan": 451,

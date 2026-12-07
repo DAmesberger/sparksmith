@@ -338,8 +338,8 @@ fn catalog_matches_the_request_type() -> TestResult {
     // then library.compare_lands and library.value_on_page.
     // then library.compare_pins; then library.explain_rules and library.rule_sweep;
     // then assist.review_report; then assist.pinout_rows; then
-    // library.source.personal.
-    assert_eq!(catalog.len(), 83);
+    // library.source.personal; then library.publish_to_registry.
+    assert_eq!(catalog.len(), 84);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(
