@@ -668,3 +668,140 @@ fn private_parts_are_mirrored_and_removed_on_sign_out() -> TestResult {
     );
     Ok(())
 }
+
+/// Against a real registry, signed in by a person (`SPARKSMITH_REGISTRY_URL`,
+/// `SPARKSMITH_PUBLISHER`): the whole publishing path with one private part,
+/// removed again at the end. Prints a sign-in code for the person to confirm
+/// in the browser; the token and the publisher key live only in this test's
+/// memory keychain, and the token is revoked at the end. Also downloads one
+/// public part, which needs the sign-in.
+/// `cargo test -p sparksmith-assist live_publish -- --ignored --nocapture`.
+#[test]
+#[ignore = "needs a running registry and a person to confirm the sign-in"]
+fn live_publish_round_trip() -> TestResult {
+    let url = std::env::var("SPARKSMITH_REGISTRY_URL")?;
+    let publisher = std::env::var("SPARKSMITH_PUBLISHER")?;
+    let cache = tempfile::tempdir()?;
+    let store = Arc::new(Memory::default());
+    let client = client_with(&url, Some(cache.path()), &store)?;
+    let step = |what: &str, started: Instant| {
+        println!("{what} in {:.2} s", started.elapsed().as_secs_f64())
+    };
+
+    // 1. Sign in as the app does: a code the person confirms.
+    let code = client.start_sign_in(&account::client_name_for("live publish test"))?;
+    println!(
+        "SIGN-IN CODE {} at {} (valid {} s)",
+        code.user_code,
+        code.pages.manual(),
+        code.expires_in
+    );
+    let started = Instant::now();
+    let account =
+        client.wait_for_sign_in(&code, &AtomicBool::new(false), &account::sleep_unless)?;
+    step(
+        &format!(
+            "signed in (publisher {:?}, roles {:?})",
+            account.publisher.as_ref().map(|p| p.slug.to_string()),
+            account.role
+        ),
+        started,
+    );
+
+    // 2. Download a public part: needs the sign-in.
+    let started = Instant::now();
+    client.sync()?;
+    let row = client
+        .search("usb", 1, 0)?
+        .results
+        .into_iter()
+        .next()
+        .ok_or("no usb row")?;
+    let library = row.hit.entry.source.library().ok_or("no library")?;
+    let root = SourceRevision {
+        lineage: row.hit.entry.source_lineage.ok_or("no lineage")?,
+        revision: row.hit.entry.revision.ok_or("no revision")?,
+    };
+    let bundle = client.bundle(library, root)?;
+    step(
+        &format!(
+            "downloaded a public part ({} records)",
+            bundle.records.len()
+        ),
+        started,
+    );
+
+    // 3. Publish one private part: key made and registered, manifest signed,
+    // upload, gate on the server.
+    let entry = format!("e2e-test-{}", sparksmith_io::registry_mirror::now());
+    let mut publication = publication(&client, &publisher, &entry, "1.0.0", Visibility::Private)?;
+    publication.manifest.licence = Spdx::parse("CC0-1.0").ok_or("spdx")?;
+    let started = Instant::now();
+    let uploaded = client.publish(publication)?;
+    step(
+        &format!(
+            "uploaded {}@{} gate {:?}",
+            uploaded.id, uploaded.version, uploaded.gate
+        ),
+        started,
+    );
+
+    // 4. Wait for the gate (it runs in the server's sandbox), via My parts.
+    let started = Instant::now();
+    let mine = loop {
+        let parts = client.my_parts()?;
+        let part = parts
+            .parts
+            .iter()
+            .find(|p| p.id == uploaded.id && p.version == uploaded.version)
+            .cloned()
+            .ok_or("the upload is not in My parts")?;
+        if part.gate != Gate::Queued || started.elapsed() > Duration::from_secs(240) {
+            break part;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    };
+    step(
+        &format!("gate {:?}, findings {:?}", mine.gate, mine.findings),
+        started,
+    );
+
+    // 5. The private part in the account's own shard, mirrored.
+    if mine.gate == Gate::Passed {
+        let started = Instant::now();
+        let mirrored = client.sync_private()?;
+        step(
+            &format!("private shard mirrored ({mirrored} parts)"),
+            started,
+        );
+        assert!(
+            mirrored >= 1,
+            "the passed private part is in the account shard"
+        );
+    }
+
+    // 6. Remove it (private parts can be deleted), then sign out.
+    let token = client.token().ok_or("no token")?;
+    let entry_ref = sparksmith_parts_contract::publish::EntryRef {
+        id: EntryId::parse(&uploaded.id).ok_or("id")?,
+        version: EntryVersion::parse(&uploaded.version).ok_or("version")?,
+    };
+    let reply = client
+        .send(
+            Request::Revoke(&token),
+            &Route::DeleteVersion(entry_ref),
+            client.silence(|n| n.download),
+        )
+        .map_err(String::from)?;
+    println!("deleted: HTTP {}", reply.status);
+    assert_eq!(reply.status, 204, "the private version is deleted");
+    let left = client.my_parts()?;
+    assert!(
+        left.parts.iter().all(|p| p.id != uploaded.id),
+        "the deleted part is gone from My parts"
+    );
+    client.sign_out()?;
+    println!("signed out; token revoked");
+    assert_eq!(mine.gate, Gate::Passed, "the gate passed the part");
+    Ok(())
+}
