@@ -1705,6 +1705,20 @@
     }
   },
   {
+    "id": "entry/layout.route_space",
+    "title": "Inspect the routing space model",
+    "summary": "The per-layer topological routing space model: free-space triangulation regions, portals with exact clear width and per-net-class capacity, …",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2aa8691d4e57e5df",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.route_step",
     "title": "Route one step",
     "summary": "One interactive route step in a routing mode: ignore, walkaround or shove (the default).",
@@ -3502,7 +3516,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "7c5a770930c0170f",
+      "schema_digest": "99798b7f77d19ffe",
       "examples": []
     }
   },

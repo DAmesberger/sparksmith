@@ -581,6 +581,18 @@ pub enum Query {
     TunePreview {
         request: layout::meander::TuneRequest,
     },
+    /// The per-layer topological routing space model: free-space triangulation
+    /// regions, portals with exact clear width and per-net-class capacity, and
+    /// legal candidate via sites. Narrowed to `window` and `layers` when given.
+    #[serde(rename = "layout.route_space")]
+    RouteSpace {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<geometry::Bounds>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        layers: Vec<model::CopperLayer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<layout::route_space::SpaceEncoding>,
+    },
     /// The production check before fabrication export: the design and
     /// production findings under a fab profile. `profile` is a profile id such
     /// as `std-6-6` or a whole profile, and the project's rules when omitted;
@@ -675,6 +687,7 @@ declare_entries!(Query in project {
     RoutePreview "layout.route_preview" Read "Preview a route" [in layout, link, returns(route_preview)],
     TrackDragPreview "layout.track_drag_preview" Read "Preview a track drag" [in layout, link, returns(route_preview)],
     TunePreview "layout.tune_preview" Read "Preview length tuning" [in layout, link, returns(tune_preview)],
+    RouteSpace "layout.route_space" Read "Inspect the routing space model" [in layout, link, since(5, 2), returns(route_space)],
     Preflight "fabrication.preflight" Read "Production check" [in checks, long, link, returns(preflight)],
     ProfileSuggestions "fabrication.profile_suggestions" Read "Suggest fab profiles" [in checks, long, link, since(1, 6), returns(profile_suggestions)],
     InterfaceList "interface.list" Read "List the board interface" [in model3d, returns(interface_list)],
@@ -731,6 +744,7 @@ pub enum QueryResult {
     Blocks(Vec<layout::blocks::BlockRow>),
     TunePreview(Box<layout::meander::TunePreview>),
     RoutePreview(Box<layout::router::RoutePlan>),
+    RouteSpace(Box<layout::route_space::RouteSpaceReport>),
     Preflight(Box<fabrication::PreflightReport>),
     ProfileSuggestions(Box<fabrication::ProfileSuggestions>),
     InterfaceList(Box<interface::InterfaceList>),
@@ -2879,6 +2893,23 @@ impl Engine {
                 Ok(QueryResult::TunePreview(Box::new(
                     layout::meander::plan(project, &obstacles, &self.copper_graph(), &request)?
                         .preview(),
+                )))
+            }
+            Query::RouteSpace {
+                window,
+                layers,
+                encoding,
+            } => {
+                let project = &self.document.project;
+                project.rules.require()?;
+                let options = layout::route_space::RouteSpaceOptions {
+                    layers,
+                    compute_via_sites: true,
+                    ..Default::default()
+                };
+                let space = layout::route_space::RouteSpace::build(project, &options);
+                Ok(QueryResult::RouteSpace(Box::new(
+                    space.report(window, encoding.unwrap_or_default()),
                 )))
             }
             Query::Issues { scope } => {
