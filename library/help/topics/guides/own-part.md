@@ -23,8 +23,8 @@
     "workflow/part-design"
   ],
   "since": "0.1.0",
-  "summary": "Use a generator, start from nothing, or draft from a datasheet, then publish.",
-  "title": "Make your own component"
+  "summary": "A part of your own: use a generator, start from nothing or draft from a datasheet, draw its symbol and footprint, then publish.",
+  "title": "Make your own part"
 }
 ---
 
