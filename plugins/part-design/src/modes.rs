@@ -1245,7 +1245,10 @@ pub fn input(state: &mut State, action: &str, values: &str) -> Vec<Request> {
     }
 }
 
-/// The person's choices as the rows to write.
+/// The person's choices as the rows to write. When the person clicks Apply
+/// without changing any option, apply each pin's `(read)` recommendation if it
+/// is valid on that pin (and not already refused); if nothing can be applied,
+/// leave the pins open with the reason rather than looping on the same item.
 fn apply_choices(state: &mut State) -> Vec<Request> {
     let mut rows = Vec::new();
     let mut left = Vec::new();
@@ -1266,10 +1269,48 @@ fn apply_choices(state: &mut State) -> Vec<Request> {
             None => left.push(row.clone()),
         }
     }
+    if rows.is_empty() && state.modes.refused.is_empty() {
+        left.clear();
+        for row in &state.modes.shown {
+            let key = crate::pins::row_key(&row.number);
+            let valid_read = row.default.is_empty()
+                || state
+                    .modes
+                    .pins
+                    .iter()
+                    .find(|p| p.row == key)
+                    .is_some_and(|p| p.functions.contains(&row.default));
+            if valid_read {
+                rows.push(Stated {
+                    number: row.number.clone(),
+                    printed: row.printed.clone(),
+                    default: row.default.clone(),
+                    by: "person".into(),
+                    read: if row.default.is_empty() {
+                        "none".into()
+                    } else {
+                        row.default.clone()
+                    },
+                    page: row.page,
+                });
+            } else {
+                left.push(row.clone());
+            }
+        }
+    }
     if rows.is_empty() {
-        // Nothing chosen: the item stays as it is.
-        state.modes.refused = "choose a default for at least one pin.".into();
-        return vec![item(state, state.modes.item)];
+        // Nothing chosen and no valid recommendation left to apply: leave open
+        // instead of returning an identical item in a loop.
+        let why = if state.modes.refused.is_empty() {
+            "no default choice was made.".into()
+        } else {
+            state.modes.refused.clone()
+        };
+        state.modes.note = why.clone();
+        state.modes.rows = state.modes.shown.clone();
+        state.modes.left.clear();
+        state.modes.by_person = false;
+        return give_up(state, &why);
     }
     state.modes.rows = rows;
     state.modes.left = left;
@@ -1422,5 +1463,65 @@ mod tests {
             &[read("4", "Hi-Z", ""), read("4", "Hi-Z", "")],
         );
         assert!(twice.is_err_and(|why| why.contains("given twice")));
+    }
+
+    #[test]
+    fn empty_apply_on_defaults_item_settles_read_recommendations_or_leaves_open_without_looping()
+    -> Result<(), String> {
+        let mut state = crate::tests::started("EXR-6")?;
+        state.modes.item = 7;
+        state.modes.pins = vec![crate::pins::Pin {
+            at: 1,
+            row: crate::pins::row_key("4"),
+            name: "IO4".into(),
+            functions: vec!["GPIO4".into(), "ADC1".into()],
+            default: None,
+        }];
+        state.modes.shown = vec![Stated {
+            number: "4".into(),
+            printed: "GPIO4".into(),
+            default: "GPIO4".into(),
+            by: "model".into(),
+            read: String::new(),
+            page: 1,
+        }];
+        let reqs = input(&mut state, APPLY, "{}");
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::Item { .. })),
+            "empty apply must not loop back with an identical item: {reqs:?}"
+        );
+        assert_eq!(state.modes.rows.len(), 1);
+        assert_eq!(state.modes.rows[0].default, "GPIO4");
+        assert_eq!(state.modes.rows[0].by, "person");
+
+        // When no valid (read) recommendation exists (or after a refusal with
+        // no new choices), empty apply closes the item and leaves pins open.
+        let mut invalid = crate::tests::started("EXR-6")?;
+        invalid.modes.item = 9;
+        invalid.modes.pins = vec![crate::pins::Pin {
+            at: 1,
+            row: crate::pins::row_key("4"),
+            name: "IO4".into(),
+            functions: vec!["GPIO4".into()],
+            default: None,
+        }];
+        invalid.modes.shown = vec![Stated {
+            number: "4".into(),
+            printed: "BOGUS".into(),
+            default: "BOGUS".into(),
+            by: "model".into(),
+            read: String::new(),
+            page: 1,
+        }];
+        let reqs = input(&mut invalid, APPLY, "{}");
+        assert!(
+            !reqs.iter().any(|r| matches!(r, Request::Item { .. })),
+            "unrecommended empty apply must not loop on the item: {reqs:?}"
+        );
+        assert!(
+            reqs.iter().any(|r| matches!(r, Request::Close { id: 9 })),
+            "must close the defaults item: {reqs:?}"
+        );
+        Ok(())
     }
 }

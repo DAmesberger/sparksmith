@@ -487,8 +487,11 @@ fn a_default_the_person_is_asked_for_is_cited_on_the_page_that_prints_it() -> Fa
 /// decision. Answered with the truth, the bench has nothing to answer it
 /// with and the run waits there, as the headless ESP32 run did. Answered
 /// as the cards recommend themselves, the item gets its primary action
-/// with nothing changed, the run goes on to its end, and every card that
-/// came up is recorded with what was chosen and why.
+/// with nothing changed; with nothing chosen it has nothing to apply and
+/// comes back unchanged, so after a few presses the bench records a stall
+/// and the run waits, instead of pressing until the step limit (the
+/// benchmark's ESP32 runs: about 9,900 presses). Every card that came up
+/// is recorded with what was chosen and why.
 #[test]
 fn the_bench_answering_as_recommended_goes_past_an_item_and_records_the_cards() -> Fallible {
     use crate::engine::bench::{Answers, Corpus, run_corpus};
@@ -557,18 +560,33 @@ fn the_bench_answering_as_recommended_goes_past_an_item_and_records_the_cards() 
     assert_eq!((card.chosen.as_str(), card.by.as_str()), ("", "none"));
 
     let recommended = score(Answers::Recommended, "recommended")?;
-    assert_ne!(recommended.ended, "waiting", "{recommended:?}");
+    assert_eq!(recommended.ended, "partial", "{recommended:?}");
     let card = defaults_card(&recommended).ok_or("no defaults card")?;
     assert_eq!(
         (card.chosen.as_str(), card.by.as_str()),
         ("apply", "primary")
     );
-    // Every card is answered, and no decision with the case's truth.
+    // An empty apply on the defaults item tries the (read) recommendations
+    // once; when the engine refuses them and a second empty apply changes
+    // nothing, the item closes and leaves the pins open instead of stalling.
+    let defaults: Vec<&str> = recommended
+        .cards
+        .iter()
+        .filter(|c| c.card == "item" && c.what == "defaults")
+        .map(|c| c.by.as_str())
+        .collect();
+    assert_eq!(defaults, ["primary", "primary"], "{defaults:?}");
+    assert!(
+        recommended.cards.iter().any(|c| c.by == "recommended"),
+        "later decisions are answered as recommended: {:?}",
+        recommended.cards
+    );
+    // No decision answered with the case's truth, none left unanswered, none stalled.
     assert!(
         recommended
             .cards
             .iter()
-            .all(|c| c.by != "none" && c.by != "truth"),
+            .all(|c| c.by != "none" && c.by != "truth" && c.by != "stall"),
         "{:?}",
         recommended.cards
     );
@@ -579,7 +597,10 @@ fn the_bench_answering_as_recommended_goes_past_an_item_and_records_the_cards() 
             .join("exr6-sck")
             .join(crate::engine::bench::SCORE_FILE),
     )?;
-    assert!(kept.contains("\"by\": \"primary\""), "{kept}");
+    assert!(
+        kept.contains("\"by\": \"primary\"") && kept.contains("\"by\": \"recommended\""),
+        "{kept}"
+    );
     // And the project the run left, drafts included, for a check of the
     // part itself.
     let project = sparksmith_io::persistence::read_project(
