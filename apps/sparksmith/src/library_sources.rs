@@ -742,7 +742,9 @@ impl LibrarySources {
             A::ReadIndex => online.sync(),
             A::StopIndex => online.stop_sync(),
             A::SignOut => online.sign_out(),
-            A::OpenBrowser(_) | A::Copy(_) => {}
+            A::ReadMyParts => online.read_my_parts(),
+            A::Part(part) => online.part_action(part),
+            A::OpenBrowser(_) | A::Copy(_) | A::Confirm(_) | A::CancelPart => {}
         }
     }
 

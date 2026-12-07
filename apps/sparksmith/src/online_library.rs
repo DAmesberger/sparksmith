@@ -9,14 +9,20 @@
 //! Downloading part data needs a free account: Settings › Libraries signs
 //! in with a code the person confirms in the browser, polled on the
 //! worker's own thread, and signs out ([`OnlineLibrary::sign_in`]).
+//!
+//! Signed in, "My parts" lists the parts the person published, with their
+//! visibility, trust and gate state, and makes a private one public or
+//! withdraws a public one, each after the person confirmed it
+//! ([`OnlineLibrary::part_action`]).
 use crate::document_version::DocumentVersion;
 use crate::library_sources::{BundlePurpose, FolderPick, ReadBundle};
 use sparksmith_assist::registry::account::{self, DeviceCode, Known};
+use sparksmith_assist::registry::publish::MyParts;
 use sparksmith_assist::registry::{
     AccountEvent, DEBOUNCE, RegistryClient, RegistryEvent, RegistryWorker,
 };
 use sparksmith_assist::settings::Network;
-use sparksmith_automation::session::online::OnlineReport;
+use sparksmith_automation::session::online::{EntryId, OnlineReport, Visibility};
 use sparksmith_core::library::bundle::SourceRevision;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -119,6 +125,57 @@ pub enum AccountAction {
     OpenBrowser(String),
     /// Copy the sign-in code.
     Copy(String),
+    /// Read "My parts" (again).
+    ReadMyParts,
+    /// Ask to confirm a change to one of the person's parts.
+    Confirm(PartAction),
+    /// Confirmed: do it.
+    Part(PartAction),
+    /// Not confirmed.
+    CancelPart,
+}
+
+/// A change to one of the person's own published parts, by entry id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PartAction {
+    /// Private or unlisted to public: for good.
+    MakePublic(String),
+    /// A public part: out of search, no new downloads.
+    Withdraw(String),
+}
+
+impl PartAction {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::MakePublic(id) | Self::Withdraw(id) => id,
+        }
+    }
+
+    /// What the person confirms, in plain words.
+    pub fn question(&self) -> String {
+        match self {
+            Self::MakePublic(id) => format!(
+                "Make {id} public? Anyone can then find and download it under its licence, \
+                 and it cannot be made private again, only withdrawn."
+            ),
+            Self::Withdraw(id) => format!(
+                "Withdraw {id}? It leaves search and takes no new downloads; projects that \
+                 already use it keep their copy. A public part cannot be deleted."
+            ),
+        }
+    }
+}
+
+/// "My parts" as Settings shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MyPartsView {
+    /// Not asked for yet.
+    #[default]
+    Unread,
+    /// Being read, or a change being made.
+    Reading,
+    Read(MyParts),
+    Failed(String),
 }
 
 /// A sign-in under way.
@@ -146,6 +203,7 @@ pub struct OnlineLibrary {
     signing_out: bool,
     /// What the last sign-in or sign-out said, and whether it is a problem.
     account_note: Option<(String, bool)>,
+    my_parts: MyPartsView,
 }
 
 impl OnlineLibrary {
@@ -177,6 +235,7 @@ impl OnlineLibrary {
             attempts: 0,
             signing_out: false,
             account_note: None,
+            my_parts: MyPartsView::Unread,
         })
     }
 
@@ -271,7 +330,32 @@ impl OnlineLibrary {
     pub fn sign_out(&mut self) {
         self.cancel_sign_in();
         self.signing_out = true;
+        self.my_parts = MyPartsView::Unread;
         self.worker.sign_out();
+    }
+
+    /// "My parts" as it stands.
+    pub fn my_parts(&self) -> &MyPartsView {
+        &self.my_parts
+    }
+
+    /// Read "My parts" (again).
+    pub fn read_my_parts(&mut self) {
+        self.my_parts = MyPartsView::Reading;
+        self.worker.my_parts();
+    }
+
+    /// Do a change the person confirmed, then read "My parts" again.
+    pub fn part_action(&mut self, action: &PartAction) {
+        let Some(id) = EntryId::parse(action.id()) else {
+            self.my_parts = MyPartsView::Failed(format!("{} is no entry id", action.id()));
+            return;
+        };
+        self.my_parts = MyPartsView::Reading;
+        match action {
+            PartAction::MakePublic(_) => self.worker.set_visibility(id, Visibility::Public),
+            PartAction::Withdraw(_) => self.worker.withdraw(id),
+        }
     }
 
     fn account_event(&mut self, event: AccountEvent) {
@@ -392,6 +476,12 @@ impl OnlineLibrary {
                     };
                 }
                 RegistryEvent::Account(event) => self.account_event(event),
+                RegistryEvent::MyParts(result) => {
+                    self.my_parts = match result {
+                        Ok(parts) => MyPartsView::Read(parts),
+                        Err(error) => MyPartsView::Failed(error),
+                    };
+                }
             }
         }
         (searches, bundles)

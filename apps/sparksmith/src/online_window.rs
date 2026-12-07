@@ -5,7 +5,10 @@
 //! answer is there (`app/generator_wait.rs`), or drops it on Stop, which
 //! ends the request. On any other thread a request waits where it is asked.
 use sparksmith_automation::cancel::Cancel;
-use sparksmith_automation::session::online::{OnlineAccount, OnlineReport, OnlineSource, SignOut};
+use sparksmith_automation::session::online::{
+    OnlineAccount, OnlinePart, OnlineReport, OnlineSource, Publication, PublisherSlug, Publishing,
+    SignOut,
+};
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
 use sparksmith_core::library::bundle::Bundle;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,6 +22,9 @@ enum Request {
     Search(String, usize),
     Bundle(LibraryId, SourceLineageId, Option<Revision>),
     SignOut,
+    Publishing(Option<PublisherSlug>),
+    /// Boxed: a publication carries a whole bundle.
+    Publish(Box<Publication>),
 }
 
 #[derive(Clone)]
@@ -26,6 +32,8 @@ enum Answer {
     Search(Result<OnlineReport, String>),
     Bundle(Result<Option<Bundle>, String>),
     SignOut(Result<SignOut, String>),
+    Publishing(Result<Publishing, String>),
+    Publish(Result<OnlinePart, String>),
 }
 
 impl Answer {
@@ -34,6 +42,8 @@ impl Answer {
             Request::Search(..) => Self::Search(Err(why.to_owned())),
             Request::Bundle(..) => Self::Bundle(Err(why.to_owned())),
             Request::SignOut => Self::SignOut(Err(why.to_owned())),
+            Request::Publishing(_) => Self::Publishing(Err(why.to_owned())),
+            Request::Publish(_) => Self::Publish(Err(why.to_owned())),
         }
     }
 }
@@ -189,6 +199,27 @@ impl OnlineSource for WindowSource {
         let ask = |s: &dyn OnlineSource| Answer::SignOut(s.sign_out());
         match self.calls.answer(Request::SignOut, &self.source, ask)? {
             Answer::SignOut(answer) => answer,
+            _ => Err(RUNNING.into()),
+        }
+    }
+
+    fn publishing(&self, chosen: Option<&PublisherSlug>) -> Result<Publishing, String> {
+        let asked = chosen.cloned();
+        let request = Request::Publishing(asked.clone());
+        let ask = move |s: &dyn OnlineSource| Answer::Publishing(s.publishing(asked.as_ref()));
+        match self.calls.answer(request, &self.source, ask)? {
+            Answer::Publishing(answer) => answer,
+            _ => Err(RUNNING.into()),
+        }
+    }
+
+    /// The same publication asked again (the call repeated after its wait)
+    /// is the same request, so it is uploaded once.
+    fn publish(&self, publication: Publication) -> Result<OnlinePart, String> {
+        let request = Request::Publish(Box::new(publication.clone()));
+        let ask = move |s: &dyn OnlineSource| Answer::Publish(s.publish(publication));
+        match self.calls.answer(request, &self.source, ask)? {
+            Answer::Publish(answer) => answer,
             _ => Err(RUNNING.into()),
         }
     }

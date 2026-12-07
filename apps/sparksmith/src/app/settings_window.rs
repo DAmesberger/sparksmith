@@ -119,6 +119,10 @@ pub(crate) struct LibrariesPage {
     pub account_note: Option<(String, bool)>,
     /// What the person asked of the sign-in this frame.
     pub account_action: Option<AccountAction>,
+    /// "My parts" while signed in; `None` otherwise.
+    pub my_parts: Option<crate::online_library::MyPartsView>,
+    /// A change to one of the person's parts waiting for their Confirm.
+    pub confirm: Option<crate::online_library::PartAction>,
 }
 
 impl Default for SettingsWindow {
@@ -726,6 +730,14 @@ impl super::App {
             page.enabled = setting.enabled;
         }
         page.account = self.sources.online().map(|o| o.account());
+        page.my_parts = self
+            .sources
+            .online()
+            .filter(|o| matches!(o.account(), crate::online_library::AccountView::SignedIn(_)))
+            .map(|o| o.my_parts().clone());
+        if page.my_parts.is_none() {
+            page.confirm = None;
+        }
         page.may_sign_in = self.sources.online().is_some_and(|o| o.may_sign_in());
         page.account_note = self
             .sources
@@ -809,6 +821,12 @@ impl super::App {
         let libraries = &mut self.settings_window.libraries;
         match libraries.account_action.take() {
             Some(AccountAction::Copy(code)) => ctx.copy_text(code),
+            Some(AccountAction::Confirm(asked)) => libraries.confirm = Some(asked),
+            Some(AccountAction::CancelPart) => libraries.confirm = None,
+            Some(AccountAction::Part(part)) => {
+                libraries.confirm = None;
+                self.sources.account_action(&AccountAction::Part(part));
+            }
             Some(AccountAction::OpenBrowser(url)) => {
                 if !crate::online_library::open_in_browser(&url) {
                     libraries.account_note =
@@ -1000,6 +1018,10 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         page.account_action =
             account_rows(ui, view, page.may_sign_in).or(page.account_action.take());
     }
+    if let Some(parts) = &page.my_parts {
+        page.account_action =
+            my_parts_rows(ui, parts, page.confirm.as_ref()).or(page.account_action.take());
+    }
     if let Some((note, problem)) = &page.account_note {
         kit::status(
             ui,
@@ -1017,6 +1039,99 @@ fn libraries_rows(ui: &mut egui::Ui, page: &mut LibrariesPage) {
         "Online rows come after your project and library folders and say whether a person \
          reviewed them. The URL can name a registry on this computer instead.",
     );
+}
+
+/// "My parts": the parts the person published, each with its visibility
+/// and where it stands (gate, trust, moderation) and the gate's findings;
+/// Make public for a private part and Withdraw for a public one, each
+/// confirmed in words first. What was pressed.
+fn my_parts_rows(
+    ui: &mut egui::Ui,
+    view: &crate::online_library::MyPartsView,
+    confirm: Option<&crate::online_library::PartAction>,
+) -> Option<AccountAction> {
+    use crate::online_library::{MyPartsView as V, PartAction};
+    use sparksmith_automation::session::online::{Gate, Moderation, Trust, Visibility};
+    let mut action = None;
+    let read = matches!(view, V::Read(_) | V::Failed(_));
+    let header = if read { "Refresh" } else { "Show" };
+    let busy = matches!(view, V::Reading);
+    if kit::summary_row(ui, "My parts", (!busy).then_some(header)) {
+        action = Some(AccountAction::ReadMyParts);
+    }
+    let parts = match view {
+        V::Unread => return action,
+        V::Reading => {
+            kit::status(ui, "Reading your parts…", kit::Tone::Dim);
+            return action;
+        }
+        V::Failed(error) => {
+            kit::status(ui, error, kit::Tone::Error);
+            return action;
+        }
+        V::Read(parts) => parts,
+    };
+    if parts.rows.is_empty() {
+        kit::status(ui, "You have not published any parts yet.", kit::Tone::Dim);
+    }
+    for part in &parts.rows {
+        let visibility = match part.visibility {
+            Visibility::Public => "public",
+            Visibility::Private => "private",
+            Visibility::Link => "unlisted",
+        };
+        let state = match (part.moderation, part.gate, part.trust) {
+            (Some(Moderation::Hidden), ..) => "hidden by the moderators",
+            (Some(Moderation::Withdrawn), ..) => "withdrawn",
+            (Some(Moderation::Removed), ..) => "removed",
+            (None, Gate::Queued, _) => "waiting for the gate",
+            (None, Gate::Refused, _) => "refused by the gate",
+            (None, Gate::Passed, Some(Trust::Reviewed)) => "reviewed",
+            (None, Gate::Passed, Some(Trust::Community)) => "community",
+            (None, Gate::Passed, None) => "passed the gate",
+        };
+        let offer = match (part.moderation, part.gate, part.visibility) {
+            (None, Gate::Refused, _) | (Some(_), ..) => None,
+            (None, _, Visibility::Public) => Some(PartAction::Withdraw(part.id.clone())),
+            (None, _, _) => Some(PartAction::MakePublic(part.id.clone())),
+        };
+        let label = offer.as_ref().map(|o| match o {
+            PartAction::MakePublic(_) => "Make public",
+            PartAction::Withdraw(_) => "Withdraw",
+        });
+        let summary = format!(
+            "{} · {}@{} · {visibility} · {state}",
+            part.title, part.id, part.version
+        );
+        if kit::summary_row(ui, &summary, label)
+            && let Some(offer) = offer.clone()
+        {
+            action = Some(AccountAction::Confirm(offer));
+        }
+        for finding in &part.findings {
+            kit::status(
+                ui,
+                &format!("{} ({})", finding.message, finding.code),
+                kit::Tone::Error,
+            );
+        }
+        if let Some(asked) = confirm.filter(|c| offer.as_ref() == Some(*c)) {
+            kit::status(ui, &asked.question(), kit::Tone::Warning);
+            kit::actions(ui, |ui| {
+                let yes = match asked {
+                    PartAction::MakePublic(_) => "Yes, make it public",
+                    PartAction::Withdraw(_) => "Yes, withdraw it",
+                };
+                if ui_kit::button(ui, yes, Button::Enabled(true)).clicked() {
+                    action = Some(AccountAction::Part(asked.clone()));
+                }
+                if ui_kit::button(ui, "Cancel", Button::Enabled(true)).clicked() {
+                    action = Some(AccountAction::CancelPart);
+                }
+            });
+        }
+    }
+    action
 }
 
 /// The online library's sign-in: signed out with Sign in, the code to
@@ -1102,6 +1217,184 @@ fn account_rows(
 mod tests {
     use super::*;
     use egui::Key as K;
+
+    /// "My parts" drawn once with `events`: what was pressed, and each
+    /// button's and label's name with its place.
+    fn my_parts_frame(
+        ctx: &egui::Context,
+        view: &crate::online_library::MyPartsView,
+        confirm: Option<&crate::online_library::PartAction>,
+        events: Vec<egui::Event>,
+    ) -> (
+        Option<AccountAction>,
+        Vec<(egui::accesskit::Role, String, egui::Rect)>,
+    ) {
+        let mut action = None;
+        let out = crate::test_frame::run(
+            ctx,
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| action = my_parts_rows(ui, view, confirm),
+        );
+        let nodes = out
+            .platform_output
+            .accesskit_update
+            .map(|update| {
+                update
+                    .nodes
+                    .into_iter()
+                    .map(|(_, node)| {
+                        let name = node
+                            .label()
+                            .or_else(|| node.value())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let rect = node.bounds().map_or(egui::Rect::NOTHING, |b| {
+                            egui::Rect::from_min_max(
+                                egui::pos2(b.x0 as f32, b.y0 as f32),
+                                egui::pos2(b.x1 as f32, b.y1 as f32),
+                            )
+                        });
+                        (node.role(), name, rect)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (action, nodes)
+    }
+
+    /// Press the button named `name` of "My parts": what was pressed.
+    fn press_in_my_parts(
+        ctx: &egui::Context,
+        view: &crate::online_library::MyPartsView,
+        confirm: Option<&crate::online_library::PartAction>,
+        name: &str,
+    ) -> Result<Option<AccountAction>, String> {
+        let (_, nodes) = my_parts_frame(ctx, view, confirm, Vec::new());
+        let at = nodes
+            .iter()
+            .find(|(role, n, _)| *role == egui::accesskit::Role::Button && n == name)
+            .map(|(_, _, rect)| rect.center())
+            .ok_or_else(|| format!("no button {name}: {nodes:?}"))?;
+        my_parts_frame(ctx, view, confirm, vec![egui::Event::PointerMoved(at)]);
+        let mut pressed = None;
+        for down in [true, false] {
+            let (action, _) = my_parts_frame(
+                ctx,
+                view,
+                confirm,
+                vec![egui::Event::PointerButton {
+                    pos: at,
+                    button: egui::PointerButton::Primary,
+                    pressed: down,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            pressed = pressed.or(action);
+        }
+        Ok(pressed)
+    }
+
+    /// Each published part says its visibility and where it stands; a
+    /// private one offers Make public and a public one Withdraw, each only
+    /// after the person confirmed the plain-words question; the gate's
+    /// findings show under a refused one, which offers nothing.
+    #[test]
+    fn my_parts_lists_each_part_and_confirms_a_change() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::online_library::{MyPartsView, PartAction};
+        use sparksmith_assist::registry::publish::MyParts;
+        use sparksmith_automation::session::online::{
+            Gate, GateWords, OnlinePart, Trust, Visibility,
+        };
+        let row = |id: &str, visibility, gate, trust| OnlinePart {
+            id: id.into(),
+            version: "1.0.0".into(),
+            title: "Resistor".into(),
+            visibility,
+            gate,
+            findings: Vec::new(),
+            trust,
+            moderation: None,
+        };
+        let mut refused = row("maker/ex-bad", Visibility::Public, Gate::Refused, None);
+        refused.findings.push(GateWords {
+            code: "library.pad_unmapped".into(),
+            message: "Pad 3 lands no pin.".into(),
+        });
+        let view = MyPartsView::Read(MyParts {
+            total: 3,
+            rows: vec![
+                row("maker/ex-private", Visibility::Private, Gate::Passed, None),
+                row(
+                    "maker/ex-public",
+                    Visibility::Public,
+                    Gate::Passed,
+                    Some(Trust::Community),
+                ),
+                refused,
+            ],
+        });
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let (_, nodes) = my_parts_frame(&ctx, &view, None, Vec::new());
+        let names: Vec<&str> = nodes.iter().map(|(_, n, _)| n.as_str()).collect();
+        let shows = |text: &str| names.iter().any(|n| n.contains(text));
+        assert!(
+            shows("Resistor · maker/ex-private@1.0.0 · private · passed the gate"),
+            "{names:?}"
+        );
+        assert!(
+            shows("maker/ex-public@1.0.0 · public · community"),
+            "{names:?}"
+        );
+        assert!(
+            shows("maker/ex-bad@1.0.0 · public · refused by the gate"),
+            "{names:?}"
+        );
+        assert!(
+            shows("Pad 3 lands no pin. (library.pad_unmapped)"),
+            "{names:?}"
+        );
+        let buttons: Vec<&str> = nodes
+            .iter()
+            .filter(|(role, ..)| *role == egui::accesskit::Role::Button)
+            .map(|(_, n, _)| n.as_str())
+            .collect();
+        assert_eq!(
+            buttons,
+            vec!["Refresh", "Make public", "Withdraw"],
+            "{names:?}"
+        );
+
+        let make_public = PartAction::MakePublic("maker/ex-private".into());
+        assert_eq!(
+            press_in_my_parts(&ctx, &view, None, "Make public")?,
+            Some(AccountAction::Confirm(make_public.clone()))
+        );
+        let (_, nodes) = my_parts_frame(&ctx, &view, Some(&make_public), Vec::new());
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n, _)| n.contains("cannot be made private again")),
+            "{nodes:?}"
+        );
+        assert_eq!(
+            press_in_my_parts(&ctx, &view, Some(&make_public), "Yes, make it public")?,
+            Some(AccountAction::Part(make_public))
+        );
+        let withdraw = PartAction::Withdraw("maker/ex-public".into());
+        assert_eq!(
+            press_in_my_parts(&ctx, &view, None, "Withdraw")?,
+            Some(AccountAction::Confirm(withdraw.clone()))
+        );
+        assert_eq!(
+            press_in_my_parts(&ctx, &view, Some(&withdraw), "Cancel")?,
+            Some(AccountAction::CancelPart)
+        );
+        Ok(())
+    }
 
     /// With no default of the person's own, the choice names the shipped one
     /// a new board starts with: there is no choice of none.

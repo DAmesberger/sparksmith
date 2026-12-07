@@ -52,7 +52,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "library",
-        (6, 8),
+        (6, 9),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),

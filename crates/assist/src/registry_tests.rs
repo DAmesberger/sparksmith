@@ -111,6 +111,8 @@ struct Registry {
     bodies: Mutex<Vec<serde_json::Value>>,
     /// The tokens it knows: [`TOKEN`] until revoked.
     tokens: Mutex<BTreeSet<String>>,
+    /// What it was published (`registry_publish_tests.rs`).
+    uploads: Mutex<publish_tests::Uploads>,
 }
 
 /// The token the fixture registry issues.
@@ -265,14 +267,10 @@ impl Registry {
         if route.role().is_some() {
             return (403, vec![], error_body(codes::AUTH_ROLE, "Reviewers only"));
         }
+        if let Some(answer) = self.publishing(&route, body) {
+            return answer;
+        }
         match route {
-            Route::MyParts(_) => {
-                let list = sparksmith_parts_contract::publish::PartList {
-                    total: 0,
-                    rows: Vec::new(),
-                };
-                return (200, vec![], json(&list));
-            }
             Route::MyProjects(_) => {
                 let list = sparksmith_parts_contract::project::ProjectList {
                     total: 0,
@@ -297,7 +295,7 @@ impl Registry {
                 }
                 return (400, vec![], error_body(&format!("device.{next}"), next));
             }
-            Route::Account if bearer => return (200, vec![], json(&account_reply())),
+            Route::Account if bearer => return (200, vec![], json(&self.account())),
             Route::Revoke if bearer => {
                 if let (Ok(mut tokens), Some(token)) =
                     (self.tokens.lock(), auth.and_then(read_bearer))
@@ -981,7 +979,7 @@ fn serve(registry: Arc<Registry>) -> std::result::Result<String, Box<dyn std::er
                         }
                     }
                 }
-                let mut body = vec![0; length.min(64 * 1024)];
+                let mut body = vec![0; length.min(16 << 20)];
                 if reader.read_exact(&mut body).is_err() {
                     return;
                 }
@@ -1036,6 +1034,7 @@ fn registry() -> std::result::Result<Arc<Registry>, Box<dyn std::error::Error>> 
         polls: Mutex::new(VecDeque::new()),
         bodies: Mutex::new(Vec::new()),
         tokens: Mutex::new(BTreeSet::from([TOKEN.to_owned()])),
+        uploads: Mutex::default(),
     }))
 }
 
@@ -1836,3 +1835,6 @@ fn registry_diagnostics_redact_device_codes_and_bearers_in_memory() -> TestResul
     }
     Ok(())
 }
+
+#[path = "registry_publish_tests.rs"]
+mod publish_tests;

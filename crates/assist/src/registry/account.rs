@@ -17,6 +17,7 @@ use sparksmith_parts_contract::account::{
     DevicePoll, SLOW_DOWN_SECONDS, decode_account, decode_code,
 };
 pub use sparksmith_parts_contract::limits::MAX_CLIENT_NAME;
+use sparksmith_parts_contract::publish::Publisher;
 use sparksmith_parts_contract::route::Route;
 use sparksmith_parts_contract::status::ErrorBody;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -175,7 +176,7 @@ pub(crate) fn client_name_for(host: &str) -> String {
 }
 
 /// "in 40 seconds", "in 5 minutes", "in 3 hours".
-fn retry_in(seconds: u64) -> String {
+pub(super) fn retry_in(seconds: u64) -> String {
     let (n, unit) = match seconds {
         0..=89 => (seconds.max(1), "second"),
         90..=5399 => (seconds.div_ceil(60), "minute"),
@@ -250,10 +251,34 @@ impl RegistryClient {
         if let Ok(mut account) = self.auth.account.lock() {
             *account = None;
         }
-        self.auth
+        let deleted = self
+            .auth
             .store
             .delete(SERVICE, self.endpoint.base())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        // The account's private parts leave this computer with it.
+        self.forget_private()?;
+        deleted
+    }
+
+    /// The account the registry last named (no network).
+    pub(super) fn cached_account(&self) -> Option<Account> {
+        self.auth.account.lock().ok().and_then(|a| a.clone())
+    }
+
+    /// Keep `publisher` as the account's, as the registry just said it.
+    pub(super) fn keep_publisher(&self, publisher: Publisher) {
+        if let Ok(mut held) = self.auth.account.lock()
+            && let Some(account) = held.as_mut()
+        {
+            account.publisher = Some(Box::new(publisher));
+        }
+    }
+
+    /// The keychain the sign-in is kept in; the publisher key is kept there
+    /// too, under its own service.
+    pub(super) fn keychain(&self) -> &Arc<dyn Store> {
+        &self.auth.store
     }
 
     /// A download the registry refused because the token it was sent is

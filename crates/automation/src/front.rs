@@ -164,11 +164,19 @@ impl Surface for Session {
             Decision::Refuse(error) => return Err(Box::new(error)),
             // A dry run keeps nothing, so what would ask a person runs.
             Decision::Ask(_) if call.dry_run => {}
-            Decision::Ask(question) => match cx.asker.ask(&question) {
-                Answer::Allow => {}
-                Answer::Deny => return Err(Box::new(question.denied())),
-                Answer::Unavailable => return Err(Box::new(question.unanswered())),
-            },
+            Decision::Ask(mut question) => {
+                if let Request::PublishToRegistry(params) = &target.request {
+                    question.why = crate::session::online_publish::ask_words(
+                        self.online_source().as_deref(),
+                        params,
+                    );
+                }
+                match cx.asker.ask(&question) {
+                    Answer::Allow => {}
+                    Answer::Deny => return Err(Box::new(question.denied())),
+                    Answer::Unavailable => return Err(Box::new(question.unanswered())),
+                }
+            }
         }
         if let Some(window) = &cx.window
             && let Some(refused) = busy(

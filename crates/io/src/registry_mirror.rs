@@ -165,6 +165,17 @@ pub fn host_key(url: &str) -> Result<String> {
     Ok(key)
 }
 
+/// The library a registry is, one per registry host (parts registry design
+/// §2.3): what the bundles of the person's own uploads to it name, derived
+/// from the registry's origin so every computer of theirs names the same.
+pub fn registry_library(url: &str) -> Result<LibraryId> {
+    crate::settings::check_registry_url(url)?;
+    let digest = asset_hash(format!("sparksmith-registry {}", origin(url)?).as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest.0[..16]);
+    Ok(LibraryId(u128::from_be_bytes(bytes)))
+}
+
 /// Seconds since the Unix epoch, 0 before it.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -288,6 +299,26 @@ impl Mirror {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The signed-in account's private parts, kept apart from the public
+    /// catalog in `private/` (an index, shards and bundles of their own),
+    /// so signing out removes them in one step ([`Self::remove`]).
+    pub fn private(&self) -> Self {
+        Self {
+            root: self.root.join("private"),
+            origin: self.origin.clone(),
+        }
+    }
+
+    /// Remove this mirror's folder and everything in it; `false` when there
+    /// was none.
+    pub fn remove(&self) -> Result<bool> {
+        match std::fs::remove_dir_all(&self.root) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn shard_path(&self, hash: ContentHash) -> PathBuf {

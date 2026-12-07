@@ -16,6 +16,7 @@
 //! Downloading part data needs a free account ([`account`]): bundle
 //! requests carry the sign-in's token, searches and the catalog never do.
 pub mod account;
+pub mod publish;
 
 use crate::http::{self, Agents, Next, Silence};
 use crate::model::{Endpoint, Secret};
@@ -23,7 +24,8 @@ use crate::settings::{Network, Wait};
 use account::{Auth, DeviceCode};
 use sparksmith_automation::cancel::Cancel;
 use sparksmith_automation::session::online::{
-    OnlineAccount, OnlineHit, OnlineReport, OnlineSource, SignOut,
+    OnlineAccount, OnlineHit, OnlinePart, OnlineReport, OnlineSource, Publication, Publishing,
+    SignOut,
 };
 use sparksmith_core::catalog::{CatalogContext, Hit, Index, SearchOptions, Source, SourceCatalog};
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
@@ -34,6 +36,7 @@ use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shar
 use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
 use sparksmith_parts_contract::documents::{self as wire, Index as RegistryIndex};
 use sparksmith_parts_contract::limits::MAX_CATALOG_BYTES;
+use sparksmith_parts_contract::publish::PublisherSlug;
 use sparksmith_parts_contract::route::{Route, SearchQuery};
 use sparksmith_parts_contract::status::{self, ErrorBody};
 use std::collections::BTreeMap;
@@ -79,6 +82,9 @@ pub struct RegistryClient {
     auth: Auth,
     mirror: Option<Mirror>,
     synced: Mutex<Option<Arc<Synced>>>,
+    /// The signed-in account's private parts ([`publish`]): `None` until
+    /// read from the mirror or the registry.
+    private: Mutex<Option<Vec<Arc<Shard>>>>,
 }
 
 impl std::fmt::Debug for RegistryClient {
@@ -130,14 +136,17 @@ enum Request<'a> {
     SignIn(&'a str),
     Poll(&'a Secret),
     Revoke(&'a Secret),
+    /// A signed-in POST: publishing, visibility, withdrawal.
+    Write(&'a Secret, Option<&'a serde_json::Value>),
 }
 
 impl Request<'_> {
     fn clean(self, message: &str) -> String {
         match self {
-            Self::Read(Some(secret)) | Self::Poll(secret) | Self::Revoke(secret) => {
-                secret.redact(message)
-            }
+            Self::Read(Some(secret))
+            | Self::Poll(secret)
+            | Self::Revoke(secret)
+            | Self::Write(secret, _) => secret.redact(message),
             Self::Read(None) | Self::SignIn(_) => message.to_owned(),
         }
     }
@@ -230,7 +239,8 @@ fn get_err(error: ureq::Error, silence: Silence) -> Failed {
 
 /// A request as its thread sends it.
 enum Sent {
-    Post(serde_json::Value),
+    /// A body (none: an empty POST), with the sign-in's token or without.
+    Post(Option<serde_json::Value>, Option<Secret>),
     Get(Option<Secret>),
     Delete(Secret),
 }
@@ -238,12 +248,19 @@ enum Sent {
 impl From<Request<'_>> for Sent {
     fn from(request: Request<'_>) -> Self {
         match request {
-            Request::SignIn(name) => Self::Post(json(&DeviceCodeRequest {
-                client_name: name.into(),
-            })),
-            Request::Poll(code) => Self::Post(json(&DeviceTokenRequest {
-                device_code: Token(code.expose().into()),
-            })),
+            Request::SignIn(name) => Self::Post(
+                Some(json(&DeviceCodeRequest {
+                    client_name: name.into(),
+                })),
+                None,
+            ),
+            Request::Poll(code) => Self::Post(
+                Some(json(&DeviceTokenRequest {
+                    device_code: Token(code.expose().into()),
+                })),
+                None,
+            ),
+            Request::Write(token, body) => Self::Post(body.cloned(), Some(token.clone())),
             Request::Read(token) => Self::Get(token.cloned()),
             Request::Revoke(token) => Self::Delete(token.clone()),
         }
@@ -267,16 +284,22 @@ fn exchange(
     limit: u64,
 ) -> Result<Answer, ureq::Error> {
     let after = silence.after;
-    let post = |body: &serde_json::Value| {
-        agent
+    let post = |body: Option<&serde_json::Value>, token: Option<&Secret>| {
+        let mut request = agent
             .post(url)
             .config()
             .timeout_per_read(after)
             .timeout_per_write(after)
             .timeout_connect(after)
             .timeout_resolve(after)
-            .build()
-            .send_json(body)
+            .build();
+        if let Some(token) = token {
+            request = request.header("authorization", bearer(token.expose()));
+        }
+        match body {
+            Some(body) => request.send_json(body),
+            None => request.send_empty(),
+        }
     };
     let read = |request: ureq::RequestBuilder<_>, token: Option<&Secret>| {
         let mut request = request
@@ -292,7 +315,7 @@ fn exchange(
         request.call()
     };
     let mut response = match sent {
-        Sent::Post(body) => post(body)?,
+        Sent::Post(body, token) => post(body.as_ref(), token.as_ref())?,
         Sent::Get(token) => read(agent.get(url), token.as_ref())?,
         Sent::Delete(token) => read(agent.delete(url), Some(token))?,
     };
@@ -345,6 +368,7 @@ impl RegistryClient {
             auth,
             mirror,
             synced: Mutex::new(None),
+            private: Mutex::new(None),
         })
     }
 
@@ -543,6 +567,7 @@ impl RegistryClient {
         });
         match self.get(&route, self.silence(|n| n.search)) {
             Ok(bytes) => {
+                let mine = self.private_search(text, limit, offset)?;
                 let wire: wire::SearchReply<Hit> =
                     wire::decode_search(&bytes).map_err(|e| match e {
                         sparksmith_parts_contract::Error::Unreadable(e) => {
@@ -550,16 +575,21 @@ impl RegistryClient {
                         }
                         other => other.to_string(),
                     })?;
+                // The account's own private parts first: the registry's
+                // search is public and never names them.
+                let mut results = mine.results;
+                results.extend(
+                    wire.results
+                        .into_iter()
+                        .filter_map(|row| online_row(row.hit, row.id, row.review)),
+                );
+                results.truncate(limit.max(1));
                 Ok(OnlineReport {
                     source: self.host.clone(),
                     snapshot: wire.snapshot,
                     chips: wire.chips,
-                    total: wire.total,
-                    results: wire
-                        .results
-                        .into_iter()
-                        .filter_map(|row| online_row(row.hit, row.id, row.review))
-                        .collect(),
+                    total: wire.total.saturating_add(mine.total),
+                    results,
                     offline: None,
                     took_us: wire.took_us,
                 })
@@ -581,13 +611,26 @@ impl RegistryClient {
         offset: usize,
     ) -> Result<OnlineReport, String> {
         let synced = match self.synced.lock().ok().and_then(|s| s.clone()) {
-            Some(s) => s,
-            None => Arc::new(self.mirrored()?.ok_or_else(String::new)?),
+            Some(s) => Some(s),
+            None => self.mirrored()?.map(Arc::new),
         };
-        let mut report = search_shards(&synced.shards, text, limit, offset)?;
+        // The account's private parts answer even without a public index.
+        let mut shards = self.private_shards();
+        if synced.is_none() && shards.is_empty() {
+            return Err(String::new());
+        }
+        if let Some(synced) = &synced {
+            shards.extend(synced.shards.iter().cloned());
+        }
+        let mut report = search_shards(&shards, text, limit, offset)?;
         report.source = self.host.clone();
-        report.snapshot = synced.index.snapshot.clone();
-        report.offline = Some(index_date(synced.fetched));
+        report.snapshot = synced
+            .as_ref()
+            .map(|s| s.index.snapshot.clone())
+            .unwrap_or_default();
+        report.offline = Some(index_date(
+            synced.as_ref().map_or_else(mirror::now, |s| s.fetched),
+        ));
         Ok(report)
     }
 
@@ -595,12 +638,26 @@ impl RegistryClient {
     /// it, else fetched, checked against the shard's content hashes and
     /// mirrored. A record that does not match is refused, naming it.
     pub fn bundle(&self, library: LibraryId, root: SourceRevision) -> Result<Bundle, String> {
+        if let Some(shard) = self.private_shard(library, root.lineage) {
+            let mirror = self.mirror.as_ref().map(Mirror::private);
+            return self.checked_bundle(root, &shard.catalog, mirror.as_ref());
+        }
         let synced = self.synced()?;
         let shard = synced
             .shard(library)
             .ok_or_else(|| format!("{} has no library {library}", self.host))?;
-        let catalog: &SourceCatalog = &shard.catalog;
-        if let Some(m) = &self.mirror
+        self.checked_bundle(root, &shard.catalog, self.mirror.as_ref())
+    }
+
+    /// The bundle of `root`: `mirror`'s when it holds it, else fetched,
+    /// checked against `catalog` and mirrored there.
+    fn checked_bundle(
+        &self,
+        root: SourceRevision,
+        catalog: &SourceCatalog,
+        mirror: Option<&Mirror>,
+    ) -> Result<Bundle, String> {
+        if let Some(m) = mirror
             && let Ok(Some(bundle)) = m.bundle(root, catalog)
         {
             return Ok(bundle);
@@ -612,7 +669,7 @@ impl RegistryClient {
             }
             other => other.to_string(),
         })?;
-        match &self.mirror {
+        match mirror {
             Some(m) => m.store_bundle(&bundle, catalog),
             None => mirror::verify_bundle(&bundle, root, catalog),
         }
@@ -628,6 +685,13 @@ impl RegistryClient {
 
     /// Whether `library` is one of this registry's (after a sync).
     pub fn holds(&self, library: LibraryId) -> bool {
+        if self
+            .private_shards()
+            .iter()
+            .any(|s| s.catalog.library == library)
+        {
+            return true;
+        }
         self.synced
             .lock()
             .ok()
@@ -637,6 +701,13 @@ impl RegistryClient {
 
     /// The registry's review word for a root lineage, from its shard.
     pub fn review(&self, library: LibraryId, lineage: SourceLineageId) -> Option<String> {
+        if let Some(shard) = self.private_shard(library, lineage) {
+            return shard
+                .entries
+                .iter()
+                .find(|e| e.lineage == lineage)
+                .map(|e| e.review.clone());
+        }
         let synced = self.synced.lock().ok().and_then(|s| s.clone())?;
         synced
             .shard(library)?
@@ -720,9 +791,15 @@ impl OnlineSource for RegistryClient {
         lineage: SourceLineageId,
         revision: Option<Revision>,
     ) -> Result<Option<Bundle>, String> {
-        let synced = self.synced()?;
-        let Some(shard) = synced.shard(library) else {
-            return Ok(None);
+        let shard = match self.private_shard(library, lineage) {
+            Some(shard) => shard,
+            None => {
+                let synced = self.synced()?;
+                let Some(shard) = synced.shard(library) else {
+                    return Ok(None);
+                };
+                shard.clone()
+            }
         };
         let revision = match revision {
             Some(r) => r,
@@ -742,6 +819,12 @@ impl OnlineSource for RegistryClient {
     }
     fn sign_out(&self) -> Result<SignOut, String> {
         RegistryClient::sign_out(self)
+    }
+    fn publishing(&self, chosen: Option<&PublisherSlug>) -> Result<Publishing, String> {
+        RegistryClient::publishing(self, chosen)
+    }
+    fn publish(&self, publication: Publication) -> Result<OnlinePart, String> {
+        RegistryClient::publish(self, publication)
     }
 }
 
@@ -767,6 +850,9 @@ pub enum RegistryEvent {
     Synced(Result<Arc<Synced>, String>),
     /// The sign-in: read, started, finished or removed.
     Account(AccountEvent),
+    /// "My parts": the account's parts, after a read, a visibility change
+    /// or a withdrawal (`Err`: why that failed).
+    MyParts(Result<publish::MyParts, String>),
 }
 
 /// What became of the sign-in. `attempt` tells a sign-in's events from an
@@ -810,6 +896,7 @@ enum Work {
     Sync,
     Account,
     SignOut,
+    MyParts,
     Bundle(u64),
 }
 
@@ -976,11 +1063,58 @@ impl RegistryWorker {
         }
     }
 
-    /// Read the kept sign-in and ask whose it is.
+    /// Read the kept sign-in and ask whose it is; signed in, mirror the
+    /// account's private parts.
     pub fn read_account(&self) {
         self.account(Work::Account, |client| {
-            AccountEvent::Read(client.refresh_account().map(|_| ()))
+            AccountEvent::Read(client.refresh_account().map(|account| {
+                if account.is_some() {
+                    // Best effort: offline, the last mirrored ones stay.
+                    let _ = client.sync_private();
+                }
+            }))
         });
+    }
+
+    /// Read "My parts".
+    pub fn my_parts(&self) {
+        self.parts(|client| client.my_parts());
+    }
+
+    /// Change the visibility of the account's entry `id`, then read "My
+    /// parts" again.
+    pub fn set_visibility(
+        &self,
+        id: sparksmith_parts_contract::publish::EntryId,
+        visibility: sparksmith_parts_contract::publish::Visibility,
+    ) {
+        self.parts(move |client| {
+            client.set_visibility(&id, visibility)?;
+            client.my_parts()
+        });
+    }
+
+    /// Withdraw the account's entry `id`, then read "My parts" again.
+    pub fn withdraw(&self, id: sparksmith_parts_contract::publish::EntryId) {
+        self.parts(move |client| {
+            client.withdraw(&id)?;
+            client.my_parts()
+        });
+    }
+
+    fn parts(
+        &self,
+        request: impl FnOnce(&RegistryClient) -> Result<publish::MyParts, String> + Send + 'static,
+    ) {
+        if !self.run(Work::MyParts, |client| {
+            RegistryEvent::MyParts(request(client))
+        }) {
+            let event =
+                RegistryEvent::MyParts(Err("your parts could not be read: no thread".into()));
+            if self.sender.send(event).is_ok() {
+                (self.notify)();
+            }
+        }
     }
 
     /// Sign in as `client_name` (attempt `attempt`), on a thread of its
@@ -1008,10 +1142,13 @@ impl RegistryWorker {
                 if sender.send(RegistryEvent::Account(event)).is_ok() {
                     notify();
                 }
-                AccountEvent::SignedIn {
-                    attempt,
-                    result: client.wait_for_sign_in(&code, &cancel, &account::sleep_unless),
+                let result = client.wait_for_sign_in(&code, &cancel, &account::sleep_unless);
+                if result.is_ok() {
+                    // Best effort: the account's private parts for offline
+                    // search and placing.
+                    let _ = client.sync_private();
                 }
+                AccountEvent::SignedIn { attempt, result }
             })
         });
     }

@@ -31,6 +31,9 @@ unicode-normalization = "0.1"
 schemars.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
+# The publisher key: made here, kept in the keychain, signs entry manifests.
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 base64 = "0.22"
 url = "2"
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
