@@ -4,7 +4,7 @@
 //! ([`LAYER`]); its list is never changed for it.
 use crate::diagnostics::{Error, Finding, FindingCode, Measured, ObjectRef, Result, Unit};
 use crate::ids::Id;
-use crate::model::{CopperLayer, Project};
+use crate::model::{CopperLayer, Project, ViaSpan};
 use crate::rules::{ClassLayer, ClassSpan, NetClass};
 use std::collections::BTreeMap;
 
@@ -26,6 +26,53 @@ fn vias(n: u32) -> String {
     }
 }
 
+fn class_layer_name(layer: ClassLayer) -> String {
+    match layer {
+        ClassLayer::Top => "Top".to_owned(),
+        ClassLayer::Inner(n) => format!("Inner {n}"),
+        ClassLayer::Bottom => "Bottom".to_owned(),
+    }
+}
+
+fn format_layers(layers: &[ClassLayer]) -> String {
+    layers
+        .iter()
+        .copied()
+        .map(class_layer_name)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_spans(spans: &[ClassSpan]) -> String {
+    if spans.is_empty() {
+        return "none".to_owned();
+    }
+    spans
+        .iter()
+        .map(|s| match s {
+            ClassSpan::Through => "through",
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn via_span_name(span: ViaSpan) -> String {
+    match span {
+        ViaSpan::Through => "through".to_owned(),
+        ViaSpan::Between { from, to } => format!("{}–{}", from.name(), to.name()),
+    }
+}
+
+fn span_allowed(span: ViaSpan, spans: Option<&[ClassSpan]>) -> bool {
+    match spans {
+        None => true,
+        Some(allowed) => match span {
+            ViaSpan::Through => allowed.contains(&ClassSpan::Through),
+            ViaSpan::Between { .. } => false,
+        },
+    }
+}
+
 /// 1st, 2nd, 3rd, 4th, 11th, 21st.
 fn ordinal(n: usize) -> String {
     let end = match (n % 10, n % 100) {
@@ -37,21 +84,20 @@ fn ordinal(n: usize) -> String {
     format!("{n}{end}")
 }
 
-/// Whether `net`'s class allows through vias at all, and how many.
-fn allowed(class: &NetClass) -> Option<u32> {
-    let rule = class.vias.as_ref()?;
-    let through = rule
-        .spans
-        .as_ref()
-        .is_none_or(|s| s.contains(&ClassSpan::Through));
-    if through { rule.max } else { Some(0) }
-}
-
 fn refused(project: &Project, net: Id, class: &NetClass, max: u32) -> Error {
     Error::Invalid(format!(
         "Net class {} allows {} on {}",
         class.name,
         vias(max),
+        project.net_name(net)
+    ))
+}
+
+fn refused_span(project: &Project, net: Id, class: &NetClass, span: ViaSpan) -> Error {
+    Error::Invalid(format!(
+        "Net class {} does not allow {} vias on {}",
+        class.name,
+        via_span_name(span),
         project.net_name(net)
     ))
 }
@@ -64,13 +110,23 @@ pub(super) fn check_vias(project: &Project, net: Id, before: usize) -> Result<()
     if now <= before {
         return Ok(());
     }
-    let Some((class, max)) = class(project, net).and_then(|c| Some((c, allowed(c)?))) else {
+    let Some((class, rule)) = class(project, net).and_then(|c| Some((c, c.vias.as_ref()?))) else {
         return Ok(());
     };
-    if now <= max as usize {
-        return Ok(());
+    if let Some(bad) = project
+        .vias
+        .iter()
+        .filter(|v| v.net == net)
+        .find(|v| !span_allowed(v.span, rule.spans.as_deref()))
+    {
+        return Err(refused_span(project, net, class, bad.span));
     }
-    Err(refused(project, net, class, max))
+    if let Some(max) = rule.max
+        && now > max as usize
+    {
+        return Err(refused(project, net, class, max));
+    }
+    Ok(())
 }
 
 /// Refuses copper of `net` on a layer its class does not allow.
@@ -96,7 +152,13 @@ pub fn check_change(project: &Project, net: Id, layer: CopperLayer, via: bool) -
     if !via {
         return Ok(());
     }
-    let Some((class, max)) = class(project, net).and_then(|c| Some((c, allowed(c)?))) else {
+    let Some((class, rule)) = class(project, net).and_then(|c| Some((c, c.vias.as_ref()?))) else {
+        return Ok(());
+    };
+    if !span_allowed(ViaSpan::Through, rule.spans.as_deref()) {
+        return Err(refused_span(project, net, class, ViaSpan::Through));
+    }
+    let Some(max) = rule.max else {
         return Ok(());
     };
     let now = project.vias.iter().filter(|v| v.net == net).count();
@@ -117,20 +179,48 @@ pub fn findings(project: &Project) -> Vec<Finding> {
     }
     let mut out = Vec::new();
     layers_named(project, &mut out);
+    let mut totals: BTreeMap<Id, usize> = BTreeMap::new();
+    for via in &project.vias {
+        *totals.entry(via.net).or_default() += 1;
+    }
     let mut seen: BTreeMap<Id, usize> = BTreeMap::new();
     let mut classes: BTreeMap<Id, Option<&NetClass>> = BTreeMap::new();
     for via in &project.vias {
         let found = *classes
             .entry(via.net)
             .or_insert_with(|| class(project, via.net));
-        let Some((class, max)) = found.and_then(|c| Some((c, allowed(c)?))) else {
+        let Some((class, rule)) = found.and_then(|c| Some((c, c.vias.as_ref()?))) else {
             continue;
         };
         let n = seen.entry(via.net).or_default();
         *n += 1;
+        let net_name = project.net_name(via.net);
+        if !span_allowed(via.span, rule.spans.as_deref()) {
+            let allowed_spans = rule.spans.as_deref().map(format_spans).unwrap_or_default();
+            out.push(
+                Finding::new(
+                    FindingCode::BoardViaClass,
+                    format!(
+                        "Via on {net_name}: net class {} does not allow {} vias; allowed spans: {allowed_spans}",
+                        class.name,
+                        via_span_name(via.span),
+                    ),
+                    vec![
+                        ObjectRef::Via { id: via.id },
+                        ObjectRef::Net { id: via.net },
+                    ],
+                )
+                .measuring([Measured::at_most(*n as f64, 0.0, Unit::Count, 1e-9)]),
+            );
+            continue;
+        }
+        let Some(max) = rule.max else {
+            continue;
+        };
         if *n <= max as usize {
             continue;
         }
+        let total = u32::try_from(totals.get(&via.net).copied().unwrap_or(*n)).unwrap_or(u32::MAX);
         let which = if max == 0 {
             String::new()
         } else {
@@ -140,12 +230,15 @@ pub fn findings(project: &Project) -> Vec<Finding> {
             Finding::new(
                 FindingCode::BoardViaClass,
                 format!(
-                    "Via on {}: net class {} allows {}{which}",
-                    project.net_name(via.net),
+                    "Via on {net_name}: net class {} allows {}{which}; {net_name} has {}",
                     class.name,
-                    vias(max)
+                    vias(max),
+                    vias(total),
                 ),
-                vec![ObjectRef::Via { id: via.id }],
+                vec![
+                    ObjectRef::Via { id: via.id },
+                    ObjectRef::Net { id: via.net },
+                ],
             )
             .measuring([Measured::at_most(
                 *n as f64,
@@ -173,19 +266,27 @@ pub fn findings(project: &Project) -> Vec<Finding> {
         let Some(Some(class)) = classes.get(&net) else {
             continue;
         };
+        let allowed_layers = class
+            .layers
+            .as_deref()
+            .map(format_layers)
+            .unwrap_or_default();
+        let mut objects: Vec<ObjectRef> = ids
+            .iter()
+            .take(NAMED)
+            .map(|id| ObjectRef::Track { id: *id })
+            .collect();
+        objects.push(ObjectRef::Net { id: net });
         out.push(
             Finding::new(
                 FindingCode::BoardViaClass,
                 format!(
-                    "Track on {}: net class {} does not allow {}",
+                    "Track on {}: net class {} does not allow {}; allowed layers: {allowed_layers}",
                     project.net_name(net),
                     class.name,
                     layer.name()
                 ),
-                ids.iter()
-                    .take(NAMED)
-                    .map(|id| ObjectRef::Track { id: *id })
-                    .collect(),
+                objects,
             )
             // Accepted for as many tracks as there are.
             .measuring([Measured::at_most(ids.len() as f64, 0.0, Unit::Count, 1e-9)]),
@@ -218,11 +319,7 @@ fn layers_named(project: &Project, out: &mut Vec<Finding>) {
                 .take(NAMED)
                 .map(|n| ObjectRef::Net { id: n.id })
                 .collect();
-            let name = match layer {
-                ClassLayer::Top => "Top".to_owned(),
-                ClassLayer::Inner(n) => format!("Inner {n}"),
-                ClassLayer::Bottom => "Bottom".to_owned(),
-            };
+            let name = class_layer_name(*layer);
             // A waiver accepts this layer of this class, as it is now.
             let of = format!("net class {}: {name}, {what}", class.id.0);
             out.push(

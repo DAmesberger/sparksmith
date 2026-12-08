@@ -658,7 +658,7 @@ fn a_class_allows_its_nets_so_many_vias() -> Result<()> {
     assert_eq!(
         found.iter().map(|f| f.message.clone()).collect::<Vec<_>>(),
         [format!(
-            "Via on {name}: net class B-row allows 1 via, this is the 2nd"
+            "Via on {name}: net class B-row allows 1 via, this is the 2nd; {name} has 2 vias"
         )]
     );
     // A waiver holds for the second via, not for a third.
@@ -715,7 +715,7 @@ fn a_class_keeps_its_nets_on_its_layers() -> Result<()> {
     assert_eq!(
         found.iter().map(|f| f.message.clone()).collect::<Vec<_>>(),
         [format!(
-            "Track on {name}: net class A-row does not allow Bottom"
+            "Track on {name}: net class A-row does not allow Bottom; allowed layers: Top"
         )]
     );
     // A list without a layer, or with one twice, is no list.
@@ -804,6 +804,346 @@ fn a_class_that_names_a_moved_or_lost_layer_keeps_it_and_is_told() -> Result<()>
     assert_eq!(
         told(&engine),
         ["Net class A-row names Inner 1, which the board does not have"]
+    );
+    Ok(())
+}
+
+/// Slice A3 acceptance: a differential pair held to Top with zero vias is
+/// flagged by `layout::checks`, `project.issues`, and `fabrication.preflight`
+/// when drawn through a via onto Bottom by hand, and emits zero findings when
+/// `layers` and `vias` are unset.
+#[test]
+fn a3_diff_pair_held_to_top_is_flagged_when_drawn_through_a_via_by_hand() -> Result<()> {
+    use crate::diagnostics::{FindingCode, ObjectRef, Severity};
+    use crate::issues::{IssueScope, style};
+    use crate::rules::signal::DiffPairSpec;
+
+    let mut engine = Engine::demo()?;
+    assert!(
+        engine.project().nets.len() >= 2,
+        "demo fixture needs at least two nets for a differential pair"
+    );
+    let pos = engine.project().nets[0].id;
+    let neg = engine.project().nets[1].id;
+    let pos_name = engine.project().net_name(pos).to_owned();
+
+    // Declare the differential pair and an initially unrestricted net class.
+    apply(
+        &mut engine,
+        Operation::Rules(RulesCommand::AddDiffPair {
+            pair: DiffPairSpec {
+                name: "USB_D".into(),
+                positive: pos,
+                negative: neg,
+                target: None,
+            },
+        }),
+    )?;
+    let usb_spec = |layers, vias| NetClassSpec {
+        name: "USB".into(),
+        layers,
+        vias,
+        ..Default::default()
+    };
+    let class = add_class(&mut engine, usb_spec(None, None))?;
+    assign(&mut engine, vec![pos, neg], Some(class))?;
+
+    // Draw one half of the pair by hand through a via from Top to Bottom while
+    // `layers` and `vias` are unset.
+    let [w, h] = engine.project().board_size;
+    let via_pos = [w - 4.0, h - 2.0];
+    let Outcome::ViaAdded { via: via_id } = apply(
+        &mut engine,
+        Operation::Layout(LayoutCommand::RouteLayerChange {
+            request: layout::LayerChangeRequest {
+                request: RouteRequest {
+                    net: pos,
+                    start: [w - 7.0, h - 2.0],
+                    end: via_pos,
+                    width: 0.25,
+                    layer: CopperLayer::Top,
+                },
+                via: layout::ViaRequest::fixture(pos, via_pos),
+                to_layer: CopperLayer::Bottom,
+                end: [w - 1.5, h - 2.0],
+            },
+        }),
+    )?
+    else {
+        return Err(Error::Invalid("expected ViaAdded".into()));
+    };
+    let bottom_track_id = engine
+        .project()
+        .tracks
+        .iter()
+        .find(|t| t.net == pos && t.layer == CopperLayer::Bottom)
+        .map(|t| t.id)
+        .ok_or_else(|| Error::NotFound("bottom track".into()))?;
+
+    // When `layers` and `vias` are unset (`None`), ZERO findings are emitted.
+    assert!(
+        layout::checks(engine.project(), &Default::default())
+            .iter()
+            .all(|f| f.code != FindingCode::BoardViaClass),
+        "unset layers/vias must emit no board.via_class findings"
+    );
+
+    // Hold the pair's net class to Top with at most 0 vias.
+    apply(
+        &mut engine,
+        Operation::Rules(RulesCommand::EditNetClass {
+            class: NetClass::from_spec(
+                class,
+                usb_spec(
+                    Some(vec![ClassLayer::Top]),
+                    Some(ClassVias {
+                        spans: None,
+                        max: Some(0),
+                    }),
+                ),
+            ),
+        }),
+    )?;
+
+    // Interactive layer-change / Bottom track / via edits are now refused.
+    assert!(
+        layout::via_class::check_change(engine.project(), neg, CopperLayer::Bottom, true).is_err()
+    );
+
+    // `layout::checks` flags BOTH the forbidden Bottom track and the via-limit violation.
+    let board_findings: Vec<_> = layout::checks(engine.project(), &Default::default())
+        .into_iter()
+        .filter(|f| f.code == FindingCode::BoardViaClass)
+        .collect();
+    assert_eq!(board_findings.len(), 2, "{board_findings:?}");
+
+    // `Engine::query(Query::Issues)` surfaces both as Error rows with crisp wording.
+    let QueryResult::Issues(report) = engine.query(Query::Issues {
+        scope: IssueScope::All,
+    })?
+    else {
+        return Err(Error::Invalid("expected IssueReport".into()));
+    };
+    let rows: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| r.group.code == FindingCode::BoardViaClass.as_str())
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+
+    let via_row = rows
+        .iter()
+        .find(|r| r.finding.objects.contains(&ObjectRef::Via { id: via_id }))
+        .ok_or_else(|| Error::NotFound("via-limit issue row".into()))?;
+    assert_eq!(via_row.severity, Severity::Error);
+    assert_eq!(
+        via_row.group.title,
+        "Vias or tracks the net class does not allow"
+    );
+    assert_eq!(
+        via_row.title,
+        format!("Via on {pos_name}: net class USB allows no vias")
+    );
+    assert_eq!(
+        via_row.detail.cause.as_deref(),
+        Some(
+            format!("Via on {pos_name}: net class USB allows no vias; {pos_name} has 1 via")
+                .as_str()
+        )
+    );
+    assert!(
+        via_row.detail.fix.is_some(),
+        "via issue row should include offline help fix"
+    );
+    assert!(
+        via_row
+            .finding
+            .objects
+            .contains(&ObjectRef::Net { id: pos })
+    );
+    assert!(style::check(&via_row.title).is_empty(), "{}", via_row.title);
+    assert!(
+        style::naming(&via_row.finding.message).is_empty(),
+        "{}",
+        via_row.finding.message
+    );
+
+    let track_row = rows
+        .iter()
+        .find(|r| {
+            r.finding.objects.contains(&ObjectRef::Track {
+                id: bottom_track_id,
+            })
+        })
+        .ok_or_else(|| Error::NotFound("forbidden-layer track issue row".into()))?;
+    assert_eq!(track_row.severity, Severity::Error);
+    assert_eq!(
+        track_row.title,
+        format!("Track on {pos_name}: net class USB does not allow Bottom")
+    );
+    assert_eq!(
+        track_row.detail.cause.as_deref(),
+        Some(
+            format!(
+                "Track on {pos_name}: net class USB does not allow Bottom; allowed layers: Top"
+            )
+            .as_str()
+        )
+    );
+    assert!(
+        track_row.detail.fix.is_some(),
+        "track issue row should include offline help fix"
+    );
+    assert!(
+        track_row
+            .finding
+            .objects
+            .contains(&ObjectRef::Net { id: pos })
+    );
+    assert!(
+        style::check(&track_row.title).is_empty(),
+        "{}",
+        track_row.title
+    );
+    assert!(
+        style::naming(&track_row.finding.message).is_empty(),
+        "{}",
+        track_row.finding.message
+    );
+
+    // `fabrication.preflight` blocks on both Error-severity `board.via_class` findings.
+    let QueryResult::Preflight(preflight) = engine.query(Query::Preflight { profile: None })?
+    else {
+        return Err(Error::Invalid("expected PreflightReport".into()));
+    };
+    let blocking: Vec<_> = preflight
+        .items
+        .iter()
+        .filter(|item| item.code == FindingCode::BoardViaClass.as_str())
+        .collect();
+    assert_eq!(blocking.len(), 2, "{blocking:?}");
+    assert!(blocking.iter().all(|item| item.severity == Severity::Error));
+    assert!(!preflight.ready(), "preflight must be blocked by A3 errors");
+    Ok(())
+}
+
+/// Slice A3 acceptance: `ClassVias.spans: Some(vec![])` forbids through vias
+/// even when `max` is unset, while `spans: Some(vec![ClassSpan::Through]), max: None`
+/// emits no findings.
+#[test]
+fn a3_forbidden_via_span_flags_through_via_as_error() -> Result<()> {
+    use crate::diagnostics::{FindingCode, ObjectRef, Severity};
+    use crate::issues::{IssueScope, style};
+
+    let mut engine = Engine::demo()?;
+    let net = engine.project().nets[0].id;
+    let name = engine.project().net_name(net).to_owned();
+    let class = add_class(
+        &mut engine,
+        NetClassSpec {
+            name: "NoThrough".into(),
+            ..Default::default()
+        },
+    )?;
+    assign(&mut engine, vec![net], Some(class))?;
+
+    let [w, h] = engine.project().board_size;
+    let Outcome::ViaAdded { via: via_id } = apply(
+        &mut engine,
+        Operation::Layout(LayoutCommand::AddVia {
+            via: layout::ViaRequest::fixture(net, [w - 2.0, h - 2.0]),
+        }),
+    )?
+    else {
+        return Err(Error::Invalid("expected ViaAdded".into()));
+    };
+
+    // Allowing through vias with no max emits ZERO findings.
+    apply(
+        &mut engine,
+        Operation::Rules(RulesCommand::EditNetClass {
+            class: NetClass::from_spec(
+                class,
+                NetClassSpec {
+                    name: "NoThrough".into(),
+                    vias: Some(ClassVias {
+                        spans: Some(vec![ClassSpan::Through]),
+                        max: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        }),
+    )?;
+    assert!(layout::via_class::findings(engine.project()).is_empty());
+
+    // Forbidding through vias (`spans: Some(vec![])`) flags the existing via as Error.
+    apply(
+        &mut engine,
+        Operation::Rules(RulesCommand::EditNetClass {
+            class: NetClass::from_spec(
+                class,
+                NetClassSpec {
+                    name: "NoThrough".into(),
+                    vias: Some(ClassVias {
+                        spans: Some(vec![]),
+                        max: None,
+                    }),
+                    ..Default::default()
+                },
+            ),
+        }),
+    )?;
+    assert!(
+        layout::via_class::check_change(engine.project(), net, CopperLayer::Bottom, true).is_err()
+    );
+    let refused = apply(
+        &mut engine,
+        Operation::Layout(LayoutCommand::AddVia {
+            via: layout::ViaRequest::fixture(net, [w - 5.0, h - 2.0]),
+        }),
+    );
+    assert_eq!(
+        refused.err().map(|e| e.to_string()),
+        Some(format!(
+            "Net class NoThrough does not allow through vias on {name}"
+        ))
+    );
+
+    let QueryResult::Issues(report) = engine.query(Query::Issues {
+        scope: IssueScope::All,
+    })?
+    else {
+        return Err(Error::Invalid("expected IssueReport".into()));
+    };
+    let rows: Vec<_> = report
+        .rows
+        .iter()
+        .filter(|r| r.group.code == FindingCode::BoardViaClass.as_str())
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = rows[0];
+    assert_eq!(row.severity, Severity::Error);
+    assert_eq!(
+        row.title,
+        format!("Via on {name}: net class NoThrough does not allow through vias")
+    );
+    assert_eq!(
+        row.detail.cause.as_deref(),
+        Some(
+            format!(
+                "Via on {name}: net class NoThrough does not allow through vias; allowed spans: none"
+            )
+            .as_str()
+        )
+    );
+    assert!(row.finding.objects.contains(&ObjectRef::Via { id: via_id }));
+    assert!(row.finding.objects.contains(&ObjectRef::Net { id: net }));
+    assert!(style::check(&row.title).is_empty(), "{}", row.title);
+    assert!(
+        style::naming(&row.finding.message).is_empty(),
+        "{}",
+        row.finding.message
     );
     Ok(())
 }
