@@ -1680,6 +1680,47 @@
     ]
   },
   {
+    "id": "command/pcb.floorplan",
+    "title": "Floorplan view",
+    "summary": "PCB: Floorplan view.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB",
+      "default_key": null,
+      "reaches": "panel/layout"
+    },
+    "keywords": [
+      "plan",
+      "areas",
+      "corridors",
+      "routing",
+      "floorplan",
+      "2d",
+      "view"
+    ]
+  },
+  {
+    "id": "command/pcb.floorplan-color-mode",
+    "title": "Switch floorplan colour mode",
+    "summary": "PCB: Switch floorplan colour mode.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "PCB",
+      "default_key": null,
+      "reaches": "panel/layout"
+    },
+    "keywords": [
+      "floorplan",
+      "color",
+      "colour",
+      "pastel",
+      "function",
+      "layer"
+    ]
+  },
+  {
     "id": "command/pcb.from-bottom",
     "title": "View from bottom",
     "summary": "PCB › Layout: View from bottom.",
