@@ -1,0 +1,2817 @@
+//! Pure floorplan notes evaluator (`docs/design/autorouter.md` §3.4 & §12, Slice P4).
+//!
+//! [`evaluate_notes`] computes quick, deterministic, read-only sums over the
+//! floorplan, net profiles ([`crate::plan::profiles::compute_net_profiles`]),
+//! physical inventory ([`crate::layout::physical`]), stackup and rules snapshot.
+//!
+//! Hard invariants:
+//! - Pure function: never mutates `Project`, never invokes the router or search,
+//!   never reads clocks or hash-map iteration order.
+//! - Never invents thresholds or fabricates values from unset rules or `Inferred`
+//!   profile fields (`FieldBasis::Declared` / `FieldBasis::Derived` only).
+//! - Notes inform only: they are never findings and never enter `project.issues`
+//!   or `fabrication.preflight`.
+use super::geometry::{
+    loop_polygon_on_board, polygon_area_mm2, polyline_length_mm, segments_conflict,
+};
+use super::profiles::{NetProfilesReport, compute_net_profiles};
+use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance};
+use crate::ids::Id;
+use crate::instances;
+use crate::layout::physical::{HoleFeature, HoleOwner, LandOwner};
+use crate::layout::{self, impedance, physical, placed_keepouts};
+use crate::library::graphics::{DrawingLayer, Item};
+use crate::model::board::{SolvedBoard, flatten};
+use crate::model::floorplan::{
+    AreaUse, CorridorNetGroup, CrossingPolicy, LayerMap, PlacementIntent, PlanArea, PlanCorridor,
+    PowerBranch, PowerCarrier, PowerRailPlan, RoughPosition,
+};
+use crate::model::{CopperLayer, Placement, Project};
+use crate::rules::signal::DiffPairId;
+use crate::rules::{
+    ClassLayer, ClassSpan, ClearanceSide, CopperObject, DesignRules, NetClass, NetClassId,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Numerical tolerance (mm) for comparing `have >= need` without floating-point jitter.
+const EPS_MM: f64 = 1e-6;
+/// Numerical tolerance (mm²) for area comparisons.
+const EPS_MM2: f64 = 1e-6;
+/// Curve flattening tolerance (mm) for board outlines, cutouts, keepouts and fills.
+const OUTLINE_FLATTEN_MM: f64 = 0.05;
+/// Chord flattening tolerance (mm) for footprint courtyards and pad shapes.
+const COURTYARD_CHORD_MM: f64 = 0.02;
+/// Base uniform sampling interval (mm) along a corridor spine for room checks.
+const SPINE_SAMPLE_STEP_MM: f64 = 1.0;
+/// Cap on uniform samples per corridor segment to keep evaluation fast on large boards.
+const MAX_UNIFORM_SAMPLES_PER_SEG: usize = 64;
+/// Standard annealed copper resistivity at 20 °C (IEC 60028 / IACS):
+/// `1.7241e-8 Ω·m = 1.7241e-5 Ω·mm`.
+const COPPER_RESISTIVITY_OHM_MM: f64 = 1.7241e-5;
+
+/// Category of a [`PlanNote`] (`docs/design/autorouter.md` §3.4).
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteKind {
+    CorridorWidth,
+    CorridorRoom,
+    Crossings,
+    AreaFill,
+    ReferenceUnderFastLane,
+    CurrentWidth,
+    Length,
+    VoltageDrop,
+    Height,
+}
+
+/// Evaluation verdict for one [`PlanNote`].
+#[derive(
+    Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteStatus {
+    Fits,
+    Short,
+    NotEstimated,
+}
+
+/// One informational row produced by [`evaluate_notes`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNote {
+    /// Stable deterministic key (e.g. `"corridor_width:42"`, `"area_fill:7"`,
+    /// `"voltage_drop:12:main"`) so proposals and before/after diffs match cleanly.
+    pub id: String,
+    pub kind: NoteKind,
+    pub status: NoteStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<Id>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<CopperLayer>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub need_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub have_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    pub reason: String,
+}
+
+/// Roll-up counts for a [`PlanNotesReport`].
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNotesSummary {
+    pub fits: usize,
+    pub short: usize,
+    pub not_estimated: usize,
+}
+
+/// Complete floorplan notes report returned by [`evaluate_notes`].
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNotesReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<PlanNote>,
+    pub summary: PlanNotesSummary,
+}
+
+impl PlanNotesReport {
+    /// Look up one note by its deterministic [`PlanNote::id`].
+    pub fn by_id(&self, id: &str) -> Option<&PlanNote> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    fn from_notes(notes: Vec<PlanNote>) -> Self {
+        let mut summary = PlanNotesSummary::default();
+        for note in &notes {
+            match note.status {
+                NoteStatus::Fits => summary.fits += 1,
+                NoteStatus::Short => summary.short += 1,
+                NoteStatus::NotEstimated => summary.not_estimated += 1,
+            }
+        }
+        Self { notes, summary }
+    }
+}
+
+/// Evaluate all 9 floorplan note categories (`docs/design/autorouter.md` §3.4).
+///
+/// Returns an empty report when `project.floorplan` has no elements.
+pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
+    let fp = &*project.floorplan;
+    if fp.is_empty() {
+        return PlanNotesReport::default();
+    }
+
+    let profiles = compute_net_profiles(project);
+    let board = project.board();
+    let effective = project.rules.effective();
+
+    let has_corridors = fp.layers.iter().any(|l| !l.corridors.is_empty());
+    let obstacle_index = has_corridors.then(|| ObstacleIndex::build(project, &board));
+
+    // Process layers in deterministic CopperLayer order even if unsorted in memory.
+    let mut layer_maps: Vec<&LayerMap> = fp.layers.iter().collect();
+    layer_maps.sort_by_key(|m| m.layer);
+
+    let mut notes = Vec::new();
+
+    for layer_map in &layer_maps {
+        let layer = layer_map.layer;
+
+        // 1, 2, 5, 7: Per-corridor notes (sorted by corridor id).
+        let mut corridors: Vec<&PlanCorridor> = layer_map.corridors.iter().collect();
+        corridors.sort_by_key(|c| c.id);
+
+        for corridor in &corridors {
+            let members = resolve_corridor_members(project, corridor);
+            notes.push(eval_corridor_width(
+                project, &effective, &profiles, layer, corridor, &members,
+            ));
+            if let Some(index) = &obstacle_index {
+                notes.push(eval_corridor_room(index, layer, corridor, &members));
+            }
+            if corridor.fast_lane {
+                notes.push(eval_reference_under_fast_lane(
+                    project, &board, layer, corridor,
+                ));
+            }
+            notes.push(eval_corridor_length(
+                project, &profiles, layer, corridor, &members,
+            ));
+        }
+
+        // 3: Crossings (spine-spine intersections + net-order inversions on this layer).
+        eval_layer_crossings(project, &profiles, layer, &corridors, &mut notes);
+
+        // 4: Area fill (sorted by area id).
+        let mut areas: Vec<&PlanArea> = layer_map.areas.iter().collect();
+        areas.sort_by_key(|a| a.id);
+        for area in &areas {
+            if let Some(note) = eval_area_fill(project, &board, layer_map, area) {
+                notes.push(note);
+            }
+        }
+    }
+
+    // 6 & 8: Power rail branch notes (current width & voltage drop), sorted by rail net id.
+    let mut rails: Vec<&PowerRailPlan> = fp.power.iter().collect();
+    rails.sort_by_key(|r| r.net);
+    let placements_by_instance: BTreeMap<Id, &Placement> =
+        project.placements.iter().map(|p| (p.instance, p)).collect();
+    let rough_by_instance: BTreeMap<Id, &RoughPosition> =
+        fp.rough_positions.iter().map(|r| (r.instance, r)).collect();
+
+    for rail in &rails {
+        let mut seen_branch_names: BTreeMap<&str, usize> = BTreeMap::new();
+        for branch in &rail.branches {
+            let occurrence = seen_branch_names.entry(branch.name.as_str()).or_insert(0);
+            *occurrence += 1;
+            let branch_key = if *occurrence == 1 {
+                branch.name.clone()
+            } else {
+                format!("{}#{}", branch.name, *occurrence)
+            };
+            notes.push(eval_current_width(
+                project,
+                &board,
+                &profiles,
+                rail,
+                branch,
+                &branch_key,
+            ));
+            notes.push(eval_voltage_drop(
+                project,
+                &board,
+                &profiles,
+                &placements_by_instance,
+                &rough_by_instance,
+                rail,
+                branch,
+                &branch_key,
+            ));
+        }
+    }
+
+    // 9: Height notes for each rough position (sorted by instance id).
+    let mut roughs: Vec<&RoughPosition> = fp.rough_positions.iter().collect();
+    roughs.sort_by_key(|r| r.instance);
+    for rough in roughs {
+        notes.push(eval_height(project, rough));
+    }
+
+    PlanNotesReport::from_notes(notes)
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers (zero Debug formatting in user-facing strings)
+// ---------------------------------------------------------------------------
+
+fn fmt_mm(v: f64) -> String {
+    format!("{v:.2} mm")
+}
+
+fn fmt_signed_mm(v: f64) -> String {
+    if v >= -EPS_MM {
+        format!("+{:.2} mm", v.max(0.0))
+    } else {
+        format!("-{:.2} mm", v.abs())
+    }
+}
+
+fn fmt_mm2(v: f64) -> String {
+    format!("{v:.1} mm²")
+}
+
+fn fmt_signed_mm2(v: f64) -> String {
+    if v >= -EPS_MM2 {
+        format!("+{:.1} mm²", v.max(0.0))
+    } else {
+        format!("-{:.1} mm²", v.abs())
+    }
+}
+
+fn fmt_signed_count(v: i64) -> String {
+    if v >= 0 {
+        format!("+{v}")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn class_layer_to_copper(cl: ClassLayer) -> CopperLayer {
+    match cl {
+        ClassLayer::Top => CopperLayer::Top,
+        ClassLayer::Inner(n) => CopperLayer::Inner(n),
+        ClassLayer::Bottom => CopperLayer::Bottom,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Corridor member resolution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum CorridorLane {
+    Pair {
+        pair_id: DiffPairId,
+        class: Option<NetClassId>,
+    },
+    Single {
+        net: Id,
+        class: Option<NetClassId>,
+    },
+}
+
+impl CorridorLane {
+    fn class(&self) -> Option<NetClassId> {
+        match *self {
+            Self::Pair { class, .. } | Self::Single { class, .. } => class,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ResolvedCorridorMembers {
+    lanes: Vec<CorridorLane>,
+    nets: BTreeSet<Id>,
+    pair_ids: BTreeSet<DiffPairId>,
+    length_group_ids: BTreeSet<crate::rules::signal::LengthGroupId>,
+    unresolved_labels: Vec<String>,
+}
+
+fn resolve_corridor_members(project: &Project, corridor: &PlanCorridor) -> ResolvedCorridorMembers {
+    let mut out = ResolvedCorridorMembers::default();
+    let mut ordered_nets: Vec<Id> = Vec::new();
+    let push_net = |net: Id, nets: &mut BTreeSet<Id>, ordered: &mut Vec<Id>| {
+        if nets.insert(net) {
+            ordered.push(net);
+        }
+    };
+
+    for group in &corridor.net_groups {
+        match group {
+            CorridorNetGroup::Net { net } => {
+                push_net(*net, &mut out.nets, &mut ordered_nets);
+            }
+            CorridorNetGroup::DiffPair { pair } => {
+                out.pair_ids.insert(*pair);
+                if let Some(dp) = project.rules.diff_pair(*pair) {
+                    push_net(dp.positive, &mut out.nets, &mut ordered_nets);
+                    push_net(dp.negative, &mut out.nets, &mut ordered_nets);
+                }
+            }
+            CorridorNetGroup::LengthGroup { group } => {
+                out.length_group_ids.insert(*group);
+                if let Some(lg) = project.rules.length_group(*group) {
+                    for &pid in &lg.pairs {
+                        out.pair_ids.insert(pid);
+                    }
+                    for net in lg.member_nets(&project.rules) {
+                        push_net(net, &mut out.nets, &mut ordered_nets);
+                    }
+                }
+            }
+            CorridorNetGroup::NetClass { class } => {
+                let mut matched: Vec<Id> = project
+                    .nets
+                    .iter()
+                    .filter(|n| project.rules.class_of(n.id, &n.name) == Some(*class))
+                    .map(|n| n.id)
+                    .collect();
+                matched.sort();
+                for net in matched {
+                    push_net(net, &mut out.nets, &mut ordered_nets);
+                }
+            }
+            CorridorNetGroup::Label { name } => {
+                let mut found_any = false;
+                let mut matched_nets: Vec<Id> = project
+                    .nets
+                    .iter()
+                    .filter(|n| n.name == *name)
+                    .map(|n| n.id)
+                    .collect();
+                matched_nets.sort();
+                for net in matched_nets {
+                    found_any = true;
+                    push_net(net, &mut out.nets, &mut ordered_nets);
+                }
+                if !found_any
+                    && let Some(cls) = project
+                        .rules
+                        .net_classes
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    let mut class_nets: Vec<Id> = project
+                        .nets
+                        .iter()
+                        .filter(|n| project.rules.class_of(n.id, &n.name) == Some(cls.id))
+                        .map(|n| n.id)
+                        .collect();
+                    class_nets.sort();
+                    for net in class_nets {
+                        found_any = true;
+                        push_net(net, &mut out.nets, &mut ordered_nets);
+                    }
+                }
+                if !found_any {
+                    out.unresolved_labels.push(name.clone());
+                }
+            }
+        }
+    }
+
+    // Fall back to explicit arrival order when `net_groups` is empty.
+    if ordered_nets.is_empty() {
+        for &net in corridor.start_order.iter().chain(corridor.end_order.iter()) {
+            push_net(net, &mut out.nets, &mut ordered_nets);
+        }
+    }
+
+    // Discover any declared differential pair whose both halves are carried here.
+    for dp in &project.rules.diff_pairs {
+        if out.nets.contains(&dp.positive) && out.nets.contains(&dp.negative) {
+            out.pair_ids.insert(dp.id);
+        }
+    }
+
+    // Build lanes respecting `start_order` first, then remaining discovery order.
+    let mut ranked_nets: Vec<Id> = Vec::with_capacity(ordered_nets.len());
+    let mut seen_rank = BTreeSet::new();
+    for &net in &corridor.start_order {
+        if out.nets.contains(&net) && seen_rank.insert(net) {
+            ranked_nets.push(net);
+        }
+    }
+    for net in ordered_nets {
+        if seen_rank.insert(net) {
+            ranked_nets.push(net);
+        }
+    }
+
+    let mut pair_by_net: BTreeMap<Id, DiffPairId> = BTreeMap::new();
+    for &pid in &out.pair_ids {
+        if let Some(dp) = project.rules.diff_pair(pid) {
+            pair_by_net.insert(dp.positive, pid);
+            pair_by_net.insert(dp.negative, pid);
+        }
+    }
+
+    let mut emitted_pairs = BTreeSet::new();
+    let mut emitted_nets = BTreeSet::new();
+    for net in ranked_nets {
+        if !emitted_nets.insert(net) {
+            continue;
+        }
+        if let Some(&pid) = pair_by_net.get(&net)
+            && let Some(dp) = project.rules.diff_pair(pid)
+            && out.nets.contains(&dp.positive)
+            && out.nets.contains(&dp.negative)
+        {
+            if emitted_pairs.insert(pid) {
+                emitted_nets.insert(dp.positive);
+                emitted_nets.insert(dp.negative);
+                let class = layout::net_class(project, dp.positive)
+                    .or_else(|| layout::net_class(project, dp.negative));
+                out.lanes.push(CorridorLane::Pair {
+                    pair_id: pid,
+                    class,
+                });
+            }
+            continue;
+        }
+        let class = layout::net_class(project, net);
+        out.lanes.push(CorridorLane::Single { net, class });
+    }
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. CorridorWidth
+// ---------------------------------------------------------------------------
+
+fn eval_corridor_width(
+    project: &Project,
+    effective: &DesignRules,
+    profiles: &NetProfilesReport,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    members: &ResolvedCorridorMembers,
+) -> PlanNote {
+    let id = format!("corridor_width:{}", corridor.id);
+    let title = format!("{} — corridor width", corridor.name);
+    let have_mm = corridor.width_nm.to_mm_f64();
+
+    if members.lanes.is_empty() {
+        let reason = if members.unresolved_labels.is_empty() {
+            "no nets assigned to corridor".to_owned()
+        } else {
+            format!(
+                "no member nets resolved (unmatched group labels: {})",
+                members.unresolved_labels.join(", ")
+            )
+        };
+        return PlanNote {
+            id,
+            kind: NoteKind::CorridorWidth,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: Some(fmt_mm(have_mm)),
+            margin: None,
+            need_value: None,
+            have_value: Some(have_mm),
+            unit: Some("mm".into()),
+            reason,
+        };
+    }
+
+    let mut total_need_mm = 0.0;
+    let mut pair_count = 0usize;
+    let mut single_count = 0usize;
+    let mut missing_width = false;
+
+    for lane in &members.lanes {
+        match *lane {
+            CorridorLane::Pair { pair_id, class } => {
+                pair_count += 1;
+                let Some((w, g)) = resolve_pair_width_gap(project, profiles, pair_id, class, layer)
+                else {
+                    missing_width = true;
+                    continue;
+                };
+                total_need_mm += 2.0 * w + g;
+            }
+            CorridorLane::Single { net, class } => {
+                single_count += 1;
+                let Some(w) = resolve_single_width(project, profiles, net, class, layer) else {
+                    missing_width = true;
+                    continue;
+                };
+                total_need_mm += w;
+            }
+        }
+    }
+
+    if missing_width || total_need_mm <= 0.0 {
+        return PlanNote {
+            id,
+            kind: NoteKind::CorridorWidth,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: Some(fmt_mm(have_mm)),
+            margin: None,
+            need_value: None,
+            have_value: Some(have_mm),
+            unit: Some("mm".into()),
+            reason: "track width rules are unset (choose a fab profile or net class widths)".into(),
+        };
+    }
+
+    for pair in members.lanes.windows(2) {
+        let ca = ClearanceSide {
+            object: CopperObject::Track,
+            class: pair[0].class(),
+        };
+        let cb = ClearanceSide {
+            object: CopperObject::Track,
+            class: pair[1].class(),
+        };
+        total_need_mm += project.rules.clearance_value(effective, ca, cb);
+    }
+
+    let margin_mm = have_mm - total_need_mm;
+    let status = if margin_mm >= -EPS_MM {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+
+    let mut parts = Vec::new();
+    if pair_count > 0 {
+        parts.push(format!(
+            "{pair_count} differential pair{}",
+            if pair_count == 1 { "" } else { "s" }
+        ));
+    }
+    if single_count > 0 {
+        parts.push(format!(
+            "{single_count} single-ended net{}",
+            if single_count == 1 { "" } else { "s" }
+        ));
+    }
+    let summary_desc = parts.join(" and ");
+    let reason = if status == NoteStatus::Fits {
+        format!(
+            "{summary_desc} with class clearances need {} on {}; corridor has {} ({}).",
+            fmt_mm(total_need_mm),
+            layer.name(),
+            fmt_mm(have_mm),
+            fmt_signed_mm(margin_mm),
+        )
+    } else {
+        format!(
+            "{summary_desc} with class clearances need {} on {}, exceeding corridor width {} by {}.",
+            fmt_mm(total_need_mm),
+            layer.name(),
+            fmt_mm(have_mm),
+            fmt_mm(total_need_mm - have_mm),
+        )
+    };
+
+    PlanNote {
+        id,
+        kind: NoteKind::CorridorWidth,
+        status,
+        element_id: Some(corridor.id),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm(total_need_mm)),
+        have: Some(fmt_mm(have_mm)),
+        margin: Some(fmt_signed_mm(margin_mm)),
+        need_value: Some(total_need_mm),
+        have_value: Some(have_mm),
+        unit: Some("mm".into()),
+        reason,
+    }
+}
+
+fn resolve_pair_width_gap(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    pair_id: DiffPairId,
+    class: Option<NetClassId>,
+    layer: CopperLayer,
+) -> Option<(f64, f64)> {
+    let pair = project.rules.diff_pair(pair_id)?;
+    let pair_profile = profiles.pair(pair_id);
+    let has_authoritative_target = pair.target.is_some()
+        || project.rules.signal(class).diff_impedance.is_some()
+        || pair_profile.is_some_and(|p| p.diff_impedance_ohms.authoritative().is_some());
+
+    if has_authoritative_target {
+        let derived = impedance::derive_pair(project, pair, layer);
+        if let (Some(w), Some(g)) = (derived.pair_width, derived.pair_gap)
+            && w > 0.0
+            && g >= 0.0
+        {
+            return Some((w, g));
+        }
+        if let Some(pp) = pair_profile
+            && let Some(dl) = pp.derived_layers.iter().find(|d| d.layer == layer)
+            && let (Some(w), Some(g)) = (dl.pair_width_mm, dl.pair_gap_mm)
+            && w > 0.0
+            && g >= 0.0
+        {
+            return Some((w, g));
+        }
+    }
+
+    let class_def = class.and_then(|c| project.rules.class(c));
+    let w = class_def
+        .and_then(|c| c.diff_pair_width)
+        .filter(|w| *w > 0.0)
+        .or_else(|| {
+            let v = project.rules.track_width(class).value;
+            (v > 0.0).then_some(v)
+        })
+        .or_else(|| {
+            let v = project.rules.track_width_min(class).value;
+            (v > 0.0).then_some(v)
+        })?;
+    let g = class_def
+        .and_then(|c| c.diff_pair_gap)
+        .filter(|g| *g >= 0.0)
+        .unwrap_or_else(|| impedance::pair_gap_min(project));
+    Some((w, g))
+}
+
+fn resolve_single_width(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    net: Id,
+    class: Option<NetClassId>,
+    layer: CopperLayer,
+) -> Option<f64> {
+    let has_authoritative_z0 = project.rules.signal(class).impedance.is_some()
+        || profiles.net(net).is_some_and(|p| {
+            p.impedance
+                .authoritative()
+                .and_then(|z| z.single_ended_ohms)
+                .is_some()
+        });
+
+    if has_authoritative_z0 {
+        let derived = impedance::derive(project, class, layer);
+        if let Some(w) = derived.width
+            && w > 0.0
+        {
+            return Some(w);
+        }
+        if let Some(np) = profiles.net(net)
+            && let Some(dl) = np.derived_layers.iter().find(|d| d.layer == layer)
+            && let Some(w) = dl.width_mm
+            && w > 0.0
+        {
+            return Some(w);
+        }
+    }
+
+    let w = project.rules.track_width(class).value;
+    if w > 0.0 {
+        return Some(w);
+    }
+    let min_w = project.rules.track_width_min(class).value;
+    (min_w > 0.0).then_some(min_w)
+}
+
+// ---------------------------------------------------------------------------
+// 2. CorridorRoom
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum ObstacleShape {
+    Polygon {
+        ring: Vec<Point>,
+        bounds: Bounds,
+    },
+    Circle {
+        center: Point,
+        radius: f64,
+        bounds: Bounds,
+    },
+    Stadium {
+        from: Point,
+        to: Point,
+        radius: f64,
+        bounds: Bounds,
+    },
+}
+
+impl ObstacleShape {
+    fn from_ring(ring: Vec<Point>) -> Option<Self> {
+        if ring.len() < 3 {
+            return None;
+        }
+        let bounds = Bounds::of(ring.iter().copied())?;
+        Some(Self::Polygon { ring, bounds })
+    }
+
+    fn from_circle(center: Point, radius: f64) -> Option<Self> {
+        if !(radius.is_finite() && radius > 0.0) {
+            return None;
+        }
+        let bounds = Bounds::point(center).inflated(radius);
+        Some(Self::Circle {
+            center,
+            radius,
+            bounds,
+        })
+    }
+
+    fn from_stadium(from: Point, to: Point, radius: f64) -> Option<Self> {
+        if !(radius.is_finite() && radius > 0.0) {
+            return None;
+        }
+        let bounds = Bounds::of([from, to])?.inflated(radius);
+        Some(Self::Stadium {
+            from,
+            to,
+            radius,
+            bounds,
+        })
+    }
+
+    fn bounds(&self) -> Bounds {
+        match self {
+            Self::Polygon { bounds, .. }
+            | Self::Circle { bounds, .. }
+            | Self::Stadium { bounds, .. } => *bounds,
+        }
+    }
+
+    fn center(&self) -> Point {
+        let b = self.bounds();
+        [(b.min[0] + b.max[0]) * 0.5, (b.min[1] + b.max[1]) * 0.5]
+    }
+
+    fn contains(&self, p: Point) -> bool {
+        if !self.bounds().contains(p) {
+            return false;
+        }
+        match self {
+            Self::Polygon { ring, .. } => polygon_contains(ring, p),
+            Self::Circle { center, radius, .. } => distance(p, *center) <= *radius + EPS_MM,
+            Self::Stadium {
+                from, to, radius, ..
+            } => segment_distance(p, *from, *to) <= *radius + EPS_MM,
+        }
+    }
+
+    fn ray_hit(&self, origin: Point, dir: Point) -> Option<f64> {
+        if self.contains(origin) {
+            return Some(0.0);
+        }
+        match self {
+            Self::Polygon { ring, .. } => ray_vs_ring(origin, dir, ring),
+            Self::Circle { center, radius, .. } => ray_vs_circle(origin, dir, *center, *radius),
+            Self::Stadium {
+                from, to, radius, ..
+            } => ray_vs_stadium(origin, dir, *from, *to, *radius),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FixedObstacle {
+    name: String,
+    /// `None` means present on every copper layer (holes, cutouts, washers).
+    layer: Option<CopperLayer>,
+    /// Net carried by this obstacle, if it is a pad/hole of a locked part.
+    net: Option<Id>,
+    /// Locked part body obstacles are only active when the corridor does not
+    /// carry any net connected to that locked part.
+    body_nets: Option<BTreeSet<Id>>,
+    shape: ObstacleShape,
+}
+
+struct ObstacleIndex {
+    outer: Vec<Point>,
+    obstacles: Vec<FixedObstacle>,
+}
+
+impl ObstacleIndex {
+    fn build(project: &Project, board: &SolvedBoard) -> Self {
+        let outer = flatten(&board.outer, OUTLINE_FLATTEN_MM);
+        let mut obstacles = Vec::new();
+
+        let locked_instances: BTreeSet<Id> = project
+            .placements
+            .iter()
+            .filter(|p| p.locked)
+            .map(|p| p.instance)
+            .collect();
+
+        // Board cutouts (all layers).
+        for cutout in &board.cutouts {
+            let ring = flatten(&cutout.outline, OUTLINE_FLATTEN_MM);
+            if let Some(shape) = ObstacleShape::from_ring(ring) {
+                obstacles.push(FixedObstacle {
+                    name: "board cutout".into(),
+                    layer: None,
+                    net: None,
+                    body_nets: None,
+                    shape,
+                });
+            }
+        }
+
+        // Physical inventory: lands (plated mounting hole washers + locked part pads).
+        let placed = layout::placed_pads(project);
+        let lands = physical::lands_of(project, &placed);
+        for land in &lands {
+            let include = match land.owner {
+                LandOwner::Washer { .. } => true,
+                LandOwner::Pad { instance, .. } => locked_instances.contains(&instance),
+            };
+            if !include {
+                continue;
+            }
+            let ring = land.outline.flatten(COURTYARD_CHORD_MM);
+            let Some(shape) = ObstacleShape::from_ring(ring) else {
+                continue;
+            };
+            obstacles.push(FixedObstacle {
+                name: land.name.clone(),
+                layer: if land.through {
+                    None
+                } else {
+                    Some(CopperLayer::from(land.layer))
+                },
+                net: land.net(),
+                body_nets: None,
+                shape,
+            });
+        }
+
+        // Physical inventory: mounting holes, board slots, and locked part pad holes.
+        for hole in physical::holes_of(project, &placed) {
+            let include = match hole.owner {
+                HoleOwner::MountingHole(_) | HoleOwner::BoardSlot(_) => true,
+                HoleOwner::Pad { instance, .. } => locked_instances.contains(&instance),
+                HoleOwner::Via(_) => false,
+            };
+            if !include {
+                continue;
+            }
+            let shape = match hole.feature {
+                HoleFeature::Round { at, diameter } => {
+                    ObstacleShape::from_circle(at, diameter * 0.5)
+                }
+                HoleFeature::Slot { from, to, width } => {
+                    ObstacleShape::from_stadium(from, to, width * 0.5)
+                }
+            };
+            let Some(shape) = shape else {
+                continue;
+            };
+            obstacles.push(FixedObstacle {
+                name: hole.name,
+                layer: None,
+                net: hole.net,
+                body_nets: None,
+                shape,
+            });
+        }
+
+        // Locked part bodies/courtyards on their mounted outer side (active for corridors
+        // that do not connect to the locked part).
+        if !locked_instances.is_empty() {
+            let mut instance_nets: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+            for net in &project.nets {
+                for ep in &net.terminals {
+                    if locked_instances.contains(&ep.instance) {
+                        instance_nets.entry(ep.instance).or_default().insert(net.id);
+                    }
+                }
+            }
+            for placement in &project.placements {
+                if !placement.locked {
+                    continue;
+                }
+                let Some(corners) = layout::part_envelope(project, placement) else {
+                    continue;
+                };
+                let Some(shape) = ObstacleShape::from_ring(corners.to_vec()) else {
+                    continue;
+                };
+                let designator = project
+                    .instance(placement.instance)
+                    .map_or("locked part", |i| i.designator.as_str());
+                let nets = instance_nets
+                    .get(&placement.instance)
+                    .cloned()
+                    .unwrap_or_default();
+                obstacles.push(FixedObstacle {
+                    name: format!("locked part {designator}"),
+                    layer: Some(CopperLayer::from(placement.layer)),
+                    net: None,
+                    body_nets: Some(nets),
+                    shape,
+                });
+            }
+        }
+
+        // Board-level keepouts forbidding tracks or pads.
+        for ko in &project.keepouts {
+            if !(ko.forbid.tracks || ko.forbid.pads) {
+                continue;
+            }
+            let ring = flatten(&ko.outline, OUTLINE_FLATTEN_MM);
+            let Some(shape) = ObstacleShape::from_ring(ring) else {
+                continue;
+            };
+            let name = if ko.name.is_empty() {
+                "keepout".into()
+            } else {
+                format!("keepout {}", ko.name)
+            };
+            push_keepout_layers(&mut obstacles, name, &ko.layers, shape, project);
+        }
+
+        // Footprint-owned keepouts forbidding tracks or pads (only on locked placements
+        // or all placements? Placed footprint keepouts are physical constraints on the board).
+        for pko in placed_keepouts(project) {
+            if !(pko.keepout.forbid.tracks || pko.keepout.forbid.pads) {
+                continue;
+            }
+            if !locked_instances.contains(&pko.instance) {
+                continue;
+            }
+            let ring = flatten(&pko.keepout.outline, OUTLINE_FLATTEN_MM);
+            let Some(shape) = ObstacleShape::from_ring(ring) else {
+                continue;
+            };
+            let designator = project
+                .instance(pko.instance)
+                .map_or("part", |i| i.designator.as_str());
+            let name = format!("{designator} keepout");
+            push_keepout_layers(&mut obstacles, name, &pko.keepout.layers, shape, project);
+        }
+
+        Self { outer, obstacles }
+    }
+}
+
+fn push_keepout_layers(
+    obstacles: &mut Vec<FixedObstacle>,
+    name: String,
+    layers: &crate::model::fill::KeepoutLayers,
+    shape: ObstacleShape,
+    project: &Project,
+) {
+    match layers {
+        crate::model::fill::KeepoutLayers::All => {
+            obstacles.push(FixedObstacle {
+                name,
+                layer: None,
+                net: None,
+                body_nets: None,
+                shape,
+            });
+        }
+        crate::model::fill::KeepoutLayers::Only(list) => {
+            for &l in list {
+                if project.stackup.has(l) {
+                    obstacles.push(FixedObstacle {
+                        name: name.clone(),
+                        layer: Some(l),
+                        net: None,
+                        body_nets: None,
+                        shape: shape.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn eval_corridor_room(
+    index: &ObstacleIndex,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    members: &ResolvedCorridorMembers,
+) -> PlanNote {
+    let id = format!("corridor_room:{}", corridor.id);
+    let title = format!("{} — corridor room", corridor.name);
+    let need_mm = corridor.width_nm.to_mm_f64();
+
+    if corridor.spine.len() < 2 || index.outer.len() < 3 {
+        return PlanNote {
+            id,
+            kind: NoteKind::CorridorRoom,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: Some(fmt_mm(need_mm)),
+            have: None,
+            margin: None,
+            need_value: Some(need_mm),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "corridor spine has fewer than two points".into(),
+        };
+    }
+
+    // Filter active obstacles for this layer and corridor.
+    let active: Vec<&FixedObstacle> = index
+        .obstacles
+        .iter()
+        .filter(|obs| {
+            if let Some(obs_layer) = obs.layer
+                && obs_layer != layer
+            {
+                return false;
+            }
+            if let Some(net) = obs.net
+                && members.nets.contains(&net)
+            {
+                return false;
+            }
+            if let Some(body_nets) = &obs.body_nets
+                && body_nets.iter().any(|n| members.nets.contains(n))
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let mut min_gap = f64::INFINITY;
+    let mut bottleneck_left = String::from("board edge");
+    let mut bottleneck_right = String::from("board edge");
+    let mut blocked_by: Option<String> = None;
+
+    for seg in corridor.spine.windows(2) {
+        let a = seg[0].to_mm_f64();
+        let b = seg[1].to_mm_f64();
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let seg_len = dx.hypot(dy);
+        if seg_len <= 1e-9 {
+            continue;
+        }
+        let tx = dx / seg_len;
+        let ty = dy / seg_len;
+        let normal_left = [-ty, tx];
+        let normal_right = [ty, -tx];
+
+        // Build deterministic sample parameters along the segment:
+        // uniform samples + projections of every active obstacle center & vertices.
+        let steps = ((seg_len / SPINE_SAMPLE_STEP_MM).ceil() as usize)
+            .clamp(2, MAX_UNIFORM_SAMPLES_PER_SEG);
+        let mut ts: Vec<f64> = Vec::with_capacity(steps + 1 + active.len());
+        for i in 0..=steps {
+            ts.push(i as f64 / steps as f64);
+        }
+        for obs in &active {
+            let c = obs.shape.center();
+            let t = ((c[0] - a[0]) * tx + (c[1] - a[1]) * ty) / seg_len;
+            if t > 0.0 && t < 1.0 {
+                ts.push(t);
+            }
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
+
+        for t in ts {
+            let p = [a[0] + t * dx, a[1] + t * dy];
+            let (gap, left_name, right_name, hit_obstacle) =
+                sample_cross_section_gap(&index.outer, &active, p, normal_left, normal_right);
+            if gap < min_gap {
+                min_gap = gap;
+                bottleneck_left = left_name;
+                bottleneck_right = right_name;
+                blocked_by = hit_obstacle;
+                if min_gap <= 0.0 {
+                    break;
+                }
+            }
+        }
+        if min_gap <= 0.0 {
+            break;
+        }
+    }
+
+    if !min_gap.is_finite() {
+        return PlanNote {
+            id,
+            kind: NoteKind::CorridorRoom,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: Some(fmt_mm(need_mm)),
+            have: None,
+            margin: None,
+            need_value: Some(need_mm),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "could not sample corridor room along spine".into(),
+        };
+    }
+
+    let have_mm = min_gap.max(0.0);
+    let margin_mm = have_mm - need_mm;
+    let status = if margin_mm >= -EPS_MM {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+
+    let reason = if let Some(blocker) = blocked_by {
+        format!(
+            "Corridor spine passes directly through {blocker} on {}; planned width needs {}.",
+            layer.name(),
+            fmt_mm(need_mm),
+        )
+    } else if status == NoteStatus::Fits {
+        format!(
+            "Narrowest free gap along spine on {} is {} (between {bottleneck_left} and {bottleneck_right}); planned width needs {}.",
+            layer.name(),
+            fmt_mm(have_mm),
+            fmt_mm(need_mm),
+        )
+    } else {
+        format!(
+            "Narrowest free gap along spine on {} is {} (between {bottleneck_left} and {bottleneck_right}), short of planned width {} by {}.",
+            layer.name(),
+            fmt_mm(have_mm),
+            fmt_mm(need_mm),
+            fmt_mm(need_mm - have_mm),
+        )
+    };
+
+    PlanNote {
+        id,
+        kind: NoteKind::CorridorRoom,
+        status,
+        element_id: Some(corridor.id),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm(need_mm)),
+        have: Some(fmt_mm(have_mm)),
+        margin: Some(fmt_signed_mm(margin_mm)),
+        need_value: Some(need_mm),
+        have_value: Some(have_mm),
+        unit: Some("mm".into()),
+        reason,
+    }
+}
+
+fn sample_cross_section_gap(
+    outer: &[Point],
+    obstacles: &[&FixedObstacle],
+    p: Point,
+    normal_left: Point,
+    normal_right: Point,
+) -> (f64, String, String, Option<String>) {
+    // Check if `p` itself is outside the board.
+    if !polygon_contains(outer, p) && distance_to_ring(outer, p) > 1e-4 {
+        return (
+            0.0,
+            "board edge".into(),
+            "board edge".into(),
+            Some("outside board outline".into()),
+        );
+    }
+
+    // Check if `p` itself sits inside a fixed obstacle.
+    for obs in obstacles {
+        if obs.shape.contains(p) {
+            return (
+                0.0,
+                obs.name.clone(),
+                obs.name.clone(),
+                Some(obs.name.clone()),
+            );
+        }
+    }
+
+    let mut left_dist = ray_to_board_outer(outer, p, normal_left);
+    let mut left_name = "board edge".to_owned();
+    let mut right_dist = ray_to_board_outer(outer, p, normal_right);
+    let mut right_name = "board edge".to_owned();
+
+    for obs in obstacles {
+        if let Some(d) = obs.shape.ray_hit(p, normal_left)
+            && d < left_dist
+        {
+            left_dist = d;
+            left_name = obs.name.clone();
+        }
+        if let Some(d) = obs.shape.ray_hit(p, normal_right)
+            && d < right_dist
+        {
+            right_dist = d;
+            right_name = obs.name.clone();
+        }
+    }
+
+    (left_dist + right_dist, left_name, right_name, None)
+}
+
+fn ray_to_board_outer(outer: &[Point], origin: Point, dir: Point) -> f64 {
+    let step = 1e-4;
+    let probe = [origin[0] + dir[0] * step, origin[1] + dir[1] * step];
+    if !polygon_contains(outer, probe) && distance_to_ring(outer, probe) > 1e-5 {
+        return 0.0;
+    }
+    ray_vs_ring(probe, dir, outer).map_or(0.0, |d| d + step)
+}
+
+fn distance_to_ring(ring: &[Point], p: Point) -> f64 {
+    if ring.len() < 2 {
+        return f64::INFINITY;
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..ring.len() {
+        let d = segment_distance(p, ring[i], ring[(i + 1) % ring.len()]);
+        if d < best {
+            best = d;
+        }
+    }
+    best
+}
+
+fn ray_vs_ring(origin: Point, dir: Point, ring: &[Point]) -> Option<f64> {
+    if ring.len() < 2 {
+        return None;
+    }
+    let mut best: Option<f64> = None;
+    for i in 0..ring.len() {
+        if let Some(s) = ray_vs_segment(origin, dir, ring[i], ring[(i + 1) % ring.len()]) {
+            best = Some(best.map_or(s, |prev| prev.min(s)));
+        }
+    }
+    best
+}
+
+fn ray_vs_segment(origin: Point, dir: Point, u: Point, v: Point) -> Option<f64> {
+    let ex = v[0] - u[0];
+    let ey = v[1] - u[1];
+    let wx = u[0] - origin[0];
+    let wy = u[1] - origin[1];
+    let denom = dir[0] * ey - dir[1] * ex;
+    if denom.abs() > 1e-12 {
+        let s = (wx * ey - wy * ex) / denom;
+        let t = (wx * dir[1] - wy * dir[0]) / denom;
+        if s >= -1e-9 && (-1e-9..=1.0 + 1e-9).contains(&t) {
+            return Some(s.max(0.0));
+        }
+        return None;
+    }
+    // Collinear case.
+    let perp = wx * dir[1] - wy * dir[0];
+    if perp.abs() > 1e-9 {
+        return None;
+    }
+    let su = (u[0] - origin[0]) * dir[0] + (u[1] - origin[1]) * dir[1];
+    let sv = (v[0] - origin[0]) * dir[0] + (v[1] - origin[1]) * dir[1];
+    let hi = su.max(sv);
+    if hi < -1e-9 {
+        return None;
+    }
+    let lo = su.min(sv);
+    Some(if lo <= 0.0 { 0.0 } else { lo })
+}
+
+fn ray_vs_circle(origin: Point, dir: Point, center: Point, radius: f64) -> Option<f64> {
+    let mx = origin[0] - center[0];
+    let my = origin[1] - center[1];
+    let c = mx * mx + my * my - radius * radius;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    let b = mx * dir[0] + my * dir[1];
+    if b > 0.0 {
+        return None;
+    }
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    Some((-b - disc.sqrt()).max(0.0))
+}
+
+fn ray_vs_stadium(origin: Point, dir: Point, from: Point, to: Point, radius: f64) -> Option<f64> {
+    let mut best = ray_vs_circle(origin, dir, from, radius);
+    if let Some(s) = ray_vs_circle(origin, dir, to, radius) {
+        best = Some(best.map_or(s, |prev| prev.min(s)));
+    }
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let len = dx.hypot(dy);
+    if len > 1e-9 {
+        let nx = -dy / len * radius;
+        let ny = dx / len * radius;
+        for sign in [-1.0_f64, 1.0_f64] {
+            let u = [from[0] + sign * nx, from[1] + sign * ny];
+            let v = [to[0] + sign * nx, to[1] + sign * ny];
+            if let Some(s) = ray_vs_segment(origin, dir, u, v) {
+                best = Some(best.map_or(s, |prev| prev.min(s)));
+            }
+        }
+    }
+    best
+}
+
+// ---------------------------------------------------------------------------
+// 3. Crossings
+// ---------------------------------------------------------------------------
+
+fn eval_layer_crossings(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    layer: CopperLayer,
+    corridors: &[&PlanCorridor],
+    notes: &mut Vec<PlanNote>,
+) {
+    // 3a: Spine-spine intersections between pairs of corridors on the same layer.
+    for i in 0..corridors.len() {
+        for j in (i + 1)..corridors.len() {
+            let a = corridors[i];
+            let b = corridors[j];
+            if !spines_intersect(a, b) {
+                continue;
+            }
+            let a_can = bundle_allows_layer_change(project, profiles, layer, a);
+            let b_can = bundle_allows_layer_change(project, profiles, layer, b);
+            let forbidden =
+                a.crossing == CrossingPolicy::Forbid || b.crossing == CrossingPolicy::Forbid;
+            let available: usize = if forbidden {
+                0
+            } else {
+                usize::from(a_can) + usize::from(b_can)
+            };
+            let status = if available >= 1 {
+                NoteStatus::Fits
+            } else {
+                NoteStatus::Short
+            };
+            let margin_count = available as i64 - 1;
+            let reason = if forbidden {
+                let forbid_name = if a.crossing == CrossingPolicy::Forbid {
+                    &a.name
+                } else {
+                    &b.name
+                };
+                format!(
+                    "Corridors {} and {} cross on {}, and {} forbids crossings.",
+                    a.name,
+                    b.name,
+                    layer.name(),
+                    forbid_name
+                )
+            } else if status == NoteStatus::Fits {
+                let mover = match (a_can, b_can) {
+                    (true, true) => format!("either {} or {}", a.name, b.name),
+                    (true, false) => a.name.clone(),
+                    (false, true) => b.name.clone(),
+                    (false, false) => String::new(),
+                };
+                format!(
+                    "Corridors {} and {} cross on {}; {mover} allows a layer change by via.",
+                    a.name,
+                    b.name,
+                    layer.name()
+                )
+            } else {
+                format!(
+                    "Corridors {} and {} cross on {}, but neither bundle allows a layer change (via limit, allowed layers, or single-layer stackup).",
+                    a.name,
+                    b.name,
+                    layer.name()
+                )
+            };
+
+            notes.push(PlanNote {
+                id: format!("crossings:{}:{}", a.id, b.id),
+                kind: NoteKind::Crossings,
+                status,
+                element_id: Some(a.id),
+                layer: Some(layer),
+                title: format!("{} × {} — corridor crossing", a.name, b.name),
+                need: Some("1 layer change".into()),
+                have: Some(format!("{available} available")),
+                margin: Some(fmt_signed_count(margin_count)),
+                need_value: Some(1.0),
+                have_value: Some(available as f64),
+                unit: Some("layer changes".into()),
+                reason,
+            });
+        }
+    }
+
+    // 3b: Net-order inversions between start_order and end_order within each corridor.
+    for corridor in corridors {
+        if corridor.start_order.len() < 2 || corridor.end_order.len() < 2 {
+            continue;
+        }
+        let end_pos: BTreeMap<Id, usize> = corridor
+            .end_order
+            .iter()
+            .enumerate()
+            .map(|(idx, &net)| (net, idx))
+            .collect();
+        let common: Vec<(Id, usize)> = corridor
+            .start_order
+            .iter()
+            .filter_map(|&net| end_pos.get(&net).map(|&pos| (net, pos)))
+            .collect();
+        if common.len() < 2 {
+            continue;
+        }
+
+        let mut inversions = 0usize;
+        let mut resolvable = 0usize;
+        for i in 0..common.len() {
+            for j in (i + 1)..common.len() {
+                if common[i].1 > common[j].1 {
+                    inversions += 1;
+                    let can_resolve = corridor.crossing != CrossingPolicy::Forbid
+                        && !corridor.fast_lane
+                        && (net_allows_layer_change(project, profiles, layer, common[i].0)
+                            || net_allows_layer_change(project, profiles, layer, common[j].0));
+                    if can_resolve {
+                        resolvable += 1;
+                    }
+                }
+            }
+        }
+        if inversions == 0 {
+            continue;
+        }
+
+        let status = if resolvable == inversions {
+            NoteStatus::Fits
+        } else {
+            NoteStatus::Short
+        };
+        let margin_count = resolvable as i64 - inversions as i64;
+        let plural = if inversions == 1 { "" } else { "s" };
+        let reason = if status == NoteStatus::Fits {
+            format!(
+                "{} has {inversions} net-order inversion{plural} between start and end on {}; class via and layer rules permit layer transitions.",
+                corridor.name,
+                layer.name()
+            )
+        } else {
+            let blocked = inversions - resolvable;
+            format!(
+                "{} has {inversions} net-order inversion{plural} between start and end on {}, with {blocked} unable to change layer (via limit, allowed layers, fast lane, or crossing policy).",
+                corridor.name,
+                layer.name()
+            )
+        };
+
+        notes.push(PlanNote {
+            id: format!("crossings:order:{}", corridor.id),
+            kind: NoteKind::Crossings,
+            status,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title: format!("{} — net-order crossings", corridor.name),
+            need: Some(format!("{inversions} layer change{plural}")),
+            have: Some(format!("{resolvable} resolvable")),
+            margin: Some(fmt_signed_count(margin_count)),
+            need_value: Some(inversions as f64),
+            have_value: Some(resolvable as f64),
+            unit: Some("crossings".into()),
+            reason,
+        });
+    }
+}
+
+fn spines_intersect(a: &PlanCorridor, b: &PlanCorridor) -> bool {
+    for sa in a.spine.windows(2) {
+        for sb in b.spine.windows(2) {
+            if segments_conflict(sa[0], sa[1], sb[0], sb[1], true) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn bundle_allows_layer_change(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    current_layer: CopperLayer,
+    corridor: &PlanCorridor,
+) -> bool {
+    if corridor.fast_lane || project.stackup.copper.len() < 2 {
+        return false;
+    }
+    let members = resolve_corridor_members(project, corridor);
+    if members.nets.is_empty() {
+        return true;
+    }
+    members
+        .nets
+        .iter()
+        .all(|&net| net_allows_layer_change(project, profiles, current_layer, net))
+}
+
+fn net_allows_layer_change(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    current_layer: CopperLayer,
+    net: Id,
+) -> bool {
+    if project.stackup.copper.len() < 2 {
+        return false;
+    }
+    if let Some(np) = profiles.net(net)
+        && np.max_vias.authoritative() == Some(&0)
+    {
+        return false;
+    }
+    let Some(class_id) = layout::net_class(project, net) else {
+        return true;
+    };
+    let Some(class) = project.rules.class(class_id) else {
+        return true;
+    };
+    class_allows_layer_change(project, class, current_layer)
+}
+
+fn class_allows_layer_change(
+    project: &Project,
+    class: &NetClass,
+    current_layer: CopperLayer,
+) -> bool {
+    if let Some(vias) = &class.vias {
+        let through_allowed = vias
+            .spans
+            .as_ref()
+            .is_none_or(|s| s.contains(&ClassSpan::Through));
+        if !through_allowed || vias.max == Some(0) {
+            return false;
+        }
+    }
+    if let Some(allowed) = &class.layers {
+        let has_other_layer = allowed.iter().any(|&cl| {
+            let copper = class_layer_to_copper(cl);
+            copper != current_layer && project.stackup.has(copper)
+        });
+        if !has_other_layer {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 4. AreaFill
+// ---------------------------------------------------------------------------
+
+fn eval_area_fill(
+    project: &Project,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    area: &PlanArea,
+) -> Option<PlanNote> {
+    let mut member_parts: BTreeSet<Id> = area.members.parts.iter().copied().collect();
+    for &block_id in &area.members.blocks {
+        if let Some(block) = project.blocks.iter().find(|b| b.id == block_id) {
+            member_parts.extend(block.members.iter().copied());
+        }
+    }
+    for intent in &project.floorplan.intents {
+        match intent {
+            PlacementIntent::InArea {
+                instance,
+                area: target,
+            } if *target == area.id => {
+                member_parts.insert(*instance);
+            }
+            PlacementIntent::Block {
+                block: block_id,
+                area: Some(target),
+            } if *target == area.id => {
+                if let Some(block) = project.blocks.iter().find(|b| b.id == *block_id) {
+                    member_parts.extend(block.members.iter().copied());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if member_parts.is_empty() && !area.uses.contains(&AreaUse::Parts) {
+        return None;
+    }
+
+    let id = format!("area_fill:{}", area.id);
+    let title = format!("{} — area fill", area.name);
+    let layer = layer_map.layer;
+
+    let Some(outer_ring) = loop_polygon_on_board(board, layer_map, &area.boundary) else {
+        return Some(PlanNote {
+            id,
+            kind: NoteKind::AreaFill,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(area.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: None,
+            margin: None,
+            need_value: None,
+            have_value: None,
+            unit: Some("mm²".into()),
+            reason: "area boundary polygon could not be resolved".into(),
+        });
+    };
+    let mut have_mm2 = polygon_area_mm2(&outer_ring);
+    for hole in &area.holes {
+        if let Some(hole_ring) = loop_polygon_on_board(board, layer_map, hole) {
+            have_mm2 = (have_mm2 - polygon_area_mm2(&hole_ring)).max(0.0);
+        }
+    }
+
+    if member_parts.is_empty() {
+        return Some(PlanNote {
+            id,
+            kind: NoteKind::AreaFill,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(area.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: Some(fmt_mm2(have_mm2)),
+            margin: None,
+            need_value: None,
+            have_value: Some(have_mm2),
+            unit: Some("mm²".into()),
+            reason: "no parts assigned to area".into(),
+        });
+    }
+
+    let mut need_mm2 = 0.0;
+    let mut resolved_count = 0usize;
+    let mut unresolved_count = 0usize;
+    for instance in member_parts {
+        if let Some(part_area) = instance_courtyard_area_mm2(project, instance) {
+            need_mm2 += part_area;
+            resolved_count += 1;
+        } else {
+            unresolved_count += 1;
+        }
+    }
+
+    if resolved_count == 0 {
+        return Some(PlanNote {
+            id,
+            kind: NoteKind::AreaFill,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(area.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: Some(fmt_mm2(have_mm2)),
+            margin: None,
+            need_value: None,
+            have_value: Some(have_mm2),
+            unit: Some("mm²".into()),
+            reason: "no member parts have resolved footprints or packages".into(),
+        });
+    }
+
+    let margin_mm2 = have_mm2 - need_mm2;
+    let status = if margin_mm2 >= -EPS_MM2 {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+    let unresolved_suffix = if unresolved_count > 0 {
+        format!(
+            " ({unresolved_count} part{} without footprint/package excluded)",
+            if unresolved_count == 1 { "" } else { "s" }
+        )
+    } else {
+        String::new()
+    };
+    let plural = if resolved_count == 1 { "" } else { "s" };
+    let reason = if status == NoteStatus::Fits {
+        format!(
+            "{resolved_count} part courtyard{plural} total {} inside {} area ({}){unresolved_suffix}.",
+            fmt_mm2(need_mm2),
+            fmt_mm2(have_mm2),
+            fmt_signed_mm2(margin_mm2),
+        )
+    } else {
+        format!(
+            "{resolved_count} part courtyard{plural} total {}, exceeding {} area by {}{unresolved_suffix}.",
+            fmt_mm2(need_mm2),
+            fmt_mm2(have_mm2),
+            fmt_mm2(need_mm2 - have_mm2),
+        )
+    };
+
+    Some(PlanNote {
+        id,
+        kind: NoteKind::AreaFill,
+        status,
+        element_id: Some(area.id),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm2(need_mm2)),
+        have: Some(fmt_mm2(have_mm2)),
+        margin: Some(fmt_signed_mm2(margin_mm2)),
+        need_value: Some(need_mm2),
+        have_value: Some(have_mm2),
+        unit: Some("mm²".into()),
+        reason,
+    })
+}
+
+fn instance_courtyard_area_mm2(project: &Project, instance: Id) -> Option<f64> {
+    let inst = project.instance(instance)?;
+    let physical = instances::resolve(&project.library, inst).ok()?.physical?;
+    let footprint = &physical.footprint.definition;
+
+    let mut courtyard_area = 0.0;
+    for graphic in &footprint.graphics {
+        if graphic.layer != DrawingLayer::Courtyard {
+            continue;
+        }
+        if let Item::Shape { shape, .. } = &graphic.item
+            && shape.is_closed()
+        {
+            let ring = shape.to_mm().flatten(COURTYARD_CHORD_MM);
+            let a = ring_area_f64_mm2(&ring);
+            if a > 0.0 {
+                courtyard_area += a;
+            }
+        }
+    }
+    if courtyard_area > 0.0 {
+        return Some(courtyard_area);
+    }
+
+    // Fall back to the package envelope footprint area when no courtyard graphic is drawn.
+    let envelope = footprint.envelope_outline(&physical.package.definition);
+    let size = envelope.size();
+    let env_area = size[0].max(0.0) * size[1].max(0.0);
+    if env_area > 0.0 {
+        return Some(env_area);
+    }
+
+    let [len, wid, _] = physical.package.definition.envelope();
+    let pkg_area = len.max(0.0) * wid.max(0.0);
+    (pkg_area > 0.0).then_some(pkg_area)
+}
+
+fn ring_area_f64_mm2(ring: &[Point]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0;
+    for i in 0..ring.len() {
+        let a = ring[i];
+        let b = ring[(i + 1) % ring.len()];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    (sum * 0.5).abs()
+}
+
+// ---------------------------------------------------------------------------
+// 5. ReferenceUnderFastLane
+// ---------------------------------------------------------------------------
+
+struct CoverageRegion {
+    outer: Vec<Point>,
+    holes: Vec<Vec<Point>>,
+}
+
+impl CoverageRegion {
+    fn contains(&self, p: Point) -> bool {
+        let in_outer = polygon_contains(&self.outer, p) || distance_to_ring(&self.outer, p) <= 1e-5;
+        if !in_outer {
+            return false;
+        }
+        self.holes
+            .iter()
+            .all(|h| !(polygon_contains(h, p) && distance_to_ring(h, p) > 1e-5))
+    }
+
+    fn all_rings(&self) -> impl Iterator<Item = &[Point]> {
+        std::iter::once(self.outer.as_slice()).chain(self.holes.iter().map(Vec::as_slice))
+    }
+}
+
+fn eval_reference_under_fast_lane(
+    project: &Project,
+    board: &SolvedBoard,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+) -> PlanNote {
+    let id = format!("reference_under_fast_lane:{}", corridor.id);
+    let title = format!("{} — reference under fast lane", corridor.name);
+    let spine_len = polyline_length_mm(&corridor.spine);
+
+    let Some(ref_layer) = corridor.reference_layer else {
+        return PlanNote {
+            id,
+            kind: NoteKind::ReferenceUnderFastLane,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: Some(fmt_mm(spine_len)),
+            have: None,
+            margin: None,
+            need_value: Some(spine_len),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "no reference layer set on fast lane".into(),
+        };
+    };
+
+    if corridor.spine.len() < 2 || spine_len <= EPS_MM {
+        return PlanNote {
+            id,
+            kind: NoteKind::ReferenceUnderFastLane,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: None,
+            margin: None,
+            need_value: None,
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "fast lane spine has zero length".into(),
+        };
+    }
+
+    // Collect reference coverage regions on `ref_layer`.
+    let mut coverage: Vec<CoverageRegion> = Vec::new();
+    let mut exclusions: Vec<Vec<Point>> = Vec::new();
+
+    // Board cutouts never carry reference copper.
+    for cutout in &board.cutouts {
+        let ring = flatten(&cutout.outline, OUTLINE_FLATTEN_MM);
+        if ring.len() >= 3 {
+            exclusions.push(ring);
+        }
+    }
+
+    // Keepouts forbidding fills on `ref_layer` exclude reference copper.
+    for ko in &project.keepouts {
+        if ko.forbid.fills && ko.on(ref_layer) {
+            let ring = flatten(&ko.outline, OUTLINE_FLATTEN_MM);
+            if ring.len() >= 3 {
+                exclusions.push(ring);
+            }
+        }
+    }
+
+    // Floorplan areas on `ref_layer`.
+    if let Some(ref_map) = project.floorplan.layer(ref_layer) {
+        for area in &ref_map.areas {
+            let Some(outer_nm) = loop_polygon_on_board(board, ref_map, &area.boundary) else {
+                continue;
+            };
+            let outer: Vec<Point> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+            let holes: Vec<Vec<Point>> = area
+                .holes
+                .iter()
+                .filter_map(|h| loop_polygon_on_board(board, ref_map, h))
+                .map(|ring| ring.iter().map(|p| p.to_mm_f64()).collect())
+                .collect();
+
+            if area.uses.contains(&AreaUse::Return) || area.uses.contains(&AreaUse::Pour) {
+                coverage.push(CoverageRegion { outer, holes });
+            } else if area.uses.contains(&AreaUse::KeepClear)
+                || area.uses.contains(&AreaUse::Isolation)
+            {
+                exclusions.push(outer);
+            }
+        }
+    }
+
+    // Actual copper fills on `ref_layer`.
+    for fill in &project.fills {
+        if fill.layer != ref_layer {
+            continue;
+        }
+        if let Some(computed) = &fill.computed {
+            for region in &computed.regions {
+                if region.outer.len() >= 3 {
+                    coverage.push(CoverageRegion {
+                        outer: region.outer.clone(),
+                        holes: region.holes.clone(),
+                    });
+                }
+            }
+        } else {
+            let ring = flatten(&fill.outline, OUTLINE_FLATTEN_MM);
+            if ring.len() >= 3 {
+                coverage.push(CoverageRegion {
+                    outer: ring,
+                    holes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    // Stackup plane mark on `ref_layer`.
+    let is_stackup_plane = project
+        .stackup
+        .index(ref_layer)
+        .and_then(|idx| project.stackup.copper.get(idx))
+        .is_some_and(|c| c.plane);
+    if is_stackup_plane {
+        let board_outer = flatten(&board.outer, OUTLINE_FLATTEN_MM);
+        if board_outer.len() >= 3 {
+            coverage.push(CoverageRegion {
+                outer: board_outer,
+                holes: Vec::new(),
+            });
+        }
+    }
+
+    let covered_len = covered_spine_length_mm(&corridor.spine, &coverage, &exclusions);
+    let uncovered_len = (spine_len - covered_len).max(0.0);
+    let margin_mm = covered_len - spine_len;
+    let status = if uncovered_len <= 1e-4 {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+
+    let reason = if status == NoteStatus::Fits {
+        format!(
+            "Full {} spine lies over reference copper on {}.",
+            fmt_mm(spine_len),
+            ref_layer.name()
+        )
+    } else {
+        format!(
+            "{} of {} fast lane spine lacks reference copper on {}.",
+            fmt_mm(uncovered_len),
+            fmt_mm(spine_len),
+            ref_layer.name()
+        )
+    };
+
+    PlanNote {
+        id,
+        kind: NoteKind::ReferenceUnderFastLane,
+        status,
+        element_id: Some(corridor.id),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm(spine_len)),
+        have: Some(fmt_mm(covered_len)),
+        margin: Some(fmt_signed_mm(margin_mm)),
+        need_value: Some(spine_len),
+        have_value: Some(covered_len),
+        unit: Some("mm".into()),
+        reason,
+    }
+}
+
+fn covered_spine_length_mm(
+    spine: &[crate::units::PointNm],
+    coverage: &[CoverageRegion],
+    exclusions: &[Vec<Point>],
+) -> f64 {
+    if coverage.is_empty() {
+        return 0.0;
+    }
+    let mut covered = 0.0;
+    for seg in spine.windows(2) {
+        let a = seg[0].to_mm_f64();
+        let b = seg[1].to_mm_f64();
+        let seg_len = distance(a, b);
+        if seg_len <= 1e-9 {
+            continue;
+        }
+        let mut ts = vec![0.0_f64, 1.0_f64];
+        for region in coverage {
+            for ring in region.all_rings() {
+                collect_segment_ring_cuts(a, b, ring, &mut ts);
+            }
+        }
+        for excl in exclusions {
+            collect_segment_ring_cuts(a, b, excl, &mut ts);
+        }
+        ts.sort_by(f64::total_cmp);
+        ts.dedup_by(|x, y| (*x - *y).abs() < 1e-9);
+
+        for span in ts.windows(2) {
+            let t0 = span[0];
+            let t1 = span[1];
+            if t1 - t0 <= 1e-9 {
+                continue;
+            }
+            let tm = 0.5 * (t0 + t1);
+            let mid = [a[0] + tm * (b[0] - a[0]), a[1] + tm * (b[1] - a[1])];
+            let excluded = exclusions
+                .iter()
+                .any(|ex| polygon_contains(ex, mid) && distance_to_ring(ex, mid) > 1e-5);
+            if !excluded && coverage.iter().any(|reg| reg.contains(mid)) {
+                covered += (t1 - t0) * seg_len;
+            }
+        }
+    }
+    covered
+}
+
+fn collect_segment_ring_cuts(a: Point, b: Point, ring: &[Point], ts: &mut Vec<f64>) {
+    if ring.len() < 2 {
+        return;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-18 {
+        return;
+    }
+    for i in 0..ring.len() {
+        let u = ring[i];
+        let v = ring[(i + 1) % ring.len()];
+        let ex = v[0] - u[0];
+        let ey = v[1] - u[1];
+        let denom = dx * ey - dy * ex;
+        let wx = u[0] - a[0];
+        let wy = u[1] - a[1];
+        if denom.abs() > 1e-12 {
+            let t = (wx * ey - wy * ex) / denom;
+            let s = (wx * dy - wy * dx) / denom;
+            if t > 1e-9 && t < 1.0 - 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&s) {
+                ts.push(t);
+            }
+        } else if (wx * dy - wy * dx).abs() <= 1e-9 {
+            for pt in [u, v] {
+                let t = ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / len2;
+                if t > 1e-9 && t < 1.0 - 1e-9 {
+                    ts.push(t);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. CurrentWidth
+// ---------------------------------------------------------------------------
+
+fn eval_current_width(
+    project: &Project,
+    board: &SolvedBoard,
+    profiles: &NetProfilesReport,
+    rail: &PowerRailPlan,
+    branch: &PowerBranch,
+    branch_key: &str,
+) -> PlanNote {
+    let id = format!("current_width:{}:{branch_key}", rail.net);
+    let net_name = project.net_name(rail.net);
+    let title = format!("{net_name} / {} — current width", branch.name);
+    let branch_layer = carrier_layer(project, &branch.carrier);
+
+    let Some(current_rule) = &project.rules.current else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            branch_layer,
+            title,
+            "temperature rise or current table unset",
+        );
+    };
+    let (Some(rise_c), Some(table)) = (current_rule.rise_c, &current_rule.table) else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            branch_layer,
+            title,
+            "temperature rise or current table unset",
+        );
+    };
+
+    // Authoritative branch current ONLY (never Inferred!).
+    let current_ua = resolve_authoritative_branch_current_ua(profiles, rail, branch);
+    let Some(current_ua) = current_ua.filter(|&c| c > 0) else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            branch_layer,
+            title,
+            "branch current unknown",
+        );
+    };
+    let current_a = f64::from(current_ua) / 1_000_000.0;
+
+    // Never interpolate or extrapolate: pick the smallest tabulated area at `rise_c`
+    // that carries at least `current_a`.
+    let Some(required_area_mm2) = table
+        .rows
+        .iter()
+        .filter(|p| (p.rise_c - rise_c).abs() <= 1e-9 && p.amperes + 1e-12 >= current_a)
+        .min_by(|a, b| a.area_mm2.total_cmp(&b.area_mm2))
+        .map(|p| p.area_mm2)
+    else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            branch_layer,
+            title,
+            format!(
+                "current table ({}, {}) has no row covering {current_a:.3} A at {rise_c:.1} °C rise",
+                table.source, table.figure
+            ),
+        );
+    };
+
+    let Some(layer) = branch_layer else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            None,
+            title,
+            "branch layer could not be resolved",
+        );
+    };
+    let Some(foil_mm) = project
+        .stackup
+        .copper_span(layer)
+        .map(|(lo, hi)| hi - lo)
+        .filter(|t| t.is_finite() && *t > 0.0)
+    else {
+        return not_estimated_note(
+            id,
+            NoteKind::CurrentWidth,
+            Some(rail.net),
+            Some(layer),
+            title,
+            "copper foil thickness unavailable on branch layer",
+        );
+    };
+
+    let need_mm = required_area_mm2 / foil_mm;
+    let foil_um = foil_mm * 1000.0;
+
+    match &branch.carrier {
+        PowerCarrier::Track { width_nm, .. } => {
+            let have_mm = width_nm.to_mm_f64();
+            let margin_mm = have_mm - need_mm;
+            let status = if margin_mm >= -EPS_MM {
+                NoteStatus::Fits
+            } else {
+                NoteStatus::Short
+            };
+            let reason = format!(
+                "{current_a:.3} A at {rise_c:.1} °C rise on {} ({foil_um:.0} µm Cu; {} {}, {}) needs {} ({required_area_mm2:.4} mm²); planned track is {}.",
+                layer.name(),
+                table.source,
+                table.edition,
+                table.figure,
+                fmt_mm(need_mm),
+                fmt_mm(have_mm),
+            );
+            PlanNote {
+                id,
+                kind: NoteKind::CurrentWidth,
+                status,
+                element_id: Some(rail.net),
+                layer: Some(layer),
+                title,
+                need: Some(fmt_mm(need_mm)),
+                have: Some(fmt_mm(have_mm)),
+                margin: Some(fmt_signed_mm(margin_mm)),
+                need_value: Some(need_mm),
+                have_value: Some(have_mm),
+                unit: Some("mm".into()),
+                reason,
+            }
+        }
+        PowerCarrier::Pour { area } => {
+            let Some((area_layer_map, plan_area)) = find_area_by_id(project, *area) else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::CurrentWidth,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "referenced pour area not found in floorplan",
+                );
+            };
+            let Some(ring) = loop_polygon_on_board(board, area_layer_map, &plan_area.boundary)
+            else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::CurrentWidth,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "pour area geometry could not be resolved",
+                );
+            };
+            let pts: Vec<Point> = ring.iter().map(|p| p.to_mm_f64()).collect();
+            let Some(bounds) = Bounds::of(pts) else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::CurrentWidth,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "pour area bounds could not be resolved",
+                );
+            };
+            let size = bounds.size();
+            let have_mm = size[0].min(size[1]);
+            let margin_mm = have_mm - need_mm;
+            let status = if margin_mm >= -EPS_MM {
+                NoteStatus::Fits
+            } else {
+                NoteStatus::Short
+            };
+            let reason = format!(
+                "{current_a:.3} A at {rise_c:.1} °C rise on {} ({foil_um:.0} µm Cu; {} {}, {}) needs {}; pour area {} minimum span is {}.",
+                layer.name(),
+                table.source,
+                table.edition,
+                table.figure,
+                fmt_mm(need_mm),
+                plan_area.name,
+                fmt_mm(have_mm),
+            );
+            PlanNote {
+                id,
+                kind: NoteKind::CurrentWidth,
+                status,
+                element_id: Some(rail.net),
+                layer: Some(layer),
+                title,
+                need: Some(fmt_mm(need_mm)),
+                have: Some(fmt_mm(have_mm)),
+                margin: Some(fmt_signed_mm(margin_mm)),
+                need_value: Some(need_mm),
+                have_value: Some(have_mm),
+                unit: Some("mm".into()),
+                reason,
+            }
+        }
+        PowerCarrier::Plane { .. } => PlanNote {
+            id,
+            kind: NoteKind::CurrentWidth,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(rail.net),
+            layer: Some(layer),
+            title,
+            need: Some(fmt_mm(need_mm)),
+            have: None,
+            margin: None,
+            need_value: Some(need_mm),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "plane current carrying capacity requires the resistance solver".into(),
+        },
+    }
+}
+
+fn resolve_authoritative_branch_current_ua(
+    profiles: &NetProfilesReport,
+    rail: &PowerRailPlan,
+    branch: &PowerBranch,
+) -> Option<u32> {
+    branch.current_ua.or_else(|| {
+        profiles
+            .net(rail.net)
+            .and_then(|p| p.current_max_ua.authoritative().copied())
+    })
+}
+
+fn carrier_layer(project: &Project, carrier: &PowerCarrier) -> Option<CopperLayer> {
+    match *carrier {
+        PowerCarrier::Track { layer, .. } | PowerCarrier::Plane { layer } => Some(layer),
+        PowerCarrier::Pour { area } => find_area_by_id(project, area).map(|(m, _)| m.layer),
+    }
+}
+
+fn find_area_by_id(project: &Project, area_id: Id) -> Option<(&LayerMap, &PlanArea)> {
+    for layer_map in &project.floorplan.layers {
+        if let Some(area) = layer_map.area(area_id) {
+            return Some((layer_map, area));
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 7. Length
+// ---------------------------------------------------------------------------
+
+fn eval_corridor_length(
+    project: &Project,
+    profiles: &NetProfilesReport,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    members: &ResolvedCorridorMembers,
+) -> PlanNote {
+    let id = format!("length:{}", corridor.id);
+    let title = format!("{} — length", corridor.name);
+    let have_mm = polyline_length_mm(&corridor.spine);
+
+    let mut limit: Option<(f64, String)> = None;
+    let mut consider = |max_mm: f64, source: String| {
+        if max_mm.is_finite()
+            && max_mm > 0.0
+            && limit.as_ref().is_none_or(|(prev, _)| max_mm < *prev)
+        {
+            limit = Some((max_mm, source));
+        }
+    };
+
+    // Explicit length groups listed on the corridor or containing any member net/pair.
+    for lg in &project.rules.length_groups {
+        let relevant = members.length_group_ids.contains(&lg.id)
+            || lg.nets.iter().any(|n| members.nets.contains(n))
+            || lg.pairs.iter().any(|p| members.pair_ids.contains(p));
+        if relevant && let Some(target) = lg.target {
+            consider(target + lg.tolerance, format!("length group {}", lg.name));
+        }
+    }
+
+    // Authoritative max_length_mm from net profiles and pair profiles
+    // (includes PairCatalogEntry::max_length_mm for declared interfaces).
+    for &net in &members.nets {
+        if let Some(np) = profiles.net(net)
+            && let Some(&max_mm) = np.max_length_mm.authoritative()
+        {
+            let src = if np.max_length_mm.source.is_empty() {
+                format!("net {}", np.name)
+            } else {
+                np.max_length_mm.source.clone()
+            };
+            consider(max_mm, src);
+        }
+    }
+    for &pid in &members.pair_ids {
+        if let Some(pp) = profiles.pair(pid)
+            && let Some(&max_mm) = pp.max_length_mm.authoritative()
+        {
+            let src = if pp.max_length_mm.source.is_empty() {
+                format!("pair {}", pp.name)
+            } else {
+                pp.max_length_mm.source.clone()
+            };
+            consider(max_mm, src);
+        }
+    }
+
+    let Some((limit_mm, source)) = limit else {
+        return PlanNote {
+            id,
+            kind: NoteKind::Length,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(corridor.id),
+            layer: Some(layer),
+            title,
+            need: None,
+            have: Some(fmt_mm(have_mm)),
+            margin: None,
+            need_value: None,
+            have_value: Some(have_mm),
+            unit: Some("mm".into()),
+            reason: "no length limit set".into(),
+        };
+    };
+
+    let margin_mm = limit_mm - have_mm;
+    let status = if margin_mm >= -EPS_MM {
+        NoteStatus::Fits
+    } else {
+        NoteStatus::Short
+    };
+    let reason = if status == NoteStatus::Fits {
+        format!(
+            "Spine length {} is within {} limit from {source} ({}).",
+            fmt_mm(have_mm),
+            fmt_mm(limit_mm),
+            fmt_signed_mm(margin_mm),
+        )
+    } else {
+        format!(
+            "Spine length {} exceeds {} limit from {source} by {}.",
+            fmt_mm(have_mm),
+            fmt_mm(limit_mm),
+            fmt_mm(have_mm - limit_mm),
+        )
+    };
+
+    PlanNote {
+        id,
+        kind: NoteKind::Length,
+        status,
+        element_id: Some(corridor.id),
+        layer: Some(layer),
+        title,
+        need: Some(fmt_mm(limit_mm)),
+        have: Some(fmt_mm(have_mm)),
+        margin: Some(fmt_signed_mm(margin_mm)),
+        need_value: Some(limit_mm),
+        have_value: Some(have_mm),
+        unit: Some("mm".into()),
+        reason,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. VoltageDrop
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn eval_voltage_drop(
+    project: &Project,
+    board: &SolvedBoard,
+    profiles: &NetProfilesReport,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    rail: &PowerRailPlan,
+    branch: &PowerBranch,
+    branch_key: &str,
+) -> PlanNote {
+    let id = format!("voltage_drop:{}:{branch_key}", rail.net);
+    let net_name = project.net_name(rail.net);
+    let title = format!("{net_name} / {} — voltage drop", branch.name);
+    let branch_layer = carrier_layer(project, &branch.carrier);
+
+    let (width_nm, layer) = match branch.carrier {
+        PowerCarrier::Pour { .. } | PowerCarrier::Plane { .. } => {
+            return not_estimated_note(
+                id,
+                NoteKind::VoltageDrop,
+                Some(rail.net),
+                branch_layer,
+                title,
+                "pour and plane voltage drop requires the resistance solver",
+            );
+        }
+        PowerCarrier::Track { width_nm, layer } => (width_nm, layer),
+    };
+
+    let width_mm = width_nm.to_mm_f64();
+    if width_mm <= 0.0 {
+        return not_estimated_note(
+            id,
+            NoteKind::VoltageDrop,
+            Some(rail.net),
+            Some(layer),
+            title,
+            "branch track width unset",
+        );
+    }
+
+    let Some(current_ua) =
+        resolve_authoritative_branch_current_ua(profiles, rail, branch).filter(|&c| c > 0)
+    else {
+        return not_estimated_note(
+            id,
+            NoteKind::VoltageDrop,
+            Some(rail.net),
+            Some(layer),
+            title,
+            "branch current unknown",
+        );
+    };
+
+    let Some(foil_mm) = project
+        .stackup
+        .copper_span(layer)
+        .map(|(lo, hi)| hi - lo)
+        .filter(|t| t.is_finite() && *t > 0.0)
+    else {
+        return not_estimated_note(
+            id,
+            NoteKind::VoltageDrop,
+            Some(rail.net),
+            Some(layer),
+            title,
+            "copper foil thickness unavailable on branch layer",
+        );
+    };
+
+    let Some((length_mm, length_source)) =
+        resolve_branch_length_mm(project, board, placements, roughs, rail, branch, layer)
+    else {
+        return not_estimated_note(
+            id,
+            NoteKind::VoltageDrop,
+            Some(rail.net),
+            Some(layer),
+            title,
+            "branch length unknown (no matching corridor spine or endpoint positions)",
+        );
+    };
+
+    let r_ohm = COPPER_RESISTIVITY_OHM_MM * length_mm / (width_mm * foil_mm);
+    let current_a = f64::from(current_ua) / 1_000_000.0;
+    let v_drop_mv = current_a * r_ohm * 1000.0;
+
+    let voltage_mv = rail.voltage_mv.or_else(|| {
+        profiles
+            .net(rail.net)
+            .and_then(|p| p.voltage_mv.authoritative().copied())
+    });
+
+    let (have_text, pct_suffix) = match voltage_mv {
+        Some(v_mv) if v_mv > 0 => {
+            let pct = (v_drop_mv / v_mv as f64) * 100.0;
+            (
+                format!("{v_drop_mv:.2} mV ({pct:.2}%)"),
+                format!(" ({pct:.2}% of {:.2} V)", v_mv as f64 / 1000.0),
+            )
+        }
+        _ => (format!("{v_drop_mv:.2} mV"), String::new()),
+    };
+
+    let foil_um = foil_mm * 1000.0;
+    let r_mohm = r_ohm * 1000.0;
+    let reason = format!(
+        "Track {} × {} on {} ({foil_um:.0} µm Cu, {length_source}): R = {r_mohm:.1} mΩ at {current_a:.3} A gives {v_drop_mv:.2} mV drop{pct_suffix}.",
+        fmt_mm(length_mm),
+        fmt_mm(width_mm),
+        layer.name(),
+    );
+
+    PlanNote {
+        id,
+        kind: NoteKind::VoltageDrop,
+        status: NoteStatus::Fits,
+        element_id: Some(rail.net),
+        layer: Some(layer),
+        title,
+        need: None,
+        have: Some(have_text),
+        margin: None,
+        need_value: None,
+        have_value: Some(v_drop_mv),
+        unit: Some("mV".into()),
+        reason,
+    }
+}
+
+fn resolve_branch_length_mm(
+    project: &Project,
+    board: &SolvedBoard,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    rail: &PowerRailPlan,
+    branch: &PowerBranch,
+    layer: CopperLayer,
+) -> Option<(f64, String)> {
+    // 1. Prefer a floorplan corridor on `layer` carrying `rail.net`
+    //    (matching branch name first, else first matching corridor by id).
+    if let Some(layer_map) = project.floorplan.layer(layer) {
+        let mut candidates: Vec<&PlanCorridor> = layer_map
+            .corridors
+            .iter()
+            .filter(|c| {
+                c.name.eq_ignore_ascii_case(&branch.name)
+                    || resolve_corridor_members(project, c)
+                        .nets
+                        .contains(&rail.net)
+            })
+            .collect();
+        candidates.sort_by_key(|c| (!c.name.eq_ignore_ascii_case(&branch.name), c.id));
+        if let Some(corridor) = candidates.first() {
+            let len = polyline_length_mm(&corridor.spine);
+            if len > EPS_MM {
+                return Some((len, format!("corridor {}", corridor.name)));
+            }
+        }
+    }
+
+    // 2. Try resolving `branch.from` and `branch.to` to placed/rough part or area centroids.
+    if let (Some(p_from), Some(p_to)) = (
+        resolve_named_point(project, board, placements, roughs, layer, &branch.from),
+        resolve_named_point(project, board, placements, roughs, layer, &branch.to),
+    ) {
+        let len = distance(p_from, p_to);
+        if len > EPS_MM {
+            return Some((len, format!("{} to {}", branch.from, branch.to)));
+        }
+    }
+
+    // 3. Fallback: rail source_instance to rail load(s) when positions are available.
+    if let Some(src_id) = rail.source_instance
+        && let Some(p_src) = instance_position_mm(placements, roughs, src_id)
+    {
+        let mut best: Option<(f64, Id)> = None;
+        for load in &rail.loads {
+            if let Some(p_load) = instance_position_mm(placements, roughs, load.instance) {
+                let d = distance(p_src, p_load);
+                if d > EPS_MM && best.is_none_or(|(prev, _)| d > prev) {
+                    best = Some((d, load.instance));
+                }
+            }
+        }
+        if let Some((len, load_id)) = best {
+            let src_name = project
+                .instance(src_id)
+                .map_or("source", |i| i.designator.as_str());
+            let load_name = project
+                .instance(load_id)
+                .map_or("load", |i| i.designator.as_str());
+            return Some((len, format!("{src_name} to {load_name}")));
+        }
+    }
+
+    None
+}
+
+fn instance_position_mm(
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    instance: Id,
+) -> Option<Point> {
+    if let Some(p) = placements.get(&instance) {
+        return Some(p.position);
+    }
+    roughs.get(&instance).map(|r| r.position.to_mm_f64())
+}
+
+fn resolve_named_point(
+    project: &Project,
+    board: &SolvedBoard,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    preferred_layer: CopperLayer,
+    name: &str,
+) -> Option<Point> {
+    // Match component instance designator.
+    if let Some(inst) = project
+        .instances
+        .iter()
+        .find(|i| i.designator.eq_ignore_ascii_case(name))
+        && let Some(pt) = instance_position_mm(placements, roughs, inst.id)
+    {
+        return Some(pt);
+    }
+
+    // Match floorplan area name (prefer `preferred_layer`, then any layer).
+    let preferred_iter = project.floorplan.layer(preferred_layer).into_iter().chain(
+        project
+            .floorplan
+            .layers
+            .iter()
+            .filter(|m| m.layer != preferred_layer),
+    );
+    for layer_map in preferred_iter {
+        if let Some(area) = layer_map
+            .areas
+            .iter()
+            .find(|a| a.name.eq_ignore_ascii_case(name))
+            && let Some(ring) = loop_polygon_on_board(board, layer_map, &area.boundary)
+        {
+            let pts: Vec<Point> = ring.iter().map(|p| p.to_mm_f64()).collect();
+            if let Some(bounds) = Bounds::of(pts) {
+                return Some([
+                    (bounds.min[0] + bounds.max[0]) * 0.5,
+                    (bounds.min[1] + bounds.max[1]) * 0.5,
+                ]);
+            }
+        }
+    }
+
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 9. Height
+// ---------------------------------------------------------------------------
+
+fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
+    let id = format!("height:{}", rough.instance);
+    let designator = project.instance(rough.instance).map_or_else(
+        || format!("part {}", rough.instance),
+        |i| i.designator.clone(),
+    );
+    let title = format!("{designator} — height");
+    let layer = Some(CopperLayer::from(rough.side));
+
+    let height_mm = project
+        .instance(rough.instance)
+        .and_then(|inst| instances::resolve(&project.library, inst).ok())
+        .and_then(|res| res.physical)
+        .map(|phys| phys.package.definition.envelope()[2])
+        .filter(|h| h.is_finite() && *h > 0.0);
+
+    match height_mm {
+        Some(h) => PlanNote {
+            id,
+            kind: NoteKind::Height,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(rough.instance),
+            layer,
+            title,
+            need: Some(fmt_mm(h)),
+            have: None,
+            margin: None,
+            need_value: Some(h),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: "no linked design clearance room available".into(),
+        },
+        None => PlanNote {
+            id,
+            kind: NoteKind::Height,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(rough.instance),
+            layer,
+            title,
+            need: None,
+            have: None,
+            margin: None,
+            need_value: None,
+            have_value: None,
+            unit: None,
+            reason: "part has no package height; no linked design clearance room available".into(),
+        },
+    }
+}
+
+fn not_estimated_note(
+    id: String,
+    kind: NoteKind,
+    element_id: Option<Id>,
+    layer: Option<CopperLayer>,
+    title: String,
+    reason: impl Into<String>,
+) -> PlanNote {
+    PlanNote {
+        id,
+        kind,
+        status: NoteStatus::NotEstimated,
+        element_id,
+        layer,
+        title,
+        need: None,
+        have: None,
+        margin: None,
+        need_value: None,
+        have_value: None,
+        unit: None,
+        reason: reason.into(),
+    }
+}

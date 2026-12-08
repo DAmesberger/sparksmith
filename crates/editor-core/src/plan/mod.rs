@@ -7,11 +7,14 @@
 pub mod diff;
 pub mod follow;
 pub mod geometry;
+pub mod notes;
 pub mod place;
 pub mod profiles;
 pub mod propose;
 pub mod validate;
 
+#[cfg(test)]
+mod notes_tests;
 #[cfg(test)]
 mod place_tests;
 #[cfg(test)]
