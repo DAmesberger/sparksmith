@@ -7,8 +7,11 @@
 pub mod diff;
 pub mod follow;
 pub mod geometry;
+pub mod place;
 pub mod validate;
 
+#[cfg(test)]
+mod place_tests;
 #[cfg(test)]
 mod tests;
 
