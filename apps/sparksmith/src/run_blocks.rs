@@ -60,6 +60,11 @@ pub enum RunAction {
     UndoRun {
         key: u64,
     },
+    /// Open the Pre-Publish Visual Preview Modal for a waiting `part.publish` decision.
+    ReviewPublish {
+        key: u64,
+        id: u32,
+    },
 }
 
 /// One item or decision of a run, as shown.
@@ -76,6 +81,8 @@ struct Shown {
     /// The plugin closed it.
     closed: bool,
     decision: bool,
+    /// The decision's kind (e.g. `"part.publish"`); empty for non-decisions.
+    decision_kind: String,
 }
 
 /// One step of the run, in order.
@@ -410,6 +417,7 @@ impl RunBlock {
                                 answered: None,
                                 closed: false,
                                 decision: false,
+                                decision_kind: String::new(),
                             },
                         );
                         self.steps.push(Step::Item(*id));
@@ -440,6 +448,7 @@ impl RunBlock {
                         answered: None,
                         closed: false,
                         decision: true,
+                        decision_kind: decision.kind.clone(),
                     },
                 );
                 self.steps.push(Step::Item(*id));
@@ -578,6 +587,47 @@ impl RunBlock {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Details of a waiting `part.publish` decision item `id`: its question
+    /// and its `component.check` publish-set summary quote, if any.
+    pub fn publish_target(&self, id: u32) -> Option<(String, String)> {
+        if !self.live || !self.waiting.contains(&id) {
+            return None;
+        }
+        let item = self.items.get(&id)?;
+        if !item.decision
+            || item.decision_kind != crate::app::part_publish_modal::KIND_PUBLISH
+            || item.answered.is_some()
+            || item.closed
+        {
+            return None;
+        }
+        let question = item.data["question"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let summary = item.data["candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["value"] == "publish")
+            .and_then(|c| c["evidence"].as_array())
+            .into_iter()
+            .flatten()
+            .find(|e| e["reference"] == "component.check")
+            .and_then(|e| e["quote"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Some((question, summary))
+    }
+
+    /// The currently waiting `part.publish` decision item of this block, if any.
+    pub fn waiting_publish(&self) -> Option<(u32, String, String)> {
+        self.waiting.iter().rev().find_map(|&id| {
+            let (question, summary) = self.publish_target(id)?;
+            Some((id, question, summary))
+        })
     }
 
     fn layout(&self, item: &Shown) -> Result<ItemLayout, String> {
@@ -971,6 +1021,38 @@ impl RunBlocks {
 
     pub fn get_mut(&mut self, key: u64) -> Option<&mut RunBlock> {
         self.blocks.get_mut(&key)
+    }
+
+    /// Answer a waiting decision item (`id` in block `key`) with `value`
+    /// through the same `outbox` path as clicking Choose on the chat card.
+    pub fn answer_decision(&mut self, key: u64, id: u32, value: &str) -> bool {
+        let Some(block) = self.blocks.get_mut(&key) else {
+            return false;
+        };
+        if !block.live {
+            return false;
+        }
+        let Some(item) = block.items.get_mut(&id) else {
+            return false;
+        };
+        if !item.decision || item.answered.is_some() || item.closed {
+            return false;
+        }
+        item.state.answer.chosen = BTreeMap::from([("choice".to_owned(), vec![value.to_owned()])]);
+        item.answered = Some("choose".into());
+        block.waiting.remove(&id);
+        if self.larger == Some((key, id)) {
+            self.larger = None;
+        }
+        self.outbox.push(RunAction::Waited {
+            key,
+            waited: Waited::Did {
+                id,
+                action: "choose".into(),
+                values: json!({"value": value}),
+            },
+        });
+        true
     }
 
     /// New rows of block `key`'s run; an item the plugin places in the
@@ -1500,6 +1582,8 @@ fn draw_item(
         ledger: &ledger,
         pages: Some(&block.pages),
     };
+    let is_publish =
+        item.decision && item.decision_kind == crate::app::part_publish_modal::KIND_PUBLISH;
     let event = items::show(ui, &shown, &host, &mut item.state);
     if !large && closed.is_none() {
         ui.horizontal(|ui| {
@@ -1518,6 +1602,16 @@ fn draw_item(
                 });
                 if response.clicked() {
                     actions.push(Did::Larger(id));
+                }
+                if is_publish
+                    && sparksmith_ui::ui_kit::button(
+                        ui,
+                        "Review & Publish…",
+                        sparksmith_ui::ui_kit::Button::Small,
+                    )
+                    .clicked()
+                {
+                    actions.push(Did::Run(RunAction::ReviewPublish { key, id }));
                 }
             });
         });

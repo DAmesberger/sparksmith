@@ -367,8 +367,22 @@ impl App {
                 self.plugin_usage(key);
             }
             FromPlugin::Waiting(ids) => {
-                if let Some(block) = self.assistant.blocks.get_mut(key) {
+                let publish_gate = if let Some(block) = self.assistant.blocks.get_mut(key) {
                     block.set_waiting(&ids);
+                    block.waiting_publish()
+                } else {
+                    None
+                };
+                if let Some((item_id, question, publish_summary)) = publish_gate {
+                    self.part_publish
+                        .maybe_auto_open(super::part_publish_modal::PublishTarget {
+                            block_key: key,
+                            item_id,
+                            question,
+                            publish_summary,
+                        });
+                } else {
+                    self.part_publish.close_if_block(key);
                 }
                 self.assistant.conversation.state = State::Waiting;
             }
@@ -433,6 +447,7 @@ impl App {
         if self.assistant.blocks.larger.is_some_and(|(k, _)| k == key) {
             self.assistant.blocks.larger = None;
         }
+        self.part_publish.close_if_block(key);
         let outcome = match result {
             Ok(outcome) => outcome,
             Err(why) => {
@@ -541,6 +556,9 @@ impl App {
         for action in std::mem::take(&mut self.assistant.blocks.outbox) {
             match action {
                 RunAction::Waited { key, waited } => {
+                    if let sparksmith_assist::engine::Waited::Did { id, .. } = &waited {
+                        self.part_publish.close_if_answered(key, *id);
+                    }
                     if self.plugin_key() == Some(key)
                         && let Some(sender) =
                             self.assistant.run.as_ref().and_then(|j| j.waited.as_ref())
@@ -551,6 +569,7 @@ impl App {
                 }
                 RunAction::Stop { key } => {
                     if self.plugin_key() == Some(key) {
+                        self.part_publish.close_if_block(key);
                         // A call being made ready is dropped: the run is
                         // told it was stopped (its answer's sender is gone).
                         self.preparing = None;
@@ -561,6 +580,22 @@ impl App {
                     }
                 }
                 RunAction::UndoRun { key } => self.undo_plugin_run(key),
+                RunAction::ReviewPublish { key, id } => {
+                    if let Some((question, publish_summary)) = self
+                        .assistant
+                        .blocks
+                        .get(key)
+                        .and_then(|block| block.publish_target(id))
+                    {
+                        self.part_publish
+                            .open_for(super::part_publish_modal::PublishTarget {
+                                block_key: key,
+                                item_id: id,
+                                question,
+                                publish_summary,
+                            });
+                    }
+                }
             }
         }
     }

@@ -19,6 +19,7 @@ mod key_reveal;
 mod list_prefs;
 mod live_mcp;
 mod open_timing;
+pub(crate) mod part_publish_modal;
 mod project_sync;
 mod settings_ai;
 mod settings_window;
@@ -121,10 +122,10 @@ pub struct App {
     /// Every message of this run, with the full engine text.
     messages: Messages,
     messages_open: bool,
-    /// Messages, Keyboard shortcuts, Settings, Connect AI assistants and
-    /// the sources card open last frame, in that order
-    /// (`system_windows`).
-    system_windows: [bool; 6],
+    /// Messages, Keyboard shortcuts, Settings, Connect AI assistants,
+    /// library sources, project sync, and part publish preview open last
+    /// frame, in that order (`system_windows`).
+    system_windows: [bool; 7],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -196,6 +197,7 @@ pub struct App {
     help: help_sheet::HelpSheet,
     settings_window: settings_window::SettingsWindow,
     project_sync: project_sync::ProjectSyncWindow,
+    part_publish: part_publish_modal::PartPublishModal,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -417,7 +419,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 6],
+            system_windows: [false; 7],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -449,6 +451,7 @@ impl App {
             help: Default::default(),
             settings_window: Default::default(),
             project_sync: Default::default(),
+            part_publish: Default::default(),
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -1570,6 +1573,7 @@ impl App {
             palette: _,
             settings_window: _,
             project_sync: _,
+            part_publish,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -1588,6 +1592,7 @@ impl App {
         schematic.document_opened(engine.project());
         issues.document_opened();
         live.document_opened();
+        part_publish.reset();
         // A sheet being expanded for the old document is cancelled.
         *sheet_work = None;
         // A call made ready for the old document is not this one's.
@@ -2013,6 +2018,7 @@ impl App {
         if self.palette.is_open()
             || self.settings_window.is_open()
             || self.project_sync.is_open()
+            || self.part_publish.is_open()
             || self.help.open
             || ctx.any_popup_open()
             || ctx.egui_wants_keyboard_input()
@@ -2246,6 +2252,7 @@ impl eframe::App for App {
         self.messages_window(&ctx);
         self.settings(&ctx);
         self.project_sync_window(&ctx);
+        self.part_publish_window(&ctx);
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

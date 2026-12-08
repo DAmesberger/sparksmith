@@ -516,9 +516,9 @@ pub fn maker_unborne(state: &State, text: &str) -> Option<String> {
     None
 }
 
-/// The model's maker held to its page: borne out, it is the decision's
-/// candidate, citing the page, for the person to confirm; else back to the
-/// model while the attempts last.
+/// The model's maker held to its page: borne out, it is recorded with its
+/// page citation and settled without pausing on a 1-option confirmation;
+/// else back to the model while the attempts last.
 fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
     if let Some(why) = maker_unborne(state, text) {
         return maker_refused(state, why);
@@ -533,7 +533,7 @@ fn maker_cited(state: &mut State, text: &str) -> Vec<Request> {
         evidence: vec![on_page(state, maker.page, "the maker's name", &maker.quote)],
         value: maker.name,
     }];
-    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+    settle_maker(state, decision, "model")
 }
 
 /// The model's maker refused (`why`): asked again with the words while the
@@ -1106,6 +1106,74 @@ fn unpublished(state: &mut State, why: &str) -> Vec<Request> {
     end(state, Phase::Done, Outcome::Partial, summary, result)
 }
 
+/// When a pre-publish metadata decision has exactly one candidate backed by
+/// real datasheet page evidence (`Source::Document`, page > 0) and no
+/// ambiguity, return that candidate and its cited page so the run can
+/// auto-settle it instead of pausing on a 1-option confirmation card.
+fn single_verified(decision: &Decision) -> Option<(&Candidate, u32)> {
+    if decision.candidates.len() != 1 {
+        return None;
+    }
+    let only = &decision.candidates[0];
+    let page = only
+        .evidence
+        .iter()
+        .find(|e| e.source == Source::Document && e.page > 0)
+        .map(|e| e.page)?;
+    Some((only, page))
+}
+
+/// Settle `part/number` automatically when it has one verified datasheet
+/// candidate; otherwise ask the person to choose.
+fn settle_number(state: &mut State, decision: Decision) -> Vec<Request> {
+    if let Some((only, page)) = single_verified(&decision) {
+        let value = only.value.clone();
+        let mut settled = decision;
+        settled.answer = Some(answer(
+            &value,
+            "rule:printed-on-page",
+            crate::pins::cut(format!("Printed on page {page}.")),
+            vec![verified("printed-on-page", true, "")],
+            Confidence::High,
+        ));
+        settled.status = Status::Settled;
+        state.asking = None;
+        state.mpn = value;
+        let mut requests = vec![Request::Record {
+            decisions: vec![settled],
+        }];
+        requests.extend(ask(state, "pub-reread", Phase::Manufacturer));
+        return requests;
+    }
+    put(state, "pub-number", Phase::PartNumber, decision, "")
+}
+
+/// Settle `part/manufacturer` automatically when it has one verified
+/// datasheet candidate (not merely a `Source::Person` fallback); otherwise
+/// ask the person to confirm.
+fn settle_maker(state: &mut State, decision: Decision, by: &str) -> Vec<Request> {
+    if let Some((only, page)) = single_verified(&decision) {
+        let value = only.value.clone();
+        let mut settled = decision;
+        settled.answer = Some(answer(
+            &value,
+            by,
+            crate::pins::cut(format!("Printed on page {page}.")),
+            vec![verified("printed-on-page", true, "")],
+            Confidence::High,
+        ));
+        settled.status = Status::Settled;
+        state.asking = None;
+        state.manufacturer = value;
+        let mut requests = vec![Request::Record {
+            decisions: vec![settled],
+        }];
+        requests.extend(ask(state, "pub-part", Phase::PartDraft));
+        return requests;
+    }
+    put(state, "pub-maker", Phase::Manufacturer, decision, "")
+}
+
 /// Ask the person `decision` under `what`; a decision with nothing to
 /// offer ends the step with `none`.
 fn put(
@@ -1263,7 +1331,7 @@ pub fn replied(
                     // at the first page that does neither.
                     let in_table = page == number_page(state) || continues(&lines, state);
                     if in_table && !decision.candidates.is_empty() {
-                        return put(state, "pub-number", Phase::PartNumber, decision, "");
+                        return settle_number(state, decision);
                     }
                     if in_table && !state.table_rows.is_empty() && page < last_page(state) {
                         let next = page + 1;
@@ -1302,7 +1370,7 @@ pub fn replied(
                     ask(state, "pub-more", Phase::PartNumber)
                 }
                 // The best hit's page, read again: the number as it prints it.
-                _ => put(state, "pub-number", Phase::PartNumber, decision, ""),
+                _ => settle_number(state, decision),
             }
         }
         "pub-reread" => {
@@ -1315,7 +1383,7 @@ pub fn replied(
                 state.maker.note.clear();
                 return ask(state, "pub-maker-read", Phase::Manufacturer);
             }
-            put(state, "pub-maker", Phase::Manufacturer, decision, "")
+            settle_maker(state, decision, "rule:printed-on-page")
         }
         // The pages again, for the model's quote.
         "pub-maker-cite" => {
@@ -1724,5 +1792,46 @@ mod tests {
             printed_runs(&["exr-6dbvr."], &pages, &[]),
             [("exr-6dbvr.".to_string(), 3)]
         );
+    }
+
+    #[test]
+    fn single_verified_only_matches_unambiguous_document_evidence() {
+        let doc = Candidate {
+            value: "Northwind Micro".into(),
+            title: "Northwind Micro, as page 1 prints it".into(),
+            evidence: vec![Evidence {
+                source: Source::Document,
+                reference: "exr6.pdf".into(),
+                page: 1,
+                location: "page text".into(),
+                quote: "Northwind Micro".into(),
+            }],
+        };
+        let person = Candidate {
+            value: "Exemplar".into(),
+            title: "Exemplar, as you typed it".into(),
+            evidence: vec![Evidence {
+                source: Source::Person,
+                reference: "part".into(),
+                page: 0,
+                location: "the part's name".into(),
+                quote: "Exemplar EXR-6DBVR".into(),
+            }],
+        };
+        let make = |candidates| Decision {
+            id: "part/manufacturer".into(),
+            kind: KIND_MAKER.into(),
+            question: "Who makes EXR-6DBVR?".into(),
+            candidates,
+            answer: None,
+            status: Status::Person,
+        };
+        assert_eq!(
+            single_verified(&make(vec![doc.clone()])).map(|(c, p)| (c.value.as_str(), p)),
+            Some(("Northwind Micro", 1))
+        );
+        assert!(single_verified(&make(vec![person.clone()])).is_none());
+        assert!(single_verified(&make(vec![doc, person])).is_none());
+        assert!(single_verified(&make(Vec::new())).is_none());
     }
 }

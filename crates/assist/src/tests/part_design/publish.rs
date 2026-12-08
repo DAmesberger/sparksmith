@@ -83,11 +83,13 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
             .is_some_and(|r| r.contains("no library folder that takes writes")),
         "{card}"
     );
-    // The part number is the one the ordering table prints; the maker
-    // is not printed on the pages read, so it is the person's, unverified.
+    // The part number is the one the ordering table prints (single verified
+    // document candidate -> auto-settled without pausing on a 1-option card);
+    // the maker is not printed on the pages read, so it still asks the person
+    // and stays unverified.
     assert_eq!(
         answered(&ran, "part/number"),
-        Some(("EXR-6DBVR".into(), "person".into(), true))
+        Some(("EXR-6DBVR".into(), "rule:printed-on-page".into(), true))
     );
     assert_eq!(
         answered(&ran, "part/manufacturer"),
@@ -136,9 +138,12 @@ fn the_part_is_published_once_and_a_second_run_on_its_number_ends_at_step_0() ->
         "{makes}"
     );
     let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
+    // `part/number` auto-settled (single verified datasheet candidate);
+    // `part/manufacturer` has only unverified `Source::Person` evidence so it
+    // still asks, followed by the final `part/publish` gate.
     assert_eq!(
         cards,
-        ["part/number", "part/manufacturer", "part/publish"],
+        ["part/manufacturer", "part/publish"],
         "{}",
         ran.record
     );
@@ -245,13 +250,24 @@ fn a_part_number_with_a_space_is_taken_as_printed_not_split_off_the_name() -> Fa
     )?;
     let (outcome, card) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
+    // Both part number and manufacturer have a single verified datasheet
+    // candidate, so both auto-settle without pausing on 1-option cards.
     assert_eq!(
         answered(&ran, "part/number"),
-        Some(("NWX 7731A".into(), "person".into(), true))
+        Some(("NWX 7731A".into(), "rule:printed-on-page".into(), true))
     );
     assert_eq!(
         answered(&ran, "part/manufacturer"),
-        Some(("Northwind Micro".into(), "person".into(), true))
+        Some((
+            "Northwind Micro".into(),
+            "rule:printed-on-page".into(),
+            true
+        ))
+    );
+    assert_eq!(
+        ran.person.shown,
+        ["part/publish"],
+        "only the final publish gate pauses when both names are printed"
     );
     assert_eq!(found(&mut session, "NWX 7731A"), ["NWX 7731A"]);
     let again = run_as(
@@ -336,13 +352,17 @@ fn a_part_number_on_the_ordering_table_s_next_page_is_found_there() -> Fallible 
     assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
     assert_eq!(
         answered(&ran, "part/number"),
-        Some(("NWX7733A".into(), "person".into(), true))
+        Some(("NWX7733A".into(), "rule:printed-on-page".into(), true))
     );
     let number = ran.outcome.ledger.get("part/number").ok_or("no number")?;
     assert_eq!(number.candidates[0].evidence[0].page, 4);
     assert_eq!(
         answered(&ran, "part/manufacturer"),
-        Some(("Northwind Micro".into(), "person".into(), true))
+        Some((
+            "Northwind Micro".into(),
+            "rule:printed-on-page".into(),
+            true
+        ))
     );
     Ok(())
 }
@@ -517,14 +537,10 @@ fn a_published_part_goes_to_the_person_s_folder_and_a_new_project_reuses_it() ->
     let (outcome, card) = result(&ran.outcome)?;
     assert_eq!(outcome, Outcome::Made, "{card}\n{}", ran.record);
     let cards: Vec<&str> = ran.person.shown.iter().map(String::as_str).collect();
+    // `part/number` auto-settled (single verified datasheet candidate).
     assert_eq!(
         cards,
-        [
-            "part/number",
-            "part/manufacturer",
-            "part/publish",
-            "part/folder"
-        ],
+        ["part/manufacturer", "part/publish", "part/folder"],
         "{}",
         ran.record
     );
@@ -801,9 +817,16 @@ fn a_maker_the_model_cites_on_its_page_is_taken() -> Fallible {
     assert_eq!(first.value, "Exemplar Devices", "{decided:?}");
     assert_eq!(first.evidence[0].page, 1);
     assert_eq!(first.evidence[0].quote, "COPYRIGHT 2026 EXEMPLAR DEVICES");
+    // The model's cited maker is borne out by page 1, so it auto-settles
+    // instead of pausing the person on a 1-option "Who makes EXR-6DBVR?" card.
     assert_eq!(
         answered(&ran, "part/manufacturer"),
-        Some(("Exemplar Devices".into(), "person".into(), true))
+        Some(("Exemplar Devices".into(), "model".into(), true))
+    );
+    assert_eq!(
+        ran.person.shown,
+        ["part/publish"],
+        "verified single-candidate maker auto-advances straight to publish"
     );
     assert_eq!(found(&mut session, "EXR-6DBVR"), ["EXR-6DBVR"]);
     Ok(())
