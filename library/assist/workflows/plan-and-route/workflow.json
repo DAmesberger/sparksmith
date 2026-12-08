@@ -1,0 +1,119 @@
+{
+  "format": 1,
+  "id": "plan-and-route",
+  "version": "1.0",
+  "harness_profile": "compact",
+  "title": "Plan and route",
+  "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
+  "intents": [
+    "floorplan and route this board",
+    "plan areas, power and fast lanes before routing",
+    "place and autoroute the board from a staged floorplan"
+  ],
+  "needs": [
+    {"module": "project", "major": 12, "minor": 1},
+    {"module": "rules", "major": 4, "minor": 2},
+    {"module": "plan", "major": 1, "minor": 0},
+    {"module": "layout", "major": 5, "minor": 5},
+    {"module": "checks", "major": 3, "minor": 2},
+    {"module": "assist", "major": 2, "minor": 6},
+    {"module": "view", "major": 2, "minor": 0}
+  ],
+  "reach": {
+    "project": "read",
+    "rules": "edit",
+    "plan": "edit",
+    "layout": "edit",
+    "checks": "read",
+    "assist": "edit",
+    "view": "show"
+  },
+  "inputs": {
+    "constraints": {
+      "type": "text",
+      "title": "Constraints",
+      "help": "Fixed connectors, keepouts, side rules, stackup, thermal or assembly limits",
+      "optional": true,
+      "multiline": true,
+      "max": 4096
+    },
+    "profile": {
+      "type": "text",
+      "title": "Routing profile",
+      "help": "Routing profile name from library/routing/ (default when omitted)",
+      "optional": true,
+      "default": "default",
+      "max": 64
+    }
+  },
+  "outputs": {
+    "characterization": {
+      "help": "Net profiles read, rules confirmed with the person, and any remaining unknowns.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: rails, fast interfaces, domains and confirmed values"},
+        "confirmed_rules": {"type": "list", "optional": true, "help": "Confirmed net or class values recorded with their source"},
+        "open_unknowns": {"type": "list", "optional": true, "help": "Unknowns left unconfirmed and therefore unchecked"}
+      }
+    },
+    "floorplan_plan": {
+      "help": "The per-layer floorplan built for the 8 engineering questions and its plan.notes assessment.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: areas, corridors, fast lanes, power plan and plan notes"},
+        "areas": {"type": "list", "optional": true, "help": "Created or updated area names by layer"},
+        "corridors": {"type": "list", "optional": true, "help": "Created or updated corridor and fast-lane names"},
+        "short_notes": {"type": "list", "optional": true, "help": "Any plan.notes rows reading short or needing revision"}
+      }
+    },
+    "revision_summary": {
+      "help": "Proposals recorded with plan.propose and how each was decided.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: proposals accepted, declined or replaced by hand edits"},
+        "accepted": {"type": "list", "optional": true, "help": "Accepted proposal ids or summaries"},
+        "declined": {"type": "list", "optional": true, "help": "Declined proposal ids or summaries"},
+        "replaced": {"type": "list", "optional": true, "help": "Proposals replaced by another proposal or a hand edit"}
+      }
+    },
+    "placement_summary": {
+      "help": "Rough positions computed and legal placement committed by the constraint placer.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: parts placed and any unmet intents with shortfall"},
+        "placed_count": {"type": "integer", "optional": true, "help": "Number of parts placed or updated on the board"},
+        "unmet_intents": {"type": "list", "optional": true, "help": "Placement intents the solver could not satisfy"}
+      }
+    },
+    "routing_summary": {
+      "help": "Autoroute outcome, repair rounds taken, and any open cuts or corridor detours.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: routed nets, vias, detours and any remaining open cuts"},
+        "routed_nets": {"type": "integer", "optional": true, "help": "Number of nets routed cleanly"},
+        "open_nets": {"type": "list", "optional": true, "help": "Nets still open with their cut or blocker"},
+        "out_of_corridor": {"type": "list", "optional": true, "help": "Nets that left their planned corridor and why"}
+      }
+    }
+  },
+  "steps": [
+    {"id": "ask", "kind": "input", "title": "Inputs", "inputs": ["constraints", "profile"]},
+    {"id": "read_plan", "kind": "tool", "title": "Read floorplan", "call": "plan.get", "params": {"encoding": "compact"}},
+    {"id": "read_rules", "kind": "tool", "title": "Read rules", "call": "rules.effective", "params": {}},
+    {"id": "characterize", "kind": "model", "title": "Characterize", "goal": "Read net profiles and the current floorplan; separate declared, derived and inferred facts; ask one grouped card only for floorplan-changing unknowns and record confirmed values in rules.", "method": "method.md#stage-0-characterize", "output": "characterization"},
+    {"id": "floorplan", "kind": "model", "title": "Floorplan", "goal": "Answer all eight floorplan questions per layer with cited rationales: fixed edges, power tree, domains, fast lanes, returns, inner layers, bottom side and pin arrival order; evaluate plan notes.", "method": "method.md#stage-1-floorplan", "output": "floorplan_plan"},
+    {"id": "revise", "kind": "model", "title": "Revise", "goal": "Turn short notes and bottlenecks into typed proposals with plan.propose and resolve each through plan.decide, respecting hand edits or unattended grants.", "method": "method.md#stage-2-revise", "output": "revision_summary"},
+    {"id": "place", "kind": "model", "title": "Place", "goal": "Compute rough positions with plan.rough_place, preview legal constraint placement with plan.place dry_run, resolve shortfalls and commit placement.", "method": "method.md#stage-3-place", "output": "placement_summary"},
+    {"id": "route", "kind": "model", "title": "Route", "goal": "Run layout.autoroute preferring the floorplan, inspect layout.route_report, and repair only affected corridors and nets until clean or no further gain.", "method": "method.md#stage-4-route", "output": "routing_summary"},
+    {"id": "route_report", "kind": "tool", "title": "Route report", "call": "layout.route_report", "params": {}},
+    {"id": "issues", "kind": "tool", "title": "Check issues", "call": "project.issues", "params": {"scope": {"kind": "all"}}},
+    {"id": "summary", "kind": "result", "title": "Plan and route",
+     "items": [
+       {"title": "Characterization", "from": "/steps/characterize/summary"},
+       {"title": "Floorplan", "from": "/steps/floorplan/summary"},
+       {"title": "Revisions", "from": "/steps/revise/summary"},
+       {"title": "Placement", "from": "/steps/place/summary"},
+       {"title": "Route report", "from": "/steps/route_report"},
+       {"title": "Issues", "from": "/steps/issues"}
+     ],
+     "actions": [
+       {"title": "Show Floorplan", "call": "view.open", "params": {"workspace": "pcb", "view": "floorplan"}},
+       {"title": "Show in 3D", "call": "view.open", "params": {"workspace": "pcb", "view": "3d"}}
+     ]}
+  ]
+}
