@@ -12,6 +12,8 @@
 //! only; nothing here rebuilds geometry or traces a model but a pick.
 use super::draw::Surface;
 use super::state::{Picked, seat, words};
+use crate::pcb_editor::floorplan_paint::{FloorplanPaintCtx, paint_floorplan_layer};
+use crate::pcb_editor::plan_card::FloorplanSelection;
 use crate::pcb_editor::{PcbEditor, Tool};
 use crate::refusal;
 use crate::scene::SceneController;
@@ -379,6 +381,7 @@ impl PcbEditor {
                 },
             ])
         });
+        self.paint_floorplan_3d(&painter, &scene.viewport, project);
         self.paint_datums(ui, &painter, &scene.viewport, engine, self.interface_shown);
         self.paint_dimensions(ui, &painter, &scene.viewport, project, true);
         let at = pointer.filter(|_| !armed && !moving);
@@ -396,8 +399,49 @@ impl PcbEditor {
         self.answered(ui.ctx(), engine);
         if let Some(rect) = scene.viewport.rect() {
             let painter = ui.painter_at(rect);
+            self.paint_floorplan_3d(&painter, &scene.viewport, engine.project());
             self.paint_datums(ui, &painter, &scene.viewport, engine, self.interface_shown);
             self.paint_dimensions(ui, &painter, &scene.viewport, engine.project(), false);
+        }
+    }
+
+    /// Paint enabled per-layer floorplan overlays directly over the 3D peeling
+    /// view at each layer's stackup Z height, with per-layer diagonal hatch
+    /// angles (`peel_hatch = true`). Pure screen projection: zero 3D mesh rebuilds.
+    pub(crate) fn paint_floorplan_3d(
+        &self,
+        painter: &egui::Painter,
+        viewport: &Viewport,
+        project: &Project,
+    ) {
+        if project.floorplan.is_empty() {
+            return;
+        }
+        let proposal_preview = self.active_proposal_preview(project);
+        let hovered = self.floorplan.effective_hovered_id();
+        let selected = self.floorplan.selected.map(FloorplanSelection::id);
+        for layer in project.stackup.layers().into_iter().rev() {
+            if !self.floorplan_overlay_shown(layer) {
+                continue;
+            }
+            let Some((lo, hi)) = project.stackup.copper_span(layer) else {
+                continue;
+            };
+            let z_mm = if layer == sparksmith_core::CopperLayer::Bottom {
+                lo
+            } else {
+                hi
+            };
+            let mut ctx = FloorplanPaintCtx::new(viewport, painter, z_mm);
+            ctx.color_mode = self.floorplan.color_mode;
+            ctx.peel_hatch = true;
+            ctx.show_handles = false;
+            ctx.show_power_tree = true;
+            ctx.show_rough_parts = true;
+            ctx.hovered = hovered;
+            ctx.selected = selected;
+            ctx.proposal_preview = proposal_preview.as_ref();
+            paint_floorplan_layer(project, layer, &ctx);
         }
     }
 }

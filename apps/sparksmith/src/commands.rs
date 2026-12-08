@@ -494,6 +494,8 @@ pub enum AppCommand {
     FitView,
     /// Switch the PCB between its Layout and 3D views.
     TogglePcb3d,
+    /// Switch the PCB floorplan overlay between Layer pastel and Function colours.
+    ToggleFloorplanColorMode,
     /// Turn the PCB 3D view to a standard view.
     View3d(View3d),
     /// Switch the PCB 3D view between the Realistic look (the studio,
@@ -676,7 +678,7 @@ impl Command {
                 A::View3d(_) | A::ToggleFollowNet | A::ToggleRealistic | A::TogglePcb3d => {
                     "panel/model-3d"
                 }
-                A::ToggleParts => "panel/layout",
+                A::ToggleParts | A::ToggleFloorplanColorMode => "panel/layout",
                 A::Cut => "panel/schematic",
                 A::Copy => "entry/schematic.copy",
                 A::Paste => "entry/schematic.paste",
@@ -1816,9 +1818,26 @@ fn defaults() -> Vec<Command> {
         )
         .icon("sketch")
         .keywords("2d view"),
+        tab(
+            "pcb.floorplan",
+            "Floorplan view",
+            C::Pcb,
+            Workspace::Pcb,
+            "floorplan",
+        )
+        .icon("polygon")
+        .keywords("plan areas corridors routing floorplan 2d view"),
         tab("pcb.3d", "3D view", C::Pcb, Workspace::Pcb, "3d")
             .icon("plane")
             .keywords("view model"),
+        Command::new(
+            "pcb.floorplan-color-mode",
+            "Switch floorplan colour mode",
+            C::Pcb,
+            Action::App(A::ToggleFloorplanColorMode),
+        )
+        .icon("display")
+        .keywords("floorplan color colour pastel function layer"),
     ];
     // PCB 3D standard views: the navigation cube's faces, in Solidcraft's
     // order (its Ctrl+1 to 7; plain digits here, as Cmd+1 to 3 change

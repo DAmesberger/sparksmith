@@ -2,7 +2,8 @@
 //! pointer, as a click there would pick it, and where it is on screen. Found
 //! again only when the pointer, the view or the document changed.
 use super::group::{Pick, allows};
-use super::{BoardView, Layers, PcbEditor, Tool, body_polygon, menu::Hit};
+use super::plan_card::floorplan_hover_target;
+use super::{BoardView, Layers, PcbEditor, PcbMode, Tool, body_polygon, menu::Hit};
 use crate::about::{Card, Subject, Target};
 use crate::kit::hover_card::{Content, Over};
 use crate::scene::SceneController;
@@ -169,8 +170,30 @@ impl PcbEditor {
     ) {
         let project = engine.project();
         let dimension = self.dimension_target();
-        let rests = self.card_rests(ui);
+        let rests = self.card_rests(ui) && self.floorplan.drag.is_none();
         let pointer = response.hover_pos().filter(|_| rests && response.hovered());
+        let floorplan_target = pointer
+            .filter(|_| !project.floorplan.is_empty())
+            .and_then(|p| {
+                let hit = self.hit_floorplan_2d(project, *view, p)?;
+                let (id, over, content) = floorplan_hover_target(project, view, hit, p)?;
+                Some(Target {
+                    subject: Subject::Dimension(id),
+                    over,
+                    content: Some(content),
+                })
+            });
+        if self.mode == PcbMode::Floorplan {
+            self.hover_card.card.show(
+                ui,
+                project,
+                engine.revision(),
+                dimension.filter(|_| rests).or(floorplan_target),
+                pointer,
+                room,
+            );
+            return;
+        }
         let found = match pointer {
             _ if !rests || dimension.is_some() => None,
             Some(p) => {
@@ -205,7 +228,7 @@ impl PcbEditor {
             ui,
             project,
             engine.revision(),
-            dimension.filter(|_| rests).or(target),
+            dimension.filter(|_| rests).or(target).or(floorplan_target),
             pointer,
             room,
         );

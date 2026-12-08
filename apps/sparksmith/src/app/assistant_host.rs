@@ -364,6 +364,8 @@ impl App {
         for action in actions {
             self.assistant_action(&ctx, action);
         }
+        self.pcb
+            .set_preview_proposal(self.assistant.proposal_hovered);
     }
 
     /// The open project's folder, when it is saved.
@@ -476,6 +478,30 @@ impl App {
                 if !self.settings_window.is_open() {
                     self.settings_window.toggle();
                 }
+            }
+            Action::ProposalAccept(proposal) => {
+                self.pcb.set_preview_proposal(None);
+                let op =
+                    sparksmith_core::Operation::Plan(sparksmith_core::plan::PlanCommand::Decide {
+                        proposal,
+                        outcome: sparksmith_core::model::floorplan::DecisionOutcome::Accepted,
+                        replaced_by: None,
+                        by: "person".into(),
+                        note: String::new(),
+                    });
+                self.apply(ctx, crate::refusal::Origin::Command, Some(op));
+            }
+            Action::ProposalAlternative(proposal) => {
+                self.window()
+                    .show_pcb_mode(crate::pcb_editor::PcbMode::Floorplan);
+                self.pcb.frame_proposal(self.engine.project(), proposal);
+                ctx.memory_mut(|m| m.request_focus(assistant::Assistant::composer_id()));
+            }
+            Action::ProposalShow(proposal) => {
+                self.window()
+                    .show_pcb_mode(crate::pcb_editor::PcbMode::Floorplan);
+                self.pcb.set_preview_proposal(Some(proposal));
+                self.pcb.frame_proposal(self.engine.project(), proposal);
             }
         }
     }
@@ -870,6 +896,30 @@ impl App {
             self.assistant.new_held = Some(request);
             return;
         }
+        // Surface newly recorded floorplan proposals inline in the chat transcript.
+        if self.engine.revision() != from.0 {
+            let before_ids: std::collections::BTreeSet<sparksmith_core::Id> = from
+                .1
+                .project
+                .floorplan
+                .proposals
+                .iter()
+                .map(|p| p.id)
+                .collect();
+            let new_ids: Vec<sparksmith_core::Id> = self
+                .engine
+                .project()
+                .floorplan
+                .proposals
+                .iter()
+                .filter(|p| !before_ids.contains(&p.id))
+                .map(|p| p.id)
+                .collect();
+            for id in new_ids {
+                self.assistant.conversation.push(Item::Proposal(id));
+                self.assistant.follow = true;
+            }
+        }
         // Auto-follow the workspace the assistant is actively editing when
         // moving the person's view is allowed without asking (default), so
         // they watch schematic/PCB changes live instead of staring at an empty
@@ -1068,13 +1118,16 @@ impl App {
         let _ = request.reply.send(called);
     }
 
-    /// Switch the visible workspace when an assistant edit modified Schematic
-    /// or PCB layout objects, so the person sees the work live.
+    /// Switch the visible workspace when an assistant edit modified Schematic,
+    /// PCB layout, or PCB floorplan objects, so the person sees the work live.
     fn follow_assistant_edit(&mut self, before: &sparksmith_core::Project) {
         let after = self.engine.project();
         match workspace_target_for_edit(before, after) {
             Some(super::Workspace::Pcb) => {
-                if self.workspace != super::Workspace::Pcb {
+                if pcb_mode_for_edit(before, after) == Some(crate::pcb_editor::PcbMode::Floorplan) {
+                    self.workspace = super::Workspace::Pcb;
+                    self.pcb.set_mode(crate::pcb_editor::PcbMode::Floorplan);
+                } else if self.workspace != super::Workspace::Pcb {
                     self.workspace = super::Workspace::Pcb;
                     self.pcb.set_3d(false);
                 }
@@ -1453,15 +1506,10 @@ fn is_blank_plan_confirmation(
     })
 }
 
-/// Which workspace an assistant edit targeted: PCB layout (including per-part
-/// silkscreen `text_placements` and package `marking` overrides) takes
-/// precedence over schematic edits.
-fn workspace_target_for_edit(
-    before: &sparksmith_core::Project,
-    after: &sparksmith_core::Project,
-) -> Option<super::Workspace> {
+/// Whether non-floorplan PCB layout fields changed between `before` and `after`.
+fn pcb_layout_changed(before: &sparksmith_core::Project, after: &sparksmith_core::Project) -> bool {
     let instance_pcb_changed = instances_differ_in_pcb_fields(&before.instances, &after.instances);
-    let pcb_changed = after.placements != before.placements
+    after.placements != before.placements
         || after.tracks != before.tracks
         || after.vias != before.vias
         || after.fills != before.fills
@@ -1470,8 +1518,32 @@ fn workspace_target_for_edit(
         || after.board_size != before.board_size
         || after.board_shape != before.board_shape
         || after.part_dimensions != before.part_dimensions
-        || instance_pcb_changed;
-    if pcb_changed {
+        || instance_pcb_changed
+}
+
+/// Which PCB mode an assistant edit targeted: `Floorplan` when only
+/// `project.floorplan` changed (without changing tracks/vias/placements).
+fn pcb_mode_for_edit(
+    before: &sparksmith_core::Project,
+    after: &sparksmith_core::Project,
+) -> Option<crate::pcb_editor::PcbMode> {
+    if pcb_layout_changed(before, after) {
+        Some(crate::pcb_editor::PcbMode::Layout)
+    } else if after.floorplan != before.floorplan {
+        Some(crate::pcb_editor::PcbMode::Floorplan)
+    } else {
+        None
+    }
+}
+
+/// Which workspace an assistant edit targeted: PCB layout and floorplan
+/// (including per-part silkscreen `text_placements` and package `marking`
+/// overrides) take precedence over schematic edits.
+fn workspace_target_for_edit(
+    before: &sparksmith_core::Project,
+    after: &sparksmith_core::Project,
+) -> Option<super::Workspace> {
+    if pcb_layout_changed(before, after) || after.floorplan != before.floorplan {
         return Some(super::Workspace::Pcb);
     }
     let schematic_changed = after.sheets != before.sheets
@@ -1676,6 +1748,50 @@ mod tests {
         assert_eq!(
             workspace_target_for_edit(&before, &after_prop),
             Some(super::super::Workspace::Schematic)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_auto_follow_switches_to_floorplan_for_floorplan_only_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let mut engine = sparksmith_core::Engine::demo()?;
+        let before = engine.project().clone();
+        let pt = |x: f64,
+                  y: f64|
+         -> Result<sparksmith_core::units::PointMm, Box<dyn std::error::Error>> {
+            Ok(sparksmith_core::units::PointMm(
+                sparksmith_core::units::PointNm::from_mm_f64_rounded([x, y])?,
+            ))
+        };
+        engine.apply(
+            engine.revision(),
+            sparksmith_core::Operation::Plan(sparksmith_core::plan::PlanCommand::AreaAdd {
+                layer: sparksmith_core::CopperLayer::Top,
+                name: "Power".into(),
+                points: vec![
+                    pt(2.0, 2.0)?,
+                    pt(18.0, 2.0)?,
+                    pt(18.0, 18.0)?,
+                    pt(2.0, 18.0)?,
+                ],
+                uses: vec![sparksmith_core::model::floorplan::AreaUse::Parts],
+                function: Some("power".into()),
+                members: Default::default(),
+                pour_net: None,
+                purpose: "Input power stage".into(),
+                rationale: None,
+            }),
+        )?;
+        let after = engine.project().clone();
+        assert_eq!(
+            workspace_target_for_edit(&before, &after),
+            Some(super::super::Workspace::Pcb)
+        );
+        assert_eq!(
+            pcb_mode_for_edit(&before, &after),
+            Some(crate::pcb_editor::PcbMode::Floorplan)
         );
         Ok(())
     }

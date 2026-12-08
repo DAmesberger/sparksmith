@@ -185,6 +185,8 @@ pub enum Item {
     /// A plugin run's block, by its key in the chat's run blocks
     /// (`crate::run_blocks`).
     Run(u64),
+    /// A floorplan proposal card (`project.floorplan.proposals` by id).
+    Proposal(sparksmith_core::Id),
     /// The divider where the chat condensed what the model is sent
     /// (`docs/assistant-panel.md` §6.5): its line, and the kept record it
     /// unfolds to. The transcript above is unchanged.
@@ -727,6 +729,7 @@ pub fn context_line(context: &Value) -> String {
             parts.push("PCB".to_owned());
             match context["view"].as_str() {
                 Some("3d") => parts.push("3D".to_owned()),
+                Some("floorplan") => parts.push("Floorplan".to_owned()),
                 Some(_) => parts.push("Layout".to_owned()),
                 None => {}
             }

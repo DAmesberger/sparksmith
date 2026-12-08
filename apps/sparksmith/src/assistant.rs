@@ -98,6 +98,12 @@ pub enum Action {
         card: String,
         choice: questions::Choice,
     },
+    /// Accept an open floorplan proposal (commits atomically in one undo step).
+    ProposalAccept(sparksmith_core::Id),
+    /// Ask for or edit an alternative to an open floorplan proposal.
+    ProposalAlternative(sparksmith_core::Id),
+    /// Open Floorplan view and frame the elements of a proposal.
+    ProposalShow(sparksmith_core::Id),
 }
 
 /// The turn a message opened: its handle, its undo label, the revision
@@ -277,6 +283,10 @@ pub struct Assistant {
     library: Option<Result<ChatLibrary, String>>,
     /// Transcript items shown expanded (tool rows, reasoning).
     expanded: HashSet<usize>,
+    /// Floorplan proposal cards whose "Why?" rationale drawer is expanded locally.
+    pub proposal_why_expanded: HashSet<sparksmith_core::Id>,
+    /// Open floorplan proposal currently hovered in the transcript (drives canvas preview).
+    pub proposal_hovered: Option<sparksmith_core::Id>,
     /// Entries the person allowed for this session on an Ask card: they
     /// run without asking until the app quits, in any project.
     pub allowed_session: HashSet<String>,
@@ -325,6 +335,8 @@ impl Default for Assistant {
             model_limits: None,
             library: None,
             expanded: HashSet::new(),
+            proposal_why_expanded: HashSet::new(),
+            proposal_hovered: None,
             allowed_session: HashSet::new(),
             permissions: None,
             capabilities: None,
@@ -437,6 +449,7 @@ impl Assistant {
     ) -> Vec<Action> {
         let t = Tokens::get();
         let mut actions = Vec::new();
+        self.proposal_hovered = None;
         self.header(ui, &mut actions);
         kit::rule(ui);
         self.refresh_mentions(ui.ctx(), now, cards.attached());
@@ -459,7 +472,10 @@ impl Assistant {
             .stick_to_bottom(self.follow)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.conversation.items.is_empty() {
+                let has_open_proposals = engine.project().floorplan.proposals.iter().any(|p| {
+                    p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
+                });
+                if self.conversation.items.is_empty() && !has_open_proposals {
                     kit::note(
                         ui,
                         "Ask about the open design or ask for a change. Each message is one undo step.",
@@ -654,13 +670,41 @@ impl Assistant {
     ) {
         let t = Tokens::get();
         let mut toggled = None;
+        let mut rendered_proposals = HashSet::new();
         let asking = self.asking.as_ref().map(|a| a.card.clone());
+        let last_open_proposal = (!self.conversation.state.busy())
+            .then(|| {
+                engine
+                    .project()
+                    .floorplan
+                    .proposals
+                    .iter()
+                    .rev()
+                    .find(|p| p.status == sparksmith_core::model::floorplan::ProposalStatus::Open)
+                    .map(|p| p.id)
+            })
+            .flatten();
         let last = (!self.conversation.state.busy())
             .then(|| self.conversation.last_summary())
             .flatten();
-        for (index, item) in self.conversation.items.iter_mut().enumerate() {
+        let items_len = self.conversation.items.len();
+        for index in 0..items_len {
             ui.add_space(t.space_6);
             let open = self.expanded.contains(&index);
+            if let Item::Proposal(proposal_id) = self.conversation.items[index] {
+                rendered_proposals.insert(proposal_id);
+                ui.push_id(("assistant-item", index), |ui| {
+                    self.render_proposal_card(
+                        ui,
+                        engine,
+                        proposal_id,
+                        last_open_proposal == Some(proposal_id),
+                        actions,
+                    );
+                });
+                continue;
+            }
+            let item = &mut self.conversation.items[index];
             ui.push_id(("assistant-item", index), |ui| match item {
                 Item::You {
                     text,
@@ -718,6 +762,7 @@ impl Assistant {
                     }
                 }
                 Item::Run(key) => self.blocks.show_key(ui, *key, engine),
+                Item::Proposal(_) => {}
                 Item::Condensed { line, record } => {
                     kit::rule(ui);
                     if disclosure(ui, open, line, "", None).clicked() {
@@ -729,10 +774,107 @@ impl Assistant {
                 }
             });
         }
+        // Surface any open proposals not yet placed inline in the transcript.
+        let extra_open: Vec<sparksmith_core::Id> = engine
+            .project()
+            .floorplan
+            .proposals
+            .iter()
+            .filter(|p| {
+                p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
+                    && !rendered_proposals.contains(&p.id)
+            })
+            .map(|p| p.id)
+            .collect();
+        for proposal_id in extra_open {
+            ui.add_space(t.space_6);
+            ui.push_id(("assistant-open-proposal", proposal_id), |ui| {
+                self.render_proposal_card(
+                    ui,
+                    engine,
+                    proposal_id,
+                    last_open_proposal == Some(proposal_id),
+                    actions,
+                );
+            });
+        }
         if let Some(index) = toggled
             && !self.expanded.remove(&index)
         {
             self.expanded.insert(index);
+        }
+    }
+
+    fn render_proposal_card(
+        &mut self,
+        ui: &mut Ui,
+        engine: &sparksmith_core::Engine,
+        proposal_id: sparksmith_core::Id,
+        active: bool,
+        actions: &mut Vec<Action>,
+    ) {
+        let project = engine.project();
+        let Some(proposal) = project
+            .floorplan
+            .proposals
+            .iter()
+            .find(|p| p.id == proposal_id)
+        else {
+            return;
+        };
+        let metrics: Vec<chat_cards::ProposalMetricRow<'_>> = proposal
+            .metrics
+            .iter()
+            .map(|m| chat_cards::ProposalMetricRow {
+                label: &m.label,
+                before: &m.before,
+                after: &m.after,
+                improved: m.improved,
+            })
+            .collect();
+        let owned_facts: Vec<(&'static str, String)> = proposal
+            .rationale
+            .as_ref()
+            .map(|r| {
+                r.facts
+                    .iter()
+                    .map(|f| crate::pcb_editor::format_fact_ref(project, f))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let facts: Vec<(&str, &str)> = owned_facts.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let status_note = crate::pcb_editor::proposal_status_note(project, proposal);
+        let title = proposal.summary.as_str();
+        let view = chat_cards::ProposalCardView {
+            title,
+            summary: "",
+            kind_badge: crate::pcb_editor::proposal_kind_badge(proposal.kind),
+            metrics: &metrics,
+            rationale: proposal.rationale.as_ref().map(|r| r.summary.as_str()),
+            facts: &facts,
+            why_expanded: self.proposal_why_expanded.contains(&proposal_id),
+            status_note: status_note.as_deref(),
+        };
+        let (choice, hovered) = chat_cards::proposal_card(ui, &view, active);
+        if hovered && proposal.status == sparksmith_core::model::floorplan::ProposalStatus::Open {
+            self.proposal_hovered = Some(proposal_id);
+        }
+        match choice {
+            Some(chat_cards::ProposalCardAction::Accept) => {
+                actions.push(Action::ProposalAccept(proposal_id));
+            }
+            Some(chat_cards::ProposalCardAction::Alternative) => {
+                actions.push(Action::ProposalAlternative(proposal_id));
+            }
+            Some(chat_cards::ProposalCardAction::ToggleWhy) => {
+                if !self.proposal_why_expanded.remove(&proposal_id) {
+                    self.proposal_why_expanded.insert(proposal_id);
+                }
+            }
+            Some(chat_cards::ProposalCardAction::Show) => {
+                actions.push(Action::ProposalShow(proposal_id));
+            }
+            None => {}
         }
     }
 

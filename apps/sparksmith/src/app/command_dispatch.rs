@@ -392,6 +392,10 @@ impl App {
                 let three_d = !self.pcb.is_3d();
                 self.window().show_pcb(three_d);
             }
+            AppCommand::ToggleFloorplanColorMode => {
+                self.enter(Workspace::Pcb);
+                self.pcb.toggle_floorplan_color_mode();
+            }
             AppCommand::View3d(view) => self.view_3d(view),
             AppCommand::ToggleRealistic => self.toggle_realistic(),
             AppCommand::ToggleFollowNet => self.toggle_follow_net(),

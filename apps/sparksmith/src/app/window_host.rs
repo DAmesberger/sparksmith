@@ -13,7 +13,7 @@ use super::App;
 use crate::issues;
 use crate::kit::toast::Toasts;
 use crate::part_editor::PartEditor;
-use crate::pcb_editor::PcbEditor;
+use crate::pcb_editor::{PcbEditor, PcbMode};
 use crate::schematic_editor::SchematicEditor;
 use crate::shell::Workspace;
 use sparksmith_automation::WindowHost;
@@ -116,12 +116,21 @@ impl Window<'_> {
         }
     }
 
+    /// Show the PCB in its Layout, Floorplan, or 3D view.
+    pub fn show_pcb_mode(&mut self, mode: PcbMode) {
+        self.show_workspace(Workspace::Pcb);
+        if self.pcb.mode() != mode {
+            self.pcb.set_mode(mode);
+        }
+    }
+
     /// Show the PCB in its 3D view or its Layout view.
     pub fn show_pcb(&mut self, three_d: bool) {
-        self.show_workspace(Workspace::Pcb);
-        if self.pcb.is_3d() != three_d {
-            self.pcb.set_3d(three_d);
-        }
+        self.show_pcb_mode(if three_d {
+            PcbMode::ThreeD
+        } else {
+            PcbMode::Layout
+        });
     }
 
     /// Show the schematic at `sheet`.
@@ -175,12 +184,10 @@ impl WindowHost for Window<'_> {
 
     fn context(&self, engine: &Engine) -> Context {
         let workspace = *self.workspace;
-        let view = (workspace == Workspace::Pcb).then(|| {
-            if self.pcb.is_3d() {
-                PcbView::ThreeD
-            } else {
-                PcbView::Layout
-            }
+        let view = (workspace == Workspace::Pcb).then(|| match self.pcb.mode() {
+            PcbMode::Layout => PcbView::Layout,
+            PcbMode::Floorplan => PcbView::Floorplan,
+            PcbMode::ThreeD => PcbView::ThreeD,
         });
         let sheet = (workspace == Workspace::Schematic).then(|| self.schematic.active_sheet());
         Context::new(
@@ -214,10 +221,12 @@ impl WindowHost for Window<'_> {
     fn open(&mut self, engine: &Engine, params: &OpenParams) -> Result<Context, Box<Error>> {
         match params.workspace {
             view::Workspace::Pcb => {
-                let three_d = params
-                    .view
-                    .map_or(self.pcb.is_3d(), |view| view == PcbView::ThreeD);
-                self.show_pcb(three_d);
+                let mode = params.view.map_or(self.pcb.mode(), |view| match view {
+                    PcbView::Layout => PcbMode::Layout,
+                    PcbView::Floorplan => PcbMode::Floorplan,
+                    PcbView::ThreeD => PcbMode::ThreeD,
+                });
+                self.show_pcb_mode(mode);
             }
             view::Workspace::Schematic => match params.sheet {
                 Some(sheet) => self.show_sheet(engine, sheet),

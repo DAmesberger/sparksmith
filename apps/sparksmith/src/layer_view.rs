@@ -23,7 +23,7 @@ use sparksmith_solidcraft::scene::Geometry;
 use sparksmith_solidcraft::stack::{Slot, Stack};
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, Container, Surface};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Width of the layer popover's content.
 const POPOVER_WIDTH: f32 = 280.0;
@@ -281,18 +281,23 @@ impl LayerView {
 /// followed. The popover opens at the left of the 3D view `canvas`, above
 /// its hint line, so the board stays in sight while layers are toggled; it
 /// is never taller than the view and scrolls when it would be.
+#[allow(clippy::too_many_arguments)]
 pub fn button(
     ui: &mut Ui,
     view: &mut LayerView,
     stack: &Stack,
     interface: &mut bool,
+    plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
     follow: &mut bool,
     follow_label: &str,
     canvas: egui::Rect,
 ) -> bool {
     let t = Tokens::get();
     let response = shell::icon_button(ui, "eye", "Layers", true);
-    if view.hides_any() || *follow {
+    let any_plan = plan_overlays
+        .as_ref()
+        .is_some_and(|m| m.values().any(|&shown| shown));
+    if view.hides_any() || *follow || any_plan {
         ui.painter().rect_stroke(
             response.rect,
             t.radius_sm,
@@ -316,7 +321,7 @@ pub fn button(
                 .show(ui, |ui| {
                     crate::kit::form(ui, |ui| {
                         ui.set_width(POPOVER_WIDTH);
-                        changed = popover(ui, view, stack, interface);
+                        changed = popover_with_plan(ui, view, stack, interface, plan_overlays);
                         follow_row(ui, follow, follow_label);
                     });
                 });
@@ -384,7 +389,20 @@ pub fn copper_rows(ui: &mut Ui, len: usize, mut row: impl FnMut(&mut Ui, usize))
 /// The popover's content: a caption, one check per layer, the Board
 /// interface entry and Show all. Returns whether `view` changed; the
 /// interface entry changes `interface` only.
+#[cfg_attr(not(test), allow(dead_code))]
 fn popover(ui: &mut Ui, view: &mut LayerView, stack: &Stack, interface: &mut bool) -> bool {
+    popover_with_plan(ui, view, stack, interface, None)
+}
+
+/// The popover's content with optional independent per-copper-layer `"Plan"`
+/// overlay toggles (display-only; never mutates `view` or rebuilds 3D meshes).
+fn popover_with_plan(
+    ui: &mut Ui,
+    view: &mut LayerView,
+    stack: &Stack,
+    interface: &mut bool,
+    mut plan_overlays: Option<&mut BTreeMap<CopperLayer, bool>>,
+) -> bool {
     let t = Tokens::get();
     let (rect, _) = ui.allocate_exact_size(vec2(POPOVER_WIDTH, CAPTION_HEIGHT), Sense::hover());
     ui.painter().text(
@@ -396,6 +414,24 @@ fn popover(ui: &mut Ui, view: &mut LayerView, stack: &Stack, interface: &mut boo
     );
     let mut changed = false;
     let mut toggle = |ui: &mut Ui, layer: ViewLayer| {
+        if let ViewLayer::Copper(copper) = layer
+            && let Some(overlays) = plan_overlays.as_deref_mut()
+        {
+            ui.push_id(("layer-copper-row", copper), |ui| {
+                ui.horizontal(|ui| {
+                    let mut shown = view.visible(layer);
+                    if crate::kit::check(ui, &layer.label_on(stack), &mut shown) {
+                        view.set(layer, shown);
+                        changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let plan_shown = overlays.entry(copper).or_insert(false);
+                        crate::kit::check(ui, "Plan", plan_shown);
+                    });
+                });
+            });
+            return;
+        }
         let mut shown = view.visible(layer);
         if crate::kit::check(ui, &layer.label_on(stack), &mut shown) {
             view.set(layer, shown);
@@ -831,6 +867,7 @@ mod tests {
                     &mut view,
                     &stack,
                     &mut false,
+                    None,
                     &mut follow,
                     "Follow",
                     canvas,

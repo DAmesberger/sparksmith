@@ -591,6 +591,26 @@ impl App {
             // are commands.
             self.apply(ctx, crate::refusal::Origin::Command, slot.output);
         }
+        if let Some((done_msg, ops)) = self.pcb.take_floorplan_batch()
+            && !ops.is_empty()
+        {
+            let evaluators = sparksmith_core::Evaluators {
+                footprint: Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
+                board: crate::pcb_editor::board_shape::host_evaluator(),
+            };
+            let rev = self.engine.revision();
+            match self.engine.apply_all_hosted(rev, ops, evaluators) {
+                Ok(_) => self.say_with(
+                    crate::kit::severity::Level::Ok,
+                    done_msg,
+                    vec![crate::kit::toast::ToastAction::Undo],
+                ),
+                Err(error) => self.say(
+                    crate::kit::severity::Level::Warning,
+                    crate::refusal::shown_error(&error),
+                ),
+            }
+        }
         self.open_new_part();
         if let Some(id) = self.pcb.take_show_in_schematic() {
             self.workspace = Workspace::Schematic;
@@ -963,11 +983,14 @@ impl App {
                 self.with_shortcut("Follow net (see-through)", AppCommand::ToggleFollowNet);
             let mut follow = self.scene.viewport.follow_net();
             let mut interface = self.pcb.shows_interface();
+            let stack_layers = project.stackup.layers();
+            let mut plan_overlays = self.pcb.floorplan_overlays_for(&stack_layers);
             if crate::layer_view::button(
                 &mut child,
                 &mut view,
                 &stack,
                 &mut interface,
+                Some(&mut plan_overlays),
                 &mut follow,
                 &follow_label,
                 canvas,
@@ -976,6 +999,7 @@ impl App {
                 self.pcb.set_layer_view(view);
             }
             self.pcb.set_shows_interface(interface);
+            self.pcb.apply_floorplan_overlays(&plan_overlays);
             if follow != self.scene.viewport.follow_net() {
                 self.toggle_follow_net();
             }

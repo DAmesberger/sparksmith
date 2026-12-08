@@ -124,6 +124,7 @@ pub const VIEW: &[Entry] = &[
     C("workspace.schematic", "Schematic"),
     C("workspace.pcb", "PCB"),
     Sep,
+    C("pcb.floorplan", "Floorplan View"),
     C("pcb.toggle-3d", "Switch Layout and 3D"),
     C("view.fit", "Fit View"),
     Sep,

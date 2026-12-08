@@ -298,14 +298,24 @@ impl PcbEditor {
             ui.set_width(Tokens::get().form_label_width * 3.2);
             kit::section(ui, "pcb-view-layers", "Layers", true, None, |ui| {
                 // Every copper layer of the stackup, top to bottom (a
-                // scrolled list past ten), then the vias through them.
+                // scrolled list past ten), with an independent Plan overlay
+                // switch beside each layer, then the vias through them.
                 let stack = self.stack.clone();
+                let default_plan = self.mode == super::PcbMode::Floorplan;
                 let layers = &mut self.layers;
+                let plan_overlays = &mut self.floorplan.overlays;
                 crate::layer_view::copper_rows(ui, stack.len(), |ui, index| {
-                    if let Some(layer) = stack.get(index).copied()
-                        && let Some(shown) = layers.copper_layer_mut(layer)
-                    {
-                        kit::check_row(ui, &format!("{} copper", layer.name()), shown);
+                    if let Some(layer) = stack.get(index).copied() {
+                        kit::row(ui, &format!("{} copper", layer.name()), |ui| {
+                            if let Some(shown) = layers.copper_layer_mut(layer) {
+                                kit::check(ui, "Copper", shown);
+                            }
+                            let mut plan_shown =
+                                plan_overlays.get(&layer).copied().unwrap_or(default_plan);
+                            if kit::check(ui, "Plan", &mut plan_shown) {
+                                plan_overlays.insert(layer, plan_shown);
+                            }
+                        });
                     }
                 });
                 let l = &mut self.layers;

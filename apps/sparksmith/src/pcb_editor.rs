@@ -50,6 +50,12 @@ mod fill_tests;
 mod fill_tool;
 mod floorplan_colors;
 mod floorplan_paint;
+mod plan_card;
+#[cfg(test)]
+mod plan_ui_tests;
+pub use plan_card::{
+    FloorplanSelection, format_fact_ref, proposal_kind_badge, proposal_status_note,
+};
 mod group;
 mod keepout_tool;
 mod pad_fill_card;
@@ -129,6 +135,15 @@ const REVEAL_MARGIN: f32 = 24.0;
 const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 0.2..=12.0;
 /// What [`PcbEditor::needs_profile`] says Edit shape could not do.
 const EDIT_SHAPE: &str = "Can't edit the shape";
+
+/// Which view of the PCB workspace is active (`Layout | Floorplan | 3D`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PcbMode {
+    #[default]
+    Layout,
+    Floorplan,
+    ThreeD,
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Tool {
@@ -399,7 +414,10 @@ pub struct PcbEditor {
     pub(crate) first: Option<Operation>,
     /// Two-finger scrolling across frames.
     trackpad: crate::navigation::Trackpad,
+    mode: PcbMode,
+    /// Synced mirror of `self.mode == PcbMode::ThreeD` for sibling modules.
     view_3d: bool,
+    floorplan: plan_card::FloorplanUi,
     tool: Tool,
     instance: Option<Id>,
     /// Further parts a Locate selected with `instance` (both parts of a
@@ -667,7 +685,9 @@ impl Default for PcbEditor {
         Self {
             first: None,
             trackpad: Default::default(),
+            mode: PcbMode::Layout,
             view_3d: false,
+            floorplan: Default::default(),
             tool: Tool::Select,
             instance: None,
             also: Vec::new(),
@@ -804,7 +824,9 @@ impl PcbEditor {
         let old = std::mem::take(self);
         *self = Self {
             trackpad: old.trackpad,
-            view_3d: old.view_3d,
+            mode: old.mode,
+            view_3d: old.mode == PcbMode::ThreeD,
+            floorplan: old.floorplan.kept(),
             show_airwires: old.show_airwires,
             layers: old.layers,
             view_layers: old.view_layers,
@@ -885,20 +907,40 @@ impl PcbEditor {
             .collect()
     }
 
+    pub fn mode(&self) -> PcbMode {
+        self.mode
+    }
+    /// Switch between Layout, Floorplan and 3D views. Selection and undo
+    /// history are shared; leaving Layout ends Layout-only 2D tools.
+    pub fn set_mode(&mut self, mode: PcbMode) {
+        self.mode = mode;
+        self.view_3d = mode == PcbMode::ThreeD;
+        self.reset_route();
+        if mode != PcbMode::Layout && self.tool != Tool::Dimension {
+            self.end_route();
+        }
+        if mode == PcbMode::Floorplan {
+            self.shape.active = false;
+        }
+        self.dims.view_switched();
+        self.cancel_drag();
+        self.cancel_floorplan_drag();
+    }
+    pub fn is_floorplan(&self) -> bool {
+        self.mode == PcbMode::Floorplan
+    }
     pub fn is_3d(&self) -> bool {
-        self.view_3d
+        self.mode == PcbMode::ThreeD
     }
     /// Switch between Layout and 3D. 3D has no 2D tools: an armed Route
     /// ends, so no 2D tool card shows there; selection is kept. The
     /// Dimension tool is both views': it stays on with its picks.
     pub fn set_3d(&mut self, enabled: bool) {
-        self.view_3d = enabled;
-        self.reset_route();
-        if enabled && self.tool != Tool::Dimension {
-            self.end_route();
-        }
-        self.dims.view_switched();
-        self.cancel_drag();
+        self.set_mode(if enabled {
+            PcbMode::ThreeD
+        } else {
+            PcbMode::Layout
+        });
     }
     pub fn selected_instance(&self) -> Option<Id> {
         self.instance
@@ -1335,22 +1377,28 @@ impl PcbEditor {
             .unwrap_or(&self.airwires)
     }
 
-    /// Tabs are the 2D layout and 3D views of one board, with shared
+    /// Tabs are Layout, Floorplan and 3D views of one board, with shared
     /// selection and undo; groups are commands.
     pub fn ribbon(&mut self, engine: &Engine) -> crate::shell::Ribbon {
         use crate::shell::{Group, Ribbon, Tab, Tool as Button};
         self.sync(engine);
         let reviewing = self.update.is_open();
+        let not_layout = self.mode != PcbMode::Layout;
         let tabs = vec![
             Tab {
                 id: "layout",
                 label: "Layout",
-                active: !self.view_3d,
+                active: self.mode == PcbMode::Layout,
+            },
+            Tab {
+                id: "floorplan",
+                label: "Floorplan",
+                active: self.mode == PcbMode::Floorplan,
             },
             Tab {
                 id: "3d",
                 label: "3D",
-                active: self.view_3d,
+                active: self.mode == PcbMode::ThreeD,
             },
         ];
         if reviewing {
@@ -1360,7 +1408,7 @@ impl PcbEditor {
                 notice: Some("Review the update in Properties"),
             };
         }
-        if self.shape.active && !self.view_3d {
+        if self.shape.active && self.mode == PcbMode::Layout {
             return Ribbon {
                 tabs,
                 groups: self.shape_groups(),
@@ -1386,32 +1434,32 @@ impl PcbEditor {
                             .selected(self.tool == Tool::Select)
                             .tip("Select and move placements"),
                         Button::new("route", "trace", "Route")
-                            .enabled(!self.view_3d)
+                            .enabled(!not_layout)
                             .selected(self.tool == Tool::Route)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Route copper from a pad; switch to Layout to route"
                             } else {
                                 "Route copper from a pad"
                             }),
                         Button::new("autoroute", "trace", "Autoroute")
-                            .enabled(!self.view_3d && !engine.project().placements.is_empty())
-                            .tip(if self.view_3d {
+                            .enabled(!self.is_3d() && !engine.project().placements.is_empty())
+                            .tip(if self.is_3d() {
                                 "Autoroute all open connections on the board; switch to Layout to autoroute"
                             } else {
                                 "Autoroute all open connections on the board; one undo step"
                             }),
                         Button::new("via", "circle", "Via")
-                            .enabled(!self.view_3d)
+                            .enabled(!not_layout)
                             .selected(self.tool == Tool::Via)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Place a through via on a net; switch to Layout to place"
                             } else {
                                 "Place a through via on a net"
                             }),
                         Button::new("tune", "dimension", "Tune")
-                            .enabled(!self.view_3d && !engine.project().tracks.is_empty())
+                            .enabled(!not_layout && !engine.project().tracks.is_empty())
                             .selected(self.tool == Tool::Tune)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Meander a track to its length target; switch to Layout to tune"
                             } else if engine.project().tracks.is_empty() {
                                 "Meander a track to its length target; route a track first"
@@ -1422,15 +1470,15 @@ impl PcbEditor {
                             .selected(self.tool == Tool::Dimension)
                             .tip("Dimension a part to a face, edge, hole or board edge"),
                         Button::new("board-shape", "sketch", "Shape")
-                            .enabled(!self.view_3d)
-                            .tip(if self.view_3d {
+                            .enabled(!not_layout)
+                            .tip(if not_layout {
                                 "Edit the board outline, cutouts and named edges as a sketch; switch to Layout to edit"
                             } else {
                                 "Edit the board outline, cutouts and named edges as a sketch"
                             }),
                         Button::new("place", "component", "Place")
-                            .enabled(!self.view_3d)
-                            .tip(if self.view_3d {
+                            .enabled(!not_layout)
+                            .tip(if not_layout {
                                 "Place a part without pins (fiducial, mounting hole, logo) on the board; switch to Layout to place"
                             } else {
                                 "Place a part without pins (fiducial, mounting hole, logo) on the board"
@@ -1444,25 +1492,25 @@ impl PcbEditor {
                     label: "Fills",
                     tools: vec![
                         Button::new("fill", "polygon", "Fill")
-                            .enabled(!self.view_3d)
+                            .enabled(!not_layout)
                             .selected(self.tool == Tool::Fill)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Draw a copper fill outline; switch to Layout to draw"
                             } else {
                                 "Draw a copper fill outline"
                             }),
                         Button::new("keepout", "suppress", "Keepout")
-                            .enabled(!self.view_3d)
+                            .enabled(!not_layout)
                             .selected(self.tool == Tool::Keepout)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Draw an area copper may not enter; switch to Layout to draw"
                             } else {
                                 "Draw an area copper may not enter"
                             }),
                         Button::new("text", "list", "Text")
-                            .enabled(!self.view_3d)
+                            .enabled(!not_layout)
                             .selected(self.tool == Tool::Text)
-                            .tip(if self.view_3d {
+                            .tip(if not_layout {
                                 "Write text on the top or bottom silkscreen; switch to Layout to place"
                             } else {
                                 "Write text on the top or bottom silkscreen"
@@ -1486,7 +1534,12 @@ impl PcbEditor {
     }
 
     pub fn on_tab(&mut self, tab: &str) {
-        self.set_3d(tab == "3d");
+        match tab {
+            "layout" => self.set_mode(PcbMode::Layout),
+            "floorplan" => self.set_mode(PcbMode::Floorplan),
+            "3d" => self.set_mode(PcbMode::ThreeD),
+            _ => {}
+        }
     }
 
     pub fn on_tool(&mut self, tool: &str, engine: &Engine) -> Option<Operation> {
@@ -1729,7 +1782,7 @@ impl PcbEditor {
                 self.tool,
                 Tool::Route | Tool::Via | Tool::Fill | Tool::Keepout | Tool::Text | Tool::Tune
             ))
-            && !self.view_3d)
+            && self.mode == PcbMode::Layout)
             || self.tool == Tool::Dimension
         {
             Subject::Tool
@@ -1816,6 +1869,9 @@ impl PcbEditor {
             // The review docks with its own header and pinned footer
             // (slice R1), in place of the Properties card.
             Subject::Review => CardResponse::output(self.update.show(ui, engine)),
+            Subject::Properties if self.mode == PcbMode::Floorplan => {
+                self.plan_card_slot(ui, engine)
+            }
             Subject::Properties => {
                 let inspector = self.card(engine);
                 kit::card::card(ui, &inspector, |ui, region| match region {
@@ -2222,20 +2278,28 @@ impl PcbEditor {
                 self.finish_route();
                 self.route.ended = false;
             } else if end || crate::keys::pressed(ui.ctx(), "pcb.cancel") {
-                // With Select and nothing under way, Esc clears the
-                // selection; otherwise it ends the tool or gesture first.
-                let idle = self.tool == Tool::Select
-                    && self.drag.is_none()
-                    && self.track_drag.is_none()
-                    && self.legend_drag.is_none()
-                    && self.fill_drag.is_none();
-                if idle {
-                    self.set_selection(None, None, None);
+                if self.floorplan.drag.is_some() {
+                    self.cancel_floorplan_drag();
+                } else {
+                    // With Select and nothing under way, Esc clears the
+                    // selection; otherwise it ends the tool or gesture first.
+                    let idle = self.tool == Tool::Select
+                        && self.drag.is_none()
+                        && self.track_drag.is_none()
+                        && self.legend_drag.is_none()
+                        && self.fill_drag.is_none();
+                    if idle {
+                        if self.mode == PcbMode::Floorplan && self.floorplan.selected.is_some() {
+                            self.floorplan.selected = None;
+                        } else {
+                            self.set_selection(None, None, None);
+                        }
+                    }
+                    self.anchor_pick = None;
+                    self.end_route();
+                    self.cancel_drag();
+                    self.discard_staged();
                 }
-                self.anchor_pick = None;
-                self.end_route();
-                self.cancel_drag();
-                self.discard_staged();
             }
         }
         // The Route keys (`route_tool::ROUTE_KEYS`). A layer change during
@@ -2277,8 +2341,31 @@ impl PcbEditor {
         if double {
             self.finish_route();
         }
+        self.floorplan.hovered_canvas = if response.hovered() && self.floorplan.drag.is_none() {
+            pointer.and_then(|p| self.hit_floorplan_2d(project, view, p))
+        } else {
+            None
+        };
+        if self.mode == PcbMode::Floorplan
+            && self.tool == Tool::Select
+            && !self.update.is_open()
+            && response.drag_started_by(PointerButton::Primary)
+            && let Some(start) = ui.input(|i| i.pointer.press_origin()).or(pointer)
+            && let Some(hit) = self.hit_floorplan_2d(project, view, start)
+        {
+            self.start_floorplan_drag(ui.ctx(), project, hit, world(start));
+        }
+        if self.floorplan.drag.is_some()
+            && let Some(at) = cursor
+        {
+            self.update_floorplan_drag(project, at);
+        }
+        if response.drag_stopped_by(PointerButton::Primary) && self.floorplan.drag.is_some() {
+            operation = self.finish_floorplan_drag();
+        }
         // A handle of the selected fill's outline drags the handle.
-        if self.tool == Tool::Select
+        if self.mode == PcbMode::Layout
+            && self.tool == Tool::Select
             && !self.update.is_open()
             && response.drag_started_by(PointerButton::Primary)
             && let Some(start) = ui.input(|i| i.pointer.press_origin()).or(pointer)
@@ -2301,7 +2388,8 @@ impl PcbEditor {
             operation = PcbEditor::fill_outline_edit(fill, outline);
         }
         // Double-clicking a vertex of the selected fill removes it.
-        if self.tool == Tool::Select
+        if self.mode == PcbMode::Layout
+            && self.tool == Tool::Select
             && response.double_clicked()
             && let Some(at) = pointer
             && let Some((id, fill_tool::Handle::Vertex(i))) = self.fill_handle_at(project, view, at)
@@ -2310,7 +2398,8 @@ impl PcbEditor {
         {
             operation = PcbEditor::fill_outline_edit(fill, outline);
         }
-        if self.tool == Tool::Select
+        if self.mode == PcbMode::Layout
+            && self.tool == Tool::Select
             && self.fill_drag.is_none()
             && self.legend_drag.is_none()
             && self.anchor_pick.is_none()
@@ -2541,6 +2630,9 @@ impl PcbEditor {
                         kit::toast::post(ui.ctx(), kit::severity::Level::Warning, why, Vec::new());
                     }
                 }
+            } else if self.mode == PcbMode::Floorplan && self.tool == Tool::Select {
+                let hit = pointer.and_then(|p| self.hit_floorplan_2d(project, view, p));
+                self.floorplan.selected = hit.map(FloorplanSelection::from_hit);
             } else if self.layout_dimension_click(ui, project, &view, screen(at)) {
                 // The Dimension tool's pick, or a click on a drawn
                 // dimension: it selects it, a double-click opens its value
@@ -2633,12 +2725,18 @@ impl PcbEditor {
             );
         }
         let focus = crate::keys::labelled(ui.ctx(), self.focus.label(), "pcb.layer-focus");
-        kit::canvas_hint_clearing(
-            &painter,
-            rect,
-            t.space_16,
-            4,
-            &format!(
+        let hint_text = if self.mode == PcbMode::Floorplan {
+            format!(
+                "Floorplan · {} copper · drag corners, shared edges, corridors or rough parts · Esc cancels{}",
+                self.layer.name(),
+                if self.from_bottom {
+                    " · viewed from bottom"
+                } else {
+                    ""
+                }
+            )
+        } else {
+            format!(
                 "{} · {} copper · {focus} · grid 0.5 mm · {} airwires{}",
                 match self.tool {
                     Tool::Route => "Route",
@@ -2667,8 +2765,9 @@ impl PcbEditor {
                 } else {
                     ""
                 }
-            ),
-        );
+            )
+        };
+        kit::canvas_hint_clearing(&painter, rect, t.space_16, 4, &hint_text);
         if operation.is_none() {
             operation = self.delete_key(ui, project);
         }
@@ -3292,9 +3391,22 @@ impl PcbEditor {
         // silkscreen and courtyard (docs/pcb-realism.md, PCB 2D).
         self.paint_drawings(painter, view, &ink, far, true, |_| true);
         let order = self.paint_order();
+        let floorplan_mute = self.is_floorplan();
         let looks: Vec<(CopperLayer, Look)> = order
             .iter()
-            .filter_map(|l| self.look(*l, near).map(|look| (*l, look)))
+            .filter_map(|l| {
+                self.look(*l, near).map(|look| {
+                    let look = if floorplan_mute {
+                        Look {
+                            shade: look.shade.min(FAR_SHADE).min(0.28),
+                            tint: Some(look.tint.unwrap_or(1.0).min(0.25)),
+                        }
+                    } else {
+                        look
+                    };
+                    (*l, look)
+                })
+            })
             .collect();
         for (layer, look) in looks.iter().filter(|(l, _)| *l != self.layer) {
             self.paint_layer(painter, view, project, *layer, *look, false);
@@ -3434,6 +3546,7 @@ impl PcbEditor {
             }
         }
         self.paint_blocks(painter, view, project);
+        self.paint_floorplan_2d(painter, view, project);
     }
 
     /// The copper of one layer as `look` has it: its fills, tracks and
