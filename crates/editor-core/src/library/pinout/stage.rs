@@ -10,8 +10,8 @@ use crate::diagnostics::FindingCode;
 use crate::diagnostics::{Error, Finding, ObjectRef, Result, Stage};
 use crate::functions::rules::{MAX_RULE_SOURCE, PinRule, PinRuleScript};
 use crate::functions::{
-    Function, MAX_FUNCTIONS, MAX_ROLES, MuxCode, PinOption, Resource, ResourceRole, Role,
-    TerminalFunctions,
+    Function, MAX_FUNCTIONS, MAX_INTERFACE_ID, MAX_ROLES, MuxCode, PinElectrical, PinOption,
+    Resource, ResourceRole, Role, TerminalFunctions,
 };
 use crate::ids::{
     BindingRef, DefinitionId, FunctionId, MAX_LABEL, PackageRef, PackageTerminalId, ResourceId,
@@ -134,11 +134,27 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
                 peripheral.label
             )));
         }
+        if let Some(iface) = &peripheral.interface
+            && !text_ok(iface, MAX_INTERFACE_ID)
+        {
+            return Err(invalid(format!(
+                "peripheral ‘{}’ needs an interface id of 1–{MAX_INTERFACE_ID} bytes",
+                peripheral.label
+            )));
+        }
         let mut roles = BTreeSet::new();
         for role in &peripheral.roles {
             if !text_ok(&role.label, MAX_LABEL) || !roles.insert(role.label.as_str()) {
                 return Err(invalid(format!(
                     "role ‘{}’ of peripheral ‘{}’ needs a unique label",
+                    role.label, peripheral.label
+                )));
+            }
+            if let Some(iface_role) = &role.interface_role
+                && !text_ok(iface_role, MAX_INTERFACE_ID)
+            {
+                return Err(invalid(format!(
+                    "role ‘{}’ of peripheral ‘{}’ needs an interface_role id of 1–{MAX_INTERFACE_ID} bytes",
                     role.label, peripheral.label
                 )));
             }
@@ -200,6 +216,16 @@ pub fn check_document(document: &PinoutDocument, accept: &PinoutAccept) -> Resul
             return Err(Error::Limit(format!(
                 "pinout.document: row ‘{row}’ lists more than {MAX_FUNCTIONS} functions"
             )));
+        }
+        for f in &pin.functions {
+            if let (Some(min), Some(max)) = (f.voltage_min_mv, f.voltage_max_mv)
+                && min > max
+            {
+                return Err(invalid(format!(
+                    "row ‘{row}’ function ‘{}’ has voltage_min_mv ({min}) above voltage_max_mv ({max})",
+                    f.label
+                )));
+            }
         }
     }
     let mut labels = BTreeSet::new();
@@ -392,6 +418,63 @@ fn options(pin: &PinoutPin) -> Vec<PinOption> {
     out
 }
 
+/// Build [`PinElectrical`] from a [`PinoutFunction`]'s optional columns; `None`
+/// when none of the electrical fields is stated.
+fn pinout_electrical(
+    f: &super::PinoutFunction,
+    span: Option<&crate::functions::SourceSpan>,
+    reference_title: &str,
+) -> Option<PinElectrical> {
+    if f.voltage_min_mv.is_none()
+        && f.voltage_max_mv.is_none()
+        && f.current_max_ua.is_none()
+        && f.max_rate_khz.is_none()
+        && f.min_edge_ps.is_none()
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let title = reference_title.trim();
+    if !title.is_empty() {
+        parts.push(title.to_owned());
+    }
+    if let Some(span) = span {
+        if let Some(table) = span
+            .table
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            parts.push(table.to_owned());
+        }
+        if let Some(page) = span.page {
+            parts.push(format!("p. {page}"));
+        }
+    }
+    let source = if parts.is_empty() {
+        None
+    } else {
+        let mut text = parts.join(", ");
+        let limit = crate::functions::MAX_ELECTRICAL_SOURCE;
+        if text.len() > limit {
+            let mut end = limit;
+            while end > 0 && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            text.truncate(end);
+        }
+        Some(text)
+    };
+    Some(PinElectrical {
+        voltage_min_mv: f.voltage_min_mv,
+        voltage_max_mv: f.voltage_max_mv,
+        current_max_ua: f.current_max_ua,
+        max_rate_khz: f.max_rate_khz,
+        min_edge_ps: f.min_edge_ps,
+        source,
+    })
+}
+
 struct Builder<'a> {
     id: DefinitionId,
     document: &'a PinoutDocument,
@@ -423,12 +506,14 @@ impl Builder<'_> {
                     capacity: role.capacity,
                     required_when_used: role.required_when_used,
                     signal: role.signal.clone(),
+                    interface_role: role.interface_role.clone(),
                 });
             }
             out.push(Resource {
                 id,
                 label: peripheral.label.clone(),
                 kind: peripheral.kind.clone(),
+                interface: peripheral.interface.clone(),
                 roles,
             });
         }
@@ -461,6 +546,11 @@ impl Builder<'_> {
                         None => FunctionId(self.locals.next()?),
                     };
                     let resource_role = self.resource_role(pin, id, fid, f, resources);
+                    let electrical = pinout_electrical(
+                        f,
+                        pin.source.as_ref(),
+                        &self.document.device.reference.title,
+                    );
                     functions.push(Function {
                         id: fid,
                         label: f.label.clone(),
@@ -471,6 +561,7 @@ impl Builder<'_> {
                         mux: f.mux.clone().map(MuxCode),
                         mux_table: f.mux_table.clone(),
                         source: pin.source.clone(),
+                        electrical,
                     });
                 }
                 let design_default = match &pin.default {

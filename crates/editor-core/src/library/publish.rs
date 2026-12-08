@@ -136,7 +136,10 @@ pub fn publish_findings(library: &Library, r: DefinitionRef) -> Vec<Finding> {
         });
     local_id_findings(r.id, &body, base.as_ref().map(|(_, b)| b), &mut out);
     match &body {
-        Definition::Component(d) => d.findings(r.id, library, &mut out),
+        Definition::Component(d) => {
+            d.findings(r.id, library, &mut out);
+            interface_findings(r.id, d, &mut out);
+        }
         Definition::Symbol(d) => d.findings(r.id, library, &mut out),
         Definition::Package(d) => d.findings(r.id, &mut out),
         Definition::Footprint(d) => d.findings(r.id, library, &mut out),
@@ -162,6 +165,108 @@ pub fn publish_findings(library: &Library, r: DefinitionRef) -> Vec<Finding> {
         }
     }
     out
+}
+
+/// Validate typed `Resource.interface` and `Role.interface_role` references
+/// against the shipped interface catalog (`standards::get()?.pairs`).
+fn interface_findings(
+    id: DefinitionId,
+    component: &super::ComponentDefinition,
+    out: &mut Vec<Finding>,
+) {
+    let standards = super::standards::get().ok();
+    for resource in &component.resources {
+        if let Some(iface_id) = &resource.interface {
+            if !printable(iface_id) || iface_id.len() > crate::functions::MAX_INTERFACE_ID {
+                out.push(issue(
+                    FindingCode::ResourceKind,
+                    format!(
+                        "Resource ‘{}’ needs a printable interface id of 1–{} bytes.",
+                        resource.label,
+                        crate::functions::MAX_INTERFACE_ID
+                    ),
+                    vec![object(id, resource.id.0)],
+                ));
+                continue;
+            }
+            if let Some(std) = &standards {
+                match std.pairs.interface_by_id(iface_id) {
+                    None => {
+                        out.push(issue(
+                            FindingCode::ResourceKind,
+                            format!(
+                                "Resource ‘{}’ names unknown interface ‘{iface_id}’.",
+                                resource.label
+                            ),
+                            vec![object(id, resource.id.0)],
+                        ));
+                    }
+                    Some(entry) => {
+                        for role in &resource.roles {
+                            if let Some(role_id) = &role.interface_role {
+                                if !printable(role_id)
+                                    || role_id.len() > crate::functions::MAX_INTERFACE_ID
+                                {
+                                    out.push(issue(
+                                        FindingCode::ResourceSignal,
+                                        format!(
+                                            "Role ‘{}’ of resource ‘{}’ needs a printable interface_role id of 1–{} bytes.",
+                                            role.label,
+                                            resource.label,
+                                            crate::functions::MAX_INTERFACE_ID
+                                        ),
+                                        vec![object(id, role.id.0)],
+                                    ));
+                                } else if !entry.roles.is_empty()
+                                    && !entry.roles.iter().any(|r| r == role_id)
+                                {
+                                    out.push(issue(
+                                        FindingCode::ResourceSignal,
+                                        format!(
+                                            "Role ‘{}’ of resource ‘{}’ names interface role ‘{role_id}’, which is not listed on interface ‘{iface_id}’.",
+                                            role.label, resource.label
+                                        ),
+                                        vec![object(id, role.id.0)],
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for role in &resource.roles {
+                    if let Some(role_id) = &role.interface_role
+                        && (!printable(role_id)
+                            || role_id.len() > crate::functions::MAX_INTERFACE_ID)
+                    {
+                        out.push(issue(
+                            FindingCode::ResourceSignal,
+                            format!(
+                                "Role ‘{}’ of resource ‘{}’ needs a printable interface_role id of 1–{} bytes.",
+                                role.label,
+                                resource.label,
+                                crate::functions::MAX_INTERFACE_ID
+                            ),
+                            vec![object(id, role.id.0)],
+                        ));
+                    }
+                }
+            }
+        } else {
+            for role in &resource.roles {
+                if let Some(role_id) = &role.interface_role {
+                    out.push(issue(
+                        FindingCode::ResourceSignal,
+                        format!(
+                            "Role ‘{}’ of resource ‘{}’ declares interface role ‘{role_id}’ without an interface on the resource.",
+                            role.label, resource.label
+                        ),
+                        vec![object(id, role.id.0)],
+                    ));
+                }
+            }
+        }
+    }
 }
 
 /// The exact revision publishing `draft` creates: the first revision of a

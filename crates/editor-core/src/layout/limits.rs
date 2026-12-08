@@ -441,6 +441,7 @@ mod tests {
             diff_pair_gap: None,
             fill_connection: None,
             signal: Default::default(),
+            electrical: None,
         }
     }
 

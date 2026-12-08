@@ -382,18 +382,21 @@ mod tests {
             capacity: 1,
             required_when_used: false,
             signal: None,
+            interface_role: None,
         };
         published.definition.resources = vec![
             Resource {
                 id: ResourceId(3),
                 label: "SPI2".into(),
                 kind: Some("spi".into()),
+                interface: None,
                 roles: vec![role(1, "sck")],
             },
             Resource {
                 id: ResourceId(7),
                 label: "USART1".into(),
                 kind: Some("uart".into()),
+                interface: None,
                 roles: vec![role(2, "rx"), role(1, "tx"), role(3, "cts")],
             },
         ];

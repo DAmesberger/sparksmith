@@ -8,6 +8,7 @@ pub mod diff;
 pub mod follow;
 pub mod geometry;
 pub mod place;
+pub mod profiles;
 pub mod validate;
 
 #[cfg(test)]

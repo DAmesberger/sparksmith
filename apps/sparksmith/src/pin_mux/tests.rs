@@ -64,6 +64,7 @@ fn function(
         mux: mux.map(|m| sparksmith_core::functions::MuxCode(m.into())),
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -115,18 +116,21 @@ fn fixture(engine: &mut Engine) -> Result<Ids, Box<dyn std::error::Error>> {
         capacity: 1,
         required_when_used: true,
         signal: None,
+        interface_role: None,
     };
     component.resources = vec![
         Resource {
             id: ids.usart1,
             label: "USART1".into(),
             kind: Some("uart".into()),
+            interface: None,
             roles: vec![role(ids.tx, "TX"), role(ids.rx, "RX")],
         },
         Resource {
             id: ids.spi1,
             label: "SPI1".into(),
             kind: Some("spi".into()),
+            interface: None,
             roles: vec![role(ids.sck, "SCK"), role(ids.mosi, "MOSI")],
         },
     ];

@@ -8,6 +8,9 @@
   ],
   "interfaces": [
     {
+      "id": "usb2",
+      "roles": ["dp", "dn"],
+      "max_rate_khz": 480000,
       "target": {
         "interface": "USB 2.0 High-Speed",
         "ohms": 90,
@@ -25,6 +28,9 @@
       ]
     },
     {
+      "id": "usb3",
+      "roles": ["txp", "txn", "rxp", "rxn"],
+      "max_rate_khz": 5000000,
       "target": {
         "interface": "USB 3.0 SuperSpeed",
         "ohms": 90,
@@ -40,6 +46,12 @@
       ]
     },
     {
+      "id": "ethernet_mdi",
+      "roles": [
+        "txp", "txn", "rxp", "rxn",
+        "mdi0_p", "mdi0_n", "mdi1_p", "mdi1_n",
+        "mdi2_p", "mdi2_n", "mdi3_p", "mdi3_n"
+      ],
       "target": {
         "interface": "Ethernet MDI (10BASE-T, 100BASE-TX, 1000BASE-T)",
         "ohms": 100,
@@ -109,6 +121,8 @@
       ]
     },
     {
+      "id": "lvds",
+      "roles": ["dp", "dn", "clkp", "clkn"],
       "target": {
         "interface": "LVDS",
         "ohms": 100,
@@ -167,6 +181,8 @@
       ]
     },
     {
+      "id": "hdmi",
+      "roles": ["d0_p", "d0_n", "d1_p", "d1_n", "d2_p", "d2_n", "clk_p", "clk_n"],
       "target": {
         "interface": "HDMI TMDS",
         "ohms": 100,
@@ -219,6 +235,41 @@
         { "name": "HDMI_TXCLK", "positive": "HDMI_TXCLK_P", "negative": "HDMI_TXCLK_N" },
         { "name": "HDMI_TXCLK", "positive": "HDMI_TXCLKP", "negative": "HDMI_TXCLKN" }
       ]
+    },
+    {
+      "id": "usb4",
+      "roles": ["tx1_p", "tx1_n", "rx1_p", "rx1_n", "tx2_p", "tx2_n", "rx2_p", "rx2_n"],
+      "names": []
+    },
+    {
+      "id": "i2c",
+      "roles": ["sda", "scl"],
+      "names": []
+    },
+    {
+      "id": "spi",
+      "roles": ["sck", "mosi", "miso", "cs", "wp", "hd"],
+      "names": []
+    },
+    {
+      "id": "uart",
+      "roles": ["tx", "rx", "cts", "rts"],
+      "names": []
+    },
+    {
+      "id": "can",
+      "roles": ["canh", "canl"],
+      "names": []
+    },
+    {
+      "id": "ethernet_rmii",
+      "roles": ["ref_clk", "txd0", "txd1", "tx_en", "rxd0", "rxd1", "crs_dv", "mdc", "mdio"],
+      "names": []
+    },
+    {
+      "id": "mipi_csi",
+      "roles": ["clk_p", "clk_n", "d0_p", "d0_n", "d1_p", "d1_n", "d2_p", "d2_n", "d3_p", "d3_n"],
+      "names": []
     }
   ]
 }

@@ -24,6 +24,7 @@ fn function(id: u32, label: &str, role: Option<(u32, u32)>) -> Function {
         mux: None,
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -90,6 +91,7 @@ fn mcu(engine: &mut Engine, rules: Vec<PinRule>) -> Result<Fixture> {
         capacity: 1,
         required_when_used: false,
         signal: None,
+        interface_role: None,
     };
     with(engine, f.component, component_body, |c| {
         c.next_local = 100;
@@ -98,12 +100,14 @@ fn mcu(engine: &mut Engine, rules: Vec<PinRule>) -> Result<Fixture> {
                 id: ResourceId(20),
                 label: "USART1".into(),
                 kind: Some("uart".into()),
+                interface: None,
                 roles: vec![role(21, "tx")],
             },
             Resource {
                 id: ResourceId(22),
                 label: "SPI1".into(),
                 kind: Some("spi".into()),
+                interface: None,
                 roles: vec![role(23, "sck")],
             },
         ];

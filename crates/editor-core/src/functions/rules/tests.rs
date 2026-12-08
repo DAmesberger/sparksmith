@@ -21,6 +21,7 @@ fn function(id: u32, label: &str, role: Option<(u32, u32)>) -> Function {
         mux: None,
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -85,12 +86,14 @@ impl Mcu {
                     id: ResourceId(50),
                     label: "USART1".into(),
                     kind: Some("uart".into()),
+                    interface: None,
                     roles: vec![role(51, "tx"), role(52, "rx")],
                 },
                 Resource {
                     id: ResourceId(60),
                     label: "SPI1".into(),
                     kind: Some("spi".into()),
+                    interface: None,
                     roles: vec![role(61, "sck")],
                 },
             ],
@@ -147,6 +150,7 @@ fn role(id: u32, label: &str) -> Role {
         capacity: 1,
         required_when_used: false,
         signal: None,
+        interface_role: None,
     }
 }
 

@@ -135,12 +135,14 @@ pub fn add_peripheral(component: &mut ComponentDefinition) -> Result<ResourceId,
         id,
         label,
         kind: None,
+        interface: None,
         roles: vec![Role {
             id: role,
             label: "role 1".into(),
             capacity: 1,
             required_when_used: false,
             signal: None,
+            interface_role: None,
         }],
     });
     Ok(id)
@@ -170,6 +172,7 @@ pub fn add_role(component: &mut ComponentDefinition, resource: ResourceId) -> Re
         capacity: 1,
         required_when_used: false,
         signal: None,
+        interface_role: None,
     });
     Ok(())
 }

@@ -58,6 +58,70 @@ pub enum ClassLayer {
 /// Layers a class lists, at most: a 32-layer board's.
 const MAX_LAYERS: usize = 32;
 
+/// Confirmed electrical characteristics stored on a [`NetClass`] or a per-net
+/// [`NetProfileOverride`] (`docs/design/autorouter.md` §3.2, Slice P1).
+/// Integer units only, with an explicit provenance `source` (e.g. `"set by the person"`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmedElectrical {
+    /// Confirmed nominal voltage, millivolts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_mv: Option<i64>,
+    /// Confirmed maximum current, microamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_max_ua: Option<u32>,
+    /// Confirmed highest toggle or bit rate, kilohertz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate_khz: Option<u64>,
+    /// Confirmed fastest rise/fall edge time, picoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edge_ps: Option<u32>,
+    /// Confirmed interface catalog id (e.g. `"usb2"`, `"i2c"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
+    /// Confirmed role id within the interface (e.g. `"dp"`, `"sda"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// Provenance of these confirmed values (non-blank, e.g. `"set by the person"`).
+    pub source: String,
+}
+
+impl ConfirmedElectrical {
+    pub(super) fn problem(&self, context: &str) -> Option<String> {
+        let text_ok = |s: &str| {
+            !s.trim().is_empty() && s.len() <= MAX_PROFILE_TEXT && !s.chars().any(char::is_control)
+        };
+        if !text_ok(&self.source) {
+            return Some(format!(
+                "net_profile.source: {context} needs a short, non-blank source"
+            ));
+        }
+        if let Some(iface) = &self.interface
+            && !text_ok(iface)
+        {
+            return Some(format!(
+                "net_profile.interface: {context} needs a short, non-blank interface id"
+            ));
+        }
+        if let Some(role) = &self.role
+            && !text_ok(role)
+        {
+            return Some(format!(
+                "net_profile.role: {context} needs a short, non-blank interface role"
+            ));
+        }
+        None
+    }
+}
+
+/// One net's confirmed electrical profile override (`ProjectRules::net_profiles`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetProfileOverride {
+    pub net: Id,
+    pub profile: ConfirmedElectrical,
+}
+
 /// A class's values; `None` falls back to the effective rules.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -104,6 +168,9 @@ pub struct NetClassSpec {
     /// Impedance targets and pair limits (`rules::signal`).
     #[serde(default, skip_serializing_if = "SignalRules::is_empty")]
     pub signal: SignalRules,
+    /// Confirmed electrical characteristics shared by nets in this class (Slice P1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<ConfirmedElectrical>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -140,6 +207,8 @@ pub struct NetClass {
     pub fill_connection: Option<PadConnection>,
     #[serde(default, skip_serializing_if = "SignalRules::is_empty")]
     pub signal: SignalRules,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<ConfirmedElectrical>,
 }
 
 impl NetClass {
@@ -160,6 +229,7 @@ impl NetClass {
             diff_pair_gap: s.diff_pair_gap,
             fill_connection: s.fill_connection,
             signal: s.signal,
+            electrical: s.electrical,
         }
     }
 
@@ -300,6 +370,11 @@ fn class_problem(c: &NetClass) -> Option<String> {
             "net_class.vias: net class {name} lists a kind of via twice"
         ));
     }
+    if let Some(electrical) = &c.electrical
+        && let Some(problem) = electrical.problem(&format!("net class {name}"))
+    {
+        return Some(problem);
+    }
     c.signal.problem(name)
 }
 
@@ -350,6 +425,18 @@ pub(super) fn validate(rules: &ProjectRules) -> Result<()> {
             return Err(Error::Invalid(
                 "net_class.pair: class pairs are unique, ordered and within bounds".into(),
             ));
+        }
+    }
+    let mut profiled = BTreeSet::new();
+    for entry in &rules.net_profiles {
+        if !profiled.insert(entry.net) {
+            return Err(Error::Invalid(
+                "net_profile.duplicate: each net has at most one confirmed electrical profile"
+                    .into(),
+            ));
+        }
+        if let Some(problem) = entry.profile.problem(&format!("net {}", entry.net)) {
+            return Err(Error::Invalid(problem));
         }
     }
     Ok(())
@@ -431,6 +518,13 @@ pub(super) fn apply(rules: &mut ProjectRules, command: RulesCommand) -> Result<O
                     isolation,
                 });
                 rules.class_clearances.sort_by_key(|p| (p.a, p.b));
+            }
+        }
+        RulesCommand::SetNetProfile { net, profile } => {
+            rules.net_profiles.retain(|p| p.net != net);
+            if let Some(profile) = profile {
+                rules.net_profiles.push(NetProfileOverride { net, profile });
+                rules.net_profiles.sort_by_key(|p| p.net);
             }
         }
         RulesCommand::SetProfile { .. }
@@ -645,43 +739,83 @@ pub fn follow_nets(
     created: &[Id],
     live: &BTreeSet<Id>,
 ) {
-    if rules.assignments.is_empty() {
-        return;
-    }
-    let explicit: BTreeMap<Id, NetClassId> =
-        rules.assignments.iter().map(|a| (a.net, a.class)).collect();
-    // survivor -> candidate classes from merged-away nets
-    let mut inherited: BTreeMap<Id, BTreeSet<NetClassId>> = BTreeMap::new();
-    for (gone, survivor) in merged {
-        if let Some(class) = explicit.get(gone) {
-            inherited.entry(*survivor).or_default().insert(*class);
+    let created_set: BTreeSet<Id> = created.iter().copied().collect();
+    if !rules.assignments.is_empty() {
+        let explicit: BTreeMap<Id, NetClassId> =
+            rules.assignments.iter().map(|a| (a.net, a.class)).collect();
+        // survivor -> candidate classes from merged-away nets
+        let mut inherited: BTreeMap<Id, BTreeSet<NetClassId>> = BTreeMap::new();
+        for (gone, survivor) in merged {
+            if let Some(class) = explicit.get(gone) {
+                inherited.entry(*survivor).or_default().insert(*class);
+            }
         }
-    }
-    let created: BTreeSet<Id> = created.iter().copied().collect();
-    for (original, piece) in split {
-        if created.contains(piece)
-            && let Some(class) = explicit.get(original)
-        {
-            inherited.entry(*piece).or_default().insert(*class);
+        for (original, piece) in split {
+            if created_set.contains(piece)
+                && let Some(class) = explicit.get(original)
+            {
+                inherited.entry(*piece).or_default().insert(*class);
+            }
         }
-    }
-    let mut next: BTreeMap<Id, NetClassId> = explicit
-        .into_iter()
-        .filter(|(net, _)| live.contains(net))
-        .collect();
-    for (net, classes) in inherited {
-        if live.contains(&net)
-            && !next.contains_key(&net)
-            && classes.len() == 1
-            && let Some(class) = classes.first()
-        {
-            next.insert(net, *class);
+        let mut next: BTreeMap<Id, NetClassId> = explicit
+            .into_iter()
+            .filter(|(net, _)| live.contains(net))
+            .collect();
+        for (net, classes) in inherited {
+            if live.contains(&net)
+                && !next.contains_key(&net)
+                && classes.len() == 1
+                && let Some(class) = classes.first()
+            {
+                next.insert(net, *class);
+            }
         }
+        rules.assignments = next
+            .into_iter()
+            .map(|(net, class)| NetClassAssignment { net, class })
+            .collect();
     }
-    rules.assignments = next
-        .into_iter()
-        .map(|(net, class)| NetClassAssignment { net, class })
-        .collect();
+    if !rules.net_profiles.is_empty() {
+        let existing: BTreeMap<Id, ConfirmedElectrical> = rules
+            .net_profiles
+            .iter()
+            .map(|p| (p.net, p.profile.clone()))
+            .collect();
+        let mut inherited: BTreeMap<Id, Vec<ConfirmedElectrical>> = BTreeMap::new();
+        for (gone, survivor) in merged {
+            if let Some(profile) = existing.get(gone) {
+                inherited
+                    .entry(*survivor)
+                    .or_default()
+                    .push(profile.clone());
+            }
+        }
+        for (original, piece) in split {
+            if created_set.contains(piece)
+                && let Some(profile) = existing.get(original)
+            {
+                inherited.entry(*piece).or_default().push(profile.clone());
+            }
+        }
+        let mut next: BTreeMap<Id, ConfirmedElectrical> = existing
+            .into_iter()
+            .filter(|(net, _)| live.contains(net))
+            .collect();
+        for (net, mut profiles) in inherited {
+            profiles.dedup();
+            if live.contains(&net)
+                && !next.contains_key(&net)
+                && profiles.len() == 1
+                && let Some(profile) = profiles.into_iter().next()
+            {
+                next.insert(net, profile);
+            }
+        }
+        rules.net_profiles = next
+            .into_iter()
+            .map(|(net, profile)| NetProfileOverride { net, profile })
+            .collect();
+    }
 }
 
 #[cfg(test)]

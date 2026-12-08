@@ -887,6 +887,7 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
                     capacity: 1,
                     required_when_used: false,
                     signal: Some((*signal).to_owned()),
+                    interface_role: None,
                 }
             })
             .collect();
@@ -894,6 +895,7 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
             id: rid,
             label: label.to_owned(),
             kind: Some(kind.to_owned()),
+            interface: None,
             roles: built_roles,
         });
         (rid, role_map)
@@ -1013,6 +1015,7 @@ fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
                 mux: None,
                 mux_table: None,
                 source: None,
+                electrical: None,
             });
         };
 

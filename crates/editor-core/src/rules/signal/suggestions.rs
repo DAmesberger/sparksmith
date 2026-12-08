@@ -1,6 +1,8 @@
 //! Pair recognition is shipped data. A polarity ending proposes only two nets.
 //! Only an explicit match of both full names can offer an interface target.
-use super::{DIFF_IMPEDANCE_RANGE, DiffPairSpec, TOLERANCE_RANGE, name_ok};
+use super::{
+    DIFF_IMPEDANCE_RANGE, DiffPairSpec, IMPEDANCE_RANGE, MAX_LENGTH_MM, TOLERANCE_RANGE, name_ok,
+};
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::rules::ProjectRules;
@@ -43,17 +45,55 @@ impl PairTarget {
 pub struct PairCatalog {
     format: u32,
     endings: Vec<[String; 2]>,
-    interfaces: Vec<Interface>,
+    interfaces: Vec<PairCatalogEntry>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+/// One interface entry in `library/standards/differential-pairs.json`.
+/// Carries optional differential/single-ended impedance targets, role ids,
+/// speed/length/skew/via limits, and net-name aliases for suggestions.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Interface {
-    target: Option<PairTarget>,
+pub struct PairCatalogEntry {
+    /// Stable catalog identifier (e.g. `"usb2"`, `"usb4"`, `"i2c"`, `"spi"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// Declared role identifiers for pins of this interface (e.g. `["dp", "dn"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// Published differential impedance target, when this interface carries pairs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PairTarget>,
+    /// Published single-ended characteristic impedance target, Ω.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_ended_ohms: Option<f64>,
+    /// Published maximum toggle or bit rate, kilohertz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate_khz: Option<u64>,
+    /// Published maximum trace length, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_length_mm: Option<f64>,
+    /// Published maximum intra-pair skew, mm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_skew_mm: Option<f64>,
+    /// Published maximum vias per trace/pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_vias: Option<u16>,
+    /// Explicit differential-pair net-name aliases for `diff_pair.suggest` only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<Names>,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq)]
+impl PairCatalogEntry {
+    /// Human-readable display name: the target interface label, else the catalog id.
+    pub fn display_name(&self) -> Option<&str> {
+        self.target
+            .as_ref()
+            .map(|t| t.interface.as_str())
+            .or(self.id.as_deref())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Names {
     name: String,
@@ -111,8 +151,50 @@ impl PairCatalog {
                 ));
             }
         }
+        let mut ids = BTreeSet::new();
         let mut names = BTreeSet::new();
         for interface in &self.interfaces {
+            if let Some(id) = &interface.id
+                && (!name_ok(id)
+                    || id.chars().any(char::is_whitespace)
+                    || !ids.insert(id.to_ascii_lowercase()))
+            {
+                return Err(Error::Invalid(format!(
+                    "Invalid or duplicate interface catalog id ‘{id}’."
+                )));
+            }
+            let mut roles = BTreeSet::new();
+            for role in &interface.roles {
+                if !name_ok(role)
+                    || role.chars().any(char::is_whitespace)
+                    || !roles.insert(role.to_ascii_lowercase())
+                {
+                    return Err(Error::Invalid(format!(
+                        "Invalid or duplicate interface catalog role ‘{role}’."
+                    )));
+                }
+            }
+            if let Some(z0) = interface.single_ended_ohms
+                && !(z0.is_finite() && IMPEDANCE_RANGE.contains(&z0))
+            {
+                return Err(Error::Invalid(
+                    "An interface catalog single-ended impedance target must be 10–200 Ω.".into(),
+                ));
+            }
+            if let Some(len) = interface.max_length_mm
+                && !(len.is_finite() && len > 0.0 && len <= MAX_LENGTH_MM)
+            {
+                return Err(Error::Invalid(
+                    "An interface catalog max length must be in (0, 10000] mm.".into(),
+                ));
+            }
+            if let Some(skew) = interface.max_skew_mm
+                && !(skew.is_finite() && (0.0..=MAX_LENGTH_MM).contains(&skew))
+            {
+                return Err(Error::Invalid(
+                    "An interface catalog max skew must be in 0–10000 mm.".into(),
+                ));
+            }
             if let Some(target) = &interface.target {
                 target.check()?;
             }
@@ -129,6 +211,26 @@ impl PairCatalog {
             }
         }
         Ok(())
+    }
+
+    /// Look up an interface entry by its stable catalog `id` (exact match).
+    pub fn interface_by_id(&self, id: &str) -> Option<&PairCatalogEntry> {
+        self.interfaces
+            .iter()
+            .find(|entry| entry.id.as_deref() == Some(id))
+    }
+
+    /// Look up an interface entry whose differential `target.interface` display
+    /// name matches `name`.
+    pub fn interface_by_target_name(&self, name: &str) -> Option<&PairCatalogEntry> {
+        self.interfaces
+            .iter()
+            .find(|entry| entry.target.as_ref().is_some_and(|t| t.interface == name))
+    }
+
+    /// Every entry in the shipped interface catalog.
+    pub fn interfaces(&self) -> &[PairCatalogEntry] {
+        &self.interfaces
     }
 
     pub fn suggest<'a>(

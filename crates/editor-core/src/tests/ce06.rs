@@ -64,6 +64,7 @@ fn function(
         mux: None,
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -104,6 +105,7 @@ fn role(id: u32, label: &str, required_when_used: bool) -> Role {
         capacity: 1,
         required_when_used,
         signal: None,
+        interface_role: None,
     }
 }
 
@@ -253,18 +255,21 @@ fn mcu_component(lineages: &Mcu) -> ComponentDefinition {
                 id: ResourceId(UART0),
                 label: "uart0".into(),
                 kind: None,
+                interface: None,
                 roles: vec![role(TX, "tx", true), role(RX, "rx", false)],
             },
             Resource {
                 id: ResourceId(ADC0),
                 label: "adc0".into(),
                 kind: None,
+                interface: None,
                 roles: vec![role(CH0, "ch0", false)],
             },
             Resource {
                 id: ResourceId(BUS0),
                 label: "bus0".into(),
                 kind: None,
+                interface: None,
                 roles: vec![role(SDA, "sda", false)],
             },
         ],
@@ -908,6 +913,7 @@ fn small(engine: &mut Engine) -> Result<Fixture> {
             id: ResourceId(20),
             label: "r".into(),
             kind: None,
+            interface: None,
             roles: vec![role(21, "role", false)],
         }];
     })?;

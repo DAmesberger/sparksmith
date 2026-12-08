@@ -20,6 +20,7 @@ fn function(id: u32, resource: u32, role: u32) -> Function {
         mux: None,
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -50,6 +51,7 @@ fn part(terminals: u32, resources: u32, roles: u32) -> (Vec<TerminalFunctions>, 
             id: ResourceId(1 + r),
             label: format!("P{r}"),
             kind: None,
+            interface: None,
             roles: (0..roles)
                 .map(|k| Role {
                     id: RoleId(1000 + r * 100 + k),
@@ -57,6 +59,7 @@ fn part(terminals: u32, resources: u32, roles: u32) -> (Vec<TerminalFunctions>, 
                     capacity: 1,
                     required_when_used: true,
                     signal: None,
+                    interface_role: None,
                 })
                 .collect(),
         })

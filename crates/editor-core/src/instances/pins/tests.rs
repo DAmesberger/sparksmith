@@ -68,6 +68,7 @@ fn f(id: u32, label: &str, direction: Direction, role: Option<(u32, u32)>, mux: 
         mux: (!mux.is_empty()).then(|| MuxCode(mux.into())),
         mux_table: None,
         source: None,
+        electrical: None,
     }
 }
 
@@ -96,6 +97,7 @@ fn role(id: u32, label: &str, signal: &str) -> Role {
         capacity: 1,
         required_when_used: true,
         signal: Some(signal.into()),
+        interface_role: None,
     }
 }
 
@@ -195,12 +197,14 @@ fn exq_draft(engine: &mut Engine, constraints: Vec<FunctionConstraint>) -> Resul
                 id: ResourceId(UART1),
                 label: "USART1".into(),
                 kind: Some("uart".into()),
+                interface: None,
                 roles: vec![role(TX, "tx", "TX"), role(RX, "rx", "RX")],
             },
             Resource {
                 id: ResourceId(I2C1),
                 label: "I2C1".into(),
                 kind: Some("i2c".into()),
+                interface: None,
                 roles: vec![role(SCL, "scl", "SCL"), role(SDA, "sda", "SDA")],
             },
         ];
@@ -1013,6 +1017,7 @@ fn declaration_problems_name_malformed_pin_data() {
         id: ResourceId(UART1),
         label: "USART1".into(),
         kind: Some(" ".into()),
+        interface: None,
         roles: vec![role(TX, "tx", "TX")],
     }];
     let problems: Vec<(&str, u32)> = declaration_problems(&component.declarations(), &resources)

@@ -4380,6 +4380,7 @@ mod tests {
                     mux: None,
                     mux_table: None,
                     source: None,
+                    electrical: None,
                 },
                 Function {
                     id: FunctionId(first + 1),
@@ -4391,6 +4392,7 @@ mod tests {
                     mux: None,
                     mux_table: None,
                     source: None,
+                    electrical: None,
                 },
             ],
             design_default: Some(FunctionId(first)),

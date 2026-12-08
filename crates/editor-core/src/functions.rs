@@ -37,6 +37,10 @@ pub const MAX_ROLES: usize = 64;
 pub const MAX_CONSTRAINTS: usize = 1024;
 /// Bytes of a peripheral kind or role signal name.
 pub const MAX_KIND: usize = 32;
+/// Bytes of a typed interface catalog id or role id (`Resource::interface`, `Role::interface_role`).
+pub const MAX_INTERFACE_ID: usize = 64;
+/// Bytes of an electrical citation (`PinElectrical::source`).
+pub const MAX_ELECTRICAL_SOURCE: usize = 256;
 /// Edits one `instance.select_functions` applies.
 pub const MAX_FUNCTION_EDITS: usize = 256;
 /// Functions one binding marks unavailable.
@@ -59,6 +63,51 @@ pub struct TerminalFunctions {
     /// C2: settable non-electrical options and their allowed values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<PinOption>,
+}
+
+/// Optional electrical ratings declared on a [`Function`] (integer units only).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PinElectrical {
+    /// Minimum operating or supply voltage, millivolts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_min_mv: Option<i64>,
+    /// Maximum operating or supply voltage, millivolts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_max_mv: Option<i64>,
+    /// Maximum current drawn (power input) or sourced/driven (output), microamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_max_ua: Option<u32>,
+    /// Maximum toggle or bit rate, kilohertz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate_khz: Option<u64>,
+    /// Fastest rise/fall edge time, picoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edge_ps: Option<u32>,
+    /// Short citation (e.g. datasheet table/page) for these values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl PinElectrical {
+    pub fn is_empty(&self) -> bool {
+        self.voltage_min_mv.is_none()
+            && self.voltage_max_mv.is_none()
+            && self.current_max_ua.is_none()
+            && self.max_rate_khz.is_none()
+            && self.min_edge_ps.is_none()
+            && self.source.is_none()
+    }
+
+    pub fn within_bounds(&self) -> bool {
+        self.source
+            .as_ref()
+            .is_none_or(|s| s.len() <= MAX_ELECTRICAL_SOURCE)
+            && match (self.voltage_min_mv, self.voltage_max_mv) {
+                (Some(min), Some(max)) => min <= max,
+                _ => true,
+            }
+    }
 }
 
 /// One function a terminal can take.
@@ -84,6 +133,9 @@ pub struct Function {
     /// C3: where an imported function came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<SourceSpan>,
+    /// P1: optional electrical characteristics declared for this function.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub electrical: Option<PinElectrical>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -133,6 +185,10 @@ pub struct Resource {
     /// firmware templates; never used for compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
+    /// P1: typed interface catalog id (e.g. `"usb2"`, `"i2c"`, `"spi"`),
+    /// validated against `library::standards` on publication.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     #[schemars(description = format!("1–{MAX_ROLES} roles."))]
     pub roles: Vec<Role>,
 }
@@ -149,6 +205,10 @@ pub struct Role {
     /// C2: the datasheet signal name ("TX", "SCK", "CH1N"), data only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal: Option<String>,
+    /// P1: typed role id within the parent resource's catalog interface
+    /// (e.g. `"dp"`, `"dn"`, `"sda"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_role: Option<String>,
 }
 
 /// A rule between functions of one instance.
@@ -471,6 +531,7 @@ impl TerminalFunctions {
                 mux: None,
                 mux_table: None,
                 source: None,
+                electrical: None,
             }],
             design_default: None,
             gpio: None,
@@ -524,6 +585,9 @@ impl TerminalFunctions {
                         f.mux_table.as_deref(),
                         f.source.as_ref(),
                     )
+                    && f.electrical
+                        .as_ref()
+                        .is_none_or(PinElectrical::within_bounds)
             })
             && pin_config::terminal_within_bounds(self.gpio.as_ref(), &self.options)
     }
@@ -541,9 +605,17 @@ impl Resource {
     pub fn within_bounds(&self) -> bool {
         self.label.len() <= MAX_LABEL
             && self.kind.as_ref().is_none_or(|k| k.len() <= MAX_KIND)
+            && self
+                .interface
+                .as_ref()
+                .is_none_or(|i| i.len() <= MAX_INTERFACE_ID)
             && self.roles.len() <= MAX_ROLES
             && self.roles.iter().all(|r| {
-                r.label.len() <= MAX_LABEL && r.signal.as_ref().is_none_or(|s| s.len() <= MAX_KIND)
+                r.label.len() <= MAX_LABEL
+                    && r.signal.as_ref().is_none_or(|s| s.len() <= MAX_KIND)
+                    && r.interface_role
+                        .as_ref()
+                        .is_none_or(|ir| ir.len() <= MAX_INTERFACE_ID)
             })
     }
     pub fn ids(&self) -> impl Iterator<Item = u32> + '_ {
@@ -1092,6 +1164,7 @@ mod role_limit_tests {
             id: ResourceId(1),
             label: "LCD".into(),
             kind: None,
+            interface: None,
             roles: Vec::new(),
         };
         let found = declaration_findings(DefinitionId(1), &[], &[empty], &[]);
@@ -1120,6 +1193,7 @@ mod combination_tests {
             mux: None,
             mux_table: None,
             source: None,
+            electrical: None,
         }
     }
 

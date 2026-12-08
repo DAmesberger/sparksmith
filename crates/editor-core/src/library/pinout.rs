@@ -72,6 +72,9 @@ pub struct PinoutRole {
     pub capacity: u16,
     #[serde(default)]
     pub required_when_used: bool,
+    /// P1: optional typed role id within the peripheral's catalog interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_role: Option<String>,
 }
 
 fn one() -> u16 {
@@ -84,6 +87,9 @@ pub struct PinoutPeripheral {
     pub label: String,
     #[serde(default)]
     pub kind: Option<String>,
+    /// P1: optional typed interface catalog id (e.g. `"usb2"`, `"i2c"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface: Option<String>,
     pub roles: Vec<PinoutRole>,
 }
 
@@ -122,6 +128,21 @@ pub struct PinoutFunction {
     /// table.
     #[serde(default)]
     pub mux_table: Option<String>,
+    /// P1: optional minimum voltage, millivolts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_min_mv: Option<i64>,
+    /// P1: optional maximum voltage, millivolts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voltage_max_mv: Option<i64>,
+    /// P1: optional maximum current, microamps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_max_ua: Option<u32>,
+    /// P1: optional maximum toggle or bit rate, kilohertz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rate_khz: Option<u64>,
+    /// P1: optional fastest rise/fall edge time, picoseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_edge_ps: Option<u32>,
 }
 
 fn no_drive() -> Drive {

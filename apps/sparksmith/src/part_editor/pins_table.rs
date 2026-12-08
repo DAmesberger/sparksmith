@@ -1197,6 +1197,11 @@ pub fn document(
                     role: role.map(str::to_owned),
                     mux: mux.map(str::to_owned),
                     mux_table: None,
+                    voltage_min_mv: None,
+                    voltage_max_mv: None,
+                    current_max_ua: None,
+                    max_rate_khz: None,
+                    min_edge_ps: None,
                 });
             }
         }
@@ -1260,6 +1265,11 @@ pub fn document(
                 role: None,
                 mux: None,
                 mux_table: None,
+                voltage_min_mv: None,
+                voltage_max_mv: None,
+                current_max_ua: None,
+                max_rate_khz: None,
+                min_edge_ps: None,
             });
         }
         let port = port_column.map(cell).filter(|p| !p.is_empty());
@@ -1396,6 +1406,7 @@ fn add_role(peripherals: &mut Vec<PinoutPeripheral>, peripheral: &str, role: &st
             peripherals.push(PinoutPeripheral {
                 label: peripheral.to_owned(),
                 kind: None,
+                interface: None,
                 roles: Vec::new(),
             });
             peripherals.len() - 1
@@ -1409,6 +1420,7 @@ fn add_role(peripherals: &mut Vec<PinoutPeripheral>, peripheral: &str, role: &st
             signal: None,
             capacity: 1,
             required_when_used: false,
+            interface_role: None,
         });
     }
 }

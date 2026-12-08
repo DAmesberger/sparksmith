@@ -42,8 +42,9 @@ pub use profile::{
 };
 
 pub use netclass::{
-    ClassClearance, ClassLayer, ClassSpan, ClassVias, NetClass, NetClassAssignment, NetClassId,
-    NetClassPattern, NetClassSpec, glob_matches,
+    ClassClearance, ClassLayer, ClassSpan, ClassVias, ConfirmedElectrical, NetClass,
+    NetClassAssignment, NetClassId, NetClassPattern, NetClassSpec, NetProfileOverride,
+    glob_matches,
 };
 
 /// A fab profile as a request names it: by id, or the whole profile.
@@ -1305,6 +1306,9 @@ pub struct ProjectRules {
     /// Next [`signal::LengthGroupId`]; ids are never reused.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub next_group: u32,
+    /// Per-net confirmed electrical profiles (`rules.set_net_profile`, Slice P1).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub net_profiles: Vec<netclass::NetProfileOverride>,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -1415,6 +1419,14 @@ impl ProjectRules {
 
     pub fn class(&self, id: NetClassId) -> Option<&NetClass> {
         self.net_classes.iter().find(|c| c.id == id)
+    }
+
+    /// Confirmed per-net electrical profile for `net`, if any (`rules.set_net_profile`).
+    pub fn net_profile(&self, net: crate::ids::Id) -> Option<&ConfirmedElectrical> {
+        self.net_profiles
+            .iter()
+            .find(|p| p.net == net)
+            .map(|p| &p.profile)
     }
 
     /// The class of a net: its explicit assignment, else the first
@@ -1600,6 +1612,7 @@ impl ProjectRules {
         if self.assignments.is_empty()
             && self.diff_pairs.is_empty()
             && self.length_groups.is_empty()
+            && self.net_profiles.is_empty()
         {
             return Ok(());
         }
@@ -1607,6 +1620,12 @@ impl ProjectRules {
             return Err(Error::Invalid(format!(
                 "net_class.assignment: net {} does not exist",
                 a.net
+            )));
+        }
+        if let Some(p) = self.net_profiles.iter().find(|p| !live.contains(&p.net)) {
+            return Err(Error::Invalid(format!(
+                "net_profile.net: net {} does not exist",
+                p.net
             )));
         }
         for pair in &self.diff_pairs {
@@ -1753,6 +1772,13 @@ pub enum RulesCommand {
     /// Delete a length group.
     #[serde(rename = "length_group.delete")]
     DeleteLengthGroup { group: signal::LengthGroupId },
+    /// Set (`Some`) or clear (`None`) a net's confirmed electrical profile.
+    #[serde(rename = "rules.set_net_profile")]
+    SetNetProfile {
+        net: crate::ids::Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<ConfirmedElectrical>,
+    },
 }
 
 impl RulesCommand {
@@ -1786,6 +1812,7 @@ declare_entries!(RulesCommand in rules {
     AddLengthGroup "length_group.add" Edit "Add a length group" [in layout, returns(length_group_added)],
     EditLengthGroup "length_group.edit" Edit "Edit a length group" [in layout],
     DeleteLengthGroup "length_group.delete" Edit "Delete a length group" [in layout],
+    SetNetProfile "rules.set_net_profile" Edit "Set a net's confirmed electrical profile" [since(2, 10)],
 });
 
 /// Apply one rules command. On failure `rules` is unchanged. Net
