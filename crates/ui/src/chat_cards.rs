@@ -1112,3 +1112,416 @@ pub fn menu(ui: &mut Ui, rows: &[MenuRow<'_>], highlighted: &mut usize, nav: Opt
 #[cfg(test)]
 #[path = "chat_cards_tests.rs"]
 mod tests;
+
+/// One before → after metric row on a floorplan proposal card (Slice P6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProposalMetricRow<'a> {
+    pub label: &'a str,
+    pub before: &'a str,
+    pub after: &'a str,
+    pub improved: Option<bool>,
+}
+
+/// Borrowed view data for an in-chat floorplan proposal card (Slice P6).
+#[derive(Clone, Copy, Debug)]
+pub struct ProposalCardView<'a> {
+    pub title: &'a str,
+    pub summary: &'a str,
+    pub kind_badge: &'a str,
+    pub metrics: &'a [ProposalMetricRow<'a>],
+    pub rationale: Option<&'a str>,
+    pub facts: &'a [(&'a str, &'a str)],
+    pub why_expanded: bool,
+    pub status_note: Option<&'a str>,
+}
+
+/// Action chosen by the person on [`proposal_card`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProposalCardAction {
+    Accept,
+    Alternative,
+    ToggleWhy,
+    Show,
+}
+
+/// Pure in-chat floorplan proposal card (`docs/design/autorouter.md` §3.5, Slice P6).
+///
+/// Renders title, kind badge, one-line summary, before → after metric rows,
+/// expandable rationale + supporting facts when `why_expanded` is true, and
+/// actions **Show**, **Why?**, **Alternative…**, **Accept** (primary). When
+/// `status_note` is `Some(...)`, renders a compact read-only decided card.
+/// While `active` and undecided, pressing Enter triggers
+/// [`ProposalCardAction::Accept`]. Returns `(action, hovered)`.
+pub fn proposal_card(ui: &mut Ui, view: &ProposalCardView<'_>, active: bool) -> (Option<ProposalCardAction>, bool) {
+    let t = Tokens::get();
+    let scoped = ui.scope(|ui| {
+        card(ui, view.title, view.kind_badge, |ui| {
+            if let Some(status) = view.status_note {
+                if !view.summary.is_empty() {
+                    note(ui, view.summary);
+                }
+                if !status.is_empty() {
+                    line(ui, status);
+                }
+                return None;
+            }
+
+            if !view.summary.is_empty() {
+                line(ui, view.summary);
+            }
+
+            for row in view.metrics {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = t.space_4;
+                    ui.add(egui::Label::new(RichText::new(row.label).size(t.font_small).color(t.form_dim)));
+                    ui.add(egui::Label::new(RichText::new(format!("{} →", row.before)).size(t.font_small).color(t.form_dim)));
+                    let after_ink = match row.improved {
+                        Some(true) => t.form_success,
+                        Some(false) => t.form_error,
+                        None => t.form_ink,
+                    };
+                    ui.add(egui::Label::new(RichText::new(row.after).font(type_face::medium(t.font_small)).color(after_ink)));
+                });
+            }
+
+            if view.why_expanded {
+                if let Some(rationale) = view.rationale.map(str::trim).filter(|r| !r.is_empty()) {
+                    line(ui, rationale);
+                } else {
+                    note(ui, "No rationale recorded.");
+                }
+                if view.facts.is_empty() {
+                    note(ui, "No supporting facts cited.");
+                } else {
+                    for &(label, value) in view.facts {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = t.space_4;
+                            ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(t.form_dim)));
+                            ui.add(egui::Label::new(RichText::new(value).size(t.font_small).color(t.form_ink)));
+                        });
+                    }
+                }
+            }
+
+            let buttons = [FooterButton::new("Show"), FooterButton::new("Why?"), FooterButton::new("Alternative…"), FooterButton::primary("Accept")];
+            let key = card_key(ui, active);
+            match (footer(ui, &buttons), key) {
+                (Some(3), _) | (None, Some(CardKey::Accept)) => Some(ProposalCardAction::Accept),
+                (Some(2), _) => Some(ProposalCardAction::Alternative),
+                (Some(1), _) => Some(ProposalCardAction::ToggleWhy),
+                (Some(0), _) => Some(ProposalCardAction::Show),
+                _ => None,
+            }
+        })
+    });
+    let hovered = ui.rect_contains_pointer(scoped.response.rect);
+    (scoped.inner, hovered)
+}
+
+#[cfg(test)]
+mod proposal_card_tests {
+    use super::*;
+    use egui::accesskit::{NodeId, Role, TreeUpdate};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+
+    const SIZES: [egui::Vec2; 2] = [egui::vec2(1024.0, 640.0), egui::vec2(1920.0, 1080.0)];
+    const COLUMNS: [f32; 2] = [300.0, 560.0];
+
+    #[derive(Clone, Debug)]
+    struct Node {
+        role: Role,
+        name: String,
+        rect: egui::Rect,
+        disabled: bool,
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        size: egui::Vec2,
+        column: f32,
+        time: f64,
+        nodes: Vec<Node>,
+    }
+
+    impl Harness {
+        fn new(size: egui::Vec2, column: f32) -> Self {
+            let ctx = egui::Context::default();
+            crate::fonts::setup_bundled_fonts(&ctx);
+            Self { ctx, size, column, time: 0.0, nodes: Vec::new() }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>, draw: &mut dyn FnMut(&mut Ui)) {
+            self.time += 0.25;
+            self.ctx.enable_accesskit();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let column = egui::Rect::from_min_max(egui::pos2(self.size.x - self.column, 0.0), egui::pos2(self.size.x, self.size.y));
+            let mut out = crate::test_frame::run(&self.ctx, input, |ui| {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(column.shrink(8.0)), |ui| draw(ui));
+            });
+            if let Some(update) = out.platform_output.accesskit_update.take() {
+                self.nodes = collect_nodes(&update);
+            }
+        }
+
+        fn settle(&mut self, draw: &mut dyn FnMut(&mut Ui)) {
+            for _ in 0..3 {
+                self.frame(vec![], draw);
+            }
+        }
+
+        fn find(&self, role: Role, name: &str) -> Node {
+            let found: Vec<&Node> = self.nodes.iter().filter(|n| n.role == role && n.name == name).collect();
+            assert_eq!(found.len(), 1, "expected one {role:?} {name:?} in {:#?}", self.names());
+            found[0].clone()
+        }
+
+        fn names(&self) -> Vec<(Role, String)> {
+            self.nodes.iter().filter(|n| !n.name.is_empty()).map(|n| (n.role, n.name.clone())).collect()
+        }
+
+        fn click(&mut self, role: Role, name: &str, draw: &mut dyn FnMut(&mut Ui)) {
+            let node = self.find(role, name);
+            assert!(!node.disabled, "{name} is disabled");
+            let at = node.rect.center();
+            self.frame(vec![egui::Event::PointerMoved(at)], draw);
+            for pressed in [true, false] {
+                self.frame(
+                    vec![egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }],
+                    draw,
+                );
+            }
+        }
+
+        fn key(&mut self, key: egui::Key, draw: &mut dyn FnMut(&mut Ui)) {
+            for pressed in [true, false] {
+                self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE }], draw);
+            }
+        }
+
+        fn buttons_fit(&self) {
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, self.size);
+            let left = self.size.x - self.column;
+            let buttons: Vec<&Node> = self.nodes.iter().filter(|n| n.role == Role::Button && !n.name.is_empty()).collect();
+            assert!(!buttons.is_empty(), "no buttons in {:#?}", self.names());
+            for b in &buttons {
+                assert!(window.contains_rect(b.rect), "{} at {:?} leaves window {:?}", b.name, b.rect, self.size);
+                assert!(b.rect.left() >= left - 0.5, "{} at {:?} leaves column at {left}", b.name, b.rect);
+            }
+            for (i, a) in buttons.iter().enumerate() {
+                for b in &buttons[i + 1..] {
+                    assert!(!a.rect.shrink(0.5).intersects(b.rect.shrink(0.5)), "{} and {} overlap", a.name, b.name);
+                }
+            }
+        }
+    }
+
+    fn collect_nodes(update: &TreeUpdate) -> Vec<Node> {
+        let index: HashMap<NodeId, usize> = update.nodes.iter().enumerate().map(|(i, (id, _))| (*id, i)).collect();
+        let own = |node: &egui::accesskit::Node| -> Option<String> {
+            node.label().or_else(|| (node.role() == Role::Label).then(|| node.value()).flatten()).map(str::to_owned)
+        };
+        update
+            .nodes
+            .iter()
+            .map(|(_, node)| {
+                let name = own(node)
+                    .or_else(|| {
+                        let names: Vec<String> =
+                            node.labelled_by().iter().filter_map(|id| index.get(id)).filter_map(|i| own(&update.nodes[*i].1)).collect();
+                        (!names.is_empty()).then(|| names.join(" "))
+                    })
+                    .unwrap_or_default();
+                let rect = node.bounds().map_or(egui::Rect::NOTHING, |b| {
+                    egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32))
+                });
+                Node { role: node.role(), name, rect, disabled: node.is_disabled() }
+            })
+            .collect()
+    }
+
+    fn sample_metrics() -> [ProposalMetricRow<'static>; 2] {
+        [
+            ProposalMetricRow { label: "Lane length", before: "20 mm", after: "15 mm", improved: Some(true) },
+            ProposalMetricRow { label: "Layer changes", before: "0", after: "0", improved: None },
+        ]
+    }
+
+    fn sample_facts() -> [(&'static str, &'static str); 2] {
+        [("Corridor", "USB2 fast lane · Top, ref Inner 1"), ("Constraint", "J2 anchored on bottom edge")]
+    }
+
+    #[test]
+    fn proposal_card_actions_and_buttons_fit_across_sizes() {
+        let metrics = sample_metrics();
+        let facts = sample_facts();
+        for size in SIZES {
+            for column in COLUMNS {
+                for (label, expected) in [
+                    ("Accept", ProposalCardAction::Accept),
+                    ("Alternative…", ProposalCardAction::Alternative),
+                    ("Why?", ProposalCardAction::ToggleWhy),
+                    ("Show", ProposalCardAction::Show),
+                ] {
+                    let mut h = Harness::new(size, column);
+                    let got = Cell::new(None);
+                    let mut draw = |ui: &mut Ui| {
+                        let view = ProposalCardView {
+                            title: "Move J2 15 mm right",
+                            summary: "Keeps the USB2 pair clear of the analog quiet area.",
+                            kind_badge: "Move part",
+                            metrics: &metrics,
+                            rationale: Some("Shortens the fast lane and avoids the quiet zone."),
+                            facts: &facts,
+                            why_expanded: false,
+                            status_note: None,
+                        };
+                        let (action, _hovered) = proposal_card(ui, &view, true);
+                        if action.is_some() {
+                            got.set(action);
+                        }
+                    };
+                    h.settle(&mut draw);
+                    h.buttons_fit();
+                    h.click(Role::Button, label, &mut draw);
+                    assert_eq!(got.take(), Some(expected), "{label} at {size:?}/{column}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn proposal_card_why_expands_rationale_and_facts() {
+        let metrics = sample_metrics();
+        let facts = sample_facts();
+        let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+        let rationale_text = "Shortens the fast lane and avoids the quiet zone.";
+
+        let mut draw_collapsed = |ui: &mut Ui| {
+            let view = ProposalCardView {
+                title: "Move J2",
+                summary: "Clear analog area.",
+                kind_badge: "Move part",
+                metrics: &metrics,
+                rationale: Some(rationale_text),
+                facts: &facts,
+                why_expanded: false,
+                status_note: None,
+            };
+            let _ = proposal_card(ui, &view, false);
+        };
+        h.settle(&mut draw_collapsed);
+        assert!(!h.nodes.iter().any(|n| n.name == rationale_text));
+
+        let mut draw_expanded = |ui: &mut Ui| {
+            let view = ProposalCardView {
+                title: "Move J2",
+                summary: "Clear analog area.",
+                kind_badge: "Move part",
+                metrics: &metrics,
+                rationale: Some(rationale_text),
+                facts: &facts,
+                why_expanded: true,
+                status_note: None,
+            };
+            let _ = proposal_card(ui, &view, false);
+        };
+        h.settle(&mut draw_expanded);
+        assert!(h.nodes.iter().any(|n| n.name == rationale_text));
+        assert!(h.nodes.iter().any(|n| n.name == "USB2 fast lane · Top, ref Inner 1"));
+    }
+
+    #[test]
+    fn proposal_card_enter_accepts_only_when_active_and_esc_is_noop() {
+        let metrics = sample_metrics();
+        let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+        let got = Cell::new(None);
+        let active = Cell::new(true);
+        let mut draw = |ui: &mut Ui| {
+            let view = ProposalCardView {
+                title: "Move J2",
+                summary: "Clear analog area.",
+                kind_badge: "Move part",
+                metrics: &metrics,
+                rationale: None,
+                facts: &[],
+                why_expanded: false,
+                status_note: None,
+            };
+            let (action, _) = proposal_card(ui, &view, active.get());
+            if action.is_some() {
+                got.set(action);
+            }
+        };
+        h.settle(&mut draw);
+        h.key(egui::Key::Enter, &mut draw);
+        assert_eq!(got.take(), Some(ProposalCardAction::Accept));
+        h.key(egui::Key::Escape, &mut draw);
+        assert_eq!(got.take(), None);
+
+        active.set(false);
+        h.settle(&mut draw);
+        h.key(egui::Key::Enter, &mut draw);
+        assert_eq!(got.take(), None);
+    }
+
+    #[test]
+    fn proposal_card_decided_status_renders_compact_read_only_card() {
+        let metrics = sample_metrics();
+        let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+        let got = Cell::new(None);
+        let mut draw = |ui: &mut Ui| {
+            let view = ProposalCardView {
+                title: "Move J2",
+                summary: "Clear analog area.",
+                kind_badge: "Move part",
+                metrics: &metrics,
+                rationale: None,
+                facts: &[],
+                why_expanded: false,
+                status_note: Some("Accepted · rev 14"),
+            };
+            let (action, _) = proposal_card(ui, &view, true);
+            if action.is_some() {
+                got.set(action);
+            }
+        };
+        h.settle(&mut draw);
+        assert!(h.nodes.iter().any(|n| n.name == "Accepted · rev 14"));
+        assert!(!h.nodes.iter().any(|n| n.role == Role::Button));
+        h.key(egui::Key::Enter, &mut draw);
+        assert_eq!(got.take(), None);
+    }
+
+    #[test]
+    fn proposal_card_reports_hover_state() {
+        let metrics = sample_metrics();
+        let mut h = Harness::new(SIZES[0], COLUMNS[0]);
+        let hovered = Cell::new(false);
+        let mut draw = |ui: &mut Ui| {
+            let view = ProposalCardView {
+                title: "Move J2",
+                summary: "Clear analog area.",
+                kind_badge: "Move part",
+                metrics: &metrics,
+                rationale: None,
+                facts: &[],
+                why_expanded: false,
+                status_note: None,
+            };
+            let (_, is_hovered) = proposal_card(ui, &view, true);
+            hovered.set(is_hovered);
+        };
+        h.settle(&mut draw);
+        let accept_btn = h.find(Role::Button, "Accept");
+        h.frame(vec![egui::Event::PointerMoved(accept_btn.rect.center())], &mut draw);
+        assert!(hovered.get(), "pointer over card should report hovered=true");
+        h.frame(vec![egui::Event::PointerMoved(egui::pos2(10.0, 10.0))], &mut draw);
+        assert!(!hovered.get(), "pointer outside card should report hovered=false");
+    }
+}

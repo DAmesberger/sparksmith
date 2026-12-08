@@ -1,0 +1,2806 @@
+//! Floorplan overlay canvas painter and hit-tester for both 2D Layout
+//! (`BoardView`) and 3D peeling view (`Viewport`), unified through
+//! [`super::dimensions::Surface`] (`docs/design/autorouter.md` §3.5, Slice P3b).
+//!
+//! Zero geometry rebuilds: every function reads `&Project` and emits pure
+//! `egui::Painter` shapes directly on the active canvas. Concave area polygons
+//! are filled seamlessly via ear-clipping triangulation into a single
+//! `egui::Mesh` (and holed areas via `sparksmith_ui::fill::triangulate`).
+#![allow(dead_code)]
+
+use super::dimensions::Surface;
+use super::floorplan_colors::{
+    AREA_FILL_ALPHA, AreaPalette, FloorplanColorMode, area_lightness_steps, area_palette,
+    function_spec, hatch_angle_deg, layer_accent,
+};
+use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, epaint::Vertex, pos2, vec2};
+use sparksmith_core::model::board::SolvedBoard;
+use sparksmith_core::model::floorplan::{
+    CorridorNetGroup, Floorplan, LayerMap, PlanArea, PlanCorridor, PlanEdge, PlanProposal,
+    PowerBranch, PowerCarrier, PowerRailPlan, ProposalOp, RoughPosition,
+};
+use sparksmith_core::plan::diff::{self, PlanChangeKind, PlanElementKind};
+use sparksmith_core::plan::geometry::{
+    edge_polyline_on_board, interior_point, loop_polygon_on_board, polygon_area_mm2,
+    resolve_corner_on_board,
+};
+use sparksmith_core::{CopperLayer, Id, Layer, Project, instances};
+use sparksmith_ui::theme::{self, Tokens};
+use sparksmith_ui::ui_kit::type_face;
+use std::collections::BTreeSet;
+
+/// Screen spacing between diagonal hatch lines in 3D peeling view (points).
+const PEEL_HATCH_PX: f32 = 8.0;
+/// Maximum hatch lines per area to keep pathological zoom cheap.
+const MAX_HATCH_LINES: usize = 512;
+/// Default rough-part half-extents (mm) when an instance has no footprint bounds yet.
+const DEFAULT_ROUGH_HALF_MM: [f64; 2] = [2.0, 1.5];
+
+/// Which floorplan element a pointer hit resolved to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloorplanHit {
+    Corner { layer: CopperLayer, id: Id },
+    RoughPart { instance: Id },
+    Edge { layer: CopperLayer, id: Id },
+    Corridor { layer: CopperLayer, id: Id },
+    Area { layer: CopperLayer, id: Id },
+}
+
+/// Interactive drag-in-progress preview drawn purely over the canvas.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DragPreview {
+    Corner {
+        layer: CopperLayer,
+        corner: Id,
+        to_mm: [f64; 2],
+        blocked: bool,
+    },
+    Edge {
+        layer: CopperLayer,
+        edge: Id,
+        bends_mm: Vec<[f64; 2]>,
+        blocked: bool,
+    },
+    Corridor {
+        layer: CopperLayer,
+        corridor: Id,
+        spine_mm: Vec<[f64; 2]>,
+        width_mm: f64,
+    },
+    RoughPart {
+        instance: Id,
+        side: Layer,
+        to_mm: [f64; 2],
+        rotation_deg: f64,
+    },
+}
+
+/// Preview of a moved part in a [`ProposalPreview`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovedPartPreview {
+    pub instance: Id,
+    pub side: Layer,
+    pub from_mm: [f64; 2],
+    pub to_mm: [f64; 2],
+    pub new_rotation_deg: f64,
+    pub designator: String,
+}
+
+/// Preview of a reshaped or moved edge in a [`ProposalPreview`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovedEdgePreview {
+    pub layer: CopperLayer,
+    pub edge: Id,
+    pub old_polyline_mm: Vec<[f64; 2]>,
+    pub new_polyline_mm: Vec<[f64; 2]>,
+}
+
+/// Preview of a reshaped or moved corridor in a [`ProposalPreview`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct MovedCorridorPreview {
+    pub layer: CopperLayer,
+    pub corridor: Id,
+    pub old_spine_mm: Vec<[f64; 2]>,
+    pub new_spine_mm: Vec<[f64; 2]>,
+    pub width_mm: f64,
+}
+
+/// Visual diff overlay for an open [`PlanProposal`]: unchanged elements draw
+/// normally, added elements draw in preview-add accent style, removed elements
+/// draw as dashed ghosts, and moved elements draw an arrow from old → new.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProposalPreview {
+    pub added: BTreeSet<Id>,
+    pub removed: BTreeSet<Id>,
+    pub moved_parts: Vec<MovedPartPreview>,
+    pub moved_edges: Vec<MovedEdgePreview>,
+    pub moved_corridors: Vec<MovedCorridorPreview>,
+    /// Optional proposed floorplan snapshot (e.g. from a forked project) so
+    /// added areas/edges/corridors render directly in preview-add style.
+    pub proposed_floorplan: Option<Floorplan>,
+}
+
+impl ProposalPreview {
+    /// Build a [`ProposalPreview`] directly from a [`PlanProposal`]'s typed
+    /// operations without mutating `project`.
+    pub fn from_proposal(project: &Project, proposal: &PlanProposal) -> Self {
+        let mut preview = Self::default();
+        let board = project.board();
+        let fp = &*project.floorplan;
+
+        for op in &proposal.operations {
+            match op {
+                ProposalOp::MovePart {
+                    instance,
+                    position,
+                    rotation,
+                    side,
+                } => {
+                    let from_mm =
+                        project
+                            .placement_of(*instance)
+                            .map(|p| p.position)
+                            .or_else(|| {
+                                fp.rough_positions
+                                    .iter()
+                                    .find(|r| r.instance == *instance)
+                                    .map(|r| r.position.to_mm_f64())
+                            });
+                    if let Some(from_mm) = from_mm {
+                        let designator = project
+                            .instance(*instance)
+                            .map_or_else(|| format!("#{instance}"), |i| i.designator.clone());
+                        preview.moved_parts.push(MovedPartPreview {
+                            instance: *instance,
+                            side: *side,
+                            from_mm,
+                            to_mm: position.to_mm_f64(),
+                            new_rotation_deg: f64::from(rotation.millidegrees()) / 1000.0,
+                            designator,
+                        });
+                    } else {
+                        preview.added.insert(*instance);
+                    }
+                }
+                ProposalOp::ReshapeEdge { layer, edge, bends } => {
+                    if let Some(lm) = fp.layer(*layer)
+                        && let Some(e) = lm.edge(*edge)
+                        && let Some(old_pts) = edge_polyline_on_board(&board, lm, e)
+                    {
+                        let old_mm: Vec<[f64; 2]> = old_pts.iter().map(|p| p.to_mm_f64()).collect();
+                        let mut new_mm = Vec::with_capacity(bends.len() + 2);
+                        if let Some(&first) = old_mm.first() {
+                            new_mm.push(first);
+                        }
+                        new_mm.extend(bends.iter().map(|b| b.to_mm_f64()));
+                        if let Some(&last) = old_mm.last() {
+                            new_mm.push(last);
+                        }
+                        preview.moved_edges.push(MovedEdgePreview {
+                            layer: *layer,
+                            edge: *edge,
+                            old_polyline_mm: old_mm,
+                            new_polyline_mm: new_mm,
+                        });
+                    }
+                }
+                ProposalOp::MoveCorner {
+                    layer,
+                    corner,
+                    position,
+                } => {
+                    if let Some(lm) = fp.layer(*layer)
+                        && let Some(new_pt) = resolve_corner_on_board(&board, position)
+                    {
+                        let new_mm_pt = new_pt.to_mm_f64();
+                        for e in &lm.edges {
+                            if (e.start == *corner || e.end == *corner)
+                                && let Some(old_pts) = edge_polyline_on_board(&board, lm, e)
+                            {
+                                let old_mm: Vec<[f64; 2]> =
+                                    old_pts.iter().map(|p| p.to_mm_f64()).collect();
+                                let mut new_mm = old_mm.clone();
+                                if e.start == *corner
+                                    && let Some(first) = new_mm.first_mut()
+                                {
+                                    *first = new_mm_pt;
+                                }
+                                if e.end == *corner
+                                    && let Some(last) = new_mm.last_mut()
+                                {
+                                    *last = new_mm_pt;
+                                }
+                                preview.moved_edges.push(MovedEdgePreview {
+                                    layer: *layer,
+                                    edge: e.id,
+                                    old_polyline_mm: old_mm,
+                                    new_polyline_mm: new_mm,
+                                });
+                            }
+                        }
+                    }
+                }
+                ProposalOp::ReshapeCorridor {
+                    layer,
+                    corridor,
+                    spine,
+                    width_nm,
+                } => {
+                    if let Some(lm) = fp.layer(*layer)
+                        && let Some(c) = lm.corridor(*corridor)
+                    {
+                        preview.moved_corridors.push(MovedCorridorPreview {
+                            layer: *layer,
+                            corridor: *corridor,
+                            old_spine_mm: c.spine.iter().map(|p| p.to_mm_f64()).collect(),
+                            new_spine_mm: spine.iter().map(|p| p.to_mm_f64()).collect(),
+                            width_mm: width_nm.unwrap_or(c.width_nm).to_mm_f64(),
+                        });
+                    }
+                }
+                ProposalOp::ChangeCorridorLayer {
+                    from_layer,
+                    to_layer,
+                    corridor,
+                } => {
+                    if from_layer != to_layer {
+                        preview.removed.insert(*corridor);
+                        preview.added.insert(*corridor);
+                    }
+                }
+                ProposalOp::SetPowerBranchCarrier { .. } | ProposalOp::SetIntent { .. } => {}
+            }
+        }
+
+        preview
+    }
+
+    /// Build a [`ProposalPreview`] by diffing `before` against a forked `after`
+    /// project using `sparksmith_core::plan::diff`.
+    pub fn from_diff(before: &Project, after: &Project) -> Self {
+        let mut preview = Self::default();
+        let plan_diff = diff::diff(before, after);
+        let before_board = before.board();
+        let after_board = after.board();
+
+        for row in &plan_diff.rows {
+            let Some(id) = row.id else {
+                continue;
+            };
+            match row.change {
+                PlanChangeKind::Added => {
+                    preview.added.insert(id);
+                }
+                PlanChangeKind::Removed => {
+                    preview.removed.insert(id);
+                }
+                PlanChangeKind::Modified => match row.element {
+                    PlanElementKind::Edge => {
+                        if let Some(layer) = row.layer
+                            && let (Some(bm), Some(am)) =
+                                (before.floorplan.layer(layer), after.floorplan.layer(layer))
+                            && let (Some(be), Some(ae)) = (bm.edge(id), am.edge(id))
+                            && let (Some(bp), Some(ap)) = (
+                                edge_polyline_on_board(&before_board, bm, be),
+                                edge_polyline_on_board(&after_board, am, ae),
+                            )
+                        {
+                            preview.moved_edges.push(MovedEdgePreview {
+                                layer,
+                                edge: id,
+                                old_polyline_mm: bp.iter().map(|p| p.to_mm_f64()).collect(),
+                                new_polyline_mm: ap.iter().map(|p| p.to_mm_f64()).collect(),
+                            });
+                        }
+                    }
+                    PlanElementKind::Corridor => {
+                        if let Some(layer) = row.layer
+                            && let (Some(bm), Some(am)) =
+                                (before.floorplan.layer(layer), after.floorplan.layer(layer))
+                            && let (Some(bc), Some(ac)) = (bm.corridor(id), am.corridor(id))
+                        {
+                            preview.moved_corridors.push(MovedCorridorPreview {
+                                layer,
+                                corridor: id,
+                                old_spine_mm: bc.spine.iter().map(|p| p.to_mm_f64()).collect(),
+                                new_spine_mm: ac.spine.iter().map(|p| p.to_mm_f64()).collect(),
+                                width_mm: ac.width_nm.to_mm_f64(),
+                            });
+                        }
+                    }
+                    PlanElementKind::RoughPosition => {
+                        if let (Some(br), Some(ar)) = (
+                            before
+                                .floorplan
+                                .rough_positions
+                                .iter()
+                                .find(|r| r.instance == id),
+                            after
+                                .floorplan
+                                .rough_positions
+                                .iter()
+                                .find(|r| r.instance == id),
+                        ) {
+                            let designator = after
+                                .instance(id)
+                                .map_or_else(|| format!("#{id}"), |i| i.designator.clone());
+                            preview.moved_parts.push(MovedPartPreview {
+                                instance: id,
+                                side: ar.side,
+                                from_mm: br.position.to_mm_f64(),
+                                to_mm: ar.position.to_mm_f64(),
+                                new_rotation_deg: f64::from(ar.rotation.millidegrees()) / 1000.0,
+                                designator,
+                            });
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        preview.proposed_floorplan = Some((*after.floorplan).clone());
+        preview
+    }
+}
+
+/// Pure painting context shared by 2D Layout (`BoardView`) and 3D peeling view
+/// (`Viewport`).
+pub struct FloorplanPaintCtx<'a> {
+    pub surface: &'a dyn Surface,
+    pub painter: &'a egui::Painter,
+    /// Height (mm) of the layer plane being drawn (0.0 in 2D, peeled layer Z in 3D).
+    pub z_mm: f64,
+    pub color_mode: FloorplanColorMode,
+    /// Draw per-layer directional hatch lines over areas (3D peeling view).
+    pub peel_hatch: bool,
+    /// Draw corner and selected-edge bend drag handles (active in Floorplan mode).
+    pub show_handles: bool,
+    /// Draw power-tree branches belonging to this layer.
+    pub show_power_tree: bool,
+    /// Draw unplaced rough part outlines belonging to this outer layer.
+    pub show_rough_parts: bool,
+    pub hovered: Option<Id>,
+    pub selected: Option<Id>,
+    pub drag_preview: Option<&'a DragPreview>,
+    pub proposal_preview: Option<&'a ProposalPreview>,
+}
+
+impl<'a> FloorplanPaintCtx<'a> {
+    pub fn new(surface: &'a dyn Surface, painter: &'a egui::Painter, z_mm: f64) -> Self {
+        Self {
+            surface,
+            painter,
+            z_mm,
+            color_mode: FloorplanColorMode::LayerPastel,
+            peel_hatch: false,
+            show_handles: true,
+            show_power_tree: true,
+            show_rough_parts: true,
+            hovered: None,
+            selected: None,
+            drag_preview: None,
+            proposal_preview: None,
+        }
+    }
+
+    fn to_screen(&self, p: [f64; 2]) -> Option<Pos2> {
+        self.surface.to_screen([p[0], p[1], self.z_mm])
+    }
+
+    fn px_per_mm_at(&self, p: [f64; 2]) -> f32 {
+        px_per_mm_on(self.surface, p, self.z_mm)
+    }
+}
+
+/// Paint one copper layer's complete floorplan overlay onto `ctx.painter`:
+/// areas (pastel fills, optional peel hatch, borders, labels), corridors and
+/// fast lanes, power tree branches, unplaced rough positions, shared edges
+/// (with geometric lock glyph), corner drag handles, and any live drag or
+/// proposal diff previews.
+pub fn paint_floorplan_layer(project: &Project, layer: CopperLayer, ctx: &FloorplanPaintCtx<'_>) {
+    let fp = &*project.floorplan;
+    let board = project.board();
+    let t = Tokens::get();
+    let dark = theme::is_dark();
+
+    if let Some(layer_map) = fp.layer(layer) {
+        let steps = area_lightness_steps(layer_map);
+        let locked_corners = locked_corner_ids(layer_map);
+
+        // 1. Areas (fills, peel hatches, borders).
+        for area in &layer_map.areas {
+            let step = steps.get(&area.id).copied().unwrap_or(0);
+            let palette = area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
+            let is_removed = ctx
+                .proposal_preview
+                .is_some_and(|p| p.removed.contains(&area.id));
+            let is_added = ctx
+                .proposal_preview
+                .is_some_and(|p| p.added.contains(&area.id));
+            paint_area(
+                ctx, &board, layer_map, area, palette, is_removed, is_added, &t,
+            );
+        }
+
+        // 1b. Proposal-added areas that only exist in `proposed_floorplan`.
+        if let Some(preview) = ctx.proposal_preview
+            && let Some(proposed_fp) = &preview.proposed_floorplan
+            && let Some(prop_map) = proposed_fp.layer(layer)
+        {
+            let prop_steps = area_lightness_steps(prop_map);
+            for area in &prop_map.areas {
+                if preview.added.contains(&area.id) && layer_map.area(area.id).is_none() {
+                    let step = prop_steps.get(&area.id).copied().unwrap_or(0);
+                    let palette =
+                        area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
+                    paint_area(ctx, &board, prop_map, area, palette, false, true, &t);
+                }
+            }
+        }
+
+        // 2. Corridors & fast lanes.
+        for corridor in &layer_map.corridors {
+            let is_removed = ctx
+                .proposal_preview
+                .is_some_and(|p| p.removed.contains(&corridor.id));
+            let is_added = ctx
+                .proposal_preview
+                .is_some_and(|p| p.added.contains(&corridor.id));
+            paint_corridor(project, ctx, layer, corridor, is_removed, is_added, &t);
+        }
+
+        // 2b. Proposal-added corridors that only exist in `proposed_floorplan`.
+        if let Some(preview) = ctx.proposal_preview
+            && let Some(proposed_fp) = &preview.proposed_floorplan
+            && let Some(prop_map) = proposed_fp.layer(layer)
+        {
+            for corridor in &prop_map.corridors {
+                if preview.added.contains(&corridor.id) && layer_map.corridor(corridor.id).is_none()
+                {
+                    paint_corridor(project, ctx, layer, corridor, false, true, &t);
+                }
+            }
+        }
+
+        // 3. Shared edges (normal, hovered, selected, locked with geometric padlock).
+        for edge in &layer_map.edges {
+            let is_removed = ctx
+                .proposal_preview
+                .is_some_and(|p| p.removed.contains(&edge.id));
+            let is_added = ctx
+                .proposal_preview
+                .is_some_and(|p| p.added.contains(&edge.id));
+            paint_edge(ctx, &board, layer_map, edge, is_removed, is_added, &t, dark);
+        }
+
+        // 4. Area labels (above fills & corridors so they stay legible).
+        for area in &layer_map.areas {
+            let step = steps.get(&area.id).copied().unwrap_or(0);
+            let palette = area_palette(layer, area.function.as_deref(), step, ctx.color_mode);
+            paint_area_label(ctx, &board, layer_map, area, palette, &t, dark);
+        }
+
+        // 5. Corner handles (drawn above edges when interactive).
+        if ctx.show_handles {
+            for corner in &layer_map.corners {
+                let held = locked_corners.contains(&corner.id);
+                if let Some(pt_nm) = resolve_corner_on_board(&board, &corner.position)
+                    && let Some(sp) = ctx.to_screen(pt_nm.to_mm_f64())
+                {
+                    let hot = ctx.selected == Some(corner.id) || ctx.hovered == Some(corner.id);
+                    paint_corner_handle(ctx.painter, sp, hot, held, &t);
+                }
+            }
+        }
+    }
+
+    // 6. Power distribution tree branches on this layer.
+    if ctx.show_power_tree && !fp.power.is_empty() {
+        paint_power_tree(project, ctx, layer, &t, dark);
+    }
+
+    // 7. Rough positions for unplaced parts on outer layers (Decision 33).
+    if ctx.show_rough_parts && !fp.rough_positions.is_empty() {
+        paint_rough_positions(project, ctx, layer, &t, dark);
+    }
+
+    // 8. Proposal diff move arrows / ghosts.
+    if let Some(preview) = ctx.proposal_preview {
+        paint_proposal_moves(project, ctx, layer, preview, &t);
+    }
+
+    // 9. Active drag preview rubber-band.
+    if let Some(drag) = ctx.drag_preview {
+        paint_drag_preview(project, ctx, &board, layer, drag, &t);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Areas: ear-clipping triangulation, holes, peeling hatch & labels
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn paint_area(
+    ctx: &FloorplanPaintCtx<'_>,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    area: &PlanArea,
+    palette: AreaPalette,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+) {
+    let Some(outer_nm) = loop_polygon_on_board(board, layer_map, &area.boundary) else {
+        return;
+    };
+    let outer_mm: Vec<[f64; 2]> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+    let holes_mm: Vec<Vec<[f64; 2]>> = area
+        .holes
+        .iter()
+        .filter_map(|h| loop_polygon_on_board(board, layer_map, h))
+        .map(|ring| ring.iter().map(|p| p.to_mm_f64()).collect())
+        .collect();
+
+    let is_hot = ctx.selected == Some(area.id) || ctx.hovered == Some(area.id);
+    let fill_color = if is_removed {
+        Color32::from_rgba_unmultiplied(palette.fill.r(), palette.fill.g(), palette.fill.b(), 65)
+    } else if is_added {
+        Color32::from_rgba_unmultiplied(
+            t.form_primary.r(),
+            t.form_primary.g(),
+            t.form_primary.b(),
+            120,
+        )
+    } else if is_hot {
+        Color32::from_rgba_unmultiplied(
+            palette.fill.r(),
+            palette.fill.g(),
+            palette.fill.b(),
+            AREA_FILL_ALPHA.saturating_add(25),
+        )
+    } else {
+        palette.fill
+    };
+
+    // Triangulate into a single seamless `egui::Mesh`:
+    // - Simple polygons (convex or concave) use ear-clipping (`ear_clip_triangulate`).
+    // - Polygons with holes use `sparksmith_ui::fill::triangulate` (CDT).
+    let mut mesh = Mesh::default();
+    if holes_mm.is_empty() {
+        let tris = ear_clip_triangulate(&outer_mm);
+        let screen_pts: Vec<Option<Pos2>> = outer_mm.iter().map(|&p| ctx.to_screen(p)).collect();
+        for [a, b, c] in tris {
+            if let (Some(pa), Some(pb), Some(pc)) = (screen_pts[a], screen_pts[b], screen_pts[c]) {
+                let base = mesh.vertices.len() as u32;
+                for pos in [pa, pb, pc] {
+                    mesh.vertices.push(Vertex {
+                        pos,
+                        uv: egui::epaint::WHITE_UV,
+                        color: fill_color,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+        }
+    } else {
+        let mut rings = Vec::with_capacity(1 + holes_mm.len());
+        rings.push(outer_mm.clone());
+        rings.extend(holes_mm.iter().cloned());
+        let (verts, tris) = sparksmith_ui::fill::triangulate(&rings);
+        let screen_pts: Vec<Option<Pos2>> = verts.iter().map(|&p| ctx.to_screen(p)).collect();
+        for [a, b, c] in tris {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if let (Some(Some(pa)), Some(Some(pb)), Some(Some(pc))) =
+                (screen_pts.get(ia), screen_pts.get(ib), screen_pts.get(ic))
+            {
+                let base = mesh.vertices.len() as u32;
+                for pos in [*pa, *pb, *pc] {
+                    mesh.vertices.push(Vertex {
+                        pos,
+                        uv: egui::epaint::WHITE_UV,
+                        color: fill_color,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[base, base + 1, base + 2]);
+            }
+        }
+    }
+
+    if !mesh.indices.is_empty() {
+        ctx.painter.add(Shape::mesh(mesh));
+    }
+
+    // 3D peeling view directional hatch clipped to outer minus holes.
+    if ctx.peel_hatch && !is_removed {
+        let angle = hatch_angle_deg(layer_map.layer);
+        let center = polygon_bbox_center(&outer_mm);
+        let px_per_mm = ctx.px_per_mm_at(center).max(0.25);
+        let spacing_mm = (f64::from(PEEL_HATCH_PX) / f64::from(px_per_mm)).clamp(0.4, 25.0);
+        let segs = hatch_polygon_clipped(&outer_mm, &holes_mm, angle, spacing_mm);
+        let hatch_stroke = Stroke::new(1.0, palette.hatch);
+        for [a, b] in segs {
+            if let (Some(pa), Some(pb)) = (ctx.to_screen(a), ctx.to_screen(b)) {
+                ctx.painter.line_segment([pa, pb], hatch_stroke);
+            }
+        }
+    }
+
+    // Crisp area border (dashed ghost if removed, accent if added/selected).
+    let mut ring_screen: Vec<Pos2> = outer_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+    if ring_screen.len() >= 3 {
+        ring_screen.push(ring_screen[0]);
+        if is_removed {
+            let stroke = Stroke::new(1.2, t.form_dim.gamma_multiply(0.8));
+            ctx.painter
+                .extend(Shape::dashed_line(&ring_screen, stroke, 5.0, 4.0));
+        } else if is_added {
+            let stroke = Stroke::new(2.0, t.form_primary);
+            ctx.painter.add(Shape::line(ring_screen, stroke));
+        } else {
+            let stroke = if ctx.selected == Some(area.id) {
+                Stroke::new(2.2, t.form_primary)
+            } else if ctx.hovered == Some(area.id) {
+                Stroke::new(1.8, palette.border)
+            } else {
+                Stroke::new(1.1, palette.border)
+            };
+            ctx.painter.add(Shape::line(ring_screen, stroke));
+        }
+    }
+}
+
+fn paint_area_label(
+    ctx: &FloorplanPaintCtx<'_>,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    area: &PlanArea,
+    palette: AreaPalette,
+    t: &Tokens,
+    dark: bool,
+) {
+    let Some(outer_nm) = loop_polygon_on_board(board, layer_map, &area.boundary) else {
+        return;
+    };
+    let holes_nm: Vec<Vec<_>> = area
+        .holes
+        .iter()
+        .filter_map(|h| loop_polygon_on_board(board, layer_map, h))
+        .collect();
+    let outer_mm: Vec<[f64; 2]> = outer_nm.iter().map(|p| p.to_mm_f64()).collect();
+    let holes_mm: Vec<Vec<[f64; 2]>> = holes_nm
+        .iter()
+        .map(|r| r.iter().map(|p| p.to_mm_f64()).collect())
+        .collect();
+
+    // Estimate projected screen extent so tiny zoomed-out areas don't overlap text.
+    let screen_pts: Vec<Pos2> = outer_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+    if screen_pts.len() < 3 {
+        return;
+    }
+    let bbox = Rect::from_points(&screen_pts);
+    if bbox.width() < 28.0 || bbox.height() < 16.0 {
+        return;
+    }
+
+    let anchor_mm = label_anchor_inside(&outer_mm, &holes_mm)
+        .or_else(|| interior_point(&outer_nm, &holes_nm).map(|p| p.to_mm_f64()))
+        .unwrap_or_else(|| polygon_bbox_center(&outer_mm));
+    let Some(center) = ctx.to_screen(anchor_mm) else {
+        return;
+    };
+
+    let letter = function_spec(area.function.as_deref()).letter;
+    let title = format!("{letter} · {}", area.name);
+    let title_font = type_face::semibold(t.font_small);
+    let title_galley = ctx.painter.layout_no_wrap(title, title_font, palette.ink);
+
+    let area_cm2 = polygon_area_mm2(&outer_nm) / 100.0;
+    let show_detail = bbox.width() >= 68.0 && bbox.height() >= 34.0;
+    let detail_galley = if show_detail {
+        let detail_text = if area.purpose.trim().is_empty() {
+            format!("{area_cm2:.1} cm²")
+        } else {
+            let short_purpose = truncate_chars(area.purpose.trim(), 28);
+            format!("{short_purpose} · {area_cm2:.1} cm²")
+        };
+        let dim_ink = palette.ink.gamma_multiply(0.80);
+        Some(ctx.painter.layout_no_wrap(
+            detail_text,
+            FontId::proportional(t.font_small - 1.0),
+            dim_ink,
+        ))
+    } else {
+        None
+    };
+
+    let pad = vec2(4.0, 2.0);
+    let total_w = title_galley
+        .size()
+        .x
+        .max(detail_galley.as_ref().map_or(0.0, |g| g.size().x));
+    let total_h = title_galley.size().y + detail_galley.as_ref().map_or(0.0, |g| g.size().y + 1.0);
+    let pill = Rect::from_center_size(center, vec2(total_w, total_h) + pad * 2.0);
+    let backing = if dark {
+        Color32::from_rgba_unmultiplied(24, 28, 36, 150)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 251, 252, 165)
+    };
+    ctx.painter.rect_filled(pill, t.radius_sm, backing);
+
+    let title_pos = pos2(center.x - title_galley.size().x * 0.5, pill.top() + pad.y);
+    ctx.painter.galley(title_pos, title_galley, palette.ink);
+    if let Some(detail) = detail_galley {
+        let detail_pos = pos2(
+            center.x - detail.size().x * 0.5,
+            pill.bottom() - pad.y - detail.size().y,
+        );
+        ctx.painter
+            .galley(detail_pos, detail, palette.ink.gamma_multiply(0.80));
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared edges, geometric padlock glyph & corner handles
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn paint_edge(
+    ctx: &FloorplanPaintCtx<'_>,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    edge: &PlanEdge,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+    dark: bool,
+) {
+    let Some(pts_nm) = edge_polyline_on_board(board, layer_map, edge) else {
+        return;
+    };
+    let screen: Vec<Pos2> = pts_nm
+        .iter()
+        .filter_map(|p| ctx.to_screen(p.to_mm_f64()))
+        .collect();
+    if screen.len() < 2 {
+        return;
+    }
+
+    let selected = ctx.selected == Some(edge.id);
+    let hovered = ctx.hovered == Some(edge.id);
+    let base_ink = if dark {
+        Color32::from_rgba_unmultiplied(222, 226, 232, 200)
+    } else {
+        Color32::from_rgba_unmultiplied(38, 42, 50, 195)
+    };
+
+    if is_removed {
+        let stroke = Stroke::new(1.5, t.form_dim.gamma_multiply(0.8));
+        ctx.painter
+            .extend(Shape::dashed_line(&screen, stroke, 4.0, 4.0));
+        return;
+    }
+
+    let (color, width) = if is_added {
+        (t.form_primary, 2.4)
+    } else if selected {
+        (t.form_primary, 2.8)
+    } else if hovered {
+        (t.form_primary, 2.2)
+    } else if edge.locked {
+        (base_ink, 2.2)
+    } else {
+        (base_ink, 1.4)
+    };
+
+    if edge.locked {
+        // Dotted stroke + geometric padlock glyph so lock never relies on colour.
+        ctx.painter.extend(Shape::dashed_line(
+            &screen,
+            Stroke::new(width, color),
+            2.0,
+            4.0,
+        ));
+        let mid = polyline_screen_midpoint(&screen);
+        paint_lock_glyph(ctx.painter, mid, color, t.panel);
+    } else {
+        ctx.painter
+            .add(Shape::line(screen.clone(), Stroke::new(width, color)));
+    }
+
+    // Show bend handles on the selected unlocked edge in Floorplan mode.
+    if ctx.show_handles && selected && !edge.locked {
+        for bend in &edge.bends {
+            if let Some(sp) = ctx.to_screen(bend.to_mm_f64()) {
+                let rect = Rect::from_center_size(sp, vec2(7.0, 7.0));
+                ctx.painter.rect_filled(rect, 1.5, t.form_primary);
+                ctx.painter.rect_stroke(
+                    rect,
+                    1.5,
+                    Stroke::new(1.0, t.panel),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+    }
+}
+
+/// Draw a small geometric padlock glyph centered at `at` (body rectangle +
+/// semicircular shackle polyline) so locked edges never rely on colour alone.
+pub fn paint_lock_glyph(painter: &egui::Painter, at: Pos2, ink: Color32, backing: Color32) {
+    // Subtle backing halo for contrast over any area pastel.
+    painter.circle_filled(at, 7.0, backing.gamma_multiply(0.85));
+
+    // Lock body rectangle.
+    let body = Rect::from_center_size(at + vec2(0.0, 1.6), vec2(7.2, 5.4));
+    painter.rect_filled(body, 1.2, ink);
+
+    // Semicircular shackle above the body.
+    let shackle_center = at + vec2(0.0, -1.0);
+    let r = 2.3_f32;
+    let shackle_pts: Vec<Pos2> = (0..=8)
+        .map(|i| {
+            let theta = std::f32::consts::PI * (1.0 + i as f32 / 8.0);
+            shackle_center + vec2(r * theta.cos(), r * theta.sin())
+        })
+        .collect();
+    painter.add(Shape::line(shackle_pts, Stroke::new(1.4, ink)));
+}
+
+fn paint_corner_handle(
+    painter: &egui::Painter,
+    at: Pos2,
+    hot: bool,
+    held_by_lock: bool,
+    t: &Tokens,
+) {
+    let radius = if hot { 5.0 } else { 3.8 };
+    let (fill, stroke_color) = if hot {
+        (t.form_primary, t.panel)
+    } else if held_by_lock {
+        (t.form_dim, t.form_ink)
+    } else {
+        (t.panel, t.form_ink)
+    };
+    painter.circle_filled(at, radius, fill);
+    painter.circle_stroke(at, radius, Stroke::new(1.3, stroke_color));
+}
+
+fn locked_corner_ids(layer_map: &LayerMap) -> BTreeSet<Id> {
+    let mut locked = BTreeSet::new();
+    for e in &layer_map.edges {
+        if e.locked {
+            locked.insert(e.start);
+            locked.insert(e.end);
+        }
+    }
+    locked
+}
+
+// ---------------------------------------------------------------------------
+// Corridors & Fast lanes
+// ---------------------------------------------------------------------------
+
+fn paint_corridor(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+    is_removed: bool,
+    is_added: bool,
+    t: &Tokens,
+) {
+    if corridor.spine.len() < 2 {
+        return;
+    }
+    let spine_mm: Vec<[f64; 2]> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+    let width_mm = corridor.width_nm.to_mm_f64().max(0.2);
+    let accent =
+        if is_added || ctx.selected == Some(corridor.id) || ctx.hovered == Some(corridor.id) {
+            t.form_primary
+        } else if is_removed {
+            t.form_dim
+        } else {
+            layer_accent(layer)
+        };
+
+    // 1. Planned-width translucent ribbon (projected in board space so 3D peeling perspective stays true).
+    let ribbon_alpha = if is_removed {
+        40
+    } else if corridor.fast_lane {
+        95
+    } else {
+        72
+    };
+    let ribbon_color =
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), ribbon_alpha);
+    paint_ribbon_strip(ctx, &spine_mm, width_mm, ribbon_color);
+
+    // 2. Fast lane distinct double-edge border along both sides of the ribbon.
+    if corridor.fast_lane && !is_removed {
+        let (left_edge, right_edge) = offset_polyline_edges(&spine_mm, width_mm * 0.5);
+        let edge_stroke = Stroke::new(1.4, accent);
+        for side in [&left_edge, &right_edge] {
+            let pts: Vec<Pos2> = side.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+            if pts.len() >= 2 {
+                ctx.painter.add(Shape::line(pts, edge_stroke));
+            }
+        }
+    }
+
+    // 3. Spine centreline (solid for fast lane, dashed for standard corridor / ghost).
+    let spine_screen: Vec<Pos2> = spine_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+    if spine_screen.len() >= 2 {
+        let center_w = if ctx.selected == Some(corridor.id) {
+            2.4
+        } else if corridor.fast_lane {
+            1.8
+        } else {
+            1.4
+        };
+        let stroke = Stroke::new(center_w, accent);
+        if corridor.fast_lane && !is_removed {
+            ctx.painter.add(Shape::line(spine_screen.clone(), stroke));
+        } else {
+            ctx.painter
+                .extend(Shape::dashed_line(&spine_screen, stroke, 6.0, 4.0));
+        }
+
+        // 4. Flow arrowhead at the end of the spine.
+        let n = spine_screen.len();
+        paint_arrowhead(
+            ctx.painter,
+            spine_screen[n - 1],
+            spine_screen[n - 2],
+            accent,
+            9.0,
+            4.0,
+        );
+
+        // 5. Fast lane pill label ("Top · 90 Ω" or "{layer} · {name}").
+        if corridor.fast_lane && !is_removed {
+            let mid = polyline_screen_midpoint(&spine_screen);
+            let label = fast_lane_pill_label(project, layer, corridor);
+            paint_pill_label(ctx.painter, mid - vec2(0.0, 12.0), &label, accent, t);
+        }
+
+        // 6. Spine handles when selected in Floorplan mode.
+        if ctx.show_handles && ctx.selected == Some(corridor.id) && !is_removed {
+            for &pt in &spine_screen {
+                ctx.painter.circle_filled(pt, 4.2, t.form_primary);
+                ctx.painter
+                    .circle_stroke(pt, 4.2, Stroke::new(1.2, t.panel));
+            }
+        }
+    }
+}
+
+/// Format a fast lane's pill label: `"{layer} · {ohms} Ω"` when a diff-pair or
+/// net-class impedance target exists, otherwise `"{layer} · {name}"`.
+pub fn fast_lane_pill_label(
+    project: &Project,
+    layer: CopperLayer,
+    corridor: &PlanCorridor,
+) -> String {
+    let layer_name = copper_layer_short_name(layer);
+    if let Some(ohms) = corridor_impedance_ohms(project, corridor) {
+        if (ohms - ohms.round()).abs() < 0.05 {
+            format!("{layer_name} · {:.0} Ω", ohms.round())
+        } else {
+            format!("{layer_name} · {ohms:.1} Ω")
+        }
+    } else if !corridor.name.trim().is_empty() {
+        format!("{layer_name} · {}", corridor.name.trim())
+    } else {
+        layer_name
+    }
+}
+
+fn corridor_impedance_ohms(project: &Project, corridor: &PlanCorridor) -> Option<f64> {
+    for group in &corridor.net_groups {
+        match group {
+            CorridorNetGroup::DiffPair { pair } => {
+                if let Some(dp) = project.rules.diff_pair(*pair)
+                    && let Some(target) = &dp.target
+                {
+                    return Some(target.ohms);
+                }
+            }
+            CorridorNetGroup::NetClass { class } => {
+                if let Some(nc) = project.rules.net_classes.iter().find(|c| c.id == *class)
+                    && let Some(ohms) = nc.signal.diff_impedance.or(nc.signal.impedance)
+                {
+                    return Some(ohms);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn copper_layer_short_name(layer: CopperLayer) -> String {
+    match layer {
+        CopperLayer::Top => "Top".into(),
+        CopperLayer::Bottom => "Bottom".into(),
+        CopperLayer::Inner(n) => format!("Inner {n}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power distribution tree
+// ---------------------------------------------------------------------------
+
+/// Format a branch or load current in microamps.
+///
+/// Never formats `"0 A"`: both `None` and `Some(0)` render as `"current unknown"`.
+pub fn format_power_current(current_ua: Option<u32>) -> String {
+    match current_ua {
+        None | Some(0) => "current unknown".into(),
+        Some(ua) if ua >= 100_000 => {
+            let amps = f64::from(ua) / 1_000_000.0;
+            if (amps - amps.round()).abs() < 1e-4 {
+                format!("{:.0} A", amps.round())
+            } else {
+                format!("{amps:.1} A")
+            }
+        }
+        Some(ua) if ua >= 1_000 => {
+            let ma = f64::from(ua) / 1_000.0;
+            if (ma - ma.round()).abs() < 1e-4 {
+                format!("{:.0} mA", ma.round())
+            } else {
+                format!("{ma:.1} mA")
+            }
+        }
+        Some(ua) => format!("{ua} µA"),
+    }
+}
+
+/// Short carrier tag shown on power-tree branch labels (`track` / `pour` / `plane`).
+pub fn power_carrier_label(carrier: &PowerCarrier) -> &'static str {
+    match carrier {
+        PowerCarrier::Track { .. } => "track",
+        PowerCarrier::Pour { .. } => "pour",
+        PowerCarrier::Plane { .. } => "plane",
+    }
+}
+
+fn paint_power_tree(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    t: &Tokens,
+    dark: bool,
+) {
+    let board = project.board();
+    let power_color = if dark {
+        Color32::from_rgb(240, 174, 88)
+    } else {
+        Color32::from_rgb(184, 96, 18)
+    };
+
+    for rail in &project.floorplan.power {
+        if !rail.branches.is_empty() {
+            for branch in &rail.branches {
+                if !branch_matches_layer(project, branch, layer) {
+                    continue;
+                }
+                let Some(from_mm) = resolve_power_node(project, &board, layer, rail, &branch.from)
+                else {
+                    continue;
+                };
+                let Some(to_mm) = resolve_power_node(project, &board, layer, rail, &branch.to)
+                else {
+                    continue;
+                };
+                paint_power_branch(ctx, from_mm, to_mm, branch, power_color, t);
+            }
+        } else if matches!(layer, CopperLayer::Top | CopperLayer::Bottom) {
+            // Fallback: direct source -> load star lines when explicit branches aren't authored yet.
+            let Some(src_id) = rail.source_instance else {
+                continue;
+            };
+            let Some(src_mm) = instance_board_pos(project, src_id) else {
+                continue;
+            };
+            for load in &rail.loads {
+                let Some(dst_mm) = instance_board_pos(project, load.instance) else {
+                    continue;
+                };
+                let (Some(a), Some(b)) = (ctx.to_screen(src_mm), ctx.to_screen(dst_mm)) else {
+                    continue;
+                };
+                ctx.painter
+                    .line_segment([a, b], Stroke::new(2.2, power_color));
+                paint_arrowhead(ctx.painter, b, a, power_color, 7.0, 3.5);
+                let label = format!("{} · track", format_power_current(load.current_ua));
+                paint_pill_label(ctx.painter, a.lerp(b, 0.5), &label, power_color, t);
+            }
+        }
+    }
+}
+
+fn paint_power_branch(
+    ctx: &FloorplanPaintCtx<'_>,
+    from_mm: [f64; 2],
+    to_mm: [f64; 2],
+    branch: &PowerBranch,
+    color: Color32,
+    t: &Tokens,
+) {
+    let (Some(a), Some(b)) = (ctx.to_screen(from_mm), ctx.to_screen(to_mm)) else {
+        return;
+    };
+    let mid_mm = [(from_mm[0] + to_mm[0]) * 0.5, (from_mm[1] + to_mm[1]) * 0.5];
+    let px_per_mm = ctx.px_per_mm_at(mid_mm).max(0.5);
+
+    let line_w = match branch.carrier {
+        PowerCarrier::Track { width_nm, .. } => {
+            ((width_nm.to_mm_f64() as f32) * px_per_mm).clamp(2.0, 12.0)
+        }
+        PowerCarrier::Pour { .. } => 4.5,
+        PowerCarrier::Plane { .. } => 3.0,
+    };
+
+    match branch.carrier {
+        PowerCarrier::Plane { .. } => {
+            ctx.painter.extend(Shape::dashed_line(
+                &[a, b],
+                Stroke::new(line_w, color),
+                7.0,
+                4.0,
+            ));
+        }
+        PowerCarrier::Pour { .. } => {
+            let halo = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 85);
+            ctx.painter
+                .line_segment([a, b], Stroke::new(line_w + 4.0, halo));
+            ctx.painter.line_segment([a, b], Stroke::new(2.0, color));
+        }
+        PowerCarrier::Track { .. } => {
+            ctx.painter.line_segment([a, b], Stroke::new(line_w, color));
+        }
+    }
+
+    paint_arrowhead(ctx.painter, b, a, color, 8.0, 3.8);
+
+    let label = format!(
+        "{} · {}",
+        format_power_current(branch.current_ua),
+        power_carrier_label(&branch.carrier)
+    );
+    paint_pill_label(ctx.painter, a.lerp(b, 0.5), &label, color, t);
+}
+
+fn branch_matches_layer(project: &Project, branch: &PowerBranch, layer: CopperLayer) -> bool {
+    match branch.carrier {
+        PowerCarrier::Track { layer: l, .. } | PowerCarrier::Plane { layer: l } => l == layer,
+        PowerCarrier::Pour { area } => project
+            .floorplan
+            .layer(layer)
+            .is_some_and(|lm| lm.area(area).is_some()),
+    }
+}
+
+fn resolve_power_node(
+    project: &Project,
+    board: &SolvedBoard,
+    layer: CopperLayer,
+    rail: &PowerRailPlan,
+    name: &str,
+) -> Option<[f64; 2]> {
+    if let Some(inst) = project.instance_by_designator(name)
+        && let Some(pos) = instance_board_pos(project, inst.id)
+    {
+        return Some(pos);
+    }
+    // Check if `name` names a floorplan area on this layer (or any layer).
+    if let Some(lm) = project.floorplan.layer(layer)
+        && let Some(area) = lm.areas.iter().find(|a| a.name.eq_ignore_ascii_case(name))
+        && let Some(ring) = loop_polygon_on_board(board, lm, &area.boundary)
+    {
+        let mm: Vec<[f64; 2]> = ring.iter().map(|p| p.to_mm_f64()).collect();
+        return Some(polygon_bbox_center(&mm));
+    }
+    if name.eq_ignore_ascii_case("source")
+        && let Some(src) = rail.source_instance
+    {
+        return instance_board_pos(project, src);
+    }
+    None
+}
+
+fn instance_board_pos(project: &Project, instance: Id) -> Option<[f64; 2]> {
+    if let Some(p) = project.placement_of(instance) {
+        return Some(p.position);
+    }
+    project
+        .floorplan
+        .rough_positions
+        .iter()
+        .find(|r| r.instance == instance)
+        .map(|r| r.position.to_mm_f64())
+}
+
+// ---------------------------------------------------------------------------
+// Rough positions (Decision 33: only unplaced parts)
+// ---------------------------------------------------------------------------
+
+fn paint_rough_positions(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    t: &Tokens,
+    dark: bool,
+) {
+    let Some(side) = outer_side(layer) else {
+        return;
+    };
+    let ink = if dark {
+        Color32::from_rgb(224, 228, 236)
+    } else {
+        Color32::from_rgb(38, 42, 50)
+    };
+    let base_fill = if dark {
+        Color32::from_rgba_unmultiplied(45, 50, 62, 135)
+    } else {
+        Color32::from_rgba_unmultiplied(250, 251, 252, 150)
+    };
+
+    for rp in &project.floorplan.rough_positions {
+        if rp.side != side {
+            continue;
+        }
+        // Decision 33: a placed part is shown where it is, never as a rough outline.
+        if project.placement_of(rp.instance).is_some() {
+            continue;
+        }
+        let is_removed = ctx
+            .proposal_preview
+            .is_some_and(|p| p.removed.contains(&rp.instance));
+        let is_added = ctx
+            .proposal_preview
+            .is_some_and(|p| p.added.contains(&rp.instance));
+        let hot = ctx.selected == Some(rp.instance) || ctx.hovered == Some(rp.instance);
+
+        let corners_mm = rough_part_corners_mm(project, rp);
+        let designator = project
+            .instance(rp.instance)
+            .map_or_else(|| format!("#{}", rp.instance), |i| i.designator.clone());
+
+        let (fill, stroke_col, stroke_w) = if is_removed {
+            (
+                Color32::from_rgba_unmultiplied(base_fill.r(), base_fill.g(), base_fill.b(), 50),
+                t.form_dim,
+                1.1,
+            )
+        } else if is_added || hot {
+            (
+                Color32::from_rgba_unmultiplied(
+                    t.form_primary.r(),
+                    t.form_primary.g(),
+                    t.form_primary.b(),
+                    75,
+                ),
+                t.form_primary,
+                2.0,
+            )
+        } else {
+            (base_fill, ink, 1.3)
+        };
+
+        paint_rough_part_box(
+            ctx,
+            &corners_mm,
+            &designator,
+            fill,
+            Stroke::new(stroke_w, stroke_col),
+            ink,
+            t,
+        );
+    }
+}
+
+fn paint_rough_part_box(
+    ctx: &FloorplanPaintCtx<'_>,
+    corners_mm: &[[f64; 2]; 4],
+    designator: &str,
+    fill: Color32,
+    stroke: Stroke,
+    ink: Color32,
+    t: &Tokens,
+) {
+    let screen: Vec<Pos2> = corners_mm
+        .iter()
+        .filter_map(|&p| ctx.to_screen(p))
+        .collect();
+    if screen.len() < 4 {
+        return;
+    }
+    ctx.painter
+        .add(Shape::convex_polygon(screen.clone(), fill, Stroke::NONE));
+
+    let mut closed = screen.clone();
+    closed.push(screen[0]);
+    ctx.painter
+        .extend(Shape::dashed_line(&closed, stroke, 5.0, 3.0));
+
+    let center = pos2(
+        screen.iter().map(|p| p.x).sum::<f32>() * 0.25,
+        screen.iter().map(|p| p.y).sum::<f32>() * 0.25,
+    );
+    let bbox = Rect::from_points(&screen);
+    if bbox.width() >= 14.0 && bbox.height() >= 10.0 {
+        ctx.painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            designator,
+            type_face::semibold((t.font_small).min(bbox.height() * 0.7).max(9.0)),
+            ink,
+        );
+    }
+}
+
+fn rough_part_corners_mm(project: &Project, rp: &RoughPosition) -> [[f64; 2]; 4] {
+    let rotation_deg = f64::from(rp.rotation.millidegrees()) / 1000.0;
+    part_box_corners_mm(project, rp.instance, rp.position.to_mm_f64(), rotation_deg)
+}
+
+fn part_box_corners_mm(
+    project: &Project,
+    instance: Id,
+    center_mm: [f64; 2],
+    rotation_deg: f64,
+) -> [[f64; 2]; 4] {
+    let (min, max) = instance_local_bounds_mm(project, instance);
+    let local = [
+        [min[0], min[1]],
+        [max[0], min[1]],
+        [max[0], max[1]],
+        [min[0], max[1]],
+    ];
+    let (sin, cos) = rotation_deg.to_radians().sin_cos();
+    local.map(|[lx, ly]| {
+        [
+            center_mm[0] + lx * cos - ly * sin,
+            center_mm[1] + lx * sin + ly * cos,
+        ]
+    })
+}
+
+fn instance_local_bounds_mm(project: &Project, instance: Id) -> ([f64; 2], [f64; 2]) {
+    if let Some(inst) = project.instance(instance)
+        && let Some(choice) = inst.physical
+        && let Some(comp) = project.library.component(inst.component)
+        && let Ok(phys) = instances::resolve_physical(&project.library, &comp.definition, choice)
+    {
+        let mut min = [f64::INFINITY; 2];
+        let mut max = [f64::NEG_INFINITY; 2];
+        for pad in &phys.footprint.definition.pads {
+            let b = pad.bounds();
+            min[0] = min[0].min(b.min[0]);
+            min[1] = min[1].min(b.min[1]);
+            max[0] = max[0].max(b.max[0]);
+            max[1] = max[1].max(b.max[1]);
+        }
+        let w = max[0] - min[0];
+        let h = max[1] - min[1];
+        if w > 0.05 && h > 0.05 && w.is_finite() && h.is_finite() {
+            return (min, max);
+        }
+    }
+    (
+        [-DEFAULT_ROUGH_HALF_MM[0], -DEFAULT_ROUGH_HALF_MM[1]],
+        [DEFAULT_ROUGH_HALF_MM[0], DEFAULT_ROUGH_HALF_MM[1]],
+    )
+}
+
+fn outer_side(layer: CopperLayer) -> Option<Layer> {
+    match layer {
+        CopperLayer::Top => Some(Layer::Top),
+        CopperLayer::Bottom => Some(Layer::Bottom),
+        CopperLayer::Inner(_) => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Proposal diff moves & interactive drag previews
+// ---------------------------------------------------------------------------
+
+fn paint_proposal_moves(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    layer: CopperLayer,
+    preview: &ProposalPreview,
+    t: &Tokens,
+) {
+    let accent = t.form_primary;
+    let ghost_stroke = Stroke::new(1.3, t.form_dim.gamma_multiply(0.85));
+    let add_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 75);
+
+    // Moved parts: dashed ghost at old -> accent box at new + arrow.
+    if let Some(side) = outer_side(layer) {
+        for mp in &preview.moved_parts {
+            if mp.side != side {
+                continue;
+            }
+            let old_corners = part_box_corners_mm(project, mp.instance, mp.from_mm, 0.0);
+            let new_corners =
+                part_box_corners_mm(project, mp.instance, mp.to_mm, mp.new_rotation_deg);
+
+            // Old ghost outline.
+            let old_s: Vec<Pos2> = old_corners
+                .iter()
+                .filter_map(|&p| ctx.to_screen(p))
+                .collect();
+            if old_s.len() == 4 {
+                let mut closed = old_s;
+                closed.push(closed[0]);
+                ctx.painter
+                    .extend(Shape::dashed_line(&closed, ghost_stroke, 4.0, 4.0));
+            }
+
+            // New target box in preview-add accent style.
+            paint_rough_part_box(
+                ctx,
+                &new_corners,
+                &mp.designator,
+                add_fill,
+                Stroke::new(2.0, accent),
+                accent,
+                t,
+            );
+
+            // Arrow old -> new.
+            if let (Some(from_s), Some(to_s)) = (ctx.to_screen(mp.from_mm), ctx.to_screen(mp.to_mm))
+                && from_s.distance(to_s) > 2.0
+            {
+                ctx.painter.extend(Shape::dashed_line(
+                    &[from_s, to_s],
+                    Stroke::new(1.8, accent),
+                    5.0,
+                    3.0,
+                ));
+                paint_arrowhead(ctx.painter, to_s, from_s, accent, 9.0, 4.2);
+            }
+        }
+    }
+
+    // Moved / reshaped edges: old dashed ghost + new accent + arrow between midpoints.
+    for me in &preview.moved_edges {
+        if me.layer != layer {
+            continue;
+        }
+        let old_s: Vec<Pos2> = me
+            .old_polyline_mm
+            .iter()
+            .filter_map(|&p| ctx.to_screen(p))
+            .collect();
+        let new_s: Vec<Pos2> = me
+            .new_polyline_mm
+            .iter()
+            .filter_map(|&p| ctx.to_screen(p))
+            .collect();
+        if old_s.len() >= 2 {
+            ctx.painter
+                .extend(Shape::dashed_line(&old_s, ghost_stroke, 4.0, 4.0));
+        }
+        if new_s.len() >= 2 {
+            ctx.painter
+                .add(Shape::line(new_s.clone(), Stroke::new(2.4, accent)));
+        }
+        if old_s.len() >= 2 && new_s.len() >= 2 {
+            let a = polyline_screen_midpoint(&old_s);
+            let b = polyline_screen_midpoint(&new_s);
+            if a.distance(b) > 2.0 {
+                ctx.painter.line_segment([a, b], Stroke::new(1.6, accent));
+                paint_arrowhead(ctx.painter, b, a, accent, 8.0, 3.8);
+            }
+        }
+    }
+
+    // Moved / reshaped corridors: old dashed ghost + new accent ribbon + arrow.
+    for mc in &preview.moved_corridors {
+        if mc.layer != layer {
+            continue;
+        }
+        let old_s: Vec<Pos2> = mc
+            .old_spine_mm
+            .iter()
+            .filter_map(|&p| ctx.to_screen(p))
+            .collect();
+        let new_s: Vec<Pos2> = mc
+            .new_spine_mm
+            .iter()
+            .filter_map(|&p| ctx.to_screen(p))
+            .collect();
+        if old_s.len() >= 2 {
+            ctx.painter
+                .extend(Shape::dashed_line(&old_s, ghost_stroke, 4.0, 4.0));
+        }
+        if mc.new_spine_mm.len() >= 2 {
+            paint_ribbon_strip(ctx, &mc.new_spine_mm, mc.width_mm.max(0.2), add_fill);
+        }
+        if new_s.len() >= 2 {
+            ctx.painter
+                .add(Shape::line(new_s.clone(), Stroke::new(2.2, accent)));
+        }
+        if old_s.len() >= 2 && new_s.len() >= 2 {
+            let a = polyline_screen_midpoint(&old_s);
+            let b = polyline_screen_midpoint(&new_s);
+            if a.distance(b) > 2.0 {
+                ctx.painter.line_segment([a, b], Stroke::new(1.6, accent));
+                paint_arrowhead(ctx.painter, b, a, accent, 8.0, 3.8);
+            }
+        }
+    }
+}
+
+fn paint_drag_preview(
+    project: &Project,
+    ctx: &FloorplanPaintCtx<'_>,
+    board: &SolvedBoard,
+    layer: CopperLayer,
+    drag: &DragPreview,
+    t: &Tokens,
+) {
+    match drag {
+        DragPreview::Corner {
+            layer: dl,
+            corner,
+            to_mm,
+            blocked,
+        } if *dl == layer => {
+            let color = if *blocked {
+                t.form_error
+            } else {
+                t.form_primary
+            };
+            if let Some(lm) = project.floorplan.layer(layer) {
+                for e in &lm.edges {
+                    if (e.start == *corner || e.end == *corner)
+                        && let Some(pts) = edge_polyline_on_board(board, lm, e)
+                    {
+                        let mut mm: Vec<[f64; 2]> = pts.iter().map(|p| p.to_mm_f64()).collect();
+                        if e.start == *corner
+                            && let Some(f) = mm.first_mut()
+                        {
+                            *f = *to_mm;
+                        }
+                        if e.end == *corner
+                            && let Some(l) = mm.last_mut()
+                        {
+                            *l = *to_mm;
+                        }
+                        let screen: Vec<Pos2> =
+                            mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+                        if screen.len() >= 2 {
+                            ctx.painter.extend(Shape::dashed_line(
+                                &screen,
+                                Stroke::new(2.2, color),
+                                6.0,
+                                3.0,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(sp) = ctx.to_screen(*to_mm) {
+                ctx.painter.circle_filled(sp, 5.5, color);
+                ctx.painter
+                    .circle_stroke(sp, 5.5, Stroke::new(1.5, t.panel));
+            }
+        }
+        DragPreview::Edge {
+            layer: dl,
+            edge,
+            bends_mm,
+            blocked,
+        } if *dl == layer => {
+            let color = if *blocked {
+                t.form_error
+            } else {
+                t.form_primary
+            };
+            if let Some(lm) = project.floorplan.layer(layer)
+                && let Some(e) = lm.edge(*edge)
+                && let (Some(s), Some(t_end)) = (
+                    lm.corner(e.start)
+                        .and_then(|c| resolve_corner_on_board(board, &c.position)),
+                    lm.corner(e.end)
+                        .and_then(|c| resolve_corner_on_board(board, &c.position)),
+                )
+            {
+                let mut mm = Vec::with_capacity(bends_mm.len() + 2);
+                mm.push(s.to_mm_f64());
+                mm.extend_from_slice(bends_mm);
+                mm.push(t_end.to_mm_f64());
+                let screen: Vec<Pos2> = mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+                if screen.len() >= 2 {
+                    ctx.painter.extend(Shape::dashed_line(
+                        &screen,
+                        Stroke::new(2.4, color),
+                        6.0,
+                        3.0,
+                    ));
+                }
+            }
+        }
+        DragPreview::Corridor {
+            layer: dl,
+            spine_mm,
+            width_mm,
+            ..
+        } if *dl == layer => {
+            let fill = Color32::from_rgba_unmultiplied(
+                t.form_primary.r(),
+                t.form_primary.g(),
+                t.form_primary.b(),
+                75,
+            );
+            paint_ribbon_strip(ctx, spine_mm, width_mm.max(0.2), fill);
+            let screen: Vec<Pos2> = spine_mm.iter().filter_map(|&p| ctx.to_screen(p)).collect();
+            if screen.len() >= 2 {
+                ctx.painter.extend(Shape::dashed_line(
+                    &screen,
+                    Stroke::new(2.2, t.form_primary),
+                    6.0,
+                    3.0,
+                ));
+            }
+        }
+        DragPreview::RoughPart {
+            instance,
+            side,
+            to_mm,
+            rotation_deg,
+        } if outer_side(layer) == Some(*side) => {
+            let corners = part_box_corners_mm(project, *instance, *to_mm, *rotation_deg);
+            let designator = project
+                .instance(*instance)
+                .map_or_else(|| format!("#{instance}"), |i| i.designator.clone());
+            let fill = Color32::from_rgba_unmultiplied(
+                t.form_primary.r(),
+                t.form_primary.g(),
+                t.form_primary.b(),
+                80,
+            );
+            paint_rough_part_box(
+                ctx,
+                &corners,
+                &designator,
+                fill,
+                Stroke::new(2.0, t.form_primary),
+                t.form_primary,
+                t,
+            );
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure hit-testing helpers (work identically in 2D and 3D peeling view)
+// ---------------------------------------------------------------------------
+
+/// Hit-test corners on `layer` within `radius_px` screen points of `pointer`,
+/// returning the nearest corner ID.
+pub fn hit_test_corner(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+    radius_px: f32,
+) -> Option<Id> {
+    let lm = project.floorplan.layer(layer)?;
+    let board = project.board();
+    let mut best: Option<(f32, Id)> = None;
+    for corner in &lm.corners {
+        let Some(pt) = resolve_corner_on_board(&board, &corner.position) else {
+            continue;
+        };
+        let mm = pt.to_mm_f64();
+        let Some(sp) = surface.to_screen([mm[0], mm[1], z_mm]) else {
+            continue;
+        };
+        let dist = sp.distance(pointer);
+        if dist <= radius_px && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, corner.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Hit-test shared edges on `layer` within `threshold_px` screen points of `pointer`.
+pub fn hit_test_edge(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+    threshold_px: f32,
+) -> Option<Id> {
+    let lm = project.floorplan.layer(layer)?;
+    let board = project.board();
+    let mut best: Option<(f32, Id)> = None;
+    for edge in &lm.edges {
+        let Some(pts) = edge_polyline_on_board(&board, lm, edge) else {
+            continue;
+        };
+        let screen: Vec<Pos2> = pts
+            .iter()
+            .filter_map(|p| {
+                let mm = p.to_mm_f64();
+                surface.to_screen([mm[0], mm[1], z_mm])
+            })
+            .collect();
+        let dist = point_to_polyline_dist_px(pointer, &screen);
+        if dist <= threshold_px && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, edge.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Hit-test corridors on `layer`, matching within half their projected ribbon
+/// width plus `extra_px`.
+pub fn hit_test_corridor(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+    extra_px: f32,
+) -> Option<Id> {
+    let lm = project.floorplan.layer(layer)?;
+    let mut best: Option<(f32, Id)> = None;
+    for corridor in &lm.corridors {
+        if corridor.spine.len() < 2 {
+            continue;
+        }
+        let mm_pts: Vec<[f64; 2]> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+        let screen: Vec<Pos2> = mm_pts
+            .iter()
+            .filter_map(|p| surface.to_screen([p[0], p[1], z_mm]))
+            .collect();
+        let dist = point_to_polyline_dist_px(pointer, &screen);
+        let mid_mm = mm_pts[mm_pts.len() / 2];
+        let half_w_px =
+            (corridor.width_nm.to_mm_f64() as f32 * 0.5) * px_per_mm_on(surface, mid_mm, z_mm);
+        let reach = half_w_px.max(3.0) + extra_px;
+        if dist <= reach && best.is_none_or(|(bd, _)| dist < bd) {
+            best = Some((dist, corridor.id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+/// Hit-test floorplan areas on `layer` in screen space (inside outer ring,
+/// outside holes).
+pub fn hit_test_area(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+) -> Option<Id> {
+    let lm = project.floorplan.layer(layer)?;
+    let board = project.board();
+    for area in &lm.areas {
+        let Some(outer_nm) = loop_polygon_on_board(&board, lm, &area.boundary) else {
+            continue;
+        };
+        let outer_s: Vec<Pos2> = outer_nm
+            .iter()
+            .filter_map(|p| {
+                let mm = p.to_mm_f64();
+                surface.to_screen([mm[0], mm[1], z_mm])
+            })
+            .collect();
+        if outer_s.len() < 3 || !point_in_polygon_px(&outer_s, pointer) {
+            continue;
+        }
+        let in_hole = area.holes.iter().any(|h| {
+            loop_polygon_on_board(&board, lm, h).is_some_and(|ring| {
+                let hs: Vec<Pos2> = ring
+                    .iter()
+                    .filter_map(|p| {
+                        let mm = p.to_mm_f64();
+                        surface.to_screen([mm[0], mm[1], z_mm])
+                    })
+                    .collect();
+                hs.len() >= 3 && point_in_polygon_px(&hs, pointer)
+            })
+        });
+        if !in_hole {
+            return Some(area.id);
+        }
+    }
+    None
+}
+
+/// Hit-test unplaced rough parts on an outer layer (Decision 33: placed parts
+/// are ignored here).
+pub fn hit_test_rough_part(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+) -> Option<Id> {
+    let side = outer_side(layer)?;
+    for rp in &project.floorplan.rough_positions {
+        if rp.side != side || project.placement_of(rp.instance).is_some() {
+            continue;
+        }
+        let corners_mm = rough_part_corners_mm(project, rp);
+        let screen: Vec<Pos2> = corners_mm
+            .iter()
+            .filter_map(|p| surface.to_screen([p[0], p[1], z_mm]))
+            .collect();
+        if screen.len() == 4 && point_in_polygon_px(&screen, pointer) {
+            return Some(rp.instance);
+        }
+    }
+    None
+}
+
+/// Composite hit-test in interaction priority order:
+/// corner → rough part → edge → corridor → area.
+pub fn hit_test_floorplan(
+    project: &Project,
+    layer: CopperLayer,
+    surface: &dyn Surface,
+    z_mm: f64,
+    pointer: Pos2,
+) -> Option<FloorplanHit> {
+    if let Some(id) = hit_test_corner(project, layer, surface, z_mm, pointer, 7.0) {
+        return Some(FloorplanHit::Corner { layer, id });
+    }
+    if let Some(instance) = hit_test_rough_part(project, layer, surface, z_mm, pointer) {
+        return Some(FloorplanHit::RoughPart { instance });
+    }
+    if let Some(id) = hit_test_edge(project, layer, surface, z_mm, pointer, 6.0) {
+        return Some(FloorplanHit::Edge { layer, id });
+    }
+    if let Some(id) = hit_test_corridor(project, layer, surface, z_mm, pointer, 4.0) {
+        return Some(FloorplanHit::Corridor { layer, id });
+    }
+    if let Some(id) = hit_test_area(project, layer, surface, z_mm, pointer) {
+        return Some(FloorplanHit::Area { layer, id });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Geometry helpers: ear-clipping triangulation, ribbon offset, clipping hatch
+// ---------------------------------------------------------------------------
+
+/// Triangulate a simple 2D polygon (convex or concave, CW or CCW) via
+/// ear-clipping, returning vertex-index triples into `ring`.
+pub fn ear_clip_triangulate(ring: &[[f64; 2]]) -> Vec<[usize; 3]> {
+    let n = ring.len();
+    if n < 3 {
+        return Vec::new();
+    }
+    if n == 3 {
+        return vec![[0, 1, 2]];
+    }
+
+    let area2 = signed_area2_f64(ring);
+    if area2.abs() < 1e-12 {
+        return Vec::new();
+    }
+
+    // Maintain a CCW index cycle so ears are always strictly convex left turns.
+    let mut indices: Vec<usize> = if area2 > 0.0 {
+        (0..n).collect()
+    } else {
+        (0..n).rev().collect()
+    };
+
+    let mut tris = Vec::with_capacity(n - 2);
+    let mut guard = 0usize;
+    let max_iters = n * n + 16;
+
+    while indices.len() > 3 && guard < max_iters {
+        guard += 1;
+        let m = indices.len();
+        let mut clipped = false;
+
+        for i in 0..m {
+            let prev = indices[(i + m - 1) % m];
+            let curr = indices[i];
+            let next = indices[(i + 1) % m];
+            let a = ring[prev];
+            let b = ring[curr];
+            let c = ring[next];
+
+            // Must be a strictly convex vertex in CCW order.
+            if cross2(a, b, c) <= 1e-12 {
+                continue;
+            }
+
+            // No other remaining polygon vertex may lie inside or on triangle (a, b, c).
+            let contains_other = indices
+                .iter()
+                .copied()
+                .any(|k| k != prev && k != curr && k != next && point_in_tri_ccw(ring[k], a, b, c));
+            if contains_other {
+                continue;
+            }
+
+            tris.push([prev, curr, next]);
+            indices.remove(i);
+            clipped = true;
+            break;
+        }
+
+        if !clipped {
+            // Remove a collinear vertex (cross ≈ 0) if present, else stop safely.
+            if let Some(pos) = (0..m).find(|&i| {
+                let prev = indices[(i + m - 1) % m];
+                let curr = indices[i];
+                let next = indices[(i + 1) % m];
+                cross2(ring[prev], ring[curr], ring[next]).abs() <= 1e-9
+            }) {
+                indices.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    if indices.len() == 3 {
+        tris.push([indices[0], indices[1], indices[2]]);
+    }
+
+    tris
+}
+
+fn signed_area2_f64(ring: &[[f64; 2]]) -> f64 {
+    let n = ring.len();
+    let mut sum = 0.0;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        sum += a[0] * b[1] - b[0] * a[1];
+    }
+    sum
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+fn point_in_tri_ccw(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
+    const EPS: f64 = -1e-11;
+    cross2(a, b, p) >= EPS && cross2(b, c, p) >= EPS && cross2(c, a, p) >= EPS
+}
+
+/// Compute clipped parallel hatch segments at `angle_deg` spaced `spacing_mm`
+/// apart inside `outer` and outside all `holes`.
+pub fn hatch_polygon_clipped(
+    outer: &[[f64; 2]],
+    holes: &[Vec<[f64; 2]>],
+    angle_deg: f64,
+    spacing_mm: f64,
+) -> Vec<[[f64; 2]; 2]> {
+    if outer.len() < 3 || !(spacing_mm > 0.0 && spacing_mm.is_finite()) {
+        return Vec::new();
+    }
+    let (s, c) = angle_deg.to_radians().sin_cos();
+    let turn = |p: [f64; 2]| [p[0] * c + p[1] * s, -p[0] * s + p[1] * c];
+    let back = |p: [f64; 2]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c];
+
+    let mut turned_rings: Vec<Vec<[f64; 2]>> = Vec::with_capacity(1 + holes.len());
+    turned_rings.push(outer.iter().map(|&p| turn(p)).collect());
+    for h in holes {
+        if h.len() >= 3 {
+            turned_rings.push(h.iter().map(|&p| turn(p)).collect());
+        }
+    }
+
+    let (y_min, y_max) = turned_rings[0]
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p[1]), hi.max(p[1]))
+        });
+    if !(y_min.is_finite() && y_max.is_finite()) || y_max <= y_min {
+        return Vec::new();
+    }
+
+    let span = y_max - y_min;
+    let step = spacing_mm.max(span / (MAX_HATCH_LINES as f64));
+    let count = ((span / step).floor() as usize).clamp(1, MAX_HATCH_LINES);
+
+    let mut out = Vec::new();
+    let mut xs = Vec::new();
+
+    for idx in 0..count {
+        let mut y = y_min + (idx as f64 + 0.5) * step;
+        if y >= y_max - 1e-9 {
+            break;
+        }
+        // Nudge off any vertex-aligned horizontal edge to avoid degenerate boundary hits.
+        if turned_rings
+            .iter()
+            .any(|r| r.iter().any(|v| (v[1] - y).abs() < 1e-9))
+        {
+            y += 1e-6 * step;
+        }
+        xs.clear();
+        for ring in &turned_rings {
+            let n = ring.len();
+            for i in 0..n {
+                let a = ring[i];
+                let b = ring[(i + 1) % n];
+                if (a[1] > y) != (b[1] > y) {
+                    let t = (y - a[1]) / (b[1] - a[1]);
+                    xs.push(a[0] + t * (b[0] - a[0]));
+                }
+            }
+        }
+        xs.sort_by(f64::total_cmp);
+        for pair in xs.chunks_exact(2) {
+            if (pair[1] - pair[0]).abs() > 1e-6 {
+                out.push([back([pair[0], y]), back([pair[1], y])]);
+            }
+        }
+    }
+
+    out
+}
+
+/// Find a visually centered point strictly inside `outer` and outside `holes`
+/// by maximizing boundary clearance over a coarse grid inside the bounding box.
+fn label_anchor_inside(outer: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> Option<[f64; 2]> {
+    if outer.len() < 3 {
+        return None;
+    }
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &[x, y] in outer {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let w = max_x - min_x;
+    let h = max_y - min_y;
+    if !(w > 1e-6 && h > 1e-6) {
+        return None;
+    }
+
+    let mut best: Option<([f64; 2], f64)> = None;
+    const GRID: usize = 12;
+    for ix in 1..GRID {
+        for iy in 1..GRID {
+            let q = [
+                min_x + w * (ix as f64 / GRID as f64),
+                min_y + h * (iy as f64 / GRID as f64),
+            ];
+            if !point_in_polygon_mm(outer, q)
+                || holes.iter().any(|hole| point_in_polygon_mm(hole, q))
+            {
+                continue;
+            }
+            let mut d = dist_to_ring_mm(outer, q);
+            for hole in holes {
+                d = d.min(dist_to_ring_mm(hole, q));
+            }
+            if best.is_none_or(|(_, bd)| d > bd) {
+                best = Some((q, d));
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn polygon_bbox_center(ring: &[[f64; 2]]) -> [f64; 2] {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for &[x, y] in ring {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if min_x.is_finite() {
+        [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+fn point_in_polygon_mm(ring: &[[f64; 2]], p: [f64; 2]) -> bool {
+    let n = ring.len();
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a[1] > p[1]) != (b[1] > p[1]) {
+            let x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+            if p[0] < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+fn dist_to_ring_mm(ring: &[[f64; 2]], p: [f64; 2]) -> f64 {
+    let n = ring.len();
+    let mut best = f64::INFINITY;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len2 = dx * dx + dy * dy;
+        let t = if len2 > 1e-18 {
+            (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let d = (p[0] - (a[0] + t * dx)).hypot(p[1] - (a[1] + t * dy));
+        best = best.min(d);
+    }
+    best
+}
+
+fn offset_polyline_edges(spine: &[[f64; 2]], half_w: f64) -> (Vec<[f64; 2]>, Vec<[f64; 2]>) {
+    let n = spine.len();
+    let mut left = Vec::with_capacity(n);
+    let mut right = Vec::with_capacity(n);
+    if n < 2 {
+        return (left, right);
+    }
+
+    let seg_normal = |a: [f64; 2], b: [f64; 2]| -> [f64; 2] {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if len > 1e-12 {
+            [-dy / len, dx / len]
+        } else {
+            [0.0, 1.0]
+        }
+    };
+
+    for i in 0..n {
+        let normal = if i == 0 {
+            seg_normal(spine[0], spine[1])
+        } else if i + 1 == n {
+            seg_normal(spine[n - 2], spine[n - 1])
+        } else {
+            let n0 = seg_normal(spine[i - 1], spine[i]);
+            let n1 = seg_normal(spine[i], spine[i + 1]);
+            let mx = n0[0] + n1[0];
+            let my = n0[1] + n1[1];
+            let mlen = mx.hypot(my);
+            if mlen > 1e-6 {
+                let unit = [mx / mlen, my / mlen];
+                // Clamp miter factor to 1.8x so sharp bends don't spike.
+                let dot = (unit[0] * n0[0] + unit[1] * n0[1]).max(0.55);
+                [unit[0] / dot, unit[1] / dot]
+            } else {
+                n0
+            }
+        };
+        left.push([
+            spine[i][0] + normal[0] * half_w,
+            spine[i][1] + normal[1] * half_w,
+        ]);
+        right.push([
+            spine[i][0] - normal[0] * half_w,
+            spine[i][1] - normal[1] * half_w,
+        ]);
+    }
+    (left, right)
+}
+
+fn paint_ribbon_strip(
+    ctx: &FloorplanPaintCtx<'_>,
+    spine: &[[f64; 2]],
+    width_mm: f64,
+    color: Color32,
+) {
+    if spine.len() < 2 {
+        return;
+    }
+    let (left, right) = offset_polyline_edges(spine, width_mm * 0.5);
+    let mut mesh = Mesh::default();
+    for i in 0..spine.len() - 1 {
+        let (Some(l0), Some(r0), Some(l1), Some(r1)) = (
+            ctx.to_screen(left[i]),
+            ctx.to_screen(right[i]),
+            ctx.to_screen(left[i + 1]),
+            ctx.to_screen(right[i + 1]),
+        ) else {
+            continue;
+        };
+        let base = mesh.vertices.len() as u32;
+        for pos in [l0, r0, r1, l1] {
+            mesh.vertices.push(Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color,
+            });
+        }
+        mesh.indices
+            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    if !mesh.indices.is_empty() {
+        ctx.painter.add(Shape::mesh(mesh));
+    }
+}
+
+fn paint_arrowhead(
+    painter: &egui::Painter,
+    tip: Pos2,
+    back: Pos2,
+    color: Color32,
+    length: f32,
+    half_width: f32,
+) {
+    let delta = tip - back;
+    let len = delta.length();
+    if len <= 1e-3 {
+        return;
+    }
+    let d = delta / len;
+    let n = vec2(-d.y, d.x);
+    painter.add(Shape::convex_polygon(
+        vec![
+            tip,
+            tip - d * length + n * half_width,
+            tip - d * length - n * half_width,
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+fn paint_pill_label(
+    painter: &egui::Painter,
+    center: Pos2,
+    text: &str,
+    accent: Color32,
+    t: &Tokens,
+) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        type_face::semibold((t.font_small - 0.5).max(9.0)),
+        t.form_ink,
+    );
+    let pad = vec2(6.0, 2.5);
+    let rect = Rect::from_center_size(center, galley.size() + pad * 2.0);
+    painter.rect_filled(rect, rect.height() * 0.5, t.panel.gamma_multiply(0.92));
+    painter.rect_stroke(
+        rect,
+        rect.height() * 0.5,
+        Stroke::new(1.2, accent),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, t.form_ink);
+}
+
+fn polyline_screen_midpoint(pts: &[Pos2]) -> Pos2 {
+    if pts.is_empty() {
+        return Pos2::ZERO;
+    }
+    if pts.len() == 1 {
+        return pts[0];
+    }
+    let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    if total <= 1e-4 {
+        return pts[0];
+    }
+    let half = total * 0.5;
+    let mut acc = 0.0_f32;
+    for w in pts.windows(2) {
+        let seg = w[0].distance(w[1]);
+        if acc + seg >= half && seg > 1e-4 {
+            let t = ((half - acc) / seg).clamp(0.0, 1.0);
+            return w[0].lerp(w[1], t);
+        }
+        acc += seg;
+    }
+    pts[pts.len() / 2]
+}
+
+fn px_per_mm_on(surface: &dyn Surface, p: [f64; 2], z_mm: f64) -> f32 {
+    let Some(a) = surface.to_screen([p[0], p[1], z_mm]) else {
+        return 1.0;
+    };
+    let dx = surface
+        .to_screen([p[0] + 1.0, p[1], z_mm])
+        .map_or(0.0, |b| a.distance(b));
+    let dy = surface
+        .to_screen([p[0], p[1] + 1.0, z_mm])
+        .map_or(0.0, |c| a.distance(c));
+    dx.max(dy).max(1e-3)
+}
+
+fn point_to_polyline_dist_px(p: Pos2, pts: &[Pos2]) -> f32 {
+    if pts.len() < 2 {
+        return f32::INFINITY;
+    }
+    let mut best = f32::INFINITY;
+    for w in pts.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        let ab = b - a;
+        let len2 = ab.length_sq();
+        let t = if len2 > 1e-6 {
+            ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        best = best.min(p.distance(a + ab * t));
+    }
+    best
+}
+
+fn point_in_polygon_px(ring: &[Pos2], p: Pos2) -> bool {
+    let n = ring.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = ring[i];
+        let b = ring[(i + 1) % n];
+        if (a.y > p.y) != (b.y > p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if p.x < x {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_core::model::floorplan::{
+        AreaMembers, AreaUse, CornerPosition, CrossingPolicy, Floorplan, LayerMap, OrientedEdge,
+        PlanArea, PlanCorner, PlanCorridor, PlanEdge, PlanEdgeKind, PowerBranch, PowerCarrier,
+        PowerLoad, PowerRailPlan, RoughPosition,
+    };
+    use sparksmith_core::units::{Angle, Nm, PointNm};
+    use sparksmith_core::{Placement, Shared};
+
+    /// Simple 2D orthographic surface (10 px/mm, origin at (50, 50)).
+    struct Ortho2d {
+        scale: f32,
+        origin: Pos2,
+    }
+
+    impl Surface for Ortho2d {
+        fn to_screen(&self, p: [f64; 3]) -> Option<Pos2> {
+            Some(pos2(
+                self.origin.x + p[0] as f32 * self.scale,
+                self.origin.y + p[1] as f32 * self.scale,
+            ))
+        }
+    }
+
+    /// Tilted 3D peeling projection (isometric shear + vertical Z peel).
+    struct Peel3d;
+
+    impl Surface for Peel3d {
+        fn to_screen(&self, p: [f64; 3]) -> Option<Pos2> {
+            let x = 200.0 + p[0] as f32 * 8.0 - p[1] as f32 * 3.5;
+            let y = 120.0 + p[1] as f32 * 4.5 + p[0] as f32 * 1.5 - p[2] as f32 * 20.0;
+            Some(pos2(x, y))
+        }
+    }
+
+    fn pt(x: f64, y: f64) -> PointNm {
+        let res = PointNm::from_mm_f64_rounded([x, y]);
+        assert!(res.is_ok(), "valid point: {res:?}");
+        res.unwrap_or(PointNm::new(Nm::ZERO, Nm::ZERO))
+    }
+
+    fn nm(mm: f64) -> Nm {
+        let res = Nm::from_mm_f64_rounded(mm);
+        assert!(res.is_ok(), "valid nm: {res:?}");
+        res.unwrap_or(Nm::ZERO)
+    }
+
+    fn project_pt(surf: &dyn Surface, p: [f64; 3]) -> Pos2 {
+        let opt = surf.to_screen(p);
+        assert!(opt.is_some(), "expected screen projection for {p:?}");
+        opt.unwrap_or(Pos2::ZERO)
+    }
+
+    fn tri_total_area(ring: &[[f64; 2]], tris: &[[usize; 3]]) -> f64 {
+        tris.iter()
+            .map(|&[a, b, c]| cross2(ring[a], ring[b], ring[c]).abs() * 0.5)
+            .sum()
+    }
+
+    fn sample_floorplan_project() -> Project {
+        let mut project = Project::default();
+        // Build an L-shaped concave area on Top: (0,0)-(30,0)-(30,10)-(12,10)-(12,25)-(0,25)
+        let coords = [
+            (1, 0.0, 0.0),
+            (2, 30.0, 0.0),
+            (3, 30.0, 10.0),
+            (4, 12.0, 10.0),
+            (5, 12.0, 25.0),
+            (6, 0.0, 25.0),
+        ];
+        let corners: Vec<PlanCorner> = coords
+            .iter()
+            .map(|&(id, x, y)| PlanCorner {
+                id,
+                position: CornerPosition::Free { at: pt(x, y) },
+            })
+            .collect();
+        let edges: Vec<PlanEdge> = (0..6)
+            .map(|i| PlanEdge {
+                id: 10 + i as Id,
+                start: (i + 1) as Id,
+                end: ((i + 1) % 6 + 1) as Id,
+                bends: Vec::new(),
+                locked: i == 0,
+                kind: PlanEdgeKind::Interior,
+            })
+            .collect();
+        let boundary: Vec<OrientedEdge> = (0..6)
+            .map(|i| OrientedEdge {
+                edge: 10 + i as Id,
+                reversed: false,
+            })
+            .collect();
+        let area = PlanArea {
+            id: 100,
+            name: "Power stage".into(),
+            boundary,
+            holes: Vec::new(),
+            uses: vec![AreaUse::Parts, AreaUse::Pour],
+            function: Some("power".into()),
+            members: AreaMembers::default(),
+            pour_net: None,
+            purpose: "Input converter".into(),
+            rationale: None,
+        };
+        let corridor = PlanCorridor {
+            id: 200,
+            name: "USB2".into(),
+            net_groups: Vec::new(),
+            spine: vec![pt(5.0, 5.0), pt(20.0, 5.0), pt(25.0, 8.0)],
+            width_nm: nm(2.0),
+            start_order: Vec::new(),
+            end_order: Vec::new(),
+            reference_layer: Some(CopperLayer::Inner(1)),
+            crossing: CrossingPolicy::Forbid,
+            fast_lane: true,
+            rationale: None,
+        };
+
+        let fp = Floorplan {
+            layers: vec![LayerMap {
+                layer: CopperLayer::Top,
+                corners,
+                edges,
+                areas: vec![area],
+                corridors: vec![corridor],
+            }],
+            power: vec![PowerRailPlan {
+                net: 1,
+                source_instance: Some(301),
+                voltage_mv: Some(5000),
+                loads: vec![
+                    PowerLoad {
+                        instance: 302,
+                        current_ua: Some(600_000),
+                        note: String::new(),
+                    },
+                    PowerLoad {
+                        instance: 303,
+                        current_ua: None,
+                        note: String::new(),
+                    },
+                ],
+                branches: vec![PowerBranch {
+                    name: "main".into(),
+                    from: "Power stage".into(),
+                    to: "Power stage".into(),
+                    current_ua: Some(600_000),
+                    carrier: PowerCarrier::Track {
+                        width_nm: nm(1.5),
+                        layer: CopperLayer::Top,
+                    },
+                    via_count: None,
+                    rationale: None,
+                }],
+                return_net: None,
+                tie_instances: Vec::new(),
+                rationale: None,
+            }],
+            intents: Vec::new(),
+            rough_positions: vec![
+                RoughPosition {
+                    instance: 301,
+                    side: Layer::Top,
+                    position: pt(20.0, 20.0),
+                    rotation: Angle::ZERO,
+                },
+                RoughPosition {
+                    instance: 302,
+                    side: Layer::Top,
+                    position: pt(45.0, 20.0),
+                    rotation: Angle::ZERO,
+                },
+            ],
+            proposals: Vec::new(),
+            decisions: Vec::new(),
+        };
+        project.floorplan = Shared::new(fp);
+        project
+    }
+
+    #[test]
+    fn ear_clip_triangulate_covers_convex_concave_l_and_u_shapes_exactly() {
+        // Concave L-shape: 30x10 + 12x15 = 300 + 180 = 480 mm².
+        let l_shape = [
+            [0.0, 0.0],
+            [30.0, 0.0],
+            [30.0, 10.0],
+            [12.0, 10.0],
+            [12.0, 25.0],
+            [0.0, 25.0],
+        ];
+        for ring in [l_shape.to_vec(), l_shape.into_iter().rev().collect()] {
+            let tris = ear_clip_triangulate(&ring);
+            assert_eq!(tris.len(), ring.len() - 2);
+            let area = tri_total_area(&ring, &tris);
+            assert!((area - 480.0).abs() < 1e-6, "L-shape area mismatch: {area}");
+        }
+
+        // Concave U-shape: 10x10 outer minus 4x6 top notch = 100 - 24 = 76 mm².
+        let u_shape = [
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [10.0, 10.0],
+            [7.0, 10.0],
+            [7.0, 4.0],
+            [3.0, 4.0],
+            [3.0, 10.0],
+            [0.0, 10.0],
+        ];
+        let tris = ear_clip_triangulate(&u_shape);
+        assert_eq!(tris.len(), u_shape.len() - 2);
+        let area = tri_total_area(&u_shape, &tris);
+        assert!((area - 76.0).abs() < 1e-6, "U-shape area mismatch: {area}");
+    }
+
+    #[test]
+    fn hatch_segments_follow_layer_angle_and_skip_holes() {
+        let outer = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let hole = vec![[6.0, 6.0], [14.0, 6.0], [14.0, 14.0], [6.0, 14.0]];
+
+        for layer in [
+            CopperLayer::Top,
+            CopperLayer::Inner(1),
+            CopperLayer::Inner(2),
+            CopperLayer::Bottom,
+        ] {
+            let angle = hatch_angle_deg(layer);
+            let segs = hatch_polygon_clipped(&outer, std::slice::from_ref(&hole), angle, 2.5);
+            assert!(
+                !segs.is_empty(),
+                "layer {layer:?} should emit hatch segments"
+            );
+            let (s, c) = angle.to_radians().sin_cos();
+            for [a, b] in segs {
+                // Midpoint must lie inside outer and strictly outside hole.
+                let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+                assert!(point_in_polygon_mm(&outer, mid));
+                assert!(!point_in_polygon_mm(&hole, mid));
+                // Segment direction must align with `angle`.
+                let dx = b[0] - a[0];
+                let dy = b[1] - a[1];
+                let len = dx.hypot(dy);
+                let cross = ((dx / len) * s - (dy / len) * c).abs();
+                assert!(cross < 1e-5, "hatch segment deviated from {angle}°");
+            }
+        }
+    }
+
+    #[test]
+    fn format_power_current_never_prints_zero_amps() {
+        assert_eq!(format_power_current(None), "current unknown");
+        assert_eq!(format_power_current(Some(0)), "current unknown");
+        assert_eq!(format_power_current(Some(600_000)), "0.6 A");
+        assert_eq!(format_power_current(Some(5_000_000)), "5 A");
+        assert_eq!(format_power_current(Some(25_000)), "25 mA");
+        assert_eq!(format_power_current(Some(500)), "500 µA");
+    }
+
+    #[test]
+    fn rough_positions_skip_already_placed_parts_decision_33() {
+        let mut project = sample_floorplan_project();
+        let surf = Ortho2d {
+            scale: 10.0,
+            origin: Pos2::ZERO,
+        };
+        // Unplaced rough part 301 at (20, 20) hits.
+        assert_eq!(
+            hit_test_rough_part(&project, CopperLayer::Top, &surf, 0.0, pos2(200.0, 200.0)),
+            Some(301)
+        );
+
+        // Once 301 is placed on the board, Decision 33 suppresses its rough outline.
+        project.placements = Shared::new(vec![Placement {
+            instance: 301,
+            position: [20.0, 20.0],
+            rotation_deg: 0.0,
+            layer: Layer::Top,
+            locked: false,
+            fill_override: Default::default(),
+            pad_fill_overrides: Vec::new(),
+        }]);
+        assert_eq!(
+            hit_test_rough_part(&project, CopperLayer::Top, &surf, 0.0, pos2(200.0, 200.0)),
+            None
+        );
+        // Unplaced part 302 still hits.
+        assert_eq!(
+            hit_test_rough_part(&project, CopperLayer::Top, &surf, 0.0, pos2(450.0, 200.0)),
+            Some(302)
+        );
+    }
+
+    #[test]
+    fn hit_testing_works_across_2d_and_3d_surfaces_including_concave_notch() {
+        let project = sample_floorplan_project();
+        let ortho = Ortho2d {
+            scale: 10.0,
+            origin: pos2(50.0, 50.0),
+        };
+        let peel = Peel3d;
+
+        for (surf, z) in [(&ortho as &dyn Surface, 0.0), (&peel as &dyn Surface, 2.0)] {
+            // Corner 1 at (0, 0).
+            let c1 = project_pt(surf, [0.0, 0.0, z]);
+            assert_eq!(
+                hit_test_corner(&project, CopperLayer::Top, surf, z, c1, 6.0),
+                Some(1)
+            );
+            assert_eq!(
+                hit_test_floorplan(&project, CopperLayer::Top, surf, z, c1),
+                Some(FloorplanHit::Corner {
+                    layer: CopperLayer::Top,
+                    id: 1
+                })
+            );
+
+            // Edge 10 midpoint at (15, 0).
+            let e10 = project_pt(surf, [15.0, 0.0, z]);
+            assert_eq!(
+                hit_test_edge(&project, CopperLayer::Top, surf, z, e10, 6.0),
+                Some(10)
+            );
+
+            // Corridor 200 midpoint at (15, 5).
+            let corr = project_pt(surf, [15.0, 5.0, z]);
+            assert_eq!(
+                hit_test_corridor(&project, CopperLayer::Top, surf, z, corr, 4.0),
+                Some(200)
+            );
+
+            // Point inside lower leg of L-shape (5, 18) hits area 100.
+            let inside = project_pt(surf, [5.0, 18.0, z]);
+            assert_eq!(
+                hit_test_area(&project, CopperLayer::Top, surf, z, inside),
+                Some(100)
+            );
+
+            // Point in concave outside notch (20, 20) does NOT hit area 100 (hits rough part 301 instead!).
+            let notch = project_pt(surf, [20.0, 20.0, z]);
+            assert_eq!(
+                hit_test_area(&project, CopperLayer::Top, surf, z, notch),
+                None
+            );
+            assert_eq!(
+                hit_test_floorplan(&project, CopperLayer::Top, surf, z, notch),
+                Some(FloorplanHit::RoughPart { instance: 301 })
+            );
+        }
+    }
+
+    #[test]
+    fn paint_floorplan_layer_emits_shapes_in_2d_and_3d_peel_modes() {
+        let project = sample_floorplan_project();
+        let egui_ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&egui_ctx);
+
+        let drag = DragPreview::Corner {
+            layer: CopperLayer::Top,
+            corner: 4,
+            to_mm: [14.0, 12.0],
+            blocked: false,
+        };
+        let mut preview = ProposalPreview::default();
+        preview.moved_parts.push(MovedPartPreview {
+            instance: 301,
+            side: Layer::Top,
+            from_mm: [20.0, 20.0],
+            to_mm: [26.0, 20.0],
+            new_rotation_deg: 90.0,
+            designator: "U1".into(),
+        });
+
+        let ortho = Ortho2d {
+            scale: 10.0,
+            origin: pos2(50.0, 50.0),
+        };
+        let peel = Peel3d;
+
+        for (surf, z, peel_hatch, mode) in [
+            (
+                &ortho as &dyn Surface,
+                0.0,
+                false,
+                FloorplanColorMode::LayerPastel,
+            ),
+            (
+                &peel as &dyn Surface,
+                2.5,
+                true,
+                FloorplanColorMode::Function,
+            ),
+        ] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut shapes_drawn = 0usize;
+            let _ = crate::test_frame::run(&egui_ctx, input, |ui| {
+                let painter = ui.painter();
+                let mut ctx = FloorplanPaintCtx::new(surf, painter, z);
+                ctx.color_mode = mode;
+                ctx.peel_hatch = peel_hatch;
+                ctx.selected = Some(200);
+                ctx.hovered = Some(10);
+                ctx.drag_preview = Some(&drag);
+                ctx.proposal_preview = Some(&preview);
+                paint_floorplan_layer(&project, CopperLayer::Top, &ctx);
+                shapes_drawn = ui.ctx().graphics(|g| {
+                    g.get(ui.layer_id())
+                        .map_or(0, |list| list.all_entries().count())
+                });
+            });
+            assert!(
+                shapes_drawn > 10,
+                "expected rich floorplan overlay shapes (peel_hatch={peel_hatch}), got {shapes_drawn}"
+            );
+        }
+    }
+}

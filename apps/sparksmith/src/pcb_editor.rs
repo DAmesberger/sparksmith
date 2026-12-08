@@ -48,6 +48,8 @@ mod fill_paint;
 #[cfg(test)]
 mod fill_tests;
 mod fill_tool;
+mod floorplan_colors;
+mod floorplan_paint;
 mod group;
 mod keepout_tool;
 mod pad_fill_card;
