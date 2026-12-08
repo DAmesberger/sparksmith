@@ -85,6 +85,8 @@ AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request 
 
 A revision is named by the SHA-256 of the file and names its parent; an upload whose parent is not the latest revision is refused with 409 `project.diverged`, and nothing is overwritten. The project takes the visibility, licence and download choice of its latest upload. The machine name is the owner's alone: it is only in `OwnerRevision`, which only the owner's routes send; `RevisionInfo`, which a share page carries, has no field for it.
 
+Since 1.6 a project may be a remix: `ProjectUpload.remix_of` (`RemixOf`, a `ProjectRef` and a revision's SHA-256) names the project and revision it was made from. A server takes it with the project's first upload, only from an original that exists, has that revision and is public or the uploader's own, and refuses anything else with 400 `request.invalid`, in the same words whether the original is missing or private, so a private project is not revealed. It stays fixed: later uploads omit it or name the same. A share page names the original in `SharePage.remix_of` only while the original is public, and lists the project's own remixes in `remixes`: `total` counts the public and link ones, `public` names the public ones, newest first. A client of an older server reads no original and no remixes.
+
 ### Reports and the account's data
 
 | Route | Body, reply | Sign-in |

@@ -528,7 +528,8 @@ fn publishing_vectors(
     };
     use sparksmith_parts_contract::project::{
         BOM_FORMAT, Bom, BomLine, BomValue, OwnerRevision, Previews, ProjectList, ProjectRef,
-        ProjectRow, ProjectUpload, RevisionInfo, RevisionList, ShareFile, SharePage,
+        ProjectRow, ProjectUpload, RemixOf, Remixes, RevisionInfo, RevisionList, ShareFile,
+        SharePage,
     };
     use sparksmith_parts_contract::publish::{
         EntryId, EntryKind, EntryName, EntryRef, EntryVersion, GateState, ModerationAction,
@@ -623,6 +624,13 @@ fn publishing_vectors(
         project: EntryName::parse("blinky").ok_or("name")?,
     };
     let file = b"an original .sparksmith file of the fixture".to_vec();
+    let remix_of = RemixOf {
+        project: ProjectRef {
+            publisher: PublisherSlug::parse("someone-else").ok_or("slug")?,
+            project: EntryName::parse("blinky-base").ok_or("name")?,
+        },
+        revision: bytes_hash(b"the original's revision"),
+    };
     let first = RevisionInfo {
         sha256: bytes_hash(b"the parent revision"),
         parent: None,
@@ -673,6 +681,7 @@ fn publishing_vectors(
             bottom: sparksmith_parts_contract::hash::base64_encode(b"\x89PNG bottom"),
             bom: bom.clone(),
         },
+        remix_of: Some(remix_of.clone()),
     };
     let history = vec![owned(&latest)?, owned(&first)?];
     let notice = Notice {
@@ -775,6 +784,14 @@ fn publishing_vectors(
                 licence,
                 download: true,
                 bom,
+                remix_of: Some(remix_of),
+                remixes: Remixes {
+                    total: 2,
+                    public: vec![ProjectRef {
+                        publisher: PublisherSlug::parse("another-maker").ok_or("slug")?,
+                        project: EntryName::parse("blinky-remix").ok_or("name")?,
+                    }],
+                },
             }),
         ),
         ("notice.json", json(&notice)),

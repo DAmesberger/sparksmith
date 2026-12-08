@@ -46,6 +46,36 @@ pub struct ProjectUpload {
     /// The `.sparksmith` file, standard padded base64.
     pub file: String,
     pub previews: Previews,
+    /// The project and revision this one was remixed from (1.6). A server
+    /// takes it on the project's first upload, from an original that is
+    /// public or the uploader's own, and keeps it: a later upload omits it
+    /// or names the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remix_of: Option<RemixOf>,
+}
+
+/// What a remix was made from: another project and the revision of it
+/// (1.6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemixOf {
+    pub project: ProjectRef,
+    pub revision: ContentHash,
+}
+
+/// The remixes of a project as its share page lists them (1.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remixes {
+    /// Its shared remixes, public and link.
+    pub total: usize,
+    /// The public ones, newest first, at most [`MAX_LIST_ROWS`]; a link
+    /// remix is counted, never named.
+    pub public: Vec<ProjectRef>,
+}
+
+impl Remixes {
+    pub fn check(&self) -> Result<()> {
+        rows(self.public.len())
+    }
 }
 
 /// What the app makes of a revision when it syncs. The server checks them
@@ -242,6 +272,12 @@ pub struct SharePage {
     /// Whether [`ShareFile::Project`] is offered.
     pub download: bool,
     pub bom: Bom,
+    /// The original, while it is public (1.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remix_of: Option<RemixOf>,
+    /// Its remixes (1.6).
+    #[serde(default)]
+    pub remixes: Remixes,
 }
 
 /// A file of a share page, of its shown revision; served as itself, not as
