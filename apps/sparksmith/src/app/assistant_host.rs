@@ -1072,28 +1072,19 @@ impl App {
     /// or PCB layout objects, so the person sees the work live.
     fn follow_assistant_edit(&mut self, before: &sparksmith_core::Project) {
         let after = self.engine.project();
-        let pcb_changed = after.placements != before.placements
-            || after.tracks != before.tracks
-            || after.vias != before.vias
-            || after.fills != before.fills
-            || after.keepouts != before.keepouts
-            || after.board_texts != before.board_texts
-            || after.board_size != before.board_size
-            || after.board_shape != before.board_shape
-            || after.part_dimensions != before.part_dimensions;
-        let schematic_changed = after.sheets != before.sheets
-            || after.instances != before.instances
-            || after.occurrences != before.occurrences
-            || after.wires != before.wires
-            || after.labels != before.labels
-            || after.junctions != before.junctions;
-        if pcb_changed {
-            if self.workspace != super::Workspace::Pcb {
-                self.workspace = super::Workspace::Pcb;
-                self.pcb.set_3d(false);
+        match workspace_target_for_edit(before, after) {
+            Some(super::Workspace::Pcb) => {
+                if self.workspace != super::Workspace::Pcb {
+                    self.workspace = super::Workspace::Pcb;
+                    self.pcb.set_3d(false);
+                }
             }
-        } else if schematic_changed && self.workspace != super::Workspace::Schematic {
-            self.workspace = super::Workspace::Schematic;
+            Some(super::Workspace::Schematic) => {
+                if self.workspace != super::Workspace::Schematic {
+                    self.workspace = super::Workspace::Schematic;
+                }
+            }
+            Some(super::Workspace::Part) | None => {}
         }
     }
 
@@ -1462,6 +1453,81 @@ fn is_blank_plan_confirmation(
     })
 }
 
+/// Which workspace an assistant edit targeted: PCB layout (including per-part
+/// silkscreen `text_placements` and package `marking` overrides) takes
+/// precedence over schematic edits.
+fn workspace_target_for_edit(
+    before: &sparksmith_core::Project,
+    after: &sparksmith_core::Project,
+) -> Option<super::Workspace> {
+    let instance_pcb_changed = instances_differ_in_pcb_fields(&before.instances, &after.instances);
+    let pcb_changed = after.placements != before.placements
+        || after.tracks != before.tracks
+        || after.vias != before.vias
+        || after.fills != before.fills
+        || after.keepouts != before.keepouts
+        || after.board_texts != before.board_texts
+        || after.board_size != before.board_size
+        || after.board_shape != before.board_shape
+        || after.part_dimensions != before.part_dimensions
+        || instance_pcb_changed;
+    if pcb_changed {
+        return Some(super::Workspace::Pcb);
+    }
+    let schematic_changed = after.sheets != before.sheets
+        || after.occurrences != before.occurrences
+        || after.wires != before.wires
+        || after.labels != before.labels
+        || after.junctions != before.junctions
+        || instances_differ_outside_pcb_fields(&before.instances, &after.instances);
+    schematic_changed.then_some(super::Workspace::Schematic)
+}
+
+fn instances_differ_in_pcb_fields(
+    before: &[sparksmith_core::model::ComponentInstance],
+    after: &[sparksmith_core::model::ComponentInstance],
+) -> bool {
+    after
+        .iter()
+        .any(|a| match before.iter().find(|b| b.id == a.id) {
+            Some(b) => a.text_placements != b.text_placements || a.marking != b.marking,
+            None => a.board_only,
+        })
+        || before
+            .iter()
+            .any(|b| b.board_only && !after.iter().any(|a| a.id == b.id))
+}
+
+fn instances_differ_outside_pcb_fields(
+    before: &[sparksmith_core::model::ComponentInstance],
+    after: &[sparksmith_core::model::ComponentInstance],
+) -> bool {
+    let eq_non_pcb = |a: &sparksmith_core::model::ComponentInstance,
+                      b: &sparksmith_core::model::ComponentInstance| {
+        a.id == b.id
+            && a.ties == b.ties
+            && a.component == b.component
+            && a.designator == b.designator
+            && a.properties == b.properties
+            && a.representation == b.representation
+            && a.physical == b.physical
+            && a.unused_units == b.unused_units
+            && a.no_connect == b.no_connect
+            && a.functions == b.functions
+            && a.part == b.part
+            && a.pin_config == b.pin_config
+            && a.board_only == b.board_only
+            && a.population == b.population
+            && a.bom_excluded == b.bom_excluded
+            && a.placement_excluded == b.placement_excluded
+    };
+    before.len() != after.len()
+        || before
+            .iter()
+            .zip(after.iter())
+            .any(|(b, a)| !eq_non_pcb(a, b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1580,6 +1646,37 @@ mod tests {
                 }]
             }))?;
         assert!(!is_blank_plan_confirmation(&with_why, false));
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_auto_follow_keeps_pcb_for_text_placement_and_marking_edits()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let engine = sparksmith_core::Engine::demo()?;
+        let before = engine.project().clone();
+        let mut after_text = before.clone();
+        let inst = after_text.instances.first_mut().ok_or("no instance")?;
+        inst.text_placements.insert(
+            sparksmith_core::ids::GraphicId(1),
+            sparksmith_core::model::TextPlacement {
+                offset: [2.0, 1.0],
+                turn: Default::default(),
+                hidden: false,
+            },
+        );
+        assert_eq!(
+            workspace_target_for_edit(&before, &after_text),
+            Some(super::super::Workspace::Pcb)
+        );
+
+        let mut after_prop = before.clone();
+        let inst = after_prop.instances.first_mut().ok_or("no instance")?;
+        inst.designator = "U99".into();
+        assert_eq!(
+            workspace_target_for_edit(&before, &after_prop),
+            Some(super::super::Workspace::Schematic)
+        );
         Ok(())
     }
 }

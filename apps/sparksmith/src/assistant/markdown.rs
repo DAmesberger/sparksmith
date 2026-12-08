@@ -131,7 +131,7 @@ pub fn parse(text: &str) -> (Vec<Block>, bool) {
         }
         let indent = line.len() - line.trim_start().len();
         let depth = u8::try_from((indent / 2).min(4)).unwrap_or(4);
-        if let Some(rest) = ["- ", "* ", "+ "]
+        if let Some(rest) = ["- ", "* ", "+ ", "• "]
             .iter()
             .find_map(|m| trimmed.strip_prefix(m))
         {
@@ -404,5 +404,14 @@ mod tests {
         let (blocks, cut) = parse(&many);
         assert!(cut);
         assert_eq!(blocks.len(), MAX_BLOCKS);
+    }
+
+    #[test]
+    fn unicode_bullets_parse_as_list_items() {
+        let (blocks, cut) = parse("• **Parts:** ESP32 + AP2112K-3.3\n• **Board:** 30x45 mm 2L");
+        assert!(!cut);
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[0], Block::Item { .. }));
+        assert!(matches!(blocks[1], Block::Item { .. }));
     }
 }

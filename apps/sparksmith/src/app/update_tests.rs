@@ -66,3 +66,19 @@ fn restart_asks_about_unsaved_work_and_cancel_keeps_sparksmith_open() -> Fallibl
     );
     Ok(())
 }
+
+#[test]
+fn escape_closes_the_updates_window() -> Fallible {
+    let mut ax = Ax::new(Workspace::Schematic)?;
+    installed(&mut ax);
+    ax.settle();
+    assert!(ax.app.updater.is_open());
+    assert!(ax.has(
+        Role::Label,
+        "Sparksmith 9.9.9 is installed. Restart to use it."
+    ));
+    ax.key(Key::Escape);
+    ax.settle();
+    assert!(!ax.app.updater.is_open(), "Esc closes the Updates dialog");
+    Ok(())
+}

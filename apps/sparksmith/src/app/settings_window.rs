@@ -681,7 +681,7 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 7] {
+    pub(super) fn open_system_windows(&self) -> [bool; 8] {
         [
             self.messages_open,
             self.help.open,
@@ -690,6 +690,7 @@ impl super::App {
             self.sources.card_open(),
             self.project_sync.is_open(),
             self.part_publish.is_open(),
+            self.updater.is_open(),
         ]
     }
 
@@ -711,6 +712,7 @@ impl super::App {
             sources,
             project_sync,
             part_publish,
+            updates,
         ] = super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -732,6 +734,9 @@ impl super::App {
         if !part_publish {
             self.part_publish.close();
         }
+        if !updates {
+            self.updater.close();
+        }
         self.system_windows = [
             messages,
             shortcuts,
@@ -740,6 +745,7 @@ impl super::App {
             sources,
             project_sync,
             part_publish,
+            updates,
         ];
     }
 

@@ -127,9 +127,9 @@ pub struct App {
     messages: Messages,
     messages_open: bool,
     /// Messages, Keyboard shortcuts, Settings, Connect AI assistants,
-    /// library sources, project sync, and part publish preview open last
-    /// frame, in that order (`system_windows`).
-    system_windows: [bool; 7],
+    /// library sources, project sync, part publish preview, and Updates open
+    /// last frame, in that order (`system_windows`).
+    system_windows: [bool; 8],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -425,7 +425,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 7],
+            system_windows: [false; 8],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),

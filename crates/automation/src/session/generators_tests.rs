@@ -1392,3 +1392,27 @@ fn every_nc_pin_of_the_shipped_presets_refuses_a_wire() -> TestResult {
     assert_eq!(refused, 14);
     Ok(())
 }
+
+/// Attached-unit queries (`3.3V LDO`, `3.3V regulator`, `600mA LDO`) find the
+/// shipped AP2112K-3.3 LDO preset whose title writes `"3.3 V 600 mA LDO"`.
+#[test]
+fn attached_unit_search_finds_shipped_ldo_preset() -> TestResult {
+    let _context = sparksmith_core::library::standards::Context::fixture()?.enter();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let mut session = session(&root)?;
+    for words in ["3.3V LDO", "3.3V regulator", "600mA LDO"] {
+        let reply = session.dispatch(json!({"command": "project.query", "params": {
+            "query": "library.search", "params": {"query": words}}}));
+        assert_eq!(reply["ok"], true, "{words}: {reply}");
+        let generic = reply["result"]["generic"]
+            .as_array()
+            .ok_or("generic array")?;
+        assert!(
+            generic
+                .iter()
+                .any(|p| p["preset"] == "tabbed-sot25-ap2112k-3v3"),
+            "{words} missed AP2112K-3.3 preset: {reply}"
+        );
+    }
+    Ok(())
+}

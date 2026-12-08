@@ -366,7 +366,8 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
     let title = card.title.clone();
     cards::card(ui, &title, "", |ui| {
         if !card.why.is_empty() {
-            crate::assistant::markdown(ui, &card.why);
+            let formatted = format_why_bullets(&card.why);
+            crate::assistant::markdown(ui, &formatted);
         }
         let current = card.current;
         let lit = card.lit;
@@ -501,6 +502,54 @@ fn focus_current(ctx: &egui::Context, card: &QuestionCard, fields: &[egui::Id]) 
     }
 }
 
+/// Expand inline ` • ` separators in a question card's `why` summary into
+/// newline-separated markdown bullets so plans scan cleanly one item per line.
+fn format_why_bullets(why: &str) -> std::borrow::Cow<'_, str> {
+    if !why.contains(" • ") {
+        return std::borrow::Cow::Borrowed(why);
+    }
+    let mut out = String::with_capacity(why.len() + 16);
+    let mut in_code = false;
+    for (idx, line) in why.lines().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code = !in_code;
+            out.push_str(line);
+            continue;
+        }
+        if in_code || !line.contains(" • ") {
+            out.push_str(line);
+            continue;
+        }
+        let mut first = true;
+        for part in line.split(" • ") {
+            let item = part
+                .trim()
+                .strip_prefix("• ")
+                .or_else(|| part.trim().strip_prefix("- "))
+                .unwrap_or_else(|| part.trim())
+                .trim();
+            if item.is_empty() {
+                continue;
+            }
+            if !first {
+                out.push('\n');
+            }
+            if first && item.ends_with(':') {
+                out.push_str(item);
+            } else {
+                out.push_str("- ");
+                out.push_str(item);
+            }
+            first = false;
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,5 +631,23 @@ mod tests {
         );
         assert_eq!(card.summary(), "Mounting: Bare PCB");
         Ok(())
+    }
+
+    #[test]
+    fn format_why_bullets_splits_inline_bullet_runs() {
+        let plain = "- Parts: ESP32\n- Board: 30x45 mm";
+        assert_eq!(format_why_bullets(plain).as_ref(), plain);
+
+        let inline = "Parts: AP2112K-3.3, USB-C • Power: 5V → 3.3V • Board: 30×45 mm 2-layer";
+        assert_eq!(
+            format_why_bullets(inline).as_ref(),
+            "- Parts: AP2112K-3.3, USB-C\n- Power: 5V → 3.3V\n- Board: 30×45 mm 2-layer"
+        );
+
+        let prefixed = "Plan summary: • Parts: U1 • Layers: 2L";
+        assert_eq!(
+            format_why_bullets(prefixed).as_ref(),
+            "Plan summary:\n- Parts: U1\n- Layers: 2L"
+        );
     }
 }

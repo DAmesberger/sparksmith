@@ -150,6 +150,16 @@ impl Updater {
         *settings != before
     }
 
+    /// Whether the Update window is open.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Close the Update window without cancelling an in-flight download.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+
     /// Check now (Help, Settings): the window shows progress and the
     /// result, the daily interval aside, GitHub's limit not.
     pub fn check_now(&mut self, ctx: &egui::Context, settings: &UpdateSettings) {
