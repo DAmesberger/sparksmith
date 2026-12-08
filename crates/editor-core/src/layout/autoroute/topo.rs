@@ -95,12 +95,16 @@ impl TopoParams {
     }
 }
 
-/// Optional per-portal extra cost and overuse permission used by PathFinder
-/// global routing (Slice A4a).
+/// Optional per-portal extra cost, soft multipliers, and overuse permission
+/// used by PathFinder global routing (Slice A4a) and floorplan guidance.
 #[derive(Clone, Debug, Default)]
 pub struct PortalPricing {
-    /// Additional cost multiplier/penalty per `(layer_idx, portal_id)`.
+    /// Additional additive cost penalty per `(layer_idx, portal_id)`.
     pub penalties: Vec<Vec<f64>>,
+    /// Per-portal multiplicative cost factor per `(layer_idx, portal_id)`
+    /// (`1.0` when unset; `< 1.0` discounts floorplan corridors/areas, `> 1.0`
+    /// softly deters crossing Quiet/KeepClear/Isolation areas for non-members).
+    pub multipliers: Vec<Vec<f64>>,
     /// When true, portals with `clear_width_mm > 0` may be crossed even if
     /// their static single-net capacity is tight (negotiated congestion
     /// resolves overuse across rounds).
@@ -114,6 +118,29 @@ impl PortalPricing {
             .and_then(|v| v.get(portal_id as usize))
             .copied()
             .unwrap_or(0.0)
+    }
+
+    pub fn multiplier(&self, layer_idx: usize, portal_id: u32) -> f64 {
+        let m = self
+            .multipliers
+            .get(layer_idx)
+            .and_then(|v| v.get(portal_id as usize))
+            .copied()
+            .unwrap_or(1.0);
+        if m.is_finite() && m > 0.0 { m } else { 1.0 }
+    }
+
+    /// Smallest finite positive multiplier in `multipliers`, if any is `< 1.0`.
+    pub fn min_discount(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for layer in &self.multipliers {
+            for &m in layer {
+                if m.is_finite() && m > 0.0 && m < 1.0 {
+                    best = Some(best.map_or(m, |prev| prev.min(m)));
+                }
+            }
+        }
+        best
     }
 }
 
@@ -390,6 +417,21 @@ pub fn find_path(
         return TopoOutcome::Blocked { cuts: Vec::new() };
     }
 
+    // Keep the A* heuristic admissible when soft corridor/area discounts (< 1.0)
+    // reduce per-mm portal traversal cost; stays exactly 1.0 when no discounts
+    // are active so standard routing expansion order is unchanged.
+    let mut min_scale = 1.0_f64;
+    if !params.corridor_portals.is_empty()
+        && params.corridor_discount.is_finite()
+        && params.corridor_discount > 0.0
+    {
+        min_scale = min_scale.min(params.corridor_discount);
+    }
+    if let Some(m) = pricing.min_discount() {
+        min_scale = min_scale.min(m);
+    }
+    let h_scale = min_scale.clamp(0.1, 1.0);
+
     let via_cap = params.max_vias.min(4) as u8;
     let mut best_g: BTreeMap<NodeKey, f64> = BTreeMap::new();
     let mut parent: BTreeMap<NodeKey, (ParentEdge, Point)> = BTreeMap::new();
@@ -401,7 +443,7 @@ pub fn find_path(
             .get(key.layer_idx)
             .map_or(0.0, |ls| (params.layer_factor(ls.layer) - 1.0) * 0.25);
         let g = layer_penalty;
-        let h = euclid(pt, end);
+        let h = euclid(pt, end) * h_scale;
         best_g.insert(key, g);
         parent.insert(key, (ParentEdge::Start, pt));
         heap.push(Reverse((cost_key(g + h), cost_key(g), key)));
@@ -457,8 +499,14 @@ pub fn find_path(
             } else {
                 1.0
             };
+            let mult = pricing.multiplier(cur.layer_idx, pid);
+            let portal_scale = if corr < 1.0 && mult < 1.0 {
+                corr.min(mult)
+            } else {
+                corr * mult
+            };
             let congestion = pricing.penalty(cur.layer_idx, pid);
-            let next_g = cur_g + step_dist * l_factor * corr + congestion;
+            let next_g = cur_g + step_dist * l_factor * portal_scale + congestion;
             let next_key = NodeKey {
                 layer_idx: cur.layer_idx,
                 region: next_reg,
@@ -476,7 +524,7 @@ pub fn find_path(
                         mid,
                     ),
                 );
-                let h = euclid(mid, end);
+                let h = euclid(mid, end) * h_scale;
                 heap.push(Reverse((cost_key(next_g + h), cost_key(next_g), next_key)));
             }
         }
@@ -529,7 +577,7 @@ pub fn find_path(
                                 site.position,
                             ),
                         );
-                        let h = euclid(site.position, end);
+                        let h = euclid(site.position, end) * h_scale;
                         heap.push(Reverse((cost_key(next_g + h), cost_key(next_g), next_key)));
                     }
                 }

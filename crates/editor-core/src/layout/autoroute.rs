@@ -7,6 +7,7 @@
 //!   (`board.rs`) and per-net status reporting (`report.rs`).
 pub mod board;
 pub mod connect;
+pub mod floorplan;
 pub mod funnel;
 pub mod global;
 pub mod profile;
@@ -18,6 +19,7 @@ pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
 pub use connect::{
     ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,
 };
+pub use floorplan::{FloorplanGuidance, FloorplanNetHint, nets_leaving_floorplan_corridors};
 pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global};
 pub use profile::RoutingProfile;
 pub use report::{NetRouteRow, NetRouteStatus, RouteReport, route_report};

@@ -20,6 +20,24 @@ pub struct RoutingProfile {
     pub non_preferred_layer_factor: f64,
     /// Multiplier (< 1.0) inside soft corridor portals.
     pub corridor_discount: f64,
+    /// Multiplier (< 1.0) inside floorplan corridor portals.
+    #[serde(default = "default_floorplan_corridor_discount")]
+    pub floorplan_corridor_discount: f64,
+    /// Multiplier (< 1.0) inside member floorplan Routing/Pour/Return area portals.
+    #[serde(default = "default_floorplan_area_discount")]
+    pub floorplan_area_discount: f64,
+    /// Soft equivalent length penalty per via on a fast-lane corridor net, mm.
+    #[serde(default = "default_fast_lane_via_cost_mm")]
+    pub fast_lane_via_cost_mm: f64,
+    /// Soft cost multiplier for non-member nets crossing a Quiet floorplan area.
+    #[serde(default = "default_quiet_area_factor")]
+    pub quiet_area_factor: f64,
+    /// Soft cost multiplier for non-member nets crossing a KeepClear floorplan area.
+    #[serde(default = "default_keep_clear_area_factor")]
+    pub keep_clear_area_factor: f64,
+    /// Soft cost multiplier for non-member nets crossing an Isolation floorplan area.
+    #[serde(default = "default_isolation_area_factor")]
+    pub isolation_area_factor: f64,
     /// PathFinder history cost increment per overused portal round.
     pub history_increment: f64,
     /// PathFinder initial present-congestion cost multiplier.
@@ -49,6 +67,12 @@ impl Default for RoutingProfile {
             plane_layer_factor: 3.5,
             non_preferred_layer_factor: 1.6,
             corridor_discount: 0.7,
+            floorplan_corridor_discount: default_floorplan_corridor_discount(),
+            floorplan_area_discount: default_floorplan_area_discount(),
+            fast_lane_via_cost_mm: default_fast_lane_via_cost_mm(),
+            quiet_area_factor: default_quiet_area_factor(),
+            keep_clear_area_factor: default_keep_clear_area_factor(),
+            isolation_area_factor: default_isolation_area_factor(),
             history_increment: 4.0,
             present_factor_initial: 1.5,
             present_factor_growth: 1.4,
@@ -59,4 +83,28 @@ impl Default for RoutingProfile {
             detour_budget_default: 2.2,
         }
     }
+}
+
+fn default_floorplan_corridor_discount() -> f64 {
+    0.55
+}
+
+fn default_floorplan_area_discount() -> f64 {
+    0.85
+}
+
+fn default_fast_lane_via_cost_mm() -> f64 {
+    25.0
+}
+
+fn default_quiet_area_factor() -> f64 {
+    4.0
+}
+
+fn default_keep_clear_area_factor() -> f64 {
+    6.0
+}
+
+fn default_isolation_area_factor() -> f64 {
+    5.0
 }

@@ -2,6 +2,7 @@
 //! detour factors, compact lines, and cuts/blockers for open nets
 //! (`docs/design/autorouter.md` §5).
 use super::connect::own_plane_layers;
+use super::floorplan::nets_leaving_floorplan_corridors;
 use super::topo::CutReport;
 use crate::geometry::Point;
 use crate::ids::Id;
@@ -69,6 +70,7 @@ pub fn route_report(
 ) -> RouteReport {
     let graph = CopperGraph::of(project);
     let airwires = graph.airwires();
+    let fp_left_corridors = nets_leaving_floorplan_corridors(project);
 
     let mut open_by_net: BTreeMap<Id, usize> = BTreeMap::new();
     for (a, _) in &airwires {
@@ -142,7 +144,7 @@ pub fn route_report(
             .get(&net.id)
             .cloned()
             .unwrap_or((None, Vec::new()));
-        let left_corridor = left_corridors.contains(&net.id);
+        let left_corridor = left_corridors.contains(&net.id) || fp_left_corridors.contains(&net.id);
 
         let layer_tag = if layers.is_empty() {
             if !own_planes.is_empty() {

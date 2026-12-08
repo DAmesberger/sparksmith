@@ -9,6 +9,7 @@ use super::connect::{
     net_constraints, open_pair_instance_edges, own_plane_layers, plane_layers_for,
     resolve_corridor_portals,
 };
+use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::profile::RoutingProfile;
 use super::topo::{
     self, CutObstacle, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
@@ -72,6 +73,12 @@ pub struct AutorouteBrief {
     /// plane-connected nets (GND, +3V3) verify 100% connected.
     #[serde(default = "yes")]
     pub refill_pours: bool,
+    /// When true (the default) and `project.floorplan` is non-empty, steer
+    /// routing using floorplan corridors, fast lanes, area uses, and power
+    /// plans as soft preferences (never hard walls). Explicit `prefer` entries
+    /// override or extend floorplan hints on the same net.
+    #[serde(default = "yes")]
+    pub prefer_floorplan: bool,
     /// Detailed routing mode passed to `router::plan` / `pair_plan`.
     #[serde(default)]
     pub mode: RouteMode,
@@ -95,6 +102,7 @@ impl Default for AutorouteBrief {
             max_detour: None,
             rip_up_existing: false,
             refill_pours: true,
+            prefer_floorplan: true,
             mode: RouteMode::Shove,
         }
     }
@@ -151,6 +159,8 @@ pub struct GlobalPlan {
     pub negotiation_rounds: usize,
     pub priority_retries: usize,
     pub tasks: Vec<GlobalTask>,
+    /// Final deterministic priority order of task indices into `tasks`.
+    pub order: Vec<usize>,
     /// Resolved topological path per task id (when found).
     pub paths: BTreeMap<usize, TopoPath>,
     /// Unresolved cuts per net when infeasible or permanently overused.
@@ -170,6 +180,11 @@ pub fn solve_global(
     let aux = SpaceGraphAux::of(&space);
     let rules = BoardRules::of(project);
     let graph = CopperGraph::of(project);
+    let guidance = if brief.prefer_floorplan && !project.floorplan.is_empty() {
+        FloorplanGuidance::from_project(project, &space, profile)
+    } else {
+        FloorplanGuidance::default()
+    };
 
     let scope: Option<BTreeSet<Id>> = if brief.nets.is_empty() {
         None
@@ -188,20 +203,22 @@ pub fn solve_global(
         }
         pair_nets_covered.insert(dp.positive);
         pair_nets_covered.insert(dp.negative);
+        let pref = brief
+            .net_pref(project, dp.positive)
+            .or_else(|| brief.net_pref(project, dp.negative));
         let Ok((allowed_layers, via_budget)) = net_constraints(
             project,
             dp.positive,
-            brief
-                .net_pref(project, dp.positive)
-                .and_then(|p| p.max_vias)
-                .or(brief.max_vias),
+            pref.and_then(|p| p.max_vias).or(brief.max_vias),
         ) else {
             continue;
         };
-        let pref = brief.net_pref(project, dp.positive);
-        let prefer_layers = pref.map(|p| p.prefer_layers.clone()).unwrap_or_default();
-        let corridor_names = pref.map(|p| p.corridor.clone()).unwrap_or_default();
-        let priority = pref.map_or(100, |p| p.priority.saturating_add(100));
+        let fp_hint = guidance.pair_hint([dp.positive, dp.negative]);
+        let merged = merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
+        let prefer_layers = merged.prefer_layers;
+        let corridor_names = merged.corridor;
+        let priority = merged.priority;
+        let via_cost = merged.via_cost;
         let corridor_portals = resolve_corridor_portals(&space, &corridor_names);
         let style = pair::style(project, dp.positive, allowed_layers[0]);
         let envelope = 2.0 * style.width + style.gap;
@@ -251,7 +268,7 @@ pub fn solve_global(
                     prefer_layers: prefer_layers.clone(),
                     plane_layers: planes.clone(),
                     max_vias: via_budget,
-                    via_cost: profile.pair_via_cost_mm,
+                    via_cost,
                     plane_layer_factor: profile.plane_layer_factor,
                     non_preferred_factor: profile.non_preferred_layer_factor,
                     corridor_portals: corridor_portals.clone(),
@@ -285,9 +302,11 @@ pub fn solve_global(
         let class = layout::net_class(project, net);
         let width = project.rules.track_width(class).value;
         let (_, diam) = project.rules.via_size(class).value;
-        let prefer_layers = pref.map(|p| p.prefer_layers.clone()).unwrap_or_default();
-        let corridor_names = pref.map(|p| p.corridor.clone()).unwrap_or_default();
-        let priority = pref.map_or(0, |p| p.priority);
+        let merged = merge_net_prefs(pref, guidance.net_hint(net), 0, profile.via_cost_mm);
+        let prefer_layers = merged.prefer_layers;
+        let corridor_names = merged.corridor;
+        let priority = merged.priority;
+        let via_cost = merged.via_cost;
         let corridor_portals = resolve_corridor_portals(&space, &corridor_names);
         let planes = plane_layers_for(project, &[net]);
         let start_layers: Vec<CopperLayer> = allowed_layers
@@ -333,7 +352,7 @@ pub fn solve_global(
                 prefer_layers,
                 plane_layers: planes,
                 max_vias: via_budget,
-                via_cost: profile.via_cost_mm,
+                via_cost,
                 plane_layer_factor: profile.plane_layer_factor,
                 non_preferred_factor: profile.non_preferred_layer_factor,
                 corridor_portals,
@@ -365,11 +384,21 @@ pub fn solve_global(
             negotiation_rounds: 0,
             priority_retries: 0,
             tasks,
+            order,
             paths: BTreeMap::new(),
             cuts_by_net: BTreeMap::new(),
             left_corridor: BTreeSet::new(),
         };
     }
+
+    // Precompute per-task floorplan portal multipliers once before negotiation.
+    let task_multipliers: Vec<Vec<Vec<f64>>> = tasks
+        .iter()
+        .map(|task| match task.params.pair_nets {
+            Some(pair_nets) => guidance.portal_multipliers_for(&pair_nets),
+            None => guidance.portal_multipliers_for(&[task.net]),
+        })
+        .collect();
 
     let mut best_paths: BTreeMap<usize, TopoPath> = BTreeMap::new();
     let mut best_overuse = usize::MAX;
@@ -406,11 +435,13 @@ pub fn solve_global(
 
             for &tid in &order {
                 let task = &tasks[tid];
+                let multipliers = task_multipliers.get(tid).cloned().unwrap_or_default();
                 let pricing = build_pricing(
                     &space,
                     &rules,
                     &history,
                     &portal_users,
+                    multipliers,
                     task.net,
                     task.width,
                     present_fac,
@@ -545,6 +576,7 @@ pub fn solve_global(
         negotiation_rounds: total_rounds,
         priority_retries,
         tasks,
+        order,
         paths: best_paths,
         cuts_by_net: best_cuts,
         left_corridor,
@@ -559,6 +591,7 @@ fn build_pricing(
     rules: &BoardRules<'_>,
     history: &[Vec<f64>],
     portal_users: &PortalUsageTable,
+    multipliers: Vec<Vec<f64>>,
     net: Id,
     width: f64,
     present_fac: f64,
@@ -597,6 +630,7 @@ fn build_pricing(
     }
     PortalPricing {
         penalties,
+        multipliers,
         allow_overuse,
     }
 }
