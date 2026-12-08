@@ -2344,7 +2344,7 @@ fn tight_pad_escapes(project: &Project, pad: &WorldPad, width: f64) -> Vec<(Poin
 
     let mut out = Vec::new();
     for sign in [first_sign, -first_sign] {
-        for extra in [0.35, 0.65] {
+        for extra in [0.35, 0.70, 1.35, 2.10] {
             let d = 0.5 * long_side + extra;
             out.push((
                 [
@@ -2424,9 +2424,6 @@ fn try_fine_pitch_escape(
             let class = layout::net_class(&trial, net);
             let (via_drill, via_diameter) = trial.rules.via_size(class).value;
             let tented = trial.rules.effective().mask.tent_vias;
-            let space = RouteSpace::of(&trial);
-            let aux = SpaceGraphAux::of(&space);
-            let rules = BoardRules::of(&trial);
             let end_layers: Vec<CopperLayer> = allowed_layers
                 .iter()
                 .copied()
@@ -2444,7 +2441,7 @@ fn try_fine_pitch_escape(
                 via_cost: DEFAULT_VIA_COST_MM,
                 plane_layer_factor: DEFAULT_PLANE_FACTOR,
                 non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
-                corridor_portals: resolve_corridor_portals(&space, corridor),
+                corridor_portals: BTreeSet::new(),
                 corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
                 banned_portals: BTreeSet::new(),
                 banned_vias: BTreeSet::new(),
@@ -2454,44 +2451,107 @@ fn try_fine_pitch_escape(
                 instance: other_pad.instance,
                 pad: other_pad.pad,
             });
-            if let TopoOutcome::Found(tp) = topo::find_path(
-                &space,
-                &aux,
-                &rules,
-                virtual_pad.position,
-                &[pad_layer],
-                None,
-                other_pad.position,
-                &end_layers,
-                end_obj,
-                &params,
-                pricing,
-            ) && let Ok((cand, len, shoved, mut layers)) = realize_topo_path(
-                &trial,
-                &space,
-                &rules,
-                &params,
-                &tp,
-                net,
-                width,
-                via_drill,
-                via_diameter,
-                tented,
-                mode,
-                max_detour,
-                straight_mm,
-                before_drc,
-            ) {
-                if !layers.contains(&pad_layer) {
-                    layers.insert(0, pad_layer);
+            // Try routing from `esc_pt` on `pad_layer`, and if blocked on tight
+            // 2-layer breakouts, also try dropping a clean via at `esc_pt` to
+            // escape onto another allowed copper layer (e.g. Bottom).
+            let mut start_variants: Vec<(Project, CopperLayer, f64, u32)> =
+                vec![(trial.clone(), pad_layer, stub_len, max_vias)];
+            if max_vias > 0
+                && !via_hits_open_paste_pad(&trial, esc_pt, via_drill, via_diameter, ViaFill::None)
+            {
+                let via_req = ViaRequest {
+                    net,
+                    position: esc_pt,
+                    drill: via_drill,
+                    diameter: via_diameter,
+                    span: ViaSpan::Through,
+                    tented,
+                    fill: ViaFill::None,
+                };
+                for &alt_layer in allowed_layers {
+                    if alt_layer == pad_layer {
+                        continue;
+                    }
+                    let mut with_via = work.clone();
+                    let plan = router::plan(
+                        &with_via,
+                        &RouteIndex::of(&with_via),
+                        &RouteStepRequest {
+                            net,
+                            width: neck_w,
+                            layer: pad_layer,
+                            head: tight_pad.position,
+                            to: esc_pt,
+                            posture: Posture::Orthogonal,
+                            flipped: false,
+                            via: Some(via_req),
+                            via_layer: Some(alt_layer),
+                            mode: RouteMode::Walkaround,
+                            move_vias: false,
+                            max_detour: Some(1.2),
+                        },
+                    );
+                    if plan.reached && plan.via_placed {
+                        let vlen = edits_length(&plan.edits, net);
+                        if apply_routes(&mut with_via, plan.edits).is_ok()
+                            && !adds_drc_defect(before_drc, &with_via)
+                        {
+                            start_variants.push((
+                                with_via,
+                                alt_layer,
+                                vlen,
+                                max_vias.saturating_sub(1),
+                            ));
+                        }
+                    }
                 }
-                *work = cand;
-                return Some(SingleOutcome::Routed {
-                    length_mm: stub_len + len,
+            }
+            for (base_trial, start_layer, base_len, rem_vias) in start_variants {
+                let vspace = RouteSpace::of(&base_trial);
+                let vaux = SpaceGraphAux::of(&vspace);
+                let vrules = BoardRules::of(&base_trial);
+                let mut vparams = params.clone();
+                vparams.max_vias = rem_vias;
+                vparams.corridor_portals = resolve_corridor_portals(&vspace, corridor);
+                if let TopoOutcome::Found(tp) = topo::find_path(
+                    &vspace,
+                    &vaux,
+                    &vrules,
+                    virtual_pad.position,
+                    &[start_layer],
+                    None,
+                    other_pad.position,
+                    &end_layers,
+                    end_obj,
+                    &vparams,
+                    pricing,
+                ) && let Ok((cand, len, shoved, mut layers)) = realize_topo_path(
+                    &base_trial,
+                    &vspace,
+                    &vrules,
+                    &vparams,
+                    &tp,
+                    net,
+                    width,
+                    via_drill,
+                    via_diameter,
+                    tented,
+                    mode,
+                    max_detour,
                     straight_mm,
-                    shoved,
-                    layers,
-                });
+                    before_drc,
+                ) {
+                    if !layers.contains(&pad_layer) {
+                        layers.insert(0, pad_layer);
+                    }
+                    *work = cand;
+                    return Some(SingleOutcome::Routed {
+                        length_mm: base_len + len,
+                        straight_mm,
+                        shoved,
+                        layers,
+                    });
+                }
             }
         }
         None
@@ -2506,6 +2566,138 @@ fn try_fine_pitch_escape(
         && let Some(r) = try_side(work, pad_b, pad_a, &esc_b)
     {
         return Some(r);
+    }
+    // Dual-end fine-pitch escape (e.g. bridging two interleaved pads like USB-C
+    // A6 and B6 on the same fine-pitch connector): escape both pads straight
+    // along their long axes at necked width, then connect the two clear tips.
+    if !esc_a.is_empty() && !esc_b.is_empty() {
+        let layer_a = CopperLayer::from(pad_a.layer);
+        let layer_b = CopperLayer::from(pad_b.layer);
+        if allowed_layers.contains(&layer_a) && allowed_layers.contains(&layer_b) {
+            let straight_mm = euclid(pad_a.position, pad_b.position);
+            for &(pt_a, nw_a) in esc_a.iter().take(4) {
+                for &(pt_b, nw_b) in esc_b.iter().take(4) {
+                    let mut trial = work.clone();
+                    let plan_a = router::plan(
+                        &trial,
+                        &RouteIndex::of(&trial),
+                        &RouteStepRequest {
+                            net,
+                            width: nw_a,
+                            layer: layer_a,
+                            head: pad_a.position,
+                            to: pt_a,
+                            posture: Posture::Orthogonal,
+                            flipped: false,
+                            via: None,
+                            via_layer: None,
+                            mode: RouteMode::Walkaround,
+                            move_vias: false,
+                            max_detour: Some(1.2),
+                        },
+                    );
+                    if !plan_a.reached {
+                        continue;
+                    }
+                    let len_a = edits_length(&plan_a.edits, net);
+                    if apply_routes(&mut trial, plan_a.edits).is_err()
+                        || adds_drc_defect(before_drc, &trial)
+                    {
+                        continue;
+                    }
+                    let plan_b = router::plan(
+                        &trial,
+                        &RouteIndex::of(&trial),
+                        &RouteStepRequest {
+                            net,
+                            width: nw_b,
+                            layer: layer_b,
+                            head: pad_b.position,
+                            to: pt_b,
+                            posture: Posture::Orthogonal,
+                            flipped: false,
+                            via: None,
+                            via_layer: None,
+                            mode: RouteMode::Walkaround,
+                            move_vias: false,
+                            max_detour: Some(1.2),
+                        },
+                    );
+                    if !plan_b.reached {
+                        continue;
+                    }
+                    let len_b = edits_length(&plan_b.edits, net);
+                    if apply_routes(&mut trial, plan_b.edits).is_err()
+                        || adds_drc_defect(before_drc, &trial)
+                    {
+                        continue;
+                    }
+                    let class = layout::net_class(&trial, net);
+                    let (via_drill, via_diameter) = trial.rules.via_size(class).value;
+                    let tented = trial.rules.effective().mask.tent_vias;
+                    let space = RouteSpace::of(&trial);
+                    let aux = SpaceGraphAux::of(&space);
+                    let rules = BoardRules::of(&trial);
+                    let params = TopoParams {
+                        net,
+                        pair_nets: None,
+                        width: nw_a.min(nw_b),
+                        via_diameter,
+                        allowed_layers: allowed_layers.to_vec(),
+                        prefer_layers: prefer_layers.to_vec(),
+                        plane_layers: plane_layers_for(&trial, &[net]),
+                        max_vias,
+                        via_cost: DEFAULT_VIA_COST_MM,
+                        plane_layer_factor: DEFAULT_PLANE_FACTOR,
+                        non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+                        corridor_portals: resolve_corridor_portals(&space, corridor),
+                        corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+                        banned_portals: BTreeSet::new(),
+                        banned_vias: BTreeSet::new(),
+                        max_expansions: DEFAULT_MAX_EXPANSIONS,
+                    };
+                    if let TopoOutcome::Found(tp) = topo::find_path(
+                        &space,
+                        &aux,
+                        &rules,
+                        pt_a,
+                        &[layer_a],
+                        None,
+                        pt_b,
+                        &[layer_b],
+                        None,
+                        &params,
+                        pricing,
+                    ) && let Ok((cand, len, shoved, mut layers)) = realize_topo_path(
+                        &trial,
+                        &space,
+                        &rules,
+                        &params,
+                        &tp,
+                        net,
+                        nw_a.min(nw_b),
+                        via_drill,
+                        via_diameter,
+                        tented,
+                        mode,
+                        max_detour,
+                        straight_mm,
+                        before_drc,
+                    ) {
+                        if !layers.contains(&layer_a) {
+                            layers.insert(0, layer_a);
+                        }
+                        *work = cand;
+                        return Some(SingleOutcome::Routed {
+                            length_mm: len_a + len_b + len,
+                            straight_mm,
+                            shoved,
+                            layers,
+                        });
+                    }
+                }
+            }
+        }
     }
     None
 }

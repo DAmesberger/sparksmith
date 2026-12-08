@@ -112,6 +112,8 @@ impl App {
                             inputs,
                         });
                     } else {
+                        self.workflow_cards.attach_from_inputs(&inputs);
+                        self.assistant.attached_docs.clear();
                         self.assistant.follow = true;
                         self.start_run(ctx, &workflow, inputs);
                     }

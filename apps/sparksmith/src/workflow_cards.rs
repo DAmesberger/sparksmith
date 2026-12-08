@@ -302,6 +302,7 @@ impl WorkflowCards {
     /// of the same workflow waits, the offer fills that one instead: each
     /// value it gives replaces one the person has not changed.
     pub(crate) fn show_offer(&mut self, offer: Offer) -> String {
+        self.attach_from_inputs(&offer.inputs);
         let offer = self.filled(offer);
         let fields = self.offer_fields(&offer);
         let waiting = self
@@ -463,6 +464,37 @@ impl WorkflowCards {
     /// The files attached in this session, the latest last.
     pub(crate) fn attached(&self) -> &[PathBuf] {
         &self.attached
+    }
+
+    /// Remember any existing file paths carried in a workflow offer's or
+    /// start card's `inputs` so `@`-mentions and main-chat `assist.document_*`
+    /// reads can use PDFs attached on workflow cards too.
+    pub(crate) fn attach_from_inputs(&mut self, inputs: &Map<String, Value>) {
+        let mut paths = Vec::new();
+        for value in inputs.values() {
+            match value {
+                Value::String(s) => {
+                    let p = PathBuf::from(s);
+                    if p.is_file() {
+                        paths.push(p);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(s) = item.as_str() {
+                            let p = PathBuf::from(s);
+                            if p.is_file() {
+                                paths.push(p);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !paths.is_empty() {
+            self.attach(&paths);
+        }
     }
 
     /// The open project's folder, for the files a datasheet value offers.

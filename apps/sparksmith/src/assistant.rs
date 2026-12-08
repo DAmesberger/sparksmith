@@ -757,7 +757,7 @@ impl Assistant {
         let focused = ui.memory(|m| m.has_focus(Self::composer_id()));
         let chosen = egui::ScrollArea::vertical()
             .id_salt("assistant-slash-menu")
-            .max_height(self.slash_height())
+            .max_height(Self::menu_list_height())
             .show(ui, |ui| cards.slash_menu(ui, &query, focused))
             .inner;
         if let Some(id) = chosen {
@@ -778,22 +778,28 @@ impl Assistant {
         })
     }
 
-    /// The room the `/` menu takes: four rows plus its divider while it shows.
+    /// The scroll-area height of the `/` and `@` popup lists (four rows).
+    fn menu_list_height() -> f32 {
+        let t = Tokens::get();
+        4.0 * (t.control_height + t.font_small + t.space_4)
+    }
+
+    /// The room the `/` menu takes: four rows plus its divider and spacing.
     fn slash_height(&self) -> f32 {
         if !self.slash() {
             return 0.0;
         }
         let t = Tokens::get();
-        4.0 * (t.control_height + t.font_small + t.space_4) + t.space_12 + t.space_8
+        Self::menu_list_height() + t.space_12 + t.space_16
     }
 
-    /// The room the `@` list takes: four rows plus its divider while it shows.
+    /// The room the `@` list takes: four rows plus its divider and spacing.
     fn mention_height(&self) -> f32 {
         if !self.mention_search.visible() {
             return 0.0;
         }
         let t = Tokens::get();
-        4.0 * (t.control_height + t.font_small + t.space_4) + t.space_12 + t.space_8
+        Self::menu_list_height() + t.space_12 + t.space_16
     }
 
     /// The composer's cursor, as a character index (its end when unknown).
@@ -850,7 +856,7 @@ impl Assistant {
         let Some((start, query)) = mentions::active(&self.composer, self.cursor(&ctx)) else {
             return;
         };
-        let height = self.mention_height();
+        let height = Self::menu_list_height();
         let ready = self.mention_search.result();
         let ranked = ready
             .and_then(|found| found.as_ref().ok())
