@@ -98,6 +98,7 @@ const MAP: &[(&str, &[&str])] = &[
             "library",
             "model",
             "instances",
+            "units",
         ],
     ),
     (
@@ -122,8 +123,14 @@ const MAP: &[(&str, &[&str])] = &[
             "ids",
             "diagnostics",
             "units",
+            "materials",
+            "functions",
             "rules",
+            "library",
             "model",
+            "instances",
+            "nets",
+            "layout",
         ],
     ),
     (

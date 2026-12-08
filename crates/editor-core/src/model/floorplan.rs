@@ -615,6 +615,66 @@ pub enum ProposalStatus {
     Replaced,
 }
 
+/// One typed operation carried by a [`PlanProposal`]. Integer units only so
+/// `model/floorplan.rs` stays 100% free of `f64` length fields.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ProposalOp {
+    /// Move or rotate a part (updates `RoughPosition` if unplaced, or moves a
+    /// placed part via `LayoutCommand::MoveParts`).
+    MovePart {
+        instance: Id,
+        position: PointNm,
+        rotation: Angle,
+        side: Layer,
+    },
+    /// Reshape an unlocked floorplan edge's intermediate bend points.
+    ReshapeEdge {
+        layer: CopperLayer,
+        edge: Id,
+        bends: Vec<PointNm>,
+    },
+    /// Move an unlocked floorplan corner.
+    MoveCorner {
+        layer: CopperLayer,
+        corner: Id,
+        position: CornerPosition,
+    },
+    /// Reshape a corridor's spine and/or planned width.
+    ReshapeCorridor {
+        layer: CopperLayer,
+        corridor: Id,
+        spine: Vec<PointNm>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width_nm: Option<Nm>,
+    },
+    /// Move a corridor onto another copper layer.
+    ChangeCorridorLayer {
+        from_layer: CopperLayer,
+        to_layer: CopperLayer,
+        corridor: Id,
+    },
+    /// Change the carrier of a named branch in a rail's power plan.
+    SetPowerBranchCarrier {
+        net: Id,
+        branch_name: String,
+        carrier: PowerCarrier,
+    },
+    /// Add or replace a placement intent.
+    SetIntent { intent: PlacementIntent },
+}
+
+/// One engine-computed before/after metric attached to a [`PlanProposal`].
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProposalMetric {
+    pub label: String,
+    pub before: String,
+    pub after: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub improved: Option<bool>,
+}
+
 /// A recorded proposal on the floorplan.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -622,6 +682,10 @@ pub struct PlanProposal {
     pub id: Id,
     pub kind: ProposalKind,
     pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operations: Vec<ProposalOp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<ProposalMetric>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes_answered: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
