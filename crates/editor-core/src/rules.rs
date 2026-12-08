@@ -1812,7 +1812,7 @@ declare_entries!(RulesCommand in rules {
     AddLengthGroup "length_group.add" Edit "Add a length group" [in layout, returns(length_group_added)],
     EditLengthGroup "length_group.edit" Edit "Edit a length group" [in layout],
     DeleteLengthGroup "length_group.delete" Edit "Delete a length group" [in layout],
-    SetNetProfile "rules.set_net_profile" Edit "Set a net's confirmed electrical profile" [since(2, 10)],
+    SetNetProfile "rules.set_net_profile" Edit "Set a net's confirmed electrical profile" [since(4, 3)],
 });
 
 /// Apply one rules command. On failure `rules` is unchanged. Net

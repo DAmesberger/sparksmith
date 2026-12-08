@@ -41,10 +41,10 @@ use self::validate::{
 use crate::diagnostics::{Error, Result};
 use crate::ids::Id;
 use crate::model::floorplan::{
-    AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, MAX_BENDS_PER_EDGE,
-    MAX_BOUNDARY_EDGES, MAX_INTENTS, MAX_POWER_RAILS, OrientedEdge, PlacementIntent, PlanArea,
-    PlanCorner, PlanCorridor, PlanEdge, PlanEdgeKind, PowerBranch, PowerCarrier, PowerLoad,
-    PowerRailPlan, Rationale,
+    AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, DecisionOutcome,
+    MAX_BENDS_PER_EDGE, MAX_BOUNDARY_EDGES, MAX_INTENTS, MAX_POWER_RAILS, OrientedEdge,
+    PlacementIntent, PlanArea, PlanCorner, PlanCorridor, PlanEdge, PlanEdgeKind, PowerBranch,
+    PowerCarrier, PowerLoad, PowerRailPlan, ProposalKind, ProposalOp, Rationale, RoughPosition,
 };
 use crate::model::{CopperLayer, Project};
 use crate::units::{Length, PointMm, PointNm, dist2};
@@ -260,6 +260,40 @@ pub enum PlanCommand {
         #[serde(default)]
         intents: Vec<PlacementIntent>,
     },
+    /// Set explicit rough positions or compute them from floorplan intents and areas
+    /// for unplaced parts (Decision 33).
+    #[serde(rename = "plan.rough_place")]
+    RoughPlace {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        instances: Vec<Id>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        explicit: Vec<RoughPosition>,
+    },
+    /// Record an open floorplan proposal after validating its operations on a fork
+    /// and computing before/after metrics from the engine and plan notes.
+    #[serde(rename = "plan.propose")]
+    Propose {
+        kind: ProposalKind,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        operations: Vec<ProposalOp>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        notes_answered: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<Rationale>,
+    },
+    /// Decide an open floorplan proposal (Accept applies its operations atomically;
+    /// Decline or Replaced records the decision in the replayable log).
+    #[serde(rename = "plan.decide")]
+    Decide {
+        proposal: Id,
+        outcome: DecisionOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replaced_by: Option<Id>,
+        by: String,
+        #[serde(default)]
+        note: String,
+    },
 }
 
 declare_entries!(PlanCommand in plan {
@@ -275,6 +309,9 @@ declare_entries!(PlanCommand in plan {
     CorridorDelete "plan.corridor_delete" Edit "Delete a floorplan corridor" [since(1, 0)],
     PowerSet "plan.power_set" Edit "Set a power rail plan" [since(1, 0)],
     IntentSet "plan.intent_set" Edit "Set placement intents" [since(1, 0)],
+    RoughPlace "plan.rough_place" Edit "Place unplaced parts roughly on the floorplan" [since(1, 1)],
+    Propose "plan.propose" Edit "Record a fork-verified floorplan proposal" [since(1, 1)],
+    Decide "plan.decide" Edit "Accept, decline or replace a floorplan proposal" [since(1, 1)],
 });
 
 /// Result of applying a [`PlanCommand`].
@@ -288,11 +325,22 @@ pub enum PlanApplied {
     CorridorAdded {
         corridor: Id,
     },
+    ProposalAdded {
+        proposal: Id,
+    },
+    DecisionRecorded {
+        decision: Id,
+    },
 }
 
-/// Apply `command` to `project` (caller runs on a copy so failures leave the
-/// base document untouched and no-ops take no undo step).
+/// Apply `command` to `project` at revision `0` (for direct unit tests).
 pub fn apply(project: &mut Project, command: PlanCommand) -> Result<PlanApplied> {
+    apply_at(project, 0, command)
+}
+
+/// Apply `command` to `project` at `revision` (caller runs on a copy so failures
+/// leave the base document untouched and no-ops take no undo step).
+pub fn apply_at(project: &mut Project, revision: u64, command: PlanCommand) -> Result<PlanApplied> {
     match command {
         PlanCommand::AreaAdd {
             layer,
@@ -420,6 +468,73 @@ pub fn apply(project: &mut Project, command: PlanCommand) -> Result<PlanApplied>
         PlanCommand::IntentSet { mode, intents } => {
             intent_set(project, mode, intents)?;
             Ok(PlanApplied::None)
+        }
+        PlanCommand::RoughPlace {
+            instances,
+            explicit,
+        } => {
+            let report = place::compute_rough_positions(
+                project,
+                &place::RoughPlaceRequest {
+                    instances,
+                    explicit,
+                },
+            )?;
+            place::apply_rough_positions(project, &report.positions)?;
+            Ok(PlanApplied::None)
+        }
+        PlanCommand::Propose {
+            kind,
+            summary,
+            operations,
+            notes_answered,
+            rationale,
+        } => {
+            let req = propose::ProposeRequest {
+                kind,
+                summary,
+                operations,
+                notes_answered,
+                rationale,
+            };
+            let (proposal, _) = propose::propose_proposal(project, revision, req, |p| {
+                notes::evaluate_notes(p)
+                    .notes
+                    .into_iter()
+                    .map(|n| {
+                        let status = match n.status {
+                            notes::NoteStatus::Fits => "fits",
+                            notes::NoteStatus::Short => "short",
+                            notes::NoteStatus::NotEstimated => "not estimated",
+                        };
+                        let value = match n.margin {
+                            Some(margin) => format!("{status} ({margin})"),
+                            None => status.to_owned(),
+                        };
+                        (n.title, value)
+                    })
+                    .collect()
+            })?;
+            Ok(PlanApplied::ProposalAdded { proposal })
+        }
+        PlanCommand::Decide {
+            proposal,
+            outcome,
+            replaced_by,
+            by,
+            note,
+        } => {
+            let req = propose::DecideRequest {
+                proposal,
+                outcome,
+                replaced_by,
+                by,
+                note,
+            };
+            let decided = propose::decide_proposal(project, revision, req)?;
+            Ok(PlanApplied::DecisionRecorded {
+                decision: decided.decision,
+            })
         }
     }
 }

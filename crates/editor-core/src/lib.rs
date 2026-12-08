@@ -2487,7 +2487,7 @@ impl Engine {
                 // Applied to a copy, so a command that restates the floorplan
                 // takes no revision or undo step.
                 let mut next = (*candidate.project).clone();
-                let _ = plan::apply(&mut next, command)?;
+                let _ = plan::apply_at(&mut next, self.revision, command)?;
                 if next != *candidate.project {
                     candidate.project = Arc::new(next);
                 }

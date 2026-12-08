@@ -119,11 +119,13 @@ pub enum Workspace {
     Pcb,
 }
 
-/// The PCB workspace's two views of one design.
+/// The PCB workspace's three views of one design: Layout, Floorplan, and 3D.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub enum PcbView {
     #[serde(rename = "layout")]
     Layout,
+    #[serde(rename = "floorplan")]
+    Floorplan,
     #[serde(rename = "3d")]
     ThreeD,
 }

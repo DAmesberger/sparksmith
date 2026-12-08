@@ -22,7 +22,7 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (12, 1),
+        (12, 2),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
@@ -40,13 +40,13 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "layout",
-        (5, 5),
+        (5, 6),
         "Layout",
         "Place parts, route copper, vias, fills, keepouts, pairs and the board shape.",
     ),
     module_at(
         "rules",
-        (4, 2),
+        (4, 3),
         "Rules",
         "Design rules, fab profiles, net classes and impedance.",
     ),
@@ -94,9 +94,9 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "view",
-        (2, 0),
+        (2, 1),
         "View",
-        "What the window shows: workspace, sheet, 2D or 3D, and the selection.",
+        "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),
     module_at(
         "kicad",
@@ -106,9 +106,9 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "plan",
-        (1, 0),
+        (1, 1),
         "Plan",
-        "Floorplan areas, shared edges, corridors, power rails and placement intents.",
+        "Floorplan areas, shared edges, corridors, power rails, placement intents, notes, placement and proposals.",
     ),
 ];
 
