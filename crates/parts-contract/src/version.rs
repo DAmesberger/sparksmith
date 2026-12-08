@@ -49,7 +49,9 @@ pub const MAJOR: u32 = 1;
 /// `POST /v1/search/ai`, the `ai.*` codes, `account.suspended`).
 /// 5: a project's visibility changed without a new revision
 /// (`POST /v1/projects/{publisher}/{project}/visibility`).
-pub const MINOR: u32 = 5;
+/// 6: remixes (`remix_of` on `ProjectUpload` and `SharePage`, the share
+/// page's `remixes`).
+pub const MINOR: u32 = 6;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle
