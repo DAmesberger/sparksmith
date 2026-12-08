@@ -593,14 +593,16 @@ fn a_turn_at_the_persons_limit_says_which_and_continues_on_their_click() -> Fall
         "Your limit of 2 model requests was reached.",
         "Done so far:",
         "Vias: 2 added",
-        // Two requests of 1 000 tokens in and 50 out; no price anywhere.
+        // Two requests of 1 000 tokens in and 50 out on unknown/local model; no price anywhere.
         "This turn: 2000 in, 100 out",
         "This conversation: 2000 in, 100 out",
     ] {
         assert!(ax.texts.iter().any(|t| t == line), "{line}: {:?}", ax.texts);
     }
     assert!(
-        !ax.texts.iter().any(|t| t.contains("USD")),
+        !ax.texts
+            .iter()
+            .any(|t| t.contains("USD") || t.contains('$') || t.contains("est.")),
         "{:?}",
         ax.texts
     );
@@ -967,6 +969,98 @@ fn a_long_state_in_the_header_stops_short_of_its_buttons() -> Fallible {
         ax.texts
             .iter()
             .any(|t| t == "Waiting for you to answer the window's question"),
+        "{:?}",
+        ax.texts
+    );
+    Ok(())
+}
+
+/// Known BYO Anthropic and OpenAI models show an explicit approximate USD
+/// estimate alongside token counts on the summary card, while Sparksmith
+/// Account (which bills in exact EUR credits) never shows USD estimates.
+#[test]
+fn byo_models_show_usd_estimate_and_sparksmith_account_never_does() -> Fallible {
+    let usage = Usage {
+        input_tokens: 100_000,
+        cache_write_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 10_000,
+        reasoning_tokens: 0,
+    };
+    let big_reply = |model: &str| ModelReply {
+        model: model.into(),
+        content: vec![Part::text("Checked the board.")],
+        stop: StopReason::EndTurn,
+        usage,
+        usage_estimated: false,
+    };
+
+    // 1. BYO Anthropic (Claude Sonnet 4.5): 100k*$3/M + 10k*$15/M = $0.45
+    let mut ax = chat(LARGE, vec![])?;
+    let anthropic_replies = Arc::new(Mutex::new(VecDeque::from(vec![big_reply(
+        "claude-sonnet-4-5",
+    )])));
+    ax.app.assistant.model = Some(ChatModel {
+        profile: ModelProfile::anthropic("claude-sonnet-4-5"),
+        connect: Arc::new(move || {
+            Ok(Box::new(Script(Arc::clone(&anthropic_replies))) as Box<dyn ModelBackend>)
+        }),
+    });
+    send(&mut ax, "Check the board")?;
+    ax.until("anthropic turn end", idle)?;
+    ax.settle();
+    for line in [
+        "This turn: 100 k in, 10 k out · ~$0.45 est.",
+        "This conversation: 100 k in, 10 k out · ~$0.45 est.",
+    ] {
+        assert!(ax.texts.iter().any(|t| t == line), "{line}: {:?}", ax.texts);
+    }
+
+    // 2. BYO OpenAI (GPT-4.1): 100k*$2/M + 10k*$8/M = $0.28
+    let mut ax = chat(LARGE, vec![])?;
+    let openai_replies = Arc::new(Mutex::new(VecDeque::from(vec![big_reply("gpt-4.1")])));
+    ax.app.assistant.model = Some(ChatModel {
+        profile: ModelProfile::openai_compatible("gpt-4.1", 128_000),
+        connect: Arc::new(move || {
+            Ok(Box::new(Script(Arc::clone(&openai_replies))) as Box<dyn ModelBackend>)
+        }),
+    });
+    send(&mut ax, "Check the board")?;
+    ax.until("openai turn end", idle)?;
+    ax.settle();
+    for line in [
+        "This turn: 100 k in, 10 k out · ~$0.28 est.",
+        "This conversation: 100 k in, 10 k out · ~$0.28 est.",
+    ] {
+        assert!(ax.texts.iter().any(|t| t == line), "{line}: {:?}", ax.texts);
+    }
+
+    // 3. Sparksmith Account: NEVER shows USD, even if the model id is a known Claude/GPT name.
+    let mut ax = chat(LARGE, vec![])?;
+    let mut acct_profile = ModelProfile::openai_compatible("claude-sonnet-4-5", 128_000);
+    acct_profile.provider = sparksmith_assist::model::Provider::SparksmithAccount;
+    let acct_replies = Arc::new(Mutex::new(VecDeque::from(vec![big_reply(
+        "claude-sonnet-4-5",
+    )])));
+    ax.app.assistant.model = Some(ChatModel {
+        profile: acct_profile,
+        connect: Arc::new(move || {
+            Ok(Box::new(Script(Arc::clone(&acct_replies))) as Box<dyn ModelBackend>)
+        }),
+    });
+    send(&mut ax, "Check the board")?;
+    ax.until("account turn end", idle)?;
+    ax.settle();
+    for line in [
+        "This turn: 100 k in, 10 k out",
+        "This conversation: 100 k in, 10 k out",
+    ] {
+        assert!(ax.texts.iter().any(|t| t == line), "{line}: {:?}", ax.texts);
+    }
+    assert!(
+        !ax.texts
+            .iter()
+            .any(|t| t.contains("USD") || t.contains('$') || t.contains("est.")),
         "{:?}",
         ax.texts
     );

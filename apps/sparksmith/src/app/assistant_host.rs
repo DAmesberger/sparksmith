@@ -547,6 +547,9 @@ impl App {
         self.assistant.capabilities = Some(model.profile.capabilities.clone());
         // The person's limits when they set any; else none.
         self.assistant.conversation.limits = limits;
+        self.assistant
+            .conversation
+            .set_model(model.profile.provider, model.profile.model.clone());
         let budget = ai::run_budget(limits.as_ref());
         let (grant, _) = match self.chat_grant() {
             Ok(both) => both,
@@ -1263,6 +1266,7 @@ fn summary_card(
         show,
         end,
         spend: Vec::new(),
+        spend_has_usd: [false, false],
         limit: None,
     }
 }

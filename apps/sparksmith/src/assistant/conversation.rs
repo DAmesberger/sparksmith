@@ -3,8 +3,9 @@
 //! the column's header names. No egui here.
 use serde_json::Value;
 use sparksmith_assist::chat::{self, CallState, Event, Hit, Use};
+use sparksmith_assist::model::Provider;
 use sparksmith_assist::settings::Limits;
-use sparksmith_assist::usage::Usage;
+use sparksmith_assist::usage::{Usage, estimate_byo_usd, format_usd_estimate};
 
 /// Characters of a call's input or reply shown when its row is expanded.
 pub const MAX_DETAIL_CHARS: usize = 4_000;
@@ -139,6 +140,10 @@ pub struct TurnSummary {
     pub end: Option<String>,
     /// The turn's and the conversation's tokens: one line each.
     pub spend: Vec<String>,
+    /// Whether each corresponding [`Self::spend`] line includes an approximate
+    /// BYO USD estimate (for the hover tooltip; always `[false, false]` for
+    /// Sparksmith account and unknown/local models).
+    pub spend_has_usd: [bool; 2],
     /// The person's limit the turn stopped at, in words, when it stopped
     /// at one: the card offers Continue.
     pub limit: Option<LimitStop>,
@@ -202,6 +207,12 @@ pub struct Conversation {
     /// The tokens of every turn that ended, as the provider reported them.
     pub spent: Usage,
     pub spent_estimated: bool,
+    /// The active turn's provider and model id, for optional BYO USD estimates.
+    pub provider: Option<Provider>,
+    pub model: Option<String>,
+    /// Running estimated BYO USD across completed turns in this conversation.
+    pub spent_usd: Option<f64>,
+    spent_usd_complete: bool,
     /// The person's limits the turn running was given, if they set any.
     pub limits: Option<Limits>,
     /// The reply and reasoning items the current request's deltas grow.
@@ -219,6 +230,10 @@ impl Default for Conversation {
             started: None,
             spent: Usage::default(),
             spent_estimated: false,
+            provider: None,
+            model: None,
+            spent_usd: None,
+            spent_usd_complete: true,
             limits: None,
             reply_at: None,
             reasoning_at: None,
@@ -284,6 +299,23 @@ impl Conversation {
     pub fn elapsed_seconds(&self) -> f64 {
         self.started
             .map_or(0.0, |since| since.elapsed().as_secs_f64())
+    }
+
+    /// Record the provider and model id of the active turn for optional BYO
+    /// USD estimates.
+    pub fn set_model(&mut self, provider: Provider, model: String) {
+        self.provider = Some(provider);
+        self.model = Some(model);
+    }
+
+    /// Live approximate BYO USD estimate for the currently running turn, or
+    /// `None` for Sparksmith account, unknown/local models, or zero tokens.
+    pub fn live_usd_estimate(&self) -> Option<f64> {
+        let reported = self.usage.reported;
+        if reported.prompt() == 0 && reported.output_tokens == 0 {
+            return None;
+        }
+        estimate_byo_usd(self.provider?, self.model.as_deref()?, &reported)
     }
 
     /// A message sent: a turn starts.
@@ -451,11 +483,30 @@ impl Conversation {
         let turn = summary.usage.reported;
         self.spent.add(&turn);
         self.spent_estimated |= summary.usage.usage_estimated;
+        let turn_estimate = self
+            .provider
+            .zip(self.model.as_deref())
+            .and_then(|(provider, model)| estimate_byo_usd(provider, model, &turn));
+        match turn_estimate {
+            Some(usd) => {
+                *self.spent_usd.get_or_insert(0.0) += usd;
+            }
+            None => {
+                self.spent_usd_complete = false;
+            }
+        }
+        let turn_usd = turn_estimate.filter(|_| turn.prompt() > 0 || turn.output_tokens > 0);
+        let conversation_usd = self.spent_usd.filter(|_| {
+            self.spent_usd_complete && (self.spent.prompt() > 0 || self.spent.output_tokens > 0)
+        });
+        summary.spend_has_usd = [turn_usd.is_some(), conversation_usd.is_some()];
         summary.spend = spend_lines(
             &turn,
             &self.spent,
             summary.usage.usage_estimated,
             self.spent_estimated,
+            turn_usd,
+            conversation_usd,
         );
         if let chat::End::Limit { hit, .. } = end {
             summary.limit = Some(LimitStop {
@@ -540,20 +591,34 @@ fn use_words(usage: &Usage) -> String {
     )
 }
 
-/// The card's lines for a turn's and the conversation's tokens.
+/// The card's lines for a turn's and the conversation's tokens, with optional
+/// approximate BYO USD estimates when known.
 pub fn spend_lines(
     turn: &Usage,
     conversation: &Usage,
     turn_estimated: bool,
     conversation_estimated: bool,
+    turn_usd: Option<f64>,
+    conversation_usd: Option<f64>,
 ) -> Vec<String> {
     let label = |estimated| if estimated { " (estimated)" } else { "" };
+    let cost = |usd: Option<f64>| {
+        usd.map_or_else(String::new, |usd| {
+            format!(" · {}", format_usd_estimate(usd))
+        })
+    };
     vec![
-        format!("This turn: {}{}", use_words(turn), label(turn_estimated)),
         format!(
-            "This conversation: {}{}",
+            "This turn: {}{}{}",
+            use_words(turn),
+            label(turn_estimated),
+            cost(turn_usd)
+        ),
+        format!(
+            "This conversation: {}{}{}",
             use_words(conversation),
-            label(conversation_estimated)
+            label(conversation_estimated),
+            cost(conversation_usd)
         ),
     ]
 }
@@ -786,6 +851,7 @@ mod tests {
             show: vec![],
             end: None,
             spend: vec![],
+            spend_has_usd: [false, false],
             limit: None,
         }
     }
@@ -830,6 +896,44 @@ mod tests {
             ]
         );
         assert!(last.spend.iter().all(|l| !l.contains("USD")));
+        assert!(last.spend.iter().all(|l| !l.contains('$')));
+        Ok(())
+    }
+
+    #[test]
+    fn a_card_shows_byo_usd_estimates_for_known_models_and_never_for_sparksmith_account()
+    -> Result<(), String> {
+        let mut byo = Conversation::default();
+        byo.set_model(Provider::Anthropic, "claude-sonnet-4-5".into());
+        let first = Usage {
+            input_tokens: 100_000,
+            cache_write_tokens: 40_000,
+            cache_read_tokens: 200_000,
+            output_tokens: 10_000,
+            reasoning_tokens: 0,
+        };
+        byo.ended(card(1, first), &chat::End::Answered);
+        let Some(Item::Summary(summary)) = byo.items.last() else {
+            return Err(format!("{:?}", byo.items));
+        };
+        assert_eq!(
+            summary.spend,
+            [
+                "This turn: 340 k in (200 k from the cache, 40 k written to it), 10 k out · ~$0.66 est.",
+                "This conversation: 340 k in (200 k from the cache, 40 k written to it), 10 k out · ~$0.66 est.",
+            ]
+        );
+        assert_eq!(summary.spend_has_usd, [true, true]);
+
+        let mut account = Conversation::default();
+        account.set_model(Provider::SparksmithAccount, "claude-sonnet-4-5".into());
+        account.ended(card(1, first), &chat::End::Answered);
+        let Some(Item::Summary(acct_summary)) = account.items.last() else {
+            return Err(format!("{:?}", account.items));
+        };
+        assert_eq!(acct_summary.spend_has_usd, [false, false]);
+        assert!(acct_summary.spend.iter().all(|l| !l.contains('$')));
+        assert!(acct_summary.spend.iter().all(|l| !l.contains("est.")));
         Ok(())
     }
 

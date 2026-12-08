@@ -425,3 +425,119 @@ fn repeated_describe_replies_deduplicate_earlier_copies() -> Fallible {
     assert_eq!(clear_settled(&mut history, &policy), 0);
     Ok(())
 }
+
+#[test]
+fn datasheet_text_and_page_replies_clear_after_one_round_while_current_round_stays_verbatim()
+-> Fallible {
+    let policy = crate::chat::tests::config()?.policy;
+    let page_text = json!({
+        "document": "exr22.pdf",
+        "text": "PIN 1 VIN, PIN 2 GND. ".repeat(400),
+    })
+    .to_string();
+    let page_image_text = json!({
+        "document": "exr22.pdf",
+        "page": 4,
+        "text": "Pinout drawing",
+    })
+    .to_string();
+    let image = crate::model::Image {
+        media_type: "image/png".into(),
+        data: "iVBORw0KGgo=".into(),
+    };
+    let mut history = vec![
+        user("Build from @exr22.pdf."),
+        calls(&[
+            (
+                "doc1",
+                "query",
+                json!({"name": "assist.document_text", "params": {"document": "exr22.pdf", "pages": "3"}}),
+            ),
+            (
+                "doc2",
+                "query",
+                json!({"name": "assist.document_page", "params": {"document": "exr22.pdf", "page": 4}}),
+            ),
+        ]),
+        Message {
+            role: Role::User,
+            content: vec![
+                Part::ToolResult {
+                    call_id: "doc1".into(),
+                    text: page_text.clone(),
+                    error: false,
+                    images: Vec::new(),
+                },
+                Part::ToolResult {
+                    call_id: "doc2".into(),
+                    text: page_image_text.clone(),
+                    error: false,
+                    images: vec![image.clone()],
+                },
+            ],
+        },
+    ];
+    // Current round (not yet read by the model): both replies stay verbatim.
+    assert_eq!(clear_settled(&mut history, &policy), 0);
+    assert_eq!(texts(&history), vec![page_text.clone(), page_image_text]);
+
+    // Once the model reads them and moves on to the next tool call (even another datasheet page),
+    // the previous round's datasheet replies clear immediately while the new round stays verbatim.
+    let next_page = json!({
+        "document": "exr22.pdf",
+        "text": "Recommended layout. ".repeat(400),
+    })
+    .to_string();
+    history.push(calls(&[(
+        "doc3",
+        "query",
+        json!({"name": "assist.document_text", "params": {"document": "exr22.pdf", "pages": "5"}}),
+    )]));
+    history.push(results(&[("doc3", next_page.clone())]));
+
+    // KEEP_ALL must remain untouched.
+    assert_eq!(clear_settled(&mut history, &Policy::KEEP_ALL), 0);
+    assert_eq!(texts(&history)[0], page_text);
+
+    assert_eq!(clear_settled(&mut history, &policy), 2);
+    let replies = texts(&history);
+    assert!(
+        replies[0].starts_with(STUB)
+            && replies[0].contains("exr22.pdf")
+            && replies[0].contains("pages 3")
+            && replies[0].contains("assist.document_text"),
+        "{}",
+        replies[0]
+    );
+    assert!(
+        replies[1].starts_with(STUB)
+            && replies[1].contains("exr22.pdf")
+            && replies[1].contains("page 4")
+            && replies[1].contains("1 image")
+            && replies[1].contains("assist.document_page"),
+        "{}",
+        replies[1]
+    );
+    // Rendered page images were dropped from the cleared result.
+    let cleared_images: usize = history[2]
+        .content
+        .iter()
+        .map(|p| match p {
+            Part::ToolResult { images, .. } => images.len(),
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(cleared_images, 0);
+    // Current round stays verbatim.
+    assert_eq!(replies[2], next_page);
+    // Second pass is a no-op.
+    assert_eq!(clear_settled(&mut history, &policy), 0);
+
+    // Once the model answers with text and the person starts the next turn, doc3 clears too.
+    history.push(answer("Pin 1 is VIN; layout notes read."));
+    history.push(user("Now place the parts."));
+    assert_eq!(clear_settled(&mut history, &policy), 1);
+    assert!(texts(&history)[2].starts_with(STUB));
+    assert!(texts(&history)[2].contains("pages 5"));
+    Ok(())
+}

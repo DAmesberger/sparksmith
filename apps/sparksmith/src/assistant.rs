@@ -1060,12 +1060,22 @@ impl Assistant {
             if self.conversation.state == State::Running {
                 let usage = &self.conversation.usage;
                 let seconds = usage.seconds.max(self.conversation.elapsed_seconds());
+                let usd = self.conversation.live_usd_estimate();
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_secs(1));
-                kit::note(
+                let response = kit::note(
                     ui,
-                    &usage_line(usage.requests, usage.tokens, seconds, usage.usage_estimated),
+                    &usage_line(
+                        usage.requests,
+                        usage.tokens,
+                        seconds,
+                        usage.usage_estimated,
+                        usd,
+                    ),
                 );
+                if usd.is_some() {
+                    response.on_hover_text(sparksmith_assist::usage::BYO_USD_ESTIMATE_TOOLTIP);
+                }
             }
         });
     }
@@ -1095,8 +1105,14 @@ fn composer_height(ui: &Ui, chips: bool, edit_rows: usize) -> f32 {
         + t.space_8 * 2.0
 }
 
-/// "3 requests · 12 k tokens · 14 s".
-pub fn usage_line(requests: u32, tokens: u64, seconds: f64, estimated: bool) -> String {
+/// "3 requests · 12 k tokens · 14 s" (with optional " · ~$0.14 est." for BYO keys).
+pub fn usage_line(
+    requests: u32,
+    tokens: u64,
+    seconds: f64,
+    estimated: bool,
+    usd: Option<f64>,
+) -> String {
     let tokens = if tokens >= 10_000 {
         format!("{} k tokens", tokens / 1_000)
     } else {
@@ -1108,8 +1124,11 @@ pub fn usage_line(requests: u32, tokens: u64, seconds: f64, estimated: bool) -> 
     } else {
         format!("{seconds:.0} s")
     };
+    let cost = usd.map_or_else(String::new, |usd| {
+        format!(" · {}", sparksmith_assist::usage::format_usd_estimate(usd))
+    });
     format!(
-        "{} · {tokens}{estimate} · {time}",
+        "{} · {tokens}{estimate} · {time}{cost}",
         kit::counted(requests as usize, "request", "requests")
     )
 }
@@ -1497,10 +1516,14 @@ fn summary(ui: &mut Ui, card: &TurnSummary, now: &Now, last: bool, actions: &mut
                 card.usage.tokens,
                 card.usage.seconds,
                 card.usage.usage_estimated,
+                None,
             ),
         );
-        for line in &card.spend {
-            kit::note(ui, line);
+        for (index, line) in card.spend.iter().enumerate() {
+            let response = kit::note(ui, line);
+            if card.spend_has_usd.get(index).copied().unwrap_or(false) {
+                response.on_hover_text(sparksmith_assist::usage::BYO_USD_ESTIMATE_TOOLTIP);
+            }
         }
         if split && changed {
             kit::note(
@@ -1717,16 +1740,24 @@ mod tests {
     #[test]
     fn the_usage_line_counts_requests_tokens_and_time() {
         assert_eq!(
-            usage_line(1, 950, 4.2, true),
+            usage_line(1, 950, 4.2, true, None),
             "1 request · 950 tokens (estimated) · 4 s"
         );
         assert_eq!(
-            usage_line(1, 950, 4.2, false),
+            usage_line(1, 950, 4.2, false, None),
             "1 request · 950 tokens · 4 s"
         );
         assert_eq!(
-            usage_line(3, 61_400, 360.0, false),
+            usage_line(3, 61_400, 360.0, false, None),
             "3 requests · 61 k tokens · 6 min"
+        );
+        assert_eq!(
+            usage_line(3, 61_400, 360.0, false, Some(0.142)),
+            "3 requests · 61 k tokens · 6 min · ~$0.14 est."
+        );
+        assert_eq!(
+            usage_line(1, 950, 4.2, false, Some(0.002)),
+            "1 request · 950 tokens · 4 s · ~<$0.01 est."
         );
     }
 

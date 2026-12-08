@@ -536,6 +536,132 @@ fn dedup_repeated_describes(history: &mut [Message]) -> usize {
     cleared
 }
 
+struct DocumentCall {
+    entry: &'static str,
+    document: Option<String>,
+    page_spec: Option<String>,
+    outline: bool,
+}
+
+fn document_call(verb: &str, input: &Value) -> Option<DocumentCall> {
+    let (entry, params) = if verb == "query" {
+        let entry = match input["name"].as_str()? {
+            "assist.document_text" => "assist.document_text",
+            "assist.document_page" => "assist.document_page",
+            _ => return None,
+        };
+        (entry, &input["params"])
+    } else {
+        let entry = match verb {
+            "assist.document_text" => "assist.document_text",
+            "assist.document_page" => "assist.document_page",
+            _ => return None,
+        };
+        (entry, input)
+    };
+    let document = params["document"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let outline = entry == "assist.document_text" && params["outline"] == true;
+    let page_spec = if entry == "assist.document_page" {
+        params["page"].as_u64().map(|p| format!("page {p}"))
+    } else if outline {
+        Some("outline".to_owned())
+    } else if let Some(pages) = params["pages"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(format!("pages {pages}"))
+    } else if let Some(arr) = params["pages"].as_array().filter(|a| !a.is_empty()) {
+        let list: Vec<String> = arr.iter().map(|v| v.to_string()).collect();
+        Some(format!("pages {}", list.join(", ")))
+    } else {
+        None
+    };
+    Some(DocumentCall {
+        entry,
+        document,
+        page_spec,
+        outline,
+    })
+}
+
+fn document_stub(call: &DocumentCall, reply: &str, image_count: usize) -> String {
+    let parsed = serde_json::from_str::<Value>(reply).ok();
+    let doc = call
+        .document
+        .as_deref()
+        .or_else(|| parsed.as_ref().and_then(|v| v["document"].as_str()))
+        .filter(|s| !s.trim().is_empty());
+    let fallback_page = parsed
+        .as_ref()
+        .and_then(|v| v["page"].as_u64())
+        .map(|p| format!("page {p}"));
+    let page_spec = call.page_spec.as_deref().or(fallback_page.as_deref());
+    let what = match (doc, page_spec) {
+        (Some(doc), Some(pages)) => format!("datasheet {doc} ({pages})"),
+        (Some(doc), None) => format!("datasheet {doc}"),
+        (None, Some(pages)) => format!("datasheet ({pages})"),
+        (None, None) => "datasheet page".to_owned(),
+    };
+    let size = match image_count {
+        0 => format!("{} characters", reply.len()),
+        1 => format!("{} characters, 1 image", reply.len()),
+        n => format!("{} characters, {n} images", reply.len()),
+    };
+    format!(
+        "{STUB}: {what} ({size}) was read and cleared to save context. Call {} again if you need it.]",
+        call.entry
+    )
+}
+
+/// Clear read-only datasheet page replies (`assist.document_text`,
+/// `assist.document_page`) once the model has already read them and moved on
+/// to a subsequent assistant tool call or reply (older than 1 round), so raw
+/// datasheet pages and rendered page images do not accumulate across later
+/// turns.
+fn clear_settled_documents(history: &mut [Message]) -> usize {
+    let Some(last_assistant) = history.iter().rposition(|m| m.role == Role::Assistant) else {
+        return 0;
+    };
+    let mut doc_calls: std::collections::HashMap<String, DocumentCall> =
+        std::collections::HashMap::new();
+    for message in history.iter().take(last_assistant) {
+        for part in &message.content {
+            if let Part::ToolCall {
+                id, name, input, ..
+            } = part
+                && let Some(call) = document_call(name, input)
+            {
+                doc_calls.insert(id.clone(), call);
+            }
+        }
+    }
+    if doc_calls.is_empty() {
+        return 0;
+    }
+    let mut cleared = 0usize;
+    for message in history.iter_mut().take(last_assistant) {
+        for part in &mut message.content {
+            if let Part::ToolResult {
+                call_id,
+                text,
+                images,
+                error,
+            } = part
+                && !*error
+                && !text.starts_with(STUB)
+                && let Some(call) = doc_calls.get(call_id.as_str())
+                && (!images.is_empty() || (!call.outline && text.len() > SMALL_REPLY))
+            {
+                let image_count = images.len();
+                *text = document_stub(call, text, image_count);
+                images.clear();
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
 /// Clear older bulky replies once enough have piled up: how many were
 /// cleared (0 when they were left).
 pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
@@ -543,6 +669,7 @@ pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
         return 0;
     }
     let deduped = dedup_repeated_describes(history);
+    let docs = clear_settled_documents(history);
     let from = kept_from(history, policy.keep_rounds);
     let mut piled = 0usize;
     let batch_ready = history
@@ -560,9 +687,9 @@ pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
             piled >= policy.batch_chars
         });
     if !batch_ready {
-        return deduped;
+        return deduped + docs;
     }
-    deduped + clear_before(history, from, |text| text.len() >= policy.bulky_chars).0
+    deduped + docs + clear_before(history, from, |text| text.len() >= policy.bulky_chars).0
 }
 
 /// Replies this short are kept even when condensing: an edit's ids.
