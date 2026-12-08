@@ -3749,6 +3749,28 @@
     ]
   },
   {
+    "id": "command/project.sync",
+    "title": "Sync project…",
+    "summary": "Sync project from any workspace.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "command",
+      "context": "Everywhere",
+      "default_key": null,
+      "reaches": "guide/project-sync"
+    },
+    "keywords": [
+      "sync",
+      "cloud",
+      "account",
+      "revisions",
+      "history",
+      "restore",
+      "share",
+      "visibility"
+    ]
+  },
+  {
     "id": "command/route.back",
     "title": "Remove the last segment",
     "summary": "PCB › Route tool: Remove the last segment.",

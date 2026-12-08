@@ -15,6 +15,7 @@ mod replay;
 mod review_diff;
 mod run_inspect;
 mod stackup;
+mod sync;
 
 use serde_json::{Value, json};
 use sparksmith_automation::{Caller, Grant, Mode, Session, lines, live, mcp, session};
@@ -103,6 +104,7 @@ fn usage() -> String {
         plugin_bench::USAGE,
         replay::USAGE,
         run_inspect::USAGE,
+        sync::USAGE,
     ]
     .into_iter()
     .filter(|u| !u.is_empty())
@@ -467,6 +469,7 @@ fn run() -> Result<()> {
         [command, rest @ ..] if command == "mcp-replay" => replay::run(rest),
         [command, rest @ ..] if command == "run-inspect" => run_inspect::inspect(rest),
         [command, rest @ ..] if command == "run-faults" => run_inspect::faults(rest),
+        [command, rest @ ..] if command == "sync" => sync::run(rest),
         _ => Err(usage().into()),
     }
 }

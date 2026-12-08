@@ -7488,6 +7488,7 @@ dependencies = [
  "sparksmith-core",
  "sparksmith-generators",
  "sparksmith-io",
+ "sparksmith-solidcraft",
  "tempfile",
  "tokio",
 ]

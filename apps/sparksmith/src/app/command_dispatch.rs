@@ -221,6 +221,7 @@ impl App {
                 | AppCommand::OpenExample
                 | AppCommand::Save
                 | AppCommand::SaveAs
+                | AppCommand::ProjectSync
                 | AppCommand::Export
                 | AppCommand::ExportSchematicPdf
                     if self.files.busy() =>
@@ -351,6 +352,7 @@ impl App {
 
             AppCommand::Save => self.files.request(file_ui::Action::Save),
             AppCommand::SaveAs => self.files.request(file_ui::Action::SaveAs),
+            AppCommand::ProjectSync => self.open_project_sync(ctx),
             AppCommand::Export => self.files.request(file_ui::Action::Export),
             AppCommand::ExportSchematicPdf => {
                 self.files.request(file_ui::Action::ExportSchematicPdf)

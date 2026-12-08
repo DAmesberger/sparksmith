@@ -18,6 +18,7 @@ pub mod models;
 pub mod native;
 pub mod pad_outline;
 pub mod project;
+pub mod project_preview;
 pub mod scene;
 pub mod silkscreen;
 pub mod stack;

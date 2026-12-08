@@ -356,9 +356,19 @@ fn check_total(document: &[u8], recovery: Option<&[u8]>, file: &EditorFile) -> R
     Ok(())
 }
 
+/// Encode `file` into its deterministic `.sparksmith` ZIP container bytes in
+/// memory (identical byte-for-byte to [`write`]).
+pub fn encode_container_bytes(file: &EditorFile) -> Result<Vec<u8>> {
+    let document = format::encode_container_document(file)?;
+    check_total(&document, None, file)?;
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    fill(&mut cursor, &document, None, file, Method::Deflated)?;
+    Ok(cursor.into_inner())
+}
+
 /// Write the container's entries to `target`.
-fn fill(
-    target: &mut File,
+fn fill<W: Write + Seek>(
+    target: &mut W,
     document: &[u8],
     recovery: Option<&[u8]>,
     file: &EditorFile,

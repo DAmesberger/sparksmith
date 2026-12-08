@@ -339,3 +339,15 @@ fn one_asset_at_the_raised_limit_round_trips_and_one_byte_more_is_refused() -> R
     assert!(!dir.path().join("over.sparksmith").exists());
     Ok(())
 }
+
+#[test]
+fn encode_container_bytes_matches_write_container() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("mem.sparksmith");
+    let file = with_assets(vec![packed(b"solid body".to_vec(), "model/gltf-binary")])?;
+    write_container(&path, &file)?;
+    let on_disk = std::fs::read(&path)?;
+    let in_memory = encode_container_bytes(&file)?;
+    assert_eq!(in_memory, on_disk);
+    Ok(())
+}

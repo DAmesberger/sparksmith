@@ -463,6 +463,8 @@ pub enum AppCommand {
 
     Save,
     SaveAs,
+    /// Sync the open project with the user's Sparksmith account (P6).
+    ProjectSync,
     Export,
     /// Print the schematic's sheets to a PDF.
     ExportSchematicPdf,
@@ -658,6 +660,7 @@ impl Command {
                 A::New => "entry/project.new",
                 A::Open | A::OpenExample => "entry/project.open",
                 A::Save | A::SaveAs => "entry/project.save",
+                A::ProjectSync => "guide/project-sync",
                 A::Export => "entry/project.export_native",
                 A::ExportSchematicPdf => "entry/schematic.export_pdf",
                 A::Undo => "entry/project.undo",
@@ -1391,6 +1394,9 @@ fn defaults() -> Vec<Command> {
         app("file.save-as", "Save project as…", A::SaveAs)
             .chord(Chord::cmd(K::S).with_shift())
             .icon("save"),
+        app("project.sync", "Sync project…", A::ProjectSync)
+            .icon("export")
+            .keywords("sync cloud account revisions history restore share visibility"),
         app("file.export", "Export to Solidcraft…", A::Export)
             .chord(Chord::cmd(K::E).with_shift())
             .icon("save")

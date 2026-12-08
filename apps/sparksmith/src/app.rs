@@ -19,6 +19,7 @@ mod key_reveal;
 mod list_prefs;
 mod live_mcp;
 mod open_timing;
+mod project_sync;
 mod settings_ai;
 mod settings_window;
 mod shortcut_sheet;
@@ -123,7 +124,7 @@ pub struct App {
     /// Messages, Keyboard shortcuts, Settings, Connect AI assistants and
     /// the sources card open last frame, in that order
     /// (`system_windows`).
-    system_windows: [bool; 5],
+    system_windows: [bool; 6],
     /// Live MCP: assistants editing this window's project (off at start).
     live: live_mcp::LiveMcp,
     /// The update check, the Update window and Update now.
@@ -194,6 +195,7 @@ pub struct App {
     after_commit: command_dispatch::AfterCommit,
     help: help_sheet::HelpSheet,
     settings_window: settings_window::SettingsWindow,
+    project_sync: project_sync::ProjectSyncWindow,
     /// Hold ⌘ for key badges, tap ⌥ for key tips.
     reveal: key_reveal::KeyReveal,
     /// The macOS menu bar, built from the registry (`crate::menu_bar`).
@@ -415,7 +417,7 @@ impl App {
             toasts: Toasts::default(),
             messages,
             messages_open: false,
-            system_windows: [false; 5],
+            system_windows: [false; 6],
             live: Default::default(),
             updater: Default::default(),
             assistant: Default::default(),
@@ -446,6 +448,7 @@ impl App {
             after_commit: Default::default(),
             help: Default::default(),
             settings_window: Default::default(),
+            project_sync: Default::default(),
             reveal: Default::default(),
             #[cfg(target_os = "macos")]
             native_menu,
@@ -1566,6 +1569,7 @@ impl App {
             keymap_problems: _,
             palette: _,
             settings_window: _,
+            project_sync: _,
             reveal: _,
             #[cfg(target_os = "macos")]
                 native_menu: _,
@@ -2008,6 +2012,7 @@ impl App {
     fn escape_review(&mut self, ctx: &egui::Context) {
         if self.palette.is_open()
             || self.settings_window.is_open()
+            || self.project_sync.is_open()
             || self.help.open
             || ctx.any_popup_open()
             || ctx.egui_wants_keyboard_input()
@@ -2240,6 +2245,7 @@ impl eframe::App for App {
         self.sources.dialogs(&ctx);
         self.messages_window(&ctx);
         self.settings(&ctx);
+        self.project_sync_window(&ctx);
         self.live_windows(&ctx);
         self.update_windows(&ctx);
         self.resolve_context_help(&ctx);

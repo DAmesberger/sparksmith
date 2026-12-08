@@ -681,13 +681,14 @@ impl super::App {
         }
     }
 
-    pub(super) fn open_system_windows(&self) -> [bool; 5] {
+    pub(super) fn open_system_windows(&self) -> [bool; 6] {
         [
             self.messages_open,
             self.help.open,
             self.settings_window.is_open(),
             self.live.is_open(),
             self.sources.card_open(),
+            self.project_sync.is_open(),
         ]
     }
 
@@ -701,7 +702,7 @@ impl super::App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             // A key conflict asked in Settings is answered first: no.
             && !self.settings_window.drop_question();
-        let [messages, shortcuts, settings, live, sources] =
+        let [messages, shortcuts, settings, live, sources, project_sync] =
             super::system_windows::one_window(self.system_windows, now, escape);
         self.messages_open = messages;
         if !shortcuts {
@@ -717,7 +718,10 @@ impl super::App {
         if !sources {
             self.sources.close_card();
         }
-        self.system_windows = [messages, shortcuts, settings, live, sources];
+        if !project_sync {
+            self.project_sync.close();
+        }
+        self.system_windows = [messages, shortcuts, settings, live, sources, project_sync];
     }
 
     /// Settings › Libraries from the user settings and the running registry.

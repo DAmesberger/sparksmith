@@ -41,6 +41,7 @@ pub mod legacy;
 pub mod model;
 pub mod pins;
 pub mod profile;
+pub mod project_sync;
 pub mod registry;
 pub mod report;
 mod request;

@@ -413,6 +413,7 @@ impl App {
                     && !self.files.busy()
                     && !self.palette.is_open()
                     && !self.settings_window.is_open()
+                    && !self.project_sync.is_open()
                 {
                     let has_example = super::welcome::example_board_path().is_some();
                     if let Some(choice) = super::welcome::show(&ctx, layout.canvas, has_example) {

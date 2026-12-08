@@ -29,6 +29,7 @@ pub mod settings;
 pub mod shipped;
 pub mod standards;
 
+pub use persistence::container::encode_container_bytes;
 pub use persistence::{
     Conflict, DiskIdentity, InUse, SavedDocument, UnsavedCopy, WriteProtected, create_project,
     open_project, read_project, same_file, save_document, save_project, write_project,
