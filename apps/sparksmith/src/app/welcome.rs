@@ -50,12 +50,15 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
         |ui| kit::card_title(ui, "Welcome to Sparksmith", "Offline · no account required"),
         |ui| {
             ui.add_space(t.space_4);
-            ui.label(
-                RichText::new(
-                    "Open the bundled 4-layer ESP32-S31 example to explore layout and 3D right \
-                     away, or follow the 5-step guide to build your first board.",
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Open the bundled 4-layer ESP32-S31 example to explore layout and 3D right \
+                         away, or follow the 5-step guide to build your first board.",
+                    )
+                    .color(t.text_dim),
                 )
-                .color(t.text_dim),
+                .wrap(),
             );
             ui.add_space(t.space_12);
             ui.horizontal_wrapped(|ui| {
@@ -91,12 +94,15 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
             } else {
                 "Ctrl+P"
             };
-            ui.label(
-                RichText::new(format!(
-                    "D  Layout / 3D   ·   {palette_key}  Commands   ·   F1  Offline help"
-                ))
-                .size(t.font_small)
-                .color(t.text_dim),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "D  Layout / 3D   ·   {palette_key}  Commands   ·   F1  Offline help"
+                    ))
+                    .size(t.font_small)
+                    .color(t.text_dim),
+                )
+                .wrap(),
             );
             ui.add_space(t.space_8);
             if ui_kit::button(ui, "Start with empty board", Button::Ghost).clicked() {

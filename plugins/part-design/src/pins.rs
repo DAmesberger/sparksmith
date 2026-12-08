@@ -879,10 +879,39 @@ fn chunk_edit(
     }
     let mut pins = Vec::new();
     let mut seen = Vec::new();
+    let present_nums: Vec<u32> = chunk
+        .pins
+        .iter()
+        .filter_map(|r| r.number.text().parse::<u32>().ok())
+        .collect();
     for row in &chunk.pins {
         let number = row.number.text();
         if number.is_empty() || row.name.trim().is_empty() {
             return Err("Give every row its number and its name as the table prints them.".into());
+        }
+        if no_type(&number) {
+            let missing_hint = if state.terminals > 0 {
+                let missing: Vec<String> = (1..=state.terminals)
+                    .filter(|n| !present_nums.contains(n))
+                    .map(|n| n.to_string())
+                    .collect();
+                if missing.is_empty() {
+                    " All terminals of this package are already numbered, so omit rows that print a dash in this package's column.".into()
+                } else {
+                    format!(
+                        " Unnumbered terminal(s) on this {}-pin package: {}. Give the actual pin number from the pinout diagram if this row belongs to this package, or omit the row if this package does not have it.",
+                        state.terminals,
+                        missing.join(", ")
+                    )
+                }
+            } else {
+                " Give the actual pin number from the package pinout diagram, or omit the row if this package does not have it.".into()
+            };
+            return Err(format!(
+                "Row '{}' has placeholder pin number '{}', not a package terminal number.{missing_hint}",
+                row.name.trim(),
+                number
+            ));
         }
         if row.functions.len() > MAX_FUNCTIONS {
             return Err(format!(
@@ -2463,5 +2492,12 @@ mod nc_tests {
         }
         assert!(!is_nc_code("I/O"));
         assert!(lookup_type(&map, "I/O").is_none());
+    }
+
+    #[test]
+    fn placeholder_dash_pin_number_is_refused_with_missing_terminal_hint() {
+        assert!(no_type("\u{2014}"));
+        assert!(no_type("-"));
+        assert!(!no_type("4"));
     }
 }
