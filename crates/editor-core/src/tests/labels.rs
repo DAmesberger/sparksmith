@@ -630,3 +630,334 @@ fn unicode_case_pairs_and_tilde_id_collisions_reconcile_and_validate() -> Result
     );
     Ok(())
 }
+
+#[test]
+fn connect_net_label_single_pin_local_and_undo() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [10.0, 20.0])?;
+    let rev_before = engine.revision();
+
+    // Exercise the wire schema with omitted optional fields (sheet, kind, stub).
+    let cmd: C = serde_json::from_value(serde_json::json!({
+        "command": "schematic.connect_net_label",
+        "params": {
+            "name": "I2C_SDA",
+            "pins": [{"instance": u1, "terminal": 5}]
+        }
+    }))?;
+    run(&mut engine, cmd)?;
+    assert_eq!(engine.revision(), rev_before + 1);
+
+    let project = engine.project();
+    assert_eq!(project.labels.len(), 1);
+    assert_eq!(project.wires.len(), 1);
+    let label = &project.labels[0];
+    assert_eq!(label.name, "I2C_SDA");
+    assert_eq!(label.kind, LabelKind::Local);
+    assert!(!label.manual);
+    assert_eq!(label.rotation, Rotation::R0);
+    // Pin 5 is on the right side of U1 at [15.0, 20.0]; default stub is 2.54 mm outward (+x).
+    assert_eq!(label.position, pt([17.54, 20.0]));
+    let net_id = net_of(&engine, ep(u1, 5))?;
+    assert_eq!(project.net_name(net_id), "I2C_SDA");
+    assert!(label_overlaps(project, project.sheets.first()).is_empty());
+
+    // One undo step removes both wire and label.
+    engine.undo()?;
+    assert!(engine.project().labels.is_empty());
+    assert!(engine.project().wires.is_empty());
+    Ok(())
+}
+
+#[test]
+fn connect_net_label_multi_pin_power_batch_and_single_undo() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [0.0, 0.0])?;
+    let c1 = place(&mut engine, &f, "C1", [30.0, 0.0])?;
+    let j1 = place(&mut engine, &f, "J1", [60.0, 0.0])?;
+    let rev_before = engine.revision();
+
+    let ground = LabelKind::Power {
+        style: PowerStyle::Ground,
+    };
+    run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "GND".into(),
+            kind: ground,
+            pins: vec![ep(u1, 11), ep(c1, 2), ep(j1, 5)],
+            stub: None,
+        },
+    )?;
+    assert_eq!(engine.revision(), rev_before + 1, "one atomic step");
+
+    let project = engine.project();
+    assert_eq!(project.labels.len(), 3);
+    assert_eq!(project.wires.len(), 3);
+
+    // All three pins share the single GND net.
+    let n_u1 = net_of(&engine, ep(u1, 11))?;
+    let n_c1 = net_of(&engine, ep(c1, 2))?;
+    let n_j1 = net_of(&engine, ep(j1, 5))?;
+    assert_eq!(n_u1, n_c1);
+    assert_eq!(n_c1, n_j1);
+    assert_eq!(project.net_name(n_u1), "GND");
+    let net = project
+        .net(n_u1)
+        .ok_or_else(|| Error::Invalid("GND net".into()))?;
+    assert_eq!(net.terminals.len(), 3);
+    assert!(label_overlaps(project, project.sheets.first()).is_empty());
+
+    // One undo removes all three power ports and their wires.
+    engine.undo()?;
+    assert!(engine.project().labels.is_empty());
+    assert!(engine.project().wires.is_empty());
+    Ok(())
+}
+
+#[test]
+fn connect_net_label_places_outward_on_all_four_directions() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [0.0, 0.0])?;
+
+    // Pin 2 = left [-5, 0], pin 5 = right [5, 0], pin 8 = top [0, 5], pin 11 = bottom [0, -5].
+    let cases = [
+        (2u32, "SIG_L", [-7.54, 0.0], Rotation::R180),
+        (5u32, "SIG_R", [7.54, 0.0], Rotation::R0),
+        (8u32, "SIG_T", [0.0, 7.54], Rotation::R90),
+        (11u32, "SIG_B", [0.0, -7.54], Rotation::R270),
+    ];
+    for (pin, name, expected_pos, expected_rot) in cases {
+        run(
+            &mut engine,
+            C::ConnectNetLabel {
+                sheet: None,
+                name: name.into(),
+                kind: LabelKind::Local,
+                pins: vec![ep(u1, pin)],
+                stub: None,
+            },
+        )?;
+        let label = engine
+            .project()
+            .labels
+            .iter()
+            .find(|l| l.name == name)
+            .ok_or_else(|| Error::Invalid("label".into()))?;
+        assert_eq!(label.position, pt(expected_pos), "{name} outward position");
+        assert_eq!(label.rotation, expected_rot, "{name} outward rotation");
+    }
+
+    // Power ports on horizontal & vertical pins of a second part:
+    // custom stub = 5 mm, GND points down on bottom/horizontal, up on top; 3V3 points up on top/horizontal, down on bottom.
+    let u2 = place(&mut engine, &f, "U2", [40.0, 0.0])?;
+    let ground = LabelKind::Power {
+        style: PowerStyle::Ground,
+    };
+    let supply = LabelKind::Power {
+        style: PowerStyle::Bar,
+    };
+    let stub_5mm = Some(crate::units::Nm::from_mm_f64_rounded(5.0)?);
+    run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "GND".into(),
+            kind: ground,
+            pins: vec![ep(u2, 2), ep(u2, 11)],
+            stub: stub_5mm,
+        },
+    )?;
+    run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "3V3".into(),
+            kind: supply,
+            pins: vec![ep(u2, 5), ep(u2, 8)],
+            stub: stub_5mm,
+        },
+    )?;
+    let project = engine.project();
+    let label_on = |inst: Id, t: u32| -> Result<&crate::model::Label> {
+        let end = ep(inst, t);
+        project
+            .labels
+            .iter()
+            .find(|l| labels::attached_pin(project, l) == Some(end))
+            .ok_or_else(|| Error::Invalid("attached label".into()))
+    };
+    assert_eq!(label_on(u2, 2)?.position, pt([30.0, 0.0]));
+    assert_eq!(label_on(u2, 2)?.rotation, Rotation::R0);
+    assert_eq!(label_on(u2, 11)?.position, pt([40.0, -10.0]));
+    assert_eq!(label_on(u2, 11)?.rotation, Rotation::R0);
+    assert_eq!(label_on(u2, 5)?.position, pt([50.0, 0.0]));
+    assert_eq!(label_on(u2, 5)?.rotation, Rotation::R0);
+    assert_eq!(label_on(u2, 8)?.position, pt([40.0, 10.0]));
+    assert_eq!(label_on(u2, 8)?.rotation, Rotation::R0);
+
+    let overlaps = label_overlaps(project, project.sheets.first());
+    assert!(overlaps.is_empty(), "{overlaps:#?}");
+    Ok(())
+}
+
+#[test]
+fn connect_net_label_error_atomicity_leaves_project_untouched() -> Result<()> {
+    let mut engine = Engine::default();
+    let nc_part = component(
+        &mut engine,
+        &Spec {
+            name: "WithNc",
+            terminals: vec![
+                (1, "A", passive()),
+                (2, "NC", crate::library::TerminalClass::DeviceNc),
+            ],
+            units: vec![(1, "A", vec![(1, [-5.0, 0.0]), (2, [5.0, 0.0])])],
+            package: vec![(1, "1"), (2, "2")],
+            mapping: vec![(1, 1), (2, 2)],
+            physical: true,
+        },
+    )?;
+    let x1 = place(&mut engine, &nc_part, "X1", [0.0, 0.0])?;
+    let sheet2 = match run(
+        &mut engine,
+        C::AddSheet {
+            name: Some("Power".into()),
+            paper: None,
+            orientation: None,
+        },
+    )? {
+        Outcome::SheetAdded { sheet } => sheet,
+        other => return Err(Error::Invalid(format!("unexpected {other:?}"))),
+    };
+    prime_history(&mut engine)?;
+    let kept = Snapshot::of(&engine);
+
+    // 1. Batch with valid first pin + unknown terminal on second pin fails atomically.
+    let err = run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "SIG".into(),
+            kind: LabelKind::Local,
+            pins: vec![ep(x1, 1), ep(x1, 99)],
+            stub: None,
+        },
+    );
+    assert!(matches!(err, Err(Error::NotFound(_))), "{err:?}");
+    let msg = err.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(!msg.contains("TerminalId("), "plain English error: {msg}");
+    kept.assert_kept(&engine, "unknown terminal");
+
+    // 2. Batch with valid first pin + DeviceNc second pin fails atomically.
+    let err = run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "SIG".into(),
+            kind: LabelKind::Local,
+            pins: vec![ep(x1, 1), ep(x1, 2)],
+            stub: None,
+        },
+    );
+    assert!(matches!(err, Err(Error::Conflict(_))), "{err:?}");
+    kept.assert_kept(&engine, "device NC pin");
+
+    // 3. Pin not on the explicitly specified sheet fails atomically.
+    let err = run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: Some(sheet2),
+            name: "SIG".into(),
+            kind: LabelKind::Local,
+            pins: vec![ep(x1, 1)],
+            stub: None,
+        },
+    );
+    assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+    kept.assert_kept(&engine, "wrong sheet");
+
+    // 4. Empty pin list and negative stub fail atomically.
+    let err = run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "SIG".into(),
+            kind: LabelKind::Local,
+            pins: vec![],
+            stub: None,
+        },
+    );
+    assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+    kept.assert_kept(&engine, "empty pins");
+
+    let err = run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "SIG".into(),
+            kind: LabelKind::Local,
+            pins: vec![ep(x1, 1)],
+            stub: Some(crate::units::Nm::new(-1_000_000)?),
+        },
+    );
+    assert!(matches!(err, Err(Error::Invalid(_))), "{err:?}");
+    kept.assert_kept(&engine, "negative stub");
+    Ok(())
+}
+
+#[test]
+fn connect_net_label_is_idempotent_on_retry() -> Result<()> {
+    let mut engine = Engine::default();
+    let f = four_sides(&mut engine)?;
+    let u1 = place(&mut engine, &f, "U1", [0.0, 0.0])?;
+
+    let cmd = C::ConnectNetLabel {
+        sheet: None,
+        name: "3V3".into(),
+        kind: LabelKind::Power {
+            style: PowerStyle::Bar,
+        },
+        pins: vec![ep(u1, 4), ep(u1, 5)],
+        stub: None,
+    };
+    assert!(!cmd.restates(engine.project())?);
+    run(&mut engine, cmd.clone())?;
+    assert_eq!(engine.project().labels.len(), 2);
+    assert_eq!(engine.project().wires.len(), 2);
+
+    // Repeating the exact same command reports `restates == true` and mutates nothing.
+    assert!(cmd.restates(engine.project())?);
+    let mut clone = engine.project().clone();
+    crate::schematic::apply(&mut clone, cmd.clone(), crate::EditPolicy::Direct)?;
+    assert_eq!(&clone, engine.project(), "no labels, wires, or IDs changed");
+
+    // Calling through the engine also creates zero duplicate labels or wires.
+    let labels_before = engine.project().labels.clone();
+    let wires_before = engine.project().wires.clone();
+    run(&mut engine, cmd)?;
+    assert_eq!(engine.project().labels, labels_before);
+    assert_eq!(engine.project().wires, wires_before);
+
+    // Partial overlap: pin 4 is skipped while pin 6 gets a new label.
+    run(
+        &mut engine,
+        C::ConnectNetLabel {
+            sheet: None,
+            name: "3V3".into(),
+            kind: LabelKind::Power {
+                style: PowerStyle::Bar,
+            },
+            pins: vec![ep(u1, 4), ep(u1, 6)],
+            stub: None,
+        },
+    )?;
+    assert_eq!(engine.project().labels.len(), 3);
+    assert_eq!(engine.project().wires.len(), 3);
+    assert_eq!(net_of(&engine, ep(u1, 4))?, net_of(&engine, ep(u1, 6))?);
+    Ok(())
+}

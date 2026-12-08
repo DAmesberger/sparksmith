@@ -268,6 +268,27 @@ pub enum SchematicCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         attach: Option<WireTarget>,
     },
+    /// Attach a net label or power port directly to one or more pins without coordinates.
+    /// Each pin gets an outward stub and label on its own sheet in one undo step; pins
+    /// already connected to a matching label are skipped.
+    #[serde(rename = "schematic.connect_net_label")]
+    ConnectNetLabel {
+        /// Restrict every pin to this sheet; when omitted, each pin uses its placed unit's sheet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sheet: Option<SheetId>,
+        name: String,
+        #[serde(default)]
+        kind: LabelKind,
+        pins: Vec<Endpoint>,
+        /// Outward stub length from each pin end (default 2.54 mm).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::units::option_length_mm"
+        )]
+        #[schemars(with = "Option<crate::units::Length>")]
+        stub: Option<Nm>,
+    },
     /// Move a label to `position`: presentation only; wires follow.
     #[serde(rename = "label.move")]
     MoveLabel {
@@ -488,6 +509,29 @@ impl SchematicCommand {
                 | Self::MoveSheetSymbol { .. }
         )
     }
+
+    /// Whether applying this command to `project` would change nothing.
+    pub fn restates(&self, project: &Project) -> Result<bool> {
+        match self {
+            Self::ConnectNetLabel {
+                sheet,
+                name,
+                kind,
+                pins,
+                stub,
+            } => labels::connect_net_label_restates(
+                project,
+                &labels::ConnectNetLabel {
+                    sheet: *sheet,
+                    name: name.as_str(),
+                    kind: *kind,
+                    pins,
+                    stub: *stub,
+                },
+            ),
+            _ => Ok(false),
+        }
+    }
 }
 
 // A new command chooses its permission class here.
@@ -513,6 +557,7 @@ declare_entries!(SchematicCommand in schematic {
     RenameNet "schematic.net_rename" Edit "Rename a net",
     MoveUnitToSheet "symbol.move_to_sheet" Edit "Move a unit to another sheet",
     PlaceLabel "label.place" Edit "Place a label" [returns(label_placed)],
+    ConnectNetLabel "schematic.connect_net_label" Edit "Attach a net label or power port to pins" [since(3, 4)],
     MoveLabel "label.move" Edit "Move a label",
     EditLabel "label.edit" Edit "Edit a label",
     RemoveLabel "label.remove" Edit "Remove a label",
@@ -727,6 +772,22 @@ fn apply_command(
             },
         )
         .map(Applied::Label),
+        C::ConnectNetLabel {
+            sheet,
+            name,
+            kind,
+            pins,
+            stub,
+        } => none(labels::connect_net_label(
+            project,
+            labels::ConnectNetLabel {
+                sheet,
+                name: &name,
+                kind,
+                pins: &pins,
+                stub,
+            },
+        )),
         C::MoveLabel { label, position } => none(labels::move_to(project, label, position)),
         C::EditLabel {
             label,

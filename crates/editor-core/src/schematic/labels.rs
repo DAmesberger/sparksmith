@@ -10,13 +10,23 @@
 //! upright where it has room; [`super::scene::sheet_labels`] draws it clear of
 //! symbols and other labels. Nothing of that placement is stored.
 use super::wiring::{self, WirePoint, WireTarget};
-use super::{PlacedUnit, Result, connect, invalid, not_found, placed_unit};
+use super::{PlacedUnit, Result, conflict, connect, invalid, not_found, placed_unit};
+use crate::diagnostics::Error;
 use crate::geometry::{Bounds, Point};
 use crate::ids::{Endpoint, Id, SheetId, TerminalId};
+use crate::instances;
 use crate::library::Rotation;
 use crate::model::{Junction, Label, LabelKind, PowerStyle, Project, WireEnd};
 use crate::nets;
-use crate::units::PointNm;
+use crate::units::{NM_PER_MM, Nm, PointNm};
+use std::collections::BTreeSet;
+
+/// Maximum pins one `schematic.connect_net_label` call may attach at once.
+pub const MAX_CONNECT_LABEL_PINS: usize = 64;
+/// Default outward stub length from a pin end: 2.54 mm (100 mil grid pitch).
+pub const DEFAULT_STUB_NM: i64 = 2_540_000;
+/// Maximum allowed outward stub length: 100 mm.
+pub const MAX_STUB_NM: i64 = 100 * NM_PER_MM;
 
 pub(super) fn check_name(name: &str) -> Result<()> {
     if nets::name_valid(name) {
@@ -41,6 +51,205 @@ pub struct NewLabel {
     pub position: PointNm,
     pub rotation: Rotation,
     pub attach: Option<WireTarget>,
+}
+
+/// What `schematic.connect_net_label` attaches to one or more pins.
+pub struct ConnectNetLabel<'a> {
+    pub sheet: Option<SheetId>,
+    pub name: &'a str,
+    pub kind: LabelKind,
+    pub pins: &'a [Endpoint],
+    pub stub: Option<Nm>,
+}
+
+/// Attach a net label or power port directly to every pin in `request.pins`
+/// without requiring sheet coordinates. Each pin is validated up front so
+/// any error leaves `project` untouched; pins that already carry a matching
+/// label on their sheet are skipped idempotently.
+pub fn connect_net_label(project: &mut Project, request: ConnectNetLabel<'_>) -> Result<()> {
+    let planned = plan_connect_net_label(project, &request)?;
+    for new_label in planned {
+        place(project, new_label)?;
+    }
+    Ok(())
+}
+
+/// Whether `connect_net_label` would change nothing on `project` (after
+/// validating every parameter and pin).
+pub fn connect_net_label_restates(
+    project: &Project,
+    request: &ConnectNetLabel<'_>,
+) -> Result<bool> {
+    Ok(plan_connect_net_label(project, request)?.is_empty())
+}
+
+fn plan_connect_net_label(
+    project: &Project,
+    request: &ConnectNetLabel<'_>,
+) -> Result<Vec<NewLabel>> {
+    check_name(request.name)?;
+    if request.pins.is_empty() {
+        return Err(invalid(
+            "Specify at least one pin to attach a net label to.",
+        ));
+    }
+    if request.pins.len() > MAX_CONNECT_LABEL_PINS {
+        return Err(Error::Limit(format!(
+            "Attach a net label to at most {MAX_CONNECT_LABEL_PINS} pins at once."
+        )));
+    }
+    if let Some(sheet) = request.sheet {
+        check_sheet(project, sheet)?;
+    }
+    let stub_nm = request.stub.map_or(DEFAULT_STUB_NM, Nm::get);
+    if !(0..=MAX_STUB_NM).contains(&stub_nm) {
+        return Err(invalid("Stub length must be between 0 mm and 100 mm."));
+    }
+    let stub_mm = stub_nm as f64 / NM_PER_MM as f64;
+
+    let mut seen = BTreeSet::new();
+    let mut planned = Vec::with_capacity(request.pins.len());
+    for &endpoint in request.pins {
+        let local_instance = project
+            .sheet_binding(endpoint.instance)
+            .map_or(endpoint.instance, |(_, local)| local);
+        let instance = project
+            .drawing_instance(local_instance)
+            .ok_or_else(|| not_found("Unknown component instance."))?;
+        let resolved = instances::resolve(&project.library, instance)?;
+        let terminal = resolved
+            .component
+            .definition
+            .terminal(endpoint.terminal)
+            .ok_or_else(|| {
+                not_found(&format!(
+                    "{} has no terminal {}.",
+                    instance.designator, endpoint.terminal
+                ))
+            })?;
+        if !terminal.is_electrical() {
+            return Err(conflict(&format!(
+                "{}.",
+                instances::unwireable(&instance.designator, &terminal.name)
+            )));
+        }
+        let unit_id =
+            instances::owning_unit(&resolved.symbol.definition, terminal.id).ok_or_else(|| {
+                invalid(&format!(
+                    "{}: terminal ‘{}’ has no pin in its representation.",
+                    instance.designator, terminal.name
+                ))
+            })?;
+        let all_occurrences: Vec<_> = project
+            .occurrences_of(instance.id)
+            .filter(|o| o.unit == unit_id)
+            .collect();
+        if all_occurrences.is_empty() {
+            return Err(conflict(&format!(
+                "Place {} before attaching a label to terminal ‘{}’.",
+                instances::display_label(project, instance, unit_id),
+                terminal.name
+            )));
+        }
+        let occ = match request.sheet {
+            Some(target_sheet) => {
+                let mut on_sheet = all_occurrences
+                    .into_iter()
+                    .filter(|o| o.sheet == target_sheet);
+                let first = on_sheet.next().ok_or_else(|| {
+                    invalid(&format!(
+                        "{} terminal ‘{}’ is not on the specified sheet.",
+                        instance.designator, terminal.name
+                    ))
+                })?;
+                if on_sheet.next().is_some() {
+                    return Err(conflict(&format!(
+                        "{} terminal ‘{}’ is placed more than once on that sheet.",
+                        instance.designator, terminal.name
+                    )));
+                }
+                first
+            }
+            None => {
+                if all_occurrences.len() > 1 {
+                    return Err(conflict(&format!(
+                        "{} terminal ‘{}’ is placed on more than one sheet; specify a sheet.",
+                        instance.designator, terminal.name
+                    )));
+                }
+                all_occurrences[0]
+            }
+        };
+        let normalized = Endpoint {
+            instance: instance.id,
+            terminal: terminal.id,
+        };
+        if !seen.insert(normalized) {
+            continue;
+        }
+        if pin_has_label(project, occ.sheet, normalized, request.name, request.kind) {
+            continue;
+        }
+        let unit = placed_unit(project, occ.id)?;
+        let pin = unit
+            .pins
+            .iter()
+            .find(|p| p.terminal == normalized.terminal)
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "{}: terminal ‘{}’ has no placed pin.",
+                    instance.designator, terminal.name
+                ))
+            })?;
+        let dir = outward(&unit, normalized.terminal).unwrap_or([1.0, 0.0]);
+        let position =
+            super::sheet_point([pin.end[0] + dir[0] * stub_mm, pin.end[1] + dir[1] * stub_mm])?;
+        let rotation = connect_label_rotation(request.kind, dir);
+        planned.push(NewLabel {
+            sheet: occ.sheet,
+            name: request.name.to_owned(),
+            kind: request.kind,
+            position,
+            rotation,
+            attach: Some(WireTarget::Terminal(normalized)),
+        });
+    }
+    Ok(planned)
+}
+
+/// Whether `endpoint` on `sheet` already has a wire directly to a label with
+/// the exact same `name` and `kind`.
+fn pin_has_label(
+    project: &Project,
+    sheet: SheetId,
+    endpoint: Endpoint,
+    name: &str,
+    kind: LabelKind,
+) -> bool {
+    let pin_end = WireEnd::Terminal(endpoint);
+    project.wires_at(pin_end).any(|wire| {
+        let other = if wire.from == pin_end {
+            wire.to
+        } else {
+            wire.from
+        };
+        other
+            .label_id()
+            .and_then(|id| project.label(id))
+            .is_some_and(|l| l.sheet == sheet && l.name == name && l.kind == kind)
+    })
+}
+
+/// Rotation for a label placed outward along `d`: non-power labels and
+/// vertical-pin power ports face away from the symbol body; power ports on
+/// horizontal pins stand upright (`R0`: ground down, supply up) while
+/// `scene::sheet_labels` turns them along the pin on a crowded row.
+fn connect_label_rotation(kind: LabelKind, d: Point) -> Rotation {
+    if matches!(kind, LabelKind::Power { .. }) && d[0] != 0.0 {
+        Rotation::R0
+    } else {
+        auto_rotation(kind, d)
+    }
 }
 
 /// Place a label. Attached to a point on a wire, the label sits on that

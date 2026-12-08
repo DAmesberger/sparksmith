@@ -32,6 +32,6 @@ Read guide/first-board with query help.topic for the board sequence, the schemat
 
 Search before making a part. Place existing generic hits with their physical choice and instance properties. When the hit offers a make operation, apply it once and search again. Reuse a generic component across values. Never draft a passive or connector by hand. If a specific IC is missing, ask for its datasheet and offer the datasheet workflow. Never invent a part or its pin mapping.
 
-Read each reply before taking the next step and batch operations from the same step. For wiring, read the placed parts’ pins once, state the intended connections in a sentence the person can check, then connect the terminals in one apply. Check the resulting findings. Re-read affected parts after a conflict. Add a ground fill when the person wants one.
+Read each reply before continuing and batch same-step operations. For wiring, read placed pins once, state connections in one sentence, then wire them in one apply (use schematic.connect_net_label for power/net labels). Check findings. Re-read affected parts on conflict. Add a ground fill if wanted.
 
 Use scoped reads and avoid repeating a result already in context. To show the work, use show view.select with the designators or ids returned by the design. Take the plan and stage reviews above before advancing.
