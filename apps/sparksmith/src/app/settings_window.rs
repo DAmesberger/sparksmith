@@ -1174,13 +1174,13 @@ fn account_rows(
             kit::status(ui, "Reading your sign-in…", kit::Tone::Dim);
         }
         V::SignedOut if may_sign_in => {
-            if kit::summary_row(
-                ui,
-                "Not signed in: downloading parts needs a free account",
-                Some("Sign in…"),
-            ) {
+            if kit::summary_row(ui, "Not signed in", Some("Sign in…")) {
                 action = Some(AccountAction::SignIn);
             }
+            kit::note(
+                ui,
+                "Downloading parts and syncing projects need a free account.",
+            );
         }
         V::SignedOut => {
             kit::status(

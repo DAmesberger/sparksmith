@@ -12,6 +12,8 @@ use crate::ids::{Endpoint, Id};
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::copper::BoardCopper;
 use crate::layout::limits::BoardRules;
+use crate::layout::meander::{self, MeanderStyle, TuneAmount, TuneRequest};
+use crate::layout::obstacles::Obstacles;
 use crate::layout::pair::{self, PairHead, PairStepRequest, PairStyle, PairVias};
 use crate::layout::posture::Posture;
 use crate::layout::route_space::RouteSpace;
@@ -1481,6 +1483,7 @@ pub(crate) fn route_pair_connect(
     let (allowed_layers, _) = net_constraints(project, pair.positive, request.max_vias)?;
 
     let mut work = project.clone();
+    let before_drc = drc_defect_counts(&work);
     let tracks_before = work.tracks.len();
     let vias_before = work.vias.len();
     let mut shoved_total = 0usize;
@@ -1619,6 +1622,10 @@ pub(crate) fn route_pair_connect(
         .into_iter()
         .filter(|(a, _)| a.net == pair.positive || a.net == pair.negative)
         .count();
+
+    if remaining == 0 {
+        match_pair_skew(&mut work, &pair, before_drc);
+    }
 
     let tracks_added = work.tracks.len().saturating_sub(tracks_before);
     let vias_added = work.vias.len().saturating_sub(vias_before);
@@ -2014,6 +2021,25 @@ pub fn connect_pair_endpoints(
         }
     }
 
+    if let Some(outcome) = try_pair_fine_pitch_escape(
+        work,
+        pair,
+        start_pads,
+        end_pads,
+        allowed_layers,
+        prefer_layers,
+        corridor,
+        &style_on,
+        drill,
+        diameter,
+        max_vias,
+        mode,
+        pricing,
+        before_drc,
+    ) {
+        return outcome;
+    }
+
     SingleOutcome::Blocked {
         reason: if last_reason.is_empty() {
             format!("Unable to route differential pair {}", pair.name)
@@ -2022,6 +2048,469 @@ pub fn connect_pair_endpoints(
         },
         blocker: last_blocker,
         cuts: last_cuts,
+    }
+}
+
+/// Computes aligned orthogonal breakout pairs `([esc_p, esc_n], neck_w)` for a
+/// differential pair anchored on a fine-pitch SMD pad row (e.g. 0.50 mm USB-C),
+/// keeping both halves parallel and equal-length into open space.
+fn pair_pad_escapes(project: &Project, pads: &[WorldPad; 2], width: f64) -> Vec<([Point; 2], f64)> {
+    if pads[0].through || pads[1].through || pads[0].layer != pads[1].layer {
+        return Vec::new();
+    }
+    let graph = CopperGraph::of(project);
+    let mut sum = [0.0f64, 0.0f64];
+    let mut count = 0usize;
+    let mut tight = false;
+    for other in graph.pads() {
+        if other.instance != pads[0].instance {
+            continue;
+        }
+        sum[0] += other.position[0];
+        sum[1] += other.position[1];
+        count += 1;
+        for pad in pads {
+            if other.net != pad.net
+                && other.net != pads[0].net
+                && other.net != pads[1].net
+                && euclid(other.position, pad.position) <= 0.90
+            {
+                tight = true;
+            }
+        }
+    }
+    if !tight || count == 0 {
+        return Vec::new();
+    }
+    let centroid = [sum[0] / count as f64, sum[1] / count as f64];
+    let class = layout::net_class(project, pads[0].net);
+    let min_w = project.rules.track_width_min(class).value;
+    let short_side = pads[0].size[0]
+        .min(pads[0].size[1])
+        .min(pads[1].size[0].min(pads[1].size[1]));
+    let long_side = pads[0].size[0]
+        .max(pads[0].size[1])
+        .max(pads[1].size[0].max(pads[1].size[1]));
+    let neck_w = width.min(short_side.max(min_w)).max(min_w);
+
+    let rad = pads[0].rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let axis = if pads[0].size[0] >= pads[0].size[1] {
+        [c, s]
+    } else {
+        [-s, c]
+    };
+    let mid = midpoint(pads[0].position, pads[1].position);
+    let out_dot = (mid[0] - centroid[0]) * axis[0] + (mid[1] - centroid[1]) * axis[1];
+    let first_sign = if out_dot >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut out = Vec::new();
+    for sign in [first_sign, -first_sign] {
+        for extra in [0.45, 0.90, 1.50, 2.20] {
+            let d = 0.5 * long_side + extra;
+            let dx = axis[0] * sign * d;
+            let dy = axis[1] * sign * d;
+            out.push((
+                [
+                    [pads[0].position[0] + dx, pads[0].position[1] + dy],
+                    [pads[1].position[0] + dx, pads[1].position[1] + dy],
+                ],
+                neck_w,
+            ));
+        }
+    }
+    out
+}
+
+/// Applies equal-length orthogonal fine-pitch escape stubs for both halves of
+/// a differential pair, returning the updated project and stub length.
+fn apply_pair_escape_stubs(
+    base: &Project,
+    nets: [Id; 2],
+    layer: CopperLayer,
+    from: [Point; 2],
+    to: [Point; 2],
+    neck_w: f64,
+    before_drc: (usize, usize, usize),
+) -> Option<(Project, f64)> {
+    let mut trial = base.clone();
+    let mut len = 0.0;
+    for i in 0..2 {
+        let plan = router::plan(
+            &trial,
+            &RouteIndex::of(&trial),
+            &RouteStepRequest {
+                net: nets[i],
+                width: neck_w,
+                layer,
+                head: from[i],
+                to: to[i],
+                posture: Posture::Orthogonal,
+                flipped: false,
+                via: None,
+                via_layer: None,
+                mode: RouteMode::Walkaround,
+                move_vias: false,
+                max_detour: Some(1.2),
+            },
+        );
+        if !plan.reached {
+            return None;
+        }
+        if i == 0 {
+            len = edits_length(&plan.edits, nets[0]);
+        }
+        if apply_routes(&mut trial, plan.edits).is_err() || adds_drc_defect(before_drc, &trial) {
+            return None;
+        }
+    }
+    Some((trial, len))
+}
+
+/// Escapes one or both tight-pitch differential-pair endpoints straight out of
+/// their pad row at necked width, then routes the coupled trunk between the
+/// clear breakout tips.
+#[allow(clippy::too_many_arguments)]
+fn try_pair_fine_pitch_escape(
+    work: &mut Project,
+    pair: &DiffPair,
+    start_pads: &[WorldPad; 2],
+    end_pads: &[WorldPad; 2],
+    allowed_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    corridor: &[String],
+    style_on: &dyn Fn(&Project, CopperLayer) -> PairStyle,
+    drill: f64,
+    diameter: f64,
+    max_vias: u32,
+    mode: RouteMode,
+    pricing: &PortalPricing,
+    before_drc: (usize, usize, usize),
+) -> Option<SingleOutcome> {
+    let nets = [pair.positive, pair.negative];
+    let start_pts = [start_pads[0].position, start_pads[1].position];
+    let end_pts = [end_pads[0].position, end_pads[1].position];
+    let straight_mm = euclid(
+        midpoint(start_pts[0], start_pts[1]),
+        midpoint(end_pts[0], end_pts[1]),
+    );
+    let start_layer = CopperLayer::from(start_pads[0].layer);
+    let end_layer = CopperLayer::from(end_pads[0].layer);
+    let ref_layer = if allowed_layers.contains(&start_layer) {
+        start_layer
+    } else {
+        *allowed_layers.first()?
+    };
+    let ref_style = style_on(work, ref_layer);
+    let esc_start = pair_pad_escapes(work, start_pads, ref_style.width);
+    let esc_end = pair_pad_escapes(work, end_pads, ref_style.width);
+    if esc_start.is_empty() && esc_end.is_empty() {
+        return None;
+    }
+
+    let route_between =
+        |trial: &Project,
+         stub_len: f64,
+         a_pts: [Point; 2],
+         a_layers: &[CopperLayer],
+         b_pts: [Point; 2],
+         b_layers: &[CopperLayer]|
+         -> Option<(Project, f64, usize, Vec<CopperLayer>)> {
+            let a_center = midpoint(a_pts[0], a_pts[1]);
+            let b_center = midpoint(b_pts[0], b_pts[1]);
+            let s0 = style_on(trial, a_layers[0]);
+            let envelope = 2.0 * s0.width + s0.gap;
+            let vpitch = pair::via_pitch(trial, nets, drill, diameter, s0);
+            let space = RouteSpace::of(trial);
+            let aux = SpaceGraphAux::of(&space);
+            let rules = BoardRules::of(trial);
+            let mut params = TopoParams {
+                net: pair.positive,
+                pair_nets: Some(nets),
+                width: envelope,
+                via_diameter: vpitch + diameter,
+                allowed_layers: allowed_layers.to_vec(),
+                prefer_layers: prefer_layers.to_vec(),
+                plane_layers: plane_layers_for(trial, &nets),
+                max_vias,
+                via_cost: DEFAULT_VIA_COST_MM * 2.5,
+                plane_layer_factor: DEFAULT_PLANE_FACTOR,
+                non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+                corridor_portals: resolve_corridor_portals(&space, corridor),
+                corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+                banned_portals: BTreeSet::new(),
+                banned_vias: BTreeSet::new(),
+                max_expansions: DEFAULT_MAX_EXPANSIONS,
+            };
+            for attempt in 0..3usize {
+                if attempt >= 1 && max_vias > 0 {
+                    params.via_cost = 5.0;
+                }
+                if let TopoOutcome::Found(tp) = topo::find_path(
+                    &space, &aux, &rules, a_center, a_layers, None, b_center, b_layers, None,
+                    &params, pricing,
+                ) {
+                    match realize_pair_topo_path(
+                        trial, &space, &rules, &params, &tp, nets, a_pts, b_pts, style_on, drill,
+                        diameter, mode,
+                    ) {
+                        Ok((cand, len, shoved, layers)) if !adds_drc_defect(before_drc, &cand) => {
+                            return Some((cand, stub_len + len, shoved, layers));
+                        }
+                        _ => {
+                            if let Some(mid_portal) = tp.legs.first().and_then(|l| {
+                                l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                            }) {
+                                params.banned_portals.insert(mid_portal);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            // Direct coupled pair_plan fallback on any shared allowed layer.
+            for &layer in a_layers.iter().filter(|l| b_layers.contains(l)) {
+                for &try_mode in &[mode, RouteMode::Walkaround] {
+                    for &flipped in &[false, true] {
+                        let mut cand = trial.clone();
+                        let index = RouteIndex::of(&cand);
+                        let req = PairStepRequest {
+                            nets,
+                            layer,
+                            style: style_on(&cand, layer),
+                            posture: Posture::Diagonal,
+                            flipped,
+                            head: PairHead::at(a_pts[0], a_pts[1]),
+                            last: None,
+                            via: None,
+                            to: b_center,
+                            finish: Some(b_pts),
+                        };
+                        let plan = router::pair_plan(&cand, &index, &req, try_mode, true);
+                        if plan.reached {
+                            let len = edits_length(&plan.step.edits, nets[0]);
+                            let shoved = plan.shoved.len();
+                            if apply_routes(&mut cand, plan.step.edits).is_ok()
+                                && !adds_drc_defect(before_drc, &cand)
+                            {
+                                return Some((cand, stub_len + len, shoved, vec![layer]));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+    let start_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| start_pads[0].on(l) && start_pads[1].on(l))
+        .collect();
+    let end_layers: Vec<CopperLayer> = allowed_layers
+        .iter()
+        .copied()
+        .filter(|&l| end_pads[0].on(l) && end_pads[1].on(l))
+        .collect();
+
+    if !esc_start.is_empty() && allowed_layers.contains(&start_layer) {
+        for &(esc_pts, neck_w) in &esc_start {
+            if let Some((trial, stub_len)) = apply_pair_escape_stubs(
+                work,
+                nets,
+                start_layer,
+                start_pts,
+                esc_pts,
+                neck_w,
+                before_drc,
+            ) && let Some((cand, len, shoved, mut layers)) = route_between(
+                &trial,
+                stub_len,
+                esc_pts,
+                &[start_layer],
+                end_pts,
+                &end_layers,
+            ) {
+                if !layers.contains(&start_layer) {
+                    layers.insert(0, start_layer);
+                }
+                *work = cand;
+                return Some(SingleOutcome::Routed {
+                    length_mm: len,
+                    straight_mm,
+                    shoved,
+                    layers,
+                });
+            }
+        }
+    }
+
+    if !esc_end.is_empty() && allowed_layers.contains(&end_layer) {
+        for &(esc_pts, neck_w) in &esc_end {
+            if let Some((trial, stub_len)) =
+                apply_pair_escape_stubs(work, nets, end_layer, end_pts, esc_pts, neck_w, before_drc)
+                && let Some((cand, len, shoved, mut layers)) = route_between(
+                    &trial,
+                    stub_len,
+                    start_pts,
+                    &start_layers,
+                    esc_pts,
+                    &[end_layer],
+                )
+            {
+                if !layers.contains(&end_layer) {
+                    layers.push(end_layer);
+                }
+                *work = cand;
+                return Some(SingleOutcome::Routed {
+                    length_mm: len,
+                    straight_mm,
+                    shoved,
+                    layers,
+                });
+            }
+        }
+    }
+
+    if !esc_start.is_empty()
+        && !esc_end.is_empty()
+        && allowed_layers.contains(&start_layer)
+        && allowed_layers.contains(&end_layer)
+    {
+        for &(s_pts, s_w) in esc_start.iter().take(4) {
+            let Some((trial_s, len_s)) =
+                apply_pair_escape_stubs(work, nets, start_layer, start_pts, s_pts, s_w, before_drc)
+            else {
+                continue;
+            };
+            for &(e_pts, e_w) in esc_end.iter().take(4) {
+                let Some((trial_se, len_e)) = apply_pair_escape_stubs(
+                    &trial_s, nets, end_layer, end_pts, e_pts, e_w, before_drc,
+                ) else {
+                    continue;
+                };
+                if let Some((cand, len, shoved, mut layers)) = route_between(
+                    &trial_se,
+                    len_s + len_e,
+                    s_pts,
+                    &[start_layer],
+                    e_pts,
+                    &[end_layer],
+                ) {
+                    if !layers.contains(&start_layer) {
+                        layers.insert(0, start_layer);
+                    }
+                    if !layers.contains(&end_layer) {
+                        layers.push(end_layer);
+                    }
+                    *work = cand;
+                    return Some(SingleOutcome::Routed {
+                        length_mm: len,
+                        straight_mm,
+                        shoved,
+                        layers,
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Measures a routed differential pair's intra-pair skew and, when it exceeds
+/// the class's `pair_max_skew` (or a default 0.5 mm USB-grade ceiling), adds
+/// DRC-verified length-tuning meanders to the shorter half.
+fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: (usize, usize, usize)) {
+    type PairLengthMeasurement = (f64, f64, Option<[BTreeSet<Id>; 2]>);
+
+    let class = layout::net_class(work, pair.positive);
+    let max_skew = work.rules.signal(class).pair_max_skew.unwrap_or(0.5);
+    let target_tol = max_skew.clamp(0.02, 0.15);
+
+    let measure_pair = |project: &Project| -> Option<PairLengthMeasurement> {
+        let graph = CopperGraph::of(project);
+        let pm = layout::length::path::measure(project, &graph, pair);
+        if let Some([hp, hn]) = pm.halves {
+            let ids_p: BTreeSet<Id> = hp.spans.keys().copied().collect();
+            let ids_n: BTreeSet<Id> = hn.spans.keys().copied().collect();
+            return Some((hp.total(), hn.total(), Some([ids_p, ids_n])));
+        }
+        let lens = graph.net_lengths();
+        let lp = lens.get(&pair.positive)?.total;
+        let ln = lens.get(&pair.negative)?.total;
+        Some((lp, ln, None))
+    };
+
+    for _ in 0..3 {
+        let Some((len_p, len_n, path_ids)) = measure_pair(work) else {
+            return;
+        };
+        let skew = (len_p - len_n).abs();
+        if skew <= max_skew || skew <= target_tol {
+            return;
+        }
+        let (shorter_net, path_set) = if len_p < len_n {
+            (pair.positive, path_ids.as_ref().map(|a| &a[0]))
+        } else {
+            (pair.negative, path_ids.as_ref().map(|a| &a[1]))
+        };
+        let mut candidates: Vec<(f64, Id)> = work
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.net == shorter_net && !t.locked && path_set.is_none_or(|set| set.contains(&t.id))
+            })
+            .map(|t| (euclid(t.start, t.end), t.id))
+            .filter(|(len, _)| *len >= 1.2)
+            .collect();
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if candidates.is_empty() {
+            return;
+        }
+
+        let obstacles = Obstacles::of(work);
+        let graph = CopperGraph::of(work);
+        let mut improved = false;
+        'tune: for (_, track_id) in candidates.into_iter().take(6) {
+            for &chunk in &[skew, skew * 0.5, skew.min(1.5)] {
+                if chunk < 0.05 {
+                    continue;
+                }
+                for style in [MeanderStyle::Trombone, MeanderStyle::Accordion] {
+                    let req = TuneRequest {
+                        track: track_id,
+                        amount: TuneAmount::Add { mm: chunk },
+                        style,
+                        amplitude: None,
+                        spacing: None,
+                        side: None,
+                    };
+                    let Ok(plan) = meander::plan(work, &obstacles, &graph, &req) else {
+                        continue;
+                    };
+                    let mut trial = work.clone();
+                    if apply_routes(&mut trial, plan.edits).is_err()
+                        || adds_drc_defect(before_drc, &trial)
+                    {
+                        continue;
+                    }
+                    if let Some((np, nn, _)) = measure_pair(&trial)
+                        && (np - nn).abs() + 0.01 < skew
+                    {
+                        *work = trial;
+                        improved = true;
+                        break 'tune;
+                    }
+                }
+            }
+        }
+        if !improved {
+            return;
+        }
     }
 }
 

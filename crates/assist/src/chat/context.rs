@@ -485,9 +485,64 @@ fn json_string_bytes(text: &str) -> usize {
     })
 }
 
+/// Replace earlier duplicate `describe` replies when the exact same static
+/// schema query appears again later in `history`, avoiding double-paying
+/// prompt tokens for repeated schema reads.
+fn dedup_repeated_describes(history: &mut [Message]) -> usize {
+    let mut describe_keys: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    let mut last_for_key: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for message in history.iter() {
+        for part in &message.content {
+            if let Part::ToolCall {
+                id, name, input, ..
+            } = part
+                && name == "describe"
+            {
+                let key = input.to_string();
+                describe_keys.insert(id.clone(), key.clone());
+                last_for_key.insert(key, id.clone());
+            }
+        }
+    }
+    if describe_keys.len() <= last_for_key.len() {
+        return 0;
+    }
+    let mut cleared = 0usize;
+    for message in history.iter_mut() {
+        for part in &mut message.content {
+            if let Part::ToolResult {
+                call_id,
+                text,
+                images,
+                error,
+            } = part
+                && !*error
+                && !text.starts_with(STUB)
+                && let Some(key) = describe_keys.get(call_id.as_str())
+                && last_for_key.get(key.as_str()) != Some(call_id)
+            {
+                let chars = text.len();
+                *text = format!(
+                    "{STUB}: earlier duplicate describe {} ({chars} characters) superseded by a later identical call.]",
+                    clip(key.clone(), 160)
+                );
+                images.clear();
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
 /// Clear older bulky replies once enough have piled up: how many were
 /// cleared (0 when they were left).
 pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
+    if policy.keep_rounds == usize::MAX {
+        return 0;
+    }
+    let deduped = dedup_repeated_describes(history);
     let from = kept_from(history, policy.keep_rounds);
     let mut piled = 0usize;
     let batch_ready = history
@@ -505,9 +560,9 @@ pub fn clear_settled(history: &mut [Message], policy: &Policy) -> usize {
             piled >= policy.batch_chars
         });
     if !batch_ready {
-        return 0;
+        return deduped;
     }
-    clear_before(history, from, |text| text.len() >= policy.bulky_chars).0
+    deduped + clear_before(history, from, |text| text.len() >= policy.bulky_chars).0
 }
 
 /// Replies this short are kept even when condensing: an edit's ids.

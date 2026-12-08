@@ -286,3 +286,113 @@ fn demo_4layer_autoroute_has_zero_hole_spacing_and_via_in_pad_defects() -> Falli
     );
     Ok(())
 }
+
+/// Regression for B5-1d: differential pairs on a 4-layer USB-C + MCU board
+/// escape fine-pitch pads coupled and match intra-pair skew with zero DRC
+/// defects.
+#[test]
+fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+    let mut engine = Engine::from_file(sparksmith_io::read_project(&path)?)?;
+
+    if engine.project().rules.diff_pairs.is_empty() {
+        let pos = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| {
+                let u = n.name.to_ascii_uppercase();
+                u.contains("USB") && (u.ends_with("D+") || u.ends_with("DP") || u.ends_with("_P"))
+            })
+            .map(|n| n.id);
+        let neg = engine
+            .project()
+            .nets
+            .iter()
+            .find(|n| {
+                let u = n.name.to_ascii_uppercase();
+                u.contains("USB") && (u.ends_with("D-") || u.ends_with("DN") || u.ends_with("_N"))
+            })
+            .map(|n| n.id);
+        if let Some((positive, negative)) = pos.zip(neg) {
+            let rev = engine.revision();
+            engine.apply(
+                rev,
+                sparksmith_core::Operation::Rules(
+                    sparksmith_core::rules::RulesCommand::AddDiffPair {
+                        pair: sparksmith_core::rules::signal::DiffPairSpec {
+                            name: "USB_D".into(),
+                            positive,
+                            negative,
+                            target: None,
+                        },
+                    },
+                ),
+            )?;
+        }
+    }
+
+    let mut session = Session::new(engine);
+    let _ = strip_all_copper(&mut session)?;
+
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    let reply: AutorouteReply = serde_json::from_value(val)?;
+    assert_eq!(
+        reply.report.open_connections, 0,
+        "esp32 diff-pair autoroute left open connections: {:?}",
+        reply.report.nets
+    );
+
+    let project = session.engine().project();
+    let graph = layout::CopperGraph::of(project);
+    for dp in &project.rules.diff_pairs {
+        let pm = layout::length::path::measure(project, &graph, dp);
+        let (lp, ln) = if let Some([hp, hn]) = pm.halves {
+            (hp.total(), hn.total())
+        } else {
+            let lens = graph.net_lengths();
+            (
+                lens.get(&dp.positive).map_or(0.0, |l| l.total),
+                lens.get(&dp.negative).map_or(0.0, |l| l.total),
+            )
+        };
+        let skew = (lp - ln).abs();
+        eprintln!(
+            "  pair {}: pos={lp:.3} mm, neg={ln:.3} mm, skew={skew:.3} mm",
+            dp.name
+        );
+        assert!(
+            skew <= 1.0,
+            "pair {} skew {skew:.3} mm exceeded 1.0 mm (pos={lp:.3}, neg={ln:.3})",
+            dp.name
+        );
+    }
+
+    let defects: Vec<String> = layout::checks(project, &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code.as_str(),
+                "board.clearance"
+                    | "board.pad_hole_spacing"
+                    | "board.via_in_pad_open"
+                    | "board.overlap"
+                    | "board.unrouted"
+                    | "keepout.track"
+                    | "keepout.via"
+            )
+        })
+        .map(|f| format!("{}: {}", f.code, f.message))
+        .collect();
+    assert!(
+        defects.is_empty(),
+        "expected zero DRC defects on esp32 diff-pair autoroute, got: {defects:?}"
+    );
+    Ok(())
+}

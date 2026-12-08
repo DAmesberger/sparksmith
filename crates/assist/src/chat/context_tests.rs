@@ -396,3 +396,32 @@ fn every_model_surface_view_shows_the_catalogs_permission_declarations() -> Fall
     );
     Ok(())
 }
+
+#[test]
+fn repeated_describe_replies_deduplicate_earlier_copies() -> Fallible {
+    let policy = crate::chat::tests::config()?.policy;
+    let req = json!({"name": "layout.autoroute"});
+    let schema_reply = json!({"name": "layout.autoroute", "schema": "x".repeat(2_000)}).to_string();
+    let mut history = vec![
+        user("Route the board."),
+        calls(&[("d1", "describe", req.clone())]),
+        results(&[("d1", schema_reply.clone())]),
+        calls(&[("d2", "describe", req)]),
+        results(&[("d2", schema_reply.clone())]),
+    ];
+
+    assert_eq!(clear_settled(&mut history, &policy), 1);
+    let replies = texts(&history);
+    assert!(
+        replies[0].starts_with(STUB),
+        "earlier duplicate should be cleared: {}",
+        replies[0]
+    );
+    assert_eq!(
+        replies[1], schema_reply,
+        "latest describe reply must stay verbatim"
+    );
+    // Second pass is a no-op.
+    assert_eq!(clear_settled(&mut history, &policy), 0);
+    Ok(())
+}

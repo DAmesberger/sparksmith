@@ -29,15 +29,62 @@ sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link] [-
   sync visibility <PUBLISHER/PROJECT> <private|public|link> [--registry URL]
                                    change a synced project's visibility";
 
+pub const PUSH_USAGE: &str = "usage: sparksmith sync push FILE.sparksmith [--project SLUG] [--visibility private|public|link] [--licence SPDX] [--download] [--no-download] [--registry URL]";
+pub const LIST_USAGE: &str =
+    "usage: sparksmith sync list [--limit N] [--offset N] [--registry URL]";
+pub const HISTORY_USAGE: &str = "usage: sparksmith sync history <FILE.sparksmith | PUBLISHER/PROJECT> [--limit N] [--offset N] [--registry URL]";
+pub const RESTORE_USAGE: &str = "usage: sparksmith sync restore <PUBLISHER/PROJECT> <SHA256> --out NEW_FILE.sparksmith [--registry URL]";
+pub const VISIBILITY_USAGE: &str =
+    "usage: sparksmith sync visibility <PUBLISHER/PROJECT> <private|public|link> [--registry URL]";
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "-h" | "--help" | "help"))
+}
 
 pub fn run(args: &[String]) -> Result<()> {
     match args {
-        [sub, rest @ ..] if sub == "push" => push(rest),
-        [sub, rest @ ..] if sub == "list" => list(rest),
-        [sub, rest @ ..] if sub == "history" => history(rest),
-        [sub, rest @ ..] if sub == "restore" => restore(rest),
-        [sub, rest @ ..] if sub == "visibility" => set_visibility(rest),
+        [sub] if matches!(sub.as_str(), "-h" | "--help" | "help") => {
+            println!("usage: sparksmith {USAGE}");
+            Ok(())
+        }
+        [sub, rest @ ..] if sub == "push" => {
+            if wants_help(rest) {
+                println!("{PUSH_USAGE}");
+                return Ok(());
+            }
+            push(rest)
+        }
+        [sub, rest @ ..] if sub == "list" => {
+            if wants_help(rest) {
+                println!("{LIST_USAGE}");
+                return Ok(());
+            }
+            list(rest)
+        }
+        [sub, rest @ ..] if sub == "history" => {
+            if wants_help(rest) {
+                println!("{HISTORY_USAGE}");
+                return Ok(());
+            }
+            history(rest)
+        }
+        [sub, rest @ ..] if sub == "restore" => {
+            if wants_help(rest) {
+                println!("{RESTORE_USAGE}");
+                return Ok(());
+            }
+            restore(rest)
+        }
+        [sub, rest @ ..] if sub == "visibility" => {
+            if wants_help(rest) {
+                println!("{VISIBILITY_USAGE}");
+                return Ok(());
+            }
+            set_visibility(rest)
+        }
         _ => Err(format!("usage: sparksmith {USAGE}").into()),
     }
 }
@@ -372,4 +419,27 @@ fn set_visibility(args: &[String]) -> Result<()> {
         "project": format!("{}/{}", pref.publisher.as_str(), pref.project.as_str()),
         "visibility": visibility_name(vis),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_and_subcommand_help_flags_exit_ok() -> Result<()> {
+        for argv in [
+            vec!["--help"],
+            vec!["-h"],
+            vec!["push", "--help"],
+            vec!["push", "-h"],
+            vec!["list", "--help"],
+            vec!["history", "--help"],
+            vec!["restore", "--help"],
+            vec!["visibility", "--help"],
+        ] {
+            let owned: Vec<String> = argv.into_iter().map(String::from).collect();
+            run(&owned)?;
+        }
+        Ok(())
+    }
 }

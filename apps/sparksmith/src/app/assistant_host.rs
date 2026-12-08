@@ -888,11 +888,27 @@ impl App {
             (Some(question), _) if !allowed => self.hold(request, question),
             // A question card shown: the call waits for the person's answers.
             (_, Some((card, params))) if reply.envelope["ok"] == true => {
-                let question = assistant::questions::QuestionCard::new(card.clone(), &params);
-                self.assistant.conversation.push(Item::Question(question));
-                self.assistant.follow = true;
-                self.assistant.conversation.state = State::Waiting;
-                self.assistant.asking = Some(Asking { request, card });
+                if is_blank_plan_confirmation(&params, self.assistant.conversation.has_reply_text())
+                {
+                    let revision = self.engine.revision();
+                    let err = sparksmith_automation::gate::refusal(
+                        "ask.missing_plan_summary",
+                        ASK,
+                        "Plan confirmation card has no plan summary in 'why' and no prose above it.",
+                        "Include a concise bulleted summary of the parts, power, layers, and board size in 'why' before asking to build.",
+                    );
+                    let _ = request.reply.send(Called {
+                        envelope: front::envelope(Err(Box::new(err))),
+                        before: revision,
+                        after: revision,
+                    });
+                } else {
+                    let question = assistant::questions::QuestionCard::new(card.clone(), &params);
+                    self.assistant.conversation.push(Item::Question(question));
+                    self.assistant.follow = true;
+                    self.assistant.conversation.state = State::Waiting;
+                    self.assistant.asking = Some(Asking { request, card });
+                }
             }
             _ => {
                 let _ = request.reply.send(reply);
@@ -1422,6 +1438,26 @@ fn capital(text: &str) -> String {
         .unwrap_or_default()
 }
 
+/// True when `params` is a `"build"` plan confirmation card that carries no
+/// plan summary in `why` and has no preceding prose text in the current turn.
+fn is_blank_plan_confirmation(
+    params: &sparksmith_automation::workflow::ask::AskParams,
+    has_reply_prose: bool,
+) -> bool {
+    if has_reply_prose {
+        return false;
+    }
+    if params.why.as_deref().is_some_and(|w| !w.trim().is_empty()) {
+        return false;
+    }
+    params.questions.iter().any(|q| match &q.kind {
+        sparksmith_automation::workflow::ask::Kind::Single { options, .. } => options
+            .iter()
+            .any(|o| o.value.eq_ignore_ascii_case("build")),
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1503,6 +1539,44 @@ mod tests {
                 "Silkscreen overlaps pad",
             ]
         );
+    }
+
+    #[test]
+    fn blank_plan_confirmation_requires_why_or_prose() -> Result<(), Box<dyn std::error::Error>> {
+        let blank: sparksmith_automation::workflow::ask::AskParams =
+            serde_json::from_value(serde_json::json!({
+                "title": "Ready to build?",
+                "questions": [{
+                    "id": "decision",
+                    "title": "Proceed?",
+                    "type": "single",
+                    "recommended": "build",
+                    "options": [
+                        {"value": "build", "title": "Build it"},
+                        {"value": "change", "title": "Change something"}
+                    ]
+                }]
+            }))?;
+        assert!(is_blank_plan_confirmation(&blank, false));
+        assert!(!is_blank_plan_confirmation(&blank, true));
+
+        let with_why: sparksmith_automation::workflow::ask::AskParams =
+            serde_json::from_value(serde_json::json!({
+                "title": "Ready to build?",
+                "why": "- MCU: ESP32-S3\n- Power: USB-C + 3.3V LDO\n- 2-layer 50x40 mm",
+                "questions": [{
+                    "id": "decision",
+                    "title": "Proceed?",
+                    "type": "single",
+                    "recommended": "build",
+                    "options": [
+                        {"value": "build", "title": "Build it"},
+                        {"value": "change", "title": "Change something"}
+                    ]
+                }]
+            }))?;
+        assert!(!is_blank_plan_confirmation(&with_why, false));
+        Ok(())
     }
 }
 

@@ -271,6 +271,14 @@ impl Conversation {
         self.items.push(item);
     }
 
+    /// Whether the current model request has non-empty reply prose above any
+    /// tool card it shows.
+    pub fn has_reply_text(&self) -> bool {
+        self.reply_at
+            .and_then(|i| self.items.get(i))
+            .is_some_and(|item| matches!(item, Item::Reply(text) if !text.trim().is_empty()))
+    }
+
     /// Wall-clock seconds elapsed since the current turn started, or `0.0`
     /// when idle.
     pub fn elapsed_seconds(&self) -> f64 {
