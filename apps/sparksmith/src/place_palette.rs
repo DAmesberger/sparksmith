@@ -3206,12 +3206,13 @@ mod tests {
         let (alone, ignored) = shown("sot-23-5")?;
         assert!(alone.iter().any(|n| n == "SOT-23-5"), "{alone:?}");
         assert!(ignored.is_empty());
+        // "ldo" is no unknown word: the AP2112K preset is an LDO regulator.
         assert_eq!(
-            shown("ldo sot-23-5")?,
-            (alone.clone(), vec!["ldo".to_owned()])
+            shown("gizmo sot-23-5")?,
+            (alone.clone(), vec!["gizmo".to_owned()])
         );
-        assert_eq!(shown("sot-23-5 ldo")?, (alone, vec!["ldo".to_owned()]));
-        let (_, ignored) = shown("ldo zzqx")?;
+        assert_eq!(shown("sot-23-5 gizmo")?, (alone, vec!["gizmo".to_owned()]));
+        let (_, ignored) = shown("gizmo zzqx")?;
         assert!(ignored.is_empty());
         Ok(())
     }

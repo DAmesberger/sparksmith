@@ -41,8 +41,8 @@ fn golden_hashes_match_natively() -> Result<(), String> {
 #[test]
 fn presets_are_the_starter_rows_and_all_generate() -> Result<(), Vec<Problem>> {
     let description = description();
-    // The ten starter rows and the WS2812B.
-    assert_eq!(description.presets().len(), 11);
+    // The ten starter rows, the WS2812B and the AP2112K-3.3.
+    assert_eq!(description.presets().len(), 12);
     for p in description.presets() {
         for scope in [Scope::Component, Scope::Package] {
             let g = sdk::generate::<Tabbed>(&request(scope, &preset(&p.key)))?;
@@ -365,6 +365,78 @@ fn the_ws2812b_names_and_types_its_pins() -> Result<(), Vec<Problem>> {
             ("4", "DIN", Input),
         ]
     );
+    Ok(())
+}
+
+/// The AP2112K-3.3 preset is Diodes' SOT25 drawing and suggested pad
+/// layout (DS39724 Rev. 2 - 2, p. 14) with its pin table (pp. 1-2), top
+/// mark and ordering code (p. 12).
+#[test]
+fn the_ap2112k_3v3_is_its_datasheets_part() -> Result<(), Vec<Problem>> {
+    use Direction::{Input, PowerInput, PowerOutput};
+    let g = sdk::generate::<Tabbed>(&request(
+        Scope::Component,
+        &preset("tabbed-sot25-ap2112k-3v3"),
+    ))?;
+    // Lands X 0.55 by Y 0.80, rows C1 2.40 apart, C2 0.95: pins 1-3 on
+    // the −y row from −x, 4 opposite 3 and 5 opposite 1.
+    let lands: Vec<(&str, Point2, PadShape)> = g
+        .footprint
+        .pads
+        .iter()
+        .map(|p| (p.terminal.as_str(), p.at, p.shape.clone()))
+        .collect();
+    let land = PadShape::Rect {
+        size: [550_000, 800_000],
+    };
+    assert_eq!(
+        lands,
+        [
+            ("1", [-950_000, -1_200_000], land.clone()),
+            ("2", [0, -1_200_000], land.clone()),
+            ("3", [950_000, -1_200_000], land.clone()),
+            ("4", [950_000, 1_200_000], land.clone()),
+            ("5", [-950_000, 1_200_000], land),
+        ]
+    );
+    // Body H 3.00 by C 2.80 over the leads, K 1.10 high.
+    assert_eq!(
+        g.package.geometry.envelope_nm,
+        [3_000_000, 2_800_000, 1_100_000]
+    );
+    let named: Vec<(&str, &str, Direction, Option<v1::Unconnected>)> = g
+        .component
+        .iter()
+        .flat_map(|c| &c.terminals)
+        .map(|t| (t.key.as_str(), t.name.as_str(), t.direction, t.unconnected))
+        .collect();
+    assert_eq!(named.len(), 5);
+    assert_eq!(
+        named
+            .iter()
+            .filter(|t| t.0 != "4")
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            ("1", "VIN", PowerInput, None),
+            ("2", "GND", PowerInput, None),
+            ("3", "EN", Input, None),
+            ("5", "VOUT", PowerOutput, None),
+        ]
+    );
+    assert!(
+        named
+            .iter()
+            .any(|t| t.0 == "4" && t.1 == "NC" && t.3 == Some(v1::Unconnected::NotConnected))
+    );
+    assert_eq!(
+        g.orderable,
+        [v1::Orderable {
+            manufacturer: "Diodes Incorporated".into(),
+            mpn: "AP2112K-3.3TRG1".into(),
+        }]
+    );
+    assert_eq!(g.marking.map(|m| m.lines), Some(vec!["G3P".to_string()]));
     Ok(())
 }
 
