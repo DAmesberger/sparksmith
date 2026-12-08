@@ -2221,23 +2221,29 @@ impl Engine {
                 Outcome::None
             }
             Operation::Schematic(command) => {
-                match schematic::apply(
-                    Arc::make_mut(&mut candidate.project),
-                    command,
-                    EditPolicy::Direct,
-                )? {
-                    schematic::Applied::None => Outcome::None,
-                    schematic::Applied::Unit(occurrence) => Outcome::UnitPlaced { occurrence },
-                    schematic::Applied::Label(label) => Outcome::LabelPlaced { label },
-                    schematic::Applied::Junction(junction) => Outcome::JunctionPlaced { junction },
-                    schematic::Applied::Sheet(sheet) => Outcome::SheetAdded { sheet },
-                    schematic::Applied::SheetSymbol { symbol, child } => {
-                        Outcome::SheetSymbolPlaced { symbol, child }
+                if command.restates(&candidate.project)? {
+                    Outcome::None
+                } else {
+                    match schematic::apply(
+                        Arc::make_mut(&mut candidate.project),
+                        command,
+                        EditPolicy::Direct,
+                    )? {
+                        schematic::Applied::None => Outcome::None,
+                        schematic::Applied::Unit(occurrence) => Outcome::UnitPlaced { occurrence },
+                        schematic::Applied::Label(label) => Outcome::LabelPlaced { label },
+                        schematic::Applied::Junction(junction) => {
+                            Outcome::JunctionPlaced { junction }
+                        }
+                        schematic::Applied::Sheet(sheet) => Outcome::SheetAdded { sheet },
+                        schematic::Applied::SheetSymbol { symbol, child } => {
+                            Outcome::SheetSymbolPlaced { symbol, child }
+                        }
+                        schematic::Applied::SheetPins(pins) => Outcome::SheetPinsAdded { pins },
+                        schematic::Applied::Drawing(drawing) => Outcome::DrawingAdded { drawing },
+                        schematic::Applied::Annotated(changes) => Outcome::Annotated { changes },
+                        schematic::Applied::Pasted(report) => Outcome::Pasted { report },
                     }
-                    schematic::Applied::SheetPins(pins) => Outcome::SheetPinsAdded { pins },
-                    schematic::Applied::Drawing(drawing) => Outcome::DrawingAdded { drawing },
-                    schematic::Applied::Annotated(changes) => Outcome::Annotated { changes },
-                    schematic::Applied::Pasted(report) => Outcome::Pasted { report },
                 }
             }
             // Restating the current fabrication changes nothing, so it

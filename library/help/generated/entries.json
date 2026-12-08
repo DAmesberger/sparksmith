@@ -3698,7 +3698,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "60da27a30fa8c4fc",
+      "schema_digest": "4a51f5a8f741d89c",
       "examples": []
     }
   },
@@ -3712,7 +3712,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9d0851029821f1c2",
+      "schema_digest": "14514ba0313bb27d",
       "examples": []
     }
   },
@@ -3726,7 +3726,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a3de4ac172467953",
+      "schema_digest": "35ed00895df211fc",
       "examples": []
     }
   },
@@ -3880,7 +3880,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "c47c13be8b94854c",
+      "schema_digest": "5692d65ddf854dc1",
       "examples": []
     }
   },
@@ -4295,6 +4295,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "b7e09bfd74ef037e",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/schematic.connect_net_label",
+    "title": "Attach a net label or power port to pins",
+    "summary": "Attach a net label or power port directly to one or more pins without coordinates.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "620fdf7697c45052",
       "examples": []
     }
   },
@@ -4770,7 +4784,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a3de4ac172467953",
+      "schema_digest": "35ed00895df211fc",
       "examples": []
     }
   },

@@ -57,8 +57,8 @@ fn the_catalog_has_its_293_entries() {
     // plan.corridor_edit, plan.corridor_delete, plan.power_set,
     // plan.intent_set, plan.get and plan.diff; then rules.set_net_profile,
     // rules.net_profiles, plan.rough_place, plan.propose, plan.decide,
-    // plan.notes, plan.place and plan.suggest.
-    assert_eq!(metadata::entries().len(), 357);
+    // plan.notes, plan.place and plan.suggest; then schematic.connect_net_label.
+    assert_eq!(metadata::entries().len(), 358);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

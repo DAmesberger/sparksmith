@@ -299,6 +299,7 @@
   "schematic.arrange": 1114,
   "schematic.check_intent": 829,
   "schematic.connect": 987,
+  "schematic.connect_net_label": 1364,
   "schematic.copy": 1310,
   "schematic.disconnect": 652,
   "schematic.export_pdf": 934,
