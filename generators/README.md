@@ -75,7 +75,7 @@ The through-hole generator (`tht`, phase C) ships six part files, one per lead t
 
 The grid generator (phase C) makes BGA, WLCSP and LGA parts, full or with empty positions (`depopulated`, a list of ball names), and ships four part files: balls or lands, each full (`grid-ball`, `grid-land`) or with 16 rectangular cut-outs that remove the empty positions (`grid-ball-voids`, `grid-land-voids`).
 
-The tabbed generator (phase C) ships three part files, one per outline class (`tabbed-rows`, `tabbed-tab-lead`, `tabbed-flange`), parametric in their lead counts, grid steps and lead profile. Since version 2 it takes a datasheet's land pattern as given (`lands: explicit`), as the datasheet skill asks.
+The tabbed generator (phase C) ships three part files, one per outline class (`tabbed-rows`, `tabbed-tab-lead`, `tabbed-flange`), parametric in their lead counts, grid steps and lead profile. Since version 2 it takes a datasheet's land pattern as given (`lands: explicit`), as the datasheet skill asks. Besides the generic outlines it has two parts' presets with their pin tables: the WS2812B and Diodes' AP2112K-3.3 3.3 V LDO regulator in SOT25 (datasheet DS39724 Rev. 2 - 2: drawing, suggested pad layout, pins, top mark G3P and the ordering code AP2112K-3.3TRG1).
 
 The module generator (phase C) makes radio and processor modules: pad rows on up to eight sides' slots (castellated or LGA), a ground array turned by any multiple of 45°, single pads and the antenna keep-out as a footprint keep-out. It ships four part files (LGA or castellated, ground array along the axes or turned 45°) that park what a module lacks beyond its −x edge and cut it away.
 
