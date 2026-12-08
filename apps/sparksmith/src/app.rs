@@ -21,6 +21,8 @@ mod live_mcp;
 mod open_timing;
 pub(crate) mod part_publish_modal;
 mod project_sync;
+#[path = "pcb_editor/resize_reroute.rs"]
+mod resize_reroute;
 mod settings_ai;
 mod settings_window;
 mod shortcut_sheet;
@@ -102,6 +104,8 @@ pub struct App {
     part: part_editor::PartEditor,
     schematic: schematic_editor::SchematicEditor,
     pcb: pcb_editor::PcbEditor,
+    /// Opt-in "Re-route affected nets" banner observer after major board resizes.
+    resize_reroute: resize_reroute::ResizeReroute,
     scene: SceneController,
     /// Stale copper fills refill off the UI thread.
     fills: crate::fill_worker::FillWorker,
@@ -399,6 +403,7 @@ impl App {
         let mut part = part_editor::PartEditor::default();
         part.share_reports(reports.clone());
         part.set_shelf(&shelf);
+        let resize_reroute = resize_reroute::ResizeReroute::new(&engine);
         Self {
             ctx: ctx.clone(),
             opening: engine.opening(),
@@ -416,6 +421,7 @@ impl App {
             part,
             schematic,
             pcb,
+            resize_reroute,
             toasts: Toasts::default(),
             messages,
             messages_open: false,
@@ -1520,6 +1526,7 @@ impl App {
             part,
             schematic,
             pcb,
+            resize_reroute,
             scene,
             sheet_work,
             preparing,
@@ -1588,6 +1595,7 @@ impl App {
         sources.forget_project();
         part.document_opened();
         pcb.document_opened();
+        resize_reroute.reset(engine);
         scene.document_opened();
         schematic.document_opened(engine.project());
         issues.document_opened();
@@ -2233,6 +2241,9 @@ impl eframe::App for App {
         self.ribbon(ui);
         self.assistant_column(ui);
         self.workspace_area(ui);
+        if self.resize_reroute.observe(&self.engine) {
+            ctx.request_repaint();
+        }
         self.production_folder();
         // Draft edits commit once their gesture ends, as one undo step.
         self.part_requests();

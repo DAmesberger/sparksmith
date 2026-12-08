@@ -391,6 +391,9 @@ impl App {
                         &selection,
                     );
                     self.issue_request(&ctx, shown);
+                    if self.workspace == Workspace::Pcb {
+                        self.resize_reroute_banner(ui, layout.canvas, badge);
+                    }
                     self.navigation_bar(ui, layout.canvas);
                     self.toasts_above_navigation(ui, layout.canvas);
                 });
