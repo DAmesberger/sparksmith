@@ -559,6 +559,29 @@ fn no_type(code: &str) -> bool {
     matches!(code, "" | "-" | "\u{2014}" | "\u{2013}")
 }
 
+/// Whether `code` is a datasheet no-connect marker in any letter case.
+fn is_nc_code(code: &str) -> bool {
+    let trimmed = code.trim();
+    trimmed.eq_ignore_ascii_case("nc")
+        || trimmed.eq_ignore_ascii_case("n/c")
+        || trimmed.eq_ignore_ascii_case("n.c.")
+        || trimmed.eq_ignore_ascii_case("dnc")
+        || trimmed.eq_ignore_ascii_case("nc/dnc")
+        || trimmed.eq_ignore_ascii_case("no connect")
+        || trimmed.eq_ignore_ascii_case("not connected")
+}
+
+/// Look up `code` in `map`, matching no-connect spellings in any case.
+fn lookup_type<'a>(map: &'a BTreeMap<String, Vec<String>>, code: &str) -> Option<&'a Vec<String>> {
+    map.get(code).or_else(|| {
+        if is_nc_code(code) {
+            map.get("NC")
+        } else {
+            None
+        }
+    })
+}
+
 /// Why the rows of a chunk are not as the page prints them: each name and
 /// type that is not on the pin table's page. None when every one is.
 pub fn not_on_page(state: &State, text: &str) -> Option<String> {
@@ -619,10 +642,10 @@ pub fn type_check(state: &State, row: &Seen) -> (bool, String) {
         );
     }
     let own = row.codes.len() == row.directions.len() && row.codes.iter().all(|c| !c.is_empty());
-    let note = if own || state.type_map.contains_key(&row.code) {
+    let note = if own || lookup_type(&state.type_map, &row.code).is_some() {
         String::new()
-    } else if no_type(&row.code) && row.directions.is_empty() {
-        // A pin with no function needs no type.
+    } else if (no_type(&row.code) || is_nc_code(&row.code)) && row.directions.is_empty() {
+        // A pin with no function (or marked NC) needs no type.
         String::new()
     } else if no_type(&row.code) {
         "the table prints no type for this pin".into()
@@ -912,7 +935,7 @@ fn chunk_edit(
             }
             // The direction the row's printed type allows (the bundle's map).
             let code = row.code.trim();
-            if let Some(allowed) = state.type_map.get(code)
+            if let Some(allowed) = lookup_type(&state.type_map, code)
                 && !allowed.iter().any(|a| a == direction)
             {
                 return Err(format!(
@@ -2411,4 +2434,34 @@ pub const PINS_BYTES: usize = limits::STATE_BYTES / 4;
 pub fn pins_fit(pins: &[Pin]) -> Option<u32> {
     let bytes = json(&pins).len();
     (bytes > PINS_BYTES && pins.len() > 1).then(|| fit(pins.len(), &[(bytes, PINS_BYTES)]))
+}
+
+#[cfg(test)]
+mod nc_tests {
+    use super::*;
+
+    #[test]
+    fn nc_variants_resolve_through_type_map() {
+        let mut map = BTreeMap::new();
+        map.insert("NC".into(), Vec::new());
+        for code in [
+            "NC",
+            "N/C",
+            "N.C.",
+            "DNC",
+            "NC/DNC",
+            "No Connect",
+            "Not Connected",
+            "nc",
+        ] {
+            assert!(is_nc_code(code), "expected {code:?} to be recognized as NC");
+            assert_eq!(
+                lookup_type(&map, code),
+                Some(&Vec::new()),
+                "expected {code:?} to resolve to empty allowed directions"
+            );
+        }
+        assert!(!is_nc_code("I/O"));
+        assert!(lookup_type(&map, "I/O").is_none());
+    }
 }

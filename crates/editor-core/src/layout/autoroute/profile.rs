@@ -44,8 +44,8 @@ impl Default for RoutingProfile {
             id: "default".into(),
             name: "Default".into(),
             version: 1,
-            via_cost_mm: 10.0,
-            pair_via_cost_mm: 22.0,
+            via_cost_mm: 4.5,
+            pair_via_cost_mm: 12.0,
             plane_layer_factor: 3.5,
             non_preferred_layer_factor: 1.6,
             corridor_discount: 0.7,
@@ -56,7 +56,7 @@ impl Default for RoutingProfile {
             max_priority_retries: 4,
             max_ripup_rounds: 6,
             max_expansions_per_net: 24_000,
-            detour_budget_default: 3.0,
+            detour_budget_default: 2.2,
         }
     }
 }

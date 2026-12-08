@@ -460,7 +460,7 @@ fn start_new(ui: &mut Ui, datasheet: &mut bool, request: &mut Option<Request>) -
         ui.add_enabled_ui(false, |ui| {
             ui_kit::button(ui, "Import pinout…", Button::Normal)
         })
-        .response
+        .inner
         .on_disabled_hover_text("Pinout import runs from the CLI or an agent for now");
     });
     chosen

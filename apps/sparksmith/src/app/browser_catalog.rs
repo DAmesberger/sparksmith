@@ -227,10 +227,14 @@ fn search(
         },
         &feed.context,
     ) {
-        Ok(QueryResult::Search(report)) => Ok(Found {
-            entries: report.results.into_iter().map(|h| h.entry).collect(),
-            total: report.total,
-        }),
+        Ok(QueryResult::Search(report)) => {
+            let mut entries: Vec<CatalogEntry> =
+                report.results.into_iter().map(|h| h.entry).collect();
+            let before = entries.len();
+            one_per_component(&mut entries);
+            let total = report.total.saturating_sub(before - entries.len());
+            Ok(Found { entries, total })
+        }
         Ok(_) => Err("unexpected report".into()),
         Err(error) => Err(error.to_string()),
     };
@@ -247,6 +251,21 @@ fn search(
         );
     });
     result
+}
+
+/// Leave out each project part whose component is listed as well: both
+/// open the same component.
+fn one_per_component(entries: &mut Vec<CatalogEntry>) {
+    let components: std::collections::BTreeSet<DefinitionId> = entries
+        .iter()
+        .filter(|e| e.source == Source::Project && e.kind == DefinitionKind::Component)
+        .map(|e| e.lineage)
+        .collect();
+    entries.retain(|e| {
+        !(e.source == Source::Project
+            && e.kind == DefinitionKind::Part
+            && e.implements.is_some_and(|c| components.contains(&c.id)))
+    });
 }
 
 /// The entries of one group, in search order: the project's (`None`) or
@@ -478,7 +497,7 @@ fn entries(
             continue;
         };
         let label = match (&entry.manufacturer, &entry.mpn) {
-            (Some(m), Some(mpn)) => format!("{m} {mpn}"),
+            (Some(m), Some(mpn)) => format!("{mpn} · {m}"),
             _ => entry.name.clone(),
         };
         let secondary = match (entry.source, entry.revision, entry.draft) {
@@ -904,18 +923,19 @@ mod tests {
             else {
                 return Err("not a search".into());
             };
+            let mut deduped: Vec<CatalogEntry> =
+                report.results.into_iter().map(|h| h.entry).collect();
+            one_per_component(&mut deduped);
             let expected = |library: Option<LibraryId>| -> Vec<String> {
-                report
-                    .results
+                deduped
                     .iter()
-                    .map(|h| &h.entry)
                     .filter(|e| match library {
                         None => e.source == Source::Project,
                         Some(l) => e.source == Source::Library(l),
                     })
                     .filter(|e| Item::of(e).is_some())
                     .map(|e| match (&e.manufacturer, &e.mpn) {
-                        (Some(m), Some(mpn)) => format!("{m} {mpn}"),
+                        (Some(m), Some(mpn)) => format!("{mpn} · {m}"),
                         _ => e.name.clone(),
                     })
                     .collect()

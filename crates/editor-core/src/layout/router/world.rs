@@ -462,22 +462,23 @@ impl<'a> Ctx<'a> {
             let Some(hole) = self.index.holes.get(i) else {
                 continue;
             };
-            if hole.net.is_some_and(|n| !foreign(n)) {
-                continue;
-            }
-            let need = self
-                .rules
-                .clearance(probe.object, Some(probe.net), hole.kind, hole.net);
+            let same_net = hole.net.is_some_and(|n| !foreign(n));
+            // Mechanical hole-to-hole spacing applies across every drilled hole
+            // regardless of net (`pad_hole.rs`); copper clearance to a pad's own
+            // plated hole applies only to foreign nets.
             let drilled = probe.drill.as_ref().is_some_and(|d| {
-                let spacing = self.rules.clearance(
-                    CopperObject::ViaHole,
-                    Some(probe.net),
-                    hole.kind,
-                    hole.net,
-                );
+                let spacing = self
+                    .rules
+                    .clearance(CopperObject::ViaHole, None, hole.kind, None);
                 d.closer_than(&hole.ring, spacing)
             });
-            if (drilled || probe.ring.closer_than(&hole.ring, need))
+            let copper_hit = !same_net && {
+                let need = self
+                    .rules
+                    .clearance(probe.object, Some(probe.net), hole.kind, hole.net);
+                probe.ring.closer_than(&hole.ring, need)
+            };
+            if (drilled || copper_hit)
                 && push(
                     Hit {
                         target: Target::Hole(i),
@@ -684,7 +685,13 @@ impl<'a> Ctx<'a> {
             }
             Target::Hole(i) => {
                 let hole = self.index.holes.get(i)?;
-                let need = self.rules.clearance(object, Some(net), hole.kind, hole.net);
+                let same_net = hole.net == Some(net);
+                let need = if same_net && object == CopperObject::Via {
+                    self.rules
+                        .clearance(CopperObject::ViaHole, None, hole.kind, None)
+                } else {
+                    self.rules.clearance(object, Some(net), hole.kind, hole.net)
+                };
                 Hull::of_points(
                     &hole.ring.ring,
                     hole.ring.slack + need + grow + MARGIN,

@@ -703,6 +703,7 @@ pub(crate) fn generate(
         &mut definitions,
         &generated::generation_leads(&made.generation)?,
     );
+    generated::enrich_preset_pinout(&mut definitions, &description.id, request.preset.as_deref());
     // A part of a generic family is named by the family's label
     // ("Chip resistor 0603", "Pin header 2×5 2.54 mm"), as the Place
     // palette and the chat name it, so every search reads it alike.
@@ -716,7 +717,13 @@ pub(crate) fn generate(
                     .presets()
                     .iter()
                     .find(|x| x.key == p || x.name == p)
-                    .and_then(|x| x.aliases.first().cloned())
+                    .and_then(|x| {
+                        x.aliases
+                            .iter()
+                            .find(|a| a.len() == 4 && a.bytes().all(|b| b.is_ascii_digit()))
+                            .or_else(|| x.aliases.first())
+                            .cloned()
+                    })
             });
             standards
                 .generic
@@ -789,6 +796,7 @@ pub(crate) fn generate(
             }
             generated::set_marking(&mut again, host_marking.as_ref());
             generated::set_leads(&mut again, &leads);
+            generated::enrich_preset_pinout(&mut again, &description.id, request.preset.as_deref());
             Ok((again, ids))
         })?
     } else {

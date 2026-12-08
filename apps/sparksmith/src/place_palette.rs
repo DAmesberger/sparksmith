@@ -591,10 +591,22 @@ impl PlacePalette {
 
     /// The highlighted row's preview key, asking the worker for it the
     /// first time: a project component at this document revision, or a
-    /// folder's or the registry's root revision. Generic, template and
-    /// shipped-file rows have none.
+    /// folder's or the registry's root revision. Held generic rows reuse
+    /// their project component's preview.
     fn preview_key(&mut self, engine: &Engine) -> Option<crate::part_preview::PreviewKey> {
         use crate::part_preview::{PreviewKey, PreviewSource, PreviewState};
+        if let Some(candidate) = self.highlighted_generic() {
+            let component = candidate.component()?;
+            let key = PreviewKey::Project {
+                component,
+                revision: engine.revision(),
+            };
+            if self.previews.state(&key) == PreviewState::Unknown {
+                let source = PreviewSource::from_project(engine.project(), component);
+                self.previews.request(key, move || source);
+            }
+            return Some(key);
+        }
         let entry = self.highlighted_hit()?.entry.clone();
         match entry.source {
             Source::Project => {
@@ -1002,7 +1014,13 @@ impl PlacePalette {
             .map(std::slice::from_ref)
             .chain((unknown.len() > 1).then_some(&unknown[..]));
         for left_out in tries {
-            let found = self.lookup(engine, &without(left_out));
+            let remaining = without(left_out);
+            // Don't drop a domain word like "ldo" when only a bare number
+            // like "3.3" survives — that matches unrelated dimensions/parts.
+            if !remaining.chars().any(char::is_alphabetic) {
+                continue;
+            }
+            let found = self.lookup(engine, &remaining);
             if !found.is_empty() {
                 let words = left_out.iter().map(|&i| words[i].to_owned()).collect();
                 return Some((words, found));

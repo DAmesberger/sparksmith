@@ -32,6 +32,11 @@ pub enum Block {
     },
     /// A fenced code block, as written.
     Code(String),
+    /// A Markdown pipe table: header cells and body rows.
+    Table {
+        headers: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+    },
     Rule,
 }
 
@@ -57,7 +62,11 @@ pub fn parse(text: &str) -> (Vec<Block>, bool) {
             paragraph.clear();
         }
     };
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        i += 1;
         if let Some(lines) = code.as_mut() {
             if line.trim_start().starts_with("```") {
                 blocks.push(Block::Code(lines.join("\n")));
@@ -85,6 +94,39 @@ pub fn parse(text: &str) -> (Vec<Block>, bool) {
         if trimmed.len() >= 3 && trimmed.chars().all(|c| c == '-' || c == '*' || c == '_') {
             flush(&mut paragraph, &mut blocks);
             blocks.push(Block::Rule);
+            continue;
+        }
+        if let Some(headers) = table_row(trimmed)
+            && let Some(sep) = lines.get(i).copied()
+            && is_table_separator(sep.trim(), headers.len())
+        {
+            flush(&mut paragraph, &mut blocks);
+            i += 1;
+            let cols = headers.len();
+            let headers = headers.into_iter().map(|c| spans(&c)).collect();
+            let mut rows = Vec::new();
+            while let Some(&next) = lines.get(i) {
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty() {
+                    break;
+                }
+                let Some(mut cells) = table_row(next_trimmed) else {
+                    break;
+                };
+                cells.truncate(cols);
+                while cells.len() < cols {
+                    cells.push(String::new());
+                }
+                rows.push(cells.into_iter().map(|c| spans(&c)).collect());
+                i += 1;
+                if rows.len() >= MAX_BLOCKS {
+                    break;
+                }
+            }
+            blocks.push(Block::Table { headers, rows });
+            if blocks.len() >= MAX_BLOCKS {
+                break;
+            }
             continue;
         }
         let indent = line.len() - line.trim_start().len();
@@ -146,6 +188,49 @@ fn numbered(line: &str) -> Option<(u32, &str)> {
         .strip_prefix(". ")
         .or_else(|| rest.strip_prefix(") "))?;
     Some((line.get(..digits)?.parse().ok()?, rest))
+}
+
+fn table_row(line: &str) -> Option<Vec<String>> {
+    if !line.contains('|') {
+        return None;
+    }
+    let inner = line.strip_prefix('|').unwrap_or(line);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == '|' {
+            cells.push(current.trim().to_owned());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if escaped {
+        current.push('\\');
+    }
+    cells.push(current.trim().to_owned());
+    (cells.len() >= 2).then_some(cells)
+}
+
+fn is_table_separator(line: &str, expected_cols: usize) -> bool {
+    let Some(cells) = table_row(line) else {
+        return false;
+    };
+    if cells.len() != expected_cols {
+        return false;
+    }
+    cells.iter().all(|cell| {
+        let s = cell.trim();
+        let dashes = s.chars().filter(|&c| c == '-').count();
+        dashes >= 1 && s.chars().all(|c| c == '-' || c == ':')
+    })
 }
 
 /// Inline spans: `code`, **bold**, *italic* and _italic_. An unclosed
@@ -275,6 +360,38 @@ mod tests {
             spans("2 * 3 = 6 and snake_case"),
             [plain("2 * 3 = 6 and snake_case")]
         );
+    }
+
+    #[test]
+    fn pipe_tables_parse_as_table_blocks() {
+        let (blocks, cut) = parse(
+            "Summary:\n| Item | Status |\n| --- | :--- |\n| **USB-C** | `OK` |\n| LDO | Ready |\n\nDone.",
+        );
+        assert!(!cut);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0], Block::Paragraph(vec![plain("Summary:")]));
+        assert_eq!(
+            blocks[1],
+            Block::Table {
+                headers: vec![vec![plain("Item")], vec![plain("Status")]],
+                rows: vec![
+                    vec![
+                        vec![Span {
+                            text: "USB-C".into(),
+                            bold: true,
+                            ..Span::default()
+                        }],
+                        vec![Span {
+                            text: "OK".into(),
+                            code: true,
+                            ..Span::default()
+                        }],
+                    ],
+                    vec![vec![plain("LDO")], vec![plain("Ready")]],
+                ],
+            }
+        );
+        assert_eq!(blocks[2], Block::Paragraph(vec![plain("Done.")]));
     }
 
     #[test]

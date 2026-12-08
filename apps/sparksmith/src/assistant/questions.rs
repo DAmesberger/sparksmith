@@ -366,7 +366,7 @@ pub fn show(ui: &mut egui::Ui, card: &mut QuestionCard, active: bool) -> Option<
     let title = card.title.clone();
     cards::card(ui, &title, "", |ui| {
         if !card.why.is_empty() {
-            cards::note(ui, &card.why);
+            crate::assistant::markdown(ui, &card.why);
         }
         let current = card.current;
         let lit = card.lit;

@@ -247,7 +247,13 @@ fn asked<'a>(
                     None => {
                         let sizes: Vec<&str> = presets
                             .iter()
-                            .filter_map(|p| p.aliases.first().map(String::as_str))
+                            .filter_map(|p| {
+                                p.aliases
+                                    .iter()
+                                    .find(|a| a.len() == 4 && a.bytes().all(|b| b.is_ascii_digit()))
+                                    .or_else(|| p.aliases.first())
+                                    .map(String::as_str)
+                            })
                             .collect();
                         out.refused = Some(format!(
                             "No size {shown} among this generator's presets: {}.",

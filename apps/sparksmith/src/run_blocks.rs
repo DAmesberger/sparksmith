@@ -638,6 +638,13 @@ impl RunBlock {
     /// The block's one line: how far it is, or how it ended.
     pub fn line(&self) -> String {
         match (&self.ended, &self.failed) {
+            (Some(ending), _) if ending.outcome == Outcome::Partial => {
+                if ending.summary.starts_with("Partial") {
+                    ending.summary.clone()
+                } else {
+                    format!("Partial · {}", ending.summary)
+                }
+            }
             (Some(ending), _) => ending.summary.clone(),
             (None, Some(why)) => format!("failed: {why}"),
             (None, None) if self.live => {
@@ -1207,6 +1214,21 @@ fn show_block(
     let t = sparksmith_ui::theme::Tokens::get();
     let title = block.title.clone();
     let line = block.line();
+    let level = match (&block.ended, &block.failed) {
+        (Some(ending), _) if ending.outcome == Outcome::Partial => {
+            Some(crate::kit::severity::Level::Warning)
+        }
+        (Some(ending), _) if ending.outcome == Outcome::Failed => {
+            Some(crate::kit::severity::Level::Error)
+        }
+        (None, Some(_)) => Some(crate::kit::severity::Level::Error),
+        _ => None,
+    };
+    let partial_note = block
+        .ended
+        .as_ref()
+        .filter(|e| e.outcome == Outcome::Partial)
+        .map(|e| e.summary.clone());
     let open = block.open();
     chat_cards::card(ui, &title, "", |ui| {
         ui.push_id(("run-block", key, path), |ui| {
@@ -1220,7 +1242,7 @@ fn show_block(
                 ui.allocate_ui(
                     egui::vec2((row_width - buttons).max(0.0), t.control_height),
                     |ui| {
-                        if disclosure(ui, open, &line, &steps_word(block.steps.len()), None)
+                        if disclosure(ui, open, &line, &steps_word(block.steps.len()), level)
                             .clicked()
                         {
                             block.folded = Some(open);
@@ -1255,6 +1277,9 @@ fn show_block(
                 chat_cards::note(ui, warning);
             }
             if !block.open() {
+                if let Some(note) = &partial_note {
+                    chat_cards::note(ui, &format!("Incomplete — {note}"));
+                }
                 return;
             }
             // The newest item that waits holds the keyboard.

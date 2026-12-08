@@ -430,7 +430,7 @@ impl BoardCopper {
 
     /// Edge and clearance findings from these outlines, and whether the
     /// check stopped at its pair limit (its last finding then says so).
-    pub(super) fn clearance(&self, project: &Project) -> (Vec<Finding>, bool) {
+    pub(crate) fn clearance(&self, project: &Project) -> (Vec<Finding>, bool) {
         let cx = ClearanceCx::new(self, project);
         let grid = BoundsGrid::new(cx.shapes.iter().map(|s| s.ring.bounds), cx.reach);
         let budget = check_pair_budget(cx.shapes.len());

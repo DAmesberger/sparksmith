@@ -77,4 +77,4 @@ A constraint is a rule between points and curves, such as two lines that stay pa
 - Click a constraint's mark and press {key:shape.delete} to delete it. If parts are dimensioned to what it held, the card says how many.
 - A constraint or dimension that the sketch sets already is refused, and the message names what sets it, as in “Horizontal already sets this; it would hold nothing more”. Edit or delete that one if the new one says better what you mean.
 
-To place parts from the edges, see [[guide/dimensions]]. Automation sends the same constraints with [[entry/board.edit]], under the same names.
+To place parts from the edges, see [[guide/dimensions]]. Automation sends the same constraints and features with [[entry/board.edit]], under the same names: add mounting holes with `sketch` (`add_point`) followed by `add_mounting_hole` (`center`, `drill` such as `"3.2 mm"` for M3 or `"2.2 mm"` for M2, and `plated`).

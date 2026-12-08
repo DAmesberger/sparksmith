@@ -85,6 +85,7 @@ impl Session {
             Vec::new()
         };
         if found.is_empty() && presets.is_empty() {
+            add_mounting_hole_hint(text, reply);
             return;
         }
         let project = self.engine.project();
@@ -185,6 +186,28 @@ impl Session {
             )
         })
     }
+}
+
+fn add_mounting_hole_hint(text: &str, reply: &mut Value) {
+    let low = text.to_ascii_lowercase();
+    let wants_mounting = low.contains("mounting")
+        || low.contains("standoff")
+        || (low.contains("hole")
+            && (low.contains("screw")
+                || low.contains("mount")
+                || low.contains("m2")
+                || low.contains("m3")
+                || low.contains("m4")
+                || low.contains("corner")));
+    if !wants_mounting {
+        return;
+    }
+    reply["board_feature"] = json!({
+        "kind": "mounting_hole",
+        "guide": "guide/board-shape",
+        "op": "board.edit",
+        "note": "Mounting holes are board-outline features, not library parts. Add a sketch point via board.edit {op: 'sketch', edit: {op: 'add_point', at: [x, y]}} (start the sketch first with board.start_sketch if needed), then add_mounting_hole {op: 'add_mounting_hole', center: <point_id>, drill: '3.2 mm', plated: false} (M2: 2.2 mm, M2.5: 2.7 mm, M3: 3.2 mm, M4: 4.3 mm)."
+    });
 }
 
 fn descriptions_from(
@@ -314,6 +337,103 @@ mod tests {
         assert_eq!(dummy["ok"], false, "{dummy}");
         let msg = dummy["error"]["message"].as_str().unwrap_or_default();
         assert!(msg.contains("library.place_from_folder"), "{msg}");
+        assert!(
+            !msg.contains("\"revision\": r"),
+            "revision in refusal must be valid JSON integer, got: {msg}"
+        );
+
+        let mh = session.dispatch(
+            json!({"command": "library.search", "params": {"query": "M3 mounting hole"}}),
+        );
+        assert_eq!(mh["ok"], true, "{mh}");
+        assert_eq!(mh["result"]["board_feature"]["op"], "board.edit", "{mh}");
+
+        // Generating ESP32-S3-WROOM-1 enriches GPIOs, peripherals, and strapping rules
+        // so Firmware Pin-Config Export emits real pins instead of `pins: []`.
+        let rev = session.engine().revision();
+        let made_mcu = session.dispatch(json!({
+            "command": "library.generate_part",
+            "params": {
+                "expected_revision": rev,
+                "generator": "module",
+                "scope": "component",
+                "preset": "module-esp32-s3-wroom-1",
+                "name": "ESP32-S3-WROOM-1",
+                "params": {}
+            }
+        }));
+        assert_eq!(made_mcu["ok"], true, "{made_mcu}");
+        let mcu_ref = session
+            .engine()
+            .project()
+            .library
+            .latest_components()
+            .into_iter()
+            .find(|c| c.meta.name == "ESP32-S3-WROOM-1")
+            .map(|c| sparksmith_core::ComponentRef::new(c.id, c.revision))
+            .ok_or("expected generated ESP32-S3-WROOM-1 component")?;
+        let choices = instances::first_choices(session.engine().project(), mcu_ref)
+            .ok_or("expected first_choices for ESP32-S3-WROOM-1")?;
+        let physical = choices.physical.ok_or("expected physical choice")?;
+        let rev = session.engine().revision();
+        let placed = session.dispatch(json!({
+            "command": "component.place",
+            "params": {
+                "expected_revision": rev,
+                "component": mcu_ref,
+                "designator": "U99",
+                "properties": [],
+                "representation": choices.representation,
+                "unit": 1,
+                "position": [120.0, 20.0],
+                "physical": physical
+            }
+        }));
+        assert_eq!(placed["ok"], true, "{placed}");
+        let inst = placed["result"]["outcome"]["instance"].clone();
+        let cfg = session.dispatch(json!({
+            "command": "project.pin_config",
+            "params": {"instance": inst}
+        }));
+        assert_eq!(cfg["ok"], true, "{cfg}");
+        let cfg_body = cfg["result"].get("result").unwrap_or(&cfg["result"]);
+        let pins = cfg_body["pins"].as_array().ok_or("pins array")?;
+        assert!(
+            pins.len() >= 30,
+            "expected >=30 configurable GPIO pins on ESP32-S3-WROOM-1, got {}",
+            pins.len()
+        );
+        let peripherals = cfg_body["peripherals"]
+            .as_array()
+            .ok_or("peripherals array")?;
+        assert!(
+            peripherals.iter().any(|p| p["label"] == "UART0"),
+            "expected UART0 peripheral on ESP32-S3-WROOM-1: {peripherals:?}"
+        );
+
+        // Generating Chip LED 0603 must name it "Chip LED 0603", not "Chip LED LED".
+        let rev = session.engine().revision();
+        let led = session.dispatch(json!({
+            "command": "library.generate_part",
+            "params": {
+                "expected_revision": rev,
+                "generator": "chip",
+                "scope": "component",
+                "preset": "led-0603",
+                "params": {}
+            }
+        }));
+        assert_eq!(led["ok"], true, "{led}");
+        assert!(
+            session
+                .engine()
+                .project()
+                .library
+                .latest_components()
+                .into_iter()
+                .any(|c| c.meta.name == "Chip LED 0603"),
+            "expected generated LED component named 'Chip LED 0603'"
+        );
         Ok(())
     }
 }

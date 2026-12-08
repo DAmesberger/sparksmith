@@ -112,6 +112,7 @@ impl App {
                             inputs,
                         });
                     } else {
+                        self.assistant.follow = true;
                         self.start_run(ctx, &workflow, inputs);
                     }
                 }

@@ -437,7 +437,11 @@ impl App {
                     }
                 }
                 if let Some(rect) = layout.browser {
-                    let summary = browser::summary(&self.engine);
+                    let summary = if self.workspace == Workspace::Part {
+                        browser::component_summary(&self.engine)
+                    } else {
+                        browser::summary(&self.engine)
+                    };
                     let lit = self.lit();
                     let mut pick = None;
                     let mut source_pick = None;

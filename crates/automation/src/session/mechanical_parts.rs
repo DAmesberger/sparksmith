@@ -456,7 +456,11 @@ pub fn place_part_operation(
     {
         return Err(invalid(format!(
             "shipped part {:?} ({}) is a full electrical component with pins and pads, not a 0-pin mechanical part file; place it with library.place_from_folder {{\"library\": \"{}\", \"lineage\": \"{}\", \"revision\": {}}}",
-            builtin.name, builtin.title, bundle.library, bundle.root.lineage, bundle.root.revision,
+            builtin.name,
+            builtin.title,
+            bundle.library,
+            bundle.root.lineage,
+            bundle.root.revision.0,
         )));
     }
     let part = checked(&read.bytes, &params.values)?;

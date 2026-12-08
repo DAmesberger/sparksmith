@@ -6,18 +6,23 @@ use super::funnel;
 use super::topo::{
     self, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
 };
-use crate::diagnostics::{Error, ObjectRef, Result};
+use crate::diagnostics::{Error, FindingCode, ObjectRef, Result};
 use crate::geometry::Point;
 use crate::ids::{Endpoint, Id};
 use crate::layout::connectivity::CopperGraph;
+use crate::layout::copper::BoardCopper;
 use crate::layout::limits::BoardRules;
 use crate::layout::pair::{self, PairHead, PairStepRequest, PairStyle, PairVias};
 use crate::layout::posture::Posture;
 use crate::layout::route_space::RouteSpace;
 use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepRequest};
-use crate::layout::{self, ViaRequest, WorldPad, apply_routes, via_class};
+use crate::layout::{
+    self, CURVE_SLACK_MM, EPS, GraphSource, ViaRequest, WorldPad, apply_routes, pad_hole,
+    via_class, via_fill,
+};
+use crate::library::{PadKind, PasteRule};
 use crate::model::fill::FillRegion;
-use crate::model::{CopperLayer, Project, Track, ViaSpan};
+use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan};
 use crate::rules::signal::{DiffPair, DiffPairId};
 use crate::rules::{ClassLayer, ClassSpan};
 use schemars::JsonSchema;
@@ -27,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Default counted A* expansion budget per connection.
 pub const DEFAULT_MAX_EXPANSIONS: usize = 24_000;
 /// Default equivalent length penalty per via, mm.
-pub const DEFAULT_VIA_COST_MM: f64 = 10.0;
+pub const DEFAULT_VIA_COST_MM: f64 = 4.5;
 /// Default multiplier for routing on reference plane layers.
 pub const DEFAULT_PLANE_FACTOR: f64 = 3.5;
 /// Default multiplier for non-preferred layers when preferences exist.
@@ -656,22 +661,10 @@ pub(crate) fn fanout_specific_pads_to_plane(
     let mut length_mm = 0.0;
     let mut layers_used = BTreeSet::new();
 
-    // Check candidate via sites from RouteSpace + local radial offsets.
+    // Check candidate via sites from RouteSpace + local radial offsets that
+    // start cleanly outside the SMD pad's solder-paste opening.
     let space = RouteSpace::of(work);
-    let mut local_offsets: Vec<Point> = Vec::new();
-    for dist in [0.55, 0.85, 1.2, 1.65, 2.2, 3.0] {
-        let d = dist * std::f64::consts::FRAC_1_SQRT_2;
-        local_offsets.extend([
-            [dist, 0.0],
-            [-dist, 0.0],
-            [0.0, dist],
-            [0.0, -dist],
-            [d, d],
-            [-d, d],
-            [d, -d],
-            [-d, -d],
-        ]);
-    }
+    let mut before_drc = drc_defect_counts(work);
 
     for pad in smd_pads {
         let pad_layer = CopperLayer::from(pad.layer);
@@ -684,11 +677,32 @@ pub(crate) fn fanout_specific_pads_to_plane(
         if via_class::check_change(work, net, target_plane, true).is_err() {
             break;
         }
+        let pad_half = 0.5 * pad.size[0].max(pad.size[1]);
+        let clear_start = (pad_half + diameter * 0.5 + 0.15).max(0.65);
         let mut candidates: Vec<Point> = Vec::new();
-        for &off in &local_offsets {
-            candidates.push([pad.position[0] + off[0], pad.position[1] + off[1]]);
+        for &dist in &[
+            clear_start,
+            clear_start + 0.35,
+            clear_start + 0.75,
+            clear_start + 1.25,
+            clear_start + 1.9,
+            clear_start + 2.6,
+        ] {
+            let d = dist * std::f64::consts::FRAC_1_SQRT_2;
+            for off in [
+                [dist, 0.0],
+                [-dist, 0.0],
+                [0.0, dist],
+                [0.0, -dist],
+                [d, d],
+                [-d, d],
+                [d, -d],
+                [-d, -d],
+            ] {
+                candidates.push([pad.position[0] + off[0], pad.position[1] + off[1]]);
+            }
         }
-        // Also include the 6 closest verified via sites from RouteSpace.
+        // Also include the 8 closest verified via sites from RouteSpace.
         let mut nearby_sites: Vec<(f64, Point)> = space
             .via_sites
             .iter()
@@ -697,12 +711,17 @@ pub(crate) fn fanout_specific_pads_to_plane(
             .filter(|(d, _)| *d <= 4.5)
             .collect();
         nearby_sites.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, pt) in nearby_sites.into_iter().take(6) {
+        for (_, pt) in nearby_sites.into_iter().take(8) {
             candidates.push(pt);
         }
 
         let index = RouteIndex::of(work);
         for cand in candidates {
+            // Never place an open via inside an SMD pad's solder-paste opening
+            // (`board.via_in_pad_open`).
+            if via_hits_open_paste_pad(work, cand, drill, diameter, ViaFill::None) {
+                continue;
+            }
             let via_req = ViaRequest {
                 net,
                 position: cand,
@@ -710,7 +729,7 @@ pub(crate) fn fanout_specific_pads_to_plane(
                 diameter,
                 span: ViaSpan::Through,
                 tented,
-                fill: crate::model::ViaFill::None,
+                fill: ViaFill::None,
             };
             let step_req = RouteStepRequest {
                 net,
@@ -729,7 +748,10 @@ pub(crate) fn fanout_specific_pads_to_plane(
             let plan = router::plan(work, &index, &step_req);
             if plan.reached && plan.via_placed {
                 let mut probe = work.clone();
-                if apply_routes(&mut probe, plan.edits).is_ok() {
+                if apply_routes(&mut probe, plan.edits).is_ok()
+                    && !adds_drc_defect(before_drc, &probe)
+                {
+                    before_drc = drc_defect_counts(&probe);
                     *work = probe;
                     connected += 1;
                     length_mm += euclid(pad.position, cand);
@@ -838,6 +860,8 @@ pub fn connect_pad_pair(
         pad: pad_b.pad,
     });
 
+    let before_drc = drc_defect_counts(work);
+
     // Attempt 0: if caller provided a global negotiated path (from Slice A4a),
     // realize it first!
     if let Some(gpath) = precomputed_path
@@ -855,6 +879,7 @@ pub fn connect_pad_pair(
             mode,
             max_detour,
             straight_mm,
+            before_drc,
         )
     {
         *work = cand;
@@ -871,8 +896,8 @@ pub fn connect_pad_pair(
     let mut last_cuts: Vec<CutReport> = Vec::new();
 
     // Up to 5 topological attempts (banning the exact blocking object's portals
-    // or failed via site on each retry), plus a direct push-and-shove fallback
-    // when both pads share a layer.
+    // or failed via site on each retry), plus fine-pitch straight pad-escape
+    // and a direct push-and-shove fallback when both pads share a layer.
     for attempt in 0..5usize {
         if attempt >= 1 && max_vias > 0 {
             // Encourage hopping to an alternate layer when the primary layer
@@ -908,6 +933,7 @@ pub fn connect_pad_pair(
                     mode,
                     max_detour,
                     straight_mm,
+                    before_drc,
                 ) {
                     Ok((cand, len, shoved, layers)) => {
                         *work = cand;
@@ -1004,7 +1030,9 @@ pub fn connect_pad_pair(
                 if plan.reached {
                     let len = edits_length(&plan.edits, net);
                     let shoved = plan.shoved.len();
-                    if apply_routes(&mut cand, plan.edits).is_ok() {
+                    if apply_routes(&mut cand, plan.edits).is_ok()
+                        && !adds_drc_defect(before_drc, &cand)
+                    {
                         *work = cand;
                         return SingleOutcome::Routed {
                             length_mm: len,
@@ -1021,6 +1049,27 @@ pub fn connect_pad_pair(
                 }
             }
         }
+    }
+
+    // Fine-pitch straight pad-escape fallback (e.g. 0.50 mm pitch USB-C pads):
+    // step straight out along the tight pad's long axis at necked width first,
+    // then run topological routing from the clear escaped stub to the target.
+    if let Some(routed) = try_fine_pitch_escape(
+        work,
+        net,
+        width,
+        pad_a,
+        pad_b,
+        allowed_layers,
+        prefer_layers,
+        corridor,
+        max_vias,
+        max_detour,
+        mode,
+        pricing,
+        before_drc,
+    ) {
+        return routed;
     }
 
     SingleOutcome::Blocked {
@@ -1055,6 +1104,7 @@ fn realize_topo_path(
     mode: RouteMode,
     max_detour: Option<f64>,
     straight_mm: f64,
+    before_drc: (usize, usize, usize),
 ) -> std::result::Result<RealizeOk, RealizeSingleErr> {
     let mut cand = base.clone();
     let mut total_len = 0.0;
@@ -1165,6 +1215,15 @@ fn realize_topo_path(
                 total_len / straight_mm,
                 limit
             ),
+            None,
+            None,
+        ));
+    }
+
+    if adds_drc_defect(before_drc, &cand) {
+        return Err((
+            "Candidate route introduced a clearance, hole spacing, or open via-in-pad violation"
+                .into(),
             None,
             None,
         ));
@@ -1347,6 +1406,9 @@ fn step_layer_change(
 
     for &off in offsets {
         let vpos = [via_pos[0] + off[0], via_pos[1] + off[1]];
+        if via_hits_open_paste_pad(cand, vpos, drill, diameter, ViaFill::None) {
+            continue;
+        }
         let via_req = ViaRequest {
             net,
             position: vpos,
@@ -1354,7 +1416,7 @@ fn step_layer_change(
             diameter,
             span: ViaSpan::Through,
             tented,
-            fill: crate::model::ViaFill::None,
+            fill: ViaFill::None,
         };
         for &m in modes {
             for &flipped in &[false, true] {
@@ -1776,7 +1838,8 @@ pub fn connect_pair_endpoints(
     let rules = BoardRules::of(work);
     let corridor_portals = resolve_corridor_portals(&space, corridor);
 
-    let params = TopoParams {
+    let before_drc = drc_defect_counts(work);
+    let mut params = TopoParams {
         net: pair.positive,
         pair_nets: Some(nets),
         width: envelope,
@@ -1785,7 +1848,7 @@ pub fn connect_pair_endpoints(
         prefer_layers: prefer_layers.to_vec(),
         plane_layers: planes,
         max_vias,
-        via_cost: DEFAULT_VIA_COST_MM * 2.0,
+        via_cost: DEFAULT_VIA_COST_MM * 2.5,
         plane_layer_factor: DEFAULT_PLANE_FACTOR,
         non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
         corridor_portals,
@@ -1799,45 +1862,113 @@ pub fn connect_pair_endpoints(
     let mut last_blocker = None;
     let mut last_cuts = Vec::new();
 
-    // Try precomputed global path (A4a), then topological A*, then direct pair_plan.
-    let mut candidate_paths: Vec<TopoPath> = Vec::new();
-    if let Some(gp) = precomputed_path {
-        candidate_paths.push(gp.clone());
-    }
-    match topo::find_path(
-        &space,
-        &aux,
-        &rules,
-        start_center,
-        &start_layers,
-        None,
-        end_center,
-        &end_layers,
-        None,
-        &params,
-        pricing,
-    ) {
-        TopoOutcome::Found(tp) => candidate_paths.push(tp),
-        TopoOutcome::Blocked { cuts } => last_cuts = cuts,
+    // Try precomputed global path (A4a) first, then up to 4 blocker-banning
+    // topological attempts in both directions so pairs stay coupled instead of
+    // falling back to uncoupled single-ended routing.
+    if let Some(gp) = precomputed_path
+        && let Ok((cand, len, shoved, layers)) = realize_pair_topo_path(
+            work, &space, &rules, &params, gp, nets, start_pts, end_pts, &style_on, drill,
+            diameter, mode,
+        )
+        && !adds_drc_defect(before_drc, &cand)
+    {
+        *work = cand;
+        return SingleOutcome::Routed {
+            length_mm: len,
+            straight_mm,
+            shoved,
+            layers,
+        };
     }
 
-    for tp in &candidate_paths {
-        match realize_pair_topo_path(
-            work, &space, &rules, &params, tp, nets, start_pts, end_pts, &style_on, drill,
-            diameter, mode,
-        ) {
-            Ok((cand, len, shoved, layers)) => {
-                *work = cand;
-                return SingleOutcome::Routed {
-                    length_mm: len,
-                    straight_mm,
-                    shoved,
-                    layers,
-                };
+    for &(dir_start, dir_end, dir_start_layers, dir_end_layers) in &[
+        (start_pts, end_pts, &start_layers, &end_layers),
+        (end_pts, start_pts, &end_layers, &start_layers),
+    ] {
+        let dir_sc = midpoint(dir_start[0], dir_start[1]);
+        let dir_ec = midpoint(dir_end[0], dir_end[1]);
+        params.banned_portals.clear();
+        params.banned_vias.clear();
+        params.via_cost = DEFAULT_VIA_COST_MM * 2.5;
+        for attempt in 0..4usize {
+            if attempt >= 1 && max_vias > 0 {
+                params.via_cost = 5.0;
             }
-            Err((reason, blocker)) => {
-                last_reason = reason;
-                last_blocker = blocker;
+            match topo::find_path(
+                &space,
+                &aux,
+                &rules,
+                dir_sc,
+                dir_start_layers,
+                None,
+                dir_ec,
+                dir_end_layers,
+                None,
+                &params,
+                pricing,
+            ) {
+                TopoOutcome::Found(tp) => {
+                    match realize_pair_topo_path(
+                        work, &space, &rules, &params, &tp, nets, dir_start, dir_end, &style_on,
+                        drill, diameter, mode,
+                    ) {
+                        Ok((cand, len, shoved, layers)) if !adds_drc_defect(before_drc, &cand) => {
+                            *work = cand;
+                            return SingleOutcome::Routed {
+                                length_mm: len,
+                                straight_mm,
+                                shoved,
+                                layers,
+                            };
+                        }
+                        Ok(_) => {
+                            last_reason = "Pair route introduced a DRC violation".into();
+                            if let Some(mid_portal) = tp.legs.first().and_then(|l| {
+                                l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                            }) {
+                                params.banned_portals.insert(mid_portal);
+                            } else {
+                                break;
+                            }
+                        }
+                        Err((reason, blocker)) => {
+                            last_reason = reason;
+                            last_blocker = blocker;
+                            let mut banned_any = false;
+                            if let Some(obj) = blocker {
+                                for ls in &space.layers {
+                                    for p in &ls.portals {
+                                        let touches_a = ls
+                                            .obstacles
+                                            .get(p.obs_a as usize)
+                                            .is_some_and(|o| o.object == Some(obj));
+                                        let touches_b = ls
+                                            .obstacles
+                                            .get(p.obs_b as usize)
+                                            .is_some_and(|o| o.object == Some(obj));
+                                        if touches_a || touches_b {
+                                            banned_any |=
+                                                params.banned_portals.insert((ls.layer, p.id));
+                                        }
+                                    }
+                                }
+                            }
+                            if !banned_any {
+                                if let Some(mid_portal) = tp.legs.first().and_then(|l| {
+                                    l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p))
+                                }) {
+                                    params.banned_portals.insert(mid_portal);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                TopoOutcome::Blocked { cuts } => {
+                    last_cuts = cuts;
+                    break;
+                }
             }
         }
     }
@@ -1864,7 +1995,9 @@ pub fn connect_pair_endpoints(
                 if plan.reached {
                     let len = edits_length(&plan.step.edits, nets[0]);
                     let shoved = plan.shoved.len();
-                    if apply_routes(&mut cand, plan.step.edits).is_ok() {
+                    if apply_routes(&mut cand, plan.step.edits).is_ok()
+                        && !adds_drc_defect(before_drc, &cand)
+                    {
                         *work = cand;
                         return SingleOutcome::Routed {
                             length_mm: len,
@@ -1907,6 +2040,7 @@ fn realize_pair_topo_path(
     diameter: f64,
     mode: RouteMode,
 ) -> std::result::Result<RealizeOk, RealizePairErr> {
+    let before_drc = drc_defect_counts(base);
     let mut cand = base.clone();
     let Some(first_leg) = path.legs.first() else {
         return Err(("Empty pair path".into(), None));
@@ -2026,6 +2160,14 @@ fn realize_pair_topo_path(
         }
     }
 
+    if adds_drc_defect(before_drc, &cand) {
+        return Err((
+            "Candidate route introduced a clearance, hole spacing, or open via-in-pad violation"
+                .into(),
+            None,
+        ));
+    }
+
     Ok((
         cand,
         total_len,
@@ -2068,4 +2210,302 @@ fn euclid(a: Point, b: Point) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+/// Counts `(board.clearance, board.pad_hole_spacing, board.via_in_pad_open)`
+/// findings so candidate routes never introduce new DRC violations.
+fn drc_defect_counts(project: &Project) -> (usize, usize, usize) {
+    let copper = BoardCopper::of(project);
+    let (clearance, _) = copper.clearance(project);
+    let graph = CopperGraph::of(project);
+    let gs = GraphSource::given(&graph);
+    let hole_findings = pad_hole::findings(&copper, project, &gs);
+    let hole_spacing = hole_findings
+        .iter()
+        .filter(|f| f.code == FindingCode::BoardPadHoleSpacing)
+        .count();
+    let via_open = via_fill::findings(project)
+        .iter()
+        .filter(|f| f.code == FindingCode::BoardViaInPadOpen)
+        .count();
+    (clearance.len(), hole_spacing, via_open)
+}
+
+fn adds_drc_defect(before: (usize, usize, usize), after: &Project) -> bool {
+    let now = drc_defect_counts(after);
+    now.0 > before.0 || now.1 > before.1 || now.2 > before.2
+}
+
+/// Fast pre-filter matching `via_fill::in_pad`: returns `true` when an open
+/// via (`fill.is_none()`) at `pos` would fall under any SMD/mechanical pad's
+/// solder-paste opening (`board.via_in_pad_open`).
+fn via_hits_open_paste_pad(
+    project: &Project,
+    pos: Point,
+    drill: f64,
+    diameter: f64,
+    fill: ViaFill,
+) -> bool {
+    if !fill.is_none() {
+        return false;
+    }
+    let reach = 0.5 * drill.max(diameter);
+    let reduction = project.rules.effective().paste.reduction;
+    for pad in layout::placed_pads(project) {
+        let grown = match &pad.pad.paste {
+            PasteRule::Inherit => -reduction,
+            PasteRule::None => continue,
+            PasteRule::Reduction(r) => -r.to_mm_f64(),
+            PasteRule::Windows(_) => 0.0,
+        };
+        let bounds = pad.outline().bounds(0.0);
+        let pad_margin = grown.max(0.0) + reach + 0.05;
+        if pos[0] < bounds.min[0] - pad_margin
+            || pos[0] > bounds.max[0] + pad_margin
+            || pos[1] < bounds.min[1] - pad_margin
+            || pos[1] > bounds.max[1] + pad_margin
+        {
+            continue;
+        }
+        if !crate::instances::ties::prints_paste(project, pad.instance, pad.terminal) {
+            continue;
+        }
+        let t = pad.pad_transform();
+        let shrunk = |by: f64| -> Vec<crate::geometry::Shape> {
+            pad.pad
+                .shape
+                .offset_pieces(-by, CURVE_SLACK_MM)
+                .into_iter()
+                .map(|p| p.outer.transformed(&t))
+                .collect()
+        };
+        let openings = match &pad.pad.paste {
+            PasteRule::Inherit => match pad.pad.kind {
+                PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => shrunk(reduction),
+                _ => Vec::new(),
+            },
+            PasteRule::None => Vec::new(),
+            PasteRule::Reduction(r) => shrunk(r.to_mm_f64()),
+            PasteRule::Windows(windows) => windows
+                .iter()
+                .map(|w| w.shape.to_mm().transformed(&t))
+                .collect(),
+        };
+        if openings.iter().any(|s| s.distance(pos, true) < reach - EPS) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Computes straight long-axis escape waypoints `(escape_pt, neck_width)` for a
+/// tight-pitch SMD pad (such as a 0.50 mm pitch USB-C receptacle) so tracks
+/// clear adjacent foreign pads cleanly before turning 45°.
+fn tight_pad_escapes(project: &Project, pad: &WorldPad, width: f64) -> Vec<(Point, f64)> {
+    if pad.through {
+        return Vec::new();
+    }
+    let graph = CopperGraph::of(project);
+    let mut sum = [0.0f64, 0.0f64];
+    let mut count = 0usize;
+    let mut tight = false;
+    for other in graph.pads() {
+        if other.instance != pad.instance {
+            continue;
+        }
+        sum[0] += other.position[0];
+        sum[1] += other.position[1];
+        count += 1;
+        if other.net != pad.net && euclid(other.position, pad.position) <= 0.90 {
+            tight = true;
+        }
+    }
+    if !tight || count == 0 {
+        return Vec::new();
+    }
+    let centroid = [sum[0] / count as f64, sum[1] / count as f64];
+    let class = layout::net_class(project, pad.net);
+    let min_w = project.rules.track_width_min(class).value;
+    let short_side = pad.size[0].min(pad.size[1]);
+    let long_side = pad.size[0].max(pad.size[1]);
+    let neck_w = width.min(short_side.max(min_w)).max(min_w);
+
+    let rad = pad.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    // Long axis in world coordinates.
+    let axis = if pad.size[0] >= pad.size[1] {
+        [c, s]
+    } else {
+        [-s, c]
+    };
+    let out_dot =
+        (pad.position[0] - centroid[0]) * axis[0] + (pad.position[1] - centroid[1]) * axis[1];
+    let first_sign = if out_dot >= 0.0 { 1.0 } else { -1.0 };
+
+    let mut out = Vec::new();
+    for sign in [first_sign, -first_sign] {
+        for extra in [0.35, 0.65] {
+            let d = 0.5 * long_side + extra;
+            out.push((
+                [
+                    pad.position[0] + axis[0] * sign * d,
+                    pad.position[1] + axis[1] * sign * d,
+                ],
+                neck_w,
+            ));
+        }
+    }
+    out
+}
+
+/// Tries escaping one or both tight-pitch SMD endpoints straight along their
+/// pad long axis at necked width, then routing between the clear stubs.
+#[allow(clippy::too_many_arguments)]
+fn try_fine_pitch_escape(
+    work: &mut Project,
+    net: Id,
+    width: f64,
+    pad_a: &WorldPad,
+    pad_b: &WorldPad,
+    allowed_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    corridor: &[String],
+    max_vias: u32,
+    max_detour: Option<f64>,
+    mode: RouteMode,
+    pricing: &PortalPricing,
+    before_drc: (usize, usize, usize),
+) -> Option<SingleOutcome> {
+    let esc_a = tight_pad_escapes(work, pad_a, width);
+    let esc_b = tight_pad_escapes(work, pad_b, width);
+    if esc_a.is_empty() && esc_b.is_empty() {
+        return None;
+    }
+
+    let try_side = |work: &mut Project,
+                    tight_pad: &WorldPad,
+                    other_pad: &WorldPad,
+                    escapes: &[(Point, f64)]|
+     -> Option<SingleOutcome> {
+        let pad_layer = CopperLayer::from(tight_pad.layer);
+        if !allowed_layers.contains(&pad_layer) {
+            return None;
+        }
+        let straight_mm = euclid(tight_pad.position, other_pad.position);
+        for &(esc_pt, neck_w) in escapes {
+            let mut trial = work.clone();
+            let index = RouteIndex::of(&trial);
+            let req = RouteStepRequest {
+                net,
+                width: neck_w,
+                layer: pad_layer,
+                head: tight_pad.position,
+                to: esc_pt,
+                posture: Posture::Orthogonal,
+                flipped: false,
+                via: None,
+                via_layer: None,
+                mode: RouteMode::Walkaround,
+                move_vias: false,
+                max_detour: Some(1.2),
+            };
+            let plan = router::plan(&trial, &index, &req);
+            if !plan.reached {
+                continue;
+            }
+            let stub_len = edits_length(&plan.edits, net);
+            if apply_routes(&mut trial, plan.edits).is_err() || adds_drc_defect(before_drc, &trial)
+            {
+                continue;
+            }
+            // Route from `esc_pt` to `other_pad` on `trial` using a virtual pad.
+            let mut virtual_pad = tight_pad.clone();
+            virtual_pad.position = esc_pt;
+            let class = layout::net_class(&trial, net);
+            let (via_drill, via_diameter) = trial.rules.via_size(class).value;
+            let tented = trial.rules.effective().mask.tent_vias;
+            let space = RouteSpace::of(&trial);
+            let aux = SpaceGraphAux::of(&space);
+            let rules = BoardRules::of(&trial);
+            let end_layers: Vec<CopperLayer> = allowed_layers
+                .iter()
+                .copied()
+                .filter(|&l| other_pad.on(l))
+                .collect();
+            let params = TopoParams {
+                net,
+                pair_nets: None,
+                width,
+                via_diameter,
+                allowed_layers: allowed_layers.to_vec(),
+                prefer_layers: prefer_layers.to_vec(),
+                plane_layers: plane_layers_for(&trial, &[net]),
+                max_vias,
+                via_cost: DEFAULT_VIA_COST_MM,
+                plane_layer_factor: DEFAULT_PLANE_FACTOR,
+                non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+                corridor_portals: resolve_corridor_portals(&space, corridor),
+                corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+                banned_portals: BTreeSet::new(),
+                banned_vias: BTreeSet::new(),
+                max_expansions: DEFAULT_MAX_EXPANSIONS,
+            };
+            let end_obj = Some(ObjectRef::Pad {
+                instance: other_pad.instance,
+                pad: other_pad.pad,
+            });
+            if let TopoOutcome::Found(tp) = topo::find_path(
+                &space,
+                &aux,
+                &rules,
+                virtual_pad.position,
+                &[pad_layer],
+                None,
+                other_pad.position,
+                &end_layers,
+                end_obj,
+                &params,
+                pricing,
+            ) && let Ok((cand, len, shoved, mut layers)) = realize_topo_path(
+                &trial,
+                &space,
+                &rules,
+                &params,
+                &tp,
+                net,
+                width,
+                via_drill,
+                via_diameter,
+                tented,
+                mode,
+                max_detour,
+                straight_mm,
+                before_drc,
+            ) {
+                if !layers.contains(&pad_layer) {
+                    layers.insert(0, pad_layer);
+                }
+                *work = cand;
+                return Some(SingleOutcome::Routed {
+                    length_mm: stub_len + len,
+                    straight_mm,
+                    shoved,
+                    layers,
+                });
+            }
+        }
+        None
+    };
+
+    if !esc_a.is_empty()
+        && let Some(r) = try_side(work, pad_a, pad_b, &esc_a)
+    {
+        return Some(r);
+    }
+    if !esc_b.is_empty()
+        && let Some(r) = try_side(work, pad_b, pad_a, &esc_b)
+    {
+        return Some(r);
+    }
+    None
 }

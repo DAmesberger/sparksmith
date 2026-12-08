@@ -283,6 +283,10 @@ pub struct Assistant {
     /// Settings › AI's rules per kind of action, read when a message is
     /// sent; Always allow on a card changes them there.
     pub permissions: Option<sparksmith_assist::settings::Permissions>,
+    /// The active chat model's capabilities, for preparing attached PDFs.
+    pub capabilities: Option<sparksmith_assist::model::Capabilities>,
+    /// Attached PDF paths currently prepared on `session` for chat reads.
+    pub attached_docs: Vec<std::path::PathBuf>,
     /// Whether the chat has looked, since it opened or Settings › AI
     /// saved a connection, that a model is connected.
     pub setup_checked: bool,
@@ -323,6 +327,8 @@ impl Default for Assistant {
             expanded: HashSet::new(),
             allowed_session: HashSet::new(),
             permissions: None,
+            capabilities: None,
+            attached_docs: Vec::new(),
             setup_checked: false,
         }
     }
@@ -772,22 +778,22 @@ impl Assistant {
         })
     }
 
-    /// The room the `/` menu takes: four rows while it shows.
+    /// The room the `/` menu takes: four rows plus its divider while it shows.
     fn slash_height(&self) -> f32 {
         if !self.slash() {
             return 0.0;
         }
         let t = Tokens::get();
-        4.0 * (t.control_height + t.font_small + t.space_4)
+        4.0 * (t.control_height + t.font_small + t.space_4) + t.space_12 + t.space_8
     }
 
-    /// The room the `@` list takes: four rows while it shows.
+    /// The room the `@` list takes: four rows plus its divider while it shows.
     fn mention_height(&self) -> f32 {
         if !self.mention_search.visible() {
             return 0.0;
         }
         let t = Tokens::get();
-        4.0 * (t.control_height + t.font_small + t.space_4)
+        4.0 * (t.control_height + t.font_small + t.space_4) + t.space_12 + t.space_8
     }
 
     /// The composer's cursor, as a character index (its end when unknown).
@@ -1278,12 +1284,51 @@ pub(crate) fn markdown(ui: &mut Ui, text: &str) {
                 Some(&marker),
             ),
             Block::Code(code) => detail(ui, &code),
+            Block::Table { headers, rows } => table(ui, &headers, &rows),
             Block::Rule => kit::rule(ui),
         }
     }
     if cut {
         kit::note(ui, "The rest of this reply is not shown: it is too long.");
     }
+}
+
+/// A Markdown pipe table laid out in a compact grid inside the transcript.
+fn table(ui: &mut Ui, headers: &[Vec<markdown::Span>], rows: &[Vec<Vec<markdown::Span>>]) {
+    let t = Tokens::get();
+    let cols = headers.len().max(1);
+    let max_col = ((ui.available_width() - t.space_12 * (cols.saturating_sub(1) as f32))
+        / cols as f32)
+        .max(t.control_height * 2.0);
+    egui::Frame::NONE
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::same(t.space_8 as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new(ui.next_auto_id())
+                .num_columns(cols)
+                .spacing(vec2(t.space_12, t.space_4))
+                .striped(true)
+                .show(ui, |ui| {
+                    for cell in headers {
+                        ui.scope(|ui| {
+                            ui.set_max_width(max_col);
+                            rich(ui, cell, t.font_small, true, 0.0, None);
+                        });
+                    }
+                    ui.end_row();
+                    for row in rows {
+                        for cell in row {
+                            ui.scope(|ui| {
+                                ui.set_max_width(max_col);
+                                rich(ui, cell, t.font_small, false, 0.0, None);
+                            });
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 /// One block of inline spans, wrapped, with an optional list marker.

@@ -589,6 +589,25 @@ pub fn summary(engine: &Engine) -> String {
     format!("{count} instance{}", if count == 1 { "" } else { "s" })
 }
 
+/// The Browser's one-line summary in the Component workspace.
+pub fn component_summary(engine: &Engine) -> String {
+    let project = engine.project();
+    let published: BTreeSet<DefinitionId> = project
+        .library
+        .latest_components()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    let draft_only = engine
+        .drafts()
+        .items
+        .iter()
+        .filter(|d| matches!(d.definition, Definition::Component(_)) && !published.contains(&d.id))
+        .count();
+    let count = published.len() + draft_only;
+    format!("{count} component{}", if count == 1 { "" } else { "s" })
+}
+
 /// Whether an instance pins an older revision than the newest one it
 /// could move to: a newer revision of its lineage in the project, or one a
 /// library source offers. The text names that revision and where it is.

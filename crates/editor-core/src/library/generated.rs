@@ -823,6 +823,393 @@ pub fn set_marking(
     }
 }
 
+/// Host-side preset pinout enrichment (outside the generator WASM hash) for
+/// shipped MCU modules whose generator `pin_table` carries terminal names and
+/// directions but not GPIO indices, peripheral resources, or strapping rules.
+pub fn enrich_preset_pinout(
+    definitions: &mut [(DefinitionRef, Definition)],
+    generator_id: &str,
+    preset: Option<&str>,
+) {
+    if generator_id != "module" {
+        return;
+    }
+    let preset_matches = preset.is_some_and(|p| {
+        let low = p.to_ascii_lowercase();
+        low.contains("esp32-s3-wroom-1")
+    });
+    for (_, definition) in definitions {
+        let Definition::Component(component) = definition else {
+            continue;
+        };
+        if !component.resources.is_empty() || !component.pin_rules.is_empty() {
+            continue;
+        }
+        let signature_matches = component.terminals.len() == 41
+            && component.terminals.iter().any(|t| t.name == "IO48")
+            && component.terminals.iter().any(|t| t.name == "TXD0")
+            && component.terminals.iter().any(|t| t.name == "RXD0")
+            && component.terminals.iter().any(|t| t.name == "EPAD");
+        if preset_matches || signature_matches {
+            enrich_esp32_s3_wroom_1(component);
+        }
+    }
+}
+
+fn enrich_esp32_s3_wroom_1(component: &mut super::ComponentDefinition) {
+    use super::TerminalClass;
+    use crate::functions::pin_config::{GpioRef, PinOption, Pull};
+    use crate::functions::rules::{PinRule, PinRuleScript};
+    use crate::functions::{Direction, Drive, Function, Resource, ResourceRole, Role, SignalKind};
+    use crate::ids::{FunctionId, ResourceId, RoleId, RuleId};
+
+    let mut next = component.next_local;
+    let mut alloc = || {
+        let id = next;
+        next += 1;
+        id
+    };
+
+    let mut add_resource = |label: &str,
+                            kind: &str,
+                            roles: &[(&str, &str)]|
+     -> (ResourceId, BTreeMap<String, RoleId>) {
+        let rid = ResourceId(alloc());
+        let mut role_map = BTreeMap::new();
+        let built_roles = roles
+            .iter()
+            .map(|(rlabel, signal)| {
+                let id = RoleId(alloc());
+                role_map.insert((*rlabel).to_owned(), id);
+                Role {
+                    id,
+                    label: (*rlabel).to_owned(),
+                    capacity: 1,
+                    required_when_used: false,
+                    signal: Some((*signal).to_owned()),
+                }
+            })
+            .collect();
+        component.resources.push(Resource {
+            id: rid,
+            label: label.to_owned(),
+            kind: Some(kind.to_owned()),
+            roles: built_roles,
+        });
+        (rid, role_map)
+    };
+
+    let (usb_id, usb_roles) = add_resource(
+        "USB_SERIAL_JTAG",
+        "usb",
+        &[("dm", "USB_D-"), ("dp", "USB_D+")],
+    );
+    let (uart0_id, uart0_roles) =
+        add_resource("UART0", "uart", &[("txd", "U0TXD"), ("rxd", "U0RXD")]);
+    let (uart1_id, uart1_roles) =
+        add_resource("UART1", "uart", &[("txd", "U1TXD"), ("rxd", "U1RXD")]);
+    let (spi2_id, spi2_roles) = add_resource(
+        "SPI2",
+        "spi",
+        &[
+            ("cs", "FSPICS0"),
+            ("mosi", "FSPID"),
+            ("clk", "FSPICLK"),
+            ("miso", "FSPIQ"),
+            ("wp", "FSPIWP"),
+        ],
+    );
+    let (jtag_id, jtag_roles) = add_resource(
+        "JTAG",
+        "debug",
+        &[
+            ("mtck", "MTCK"),
+            ("mtdo", "MTDO"),
+            ("mtdi", "MTDI"),
+            ("mtms", "MTMS"),
+        ],
+    );
+    let (xtal_id, xtal_roles) = add_resource(
+        "XTAL_32K",
+        "clock",
+        &[("p", "XTAL_32K_P"), ("n", "XTAL_32K_N")],
+    );
+    let (adc1_id, adc1_roles) = add_resource(
+        "ADC1",
+        "adc",
+        &[
+            ("ch0", "ADC1_CH0"),
+            ("ch1", "ADC1_CH1"),
+            ("ch2", "ADC1_CH2"),
+            ("ch3", "ADC1_CH3"),
+            ("ch4", "ADC1_CH4"),
+            ("ch5", "ADC1_CH5"),
+            ("ch6", "ADC1_CH6"),
+            ("ch7", "ADC1_CH7"),
+            ("ch8", "ADC1_CH8"),
+            ("ch9", "ADC1_CH9"),
+        ],
+    );
+    let (adc2_id, adc2_roles) = add_resource(
+        "ADC2",
+        "adc",
+        &[
+            ("ch0", "ADC2_CH0"),
+            ("ch1", "ADC2_CH1"),
+            ("ch2", "ADC2_CH2"),
+            ("ch3", "ADC2_CH3"),
+            ("ch4", "ADC2_CH4"),
+            ("ch5", "ADC2_CH5"),
+            ("ch6", "ADC2_CH6"),
+            ("ch7", "ADC2_CH7"),
+            ("ch8", "ADC2_CH8"),
+            ("ch9", "ADC2_CH9"),
+        ],
+    );
+
+    let pull_opts = vec![PinOption::Pull(vec![Pull::None, Pull::Up, Pull::Down])];
+
+    for terminal in &mut component.terminals {
+        let TerminalClass::Electrical(tf) = &mut terminal.class else {
+            continue;
+        };
+        let gpio_index: Option<u16> = if let Some(rest) = terminal.name.strip_prefix("IO") {
+            rest.parse::<u16>().ok()
+        } else if terminal.name == "TXD0" {
+            Some(43)
+        } else if terminal.name == "RXD0" {
+            Some(44)
+        } else {
+            None
+        };
+        let Some(index) = gpio_index else {
+            continue;
+        };
+        tf.gpio = Some(GpioRef {
+            port: "GPIO".into(),
+            index,
+        });
+        tf.options = pull_opts.clone();
+        if let Some(first) = tf.functions.first_mut() {
+            first.label = format!("gpio{index}");
+            tf.design_default = Some(first.id);
+        }
+        let mut push_fn = |label: &str,
+                           direction: Direction,
+                           signal: SignalKind,
+                           drive: Drive,
+                           resource: ResourceId,
+                           role: Option<&RoleId>| {
+            let Some(&role) = role else {
+                return;
+            };
+            tf.functions.push(Function {
+                id: FunctionId(alloc()),
+                label: label.to_owned(),
+                direction,
+                signal,
+                drive,
+                resource_role: Some(ResourceRole { resource, role }),
+                mux: None,
+                mux_table: None,
+                source: None,
+            });
+        };
+
+        match index {
+            1..=10 => {
+                let ch = format!("ch{}", index - 1);
+                push_fn(
+                    &format!("adc1_{ch}"),
+                    Direction::Input,
+                    SignalKind::Analog,
+                    Drive::None,
+                    adc1_id,
+                    adc1_roles.get(&ch),
+                );
+            }
+            11..=20 => {
+                let ch = format!("ch{}", index - 11);
+                push_fn(
+                    &format!("adc2_{ch}"),
+                    Direction::Input,
+                    SignalKind::Analog,
+                    Drive::None,
+                    adc2_id,
+                    adc2_roles.get(&ch),
+                );
+            }
+            _ => {}
+        }
+        match index {
+            10 => push_fn(
+                "spi2_cs",
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::PushPull,
+                spi2_id,
+                spi2_roles.get("cs"),
+            ),
+            11 => push_fn(
+                "spi2_mosi",
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::PushPull,
+                spi2_id,
+                spi2_roles.get("mosi"),
+            ),
+            12 => push_fn(
+                "spi2_clk",
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::PushPull,
+                spi2_id,
+                spi2_roles.get("clk"),
+            ),
+            13 => push_fn(
+                "spi2_miso",
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::PushPull,
+                spi2_id,
+                spi2_roles.get("miso"),
+            ),
+            14 => push_fn(
+                "spi2_wp",
+                Direction::Bidirectional,
+                SignalKind::Digital,
+                Drive::PushPull,
+                spi2_id,
+                spi2_roles.get("wp"),
+            ),
+            15 => push_fn(
+                "xtal_32k_p",
+                Direction::Passive,
+                SignalKind::Analog,
+                Drive::None,
+                xtal_id,
+                xtal_roles.get("p"),
+            ),
+            16 => push_fn(
+                "xtal_32k_n",
+                Direction::Passive,
+                SignalKind::Analog,
+                Drive::None,
+                xtal_id,
+                xtal_roles.get("n"),
+            ),
+            17 => push_fn(
+                "uart1_txd",
+                Direction::Output,
+                SignalKind::Digital,
+                Drive::PushPull,
+                uart1_id,
+                uart1_roles.get("txd"),
+            ),
+            18 => push_fn(
+                "uart1_rxd",
+                Direction::Input,
+                SignalKind::Digital,
+                Drive::None,
+                uart1_id,
+                uart1_roles.get("rxd"),
+            ),
+            19 => push_fn(
+                "usb_dm",
+                Direction::Bidirectional,
+                SignalKind::Analog,
+                Drive::PushPull,
+                usb_id,
+                usb_roles.get("dm"),
+            ),
+            20 => push_fn(
+                "usb_dp",
+                Direction::Bidirectional,
+                SignalKind::Analog,
+                Drive::PushPull,
+                usb_id,
+                usb_roles.get("dp"),
+            ),
+            39 => push_fn(
+                "jtag_mtck",
+                Direction::Input,
+                SignalKind::Digital,
+                Drive::None,
+                jtag_id,
+                jtag_roles.get("mtck"),
+            ),
+            40 => push_fn(
+                "jtag_mtdo",
+                Direction::Output,
+                SignalKind::Digital,
+                Drive::PushPull,
+                jtag_id,
+                jtag_roles.get("mtdo"),
+            ),
+            41 => push_fn(
+                "jtag_mtdi",
+                Direction::Input,
+                SignalKind::Digital,
+                Drive::None,
+                jtag_id,
+                jtag_roles.get("mtdi"),
+            ),
+            42 => push_fn(
+                "jtag_mtms",
+                Direction::Input,
+                SignalKind::Digital,
+                Drive::None,
+                jtag_id,
+                jtag_roles.get("mtms"),
+            ),
+            43 => {
+                push_fn(
+                    "uart0_txd",
+                    Direction::Output,
+                    SignalKind::Digital,
+                    Drive::PushPull,
+                    uart0_id,
+                    uart0_roles.get("txd"),
+                );
+                tf.design_default = tf.functions.last().map(|f| f.id);
+            }
+            44 => {
+                push_fn(
+                    "uart0_rxd",
+                    Direction::Input,
+                    SignalKind::Digital,
+                    Drive::None,
+                    uart0_id,
+                    uart0_roles.get("rxd"),
+                );
+                tf.design_default = tf.functions.last().map(|f| f.id);
+            }
+            _ => {}
+        }
+    }
+
+    component.pin_rules.push(PinRule {
+        id: RuleId(alloc()),
+        label: "strapping_pins".into(),
+        script: PinRuleScript {
+            source: concat!(
+                "if option(\"IO0\", \"pull\") == \"down\" {\n",
+                "    warn(\"GPIO0 is a boot-mode strapping pin; pulling it low at reset enters download boot.\", [\"IO0\"])\n",
+                "} else if option(\"IO45\", \"pull\") == \"up\" {\n",
+                "    warn(\"GPIO45 selects VDD_SPI voltage (1.8 V when high at reset); leave low/floating for 3.3 V flash.\", [\"IO45\"])\n",
+                "} else if option(\"IO46\", \"pull\") == \"up\" {\n",
+                "    warn(\"GPIO46 is a boot/ROM-log strapping pin; avoid pulling it high at reset.\", [\"IO46\"])\n",
+                "} else {\n",
+                "    ok()\n",
+                "}",
+            )
+            .into(),
+        },
+        source: None,
+    });
+    component.next_local = next;
+}
+
 /// The part's name in messages: its root's name and revision.
 pub fn describe(library: &Library, part: &GeneratedPart) -> String {
     let name = library
@@ -1024,6 +1411,9 @@ pub fn expansion(library: &Library, check: &Check<'_>, generated: &Generated) ->
             component.value_template.as_ref(),
         );
         set_marking(&mut expected, component.marking.as_deref());
+        if !component.resources.is_empty() || !component.pin_rules.is_empty() {
+            enrich_preset_pinout(&mut expected, &part.from.generator, None);
+        }
     }
     Ok(Expansion {
         name,

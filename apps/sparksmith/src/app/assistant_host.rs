@@ -544,6 +544,7 @@ impl App {
             }
         };
         self.assistant.permissions = Some(permissions);
+        self.assistant.capabilities = Some(model.profile.capabilities.clone());
         // The person's limits when they set any; else none.
         self.assistant.conversation.limits = limits;
         let budget = ai::run_budget(limits.as_ref());
@@ -791,6 +792,9 @@ impl App {
             grant.mode = sparksmith_automation::Mode::AskEveryTime;
         }
         self.mirror_sources();
+        if request.run.is_none() {
+            self.sync_chat_documents(&shown);
+        }
         let from = (self.engine.revision(), self.engine.document().clone());
         let _ = self.generators.take_met();
         let (mut window, engine, assistant) = self.window_for_assistant(busy);
@@ -886,12 +890,63 @@ impl App {
             (_, Some((card, params))) if reply.envelope["ok"] == true => {
                 let question = assistant::questions::QuestionCard::new(card.clone(), &params);
                 self.assistant.conversation.push(Item::Question(question));
+                self.assistant.follow = true;
                 self.assistant.conversation.state = State::Waiting;
                 self.assistant.asking = Some(Asking { request, card });
             }
             _ => {
                 let _ = request.reply.send(reply);
             }
+        }
+    }
+
+    /// Prepare PDF files attached in the conversation on the chat session
+    /// lazily when main chat reads a datasheet (`assist.document_text` or
+    /// `assist.document_page`), so `@file.pdf` works directly in chat.
+    fn sync_chat_documents(&mut self, entry: &str) {
+        if entry != "assist.document_text" && entry != "assist.document_page" {
+            return;
+        }
+        let pdfs: Vec<std::path::PathBuf> = self
+            .workflow_cards
+            .attached()
+            .iter()
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+            })
+            .cloned()
+            .collect();
+        if pdfs.is_empty() {
+            return;
+        }
+        if self.assistant.attached_docs == pdfs {
+            return;
+        }
+        let sheets: Vec<sparksmith_assist::Datasheet> = pdfs
+            .iter()
+            .cloned()
+            .map(sparksmith_assist::Datasheet::File)
+            .collect();
+        let caps =
+            self.assistant
+                .capabilities
+                .clone()
+                .unwrap_or(sparksmith_assist::model::Capabilities {
+                    tool_calling: true,
+                    vision: true,
+                    caching: false,
+                    adaptive_thinking: false,
+                    server_fallback: false,
+                    context_tokens: 128_000,
+                });
+        if let Ok(prepared) = sparksmith_assist::documents::prepare(&sheets, &caps) {
+            self.assistant
+                .session
+                .attach_documents(Some(Box::new(prepared.pages)));
+            self.assistant.attached_docs = pdfs;
         }
     }
 

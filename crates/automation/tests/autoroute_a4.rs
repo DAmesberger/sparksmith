@@ -109,6 +109,8 @@ fn esp32_autoroute_from_scratch_clean_pass_and_deterministic() -> Fallible {
             matches!(
                 f.code.as_str(),
                 "board.clearance"
+                    | "board.pad_hole_spacing"
+                    | "board.via_in_pad_open"
                     | "board.overlap"
                     | "board.outside_outline"
                     | "board.edge_clearance"
@@ -221,6 +223,8 @@ fn autoroute_infeasible_walled_board_reports_cuts_and_keeps_copper_legal() -> Fa
             matches!(
                 f.code.as_str(),
                 "board.clearance"
+                    | "board.pad_hole_spacing"
+                    | "board.via_in_pad_open"
                     | "board.overlap"
                     | "board.outside_outline"
                     | "board.edge_clearance"
@@ -233,6 +237,52 @@ fn autoroute_infeasible_walled_board_reports_cuts_and_keeps_copper_legal() -> Fa
     assert!(
         illegal.is_empty(),
         "infeasible autoroute must never commit illegal copper: {illegal:?}"
+    );
+    Ok(())
+}
+
+/// Regression for Batch 5 B5-1: stripping and autorouting the 4-layer demo board
+/// must produce zero open connections, zero `board.pad_hole_spacing` (same-net
+/// drill clearance), zero `board.via_in_pad_open`, zero `board.clearance`, and
+/// clean detours.
+#[test]
+fn demo_4layer_autoroute_has_zero_hole_spacing_and_via_in_pad_defects() -> Fallible {
+    let mut session = Session::new(Engine::demo()?);
+    let _ = strip_all_copper(&mut session)?;
+    let rev = session.engine().revision();
+    let val = session.execute(Request::Autoroute(AutorouteParams {
+        brief: AutorouteBrief::default(),
+        expected_revision: rev,
+        dry_run: false,
+    }))?;
+    let reply: AutorouteReply = serde_json::from_value(val)?;
+    for line in &reply.report.summary_lines {
+        eprintln!("  demo summary: {line}");
+    }
+    assert_eq!(
+        reply.report.open_connections, 0,
+        "demo board autoroute left open connections: {:?}",
+        reply.report.nets
+    );
+    let defects: Vec<String> = layout::checks(session.engine().project(), &Default::default())
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code.as_str(),
+                "board.clearance"
+                    | "board.pad_hole_spacing"
+                    | "board.via_in_pad_open"
+                    | "board.overlap"
+                    | "board.unrouted"
+                    | "keepout.track"
+                    | "keepout.via"
+            )
+        })
+        .map(|f| format!("{}: {}", f.code, f.message))
+        .collect();
+    assert!(
+        defects.is_empty(),
+        "expected zero DRC defects on demo board autoroute, got: {defects:?}"
     );
     Ok(())
 }

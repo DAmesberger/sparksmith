@@ -79,7 +79,7 @@ struct Hole {
 }
 
 /// The annular ring, pad hole clearance and hole spacing findings.
-pub(super) fn findings(
+pub(crate) fn findings(
     copper: &BoardCopper,
     project: &Project,
     graph: &super::GraphSource<'_>,

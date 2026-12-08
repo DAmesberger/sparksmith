@@ -64,7 +64,13 @@
     "GND": [
       "power_input"
     ],
-    "NC": []
+    "NC": [],
+    "N/C": [],
+    "N.C.": [],
+    "DNC": [],
+    "NC/DNC": [],
+    "NO CONNECT": [],
+    "NOT CONNECTED": []
   },
   "functions": {
     "I": [

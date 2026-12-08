@@ -239,7 +239,8 @@ pub fn plan_autoroute(
             };
             let (_, via_budget) =
                 net_constraints(&work, net, brief.max_vias).unwrap_or((Vec::new(), 2));
-            match connect_pad_pair(
+            let detour_limit = brief.max_detour.or(Some(profile.detour_budget_default));
+            let first = connect_pad_pair(
                 &mut work,
                 net,
                 width,
@@ -249,11 +250,34 @@ pub fn plan_autoroute(
                 &own_planes,
                 &[],
                 via_budget,
-                brief.max_detour,
+                detour_limit,
                 brief.mode,
                 &PortalPricing::default(),
                 None,
-            ) {
+            );
+            let outcome = match first {
+                SingleOutcome::Blocked { ref reason, .. }
+                    if brief.max_detour.is_none() && reason.starts_with("route.detour") =>
+                {
+                    connect_pad_pair(
+                        &mut work,
+                        net,
+                        width,
+                        &pa,
+                        &pb,
+                        &allowed_layers,
+                        &own_planes,
+                        &[],
+                        via_budget,
+                        None,
+                        brief.mode,
+                        &PortalPricing::default(),
+                        None,
+                    )
+                }
+                other => other,
+            };
+            match outcome {
                 SingleOutcome::Routed { .. } => {}
                 SingleOutcome::Blocked {
                     reason,

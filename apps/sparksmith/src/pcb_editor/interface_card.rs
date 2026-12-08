@@ -1556,10 +1556,18 @@ impl PcbEditor {
                             p.tier == Tier::Full && p.document_revision != engine.revision();
                         let stale = copper || !engine.still_at(p.document_revision);
                         let summary = publish_summary(p);
-                        let blockers = publish_blockers(p);
+                        let mut blockers = publish_blockers(p);
                         let groups = publish_groups(p);
-                        review.acked.resize(blockers.len(), false);
                         let no_file = design.is_none();
+                        if no_file {
+                            blockers.push(ReviewLine {
+                                level: Level::Error,
+                                title: "Save the project, or choose a file, to publish".into(),
+                                ack: None,
+                                locate: false,
+                            });
+                        }
+                        review.acked.resize(blockers.len(), false);
                         let panel = ReviewPanel {
                             id: review_id(),
                             icon: "export",
@@ -1572,14 +1580,12 @@ impl PcbEditor {
                             apply: "Publish",
                             destructive: false,
                         };
-                        action =
-                            panel.show_with(
-                                ui,
-                                &mut review.acked,
-                                review.refusal.as_deref().or(no_file
-                                    .then_some("Save the project, or choose a file, to publish")),
-                                &mut inputs,
-                            );
+                        action = panel.show_with(
+                            ui,
+                            &mut review.acked,
+                            review.refusal.as_deref(),
+                            &mut inputs,
+                        );
                         if action == Some(ReviewAction::Apply) {
                             match &design {
                                 Some(path) => {

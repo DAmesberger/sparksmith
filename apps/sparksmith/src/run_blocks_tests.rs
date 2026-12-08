@@ -222,7 +222,7 @@ fn a_child_run_is_a_block_inside_its_parents() {
         },
         Vec::new(),
     ));
-    assert_eq!(block.children[0].line(), "2 pins open");
+    assert_eq!(block.children[0].line(), "Partial · 2 pins open");
     assert!(!block.children[0].live);
 }
 
