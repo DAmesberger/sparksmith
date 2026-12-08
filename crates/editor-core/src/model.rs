@@ -201,6 +201,9 @@ pub struct TextPlacement {
     /// Quarter turns added to the text's rotation.
     #[serde(default)]
     pub turn: crate::library::graphics::Rotation,
+    /// Omit this text from silkscreen, drawings and preflight on this instance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 /// One unit of one instance drawn on the sheet. Each (instance, unit) has at

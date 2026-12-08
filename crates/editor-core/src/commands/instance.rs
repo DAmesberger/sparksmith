@@ -131,7 +131,7 @@ pub enum InstanceCommand {
         #[schemars(with = "crate::library::marking::InstanceMarkingParams")]
         marking: InstanceMarking,
     },
-    /// Move or turn one footprint text on this instance only, such as a
+    /// Move, turn or hide one footprint text on this instance only, such as a
     /// designator a rotated part prints off the board. `graphic` is the
     /// footprint's text, by default its silkscreen designator. Without a
     /// `placement` the text returns to where its footprint prints it.

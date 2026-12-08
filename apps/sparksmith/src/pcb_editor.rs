@@ -59,6 +59,7 @@ mod hold_tests;
 mod hover_card;
 mod impedance_view;
 mod layer_focus;
+mod legend_edit;
 mod menu;
 #[cfg(test)]
 use layer_focus::OTHER_SHADE;
@@ -337,18 +338,20 @@ enum Field {
     TrackWidth,
     TrackLayer,
     TextOffset,
+    TextPosition,
     BlockName,
     ViaPosition,
 }
 
 impl Field {
-    const ALL: [Field; 8] = [
+    const ALL: [Field; 9] = [
         Field::Position,
         Field::Rotation,
         Field::Side,
         Field::TrackWidth,
         Field::TrackLayer,
         Field::TextOffset,
+        Field::TextPosition,
         Field::BlockName,
         Field::ViaPosition,
     ];
@@ -460,6 +463,8 @@ pub struct PcbEditor {
     via_position: Point,
     /// A track dragged with Select (`track_drag`).
     track_drag: Option<track_drag::TrackDrag>,
+    /// A silkscreen designator dragged with Select (`legend_edit`).
+    legend_drag: Option<legend_edit::LegendDrag>,
     drag_airwires: Option<DragAirwires>,
     show_airwires: bool,
     cached_revision: Option<u64>,
@@ -509,6 +514,10 @@ pub struct PcbEditor {
     sent: std::collections::BTreeMap<Field, [f64; 2]>,
     /// The Designator section's Offset being edited.
     text_offset: Point,
+    /// The Designator section's Board position being edited.
+    text_position: Point,
+    /// The Designator field that had keyboard focus last frame, so Esc reverts it.
+    text_editing: Option<Field>,
     /// Esc this frame, for the Placement card's sections below its own.
     card_escape: bool,
     errors: FieldErrors,
@@ -691,6 +700,7 @@ impl Default for PcbEditor {
             drag: None,
             drag_position: None,
             track_drag: None,
+            legend_drag: None,
             via_drag: None,
             via_position: [0.0; 2],
             drag_airwires: None,
@@ -715,6 +725,8 @@ impl Default for PcbEditor {
             editing: None,
             sent: Default::default(),
             text_offset: [0.0, 0.0],
+            text_position: [0.0, 0.0],
+            text_editing: None,
             card_escape: false,
             errors: FieldErrors::default(),
             setup: None,
@@ -1172,6 +1184,10 @@ impl PcbEditor {
                         instance.text_placements.get(&text).map(|t| t.offset)
                     })
                     .unwrap_or_default();
+                self.text_position =
+                    Self::designator_board_position(engine.project(), p.instance, self.text_offset)
+                        .unwrap_or(p.position);
+                self.text_editing = None;
             }
             self.property_key = Some(key);
         }
@@ -1240,6 +1256,15 @@ impl PcbEditor {
                     .is_some_and(|i| !i.designator.is_empty() && text.text == i.designator))
             })
             .filter_map(PlacedGraphic::instance)
+            .chain(project.placements.iter().filter_map(|p| {
+                let text = target_text(project, p.instance)?;
+                project
+                    .instance(p.instance)?
+                    .text_placements
+                    .get(&text)
+                    .is_some_and(|t| t.hidden)
+                    .then_some(p.instance)
+            }))
             .collect();
         // What the active variant leaves off (`variants::fitted`'s
         // population): its copper stays, its outline is crossed out.
@@ -1262,6 +1287,7 @@ impl PcbEditor {
         self.via_drag = None;
         self.box_from = None;
         self.track_drag = None;
+        self.legend_drag = None;
         self.drag_position = None;
         self.drag_airwires = None;
     }
@@ -1902,10 +1928,9 @@ impl PcbEditor {
                 let placement = project.placements.iter().find(|p| p.instance == id)?;
                 let moved = self.placement_section(ui, project, placement);
                 let tie = self.tie_section(ui, engine, id);
-                let text = self.text_section(ui, project, id);
                 let part = self.part_section(ui, engine, id);
                 let exported = self.interface_part_section(ui, engine, id);
-                moved.or(tie).or(text).or(part).or(exported)
+                moved.or(tie).or(part).or(exported)
             }
             Inspected::Unplaced(id) => {
                 self.unplaced_section(ui, engine);
@@ -2200,6 +2225,7 @@ impl PcbEditor {
                 let idle = self.tool == Tool::Select
                     && self.drag.is_none()
                     && self.track_drag.is_none()
+                    && self.legend_drag.is_none()
                     && self.fill_drag.is_none();
                 if idle {
                     self.set_selection(None, None, None);
@@ -2284,6 +2310,7 @@ impl PcbEditor {
         }
         if self.tool == Tool::Select
             && self.fill_drag.is_none()
+            && self.legend_drag.is_none()
             && self.anchor_pick.is_none()
             && !self.update.is_open()
             && response.drag_started_by(PointerButton::Primary)
@@ -2293,6 +2320,22 @@ impl PcbEditor {
                 let at = world(start);
                 // A track under the press drags with shove (`track_drag`).
                 let hit = self.hit_at(project, at, tolerance, metric);
+                // A silkscreen designator label drags independently of its part
+                // body (including off-board labels and locked/held parts).
+                let legend_wins =
+                    self.pick_designator(project, at, tolerance, metric)
+                        .filter(|l| {
+                            self.group.is_empty()
+                                && (self.instance == Some(l.instance)
+                                    || (!matches!(
+                                        hit,
+                                        menu::Hit::Pad(..)
+                                            | menu::Hit::Via(..)
+                                            | menu::Hit::Track(..)
+                                            | menu::Hit::Tie(..)
+                                            | menu::Hit::BoardText(..)
+                                    ) && self.pick_body(project, at).is_none()))
+                        });
                 // A kind the selection filter leaves out is not dragged.
                 let part = self
                     .pick_instance(project, at, tolerance, metric)
@@ -2312,10 +2355,14 @@ impl PcbEditor {
                     _ => None,
                 };
                 let movable = matches!(hit, menu::Hit::Track(..) | menu::Hit::Block(_))
+                    || legend_wins.is_some()
                     || part.is_some()
                     || via.is_some();
                 if add || !movable {
                     self.box_from = Some(start);
+                } else if let Some(target) = legend_wins {
+                    self.set_selection(Some(target.instance), None, None);
+                    self.legend_drag = legend_edit::LegendDrag::start(project, target, at);
                 } else if let Some(id) = via {
                     self.select_hit(hit);
                     match project.via(id) {
@@ -2374,6 +2421,14 @@ impl PcbEditor {
                     }
                 }
             }
+        }
+        if let (Some(drag), Some(at)) = (&mut self.legend_drag, cursor) {
+            drag.update(at);
+        }
+        if response.drag_stopped_by(PointerButton::Primary)
+            && let Some(drag) = self.legend_drag.take()
+        {
+            operation = drag.finish();
         }
         if let (Some((_, from, grab, to)), Some(at)) = (&mut self.via_drag, cursor) {
             *to = snap([from[0] + at[0] - grab[0], from[1] + at[1] - grab[1]]);
@@ -2516,6 +2571,7 @@ impl PcbEditor {
             .track_drag_moved(engine.revision())
             .unwrap_or_else(|| self.route_moved(engine.revision()));
         self.paint_board(&painter, view, project);
+        self.paint_legend_drag(&painter, view, project);
         self.paint_tie_points(&painter, |point, _| Some(view.screen(point)));
         if let Some(bx) = &dragged_box {
             crate::schematic_editor::paint_box(&painter, bx.clone());
@@ -3808,7 +3864,10 @@ impl PcbEditor {
             if instance.is_some_and(|i| self.not_fitted.contains(&i)) {
                 color = ink.on_board(color, NOT_FITTED_SHADE);
             }
-            let delta = instance.map_or([0.0, 0.0], |i| self.drag_delta(i));
+            let delta = match &self.legend_drag {
+                Some(drag) if drag.matches(graphic.owner) => drag.board_delta(),
+                _ => instance.map_or([0.0, 0.0], |i| self.drag_delta(i)),
+            };
             match &graphic.item {
                 PlacedItem::Shape {
                     shape,

@@ -293,17 +293,20 @@ pub fn placed_graphics(project: &Project) -> Vec<PlacedGraphic> {
                     if !text.visible {
                         continue;
                     }
-                    let content = match &text.content {
-                        TextContent::Literal(s) => s.clone(),
-                        TextContent::Designator => instance.designator.clone(),
-                        _ => String::new(),
-                    };
                     // Where this instance prints it, in the footprint's axes.
                     let moved = instance
                         .text_placements
                         .get(&graphic.id)
                         .copied()
                         .unwrap_or_default();
+                    if moved.hidden {
+                        continue;
+                    }
+                    let content = match &text.content {
+                        TextContent::Literal(s) => s.clone(),
+                        TextContent::Designator => instance.designator.clone(),
+                        _ => String::new(),
+                    };
                     let a = text.at.to_mm_f64();
                     let at = [a[0] + moved.offset[0], a[1] + moved.offset[1]];
                     let rotation = text.rotation.degrees() + moved.turn.degrees();

@@ -65,6 +65,7 @@ fn an_offset_and_turn_follow_the_part_on_each_rotation_and_side() -> Fallible {
     let moved = TextPlacement {
         offset: [1.0, 0.25],
         turn: Rotation::R90,
+        hidden: false,
     };
     // The footprint's +x and +y on the board: at 90° they are +y and -x; on
     // the bottom, reflected across the x-axis, +x and -y.
@@ -108,6 +109,7 @@ fn the_command_is_one_undo_step_and_restating_it_is_none() -> Fallible {
     let moved = TextPlacement {
         offset: [0.5, -0.5],
         turn: Rotation::R180,
+        hidden: false,
     };
     engine.apply(revision, set(id, Some(moved)))?;
     assert_eq!(engine.revision(), revision + 1);
@@ -135,6 +137,7 @@ fn a_placement_follows_its_footprint_lineage_and_only_its_texts() -> Fallible {
     let moved = TextPlacement {
         offset: [1.0, 0.0],
         turn: Rotation::R0,
+        hidden: false,
     };
     engine.apply(engine.revision(), set(id, Some(moved)))?;
     let mut project = engine.project().clone();
@@ -184,6 +187,7 @@ fn refusals_leave_the_document_unchanged() -> Fallible {
         Some(TextPlacement {
             offset,
             turn: Rotation::R0,
+            hidden: false,
         })
     };
     let mut refused = vec![
@@ -260,6 +264,7 @@ fn a_placement_survives_the_file_and_a_bad_stored_one_is_refused() -> Fallible {
             Some(TextPlacement {
                 offset: [2.0, 3.0],
                 turn: Rotation::R270,
+                hidden: false,
             }),
         ),
     )?;
@@ -328,6 +333,7 @@ fn the_legend_gerber_prints_the_moved_text_where_the_command_put_it() -> Fallibl
             Some(TextPlacement {
                 offset: [1.0, 0.0],
                 turn: Rotation::R0,
+                hidden: false,
             }),
         ),
     )?;
@@ -405,6 +411,7 @@ fn legend_past_the_outline_is_a_warning_naming_the_item_until_it_is_moved_back()
             Some(TextPlacement {
                 offset: [dx, 0.0],
                 turn: Rotation::R0,
+                hidden: false,
             }),
         ),
     )?;
@@ -431,6 +438,7 @@ fn legend_past_the_outline_is_a_warning_naming_the_item_until_it_is_moved_back()
             Some(TextPlacement {
                 offset: [dx, 0.0],
                 turn: Rotation::R0,
+                hidden: false,
             }),
         ),
     )?;
@@ -467,6 +475,7 @@ fn a_side_that_is_not_printed_has_no_legend_finding() -> Fallible {
             Some(TextPlacement {
                 offset: [dx, 0.0],
                 turn: Rotation::R0,
+                hidden: false,
             }),
         ),
     )?;
@@ -582,6 +591,7 @@ fn a_default_designator_stays_clear_of_the_body() -> Fallible {
             TextPlacement {
                 offset,
                 turn: Rotation::R0,
+                hidden: false,
             },
         );
         let after = designator_text(&project, id)?;
@@ -591,5 +601,55 @@ fn a_default_designator_stays_clear_of_the_body() -> Fallible {
             after.at
         );
     }
+    Ok(())
+}
+
+#[test]
+fn hiding_a_designator_omits_it_from_layout_preflight_and_survives_file() -> Fallible {
+    let mut engine = Engine::showcase()?;
+    let id = part_at(&mut engine, 0.0, Layer::Top)?;
+    let dx = offset_to_left_edge(engine.project(), id, -0.5)?;
+    engine.apply(
+        engine.revision(),
+        set(
+            id,
+            Some(TextPlacement {
+                offset: [dx, 0.0],
+                turn: Rotation::R0,
+                hidden: false,
+            }),
+        ),
+    )?;
+    assert!(
+        findings(&engine)?
+            .iter()
+            .any(|i| i.code == "fabrication.legend_outside"),
+        "moved off board should warn"
+    );
+    // Hiding the off-board designator removes it from placed_graphics and preflight.
+    let revision = engine.revision();
+    engine.apply(
+        revision,
+        set(
+            id,
+            Some(TextPlacement {
+                offset: [dx, 0.0],
+                turn: Rotation::R0,
+                hidden: true,
+            }),
+        ),
+    )?;
+    assert_eq!(engine.revision(), revision + 1);
+    assert!(designator_text(engine.project(), id).is_err());
+    assert!(
+        findings(&engine)?.is_empty(),
+        "hidden designator emits no legend warning"
+    );
+    // Persists across file roundtrip.
+    let reopened = Engine::from_file(engine.to_file())?;
+    assert!(designator_text(reopened.project(), id).is_err());
+    // Resetting restores the default visible designator.
+    engine.apply(engine.revision(), set(id, None))?;
+    assert!(designator_text(engine.project(), id).is_ok());
     Ok(())
 }

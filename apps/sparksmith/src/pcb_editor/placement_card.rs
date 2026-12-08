@@ -180,10 +180,11 @@ impl PcbEditor {
             .instance(placement.instance)
             .and_then(|i| crate::variants::assembly_section(ui, project, i));
         let edge = self.edge_section(ui, project, placement);
+        let text = self.text_section(ui, project, placement.instance);
         self.connections_section(ui, project, placement.instance);
         let fills = self.pad_fill_section(ui, project, placement);
         if action.is_none() {
-            return state.or(assembly).or(edge).or(fills);
+            return state.or(assembly).or(edge).or(text).or(fills);
         }
         let (command, field) = action?;
         let origin = field.map_or(Origin::Command, |f| Origin::Field(f.id()));
