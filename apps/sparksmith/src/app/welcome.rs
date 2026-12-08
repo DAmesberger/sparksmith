@@ -4,15 +4,46 @@
 //! no crash recovery, no edits yet) so a first-time user can open the bundled
 //! ESP32-S31 example board, jump into the 5-step first-board guide, open an
 //! existing project, or dismiss to the empty canvas.
-use crate::{kit, shell};
+use crate::shell;
 use egui::{Rect, RichText, vec2};
 use sparksmith_ui::theme::Tokens;
-use sparksmith_ui::ui_kit::{self, Button};
+use sparksmith_ui::ui_kit::{self, Button, type_face};
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// Relative path from the shipped library's parent folder (`<repo>/`,
 /// `<prefix>/share/sparksmith/`, `<dir>/`, or `Contents/Resources/`).
 const EXAMPLE_REL: &str = "examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith";
+
+const LOGO_PNG: &[u8] = include_bytes!("../../assets/sparksmith-icon.png");
+const LOGO_SIZE: f32 = 56.0;
+const LOGO_TEXTURE_ID: &str = "sparksmith-welcome-logo";
+
+fn decoded_logo() -> Option<&'static egui::ColorImage> {
+    static LOGO: OnceLock<Option<egui::ColorImage>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let rgba = image::load_from_memory_with_format(LOGO_PNG, image::ImageFormat::Png)
+            .ok()?
+            .to_rgba8();
+        let (width, height) = rgba.dimensions();
+        Some(egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            rgba.as_raw(),
+        ))
+    })
+    .as_ref()
+}
+
+fn logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique(LOGO_TEXTURE_ID);
+    if let Some(handle) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(handle);
+    }
+    let image = decoded_logo()?.clone();
+    let handle = ctx.load_texture(LOGO_TEXTURE_ID, image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, handle.clone()));
+    Some(handle)
+}
 
 /// Locate the bundled ESP32-S31 example project alongside the shipped library.
 pub(crate) fn example_board_path() -> Option<PathBuf> {
@@ -37,8 +68,8 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
     if canvas.width() < 260.0 || canvas.height() < 220.0 {
         return None;
     }
-    let width = (canvas.width() - 32.0).clamp(260.0, 440.0);
-    let height = (canvas.height() - 32.0).clamp(220.0, 320.0);
+    let width = (canvas.width() - 32.0).clamp(260.0, 460.0);
+    let height = (canvas.height() - 32.0).clamp(220.0, 390.0);
     let rect = Rect::from_center_size(canvas.center(), vec2(width, height));
     let t = Tokens::get();
     let mut choice = None;
@@ -47,9 +78,37 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
         "welcome-start",
         rect,
         None,
-        |ui| kit::card_title(ui, "Welcome to Sparksmith", "Offline · no account required"),
+        |_| {},
         |ui| {
-            ui.add_space(t.space_4);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(t.space_12, t.space_4);
+                if let Some(texture) = logo_texture(ctx) {
+                    ui.add(
+                        egui::Image::new((texture.id(), vec2(LOGO_SIZE, LOGO_SIZE)))
+                            .alt_text("Sparksmith logo"),
+                    );
+                }
+                ui.vertical(|ui| {
+                    ui.add_space(t.space_6);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Welcome to Sparksmith")
+                                .font(type_face::semibold(t.font_title))
+                                .color(t.text),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Offline · no account required")
+                                .size(t.font_small)
+                                .color(t.text_dim),
+                        )
+                        .wrap(),
+                    );
+                });
+            });
+            ui.add_space(t.space_8);
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -97,7 +156,7 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "D  Layout / 3D   ·   {palette_key}  Commands   ·   F1  Offline help"
+                        "Layout / Floorplan / 3D   ·   {palette_key}  Commands   ·   F1  Offline help"
                     ))
                     .size(t.font_small)
                     .color(t.text_dim),
@@ -169,6 +228,64 @@ mod tests {
         ax.click(Role::Button, "Start with empty board")?;
         assert!(ax.app.welcome.is_none());
         assert!(ax.find(Role::Button, "Start with empty board").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_logo_decodes_with_transparent_corners_and_renders() -> Fallible {
+        let Some(image) = decoded_logo() else {
+            return Err("welcome logo PNG failed to decode".into());
+        };
+        assert_eq!(image.size, [256, 256]);
+        let [w, h] = image.size;
+        assert_eq!(
+            image.pixels[0].a(),
+            0,
+            "top-left corner outside squircle should be transparent"
+        );
+        assert_eq!(
+            image.pixels[w - 1].a(),
+            0,
+            "top-right corner outside squircle should be transparent"
+        );
+        assert_eq!(
+            image.pixels[(h - 1) * w].a(),
+            0,
+            "bottom-left corner outside squircle should be transparent"
+        );
+        assert_eq!(
+            image.pixels[h * w - 1].a(),
+            0,
+            "bottom-right corner outside squircle should be transparent"
+        );
+        assert!(
+            image.pixels[(h / 2) * w + (w / 2)].a() > 200,
+            "center of squircle should be opaque"
+        );
+
+        let Some(icon) = crate::window_icon() else {
+            return Err("window icon PNG failed to decode".into());
+        };
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.settle();
+        assert!(
+            ax.find(Role::Image, "Sparksmith logo").is_ok(),
+            "welcome card should render the Sparksmith logo image"
+        );
+        assert!(
+            ax.find(Role::Label, "Welcome to Sparksmith").is_ok(),
+            "welcome card should render the welcome heading"
+        );
+        assert!(
+            ax.find_prefix(Role::Label, "Layout / Floorplan / 3D")
+                .is_ok(),
+            "welcome card should show the updated Layout / Floorplan / 3D hint"
+        );
         Ok(())
     }
 }

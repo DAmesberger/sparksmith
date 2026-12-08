@@ -85,6 +85,20 @@ pub(crate) fn test_stack() -> Result<sparksmith_solidcraft::stack::Stack, String
     sparksmith_solidcraft::stack::Stack::standard().map_err(|e| e.to_string())
 }
 
+const WINDOW_ICON_PNG: &[u8] = include_bytes!("../assets/sparksmith-icon.png");
+
+pub(crate) fn window_icon() -> Option<egui::IconData> {
+    let rgba = image::load_from_memory_with_format(WINDOW_ICON_PNG, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result {
     if std::env::args().nth(1).is_some_and(|a| a == "--version") {
         println!(
@@ -102,7 +116,7 @@ fn main() -> eframe::Result {
     // unsaved work as ⌘Q does.
     #[cfg(target_os = "macos")]
     system_quit::install();
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         // The menu entry's name (packaging/linux), so its icon is the window's.
         .with_app_id(sparksmith_core::product::BUNDLE_ID)
         .with_inner_size(if compact {
@@ -114,6 +128,9 @@ fn main() -> eframe::Result {
         .with_title_shown(false)
         .with_titlebar_shown(false)
         .with_fullsize_content_view(true);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     // As the window was left: full screen, maximized or its frame.
     let kept = (!compact).then(app::window_state::kept).flatten();
     let options = eframe::NativeOptions {

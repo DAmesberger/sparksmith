@@ -48,6 +48,16 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
         "/icon_data.rs",
         Reason::UiAsset,
     ),
+    (
+        "apps/sparksmith/src/app/welcome.rs",
+        "sparksmith-icon.png",
+        Reason::UiAsset,
+    ),
+    (
+        "apps/sparksmith/src/main.rs",
+        "sparksmith-icon.png",
+        Reason::UiAsset,
+    ),
 ];
 
 /// The folders scanned: the program and its shipped plugins. Generator crates
