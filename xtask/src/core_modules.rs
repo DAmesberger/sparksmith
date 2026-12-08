@@ -115,6 +115,18 @@ const MAP: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "plan",
+        &[
+            "permission",
+            "geometry",
+            "ids",
+            "diagnostics",
+            "units",
+            "rules",
+            "model",
+        ],
+    ),
+    (
         "erc",
         &[
             "ids",
@@ -192,6 +204,7 @@ const MAP: &[(&str, &[&str])] = &[
             "schematic",
             "layout",
             "interface",
+            "plan",
         ],
     ),
     (
@@ -262,6 +275,7 @@ const BELOW_UPDATES: &[&str] = &[
     "schematic",
     "layout",
     "interface",
+    "plan",
     "erc",
     "completeness",
     "catalog",
@@ -286,6 +300,7 @@ const BELOW_COMMANDS: &[&str] = &[
     "schematic",
     "layout",
     "interface",
+    "plan",
     "erc",
     "completeness",
     "pins",

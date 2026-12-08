@@ -218,6 +218,12 @@ impl Surface for Session {
         // An edit prepared before the person's latest changes goes on top
         // of them unless both change the same objects.
         let onto = self.engine().revision();
+        let pre_opening = self.engine().opening();
+        let pre_project = if !call.dry_run {
+            Some(std::sync::Arc::clone(self.engine().project_arc()))
+        } else {
+            None
+        };
         let pre_seen = if agent && !call.dry_run {
             Some((onto, self.engine().document().clone()))
         } else {
@@ -284,6 +290,12 @@ impl Surface for Session {
                 crate::Error::Refused(error) => error,
                 error => Box::new(from_diagnostic(error.diagnostic())),
             });
+        if !call.dry_run && result.is_ok() {
+            if let Some(project) = pre_project {
+                self.keep_revision_snapshot_at(pre_opening, onto, project);
+            }
+            self.keep_revision_snapshot();
+        }
         // Record the pre-call and post-call states as seen only once a real
         // (non-dry-run) call actually answered at it or explicitly reported
         // actual_revision.

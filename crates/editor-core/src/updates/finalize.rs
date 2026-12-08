@@ -121,6 +121,8 @@ pub(crate) fn finalize(
     layout::copper_stays(base, project)?;
     // Board-following fills take the (possibly changed) outline.
     layout::fill::follow_board(project)?;
+    // Floorplan follows board outline edits, part placements and deleted objects.
+    crate::plan::follow(base, project)?;
     if !f.reviewed && schematic_edited {
         schematic::protect_routed_nets(base, project)?;
     }

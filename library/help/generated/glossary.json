@@ -670,6 +670,25 @@
     }
   },
   {
+    "id": "term/floorplan",
+    "title": "Floorplan",
+    "summary": "The typed, persisted spatial plan of a board stored in the project file: per-layer corners, shared edges (with locks), non-overlapping areas, routing corridors and fast lanes, power rail trees, placement intents, rough positions for unplaced parts, proposals and decisions. Changed only through typed `plan.*` operations so it follows undo, revisions and replay. Distinct from \"board plan\" (the 3D description of the board's solid bodies) and \"route plan\" (`RoutePlan`, the copper edits of a single routing step).",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "term",
+      "definition": "The typed, persisted spatial plan of a board stored in the project file: per-layer corners, shared edges (with locks), non-overlapping areas, routing corridors and fast lanes, power rail trees, placement intents, rough positions for unplaced parts, proposals and decisions. Changed only through typed `plan.*` operations so it follows undo, revisions and replay. Distinct from \"board plan\" (the 3D description of the board's solid bodies) and \"route plan\" (`RoutePlan`, the copper edits of a single routing step).",
+      "avoid": [
+        "Board plan",
+        "route plan"
+      ],
+      "developer_only": false
+    },
+    "keywords": [
+      "Board plan",
+      "route plan"
+    ]
+  },
+  {
     "id": "term/followed-face",
     "title": "Followed face",
     "summary": "A face of a linked design's body that the board follows (`assembly.follow`): its trace along the board's normal becomes fixed board-sketch geometry the reference owns, which only an assembly update moves.",

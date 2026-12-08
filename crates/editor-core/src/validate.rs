@@ -97,6 +97,7 @@ fn project_checks(p: &Project, schematic: bool) -> Result<()> {
     }
     instances::blocks::check(p)?;
     layout::validate(p)?;
+    crate::plan::validate(p)?;
     Ok(())
 }
 

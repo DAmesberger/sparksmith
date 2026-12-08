@@ -9,6 +9,7 @@
   "id": "guide/libraries",
   "keywords": [
     "add a part",
+    "add a resistor",
     "add a capacitor",
     "resistor value",
     "place a part",

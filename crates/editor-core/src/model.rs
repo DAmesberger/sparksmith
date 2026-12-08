@@ -19,6 +19,7 @@ pub mod board_text;
 pub mod collections;
 pub mod dimension;
 pub mod fill;
+pub mod floorplan;
 pub mod import_review;
 pub mod interface;
 pub mod production;
@@ -31,6 +32,7 @@ pub use board::{BoardShape, SolvedBoard};
 pub use board_text::{BoardText, BoardTextSpec};
 pub use dimension::PartDimension;
 pub use fill::{Fill, Keepout};
+pub use floorplan::Floorplan;
 pub use sheet::{
     Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle, ProjectProperties, Sheet,
     SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
@@ -722,6 +724,11 @@ pub struct Project {
     /// Assembly variants and the active one (docs/assembly-variants.md).
     #[serde(default, skip_serializing_if = "AssemblyVariants::is_default")]
     pub variants: AssemblyVariants,
+    /// Staged floorplan: per-layer areas, shared edges, corridors, power rails,
+    /// placement intents, rough positions, proposals and decisions
+    /// (`docs/design/autorouter.md` §3.1).
+    #[serde(default, skip_serializing_if = "floorplan_is_empty")]
+    pub floorplan: Shared<floorplan::Floorplan>,
 }
 
 /// The item of `items` with identity `id`. Collections are kept in
@@ -739,6 +746,10 @@ pub fn by_id<T>(items: &[T], id: Id, key: impl Fn(&T) -> Id) -> Option<&T> {
 
 fn interface_is_empty(table: &Shared<interface::InterfaceTable>) -> bool {
     table.is_empty()
+}
+
+fn floorplan_is_empty(floorplan: &Shared<floorplan::Floorplan>) -> bool {
+    floorplan.is_empty()
 }
 
 /// The name of a new project, and the stem of the file name proposed for
@@ -838,6 +849,7 @@ impl Project {
             net_disagreements: Vec::new(),
             refused_import_tracks: Vec::new(),
             variants: AssemblyVariants::default(),
+            floorplan: Shared::default(),
         }
     }
 }

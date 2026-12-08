@@ -22,49 +22,49 @@ pub use sparksmith_generator_abi::surface::{
 pub const MODULES: &[ModuleDecl] = &[
     module_at(
         "project",
-        (12, 0),
+        (12, 1),
         "Project",
         "The open design: inspect, properties, undo, redo, turns, bill of materials, assembly variants.",
     ),
     module_at(
         "files",
-        (3, 1),
+        (3, 2),
         "Files",
         "New, open and save a project file.",
     ),
     module_at(
         "schematic",
-        (3, 1),
+        (3, 2),
         "Schematic",
         "Sheets, symbols, wires, labels, placed components and their pins.",
     ),
     module_at(
         "layout",
-        (5, 4),
+        (5, 5),
         "Layout",
         "Place parts, route copper, vias, fills, keepouts, pairs and the board shape.",
     ),
     module_at(
         "rules",
-        (4, 1),
+        (4, 2),
         "Rules",
         "Design rules, fab profiles, net classes and impedance.",
     ),
     module_at(
         "library",
-        (6, 10),
+        (6, 11),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
     module_at(
         "generators",
-        (4, 3),
+        (4, 4),
         "Generators",
         "Generator modules and the parts they make.",
     ),
     module_at(
         "checks",
-        (3, 1),
+        (3, 2),
         "Checks",
         "Issues, the production check and its waivers.",
     ),
@@ -76,7 +76,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "model3d",
-        (5, 1),
+        (5, 2),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),
@@ -103,6 +103,12 @@ pub const MODULES: &[ModuleDecl] = &[
         (1, 3),
         "KiCad",
         "A KiCad project a host attached: read into tables, compared and built, for a plugin's import.",
+    ),
+    module_at(
+        "plan",
+        (1, 0),
+        "Plan",
+        "Floorplan areas, shared edges, corridors, power rails and placement intents.",
     ),
 ];
 

@@ -3409,6 +3409,202 @@
     }
   },
   {
+    "id": "entry/plan.area_add",
+    "title": "Add a floorplan area",
+    "summary": "Add a floorplan area on a copper layer, reusing shared corners and edges and anchoring board-outline corners.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "c01dfe2f6e212189",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.area_delete",
+    "title": "Delete a floorplan area",
+    "summary": "Delete a floorplan area and prune orphaned edges and corners; refuses if it would destroy a locked edge.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "3d38292acc57cafa",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.area_edit",
+    "title": "Edit a floorplan area",
+    "summary": "Edit a floorplan area's name, uses, function, members, pour net, purpose or rationale.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "5d20e6b152d7b63f",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.corner_move",
+    "title": "Move a floorplan corner",
+    "summary": "Move a floorplan corner to a free coordinate or board-edge anchor; moves all incident edges atomically.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "064222fd85aefaf5",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.corridor_add",
+    "title": "Add a floorplan corridor",
+    "summary": "Add a routing corridor or fast lane on a copper layer.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "3b47140d377e2b79",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.corridor_delete",
+    "title": "Delete a floorplan corridor",
+    "summary": "Delete a floorplan corridor from a copper layer.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "4d28719abd084092",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.corridor_edit",
+    "title": "Edit a floorplan corridor",
+    "summary": "Edit a floorplan corridor's metadata, net groups, end orders, reference layer, crossing policy or rationale.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "0570942853fec640",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.corridor_reshape",
+    "title": "Reshape a floorplan corridor",
+    "summary": "Reshape a floorplan corridor's centre-line spine and optionally update its planned width.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "cfbc74340812747e",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.diff",
+    "title": "Diff the floorplan between revisions",
+    "summary": "Compare the floorplan between two session revisions and return row-by-row changes.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7fab7e8c40da7706",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.edge_lock",
+    "title": "Lock or unlock floorplan edges",
+    "summary": "Lock or unlock floorplan edges so locked edges and their corners cannot be moved or destroyed.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "35970a57df4fa21a",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.edge_reshape",
+    "title": "Reshape a floorplan edge",
+    "summary": "Replace the interior bends of one shared floorplan edge, reshaping all adjacent areas atomically.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "fe8bb45d6f37fc19",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.get",
+    "title": "Inspect the floorplan",
+    "summary": "Read the floorplan per layer with resolved coordinates, edges, locks, areas, corridors, power rails and intents.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "524afc6e59643a02",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.intent_set",
+    "title": "Set placement intents",
+    "summary": "Replace, upsert or remove floorplan placement intents.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "cf23a257eef98712",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.power_set",
+    "title": "Set a power rail plan",
+    "summary": "Set, update or remove the power distribution plan for one rail net.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "b1a22fbb6f995399",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/project.apply",
     "title": "Apply an operation",
     "summary": "Apply one typed document operation at expected_revision; a stale revision or invalid input changes nothing.",
@@ -3418,7 +3614,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0930717222df09e4",
+      "schema_digest": "cc2244f1ca544748",
       "examples": []
     }
   },
@@ -3432,7 +3628,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "a2603973693f85a0",
+      "schema_digest": "990480dd27a1cafb",
       "examples": []
     }
   },

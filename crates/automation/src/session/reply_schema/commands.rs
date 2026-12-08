@@ -395,6 +395,8 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         Unroute => cx.typed::<super::super::autoroute::UnrouteReply>(),
         Autoroute => cx.typed::<super::super::autoroute::AutorouteReply>(),
         RouteReport => cx.typed::<sparksmith_core::layout::autoroute::RouteReport>(),
+        PlanGet => cx.typed::<super::super::plan::PlanGetReply>(),
+        PlanDiff => cx.typed::<super::super::plan::PlanDiffReply>(),
         Generators => generators::generators(cx),
         BodyFit => generators::body_fit(cx),
         MakeBody => generators::make_body(cx),

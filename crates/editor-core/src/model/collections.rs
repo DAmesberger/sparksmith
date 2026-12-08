@@ -55,6 +55,8 @@ macro_rules! collections {
             (interface; 2; _; _),
             // The variant manager's order.
             (variants; _; {crate::instances::variants::ids}; _),
+            // Floorplan: corners, edges, areas, corridors, proposals and decisions.
+            (floorplan; 2; {crate::model::floorplan::ids}; {crate::model::floorplan::sort}),
             (library.components; 3; lineage; {crate::format::order::revisions}),
             (library.symbols; 3; lineage; {crate::format::order::revisions}),
             (library.packages; 3; lineage; {crate::format::order::revisions}),

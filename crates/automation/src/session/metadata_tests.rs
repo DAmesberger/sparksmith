@@ -51,8 +51,12 @@ fn the_catalog_has_its_293_entries() {
     // library.my_parts, library.set_part_visibility and
     // library.withdraw_part; then the autorouter entries layout.route_space,
     // layout.route_connect, layout.unroute, layout.autoroute and
-    // layout.route_report.
-    assert_eq!(metadata::entries().len(), 335);
+    // layout.route_report; then the floorplan entries plan.area_add,
+    // plan.area_edit, plan.area_delete, plan.edge_reshape, plan.corner_move,
+    // plan.edge_lock, plan.corridor_add, plan.corridor_reshape,
+    // plan.corridor_edit, plan.corridor_delete, plan.power_set,
+    // plan.intent_set, plan.get and plan.diff.
+    assert_eq!(metadata::entries().len(), 349);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

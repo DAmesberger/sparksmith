@@ -135,6 +135,16 @@ impl Session {
         self.seen.keep(revision, document);
     }
 
+    /// Look up the project stored in `seen` at `revision`, if any.
+    pub(crate) fn seen_project_at(
+        &self,
+        revision: u64,
+    ) -> Option<std::sync::Arc<sparksmith_core::Project>> {
+        self.seen
+            .at(revision)
+            .map(|doc| std::sync::Arc::clone(&doc.project))
+    }
+
     /// What changed since the session answered at `revision`: each object
     /// added, changed or removed, as its collection's path and its id
     /// (`/drafts/26`), and the changed places that are no collection of

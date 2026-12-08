@@ -98,6 +98,7 @@ fn unshared(before: &Project, after: &Project) -> Result<(Value, Value)> {
         sheet_symbols,
         drawings,
         interface,
+        floorplan,
         library.components,
         library.symbols,
         library.packages,

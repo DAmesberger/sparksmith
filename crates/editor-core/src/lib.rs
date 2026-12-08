@@ -29,6 +29,7 @@ pub mod materials;
 pub mod model;
 pub mod nets;
 pub mod pins;
+pub mod plan;
 pub mod product;
 pub mod quantity;
 pub mod rules;
@@ -81,6 +82,8 @@ pub enum Operation {
     Variant(instances::variants::VariantCommand),
     /// Blocks: parts that belong together (`block.*`).
     Block(instances::blocks::BlockCommand),
+    /// Staged floorplan (`plan.*`).
+    Plan(plan::PlanCommand),
     Update(Box<updates::ApplyUpdate>),
 }
 
@@ -101,6 +104,7 @@ impl Operation {
             Self::Assembly(command) => command.class(),
             Self::Variant(command) => command.class(),
             Self::Block(command) => command.class(),
+            Self::Plan(command) => command.class(),
             Self::Update(_) => Class::Edit,
         }
     }
@@ -121,6 +125,7 @@ impl Operation {
             Self::Assembly(command) => command.command(),
             Self::Variant(command) => command.command(),
             Self::Block(command) => command.command(),
+            Self::Plan(command) => command.command(),
             Self::Update(_) => "update",
         }
     }
@@ -181,6 +186,7 @@ impl Operation {
             | Self::Fabrication(_)
             | Self::Interface(_)
             | Self::Assembly(_)
+            | Self::Plan(_)
             | Self::Block(
                 instances::blocks::BlockCommand::BoardMove { .. }
                 | instances::blocks::BlockCommand::BoardLock { .. },
@@ -258,6 +264,7 @@ impl Operation {
             interface::assembly_link::AssemblyCommand::ENTRIES,
             instances::variants::VariantCommand::ENTRIES,
             instances::blocks::BlockCommand::ENTRIES,
+            plan::PlanCommand::ENTRIES,
             UPDATE,
         ]
         .into_iter()
@@ -2475,6 +2482,16 @@ impl Engine {
                     candidate.project = Arc::new(next);
                 }
                 outcome
+            }
+            Operation::Plan(command) => {
+                // Applied to a copy, so a command that restates the floorplan
+                // takes no revision or undo step.
+                let mut next = (*candidate.project).clone();
+                let _ = plan::apply(&mut next, command)?;
+                if next != *candidate.project {
+                    candidate.project = Arc::new(next);
+                }
+                Outcome::None
             }
             Operation::Update(mut update) => {
                 if self.still_at(update.expected_revision) {

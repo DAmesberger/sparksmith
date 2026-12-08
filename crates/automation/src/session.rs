@@ -645,6 +645,12 @@ pub enum Request {
     /// connections for the current board.
     #[serde(rename = "layout.route_report")]
     RouteReport(autoroute::RouteReportParams),
+    /// Inspect the board's staged floorplan with resolved coordinates and polygons.
+    #[serde(rename = "plan.get")]
+    PlanGet(plan::PlanGetParams),
+    /// Diff the staged floorplan row by row between two revisions of this session.
+    #[serde(rename = "plan.diff")]
+    PlanDiff(plan::PlanDiffParams),
 }
 
 // A new request chooses its permission class here. `project.apply` and
@@ -758,6 +764,8 @@ declare_requests! {
     Unroute "layout.unroute" Edit "Remove unlocked routed copper" [in layout, since(5, 3)],
     Autoroute "layout.autoroute" Edit "Autoroute the board" [in layout, long, since(5, 4)],
     RouteReport "layout.route_report" Read "Inspect routing completion and stats" [in layout, link, since(5, 4)],
+    PlanGet "plan.get" Read "Inspect the floorplan" [in plan, link, since(1, 0)],
+    PlanDiff "plan.diff" Read "Diff the floorplan between revisions" [in plan, since(1, 0)],
 }
 
 impl Request {
@@ -1346,6 +1354,16 @@ impl Request {
                 "Report per-net routing status, layers, wirelength, vias, detour factors, and remaining open connections.",
                 "Inspect the board's current routing completion and per-net statistics without modifying the document.",
             ),
+            entry!(
+                PlanGet,
+                "Read the floorplan per layer with resolved coordinates, edges, locks, areas, corridors, power rails and intents.",
+                "Inspect the board's staged floorplan in full structured JSON or compact text encoding, optionally filtered to specific copper layers, without modifying the document.",
+            ),
+            entry!(
+                PlanDiff,
+                "Compare the floorplan between two session revisions and return row-by-row changes.",
+                "Compute a structured row-by-row diff of the floorplan between from_revision and to_revision (defaulting to the current revision), including corners whose resolved coordinates moved on board outline edits.",
+            ),
         ]
         .into_iter()
         .flatten()
@@ -1508,6 +1526,8 @@ pub struct Session {
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
+    /// Per-revision project snapshots retained for `plan.diff`.
+    plan_history: plan::RevisionSnapshots,
     /// A `library.generate_part` prepared off the host's thread
     /// ([`Session::prepare_generate`]), taken by the call with the same
     /// parameters at the same revision.
@@ -1539,6 +1559,12 @@ impl Session {
     /// A session with the given library sources, e.g.
     /// [`sources::Sources::from_env`].
     pub fn with_sources(engine: Engine, sources: sources::Sources) -> Self {
+        let mut plan_history = plan::RevisionSnapshots::default();
+        plan_history.keep(
+            engine.opening(),
+            engine.revision(),
+            std::sync::Arc::clone(engine.project_arc()),
+        );
         Self {
             #[cfg(test)]
             after_interface_read: None,
@@ -1565,6 +1591,7 @@ impl Session {
             descriptions: std::sync::OnceLock::new(),
             online: None,
             seen: rebase::Seen::default(),
+            plan_history,
             prepared: None,
         }
     }
@@ -2225,6 +2252,8 @@ impl Session {
             Request::Unroute(params) => return self.unroute(params),
             Request::Autoroute(params) => return self.autoroute(params),
             Request::RouteReport(_) => return self.route_report(),
+            Request::PlanGet(params) => return self.plan_get(params),
+            Request::PlanDiff(params) => return self.plan_diff(params),
         }
         Ok(self.document_reply())
     }
@@ -2734,6 +2763,9 @@ pub mod online_publish;
 pub mod part_files;
 pub mod paths;
 mod pinout;
+pub mod plan;
+#[cfg(test)]
+mod plan_tests;
 mod preview;
 pub(crate) mod rebase;
 mod replace;
