@@ -14,6 +14,7 @@
     "round board",
     "fillet",
     "slot",
+    "make a slot",
     "cutout",
     "mounting hole",
     "width",
@@ -38,7 +39,7 @@
     "finding/board.param_idle"
   ],
   "since": "0.1.0",
-  "summary": "Set the size, round corners, add slots and holes, and constrain the outline so it changes only where you say.",
+  "summary": "Set the size, round corners, make a slot or hole, and constrain the outline so it changes only where you say.",
   "title": "Change the board's size and shape"
 }
 ---

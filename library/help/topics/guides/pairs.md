@@ -14,7 +14,8 @@
     "length match",
     "skew",
     "tune",
-    "same length"
+    "same length",
+    "two traces with the same length"
   ],
   "kind": "guide",
   "related": [
@@ -23,7 +24,7 @@
     "guide/fab-profiles"
   ],
   "since": "0.1.0",
-  "summary": "Make a pair, route both nets together and match lengths.",
+  "summary": "Make a pair, route two traces together and match them to the same length.",
   "title": "Route a differential pair"
 }
 ---
