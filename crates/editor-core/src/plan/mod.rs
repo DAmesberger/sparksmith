@@ -260,8 +260,7 @@ pub enum PlanCommand {
         #[serde(default)]
         intents: Vec<PlacementIntent>,
     },
-    /// Set explicit rough positions or compute them from floorplan intents and areas
-    /// for unplaced parts (Decision 33).
+    /// Compute rough floorplan positions for unplaced parts from areas and placement intents.
     #[serde(rename = "plan.rough_place")]
     RoughPlace {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -269,8 +268,7 @@ pub enum PlanCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         explicit: Vec<RoughPosition>,
     },
-    /// Record an open floorplan proposal after validating its operations on a fork
-    /// and computing before/after metrics from the engine and plan notes.
+    /// Record a fork-verified floorplan proposal with engine-computed before/after metrics.
     #[serde(rename = "plan.propose")]
     Propose {
         kind: ProposalKind,
@@ -282,8 +280,7 @@ pub enum PlanCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rationale: Option<Rationale>,
     },
-    /// Decide an open floorplan proposal (Accept applies its operations atomically;
-    /// Decline or Replaced records the decision in the replayable log).
+    /// Accept, decline or replace an open floorplan proposal in the replayable decision log.
     #[serde(rename = "plan.decide")]
     Decide {
         proposal: Id,
@@ -309,9 +306,9 @@ declare_entries!(PlanCommand in plan {
     CorridorDelete "plan.corridor_delete" Edit "Delete a floorplan corridor" [since(1, 0)],
     PowerSet "plan.power_set" Edit "Set a power rail plan" [since(1, 0)],
     IntentSet "plan.intent_set" Edit "Set placement intents" [since(1, 0)],
-    RoughPlace "plan.rough_place" Edit "Place unplaced parts roughly on the floorplan" [since(1, 1)],
-    Propose "plan.propose" Edit "Record a fork-verified floorplan proposal" [since(1, 1)],
-    Decide "plan.decide" Edit "Accept, decline or replace a floorplan proposal" [since(1, 1)],
+    RoughPlace "plan.rough_place" Edit "Compute rough floorplan positions" [since(1, 1)],
+    Propose "plan.propose" Edit "Propose a floorplan revision" [since(1, 1)],
+    Decide "plan.decide" Edit "Decide a floorplan proposal" [since(1, 1)],
 });
 
 /// Result of applying a [`PlanCommand`].

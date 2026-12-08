@@ -342,6 +342,7 @@ pub struct PreviewParams {
 }
 
 /// One request. `command` names it; `params` holds its typed parameters.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "command", content = "params", deny_unknown_fields)]
 pub enum Request {
@@ -651,6 +652,18 @@ pub enum Request {
     /// Diff the staged floorplan row by row between two revisions of this session.
     #[serde(rename = "plan.diff")]
     PlanDiff(plan::PlanDiffParams),
+    /// Compute per-net and differential-pair electrical profiles with provenance bases and unknowns.
+    #[serde(rename = "rules.net_profiles")]
+    NetProfiles(rules_profiles::NetProfilesParams),
+    /// Evaluate pure floorplan notes on the current board or on a proposal's fork candidate.
+    #[serde(rename = "plan.notes")]
+    PlanNotes(plan::PlanNotesParams),
+    /// Compute and commit legal board placement from floorplan areas, rough positions and intents.
+    #[serde(rename = "plan.place")]
+    PlanPlace(plan::PlanPlaceParams),
+    /// Generate deterministic, fork-verified floorplan proposals for fixable bottlenecks.
+    #[serde(rename = "plan.suggest")]
+    PlanSuggest(plan::PlanSuggestParams),
 }
 
 // A new request chooses its permission class here. `project.apply` and
@@ -766,6 +779,10 @@ declare_requests! {
     RouteReport "layout.route_report" Read "Inspect routing completion and stats" [in layout, link, since(5, 4)],
     PlanGet "plan.get" Read "Inspect the floorplan" [in plan, link, since(1, 0)],
     PlanDiff "plan.diff" Read "Diff the floorplan between revisions" [in plan, since(1, 0)],
+    NetProfiles "rules.net_profiles" Read "Compute net electrical profiles" [in rules, link, since(4, 3)],
+    PlanNotes "plan.notes" Read "Evaluate floorplan notes" [in plan, link, since(1, 1)],
+    PlanPlace "plan.place" Edit "Place parts from the floorplan" [in plan, since(1, 1)],
+    PlanSuggest "plan.suggest" Read "Suggest floorplan proposals" [in plan, link, since(1, 1)],
 }
 
 impl Request {
@@ -1363,6 +1380,26 @@ impl Request {
                 PlanDiff,
                 "Compare the floorplan between two session revisions and return row-by-row changes.",
                 "Compute a structured row-by-row diff of the floorplan between from_revision and to_revision (defaulting to the current revision), including corners whose resolved coordinates moved on board outline edits.",
+            ),
+            entry!(
+                NetProfiles,
+                "Derive per-net and differential-pair electrical profiles, provenance bases and unknowns.",
+                "Compute net and differential-pair electrical profiles from active pin functions, declared pin ratings, typed interfaces, net classes, confirmed per-net overrides, ties and stackup impedance without modifying the document. Filter by net ids or set unknowns_only to inspect missing facts.",
+            ),
+            entry!(
+                PlanNotes,
+                "Evaluate floorplan notes (widths, room, crossings, fill, returns, power, length and height).",
+                "Evaluate the nine deterministic floorplan note categories against rules, net profiles and physical board obstacles without modifying the document. Pass proposal to evaluate on a proposal's fork candidate, only_short to filter to shortfalls, or encoding: compact for a concise line summary.",
+            ),
+            entry!(
+                PlanPlace,
+                "Compute and commit legal board placement from floorplan areas, rough positions and intents.",
+                "Run the deterministic constraint placer over floorplan areas, rough positions and placement intents, honouring courtyards, keepouts, board edges and locked placements. With dry_run: true returns the placement plan without modifying the board; with dry_run: false commits all moves and placements in one undo step and clears placed rough positions.",
+            ),
+            entry!(
+                PlanSuggest,
+                "Generate fork-verified floorplan proposals for narrow corridors and overlapping rough parts.",
+                "Inspect the floorplan deterministically for clear fixable bottlenecks (narrow corridors and rough positions overlapping placed courtyards) and return fork-validated ProposeRequests ready to submit via plan.propose without modifying the document.",
             ),
         ]
         .into_iter()
@@ -2254,6 +2291,10 @@ impl Session {
             Request::RouteReport(_) => return self.route_report(),
             Request::PlanGet(params) => return self.plan_get(params),
             Request::PlanDiff(params) => return self.plan_diff(params),
+            Request::NetProfiles(params) => return self.net_profiles(params),
+            Request::PlanNotes(params) => return self.plan_notes(params),
+            Request::PlanPlace(params) => return self.plan_place(params),
+            Request::PlanSuggest(_) => return self.plan_suggest(),
         }
         Ok(self.document_reply())
     }
@@ -2772,6 +2813,7 @@ mod replace;
 mod reply;
 mod reply_schema;
 pub mod rules_check;
+pub mod rules_profiles;
 pub(crate) mod schema_walk;
 mod signature;
 pub mod verify;

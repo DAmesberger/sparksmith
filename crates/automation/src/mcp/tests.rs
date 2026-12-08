@@ -95,7 +95,15 @@ fn rmcp_client_discovers_and_lists_at_2026_07_28() -> Fallible<()> {
         assert_eq!(code(unknown)?, ErrorCode::INVALID_PARAMS);
         let prompts = client.list_prompts(None).await?;
         let names: Vec<&str> = prompts.prompts.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, ["datasheet_to_body", "kicad_import", "part_design"]);
+        assert_eq!(
+            names,
+            [
+                "datasheet_to_body",
+                "kicad_import",
+                "part_design",
+                "plan_and_route"
+            ]
+        );
         assert_eq!(prompts.cache_scope, Some(CacheScope::Public));
         let resources = client.list_resources(None).await?;
         assert_eq!(resources.resources.len(), 1);

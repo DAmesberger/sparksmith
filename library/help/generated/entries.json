@@ -1406,7 +1406,7 @@
       "module": "layout",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "77009f63fc4d66ea",
+      "schema_digest": "928f499150ea0209",
       "examples": []
     }
   },
@@ -2275,7 +2275,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "7552d41b89c373cf",
+      "schema_digest": "69a893fd6721ea6c",
       "examples": []
     }
   },
@@ -2368,7 +2368,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "080e227a1a5f5d07",
+      "schema_digest": "8ca9bdba712a25da",
       "examples": []
     }
   },
@@ -2382,7 +2382,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0020d5608cc5c6c6",
+      "schema_digest": "03fbb63e7c2db7d7",
       "examples": []
     }
   },
@@ -2438,7 +2438,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "d3d17707b5396f3d",
+      "schema_digest": "09df1fddf24e44f5",
       "examples": []
     }
   },
@@ -2564,7 +2564,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "0020d5608cc5c6c6",
+      "schema_digest": "03fbb63e7c2db7d7",
       "examples": []
     }
   },
@@ -2746,7 +2746,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "d9255599e6f652d1",
+      "schema_digest": "fa08e07bee0473fd",
       "examples": []
     }
   },
@@ -2774,7 +2774,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "5e528acecfd96a35",
+      "schema_digest": "bb5b8d7b1373130a",
       "examples": []
     }
   },
@@ -2816,7 +2816,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b5ee61657a184835",
+      "schema_digest": "238df6d0b0f7ff8f",
       "examples": []
     }
   },
@@ -2830,7 +2830,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "1b5b3083a39e7081",
+      "schema_digest": "c53ae68642105c9a",
       "examples": []
     }
   },
@@ -2858,7 +2858,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "97f122f4e44aed32",
+      "schema_digest": "222a840dd630be00",
       "examples": []
     }
   },
@@ -3040,7 +3040,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "b8df401c2fee2460",
+      "schema_digest": "87efcb88cf99a5e8",
       "examples": []
     }
   },
@@ -3306,7 +3306,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b9e66816951f17ca",
+      "schema_digest": "7e516d4e90613ae3",
       "examples": []
     }
   },
@@ -3348,7 +3348,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "254674db3c47eb09",
+      "schema_digest": "e565842485cbe374",
       "examples": []
     }
   },
@@ -3521,6 +3521,20 @@
     }
   },
   {
+    "id": "entry/plan.decide",
+    "title": "Decide a floorplan proposal",
+    "summary": "Accept, decline or replace an open floorplan proposal in the replayable decision log.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "71ec955c49d4b725",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/plan.diff",
     "title": "Diff the floorplan between revisions",
     "summary": "Compare the floorplan between two session revisions and return row-by-row changes.",
@@ -3591,6 +3605,34 @@
     }
   },
   {
+    "id": "entry/plan.notes",
+    "title": "Evaluate floorplan notes",
+    "summary": "Evaluate floorplan notes (widths, room, crossings, fill, returns, power, length and height).",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "7f1a41ec3d7459d9",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.place",
+    "title": "Place parts from the floorplan",
+    "summary": "Compute and commit legal board placement from floorplan areas, rough positions and intents.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "b84131c15c3defd4",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/plan.power_set",
     "title": "Set a power rail plan",
     "summary": "Set, update or remove the power distribution plan for one rail net.",
@@ -3605,6 +3647,48 @@
     }
   },
   {
+    "id": "entry/plan.propose",
+    "title": "Propose a floorplan revision",
+    "summary": "Record a fork-verified floorplan proposal with engine-computed before/after metrics.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "112f9404aae84199",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.rough_place",
+    "title": "Compute rough floorplan positions",
+    "summary": "Compute rough floorplan positions for unplaced parts from areas and placement intents.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "741135b29c13c3ac",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/plan.suggest",
+    "title": "Suggest floorplan proposals",
+    "summary": "Generate fork-verified floorplan proposals for narrow corridors and overlapping rough parts.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/project.apply",
     "title": "Apply an operation",
     "summary": "Apply one typed document operation at expected_revision; a stale revision or invalid input changes nothing.",
@@ -3614,7 +3698,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "b80066f3e70605b5",
+      "schema_digest": "60da27a30fa8c4fc",
       "examples": []
     }
   },
@@ -3628,7 +3712,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9f6ceb55b43e7401",
+      "schema_digest": "9d0851029821f1c2",
       "examples": []
     }
   },
@@ -3642,7 +3726,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "249f1e4b4ec9070d",
+      "schema_digest": "a3de4ac172467953",
       "examples": []
     }
   },
@@ -3796,7 +3880,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "206f6fa0ff8257ca",
+      "schema_digest": "c47c13be8b94854c",
       "examples": []
     }
   },
@@ -3810,7 +3894,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "99798b7f77d19ffe",
+      "schema_digest": "88956b56124f2c04",
       "examples": []
     }
   },
@@ -3992,6 +4076,20 @@
     }
   },
   {
+    "id": "entry/rules.net_profiles",
+    "title": "Compute net electrical profiles",
+    "summary": "Derive per-net and differential-pair electrical profiles, provenance bases and unknowns.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "rules",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "083df27bae53dadd",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/rules.preview_fab_options",
     "title": "Preview fab profile options",
     "summary": "What `rules.set_fab_options` with these choices would change: rules and the board issues that would appear or go.",
@@ -4064,6 +4162,20 @@
           }
         }
       ]
+    }
+  },
+  {
+    "id": "entry/rules.set_net_profile",
+    "title": "Set a net's confirmed electrical profile",
+    "summary": "Set (`Some`) or clear (`None`) a net's confirmed electrical profile.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "rules",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "2c27a59378a03f4f",
+      "examples": []
     }
   },
   {
@@ -4266,7 +4378,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "7f5828ba86127763",
+      "schema_digest": "6963bd62a98e661f",
       "examples": []
     }
   },
@@ -4658,7 +4770,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "249f1e4b4ec9070d",
+      "schema_digest": "a3de4ac172467953",
       "examples": []
     }
   },
@@ -4826,7 +4938,7 @@
       "module": "view",
       "class": "show",
       "entry_kind": "show",
-      "schema_digest": "f138f09bd022744a",
+      "schema_digest": "117274b0f8a7d98f",
       "examples": []
     }
   },

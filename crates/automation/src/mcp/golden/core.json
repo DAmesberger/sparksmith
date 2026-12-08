@@ -486,6 +486,23 @@
             "description": "Make a part from its datasheets, one decision at a time, each checked against the source. A part that is in a library already is found and not made again.",
             "name": "part_design",
             "title": "Part design"
+          },
+          {
+            "arguments": [
+              {
+                "description": "Constraints: Fixed connectors, keepouts, side rules, stackup, thermal or assembly limits",
+                "name": "constraints",
+                "required": false
+              },
+              {
+                "description": "Routing profile: Routing profile name from library/routing/ (default when omitted)",
+                "name": "profile",
+                "required": false
+              }
+            ],
+            "description": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
+            "name": "plan_and_route",
+            "title": "Plan and route"
           }
         ],
         "resultType": "complete",

@@ -1,10 +1,12 @@
-//! Session handlers for reading and diffing the staged floorplan (`plan.get`,
-//! `plan.diff`, Slice P2).
+//! Session handlers for reading, diffing, evaluating notes, placing parts, and
+//! suggesting proposals on the staged floorplan (`plan.get`, `plan.diff`,
+//! `plan.notes`, `plan.place`, `plan.suggest`).
 use super::Session;
 use crate::Result;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sparksmith_core::Operation;
 use sparksmith_core::ids::Id;
 use sparksmith_core::model::floorplan::{
     AreaMembers, AreaUse, CornerPosition, CorridorNetGroup, CrossingPolicy, OrientedEdge,
@@ -12,6 +14,13 @@ use sparksmith_core::model::floorplan::{
     RoughPosition,
 };
 use sparksmith_core::model::{CopperLayer, Project};
+use sparksmith_core::plan::notes::{
+    NoteKind, NoteStatus, PlanNote, PlanNotesSummary, evaluate_notes,
+};
+use sparksmith_core::plan::place::{
+    PlaceRequest, PlacedPartResult, UnmetIntent, UnplaceablePart, plan_legal_placement,
+};
+use sparksmith_core::plan::propose::{ProposeRequest, evaluate_proposal, suggest_proposals};
 use sparksmith_core::plan::{
     PlanDiff, area_polygon, diff, edge_polyline, polygon_area_mm2, polyline_length_mm,
     resolve_corner,
@@ -212,6 +221,85 @@ pub struct PlanDiffReply {
     pub diff: PlanDiff,
 }
 
+/// Parameters for `plan.notes`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNotesParams {
+    #[serde(default)]
+    pub encoding: PlanEncoding,
+    /// Optional proposal ID; when set, evaluates notes on the proposal's fork candidate
+    /// so callers can inspect post-proposal notes before deciding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Id>,
+    /// When true, returns only notes whose status is `short`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_short: bool,
+}
+
+/// Reply for `plan.notes`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanNotesReply {
+    pub revision: u64,
+    pub encoding: PlanEncoding,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal: Option<Id>,
+    pub summary: PlanNotesSummary,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<PlanNote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact: Option<String>,
+}
+
+/// Parameters for `plan.place`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanPlaceParams {
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+    /// Target instances; when empty, places all unplaced board-placeable parts
+    /// with a rough position or placement intent (plus unlocked placed parts
+    /// with intents when `relocate_unlocked` is true).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<Id>,
+    /// Whether already-placed unlocked instances may be relocated to satisfy
+    /// intents and resolve overlaps. Locked placements are never moved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relocate_unlocked: bool,
+    /// When true, computes the legal placement plan without modifying the board.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Reply for `plan.place`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanPlaceReply {
+    pub revision: u64,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placed: Vec<PlacedPartResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unmet_intents: Vec<UnmetIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unplaceable: Vec<UnplaceablePart>,
+}
+
+/// Parameters for `plan.suggest`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSuggestParams {}
+
+/// Reply for `plan.suggest`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSuggestReply {
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<ProposeRequest>,
+}
+
 impl Session {
     pub(crate) fn keep_revision_snapshot(&mut self) {
         let opening = self.engine.opening();
@@ -301,6 +389,104 @@ impl Session {
             from_revision: params.from_revision,
             to_revision: to_rev,
             diff: d,
+        })?)
+    }
+
+    pub(super) fn plan_notes(&self, params: PlanNotesParams) -> Result<Value> {
+        let _context = self.engine.enter_context();
+        let project = self.engine.project();
+        let revision = self.engine.revision();
+
+        let mut report = if let Some(proposal_id) = params.proposal {
+            let proposal = project
+                .floorplan
+                .proposals
+                .iter()
+                .find(|p| p.id == proposal_id)
+                .ok_or_else(|| {
+                    sparksmith_core::Error::NotFound(format!(
+                        "plan.notes: unknown proposal {proposal_id}"
+                    ))
+                })?;
+            let preview = evaluate_proposal(project, &proposal.operations, |_| Vec::new())?;
+            evaluate_notes(&preview.candidate)
+        } else {
+            evaluate_notes(project)
+        };
+
+        let summary = report.summary;
+        if params.only_short {
+            report.notes.retain(|n| n.status == NoteStatus::Short);
+        }
+
+        let reply = match params.encoding {
+            PlanEncoding::Full => PlanNotesReply {
+                revision,
+                encoding: PlanEncoding::Full,
+                proposal: params.proposal,
+                summary,
+                notes: report.notes,
+                compact: None,
+            },
+            PlanEncoding::Compact => {
+                let text = format_notes_compact(
+                    params.proposal,
+                    params.only_short,
+                    summary,
+                    &report.notes,
+                );
+                PlanNotesReply {
+                    revision,
+                    encoding: PlanEncoding::Compact,
+                    proposal: params.proposal,
+                    summary,
+                    notes: Vec::new(),
+                    compact: Some(text),
+                }
+            }
+        };
+
+        Ok(serde_json::to_value(reply)?)
+    }
+
+    pub(super) fn plan_place(&mut self, params: PlanPlaceParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        let plan = {
+            let _context = self.engine.enter_context();
+            plan_legal_placement(
+                self.engine.project(),
+                &PlaceRequest {
+                    instances: params.instances,
+                    relocate_unlocked: params.relocate_unlocked,
+                    dry_run: params.dry_run,
+                },
+            )?
+        };
+        if !params.dry_run && !plan.operations.is_empty() {
+            let ops: Vec<Operation> = plan.operations.into_iter().map(Operation::Layout).collect();
+            self.engine.apply_all_hosted(rev, ops, super::hosted())?;
+        }
+        Ok(serde_json::to_value(PlanPlaceReply {
+            revision: self.engine.revision(),
+            dry_run: params.dry_run,
+            placed: plan.placed,
+            unmet_intents: plan.unmet_intents,
+            unplaceable: plan.unplaceable,
+        })?)
+    }
+
+    pub(super) fn plan_suggest(&self) -> Result<Value> {
+        let _context = self.engine.enter_context();
+        let suggestions = suggest_proposals(self.engine.project());
+        Ok(serde_json::to_value(PlanSuggestReply {
+            revision: self.engine.revision(),
+            suggestions,
         })?)
     }
 }
@@ -427,17 +613,18 @@ fn format_compact(project: &Project, layers: &[ResolvedLayerMap]) -> String {
             lm.corridors.len()
         );
         for a in &lm.areas {
-            let uses: Vec<String> = a.uses.iter().map(|u| format!("{u:?}")).collect();
+            let uses: Vec<&str> = a.uses.iter().map(|u| area_use_label(*u)).collect();
             let func = a.function.as_deref().unwrap_or("-");
+            let edge_ids: Vec<Id> = a.boundary.iter().map(|oe| oe.edge).collect();
             let _ = writeln!(
                 out,
-                "  area {} `{}` [{}] fn={} {:.2}mm^2 edges={:?}",
+                "  area {} `{}` [{}] fn={} {:.2}mm^2 edges={}",
                 a.id,
                 a.name,
                 uses.join(","),
                 func,
                 a.area_mm2,
-                a.boundary.iter().map(|oe| oe.edge).collect::<Vec<_>>()
+                format_id_list(&edge_ids)
             );
         }
         for e in &lm.edges {
@@ -448,14 +635,14 @@ fn format_compact(project: &Project, layers: &[ResolvedLayerMap]) -> String {
                 let lock = if e.locked { " locked" } else { "" };
                 let _ = writeln!(
                     out,
-                    "  edge {} ({}->{}) {:?} bends={} len={:.2}mm areas={:?}{}",
+                    "  edge {} ({}->{}) {} bends={} len={:.2}mm areas={}{}",
                     e.id,
                     e.start,
                     e.end,
-                    e.kind,
+                    edge_kind_label(e.kind),
                     e.bends_nm.len(),
                     polyline_length_mm(&poly),
-                    e.areas,
+                    format_id_list(&e.areas),
                     lock
                 );
             }
@@ -494,6 +681,110 @@ fn format_compact(project: &Project, layers: &[ResolvedLayerMap]) -> String {
             "proposals: {} decisions: {}",
             fp.proposals.len(),
             fp.decisions.len()
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+fn area_use_label(use_kind: AreaUse) -> &'static str {
+    match use_kind {
+        AreaUse::Parts => "parts",
+        AreaUse::Routing => "routing",
+        AreaUse::Pour => "pour",
+        AreaUse::Return => "return",
+        AreaUse::Quiet => "quiet",
+        AreaUse::Isolation => "isolation",
+        AreaUse::Reserve => "reserve",
+        AreaUse::KeepClear => "keep_clear",
+    }
+}
+
+fn edge_kind_label(kind: PlanEdgeKind) -> &'static str {
+    match kind {
+        PlanEdgeKind::Interior => "interior",
+        PlanEdgeKind::BoardOutline => "board_outline",
+    }
+}
+
+fn format_id_list(ids: &[Id]) -> String {
+    let mut out = String::from("[");
+    for (idx, id) in ids.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        out.push_str(&id.to_string());
+    }
+    out.push(']');
+    out
+}
+
+fn note_status_label(status: NoteStatus) -> &'static str {
+    match status {
+        NoteStatus::Fits => "fits",
+        NoteStatus::Short => "short",
+        NoteStatus::NotEstimated => "not_estimated",
+    }
+}
+
+fn note_kind_label(kind: NoteKind) -> &'static str {
+    match kind {
+        NoteKind::CorridorWidth => "corridor_width",
+        NoteKind::CorridorRoom => "corridor_room",
+        NoteKind::Crossings => "crossings",
+        NoteKind::AreaFill => "area_fill",
+        NoteKind::ReferenceUnderFastLane => "reference_under_fast_lane",
+        NoteKind::CurrentWidth => "current_width",
+        NoteKind::Length => "length",
+        NoteKind::VoltageDrop => "voltage_drop",
+        NoteKind::Height => "height",
+    }
+}
+
+fn format_notes_compact(
+    proposal: Option<Id>,
+    only_short: bool,
+    summary: PlanNotesSummary,
+    notes: &[PlanNote],
+) -> String {
+    use std::fmt::Write;
+    if summary.fits == 0 && summary.short == 0 && summary.not_estimated == 0 && notes.is_empty() {
+        return "plan notes: empty".into();
+    }
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "plan notes: {} fits, {} short, {} not estimated",
+        summary.fits, summary.short, summary.not_estimated
+    );
+    if let Some(pid) = proposal {
+        let _ = write!(out, " (proposal {pid})");
+    }
+    if only_short {
+        out.push_str(" (short only)");
+    }
+    out.push('\n');
+    for n in notes {
+        let layer_part = n
+            .layer
+            .map(|l| format!(" {}", l.name()))
+            .unwrap_or_default();
+        let metrics = match (&n.need, &n.have, &n.margin) {
+            (Some(need), Some(have), Some(margin)) => {
+                format!(" need={need} have={have} margin={margin}")
+            }
+            (Some(need), Some(have), None) => format!(" need={need} have={have}"),
+            (None, Some(have), None) => format!(" have={have}"),
+            _ => String::new(),
+        };
+        let _ = writeln!(
+            out,
+            "  [{}] {} ({}{}){} — {}",
+            note_status_label(n.status),
+            n.id,
+            note_kind_label(n.kind),
+            layer_part,
+            metrics,
+            n.reason
         );
     }
     out.trim_end().to_owned()

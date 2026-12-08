@@ -28,13 +28,13 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "files",
-        (3, 2),
+        (3, 3),
         "Files",
         "New, open and save a project file.",
     ),
     module_at(
         "schematic",
-        (3, 2),
+        (3, 3),
         "Schematic",
         "Sheets, symbols, wires, labels, placed components and their pins.",
     ),
@@ -52,19 +52,19 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "library",
-        (6, 11),
+        (6, 12),
         "Library",
         "Component definitions, drafts, publishing, folders, updates and pinout import.",
     ),
     module_at(
         "generators",
-        (4, 4),
+        (4, 5),
         "Generators",
         "Generator modules and the parts they make.",
     ),
     module_at(
         "checks",
-        (3, 2),
+        (3, 3),
         "Checks",
         "Issues, the production check and its waivers.",
     ),
@@ -76,7 +76,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "model3d",
-        (5, 2),
+        (5, 3),
         "3D model",
         "The exact 3D export, the board interface, the assembly link and part files.",
     ),
@@ -94,7 +94,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "view",
-        (2, 1),
+        (3, 0),
         "View",
         "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),

@@ -1,14 +1,10 @@
 ---
 {
-  "id": "panel/model-3d",
-  "kind": "panel",
-  "title": "PCB 3D view",
-  "summary": "Inspect component bodies, copper and board placement from different angles.",
-  "since": "0.1.0",
   "covers": {
     "entry/project.export_native": "ee897275b361b97f",
-    "entry/view.open": "f138f09bd022744a"
+    "entry/view.open": "117274b0f8a7d98f"
   },
+  "id": "panel/model-3d",
   "keywords": [
     "3D model",
     "rotate board",
@@ -16,11 +12,15 @@
     "camera",
     "selection"
   ],
+  "kind": "panel",
   "related": [
     "panel/layout",
     "panel/component",
     "guide/fab-output"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Inspect component bodies, copper and board placement from different angles.",
+  "title": "PCB 3D view"
 }
 ---
 

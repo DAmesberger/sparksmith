@@ -55,8 +55,10 @@ fn the_catalog_has_its_293_entries() {
     // plan.area_edit, plan.area_delete, plan.edge_reshape, plan.corner_move,
     // plan.edge_lock, plan.corridor_add, plan.corridor_reshape,
     // plan.corridor_edit, plan.corridor_delete, plan.power_set,
-    // plan.intent_set, plan.get and plan.diff.
-    assert_eq!(metadata::entries().len(), 349);
+    // plan.intent_set, plan.get and plan.diff; then rules.set_net_profile,
+    // rules.net_profiles, plan.rough_place, plan.propose, plan.decide,
+    // plan.notes, plan.place and plan.suggest.
+    assert_eq!(metadata::entries().len(), 357);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "plan-and-route",
-  "version": "1.0",
+  "version": "1.1",
   "harness_profile": "compact",
   "title": "Plan and route",
   "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
@@ -11,13 +11,13 @@
     "place and autoroute the board from a staged floorplan"
   ],
   "needs": [
-    {"module": "project", "major": 12, "minor": 1},
-    {"module": "rules", "major": 4, "minor": 2},
-    {"module": "plan", "major": 1, "minor": 0},
-    {"module": "layout", "major": 5, "minor": 5},
-    {"module": "checks", "major": 3, "minor": 2},
+    {"module": "project", "major": 12, "minor": 2},
+    {"module": "rules", "major": 4, "minor": 3},
+    {"module": "plan", "major": 1, "minor": 1},
+    {"module": "layout", "major": 5, "minor": 6},
+    {"module": "checks", "major": 3, "minor": 3},
     {"module": "assist", "major": 2, "minor": 6},
-    {"module": "view", "major": 2, "minor": 0}
+    {"module": "view", "major": 3, "minor": 0}
   ],
   "reach": {
     "project": "read",
@@ -94,11 +94,14 @@
   "steps": [
     {"id": "ask", "kind": "input", "title": "Inputs", "inputs": ["constraints", "profile"]},
     {"id": "read_plan", "kind": "tool", "title": "Read floorplan", "call": "plan.get", "params": {"encoding": "compact"}},
+    {"id": "read_profiles", "kind": "tool", "title": "Net profiles", "call": "rules.net_profiles", "params": {}},
     {"id": "read_rules", "kind": "tool", "title": "Read rules", "call": "rules.effective", "params": {}},
-    {"id": "characterize", "kind": "model", "title": "Characterize", "goal": "Read net profiles and the current floorplan; separate declared, derived and inferred facts; ask one grouped card only for floorplan-changing unknowns and record confirmed values in rules.", "method": "method.md#stage-0-characterize", "output": "characterization"},
-    {"id": "floorplan", "kind": "model", "title": "Floorplan", "goal": "Answer all eight floorplan questions per layer with cited rationales: fixed edges, power tree, domains, fast lanes, returns, inner layers, bottom side and pin arrival order; evaluate plan notes.", "method": "method.md#stage-1-floorplan", "output": "floorplan_plan"},
-    {"id": "revise", "kind": "model", "title": "Revise", "goal": "Turn short notes and bottlenecks into typed proposals with plan.propose and resolve each through plan.decide, respecting hand edits or unattended grants.", "method": "method.md#stage-2-revise", "output": "revision_summary"},
-    {"id": "place", "kind": "model", "title": "Place", "goal": "Compute rough positions with plan.rough_place, preview legal constraint placement with plan.place dry_run, resolve shortfalls and commit placement.", "method": "method.md#stage-3-place", "output": "placement_summary"},
+    {"id": "characterize", "kind": "model", "title": "Characterize", "goal": "Review rules.net_profiles and the current floorplan; separate declared, derived and inferred facts; ask one grouped card only for floorplan-changing unknowns and record confirmed values with rules.set_net_profile or net_class.edit.", "method": "method.md#stage-0-characterize", "output": "characterization"},
+    {"id": "floorplan", "kind": "model", "title": "Floorplan", "goal": "Answer all eight floorplan questions per layer with cited rationales: fixed edges, power tree, domains, fast lanes, returns, inner layers, bottom side and pin arrival order; evaluate plan.notes.", "method": "method.md#stage-1-floorplan", "output": "floorplan_plan"},
+    {"id": "eval_notes", "kind": "tool", "title": "Evaluate plan notes", "call": "plan.notes", "params": {"encoding": "compact"}},
+    {"id": "suggest", "kind": "tool", "title": "Suggest proposals", "call": "plan.suggest", "params": {}},
+    {"id": "revise", "kind": "model", "title": "Revise", "goal": "Review plan.notes and plan.suggest, turn short notes and bottlenecks into typed proposals with plan.propose (previewing with plan.notes when helpful), and resolve each through plan.decide.", "method": "method.md#stage-2-revise", "output": "revision_summary"},
+    {"id": "place", "kind": "model", "title": "Place", "goal": "Compute rough positions with plan.rough_place, preview legal constraint placement with plan.place dry_run, resolve shortfalls and commit placement with plan.place.", "method": "method.md#stage-3-place", "output": "placement_summary"},
     {"id": "route", "kind": "model", "title": "Route", "goal": "Run layout.autoroute preferring the floorplan, inspect layout.route_report, and repair only affected corridors and nets until clean or no further gain.", "method": "method.md#stage-4-route", "output": "routing_summary"},
     {"id": "route_report", "kind": "tool", "title": "Route report", "call": "layout.route_report", "params": {}},
     {"id": "issues", "kind": "tool", "title": "Check issues", "call": "project.issues", "params": {"scope": {"kind": "all"}}},

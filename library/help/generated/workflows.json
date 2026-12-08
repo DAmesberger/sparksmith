@@ -40,5 +40,19 @@
       "design the part for this part number",
       "add this chip to my library"
     ]
+  },
+  {
+    "id": "workflow/plan-and-route",
+    "title": "Plan and route",
+    "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "workflow"
+    },
+    "keywords": [
+      "floorplan and route this board",
+      "plan areas, power and fast lanes before routing",
+      "place and autoroute the board from a staged floorplan"
+    ]
   }
 ]
