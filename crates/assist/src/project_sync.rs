@@ -330,6 +330,8 @@ pub fn build_upload(input: UploadInput<'_>) -> Result<ProjectUpload, SyncError> 
             bottom: base64_encode(input.bottom_png),
             bom: input.bom,
         },
+        // The app's remix action (atlas-dev) will set this on a first sync.
+        remix_of: None,
     };
     upload
         .decode()
