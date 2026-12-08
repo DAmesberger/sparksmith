@@ -1063,14 +1063,14 @@
   {
     "id": "entry/instance.set_text_placement",
     "title": "Place designator text",
-    "summary": "Move or turn one footprint text on this instance only, such as a designator a rotated part prints off the board.",
+    "summary": "Move, turn or hide one footprint text on this instance only, such as a designator a rotated part prints off the board.",
     "since": "0.1.0",
     "facts": {
       "kind": "entry",
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "635c2729db0cdb35",
+      "schema_digest": "faf8b09b5931cb8d",
       "examples": []
     }
   },
@@ -3614,7 +3614,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "cc2244f1ca544748",
+      "schema_digest": "b80066f3e70605b5",
       "examples": []
     }
   },
@@ -3628,7 +3628,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "990480dd27a1cafb",
+      "schema_digest": "9f6ceb55b43e7401",
       "examples": []
     }
   },
@@ -3642,7 +3642,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9cd6815262afbd5a",
+      "schema_digest": "249f1e4b4ec9070d",
       "examples": []
     }
   },
@@ -3796,7 +3796,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "504d73c473ec9a87",
+      "schema_digest": "206f6fa0ff8257ca",
       "examples": []
     }
   },
@@ -4266,7 +4266,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "c8e47e89a1ee2e73",
+      "schema_digest": "7f5828ba86127763",
       "examples": []
     }
   },
@@ -4658,7 +4658,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "9cd6815262afbd5a",
+      "schema_digest": "249f1e4b4ec9070d",
       "examples": []
     }
   },

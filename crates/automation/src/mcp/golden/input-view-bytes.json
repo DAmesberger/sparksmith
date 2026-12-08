@@ -74,7 +74,7 @@
   "instance.set_physical": 936,
   "instance.set_pin_config": 968,
   "instance.set_properties": 843,
-  "instance.set_text_placement": 1209,
+  "instance.set_text_placement": 1221,
   "instance.set_unit_unused": 913,
   "interface.auto": 752,
   "interface.export": 1000,
