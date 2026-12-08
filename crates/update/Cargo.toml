@@ -21,14 +21,15 @@ minisign-verify = "0.3"
 # in pure Rust (MIT).
 tar = { version = "0.4", default-features = false }
 lzma-rs = "0.3"
-# The Windows package: a zip archive (MIT), its deflate read in pure Rust.
+# The Windows and macOS packages: a zip archive (MIT), its deflate read in pure Rust.
 zip = { version = "9.1.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # The one HTTPS client of the update check, GitHub only (MIT OR Apache-2.0),
 # as the assistant's: rustls with the bundled roots.
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Swapping two folders in one step (renameat2 RENAME_EXCHANGE), safely
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Swapping two folders in one step (renameat2 RENAME_EXCHANGE on Linux,
+# renameatx_np RENAME_SWAP on macOS) and reading free disk space, safely
 # (MIT OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception).
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 

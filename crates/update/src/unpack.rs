@@ -79,6 +79,12 @@ fn read_zip(
         if name.contains('\\') || name.contains(':') {
             return Err(format!("the package holds an unsafe path: {name}"));
         }
+        // macOS `ditto -c -k --keepParent` writes AppleDouble extended-attribute
+        // sidecars under `__MACOSX/` beside the app bundle; skip them without
+        // writing anything outside `top`.
+        if is_macos_metadata(&name) {
+            continue;
+        }
         let relative = checked_path(Path::new(&name), top)?;
         let target = into.join(&relative);
         if entry.is_dir() {
@@ -239,6 +245,14 @@ fn read_tar(
         set_mode(&target, executable)?;
     }
     Ok(())
+}
+
+/// AppleDouble metadata entries macOS `ditto -c -k` adds beside a bundle when
+/// files carry extended attributes. Nothing under `__MACOSX/` is written.
+fn is_macos_metadata(name: &str) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(first)) if first == "__MACOSX")
+        && components.all(|c| matches!(c, Component::Normal(_)))
 }
 
 /// The entry's path relative to the folder it unpacks into, when it is
@@ -468,6 +482,72 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(folder.join("library/note.txt"))?, b"note");
         assert_eq!(std::fs::read(folder.join("sparksmith.exe"))?, b"program");
         assert!(folder.join("empty").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let exec_mode = std::fs::metadata(folder.join("sparksmith.exe"))?
+                .permissions()
+                .mode();
+            assert_eq!(exec_mode & 0o777, 0o755);
+            let data_mode = std::fs::metadata(folder.join("library/note.txt"))?
+                .permissions()
+                .mode();
+            assert_eq!(data_mode & 0o777, 0o644);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_macos_app_zip_preserves_modes_and_ignores_appledouble_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let archive = dir.path().join("sparksmith-0.1.0-macos-arm64.app.zip");
+        zip_file(
+            &archive,
+            &[
+                ("Sparksmith.app/", Zipped::Dir, b""),
+                (
+                    "Sparksmith.app/Contents/MacOS/sparksmith-desktop",
+                    Zipped::File(0o755),
+                    b"desktop",
+                ),
+                (
+                    "Sparksmith.app/Contents/MacOS/sparksmith",
+                    Zipped::File(0o755),
+                    b"cli",
+                ),
+                (
+                    "Sparksmith.app/Contents/Info.plist",
+                    Zipped::File(0o644),
+                    b"<plist/>",
+                ),
+                ("__MACOSX/", Zipped::Dir, b""),
+                (
+                    "__MACOSX/Sparksmith.app/Contents/._Info.plist",
+                    Zipped::File(0o644),
+                    b"appledouble",
+                ),
+            ],
+        )?;
+        let into = dir.path().join("out");
+        let bundle = unpack_zip(&archive, &into, "Sparksmith.app", &|| false)?;
+        assert_eq!(bundle, into.join("Sparksmith.app"));
+        assert!(!into.join("__MACOSX").exists(), "metadata is not extracted");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for bin in [
+                "Contents/MacOS/sparksmith-desktop",
+                "Contents/MacOS/sparksmith",
+            ] {
+                let mode = std::fs::metadata(bundle.join(bin))?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o755, "{bin}");
+            }
+            let plist_mode = std::fs::metadata(bundle.join("Contents/Info.plist"))?
+                .permissions()
+                .mode();
+            assert_eq!(plist_mode & 0o777, 0o644);
+        }
         Ok(())
     }
 
@@ -480,6 +560,12 @@ pub(crate) mod tests {
             ("top\\..\\evil", Zipped::File(0o644), "unsafe path"),
             ("C:/evil", Zipped::File(0o644), "unsafe path"),
             ("other/file", Zipped::File(0o644), "outside its folder"),
+            ("__MACOSX/../evil", Zipped::File(0o644), "unsafe path"),
+            (
+                "__MACOSX_other/file",
+                Zipped::File(0o644),
+                "outside its folder",
+            ),
             ("top/link", Zipped::Link, "no file or folder"),
         ];
         for (name, kind, why) in cases {

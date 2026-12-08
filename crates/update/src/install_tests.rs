@@ -1074,3 +1074,345 @@ fn only_the_windows_package_s_folder_updates_in_place() -> Fallible {
     );
     Ok(())
 }
+
+const MACOS: Platform = Platform::MacosArm64;
+
+/// The files of a macOS arm64 release of `version`, packed with `Sparksmith.app`
+/// at the top of `sparksmith-<version>-macos-arm64.app.zip`.
+fn macos_release_files(
+    dir: &Path,
+    version: &str,
+    reports: &str,
+    include_plist: bool,
+) -> Fallible<Release> {
+    use crate::unpack::tests::{Zipped, zip_file};
+    let top = MACOS.top_folder(version);
+    let name = MACOS.asset_name(version);
+    let cli = format!("#!/bin/sh\necho '{reports}'\n");
+    let mut entries: Vec<(String, Zipped, Vec<u8>)> = vec![
+        (
+            format!("{top}/Contents/MacOS/sparksmith"),
+            Zipped::File(0o755),
+            cli.into_bytes(),
+        ),
+        (
+            format!("{top}/Contents/MacOS/sparksmith-desktop"),
+            Zipped::File(0o755),
+            b"new macos desktop".to_vec(),
+        ),
+        (
+            format!("{top}/Contents/Resources/library/new.json"),
+            Zipped::File(0o644),
+            b"{}".to_vec(),
+        ),
+        (
+            format!("{top}/Contents/_CodeSignature/CodeResources"),
+            Zipped::File(0o644),
+            b"<plist>new sig</plist>".to_vec(),
+        ),
+        // AppleDouble sidecar metadata emitted by `ditto -c -k --keepParent`.
+        (
+            format!("__MACOSX/{top}/Contents/._Info.plist"),
+            Zipped::File(0o644),
+            b"appledouble".to_vec(),
+        ),
+    ];
+    if include_plist {
+        entries.push((
+            format!("{top}/Contents/Info.plist"),
+            Zipped::File(0o644),
+            format!("<plist>{version}</plist>").into_bytes(),
+        ));
+    }
+    let borrowed: Vec<(&str, Zipped, &[u8])> = entries
+        .iter()
+        .map(|(n, k, d)| (n.as_str(), *k, d.as_slice()))
+        .collect();
+    zip_file(&dir.join(&name), &borrowed)?;
+    let actual = sha256_file(&dir.join(&name))?;
+    std::fs::write(dir.join(SUMS), format!("{actual}  {name}\n"))?;
+    let size = std::fs::metadata(dir.join(&name))?.len();
+    answer(dir, version, &[(name.as_str(), size), (SUMS, 100)])
+}
+
+/// An older `Sparksmith.app` bundle inside `parent` (e.g. `/Applications`).
+fn old_macos_install(parent: &Path) -> Fallible<PathBuf> {
+    let app = parent.join(MACOS.top_folder(OLD));
+    std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+    std::fs::create_dir_all(app.join("Contents/Resources/library"))?;
+    std::fs::create_dir_all(app.join("Contents/_CodeSignature"))?;
+    std::fs::write(
+        app.join("Contents/MacOS/sparksmith-desktop"),
+        "old macos desktop",
+    )?;
+    std::fs::write(
+        app.join("Contents/MacOS/sparksmith"),
+        format!("#!/bin/sh\necho '{}'\n", reports(OLD)),
+    )?;
+    set_executable(&app.join("Contents/MacOS/sparksmith"))?;
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        format!("<plist>{OLD}</plist>"),
+    )?;
+    std::fs::write(app.join("Contents/Resources/library/old.json"), "{}")?;
+    std::fs::write(
+        app.join("Contents/_CodeSignature/CodeResources"),
+        "<plist>old sig</plist>",
+    )?;
+    Ok(app)
+}
+
+/// The macOS bundle is the old copy, untouched (no marker written inside),
+/// and nothing but the lock file is left beside it.
+fn macos_unchanged(place: &Path, app: &Path, what: &str) -> Fallible {
+    assert_eq!(
+        std::fs::read_to_string(app.join("Contents/MacOS/sparksmith-desktop"))?,
+        "old macos desktop",
+        "{what}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("Contents/Info.plist"))?,
+        format!("<plist>{OLD}</plist>"),
+        "{what}"
+    );
+    assert!(
+        app.join("Contents/Resources/library/old.json").exists(),
+        "{what}"
+    );
+    assert!(
+        !app.join("Contents/Resources/library/new.json").exists(),
+        "{what}"
+    );
+    assert!(
+        !app.join(OLD_MARKER).exists(),
+        "{what}: old marker must not touch a live .app bundle"
+    );
+    let staged: Vec<String> = std::fs::read_dir(place)?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with('.') && n != lock::LOCK_FILE)
+        .collect();
+    assert!(staged.is_empty(), "{what}: left beside bundle: {staged:?}");
+    Ok(())
+}
+
+fn run_macos(
+    release: &Release,
+    feed: &Path,
+    app: &Path,
+    hooks: &Hooks<'_>,
+) -> Result<Installed, Error> {
+    run_with(
+        release,
+        OLD,
+        &Shape::MacosApp(app.to_path_buf()),
+        &net(feed),
+        &Progress::default(),
+        hooks,
+    )
+}
+
+#[test]
+fn a_macos_app_bundle_is_swapped_atomically_and_cleaned_up_on_next_start() -> Fallible {
+    use std::os::unix::fs::PermissionsExt;
+    let feed = tempfile::tempdir()?;
+    let release = macos_release_files(feed.path(), NEW, &reports(NEW), true)?;
+    let place = tempfile::tempdir()?;
+    let app = old_macos_install(place.path())?;
+    let mut running = std::fs::File::open(app.join("Contents/MacOS/sparksmith-desktop"))?;
+    let shape = detect_on(MACOS, &app.join("Contents/MacOS/sparksmith-desktop"));
+    assert_eq!(shape, Shape::MacosApp(app.clone()));
+    assert!(shape.updates_in_place());
+
+    let installed = run_macos(&release, feed.path(), &app, &Hooks::default())?;
+    let outcome = &installed.outcome;
+    assert_eq!(outcome.version, NEW);
+    assert_eq!(
+        outcome.program,
+        app.join("Contents/MacOS/sparksmith-desktop")
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("Contents/MacOS/sparksmith-desktop"))?,
+        "new macos desktop"
+    );
+    assert_eq!(
+        std::fs::read_to_string(app.join("Contents/Info.plist"))?,
+        format!("<plist>{NEW}</plist>")
+    );
+    assert!(app.join("Contents/Resources/library/new.json").exists());
+    assert!(!app.join("Contents/Resources/library/old.json").exists());
+    assert!(
+        !app.join(OLD_MARKER).exists(),
+        "new .app bundle must stay untouched for code signing"
+    );
+    for bin in [
+        "Contents/MacOS/sparksmith-desktop",
+        "Contents/MacOS/sparksmith",
+    ] {
+        let mode = std::fs::metadata(app.join(bin))?.permissions().mode();
+        assert_eq!(mode & 0o777, 0o755, "{bin} must remain executable");
+    }
+
+    // The running binary still reads its old contents via the open descriptor.
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut running, &mut text)?;
+    assert_eq!(text, "old macos desktop");
+
+    // The old bundle waits beside it as `.Sparksmith.app.old`, marked as ours.
+    let old = old_folder(&app)?;
+    assert_eq!(old, place.path().join(".Sparksmith.app.old"));
+    assert!(old.join(OLD_MARKER).is_file());
+    assert_eq!(outcome.old_library, old.join("Contents/Resources/library"));
+    assert!(outcome.old_library.join("old.json").exists());
+
+    // While the session holds the lock, another window's clean_up leaves `.old` intact.
+    clean_up(&shape, NEW);
+    assert!(old.exists(), "kept while lock is held");
+
+    // Once the updated session exits and the new version starts, `.old` and staging go.
+    drop(installed);
+    std::fs::write(place.path().join("OtherApp.app"), "kept")?;
+    clean_up(&shape, NEW);
+    assert!(!old.exists(), "old bundle removed on next start");
+    let mut left: Vec<String> = std::fs::read_dir(place.path())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n != lock::LOCK_FILE)
+        .collect();
+    left.sort();
+    assert_eq!(left, ["OtherApp.app", "Sparksmith.app"]);
+    Ok(())
+}
+
+#[test]
+fn a_failure_or_crash_in_macos_app_swap_rolls_back_cleanly() -> Fallible {
+    for step_name in ["exchange", "old"] {
+        // Explicit failure rolls back immediately.
+        let feed = tempfile::tempdir()?;
+        let release = macos_release_files(feed.path(), NEW, &reports(NEW), true)?;
+        let place = tempfile::tempdir()?;
+        let app = old_macos_install(place.path())?;
+        let hooks = Hooks {
+            before: &|step| {
+                if step == step_name {
+                    Err(Halt::Fail(format!("{step} failed")))
+                } else {
+                    Ok(())
+                }
+            },
+            ..Hooks::default()
+        };
+        let result = run_macos(&release, feed.path(), &app, &hooks);
+        assert!(result.is_err(), "fail at {step_name}");
+        macos_unchanged(place.path(), &app, &format!("fail at {step_name}"))?;
+
+        // Crash leaves the journal; next start's clean_up rolls back completely.
+        let feed = tempfile::tempdir()?;
+        let release = macos_release_files(feed.path(), NEW, &reports(NEW), true)?;
+        let place = tempfile::tempdir()?;
+        let app = old_macos_install(place.path())?;
+        let hooks = Hooks {
+            before: &|step| {
+                if step == step_name {
+                    Err(Halt::Crash)
+                } else {
+                    Ok(())
+                }
+            },
+            ..Hooks::default()
+        };
+        let result = run_macos(&release, feed.path(), &app, &hooks);
+        assert!(result.is_err(), "crash at {step_name}");
+        clean_up(&Shape::MacosApp(app.clone()), OLD);
+        macos_unchanged(place.path(), &app, &format!("crash at {step_name}"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_macos_app_package_without_plist_or_on_readonly_parent_is_refused() -> Fallible {
+    use std::os::unix::fs::PermissionsExt;
+    // Missing Info.plist in the downloaded zip.
+    let feed = tempfile::tempdir()?;
+    let release = macos_release_files(feed.path(), NEW, &reports(NEW), false)?;
+    let place = tempfile::tempdir()?;
+    let app = old_macos_install(place.path())?;
+    let result = run_macos(&release, feed.path(), &app, &Hooks::default());
+    assert!(
+        matches!(&result, Err(Error::Failed(why)) if why.contains("Info.plist")),
+        "{result:?}"
+    );
+    macos_unchanged(place.path(), &app, "missing Info.plist")?;
+
+    // Unwritable parent folder (e.g. mounted read-only DMG or App Translocation).
+    let feed = tempfile::tempdir()?;
+    let release = macos_release_files(feed.path(), NEW, &reports(NEW), true)?;
+    let place = tempfile::tempdir()?;
+    let app = old_macos_install(place.path())?;
+    drop(lock::try_lock(place.path())?);
+    std::fs::set_permissions(place.path(), std::fs::Permissions::from_mode(0o555))?;
+    if writable(place.path()).is_ok() {
+        std::fs::set_permissions(place.path(), std::fs::Permissions::from_mode(0o755))?;
+        return Ok(());
+    }
+    let result = run_macos(&release, feed.path(), &app, &Hooks::default());
+    std::fs::set_permissions(place.path(), std::fs::Permissions::from_mode(0o755))?;
+    assert!(
+        matches!(&result, Err(Error::Failed(why)) if why.contains("isn't writable")),
+        "{result:?}"
+    );
+    macos_unchanged(place.path(), &app, "read-only parent")
+}
+
+#[test]
+fn only_a_valid_macos_app_bundle_updates_in_place() -> Fallible {
+    let place = tempfile::tempdir()?;
+    let app = old_macos_install(place.path())?;
+    let desktop = app.join("Contents/MacOS/sparksmith-desktop");
+    assert_eq!(detect_on(MACOS, &desktop), Shape::MacosApp(app.clone()));
+    assert_eq!(MACOS.top_folder("0.1.0-alpha.3"), "Sparksmith.app");
+    assert_eq!(
+        MACOS.asset_name("0.1.0-alpha.3"),
+        "sparksmith-0.1.0-alpha.3-macos-arm64.app.zip"
+    );
+
+    // Wrong binary name (CLI instead of desktop).
+    assert_eq!(
+        detect_on(MACOS, &app.join("Contents/MacOS/sparksmith")),
+        Shape::Other
+    );
+    // Missing Info.plist.
+    std::fs::remove_file(app.join("Contents/Info.plist"))?;
+    assert_eq!(detect_on(MACOS, &desktop), Shape::Other);
+    std::fs::write(app.join("Contents/Info.plist"), "<plist/>")?;
+    // Missing CLI binary.
+    std::fs::remove_file(app.join("Contents/MacOS/sparksmith"))?;
+    assert_eq!(detect_on(MACOS, &desktop), Shape::Other);
+    std::fs::write(app.join("Contents/MacOS/sparksmith"), "cli")?;
+    // Missing library directory.
+    std::fs::remove_dir_all(app.join("Contents/Resources/library"))?;
+    assert_eq!(detect_on(MACOS, &desktop), Shape::Other);
+    std::fs::create_dir_all(app.join("Contents/Resources/library"))?;
+    assert_eq!(detect_on(MACOS, &desktop), Shape::MacosApp(app.clone()));
+
+    // Renamed bundle still ending in `.app` is accepted; non-`.app` folder is not.
+    let renamed = place.path().join("Sparksmith Beta.app");
+    std::fs::rename(&app, &renamed)?;
+    assert_eq!(
+        detect_on(MACOS, &renamed.join("Contents/MacOS/sparksmith-desktop")),
+        Shape::MacosApp(renamed.clone())
+    );
+    let plain = place.path().join("Sparksmith");
+    std::fs::rename(&renamed, &plain)?;
+    assert_eq!(
+        detect_on(MACOS, &plain.join("Contents/MacOS/sparksmith-desktop")),
+        Shape::Other
+    );
+    let bare_ext = place.path().join(".app");
+    std::fs::rename(&plain, &bare_ext)?;
+    assert_eq!(
+        detect_on(MACOS, &bare_ext.join("Contents/MacOS/sparksmith-desktop")),
+        Shape::Other
+    );
+    Ok(())
+}

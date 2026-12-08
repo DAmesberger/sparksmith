@@ -1,17 +1,25 @@
 //! Update now: download the package that fits this installation, verify it,
 //! unpack it beside the installation and swap it in by renames.
 //!
-//! Two Linux installations are updated in place ([`Shape`]):
-//! - **Folder**: run from the unpacked package `D` (`D/bin/sparksmith-desktop`
-//!   beside `D/install.sh`). `D` and the unpacked new folder are exchanged in
-//!   one step (`renameat2(RENAME_EXCHANGE)`); `D` keeps its name and the old
-//!   copy waits beside it as `.<name>.old` until the next start. A file
-//!   system that can't exchange in one step gets Download instead: two
-//!   renames would leave no `D` between them.
-//! - **Installed**: copied into a prefix `P` by `install.sh`
+//! Installations updated in place ([`Shape`]):
+//! - **Folder** (Linux): run from the unpacked package `D`
+//!   (`D/bin/sparksmith-desktop` beside `D/install.sh`). `D` and the unpacked
+//!   new folder are exchanged in one step (`renameat2(RENAME_EXCHANGE)`); `D`
+//!   keeps its name and the old copy waits beside it as `.<name>.old` until
+//!   the next start. A file system that can't exchange in one step gets
+//!   Download instead: two renames would leave no `D` between them.
+//! - **Installed** (Linux): copied into a prefix `P` by `install.sh`
 //!   (`P/bin/sparksmith-desktop`, `P/share/sparksmith/library`). Sparksmith's
 //!   files in `P` are replaced where `install.sh` places them; the menu entry
 //!   is written with `Exec` at `P/bin`.
+//! - **WindowsFolder** (Windows): unpacked package folder; each part is
+//!   renamed into place, old parts kept inside the staging folder until the
+//!   next start.
+//! - **MacosApp** (macOS arm64): an application bundle `Sparksmith.app`
+//!   (`Contents/MacOS/sparksmith-desktop`). The bundle and the unpacked new
+//!   bundle are exchanged in one step (`renameatx_np(RENAME_SWAP)` on APFS),
+//!   leaving the new bundle untouched for code-signature verification and
+//!   moving the old bundle aside as `.<name>.old` until the next start.
 //!
 //! Every step that changes the installation is written to a journal first
 //! ([`crate::journal`]): a failure undoes the steps taken, and after a crash
@@ -70,6 +78,7 @@ const ICON_FILE: &str = "share/icons/hicolor/scalable/apps/io.sparksmith.app.svg
 pub enum Platform {
     LinuxX86_64,
     WindowsX86_64,
+    MacosArm64,
 }
 
 /// Where a package's parts are, relative to its folder.
@@ -85,29 +94,34 @@ impl Platform {
         match (std::env::consts::OS, std::env::consts::ARCH) {
             ("linux", "x86_64") => Some(Platform::LinuxX86_64),
             ("windows", "x86_64") => Some(Platform::WindowsX86_64),
+            ("macos", "aarch64") => Some(Platform::MacosArm64),
             _ => None,
         }
     }
 
     /// The folder the package unpacks to.
     pub fn top_folder(self, version: &str) -> String {
-        let system = match self {
-            Platform::LinuxX86_64 => "linux-x86_64",
-            Platform::WindowsX86_64 => "windows-x86_64",
-        };
-        format!(
-            "{}-{version}-{system}",
-            sparksmith_core::product::SHORT_NAME
-        )
+        match self {
+            Platform::LinuxX86_64 => format!(
+                "{}-{version}-linux-x86_64",
+                sparksmith_core::product::SHORT_NAME
+            ),
+            Platform::WindowsX86_64 => format!(
+                "{}-{version}-windows-x86_64",
+                sparksmith_core::product::SHORT_NAME
+            ),
+            Platform::MacosArm64 => format!("{}.app", sparksmith_core::product::NAME),
+        }
     }
 
     /// The package a release carries for this system, by its fixed name.
     pub fn asset_name(self, version: &str) -> String {
-        let extension = match self {
-            Platform::LinuxX86_64 => "tar.xz",
-            Platform::WindowsX86_64 => "zip",
-        };
-        format!("{}.{extension}", self.top_folder(version))
+        let short = sparksmith_core::product::SHORT_NAME;
+        match self {
+            Platform::LinuxX86_64 => format!("{short}-{version}-linux-x86_64.tar.xz"),
+            Platform::WindowsX86_64 => format!("{short}-{version}-windows-x86_64.zip"),
+            Platform::MacosArm64 => format!("{short}-{version}-macos-arm64.app.zip"),
+        }
     }
 
     fn layout(self) -> Layout {
@@ -122,6 +136,11 @@ impl Platform {
                 cli: "sparksmith.exe",
                 library: "library",
             },
+            Platform::MacosArm64 => Layout {
+                desktop: "Contents/MacOS/sparksmith-desktop",
+                cli: "Contents/MacOS/sparksmith",
+                library: "Contents/Resources/library",
+            },
         }
     }
 
@@ -134,7 +153,9 @@ impl Platform {
     ) -> Result<PathBuf, String> {
         match self {
             Platform::LinuxX86_64 => crate::unpack::unpack_tar_xz(archive, into, top, cancelled),
-            Platform::WindowsX86_64 => crate::unpack::unpack_zip(archive, into, top, cancelled),
+            Platform::WindowsX86_64 | Platform::MacosArm64 => {
+                crate::unpack::unpack_zip(archive, into, top, cancelled)
+            }
         }
     }
 }
@@ -148,6 +169,8 @@ pub enum Shape {
     Installed(PathBuf),
     /// The unpacked Windows package folder.
     WindowsFolder(PathBuf),
+    /// A macOS application bundle (`Sparksmith.app`).
+    MacosApp(PathBuf),
     /// None of these (a build from source, another package): no Update now.
     Other,
 }
@@ -158,10 +181,10 @@ impl Shape {
         !matches!(self, Shape::Other)
     }
 
-    /// The installation's root: the folder, or the prefix.
+    /// The installation's root: the folder, bundle, or prefix.
     fn root(&self) -> Option<&Path> {
         match self {
-            Shape::Folder(dir) | Shape::WindowsFolder(dir) => Some(dir),
+            Shape::Folder(dir) | Shape::WindowsFolder(dir) | Shape::MacosApp(dir) => Some(dir),
             Shape::Installed(prefix) => Some(prefix),
             Shape::Other => None,
         }
@@ -172,6 +195,7 @@ impl Shape {
         match self {
             Shape::Folder(_) | Shape::Installed(_) => Some(Platform::LinuxX86_64),
             Shape::WindowsFolder(_) => Some(Platform::WindowsX86_64),
+            Shape::MacosApp(_) => Some(Platform::MacosArm64),
             Shape::Other => None,
         }
     }
@@ -216,6 +240,28 @@ pub(crate) fn detect_on(platform: Platform, exe: &Path) -> Shape {
                     Shape::WindowsFolder(root.to_path_buf())
                 }
                 _ => Shape::Other,
+            }
+        }
+        Platform::MacosArm64 => {
+            let Some(bundle) = exe
+                .parent()
+                .filter(|p| p.file_name().is_some_and(|n| n == "MacOS"))
+                .and_then(Path::parent)
+                .filter(|p| p.file_name().is_some_and(|n| n == "Contents"))
+                .and_then(Path::parent)
+                .filter(|p| p.extension().is_some_and(|ext| ext == "app"))
+                .filter(|_| name == DESKTOP)
+            else {
+                return Shape::Other;
+            };
+            let layout = platform.layout();
+            if bundle.join(layout.library).is_dir()
+                && bundle.join(layout.cli).is_file()
+                && bundle.join("Contents/Info.plist").is_file()
+            {
+                Shape::MacosApp(bundle.to_path_buf())
+            } else {
+                Shape::Other
             }
         }
     }
@@ -486,7 +532,9 @@ pub(crate) fn run_with(
             .at(Step::Installing)
             .map_err(|e| Stop::Failed(e.to_string()))?;
         match shape {
-            Shape::Folder(dir) => swap_folder(dir, &unpacked, &staging, &version, hooks.before),
+            Shape::Folder(dir) | Shape::MacosApp(dir) => {
+                swap_folder(dir, &unpacked, &staging, platform, &version, hooks.before)
+            }
             Shape::Installed(prefix) => {
                 install_into(prefix, &unpacked, &staging, &version, hooks.before)
             }
@@ -536,7 +584,7 @@ fn get(net: &Net, progress: &Progress, url: &str) -> Result<Vec<u8>, FetchError>
 /// only that folder has to be writable.
 fn staging_parent(shape: &Shape) -> Result<PathBuf, String> {
     match shape {
-        Shape::Folder(dir) => dir
+        Shape::Folder(dir) | Shape::MacosApp(dir) => dir
             .parent()
             .map(Path::to_path_buf)
             .ok_or_else(|| format!("{} has no folder around it", dir.display())),
@@ -546,8 +594,8 @@ fn staging_parent(shape: &Shape) -> Result<PathBuf, String> {
     }
 }
 
-/// The places to write are writable, have room and (for the Linux shapes)
-/// exchange folders in one step, before anything is fetched.
+/// The places to write are writable, have room and (for the Linux and macOS
+/// shapes) exchange folders in one step, before anything is fetched.
 fn preflight(
     shape: &Shape,
     staging_parent: &Path,
@@ -613,7 +661,7 @@ fn exchanges(dir: &Path) -> Result<(), String> {
     result
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn free_space(dir: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(dir).ok()?;
     Some(stat.f_bavail.saturating_mul(stat.f_frsize))
@@ -636,7 +684,7 @@ fn free_space(dir: &Path) -> Option<u64> {
         .map(sysinfo::Disk::available_space)
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn free_space(_: &Path) -> Option<u64> {
     None
 }
@@ -649,6 +697,9 @@ fn check_package(folder: &Path, platform: Platform, version: &str) -> Result<(),
         if !folder.join(part).exists() {
             return Err(format!("the package has no {part}"));
         }
+    }
+    if platform == Platform::MacosArm64 && !folder.join("Contents/Info.plist").is_file() {
+        return Err("the package has no Contents/Info.plist".into());
     }
     let first = reported_version(&folder.join(layout.cli))?;
     if !first.split_whitespace().any(|w| w == version) {
@@ -712,13 +763,13 @@ fn run_for_output(program: &Path, args: &[&str], limit: Duration) -> Result<Stri
 
 /// Exchange `a` and `b` (both exist) in one step.
 pub(crate) fn exchange(a: &Path, b: &Path) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)
             .map_err(|e| format!("swapping {} and {}: {e}", a.display(), b.display()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Err(format!(
             "swapping {} and {} in one step isn't possible here",
@@ -874,18 +925,20 @@ fn guarded(
     }
 }
 
-/// Folder shape: exchange `dir` and the unpacked package, then keep the old
-/// copy beside it.
+/// Folder or macOS `.app` bundle shape: exchange `dir` and the unpacked
+/// package in one atomic step, then keep the old copy beside it.
 fn swap_folder(
     dir: &Path,
     unpacked: &Path,
     staging: &Path,
+    platform: Platform,
     version: &str,
     before: &dyn Fn(&str) -> Result<(), Halt>,
 ) -> Result<Outcome, Stop> {
+    let layout = platform.layout();
     let old = old_folder(dir)?;
     if old.exists() {
-        remove_if_ours(&old);
+        remove_if_ours(&old, layout.desktop);
     }
     if old.exists() {
         return Err(Stop::Failed(format!(
@@ -903,8 +956,8 @@ fn swap_folder(
     let _ = write_marker(&old.join(OLD_MARKER), version);
     Ok(Outcome {
         version: version.to_string(),
-        program: dir.join("bin").join(DESKTOP),
-        old_library: old.join("share/sparksmith/library"),
+        program: dir.join(layout.desktop),
+        old_library: old.join(layout.library),
     })
 }
 
@@ -1123,8 +1176,8 @@ fn remove_staging(staging: &Path) {
 
 /// Delete an old copy, only when the updater moved it aside (its marker and
 /// the desktop program are there).
-fn remove_if_ours(old: &Path) {
-    if old.join(OLD_MARKER).is_file() && old.join("bin").join(DESKTOP).exists() {
+fn remove_if_ours(old: &Path, desktop: &str) {
+    if old.join(OLD_MARKER).is_file() && old.join(desktop).exists() {
         let _ = std::fs::remove_dir_all(old);
     }
 }
@@ -1179,7 +1232,8 @@ pub fn clean_up(shape: &Shape, current: &str) {
     if in_doubt {
         return;
     }
-    let ours = reported_version(&root.join(platform.layout().cli))
+    let layout = platform.layout();
+    let ours = reported_version(&root.join(layout.cli))
         .is_ok_and(|line| line.split_whitespace().any(|w| w == current));
     if !ours {
         return;
@@ -1189,7 +1243,7 @@ pub fn clean_up(shape: &Shape, current: &str) {
     }
     for path in olds {
         if path.is_dir() {
-            remove_if_ours(&path);
+            remove_if_ours(&path, layout.desktop);
         } else if path.is_file() {
             let _ = std::fs::remove_file(&path);
         }
@@ -1213,7 +1267,7 @@ fn remove_placed(shape: &Shape) {
 /// old parts are inside the staging folder).
 fn old_things(shape: &Shape) -> Vec<PathBuf> {
     match shape {
-        Shape::Folder(dir) => old_folder(dir).into_iter().collect(),
+        Shape::Folder(dir) | Shape::MacosApp(dir) => old_folder(dir).into_iter().collect(),
         Shape::Installed(prefix) => [CLI, DESKTOP]
             .iter()
             .flat_map(|p| [format!(".{p}.old"), format!(".{p}.update")])
