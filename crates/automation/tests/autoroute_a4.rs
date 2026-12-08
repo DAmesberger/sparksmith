@@ -343,6 +343,7 @@ fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
         dry_run: false,
     }))?;
     let reply: AutorouteReply = serde_json::from_value(val)?;
+    assert_eq!(reply.report.nets_routed, reply.report.nets_total);
     assert_eq!(
         reply.report.open_connections, 0,
         "esp32 diff-pair autoroute left open connections: {:?}",
@@ -363,36 +364,90 @@ fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
             )
         };
         let skew = (lp - ln).abs();
+        let c = layout::length::coupling(project, dp);
+        let pair_vias = project
+            .vias
+            .iter()
+            .filter(|v| v.net == dp.positive || v.net == dp.negative)
+            .count();
         eprintln!(
-            "  pair {}: pos={lp:.3} mm, neg={ln:.3} mm, skew={skew:.3} mm",
+            "  pair {}: pos={lp:.3} mm, neg={ln:.3} mm, skew={skew:.3} mm, coupled=[{:.3},{:.3}] mm, vias={pair_vias}",
+            dp.name, c.coupled[0], c.coupled[1]
+        );
+        assert!(
+            skew <= 0.5,
+            "pair {} skew {skew:.3} mm exceeded 0.5 mm (pos={lp:.3}, neg={ln:.3})",
+            dp.name
+        );
+        assert_eq!(
+            pair_vias, 0,
+            "expected USB diff pair {} to stay on Top with 0 vias, got {pair_vias}",
             dp.name
         );
         assert!(
-            skew <= 1.0,
-            "pair {} skew {skew:.3} mm exceeded 1.0 mm (pos={lp:.3}, neg={ln:.3})",
-            dp.name
+            c.too_close.is_empty(),
+            "expected zero pair.gap too_close stretches on {}, got {:?}",
+            dp.name,
+            c.too_close
         );
     }
 
-    let defects: Vec<String> = layout::checks(project, &Default::default())
-        .into_iter()
-        .filter(|f| {
-            matches!(
-                f.code.as_str(),
-                "board.clearance"
-                    | "board.pad_hole_spacing"
-                    | "board.via_in_pad_open"
-                    | "board.overlap"
-                    | "board.unrouted"
-                    | "keepout.track"
-                    | "keepout.via"
-            )
-        })
-        .map(|f| format!("{}: {}", f.code, f.message))
+    // Check ALL `layout::checks` findings: zero DRC/impedance/pair defects,
+    // zero impedance mismatches, and zero unexpected warnings.
+    // Note: `board.pad_hole_clearance` (2 findings on J1 locating holes) are
+    // pre-existing waived footprint items on the example board, `fill.spokes_removed`
+    // is Info, and `impedance.uncoupled` is the standard coverage notice for pad
+    // fan-out / mitred bends (> 1e-6 mm) per `docs/high-speed-routing.md` and
+    // `crates/io/tests/esp32_pair.rs` — verified below to stay well below the
+    // hand-routed reference board's 7.932 mm uncoupled length.
+    let all_findings = layout::checks(project, &Default::default());
+    let mut bad_findings = Vec::new();
+    for f in &all_findings {
+        match f.code.as_str() {
+            "fill.spokes_removed" | "board.pad_hole_clearance" => {}
+            "impedance.uncoupled" => {
+                eprintln!("  coverage notice: {}: {}", f.code, f.message);
+                for m in &f.measured {
+                    assert!(
+                        m.value <= 6.0,
+                        "expected tight coupled routing (uncoupled <= 6.0 mm, beating hand-routed 7.93 mm), got {}: {}",
+                        f.code,
+                        f.message
+                    );
+                }
+            }
+            _ => bad_findings.push(format!("{}: {}", f.code, f.message)),
+        }
+    }
+    assert!(
+        bad_findings.is_empty(),
+        "expected zero DRC/impedance/pair errors or warnings on esp32 diff-pair autoroute, got: {bad_findings:?}"
+    );
+
+    // Also verify `Query::Issues` reports 0 unwaived errors and only the single
+    // pad-fan-out `impedance.uncoupled` coverage notice (0 `impedance.mismatch`).
+    let issues = match session.engine().query(sparksmith_core::Query::Issues {
+        scope: sparksmith_core::issues::IssueScope::All,
+    })? {
+        sparksmith_core::QueryResult::Issues(report) => report,
+        _ => return Err("expected Issues query result".into()),
+    };
+    assert_eq!(
+        issues.counts.error, 0,
+        "expected zero unwaived errors in Issues, got {:?}",
+        issues.rows
+    );
+    let non_info_warnings: Vec<String> = issues
+        .rows
+        .iter()
+        .filter(|r| r.severity == sparksmith_core::issues::Severity::Warning)
+        .map(|r| format!("{}: {}", r.finding.code, r.title))
         .collect();
     assert!(
-        defects.is_empty(),
-        "expected zero DRC defects on esp32 diff-pair autoroute, got: {defects:?}"
+        non_info_warnings
+            .iter()
+            .all(|w| w.starts_with("impedance.uncoupled:")),
+        "expected zero warnings other than pad-fan-out coverage notice, got: {non_info_warnings:?}"
     );
     Ok(())
 }

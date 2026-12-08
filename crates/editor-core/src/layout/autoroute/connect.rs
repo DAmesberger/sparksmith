@@ -1495,12 +1495,11 @@ pub(crate) fn route_pair_connect(
     let mut last_blocker = None;
     let mut last_cuts = Vec::new();
 
-    // 1. Join duplicate pads on the same component instance (e.g. USB-C A6/B6
-    //    D+ and A7/B7 D-) with short single-ended legs first.
-    join_duplicate_pair_pads(&mut work, &pair, &allowed_layers, request.mode);
+    let before_pair_imp = pair_impedance_defects(&work, &pair);
 
-    // 2. Build open coupled connections between component instances carrying
-    //    both halves of the differential pair.
+    // 1. Build open coupled connections between component instances carrying
+    //    both halves of the differential pair FIRST, so duplicate-pad jumpers
+    //    never clog the fine-pitch connector breakout ahead of the coupled pair.
     let pair_edges = open_pair_instance_edges(&work, &pair);
     for (start_pads, end_pads) in pair_edges {
         let (_, via_budget) = net_constraints(&work, pair.positive, request.max_vias)?;
@@ -1542,6 +1541,10 @@ pub(crate) fn route_pair_connect(
         }
     }
 
+    // 2. Join duplicate pads on the same component instance (e.g. USB-C A6/B6
+    //    D+ and A7/B7 D-) without introducing impedance or pair-gap violations.
+    join_duplicate_pair_pads(&mut work, &pair, &allowed_layers, request.mode, before_drc);
+
     // 3. Finish any remaining half-connections (such as tight interleaved
     //    connector break-outs or duplicate-pin jumpers) with single-ended
     //    `router::plan` legs at the pair's impedance width.
@@ -1569,8 +1572,9 @@ pub(crate) fn route_pair_connect(
                     continue;
                 }
                 let (_, via_budget) = net_constraints(&work, net, request.max_vias)?;
+                let mut cand = work.clone();
                 match connect_pad_pair(
-                    &mut work,
+                    &mut cand,
                     net,
                     w,
                     &pa,
@@ -1589,7 +1593,8 @@ pub(crate) fn route_pair_connect(
                         straight_mm,
                         shoved,
                         layers,
-                    } => {
+                    } if pair_impedance_defects(&cand, &pair) <= before_pair_imp => {
+                        work = cand;
                         routed_count += 1;
                         total_len += length_mm;
                         total_straight += straight_mm;
@@ -1597,6 +1602,13 @@ pub(crate) fn route_pair_connect(
                         layers_used.extend(layers);
                         progressed = true;
                         break;
+                    }
+                    SingleOutcome::Routed { .. } => {
+                        failed_half.insert(key);
+                        last_blocked = Some(
+                            "Single-ended half route introduced a differential impedance or gap violation"
+                                .into(),
+                        );
                     }
                     SingleOutcome::Blocked {
                         reason,
@@ -1656,17 +1668,79 @@ pub(crate) fn route_pair_connect(
 }
 
 /// Join duplicate pads of the same net on one component instance (e.g. a USB-C
-/// receptacle's duplicate D+ and D- pins) before coupled pair routing.
+/// receptacle's duplicate D+ and D- pins) after coupled pair routing, avoiding
+/// any parallel run that would violate differential impedance or pair gap.
 fn join_duplicate_pair_pads(
     work: &mut Project,
     pair: &DiffPair,
     allowed_layers: &[CopperLayer],
     mode: RouteMode,
+    before_drc: (usize, usize, usize),
 ) {
+    let before_pair_imp = pair_impedance_defects(work, pair);
+    let style = pair::style(work, pair.positive, allowed_layers[0]);
+    let w = style.width;
+
+    // When a component instance has duplicate pads on BOTH halves of the pair
+    // (such as a USB-C receptacle's A6/B6 and A7/B7), place the two bridges on
+    // opposite sides of the pad row first so they never run parallel at the
+    // connector's uncoupled pad pitch.
+    let graph0 = CopperGraph::of(work);
+    let dup_pos: Vec<(WorldPad, WorldPad)> = graph0
+        .airwires()
+        .into_iter()
+        .filter(|(a, b)| a.net == pair.positive && a.instance == b.instance)
+        .collect();
+    let dup_neg: Vec<(WorldPad, WorldPad)> = graph0
+        .airwires()
+        .into_iter()
+        .filter(|(a, b)| a.net == pair.negative && a.instance == b.instance)
+        .collect();
+    for (pa_p, pb_p) in &dup_pos {
+        if let Some((pa_n, pb_n)) = dup_neg.iter().find(|(a, _)| a.instance == pa_p.instance)
+            && !pa_p.through
+            && !pb_p.through
+            && !pa_n.through
+            && !pb_n.through
+            && pa_p.layer == pb_p.layer
+            && pa_n.layer == pb_n.layer
+        {
+            let layer_p = CopperLayer::from(pa_p.layer);
+            let layer_n = CopperLayer::from(pa_n.layer);
+            if allowed_layers.contains(&layer_p) && allowed_layers.contains(&layer_n) {
+                for &(sign_p, sign_n) in &[(1.0_f64, -1.0_f64), (-1.0_f64, 1.0_f64)] {
+                    if let Some(after_p) = try_duplicate_pad_bridge_side(
+                        work,
+                        pair,
+                        pair.positive,
+                        w,
+                        layer_p,
+                        pa_p,
+                        pb_p,
+                        sign_p,
+                        before_drc,
+                        before_pair_imp,
+                    ) && let Some(after_both) = try_duplicate_pad_bridge_side(
+                        &after_p,
+                        pair,
+                        pair.negative,
+                        w,
+                        layer_n,
+                        pa_n,
+                        pb_n,
+                        sign_n,
+                        before_drc,
+                        before_pair_imp,
+                    ) {
+                        *work = after_both;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     for net in [pair.positive, pair.negative] {
-        let class = layout::net_class(work, net);
-        let style = pair::style(work, pair.positive, allowed_layers[0]);
-        let w = style.width.min(work.rules.track_width(class).value);
         for _ in 0..8 {
             let graph = CopperGraph::of(work);
             let same_inst = graph
@@ -1674,27 +1748,236 @@ fn join_duplicate_pair_pads(
                 .into_iter()
                 .find(|(a, b)| a.net == net && a.instance == b.instance);
             let Some((pa, pb)) = same_inst else { break };
+
+            if !pa.through && !pb.through && pa.layer == pb.layer {
+                let layer = CopperLayer::from(pa.layer);
+                if allowed_layers.contains(&layer)
+                    && let Some(cand) = try_duplicate_pad_bridge(
+                        work,
+                        pair,
+                        net,
+                        w,
+                        layer,
+                        &pa,
+                        &pb,
+                        before_drc,
+                        before_pair_imp,
+                    )
+                {
+                    *work = cand;
+                    continue;
+                }
+            }
+
             let (_, via_budget) = net_constraints(work, net, Some(2)).unwrap_or((Vec::new(), 2));
-            let res = connect_pad_pair(
-                work,
-                net,
-                w,
-                &pa,
-                &pb,
-                allowed_layers,
-                &[],
-                &[],
-                via_budget,
-                None,
-                mode,
-                &PortalPricing::default(),
-                None,
-            );
-            if !matches!(res, SingleOutcome::Routed { .. }) {
+            let non_pad_layers: Vec<CopperLayer> = allowed_layers
+                .iter()
+                .copied()
+                .filter(|&l| l != CopperLayer::from(pa.layer))
+                .collect();
+            let mut routed = false;
+            for prefer in [&[][..], non_pad_layers.as_slice()] {
+                let mut cand = work.clone();
+                let res = connect_pad_pair(
+                    &mut cand,
+                    net,
+                    w,
+                    &pa,
+                    &pb,
+                    allowed_layers,
+                    prefer,
+                    &[],
+                    via_budget,
+                    None,
+                    mode,
+                    &PortalPricing::default(),
+                    None,
+                );
+                if matches!(res, SingleOutcome::Routed { .. })
+                    && !adds_drc_defect(before_drc, &cand)
+                    && pair_impedance_defects(&cand, pair) <= before_pair_imp
+                {
+                    *work = cand;
+                    routed = true;
+                    break;
+                }
+            }
+            if !routed {
                 break;
             }
         }
     }
+}
+
+/// Tries a short 3-segment U-bridge joining two duplicate SMD pads `pa` and
+/// `pb` on `layer`, checking both sides of the pad row and accepting the
+/// shortest bridge that introduces zero DRC, pair-gap, or impedance defects.
+#[allow(clippy::too_many_arguments)]
+fn try_duplicate_pad_bridge(
+    work: &Project,
+    pair: &DiffPair,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    before_drc: (usize, usize, usize),
+    before_pair_imp: usize,
+) -> Option<Project> {
+    let mut best: Option<(f64, Project)> = None;
+    for sign in [-1.0_f64, 1.0_f64] {
+        if let Some((len, cand)) = try_duplicate_pad_bridge_side_len(
+            work,
+            pair,
+            net,
+            width,
+            layer,
+            pa,
+            pb,
+            sign,
+            before_drc,
+            before_pair_imp,
+        ) && best.as_ref().is_none_or(|(bl, _)| len < *bl)
+        {
+            best = Some((len, cand));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_duplicate_pad_bridge_side(
+    work: &Project,
+    pair: &DiffPair,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    sign: f64,
+    before_drc: (usize, usize, usize),
+    before_pair_imp: usize,
+) -> Option<Project> {
+    try_duplicate_pad_bridge_side_len(
+        work,
+        pair,
+        net,
+        width,
+        layer,
+        pa,
+        pb,
+        sign,
+        before_drc,
+        before_pair_imp,
+    )
+    .map(|(_, p)| p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_duplicate_pad_bridge_side_len(
+    work: &Project,
+    pair: &DiffPair,
+    net: Id,
+    width: f64,
+    layer: CopperLayer,
+    pa: &WorldPad,
+    pb: &WorldPad,
+    sign: f64,
+    before_drc: (usize, usize, usize),
+    before_pair_imp: usize,
+) -> Option<(f64, Project)> {
+    let rad = pa.rotation_deg.to_radians();
+    let (s, c) = rad.sin_cos();
+    let axis = if pa.size[0] >= pa.size[1] {
+        [c, s]
+    } else {
+        [-s, c]
+    };
+    let long_side = pa.size[0].max(pa.size[1]).max(pb.size[0].max(pb.size[1]));
+    let rules = BoardRules::of(work);
+    let clr = rules.clearance(
+        crate::rules::CopperObject::Track,
+        Some(net),
+        crate::rules::CopperObject::Pad,
+        None,
+    );
+
+    let mut best: Option<(f64, Project)> = None;
+    for extra in [0.12_f64, 0.35, 0.70] {
+        let d = 0.5 * long_side + clr + 0.5 * width + extra;
+        let mid_a = [
+            pa.position[0] + axis[0] * sign * d,
+            pa.position[1] + axis[1] * sign * d,
+        ];
+        let mid_b = [
+            pb.position[0] + axis[0] * sign * d,
+            pb.position[1] + axis[1] * sign * d,
+        ];
+        // Try both a 2-segment L-bridge (when one pad already has a coupled
+        // track running past `mid_a` or `mid_b`, avoiding any parallel stub)
+        // and the full 3-segment U-bridge.
+        let seg_plans: &[&[(Point, Point)]] = &[
+            &[(pa.position, mid_a), (mid_a, mid_b)],
+            &[(pb.position, mid_b), (mid_b, mid_a)],
+            &[(pa.position, mid_a), (mid_a, mid_b), (mid_b, pb.position)],
+        ];
+        for segs in seg_plans {
+            let mut trial = work.clone();
+            let mut ok = true;
+            let mut total_len = 0.0;
+            for &(from, to) in *segs {
+                let plan = router::plan(
+                    &trial,
+                    &RouteIndex::of(&trial),
+                    &RouteStepRequest {
+                        net,
+                        width,
+                        layer,
+                        head: from,
+                        to,
+                        posture: Posture::Orthogonal,
+                        flipped: false,
+                        via: None,
+                        via_layer: None,
+                        mode: RouteMode::Walkaround,
+                        move_vias: false,
+                        max_detour: Some(1.3),
+                    },
+                );
+                if !plan.reached || apply_routes(&mut trial, plan.edits).is_err() {
+                    ok = false;
+                    break;
+                }
+                total_len += euclid(from, to);
+            }
+            if !ok {
+                continue;
+            }
+            // Confirm `pa` and `pb` are actually joined in `CopperGraph`.
+            let joined = {
+                let g = CopperGraph::of(&trial);
+                !g.airwires().iter().any(|(a, b)| {
+                    a.net == net
+                        && ((a.instance == pa.instance
+                            && a.pad == pa.pad
+                            && b.instance == pb.instance
+                            && b.pad == pb.pad)
+                            || (a.instance == pb.instance
+                                && a.pad == pb.pad
+                                && b.instance == pa.instance
+                                && b.pad == pa.pad))
+                })
+            };
+            if joined
+                && !adds_drc_defect(before_drc, &trial)
+                && pair_impedance_defects(&trial, pair) <= before_pair_imp
+                && best.as_ref().is_none_or(|(bl, _)| total_len < *bl)
+            {
+                best = Some((total_len, trial));
+            }
+        }
+    }
+    best
 }
 
 /// Find Prim-MST edges between component instances that carry both halves of
@@ -1846,6 +2129,7 @@ pub fn connect_pair_endpoints(
     let corridor_portals = resolve_corridor_portals(&space, corridor);
 
     let before_drc = drc_defect_counts(work);
+    let before_pair_imp = pair_impedance_defects(work, pair);
     let mut params = TopoParams {
         net: pair.positive,
         pair_nets: Some(nets),
@@ -1878,6 +2162,7 @@ pub fn connect_pair_endpoints(
             diameter, mode,
         )
         && !adds_drc_defect(before_drc, &cand)
+        && pair_impedance_defects(&cand, pair) <= before_pair_imp
     {
         *work = cand;
         return SingleOutcome::Routed {
@@ -1919,7 +2204,10 @@ pub fn connect_pair_endpoints(
                         work, &space, &rules, &params, &tp, nets, dir_start, dir_end, &style_on,
                         drill, diameter, mode,
                     ) {
-                        Ok((cand, len, shoved, layers)) if !adds_drc_defect(before_drc, &cand) => {
+                        Ok((cand, len, shoved, layers))
+                            if !adds_drc_defect(before_drc, &cand)
+                                && pair_impedance_defects(&cand, pair) <= before_pair_imp =>
+                        {
                             *work = cand;
                             return SingleOutcome::Routed {
                                 length_mm: len,
@@ -1980,9 +2268,13 @@ pub fn connect_pair_endpoints(
         }
     }
 
-    // Fallback: direct `router::pair_plan` on any shared allowed layer.
+    // Fallback: direct `router::pair_plan` on any shared allowed layer,
+    // comparing both elbow orientations (`flipped = false / true`) and picking
+    // the candidate with less uncoupled length so wide pad fan-outs stay
+    // symmetric and avoid unnecessary skew meanders.
     for &layer in start_layers.iter().filter(|l| end_layers.contains(l)) {
         for &try_mode in &[mode, RouteMode::Walkaround] {
+            let mut best: Option<(f64, f64, Project, f64, usize)> = None;
             for &flipped in &[false, true] {
                 let mut cand = work.clone();
                 let index = RouteIndex::of(&cand);
@@ -2004,21 +2296,54 @@ pub fn connect_pair_endpoints(
                     let shoved = plan.shoved.len();
                     if apply_routes(&mut cand, plan.step.edits).is_ok()
                         && !adds_drc_defect(before_drc, &cand)
+                        && pair_impedance_defects(&cand, pair) <= before_pair_imp
                     {
-                        *work = cand;
-                        return SingleOutcome::Routed {
-                            length_mm: len,
-                            straight_mm,
-                            shoved,
-                            layers: vec![layer],
-                        };
+                        let c = layout::length::coupling(&cand, pair);
+                        let uncoupled = c.uncoupled[0] + c.uncoupled[1];
+                        let better = best.as_ref().is_none_or(|(bu, bl, ..)| {
+                            uncoupled + 1e-6 < *bu || ((uncoupled - *bu).abs() <= 1e-6 && len < *bl)
+                        });
+                        if better {
+                            best = Some((uncoupled, len, cand, len, shoved));
+                        }
                     }
                 } else if let Some(b) = plan.blocked {
                     last_reason = b;
                     last_blocker = plan.blocker;
                 }
             }
+            if let Some((_, _, cand, len, shoved)) = best {
+                *work = cand;
+                return SingleOutcome::Routed {
+                    length_mm: len,
+                    straight_mm,
+                    shoved,
+                    layers: vec![layer],
+                };
+            }
         }
+    }
+
+    if let Some(outcome) = try_pair_normal_approach(
+        work,
+        pair,
+        start_pads,
+        end_pads,
+        &start_layers,
+        &end_layers,
+        allowed_layers,
+        prefer_layers,
+        corridor,
+        &style_on,
+        drill,
+        diameter,
+        max_vias,
+        mode,
+        pricing,
+        before_drc,
+        before_pair_imp,
+    ) {
+        return outcome;
     }
 
     if let Some(outcome) = try_pair_fine_pitch_escape(
@@ -2122,17 +2447,53 @@ fn pair_pad_escapes(project: &Project, pads: &[WorldPad; 2], width: f64) -> Vec<
     out
 }
 
-/// Applies equal-length orthogonal fine-pitch escape stubs for both halves of
-/// a differential pair, returning the updated project and stub length.
+/// Applies a coupled fine-pitch breakout step straight out of a tight pad row
+/// using `router::pair_plan` at the stackup-derived `PairStyle`, falling back
+/// to equal-length orthogonal stubs when the pad row cannot converge in-place.
+#[allow(clippy::too_many_arguments)]
 fn apply_pair_escape_stubs(
     base: &Project,
+    pair: &DiffPair,
     nets: [Id; 2],
     layer: CopperLayer,
     from: [Point; 2],
     to: [Point; 2],
     neck_w: f64,
+    style: PairStyle,
     before_drc: (usize, usize, usize),
-) -> Option<(Project, f64)> {
+    before_pair_imp: usize,
+) -> Option<(Project, [Point; 2], f64)> {
+    // First try a coupled breakout step so the pair converges immediately to
+    // its target impedance gap instead of running parallel at the pad pitch.
+    let to_center = midpoint(to[0], to[1]);
+    for &flipped in &[false, true] {
+        let mut trial = base.clone();
+        let index = RouteIndex::of(&trial);
+        let req = PairStepRequest {
+            nets,
+            layer,
+            style,
+            posture: Posture::Diagonal,
+            flipped,
+            head: PairHead::at(from[0], from[1]),
+            last: None,
+            via: None,
+            to: to_center,
+            finish: None,
+        };
+        let plan = router::pair_plan(&trial, &index, &req, RouteMode::Walkaround, false);
+        if plan.reached {
+            let len = edits_length(&plan.step.edits, nets[0]);
+            let ends = plan.step.head.ends;
+            if apply_routes(&mut trial, plan.step.edits).is_ok()
+                && !adds_drc_defect(before_drc, &trial)
+                && pair_impedance_defects(&trial, pair) <= before_pair_imp
+            {
+                return Some((trial, ends, len));
+            }
+        }
+    }
+
     let mut trial = base.clone();
     let mut len = 0.0;
     for i in 0..2 {
@@ -2164,7 +2525,314 @@ fn apply_pair_escape_stubs(
             return None;
         }
     }
-    Some((trial, len))
+    if pair_impedance_defects(&trial, pair) > before_pair_imp {
+        return None;
+    }
+    Some((trial, to, len))
+}
+
+/// Routes a coupled differential pair to a normal-approach staging point in
+/// front of `end_pads` (e.g. clearing an intervening GND pad on an ESD diode
+/// before fanning symmetrically into the wider pair pads), then finishes with
+/// a single coupled fan-in step.
+#[allow(clippy::too_many_arguments)]
+fn try_pair_normal_approach(
+    work: &mut Project,
+    pair: &DiffPair,
+    start_pads: &[WorldPad; 2],
+    end_pads: &[WorldPad; 2],
+    start_layers: &[CopperLayer],
+    end_layers: &[CopperLayer],
+    allowed_layers: &[CopperLayer],
+    prefer_layers: &[CopperLayer],
+    corridor: &[String],
+    style_on: &dyn Fn(&Project, CopperLayer) -> PairStyle,
+    drill: f64,
+    diameter: f64,
+    max_vias: u32,
+    mode: RouteMode,
+    pricing: &PortalPricing,
+    before_drc: (usize, usize, usize),
+    before_pair_imp: usize,
+) -> Option<SingleOutcome> {
+    let nets = [pair.positive, pair.negative];
+    let start_pts = [start_pads[0].position, start_pads[1].position];
+    let end_pts = [end_pads[0].position, end_pads[1].position];
+    let start_center = midpoint(start_pts[0], start_pts[1]);
+    let end_center = midpoint(end_pts[0], end_pts[1]);
+    let straight_mm = euclid(start_center, end_center);
+
+    let span = euclid(end_pts[0], end_pts[1]);
+    if span < 1e-6 {
+        return None;
+    }
+    let dx = (end_pts[0][0] - end_pts[1][0]) / span;
+    let dy = (end_pts[0][1] - end_pts[1][1]) / span;
+    let normal = [-dy, dx];
+    let toward = (start_center[0] - end_center[0]) * normal[0]
+        + (start_center[1] - end_center[1]) * normal[1];
+    let sign = if toward >= 0.0 { 1.0 } else { -1.0 };
+
+    let end_style = style_on(work, end_layers[0]);
+    let half_pitch = 0.5 * (end_style.width + end_style.gap);
+    let fan_dist = (0.5 * span - half_pitch).max(0.0);
+    let envelope = 2.0 * end_style.width + end_style.gap;
+    let vpitch = pair::via_pitch(work, nets, drill, diameter, end_style);
+    let space = RouteSpace::of(work);
+    let aux = SpaceGraphAux::of(&space);
+    let rules = BoardRules::of(work);
+    let corridor_portals = resolve_corridor_portals(&space, corridor);
+
+    for extra in [
+        0.15_f64,
+        half_pitch + 0.04,
+        half_pitch + 0.16,
+        half_pitch + 0.45,
+    ] {
+        let d = fan_dist + extra;
+        let approach = [
+            end_center[0] + normal[0] * sign * d,
+            end_center[1] + normal[1] * sign * d,
+        ];
+        // First try direct `router::pair_plan` (single continuous walkaround)
+        // to `approach`, then one clean normal fan-in step into `end_pts`.
+        let modes: &[RouteMode] = if mode == RouteMode::Shove {
+            &[RouteMode::Shove, RouteMode::Walkaround]
+        } else {
+            &[mode]
+        };
+        for &layer in start_layers.iter().filter(|l| end_layers.contains(l)) {
+            for &m in modes {
+                for &flip1 in &[false, true] {
+                    let mut cand = work.clone();
+                    let index = RouteIndex::of(&cand);
+                    let req1 = PairStepRequest {
+                        nets,
+                        layer,
+                        style: style_on(&cand, layer),
+                        posture: Posture::Diagonal,
+                        flipped: flip1,
+                        head: PairHead::at(start_pts[0], start_pts[1]),
+                        last: None,
+                        via: None,
+                        to: approach,
+                        finish: None,
+                    };
+                    let plan1 = router::pair_plan(&cand, &index, &req1, m, true);
+                    if !plan1.reached {
+                        continue;
+                    }
+                    let len1 = edits_length(&plan1.step.edits, nets[0]);
+                    let shoved1 = plan1.shoved.len();
+                    let head = plan1.step.head;
+                    if apply_routes(&mut cand, plan1.step.edits).is_err() {
+                        continue;
+                    }
+                    let last_tracks = find_last_pair_tracks(&cand, nets, head);
+                    for &flip2 in &[false, true] {
+                        let index2 = RouteIndex::of(&cand);
+                        let req2 = PairStepRequest {
+                            nets,
+                            layer,
+                            style: style_on(&cand, layer),
+                            posture: Posture::Diagonal,
+                            flipped: flip2,
+                            head,
+                            last: last_tracks.clone(),
+                            via: None,
+                            to: end_center,
+                            finish: Some(end_pts),
+                        };
+                        let plan2 = router::pair_plan(&cand, &index2, &req2, m, true);
+                        if plan2.reached {
+                            let len2 = edits_length(&plan2.step.edits, nets[0]);
+                            let shoved2 = plan2.shoved.len();
+                            let mut final_cand = cand.clone();
+                            if apply_routes(&mut final_cand, plan2.step.edits).is_ok()
+                                && !adds_drc_defect(before_drc, &final_cand)
+                                && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
+                            {
+                                *work = final_cand;
+                                return Some(SingleOutcome::Routed {
+                                    length_mm: len1 + len2,
+                                    straight_mm,
+                                    shoved: shoved1 + shoved2,
+                                    layers: vec![layer],
+                                });
+                            }
+                        }
+                    }
+                    // When the coupled trunk reached `approach` cleanly but
+                    // the rigid 90° pair mitre cannot fit before the wide pads,
+                    // finish the short diverging fan-in legs directly into
+                    // `end_pts` at `style.fan_width`.
+                    let fan_w = style_on(&cand, layer).fan_width;
+                    for &order in &[[0usize, 1], [1, 0]] {
+                        let mut final_cand = cand.clone();
+                        let mut ok = true;
+                        let mut fan_len = 0.0;
+                        for &half in &order {
+                            let mut half_ok = false;
+                            for &f in &[false, true] {
+                                let p = router::plan(
+                                    &final_cand,
+                                    &RouteIndex::of(&final_cand),
+                                    &RouteStepRequest {
+                                        net: nets[half],
+                                        width: fan_w,
+                                        layer,
+                                        head: head.ends[half],
+                                        to: end_pts[half],
+                                        posture: Posture::Diagonal,
+                                        flipped: f,
+                                        via: None,
+                                        via_layer: None,
+                                        mode: RouteMode::Walkaround,
+                                        move_vias: false,
+                                        max_detour: Some(1.5),
+                                    },
+                                );
+                                if p.reached {
+                                    let l = edits_length(&p.edits, nets[half]);
+                                    if apply_routes(&mut final_cand, p.edits).is_ok() {
+                                        if half == 0 {
+                                            fan_len = l;
+                                        }
+                                        half_ok = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !half_ok {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok
+                            && !adds_drc_defect(before_drc, &final_cand)
+                            && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
+                        {
+                            *work = final_cand;
+                            return Some(SingleOutcome::Routed {
+                                length_mm: len1 + fan_len,
+                                straight_mm,
+                                shoved: shoved1,
+                                layers: vec![layer],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut params = TopoParams {
+            net: pair.positive,
+            pair_nets: Some(nets),
+            width: envelope,
+            via_diameter: vpitch + diameter,
+            allowed_layers: allowed_layers.to_vec(),
+            prefer_layers: prefer_layers.to_vec(),
+            plane_layers: plane_layers_for(work, &nets),
+            max_vias,
+            via_cost: DEFAULT_VIA_COST_MM * 2.5,
+            plane_layer_factor: DEFAULT_PLANE_FACTOR,
+            non_preferred_factor: DEFAULT_NON_PREFERRED_FACTOR,
+            corridor_portals: corridor_portals.clone(),
+            corridor_discount: DEFAULT_CORRIDOR_DISCOUNT,
+            banned_portals: BTreeSet::new(),
+            banned_vias: BTreeSet::new(),
+            max_expansions: DEFAULT_MAX_EXPANSIONS,
+        };
+        for attempt in 0..3usize {
+            if attempt >= 1 && max_vias > 0 {
+                params.via_cost = 5.0;
+            }
+            let TopoOutcome::Found(tp) = topo::find_path(
+                &space,
+                &aux,
+                &rules,
+                start_center,
+                start_layers,
+                None,
+                approach,
+                end_layers,
+                None,
+                &params,
+                pricing,
+            ) else {
+                break;
+            };
+            let Ok((mut cand, head, cur_layer, last_tracks, len1, shoved1, mut layers)) =
+                realize_pair_topo_path_to(
+                    work, &space, &rules, &params, &tp, nets, start_pts, None, style_on, drill,
+                    diameter, mode,
+                )
+            else {
+                if let Some(mid_portal) = tp
+                    .legs
+                    .first()
+                    .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
+                {
+                    params.banned_portals.insert(mid_portal);
+                    continue;
+                }
+                break;
+            };
+            let modes: &[RouteMode] = if mode == RouteMode::Shove {
+                &[RouteMode::Shove, RouteMode::Walkaround]
+            } else {
+                &[mode]
+            };
+            for &m in modes {
+                for &flipped in &[false, true] {
+                    let index = RouteIndex::of(&cand);
+                    let req = PairStepRequest {
+                        nets,
+                        layer: cur_layer,
+                        style: style_on(&cand, cur_layer),
+                        posture: Posture::Diagonal,
+                        flipped,
+                        head,
+                        last: last_tracks.clone(),
+                        via: None,
+                        to: end_center,
+                        finish: Some(end_pts),
+                    };
+                    let plan = router::pair_plan(&cand, &index, &req, m, true);
+                    if plan.reached {
+                        let len2 = edits_length(&plan.step.edits, nets[0]);
+                        let shoved2 = plan.shoved.len();
+                        let mut final_cand = cand.clone();
+                        if apply_routes(&mut final_cand, plan.step.edits).is_ok()
+                            && !adds_drc_defect(before_drc, &final_cand)
+                            && pair_impedance_defects(&final_cand, pair) <= before_pair_imp
+                        {
+                            if !layers.contains(&cur_layer) {
+                                layers.push(cur_layer);
+                            }
+                            *work = final_cand;
+                            return Some(SingleOutcome::Routed {
+                                length_mm: len1 + len2,
+                                straight_mm,
+                                shoved: shoved1 + shoved2,
+                                layers,
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = &mut cand;
+            if let Some(mid_portal) = tp
+                .legs
+                .first()
+                .and_then(|l| l.portals.get(l.portals.len() / 2).map(|&p| (l.layer, p)))
+            {
+                params.banned_portals.insert(mid_portal);
+            } else {
+                break;
+            }
+        }
+    }
+    None
 }
 
 /// Escapes one or both tight-pitch differential-pair endpoints straight out of
@@ -2208,6 +2876,7 @@ fn try_pair_fine_pitch_escape(
         return None;
     }
 
+    let before_pair_imp = pair_impedance_defects(work, pair);
     let route_between =
         |trial: &Project,
          stub_len: f64,
@@ -2254,7 +2923,10 @@ fn try_pair_fine_pitch_escape(
                         trial, &space, &rules, &params, &tp, nets, a_pts, b_pts, style_on, drill,
                         diameter, mode,
                     ) {
-                        Ok((cand, len, shoved, layers)) if !adds_drc_defect(before_drc, &cand) => {
+                        Ok((cand, len, shoved, layers))
+                            if !adds_drc_defect(before_drc, &cand)
+                                && pair_impedance_defects(&cand, pair) <= before_pair_imp =>
+                        {
                             return Some((cand, stub_len + len, shoved, layers));
                         }
                         _ => {
@@ -2295,6 +2967,7 @@ fn try_pair_fine_pitch_escape(
                             let shoved = plan.shoved.len();
                             if apply_routes(&mut cand, plan.step.edits).is_ok()
                                 && !adds_drc_defect(before_drc, &cand)
+                                && pair_impedance_defects(&cand, pair) <= before_pair_imp
                             {
                                 return Some((cand, stub_len + len, shoved, vec![layer]));
                             }
@@ -2317,19 +2990,23 @@ fn try_pair_fine_pitch_escape(
         .collect();
 
     if !esc_start.is_empty() && allowed_layers.contains(&start_layer) {
+        let start_style = style_on(work, start_layer);
         for &(esc_pts, neck_w) in &esc_start {
-            if let Some((trial, stub_len)) = apply_pair_escape_stubs(
+            if let Some((trial, tip_pts, stub_len)) = apply_pair_escape_stubs(
                 work,
+                pair,
                 nets,
                 start_layer,
                 start_pts,
                 esc_pts,
                 neck_w,
+                start_style,
                 before_drc,
+                before_pair_imp,
             ) && let Some((cand, len, shoved, mut layers)) = route_between(
                 &trial,
                 stub_len,
-                esc_pts,
+                tip_pts,
                 &[start_layer],
                 end_pts,
                 &end_layers,
@@ -2349,18 +3026,27 @@ fn try_pair_fine_pitch_escape(
     }
 
     if !esc_end.is_empty() && allowed_layers.contains(&end_layer) {
+        let end_style = style_on(work, end_layer);
         for &(esc_pts, neck_w) in &esc_end {
-            if let Some((trial, stub_len)) =
-                apply_pair_escape_stubs(work, nets, end_layer, end_pts, esc_pts, neck_w, before_drc)
-                && let Some((cand, len, shoved, mut layers)) = route_between(
-                    &trial,
-                    stub_len,
-                    start_pts,
-                    &start_layers,
-                    esc_pts,
-                    &[end_layer],
-                )
-            {
+            if let Some((trial, tip_pts, stub_len)) = apply_pair_escape_stubs(
+                work,
+                pair,
+                nets,
+                end_layer,
+                end_pts,
+                esc_pts,
+                neck_w,
+                end_style,
+                before_drc,
+                before_pair_imp,
+            ) && let Some((cand, len, shoved, mut layers)) = route_between(
+                &trial,
+                stub_len,
+                start_pts,
+                &start_layers,
+                tip_pts,
+                &[end_layer],
+            ) {
                 if !layers.contains(&end_layer) {
                     layers.push(end_layer);
                 }
@@ -2380,24 +3066,44 @@ fn try_pair_fine_pitch_escape(
         && allowed_layers.contains(&start_layer)
         && allowed_layers.contains(&end_layer)
     {
+        let start_style = style_on(work, start_layer);
+        let end_style = style_on(work, end_layer);
         for &(s_pts, s_w) in esc_start.iter().take(4) {
-            let Some((trial_s, len_s)) =
-                apply_pair_escape_stubs(work, nets, start_layer, start_pts, s_pts, s_w, before_drc)
-            else {
+            let Some((trial_s, tip_s, len_s)) = apply_pair_escape_stubs(
+                work,
+                pair,
+                nets,
+                start_layer,
+                start_pts,
+                s_pts,
+                s_w,
+                start_style,
+                before_drc,
+                before_pair_imp,
+            ) else {
                 continue;
             };
             for &(e_pts, e_w) in esc_end.iter().take(4) {
-                let Some((trial_se, len_e)) = apply_pair_escape_stubs(
-                    &trial_s, nets, end_layer, end_pts, e_pts, e_w, before_drc,
+                let Some((trial_se, tip_e, len_e)) = apply_pair_escape_stubs(
+                    &trial_s,
+                    pair,
+                    nets,
+                    end_layer,
+                    end_pts,
+                    e_pts,
+                    e_w,
+                    end_style,
+                    before_drc,
+                    before_pair_imp,
                 ) else {
                     continue;
                 };
                 if let Some((cand, len, shoved, mut layers)) = route_between(
                     &trial_se,
                     len_s + len_e,
-                    s_pts,
+                    tip_s,
                     &[start_layer],
-                    e_pts,
+                    tip_e,
                     &[end_layer],
                 ) {
                     if !layers.contains(&start_layer) {
@@ -2430,6 +3136,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: (usize, usiz
     let class = layout::net_class(work, pair.positive);
     let max_skew = work.rules.signal(class).pair_max_skew.unwrap_or(0.5);
     let target_tol = max_skew.clamp(0.02, 0.15);
+    let before_pair_imp = pair_impedance_defects(work, pair);
 
     let measure_pair = |project: &Project| -> Option<PairLengthMeasurement> {
         let graph = CopperGraph::of(project);
@@ -2495,6 +3202,7 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: (usize, usiz
                     let mut trial = work.clone();
                     if apply_routes(&mut trial, plan.edits).is_err()
                         || adds_drc_defect(before_drc, &trial)
+                        || pair_impedance_defects(&trial, pair) > before_pair_imp
                     {
                         continue;
                     }
@@ -2514,6 +3222,16 @@ fn match_pair_skew(work: &mut Project, pair: &DiffPair, before_drc: (usize, usiz
     }
 }
 
+type RealizePairOpenOk = (
+    Project,
+    PairHead,
+    CopperLayer,
+    Option<[Track; 2]>,
+    f64,
+    usize,
+    Vec<CopperLayer>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn realize_pair_topo_path(
     base: &Project,
@@ -2529,6 +3247,38 @@ fn realize_pair_topo_path(
     diameter: f64,
     mode: RouteMode,
 ) -> std::result::Result<RealizeOk, RealizePairErr> {
+    let (cand, _, _, _, total_len, total_shoved, layers) = realize_pair_topo_path_to(
+        base,
+        space,
+        rules,
+        params,
+        path,
+        nets,
+        start_pts,
+        Some(end_pts),
+        style_on,
+        drill,
+        diameter,
+        mode,
+    )?;
+    Ok((cand, total_len, total_shoved, layers))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn realize_pair_topo_path_to(
+    base: &Project,
+    space: &RouteSpace,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    path: &TopoPath,
+    nets: [Id; 2],
+    start_pts: [Point; 2],
+    end_pts: Option<[Point; 2]>,
+    style_on: &dyn Fn(&Project, CopperLayer) -> PairStyle,
+    drill: f64,
+    diameter: f64,
+    mode: RouteMode,
+) -> std::result::Result<RealizePairOpenOk, RealizePairErr> {
     let before_drc = drc_defect_counts(base);
     let mut cand = base.clone();
     let Some(first_leg) = path.legs.first() else {
@@ -2581,7 +3331,7 @@ fn realize_pair_topo_path(
     }
 
     for (target_layer, wp, pair_via, is_final) in targets {
-        let finish = is_final.then_some(end_pts);
+        let finish = if is_final { end_pts } else { None };
         let mut stepped = false;
         let mut step_err = String::new();
         let mut step_blocker = None;
@@ -2659,6 +3409,9 @@ fn realize_pair_topo_path(
 
     Ok((
         cand,
+        head,
+        cur_layer,
+        last_tracks,
         total_len,
         total_shoved,
         layers_used.into_iter().collect(),
@@ -2723,6 +3476,25 @@ fn drc_defect_counts(project: &Project) -> (usize, usize, usize) {
 fn adds_drc_defect(before: (usize, usize, usize), after: &Project) -> bool {
     let now = drc_defect_counts(after);
     now.0 > before.0 || now.1 > before.1 || now.2 > before.2
+}
+
+/// Counts `impedance.mismatch` and `pair.gap` findings on `pair` so coupled
+/// pair routing, duplicate-pad jumpers, and skew meanders never introduce
+/// off-target impedance or pair-gap violations.
+fn pair_impedance_defects(project: &Project, pair: &DiffPair) -> usize {
+    let graph = CopperGraph::of(project);
+    let settings = crate::rules::signal::CheckSettings {
+        impedance_tolerance: Some(10.0),
+    };
+    layout::length::pair_checks(project, &graph, pair, &settings)
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.code,
+                FindingCode::ImpedanceMismatch | FindingCode::PairGap
+            )
+        })
+        .count()
 }
 
 /// Fast pre-filter matching `via_fill::in_pad`: returns `true` when an open

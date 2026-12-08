@@ -13,7 +13,7 @@ Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a se
 
 **3D is the same design, not an export.** Copper, pads, plated holes, vias and fills have their real thickness. Layout and 3D are two views of one board, with one selection, one undo history and one set of properties. Pick a track in 3D and it is selected in the layout. The whole board also saves as a native, parametric `.solidcraft` model, built by Solidcraft's engine.
 
-**The whole workflow is there.** Multi-sheet schematics with ERC, push-and-shove routing, differential pairs, length tuning, copper fills, design rules, and production files behind a check. Schematic to Gerbers in one app, with the [limits below](#known-limits).
+**The whole workflow is there.** Multi-sheet schematics with ERC, push-and-shove routing, a deterministic PathFinder autorouter, differential pairs, length tuning, copper fills, design rules, project sync, and production files behind a check. Schematic to Gerbers in one app, with the [limits below](#known-limits).
 
 **Scriptable, and AI if you want it.** Every change, from a wire to a published part, is a typed command on one engine. The desktop app, the command line and the MCP server send the same commands, and a refused command leaves the design untouched. Nothing needs an AI model. If you connect one, an assistant can work on a file in the background or, when you allow it, live in the open window, on your undo history. One use is drafting a part from its datasheet: the model cites every value, Sparksmith checks the citations, and you review and publish.
 
@@ -44,10 +44,11 @@ Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a se
 
 - **Components.** Symbol, footprint, pin functions, mapping and 3D in one workspace. Publishing creates immutable revisions. A project keeps an exact snapshot of its library, so it reopens offline, and a library change reaches a board only through a reviewed update.
 - **Schematic.** Several sheets with a hierarchy, net labels, power ports, title blocks, annotation, ERC and vector PDF output. The Place palette searches with units: `res>=10k 0603`.
-- **PCB.** 2 to 64 copper layers with a typed stackup. Interactive routing that shoves or walks round other nets. Differential pairs at a gap derived from the stackup's impedance, and length meanders. Fab profiles, net classes, copper fills with thermals, and parametric board outlines.
+- **PCB.** 2 to 64 copper layers with a typed stackup. Interactive routing that shoves or walks round other nets, plus a deterministic PathFinder autorouter (`layout.autoroute`, `layout.route_connect`, `layout.route_report`, `layout.unroute`) covering 2- and 4-layer boards, fine-pitch pad escape, coupled differential pairs and skew matching. Differential pairs at a gap derived from the stackup's impedance, and length meanders. Fab profiles, net classes, copper fills with thermals, parametric board outlines, and the persisted floorplan model (`plan` module, Slice P2; floorplan UI in `P3`–`P5` is next).
 - **3D.** One key from the layout. Peel the stackup layer by layer. Generated part models with markings, and imported STEP, GLB and `.solidcraft` models.
 - **Production.** Gerber X2, Excellon, a job file, pick-and-place, BOMs, and fabrication and assembly drawings. Tests read every Gerber layer back and compare it with the design.
 - **Automation.** MCP (`2026-07-28`: six verbs over the whole catalog) and JSON lines over the same commands as the UI, including live MCP into the open window.
+- **Project Sync.** Revision-safe project sync (P6) with the desktop `project.sync` window, CLI sync subcommands, 3D/PNG previews and divergence detection.
 - **KiCad import.** Attach a KiCad project in the assistant and it comes in as a new project: its schematic and its board. Each part is taken from your library, made by a generator, or made from its datasheet by the part plugin; a part none of them can make stays open for a datasheet. What the engine refuses is reported, and one undo takes the whole import back.
 
 The reference design is a 4-layer [ESP32-S31-WROOM-3 dev board](examples/esp32-s31-devboard/README.md): USB-C, a 90 Ω USB pair, an LDO, 20 parts on the BOM. An AI agent designed it from parts to Gerbers through the command engine. ERC is clear, and the production check reports no errors and ten warnings. No person has reviewed it, and it has not been built.
@@ -82,7 +83,7 @@ Driven by hand means a test agent using the window as a designer would, not a ma
 ### Known limits
 
 - No board has been built or reviewed by a person from its output, the ESP32-S31 reference board included. Its production check reports ten warnings.
-- Only through vias. No blind, buried or laser vias, and no autorouter.
+- Only through vias. No blind, buried or laser vias.
 - A differential pair does not change layer around a pad in its way: it refuses, and you go another way.
 - Exporting a board with thousands of vias as an exact `.solidcraft` model is slow: about 3 minutes for 1,000 vias on a shared machine, and one run with 10,000 took 36 minutes. The live 3D view does not need that model: a 10,000-via board took about 4 seconds to open in 3D, measured once on one Mac.
 - A via left on one pour only, after a pour is edited, is not reported.
