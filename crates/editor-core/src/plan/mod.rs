@@ -9,10 +9,13 @@ pub mod follow;
 pub mod geometry;
 pub mod place;
 pub mod profiles;
+pub mod propose;
 pub mod validate;
 
 #[cfg(test)]
 mod place_tests;
+#[cfg(test)]
+mod propose_tests;
 #[cfg(test)]
 mod tests;
 
