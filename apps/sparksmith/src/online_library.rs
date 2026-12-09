@@ -18,10 +18,12 @@ use crate::document_version::DocumentVersion;
 use crate::library_sources::{BundlePurpose, FolderPick, ReadBundle};
 use sparksmith_assist::registry::account::{self, DeviceCode, Known};
 use sparksmith_assist::registry::{
-    AccountEvent, DEBOUNCE, RegistryClient, RegistryEvent, RegistryWorker,
+    AccountEvent, DEBOUNCE, RegistryClient, RegistryEvent, RegistryWorker, SearchNlReply,
+    SearchNlRequest,
 };
 use sparksmith_assist::settings::Network;
 use sparksmith_automation::session::online::{MyParts, OnlineNlReport, OnlineReport, OnlineSource};
+use sparksmith_core::catalog::Hit;
 use sparksmith_core::library::bundle::SourceRevision;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -261,6 +263,41 @@ impl OnlineLibrary {
         }
     }
 
+    /// The signed-in handle (`@publisher` when known, else the account label),
+    /// or `None` when signed out or not yet read.
+    pub fn signed_in_handle(&self) -> Option<String> {
+        match self.worker.client().known() {
+            Some(Known::SignedIn(account)) => {
+                let handle = account.and_then(|a| {
+                    if let Some(p) = a.publisher {
+                        Some(format!("@{}", p.slug))
+                    } else {
+                        let label = a.label().trim();
+                        (!label.is_empty()).then(|| label.to_owned())
+                    }
+                });
+                Some(handle.unwrap_or_else(|| "Account".into()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the online library is reachable (neither offline nor failed).
+    pub fn is_connected(&self) -> bool {
+        !matches!(
+            self.status,
+            OnlineStatus::Ready {
+                offline: Some(_),
+                ..
+            } | OnlineStatus::Failed(_)
+        )
+    }
+
+    /// Re-read the kept sign-in and refresh account details in the background.
+    pub fn refresh_account(&self) {
+        self.worker.read_account();
+    }
+
     /// What the last sign-in or sign-out said, and whether it is a problem.
     pub fn account_note(&self) -> Option<&(String, bool)> {
         self.account_note.as_ref()
@@ -413,11 +450,24 @@ impl OnlineLibrary {
         self.worker.search(generation, text, ONLINE_ROWS);
     }
 
-    /// Tier-2 natural-language search seam (`OnlineSource::search_nl`).
-    /// Returns `Ok(None)` until the connected registry advertises NL search.
-    #[allow(dead_code)]
+    /// Tier-2 natural-language search (`OnlineSource::search_nl`, `parts-contract 1.7`).
+    /// Returns `Ok(None)` when signed out, offline, or when the server declines
+    /// NL search (401/402/403/404) so callers degrade cleanly to lexical/offline search.
     pub fn search_nl(&self, text: &str, limit: usize) -> Result<Option<OnlineNlReport>, String> {
-        self.worker.client().search_nl(text, limit)
+        OnlineSource::search_nl(self.worker.client().as_ref(), text, limit)
+    }
+
+    /// Connected hybrid natural-language search returning the raw
+    /// [`SearchNlReply`] (`intent`, `reasons`, `snippet`, `cost_neur`, `cached`).
+    #[allow(dead_code)]
+    pub fn search_nl_reply(&self, text: &str, limit: usize) -> Result<SearchNlReply<Hit>, String> {
+        let request = SearchNlRequest {
+            text: text.to_owned(),
+            limit: Some(limit.max(1) as u64),
+            category: None,
+            include_snippets: true,
+        };
+        self.worker.client().search_nl(&request)
     }
 
     /// Drop every search asked up to `generation`.
@@ -485,5 +535,22 @@ impl OnlineLibrary {
             }
         }
         (searches, bundles)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn online_library_search_nl_falls_back_cleanly_when_offline_or_signed_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let online = OnlineLibrary::start("http://127.0.0.1:9", None, None, Network::NO_LIMITS)?;
+        assert_eq!(
+            online.search_nl("low noise 3.3V regulator", 10)?,
+            None,
+            "search_nl must fall back cleanly to Ok(None) when unsigned-in/offline"
+        );
+        Ok(())
     }
 }

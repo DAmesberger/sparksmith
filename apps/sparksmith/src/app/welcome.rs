@@ -53,23 +53,38 @@ pub(crate) fn example_board_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Optional account state shown on the welcome card.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AccountState {
+    /// Handle (e.g. `"@alice"`) or label when connected and signed in; `None`
+    /// when signed out or offline.
+    pub signed_in_handle: Option<String>,
+}
+
 /// What the user chose on the welcome card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Choice {
     OpenExample,
     FirstBoardGuide,
     OpenProject,
+    SignInAccount,
+    BrowseHub,
     ConnectAi,
     Dismiss,
 }
 
 /// Render the centered welcome card over `canvas`.
-pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Option<Choice> {
+pub(super) fn show(
+    ctx: &egui::Context,
+    canvas: Rect,
+    has_example: bool,
+    account: &AccountState,
+) -> Option<Choice> {
     if canvas.width() < 260.0 || canvas.height() < 220.0 {
         return None;
     }
-    let width = (canvas.width() - 32.0).clamp(260.0, 460.0);
-    let height = (canvas.height() - 32.0).clamp(220.0, 390.0);
+    let width = (canvas.width() - 32.0).clamp(260.0, 480.0);
+    let height = (canvas.height() - 32.0).clamp(220.0, 430.0);
     let rect = Rect::from_center_size(canvas.center(), vec2(width, height));
     let t = Tokens::get();
     let mut choice = None;
@@ -106,6 +121,16 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
                         )
                         .wrap(),
                     );
+                    if let Some(handle) = &account.signed_in_handle {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("{handle} · Connected"))
+                                    .size(t.font_small)
+                                    .color(t.accent),
+                            )
+                            .wrap(),
+                        );
+                    }
                 });
             });
             ui.add_space(t.space_8);
@@ -142,6 +167,15 @@ pub(super) fn show(ctx: &egui::Context, canvas: Rect, has_example: bool) -> Opti
                 }
                 if ui_kit::button(ui, "Open project…", Button::Normal).clicked() {
                     choice = Some(Choice::OpenProject);
+                }
+                if account.signed_in_handle.is_some() {
+                    if ui_kit::button(ui, "Open / Remix from Hub…", Button::Normal).clicked() {
+                        choice = Some(Choice::BrowseHub);
+                    }
+                } else if ui_kit::button(ui, "Sign in to Sparksmith (optional)", Button::Normal)
+                    .clicked()
+                {
+                    choice = Some(Choice::SignInAccount);
                 }
                 if ui_kit::button(ui, "Connect AI (optional)", Button::Normal).clicked() {
                     choice = Some(Choice::ConnectAi);
@@ -285,6 +319,77 @@ mod tests {
             ax.find_prefix(Role::Label, "Layout / Floorplan / 3D")
                 .is_ok(),
             "welcome card should show the updated Layout / Floorplan / 3D hint"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_card_signed_out_shows_optional_sign_in_and_offline_banner() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app.project_sync.set_test_signed_in_handle(None);
+        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.settle();
+
+        assert!(
+            ax.find(Role::Label, "Offline · no account required")
+                .is_ok(),
+            "offline banner must stay prominently visible when signed out"
+        );
+        assert!(
+            ax.find(Role::Button, "Sign in to Sparksmith (optional)")
+                .is_ok(),
+            "signed-out welcome card should offer optional sign-in"
+        );
+        assert!(
+            ax.find(Role::Button, "Open / Remix from Hub…").is_err(),
+            "Browse Hub button should only replace Sign in when signed in"
+        );
+
+        ax.click(Role::Button, "Sign in to Sparksmith (optional)")?;
+        assert!(ax.app.welcome.is_none());
+        assert!(
+            ax.app.project_sync.is_open(),
+            "clicking optional sign-in should open the direct sign-in flow"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn welcome_card_signed_in_shows_handle_badge_and_browse_hub() -> Fallible {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut ax = Ax::with_engine(file_ui::new_project()?.0, Workspace::Pcb)?;
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        ax.app.welcome = Some(ax.app.engine.revision());
+        ax.settle();
+
+        assert!(
+            ax.find(Role::Label, "Offline · no account required")
+                .is_ok(),
+            "offline banner must remain visible even when signed in"
+        );
+        assert!(
+            ax.find(Role::Label, "@alice · Connected").is_ok(),
+            "signed-in welcome card should show @handle · Connected badge"
+        );
+        assert!(
+            ax.find(Role::Button, "Open / Remix from Hub…").is_ok(),
+            "signed-in welcome card should offer Open / Remix from Hub…"
+        );
+        assert!(
+            ax.find(Role::Button, "Sign in to Sparksmith (optional)")
+                .is_err(),
+            "signed-in welcome card should not show Sign in button"
+        );
+
+        ax.click(Role::Button, "Open / Remix from Hub…")?;
+        assert!(ax.app.welcome.is_none());
+        assert!(ax.app.project_sync.is_open());
+        assert!(
+            ax.app.project_sync.is_browsing_hub(),
+            "clicking Open / Remix from Hub… should open Browse Hub tab"
         );
         Ok(())
     }

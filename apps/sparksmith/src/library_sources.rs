@@ -843,6 +843,38 @@ impl LibrarySources {
         }
     }
 
+    /// Tier-2 natural-language search via `OnlineSource::search_nl`; returns
+    /// `Ok(None)` cleanly when offline, disabled, or unsigned-in.
+    #[allow(dead_code)]
+    pub fn online_search_nl(
+        &self,
+        text: &str,
+        limit: usize,
+    ) -> Result<Option<sparksmith_automation::session::online::OnlineNlReport>, String> {
+        let Some(online) = &self.online else {
+            return Ok(None);
+        };
+        online.search_nl(text, limit)
+    }
+
+    /// Ensure the configured online registry (default `hub.sparksmith.io`) is
+    /// enabled and running, e.g. when the user explicitly clicks Sign in.
+    pub fn ensure_online_enabled(&mut self) -> Result<(), String> {
+        let reg = self.registry_setting();
+        if !reg.enabled {
+            self.set_registry(&reg.url, true)?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the signed-in account state in the background if the online
+    /// registry is active.
+    pub fn refresh_online_account(&self) {
+        if let Some(online) = &self.online {
+            online.refresh_account();
+        }
+    }
+
     /// Drop the palette's searches up to `generation` (it closed).
     pub fn online_cancel(&self, generation: u64) {
         if let Some(online) = &self.online {

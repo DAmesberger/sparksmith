@@ -24,8 +24,8 @@ use crate::settings::{Network, Wait};
 use account::{Auth, DeviceCode};
 use sparksmith_automation::cancel::Cancel;
 use sparksmith_automation::session::online::{
-    OnlineAccount, OnlineHit, OnlinePart, OnlineReport, OnlineSource, Publication, Publishing,
-    SignOut,
+    OnlineAccount, OnlineHit, OnlineNlReport, OnlinePart, OnlineReport, OnlineSource, Publication,
+    Publishing, SignOut,
 };
 use sparksmith_core::catalog::{CatalogContext, Hit, Index, SearchOptions, Source, SourceCatalog};
 use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
@@ -34,7 +34,8 @@ use sparksmith_core::library::bundle::{Bundle, SourceRevision};
 use sparksmith_core::model::{NewBoard, Project};
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
 use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
-use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRequest, decode_search_nl};
+use sparksmith_parts_contract::ai::decode_search_nl;
+pub use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
 use sparksmith_parts_contract::documents::{self as wire, Index as RegistryIndex};
 use sparksmith_parts_contract::limits::MAX_CATALOG_BYTES;
 use sparksmith_parts_contract::project::{PublicProjectsQuery, PublicProjectsReply};
@@ -56,7 +57,7 @@ const REGISTRY: &str = "the online library";
 pub const DEBOUNCE: Duration = Duration::from_millis(120);
 
 /// The index and shards a client works from: fetched, or the mirror's.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Synced {
     pub index: RegistryIndex,
     pub shards: Vec<Arc<Shard>>,
@@ -64,12 +65,51 @@ pub struct Synced {
     pub fetched: u64,
     /// Read from the mirror because the registry did not answer.
     pub offline: bool,
+    /// Lazily-built offline catalog index over `shards`, cached so offline
+    /// shard searches reuse the same [`Index`] instead of rebuilding it on
+    /// every keystroke.
+    cached_index: Arc<Mutex<Option<Arc<Index>>>>,
+}
+
+impl std::fmt::Debug for Synced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index_cached = self
+            .cached_index
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.is_some());
+        f.debug_struct("Synced")
+            .field("index", &self.index)
+            .field("shards", &self.shards)
+            .field("fetched", &self.fetched)
+            .field("offline", &self.offline)
+            .field("index_cached", &index_cached)
+            .finish()
+    }
 }
 
 impl Synced {
     /// The shard holding `library`.
     fn shard(&self, library: LibraryId) -> Option<&Arc<Shard>> {
         self.shards.iter().find(|s| s.catalog.library == library)
+    }
+
+    /// Return the cached offline catalog [`Index`] over this snapshot's shards,
+    /// building it once on first use.
+    pub fn catalog_index(&self) -> Result<Arc<Index>, String> {
+        if let Ok(guard) = self.cached_index.lock()
+            && let Some(existing) = guard.as_ref()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let built = Arc::new(build_shard_index(&self.shards)?);
+        if let Ok(mut guard) = self.cached_index.lock() {
+            if let Some(existing) = guard.as_ref() {
+                return Ok(Arc::clone(existing));
+            }
+            *guard = Some(Arc::clone(&built));
+        }
+        Ok(built)
     }
 }
 
@@ -537,6 +577,7 @@ impl RegistryClient {
             shards,
             fetched,
             offline: false,
+            cached_index: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -557,6 +598,7 @@ impl RegistryClient {
             shards,
             fetched,
             offline: true,
+            cached_index: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -641,6 +683,83 @@ impl RegistryClient {
         Ok(decoded)
     }
 
+    /// Connected hybrid natural-language search (`POST /v1/search/nl`, 1.7)
+    /// wrapped for [`OnlineSource::search_nl`]: returns `Ok(None)` so callers
+    /// degrade cleanly to lexical/offline search when signed out, offline, or
+    /// when the server answers 401/402/403/404.
+    pub fn search_nl_or_fallback(
+        &self,
+        text: &str,
+        limit: usize,
+    ) -> Result<Option<OnlineNlReport>, String> {
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        let Some(token) = self.token() else {
+            return Ok(None);
+        };
+        let request = SearchNlRequest {
+            text: text.to_owned(),
+            limit: Some(limit.max(1) as u64),
+            category: None,
+            include_snippets: false,
+        };
+        let body = json(&request);
+        let reply = match self.send(
+            Request::Write(&token, Some(&body)),
+            &Route::SearchNl,
+            self.silence(|n| n.search),
+        ) {
+            Ok(reply) => reply,
+            Err(Failed::Unreachable(_)) => return Ok(None),
+            Err(Failed::Other(err)) => return Err(err),
+        };
+        if reply.status == 401 {
+            self.token_refused();
+            return Ok(None);
+        }
+        if matches!(reply.status, 402 | 403 | 404) {
+            return Ok(None);
+        }
+        if reply.status >= 300 {
+            return Err(self.refusal(&reply));
+        }
+        let decoded: SearchNlReply<Hit> = decode_search_nl(&reply.bytes).map_err(|e| match e {
+            sparksmith_parts_contract::Error::Unreadable(e) => {
+                format!("the registry's natural-language search reply is unreadable: {e}")
+            }
+            other => other.to_string(),
+        })?;
+        let mine = self.private_search(text, limit, 0).unwrap_or_default();
+        let mut results = mine.results;
+        results.extend(
+            decoded
+                .results
+                .into_iter()
+                .filter_map(|row| online_row(row.hit, row.id, row.review)),
+        );
+        results.truncate(limit.max(1));
+        let interpreted_query = if !decoded.query.trim().is_empty() {
+            Some(decoded.query)
+        } else if !decoded.intent.trim().is_empty() {
+            Some(decoded.intent)
+        } else {
+            None
+        };
+        Ok(Some(OnlineNlReport {
+            report: OnlineReport {
+                source: self.host.clone(),
+                snapshot: decoded.snapshot,
+                chips: decoded.chips,
+                total: decoded.total.saturating_add(mine.total),
+                results,
+                offline: None,
+                took_us: decoded.took_us,
+            },
+            interpreted_query,
+        }))
+    }
+
     /// Public Hub project showcase (`GET /v1/projects`, 1.7). Needs no account.
     pub fn list_public_projects(
         &self,
@@ -672,17 +791,25 @@ impl RegistryClient {
     ) -> Result<OnlineReport, String> {
         let synced = match self.synced.lock().ok().and_then(|s| s.clone()) {
             Some(s) => Some(s),
-            None => self.mirrored()?.map(Arc::new),
+            None => self.mirrored()?.map(|s| self.keep(s)),
         };
         // The account's private parts answer even without a public index.
         let mut shards = self.private_shards();
         if synced.is_none() && shards.is_empty() {
             return Err(String::new());
         }
-        if let Some(synced) = &synced {
-            shards.extend(synced.shards.iter().cloned());
-        }
-        let mut report = search_shards(&shards, text, limit, offset)?;
+        let mut report = match (&synced, shards.is_empty()) {
+            (Some(synced), true) => {
+                let index = synced.catalog_index()?;
+                search_with_index(&index, &synced.shards, text, limit, offset)?
+            }
+            _ => {
+                if let Some(synced) = &synced {
+                    shards.extend(synced.shards.iter().cloned());
+                }
+                search_shards(&shards, text, limit, offset)?
+            }
+        };
         report.source = self.host.clone();
         report.snapshot = synced
             .as_ref()
@@ -787,18 +914,20 @@ fn online_row(mut hit: Hit, id: String, review: String) -> Option<OnlineHit> {
     Some(OnlineHit { hit, id, review })
 }
 
-/// The core's search over shards (offline).
-pub fn search_shards(
+fn build_shard_index(shards: &[Arc<Shard>]) -> Result<Index, String> {
+    let catalogs: Vec<Arc<SourceCatalog>> =
+        shards.iter().map(|s| Arc::new(s.catalog.clone())).collect();
+    let project = Project::new(&NewBoard::without_board());
+    Index::with_sources(&project, &Drafts::default(), &catalogs).map_err(|e| e.to_string())
+}
+
+fn search_with_index(
+    index: &Index,
     shards: &[Arc<Shard>],
     text: &str,
     limit: usize,
     offset: usize,
 ) -> Result<OnlineReport, String> {
-    let catalogs: Vec<Arc<SourceCatalog>> =
-        shards.iter().map(|s| Arc::new(s.catalog.clone())).collect();
-    let project = Project::new(&NewBoard::without_board());
-    let index =
-        Index::with_sources(&project, &Drafts::default(), &catalogs).map_err(|e| e.to_string())?;
     let query = index.parse(text).map_err(|e| e.to_string())?;
     let report = index.search(
         &query,
@@ -838,12 +967,26 @@ pub fn search_shards(
     })
 }
 
+/// The core's search over shards (offline).
+pub fn search_shards(
+    shards: &[Arc<Shard>],
+    text: &str,
+    limit: usize,
+    offset: usize,
+) -> Result<OnlineReport, String> {
+    let index = build_shard_index(shards)?;
+    search_with_index(&index, shards, text, limit, offset)
+}
+
 impl OnlineSource for RegistryClient {
     fn name(&self) -> String {
         self.host.clone()
     }
     fn search(&self, text: &str, limit: usize) -> Result<OnlineReport, String> {
         RegistryClient::search(self, text, limit, 0)
+    }
+    fn search_nl(&self, query: &str, limit: usize) -> Result<Option<OnlineNlReport>, String> {
+        RegistryClient::search_nl_or_fallback(self, query, limit)
     }
     fn bundle(
         &self,
@@ -1337,3 +1480,234 @@ fn search_loop(search: &Search, jobs: &Receiver<SearchJob>, debounce: Duration) 
 #[cfg(test)]
 #[path = "registry_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod hub_nl_cache_tests {
+    use super::*;
+    use crate::model::keys::Store;
+    use crate::model::keys::memory::Memory;
+    use sparksmith_core::catalog::{MatchTier, source_catalog};
+    use sparksmith_core::ids::{DefinitionKind, DefinitionRef};
+    use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRow};
+    use sparksmith_parts_contract::documents::{ShardEntry, ShardInfo};
+    use sparksmith_parts_contract::hash::bytes_hash;
+    use sparksmith_parts_contract::version::FORMAT;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    fn fixture_shard() -> Result<(Arc<Shard>, Hit), Box<dyn std::error::Error>> {
+        let library_id = LibraryId(0x5eed);
+        let library =
+            sparksmith_core::catalog::synthetic::project_with_parts(1, &NewBoard::fixture())?
+                .library;
+        let part = library.parts.first().ok_or("no synthetic part")?;
+        let root = DefinitionRef {
+            kind: DefinitionKind::Part,
+            id: part.id,
+            revision: part.revision,
+        };
+        let fresh: Vec<SourceLineageId> = (0..64).map(|i| SourceLineageId(0xa000 + i)).collect();
+        let plan = sparksmith_core::library::import::export(
+            &library,
+            root,
+            library_id,
+            "Fixture Hub",
+            &fresh,
+        )?;
+        let mut catalog = source_catalog(library_id, "Fixture Hub", &plan.bundle.records)?;
+        for entry in &mut catalog.entries {
+            entry.source = Source::Online(library_id);
+        }
+        let first_entry = catalog
+            .entries
+            .iter()
+            .find(|e| e.source_lineage.is_some())
+            .cloned()
+            .ok_or("no entry with source_lineage")?;
+        let entries = catalog
+            .entries
+            .iter()
+            .filter_map(|e| e.source_lineage)
+            .map(|lineage| ShardEntry {
+                lineage,
+                id: format!("fixture/{lineage}"),
+                review: "reviewed".into(),
+                glb: None,
+                category: None,
+                aliases: Vec::new(),
+            })
+            .collect();
+        let shard = Arc::new(Shard {
+            format: FORMAT,
+            catalog,
+            entries,
+        });
+        let hit = Hit {
+            entry: first_entry,
+            tier: MatchTier::Filter,
+            favourite: false,
+            matched: Vec::new(),
+        };
+        Ok((shard, hit))
+    }
+
+    #[test]
+    fn synced_caches_offline_catalog_index_across_searches() -> TestResult {
+        let _standards = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let (shard, _) = fixture_shard()?;
+        let shard_bytes = serde_json::to_vec(&*shard)?;
+        let synced = Synced {
+            index: RegistryIndex {
+                format: FORMAT,
+                snapshot: "snap-1".into(),
+                shards: vec![ShardInfo {
+                    library: shard.catalog.library,
+                    name: shard.catalog.name.clone(),
+                    sha256: bytes_hash(&shard_bytes),
+                    entries: shard.catalog.entries.len(),
+                }],
+            },
+            shards: vec![shard],
+            fetched: 1_765_000_000,
+            offline: true,
+            cached_index: Arc::new(Mutex::new(None)),
+        };
+
+        let store = Arc::new(Memory::default());
+        let client = RegistryClient::with_store("http://127.0.0.1:9", None, store)?;
+        let kept = client.keep(synced);
+
+        let first = client.offline_search("", 10, 0)?;
+        assert!(!first.results.is_empty(), "offline search should find hits");
+        let idx1 = kept.catalog_index()?;
+
+        let second = client.offline_search("resistor", 10, 0)?;
+        assert_eq!(second.snapshot, "snap-1");
+        let idx2 = kept.catalog_index()?;
+
+        assert!(
+            Arc::ptr_eq(&idx1, &idx2),
+            "Synced::catalog_index must reuse the cached Arc<Index> across offline searches"
+        );
+        Ok(())
+    }
+
+    fn spawn_nl_server(
+        responses: Vec<(u16, Vec<u8>)>,
+    ) -> std::io::Result<(String, std::thread::JoinHandle<()>)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let reason = match status {
+                    200 => "OK",
+                    402 => "Payment Required",
+                    403 => "Forbidden",
+                    404 => "Not Found",
+                    _ => "Error",
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        Ok((url, handle))
+    }
+
+    #[test]
+    fn online_source_search_nl_wires_to_endpoint_and_falls_back_cleanly() -> TestResult {
+        let _standards = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let (_, hit) = fixture_shard()?;
+
+        // 1. Signed out -> Ok(None) with zero network traffic.
+        let store = Arc::new(Memory::default());
+        let signed_out = RegistryClient::with_store("http://127.0.0.1:9", None, store)?;
+        assert_eq!(
+            OnlineSource::search_nl(&signed_out, "low noise 3.3V LDO", 10)?,
+            None
+        );
+
+        // 2. Signed in -> HTTP 200 returns OnlineNlReport; 402/403/404 fall back cleanly to Ok(None).
+        let reply = SearchNlReply {
+            format: FORMAT,
+            snapshot: "snap-nl".into(),
+            query: "3.3V 500mA LDO".into(),
+            chips: vec!["3.3V".into(), "LDO".into()],
+            intent: "3.3V low-dropout regulator".into(),
+            total: 1,
+            results: vec![SearchNlRow {
+                hit,
+                id: "fixture/resistor".into(),
+                review: "reviewed".into(),
+                reasons: vec!["matches 3.3V".into()],
+                snippet: None,
+            }],
+            fell_back: false,
+            cached: false,
+            cost_neur: 0,
+            balance_neur: None,
+            took_us: 1200,
+        };
+        let ok_body = serde_json::to_vec(&reply)?;
+        let err_body = br#"{"error":{"code":"ai.no_credit","message":"no credit"}}"#.to_vec();
+        let (url, handle) = spawn_nl_server(vec![
+            (200, ok_body),
+            (402, err_body.clone()),
+            (403, err_body.clone()),
+            (404, err_body),
+        ])?;
+
+        let store = Arc::new(Memory::default());
+        store.set(account::SERVICE, &url, "tok_nl_test")?;
+        let client = RegistryClient::with_store(&url, None, store)?;
+
+        let nl = OnlineSource::search_nl(&client, "low noise 3.3V LDO", 10)?
+            .ok_or("expected Some(OnlineNlReport) on HTTP 200")?;
+        assert_eq!(nl.interpreted_query.as_deref(), Some("3.3V 500mA LDO"));
+        assert_eq!(nl.report.results.len(), 1);
+        assert_eq!(nl.report.results[0].id, "fixture/resistor");
+        assert_eq!(nl.report.snapshot, "snap-nl");
+
+        assert_eq!(
+            OnlineSource::search_nl(&client, "low noise 3.3V LDO", 10)?,
+            None,
+            "HTTP 402 must fall back to Ok(None)"
+        );
+        assert_eq!(
+            OnlineSource::search_nl(&client, "low noise 3.3V LDO", 10)?,
+            None,
+            "HTTP 403 must fall back to Ok(None)"
+        );
+        assert_eq!(
+            OnlineSource::search_nl(&client, "low noise 3.3V LDO", 10)?,
+            None,
+            "HTTP 404 must fall back to Ok(None)"
+        );
+        let _ = handle.join();
+
+        // 3. Offline / unreachable server -> Ok(None).
+        let dead_listener = TcpListener::bind("127.0.0.1:0")?;
+        let dead_url = format!("http://{}", dead_listener.local_addr()?);
+        drop(dead_listener);
+        let offline_store = Arc::new(Memory::default());
+        offline_store.set(account::SERVICE, &dead_url, "tok_offline_test")?;
+        let offline_client = RegistryClient::with_store(&dead_url, None, offline_store)?;
+        assert_eq!(
+            OnlineSource::search_nl(&offline_client, "low noise 3.3V LDO", 10)?,
+            None,
+            "unreachable server must fall back to Ok(None)"
+        );
+        Ok(())
+    }
+}

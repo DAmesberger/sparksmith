@@ -7,13 +7,15 @@ $ErrorActionPreference = 'Stop'
 $classes = 'HKCU:\Software\Classes'
 $type = "$classes\io.sparksmith.project"
 $extension = "$classes\.sparksmith"
+$scheme = "$classes\sparksmith"
 if ($Remove) {
     if (Test-Path $type) { Remove-Item $type -Recurse }
     if ((Test-Path $extension) -and
         (Get-Item $extension).GetValue('') -eq 'io.sparksmith.project') {
         Remove-Item $extension -Recurse
     }
-    Write-Output '.sparksmith files are no longer opened by Sparksmith'
+    if (Test-Path $scheme) { Remove-Item $scheme -Recurse }
+    Write-Output '.sparksmith files and sparksmith:// links are no longer opened by Sparksmith'
     exit
 }
 $app = Join-Path $PSScriptRoot 'sparksmith-desktop.exe'
@@ -23,4 +25,8 @@ Set-Item $type 'Sparksmith project'
 Set-Item "$type\shell\open\command" "`"$app`" `"%1`""
 New-Item $extension -Force | Out-Null
 Set-Item $extension 'io.sparksmith.project'
-Write-Output ".sparksmith files open with $app"
+New-Item "$scheme\shell\open\command" -Force | Out-Null
+Set-Item $scheme 'URL:Sparksmith Protocol'
+New-ItemProperty -Path $scheme -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null
+Set-Item "$scheme\shell\open\command" "`"$app`" `"%1`""
+Write-Output ".sparksmith files and sparksmith:// links open with $app"

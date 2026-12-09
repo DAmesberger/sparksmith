@@ -109,6 +109,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let compact = std::env::args().any(|argument| argument == "--compact");
+    app::deep_link::enqueue_args(std::env::args().skip(1));
     // Files opened from Finder arrive as AppKit events, not arguments.
     #[cfg(target_os = "macos")]
     open_documents::install();

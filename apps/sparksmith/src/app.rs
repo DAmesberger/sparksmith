@@ -21,6 +21,7 @@ mod live_mcp;
 mod open_timing;
 pub(crate) mod part_publish_modal;
 mod project_sync;
+pub(crate) use project_sync::deep_link;
 #[path = "pcb_editor/resize_reroute.rs"]
 mod resize_reroute;
 mod settings_ai;
@@ -259,12 +260,14 @@ impl App {
             .skip(1)
             .map(PathBuf::from)
             .find(|p| crate::open_documents::is_openable(p));
-        let welcome = opened_arg.is_none();
+        let welcome = opened_arg.is_none() && !project_sync::deep_link::has_pending();
         if let Some(path) = opened_arg {
             files.request(crate::open_documents::action(path));
         }
         // Files opened from Finder wake the UI (src/open_documents.rs).
         crate::open_documents::set_ui(&cc.egui_ctx);
+        // `sparksmith://` deep links wake the UI too.
+        project_sync::deep_link::set_ui(&cc.egui_ctx);
         // A system quit wakes the UI too (src/system_quit.rs).
         crate::system_quit::set_ui(&cc.egui_ctx);
         let sources = LibrarySources::from_env(&cc.egui_ctx);
@@ -1688,6 +1691,7 @@ impl App {
             self.say(level, status);
         }
         self.opened_documents();
+        self.dispatch_deep_links(ctx);
         self.system_quit();
     }
 

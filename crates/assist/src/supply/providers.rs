@@ -1,5 +1,5 @@
 //! Provider-agnostic BYO-credential HTTP adapters for DigiKey, Mouser, LCSC,
-//! Nexar, and a hosted proxy slot (`parts.sparksmith.io`).
+//! Nexar, and a hosted proxy slot (`hub.sparksmith.io`).
 //!
 //! Every adapter:
 //! - Reads BYO credentials from [`CredentialStore`] (env vars / OS keyring),
@@ -186,7 +186,9 @@ impl DigiKeyProvider {
             .and_then(Value::as_str)
             .and_then(SupplySecret::new)
             .ok_or_else(|| {
-                SupplyProviderError::AuthFailed("DigiKey token response omitted access_token".into())
+                SupplyProviderError::AuthFailed(
+                    "DigiKey token response omitted access_token".into(),
+                )
             })
     }
 }
@@ -239,7 +241,11 @@ impl SupplyProvider for DigiKeyProvider {
 }
 
 /// Parse a DigiKey v4 keyword search JSON payload into canonical [`OfferQuote`]s.
-pub fn parse_digikey_response(payload: &Value, requested_mpn: &str, now_unix: u64) -> Vec<OfferQuote> {
+pub fn parse_digikey_response(
+    payload: &Value,
+    requested_mpn: &str,
+    now_unix: u64,
+) -> Vec<OfferQuote> {
     let mut out = Vec::new();
     let Some(products) = payload.get("Products").and_then(Value::as_array) else {
         return out;
@@ -405,7 +411,11 @@ impl SupplyProvider for MouserProvider {
 }
 
 /// Parse a Mouser Search API v1 JSON payload into canonical [`OfferQuote`]s.
-pub fn parse_mouser_response(payload: &Value, requested_mpn: &str, now_unix: u64) -> Vec<OfferQuote> {
+pub fn parse_mouser_response(
+    payload: &Value,
+    requested_mpn: &str,
+    now_unix: u64,
+) -> Vec<OfferQuote> {
     let mut out = Vec::new();
     let Some(parts) = payload
         .get("SearchResults")
@@ -799,7 +809,11 @@ impl SupplyProvider for NexarProvider {
 }
 
 /// Parse a Nexar GraphQL `supSearchMpn` JSON response into canonical [`OfferQuote`]s.
-pub fn parse_nexar_response(payload: &Value, requested_mpn: &str, now_unix: u64) -> Vec<OfferQuote> {
+pub fn parse_nexar_response(
+    payload: &Value,
+    requested_mpn: &str,
+    now_unix: u64,
+) -> Vec<OfferQuote> {
     let mut out = Vec::new();
     let Some(results) = payload
         .get("data")
@@ -906,10 +920,10 @@ pub fn parse_nexar_response(payload: &Value, requested_mpn: &str, now_unix: u64)
 }
 
 // ---------------------------------------------------------------------------
-// Hosted Proxy Slot (`parts.sparksmith.io` future drop-in)
+// Hosted Proxy Slot (`hub.sparksmith.io` future drop-in)
 // ---------------------------------------------------------------------------
 
-/// Clean drop-in adapter for a future hosted supply proxy (`parts.sparksmith.io`).
+/// Clean drop-in adapter for a future hosted supply proxy (`hub.sparksmith.io`).
 ///
 /// Unconfigured and completely silent by default until `SPARKSMITH_SUPPLY_PROXY_URL`
 /// (or an explicit endpoint) is supplied — requires zero core or UI changes when
@@ -932,7 +946,7 @@ impl HostedProxyProvider {
         }
     }
 
-    /// Configure an explicit proxy endpoint URL (e.g. `https://parts.sparksmith.io/v1/supply/lookup`).
+    /// Configure an explicit proxy endpoint URL (e.g. `https://hub.sparksmith.io/v1/supply/lookup`).
     pub fn with_url(credentials: Arc<dyn CredentialStore>, url: impl Into<String>) -> Self {
         Self {
             credentials,
@@ -986,7 +1000,9 @@ impl SupplyProvider for HostedProxyProvider {
 }
 
 /// Parse a hosted supply proxy response (`{ "results": [SupplyLookupResult] }`).
-pub fn parse_proxy_response(payload: &Value) -> Result<Vec<ProviderQuoteBatch>, SupplyProviderError> {
+pub fn parse_proxy_response(
+    payload: &Value,
+) -> Result<Vec<ProviderQuoteBatch>, SupplyProviderError> {
     let results_val = payload.get("results").ok_or_else(|| {
         SupplyProviderError::Parse("Supply proxy reply did not include a results array".into())
     })?;
