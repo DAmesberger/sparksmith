@@ -71,6 +71,7 @@ pub mod ui_kit {
     pub use crate::kit::actions::{Button, button};
     pub use crate::kit::container::{Container, Edge, Surface};
     pub use crate::kit::fields::cell_editor;
+    pub use crate::kit::layout::section_heading;
     pub use crate::kit::menu::{Item, LIST_W};
     pub use crate::kit::panel::Window;
 

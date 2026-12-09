@@ -3857,6 +3857,20 @@
     }
   },
   {
+    "id": "entry/plan.sample_placements",
+    "title": "Sample flow-matched placement options",
+    "summary": "Sample Top-3 diverse, legally placed board options using L5 flow-matching placement.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "plan",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "031d044dcea5622c",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/plan.suggest",
     "title": "Suggest floorplan proposals",
     "summary": "Generate fork-verified floorplan proposals for narrow corridors and overlapping rough parts.",
@@ -5149,6 +5163,20 @@
       "class": "show",
       "entry_kind": "show",
       "schema_digest": "117274b0f8a7d98f",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/view.render_snapshot",
+    "title": "Render an offscreen snapshot",
+    "summary": "Render an offscreen PNG snapshot of the PCB (layout, floorplan or 3D) or schematic view.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "view",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "02b8e3f9c97797c2",
       "examples": []
     }
   },

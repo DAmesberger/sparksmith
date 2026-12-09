@@ -1,7 +1,7 @@
 # Sparksmith
 
 **Parametric PCB design software with integrated 3D.**
-Parts, schematic, board layout and 3D in one app, on [Solidcraft](https://github.com/tangency-labs/solidcraft)'s CAD engine. Alpha: see [Status](#status) before you use it for a real board.
+Parts, schematic, board layout and 3D in one app, on vanilla [Solidcraft](https://github.com/tangency-labs/solidcraft)'s CAD engine. Beta: see [Status](#status) before you use it for a real board.
 
 Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a separate project.
 
@@ -43,12 +43,12 @@ Formerly Pcbcraft. Renamed to avoid confusion with tangency-labs' PCBCraft, a se
 </table>
 
 - **Components.** Symbol, footprint, pin functions, mapping and 3D in one workspace. Publishing creates immutable revisions. A project keeps an exact snapshot of its library, so it reopens offline, and a library change reaches a board only through a reviewed update.
-- **Schematic.** Several sheets with a hierarchy, net labels, power ports, title blocks, annotation, ERC and vector PDF output. The Place palette searches with units: `res>=10k 0603`.
-- **PCB.** 2 to 64 copper layers with a typed stackup. Interactive `Layout | Floorplan | 3D` modes with per-layer floorplan overlays (including 3D layer peel), net electrical profiles, live plan notes, rough and constrained placement, and reviewable floorplan proposals. Push-and-shove and walkaround interactive routing plus a floorplan-steered deterministic PathFinder autorouter (`layout.autoroute`, `layout.route_connect`, `layout.route_report`, `layout.unroute`) covering 2- and 4-layer boards, fine-pitch pad escape, coupled differential pairs and skew matching. Differential pairs at a gap derived from the stackup's impedance, length meanders, fab profiles, net classes with hard allowed-layer and via-limit DRC rules, copper fills with thermals, and parametric board outlines.
-- **3D.** One key from the layout. Peel the stackup layer by layer. Generated part models with markings, and imported STEP, GLB and `.solidcraft` models.
-- **Production.** Gerber X2, Excellon, a job file, pick-and-place, BOMs, and fabrication and assembly drawings. Tests read every Gerber layer back and compare it with the design.
-- **Automation.** MCP (`2026-07-28`: six verbs over the whole catalog) and JSON lines over the same commands as the UI, including live MCP into the open window.
-- **Project Sync.** Revision-safe project sync (P6) with the desktop `project.sync` window, CLI sync subcommands, 3D/PNG previews and divergence detection.
+- **Schematic.** Several sheets with a hierarchy, structured buses & harnesses (`DATA[0..7]`, `SPI1{...}`), net labels, power ports, title blocks, annotation, ERC and vector PDF output. The Place palette searches with units, smart ontology synonyms, and optional natural-language Hub search (`res>=10k 0603`).
+- **PCB.** 2 to 64 copper layers with a typed stackup. Interactive `Layout | Floorplan | 3D` modes with per-layer floorplan overlays (including 3D layer peel and linked-design 3D clearance hulls), net electrical profiles, live plan notes, rough/constrained and `L5` 3-option flow-matching placement (`plan.sample_placements`), and reviewable floorplan proposals. Push-and-shove and walkaround interactive routing plus a neurosymbolic PathFinder v2 autorouter (`layout.autoroute`, `layout.fanout`, `layout.tune_pairs`, `layout.route_connect`, `layout.route_report`, `layout.unroute`) combining exact `A9` window repair, DRC-gated Gloss polish, reference-plane return-path checks, DC IR-drop PDN solver + live 3D heatmap, and optional pure-Rust CPU-inferred `L3a`/`L3b`/`L4`/`L6` models. Differential pairs at a gap derived from the stackup's impedance, length meanders into reserve areas, fab profiles, net classes with hard allowed-layer and via-limit DRC rules, copper fills with thermals, and parametric board outlines.
+- **3D.** One key from the layout with tiled incremental updates and instanced GPU rendering. Peel the stackup layer by layer, inspect live 3D PDN heatmaps and linked-design clearance hulls, and preview multi-up panels. Generated part models with markings, and imported STEP, GLB and `.solidcraft` models.
+- **Production.** ODB++ v8.1 archives, Gerber X2, Excellon, AI-assisted smart panelization (`fab.panel_suggest`), pick-and-place, BOMs with supply-chain status & fork-verified alternates (`bom.supply_status`, `bom.suggest_alternates`), and fabrication and assembly drawings. Tests read every Gerber and ODB++ layer back and compare it with the design.
+- **Automation & AI.** MCP (`2026-07-28`: six verbs over the whole catalog) and JSON lines over the same commands as the UI, including live MCP into the open window. Optional phase-aware Sparksmith AI assistant with native Mission-Control cards (`build-board`, `plan-and-route`, `part-design`), visual self-critique (`view.render_snapshot`), and EU Sovereign privacy controls — 100% of local CAD works offline without an account.
+- **Sparksmith Hub & Collaboration.** Optional native integration with `hub.sparksmith.io`: browse & remix public community boards, revision-safe project sync, `sparksmith://` deep links, paid-tier real-time cooperative editing, spatial review pins & discipline sign-offs, research docs, and multi-PCB org programs with rolled-up BOMs.
 - **KiCad import.** Attach a KiCad project in the assistant and it comes in as a new project: its schematic and its board. Each part is taken from your library, made by a generator, or made from its datasheet by the part plugin; a part none of them can make stays open for a datasheet. What the engine refuses is reported, and one undo takes the whole import back.
 
 The reference design is a 4-layer [ESP32-S31-WROOM-3 dev board](examples/esp32-s31-devboard/README.md): USB-C, a 90 Ω USB pair, an LDO, 20 parts on the BOM. An AI agent designed it from parts to Gerbers through the command engine. ERC is clear, and the production check reports no errors and ten warnings. No person has reviewed it, and it has not been built.
@@ -87,9 +87,9 @@ Driven by hand means a test agent using the window as a designer would, not a ma
 - A differential pair does not change layer around a pad in its way: it refuses, and you go another way.
 - Exporting a board with thousands of vias as an exact `.solidcraft` model is slow: about 3 minutes for 1,000 vias on a shared machine, and one run with 10,000 took 36 minutes. The live 3D view does not need that model: a 10,000-via board took about 4 seconds to open in 3D, measured once on one Mac.
 - A via left on one pour only, after a pour is edited, is not reported.
-- Dragging one corner of a track is not built, and neither are buses in the schematic.
+- Dragging one corner of a track is not built yet.
 - Lengths are in millimetres. There is no setting for units or language.
-- No ODB++, IPC-2581 or panels. A KiCad project comes in through the assistant only: there is no menu, palette or command-line import.
+- No IPC-2581 yet (Gerber X2 and ODB++ v8.1 are built). A KiCad project comes in through the assistant only: there is no menu, palette or command-line import.
 - Windows, exFAT drives, network shares, OneDrive folders and other desktops or graphics cards on Linux have not been tried by hand.
 
 Open source under MIT OR Apache-2.0. The part models, the exact 3D export and the viewport come from [Solidcraft](https://github.com/tangency-labs/solidcraft), a parametric CAD application in Rust, and the interface code started from its MIT or Apache sources. Its native file format holds the saved 3D model, and its interface conventions shape this one. We are grateful to its authors.

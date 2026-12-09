@@ -369,9 +369,10 @@
   {"name":"help.search","class":"read","schema":"1f140fc7181dbb28","reply":"d82c8847b89a7767","fields":[["kinds","74f398496713266b"],["limit","726129b43889f18b"],["text","f186891b5656c9ae"]],"required":["text"]},
   {"name":"help.topic","class":"read","schema":"882ef413e4e63145","reply":"eb980ca8cbe31c9e","fields":[["budget_bytes","726129b43889f18b"],["id","f186891b5656c9ae"],["offset","1f26cc0dcb9ea317"],["sections","9418e0cfb25d3cd0"]],"required":["id"]}
  ]},
- {"id": "view", "version": "3.0", "digest": "sha256:bb616bcc1eb3d8d03ec533bbb1779a1497838b91199cbe85ac528fa5ce05c5a0", "entries": [
+ {"id": "view", "version": "3.1", "digest": "sha256:76a58cb9f5bbca5c464ceb51c97d890ad02f3cd90c78c1a670064964477428b7", "entries": [
   {"name":"view.context","class":"read","schema":"2c692f52f8c0092b","reply":"3ecd1900769e981b","fields":[],"required":[]},
   {"name":"view.open","class":"show","schema":"117274b0f8a7d98f","reply":"3ecd1900769e981b","fields":[["definition","6fcbdbe3a9c678cf"],["sheet","3b67158582ea34e4"],["view","08cc6cf0d56918ae"],["workspace","145314089e5b05c0"]],"required":["workspace"]},
+  {"name":"view.render_snapshot","class":"read","schema":"02b8e3f9c97797c2","reply":"3e401ff2aacabe2b","fields":[["camera","70847b4d518cbb10"],["height_px","178b2cc08ce4e9d4"],["mode","08cc6cf0d56918ae"],["width_px","178b2cc08ce4e9d4"],["workspace","c7c59fb5d470ab7a"]],"required":["workspace"]},
   {"name":"view.select","class":"show","schema":"5cda9cf6fa83864e","reply":"361e4f1a4e54ae59","fields":[["designators","4becd9a3f6ae1227"],["ids","6d2acba515ad7076"],["objects","2a47a4b6dfe11e5f"]],"required":[]}
  ]},
  {"id": "kicad", "version": "1.4", "digest": "sha256:d9b923e4344d2165d1b043721e96fbae555340952ca8b856186242111e6d6b7c", "entries": [
@@ -379,7 +380,7 @@
   {"name":"kicad.compare_copper","class":"read","schema":"3965c42c89e6f54d","reply":"7740959a5ca18339","fields":[["part","22aa48fd0ddcd4f9"],["source","f186891b5656c9ae"],["source_part","2edcfeee1addbd20"]],"required":["part","source","source_part"]},
   {"name":"kicad.read","class":"read","schema":"30c1ffa43d51c1c1","reply":"c1fb1ed250698b9a","fields":[["source","f186891b5656c9ae"]],"required":["source"]}
  ]},
- {"id": "plan", "version": "1.2", "digest": "sha256:bf9dc9e70be378eee7afacc8436fac3235734bcd46054c13451cb331cee73010", "entries": [
+ {"id": "plan", "version": "1.3", "digest": "sha256:b46bc6d16f8d7b111fc8d8e0fe52d999247c7b731347ed72336b2f6411da4a72", "entries": [
   {"name":"plan.area_add","class":"edit","schema":"c01dfe2f6e212189","reply":"19e9bdca4123b08f","fields":[["function","428293de17850c2e"],["layer","a967b031a6dfe7bf"],["members","858bc9dee87d54fd"],["name","f186891b5656c9ae"],["points","d20c83a6dad1ba27"],["pour_net","c5454bd7e46f4b53"],["purpose","12a58c6f6b36f1bf"],["rationale","3b74e165d04ae690"],["uses","cf4b1d40c148d800"]],"required":["layer","name","points","uses"]},
   {"name":"plan.area_delete","class":"edit","schema":"3d38292acc57cafa","reply":"19e9bdca4123b08f","fields":[["area","9295ea67127970c6"],["layer","a967b031a6dfe7bf"]],"required":["area","layer"]},
   {"name":"plan.area_edit","class":"edit","schema":"5d20e6b152d7b63f","reply":"19e9bdca4123b08f","fields":[["area","9295ea67127970c6"],["function","428293de17850c2e"],["layer","a967b031a6dfe7bf"],["members","da3ad899e07411c8"],["name","428293de17850c2e"],["pour_net","c5454bd7e46f4b53"],["purpose","428293de17850c2e"],["rationale","3b74e165d04ae690"],["uses","41d34ed301439628"]],"required":["area","layer"]},
@@ -399,6 +400,7 @@
   {"name":"plan.power_set","class":"edit","schema":"b1a22fbb6f995399","reply":"19e9bdca4123b08f","fields":[["net","9295ea67127970c6"],["plan","86ea33f2db19cc6c"]],"required":["net"]},
   {"name":"plan.propose","class":"edit","schema":"112f9404aae84199","reply":"19e9bdca4123b08f","fields":[["kind","f3526924ec5056bf"],["notes_answered","1e052309e6b92305"],["operations","f2cba094844b93e4"],["rationale","3b74e165d04ae690"],["summary","f186891b5656c9ae"]],"required":["kind","summary"]},
   {"name":"plan.rough_place","class":"edit","schema":"741135b29c13c3ac","reply":"19e9bdca4123b08f","fields":[["explicit","e859d82b9bd37bea"],["instances","6eed743aac2b3e81"]],"required":[]},
+  {"name":"plan.sample_placements","class":"read","schema":"031d044dcea5622c","reply":"01029ed02b68b182","fields":[["batch_size","07bc716cf27d59b7"],["instances","6eed743aac2b3e81"],["num_steps","90acc4c1085832c7"],["relocate_unlocked","1be182bbb6ca1efd"],["seed","72fb69d721e5f6ec"]],"required":[]},
   {"name":"plan.suggest","class":"read","schema":"2c692f52f8c0092b","reply":"51eb1679457dbb5b","fields":[],"required":[]}
  ]}
 ]}

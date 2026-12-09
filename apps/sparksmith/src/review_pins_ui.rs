@@ -877,7 +877,7 @@ pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) 
         if ui_kit::button(ui, "Refresh review", Button::Enabled(!state.busy)).clicked() {
             actions.push(ReviewAction::RefreshWorkspace);
         }
-        ui_kit::checkbox(ui, "Show resolved", &mut state.show_resolved);
+        kit::check(ui, "Show resolved", &mut state.show_resolved);
     });
 
     let role = state.role();

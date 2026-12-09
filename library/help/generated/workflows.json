@@ -1,5 +1,19 @@
 [
   {
+    "id": "workflow/build-board",
+    "title": "Build board",
+    "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "workflow"
+    },
+    "keywords": [
+      "design a board from scratch",
+      "build a PCB",
+      "create a complete board end to end"
+    ]
+  },
+  {
     "id": "workflow/datasheet-to-body",
     "title": "Datasheet → 3D body",
     "summary": "Give a placed part a 3D body recreated by a generator from the datasheet's drawing, fitted to the footprint it keeps, every value cited.",
