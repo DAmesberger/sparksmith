@@ -72,6 +72,7 @@ fn an_unplated_hole_cannot_supply_a_tie_end() -> crate::Result<()> {
         mappings: vec![TerminalMap {
             package_terminal: package_pin,
             terminal: end,
+            pin_delay: None,
         }],
         ..Default::default()
     };

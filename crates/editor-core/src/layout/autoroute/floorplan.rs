@@ -183,6 +183,7 @@ impl FloorplanGuidance {
                         AreaUse::Quiet => profile.quiet_area_factor,
                         AreaUse::KeepClear => profile.keep_clear_area_factor,
                         AreaUse::Isolation => profile.isolation_area_factor,
+                        AreaUse::Reserve => profile.reserve_area_factor,
                         _ => 1.0,
                     };
                     if f.is_finite() && f > penalty_factor {
@@ -397,6 +398,7 @@ impl FloorplanGuidance {
         PortalPricing {
             penalties: Vec::new(),
             multipliers,
+            via_pricing: Default::default(),
             allow_overuse: false,
         }
     }

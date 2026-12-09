@@ -10,9 +10,21 @@ use crate::ids::{
     DefinitionId, DefinitionKind, FootprintRef, FunctionKey, PackageRef, PackageTerminalId,
     TerminalId,
 };
+use crate::units::Nm;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Package-internal die-to-pad propagation delay or equivalent electrical
+/// length attached to a terminal mapping.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PinDelay {
+    /// Equivalent package trace length, in integer nanometres.
+    LengthNm { length_nm: Nm },
+    /// Die-to-pad propagation delay, in integer femtoseconds.
+    DelayFs { delay_fs: u64 },
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -35,6 +47,9 @@ pub struct BindingDefinition {
 pub struct TerminalMap {
     pub package_terminal: PackageTerminalId,
     pub terminal: TerminalId,
+    /// Optional die-to-pad package delay or equivalent electrical length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_delay: Option<PinDelay>,
 }
 
 impl BindingDefinition {
@@ -44,6 +59,14 @@ impl BindingDefinition {
             .iter()
             .find(|m| m.package_terminal == package_terminal)
             .map(|m| m.terminal)
+    }
+
+    /// The package-internal pin delay for `package_terminal`, if declared.
+    pub fn pin_delay_of(&self, package_terminal: PackageTerminalId) -> Option<PinDelay> {
+        self.mappings
+            .iter()
+            .find(|m| m.package_terminal == package_terminal)
+            .and_then(|m| m.pin_delay)
     }
     /// The listed revision of a footprint lineage.
     pub fn footprint(&self, lineage: DefinitionId) -> Option<FootprintRef> {

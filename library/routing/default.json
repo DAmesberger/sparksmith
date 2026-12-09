@@ -13,12 +13,21 @@
   "quiet_area_factor": 4.0,
   "keep_clear_area_factor": 6.0,
   "isolation_area_factor": 5.0,
+  "reserve_area_factor": 2.5,
+  "plane_split_penalty_mm": 40.0,
   "history_increment": 4.0,
   "present_factor_initial": 1.5,
   "present_factor_growth": 1.4,
+  "via_history_increment": 3.0,
+  "via_present_factor": 2.0,
   "max_negotiation_rounds": 12,
   "max_priority_retries": 4,
   "max_ripup_rounds": 6,
   "max_expansions_per_net": 24000,
-  "detour_budget_default": 2.2
+  "default_max_vias": 8,
+  "detour_budget_default": 2.2,
+  "shove_max_depth": 8,
+  "shove_max_shoves": 96,
+  "shove_max_probes": 1500,
+  "walk_max_blocks": 24
 }

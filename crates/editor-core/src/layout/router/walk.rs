@@ -17,8 +17,21 @@ use crate::layout::posture::{self, Posture};
 use crate::model::CopperLayer;
 use crate::rules::CopperObject;
 
-/// Most obstacles (or clusters) one walk goes round.
-const MAX_BLOCKS: usize = 24;
+/// Counted obstacle-cluster budget for walkaround routing (from `RoutingProfile`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WalkBudget {
+    pub max_blocks: usize,
+}
+
+impl Default for WalkBudget {
+    fn default() -> Self {
+        let profile = crate::layout::autoroute::RoutingProfile::default();
+        Self {
+            max_blocks: profile.walk_max_blocks,
+        }
+    }
+}
+
 /// Most obstacles merged into one hull while following it.
 const MAX_MERGES: usize = 6;
 /// How far inside a hull counts as entering it.
@@ -119,7 +132,7 @@ impl Walker<'_> {
         at(lo)
     }
 
-    /// Walk from `from` toward `to`.
+    /// Walk from `from` toward `to` under the default profile budget.
     pub(super) fn walk(
         &self,
         ctx: &Ctx<'_>,
@@ -128,12 +141,25 @@ impl Walker<'_> {
         to: Point,
         flipped: bool,
     ) -> Walk {
+        self.walk_with_budget(ctx, state, from, to, flipped, WalkBudget::default())
+    }
+
+    /// Walk from `from` toward `to` under explicit counted `budget`.
+    pub(super) fn walk_with_budget(
+        &self,
+        ctx: &Ctx<'_>,
+        state: &State,
+        from: Point,
+        to: Point,
+        flipped: bool,
+        budget: WalkBudget,
+    ) -> Walk {
         let mut points = vec![from];
         let mut cur = from;
         let mut flip = flipped;
         let mut blocker = None;
         let mut reached = false;
-        for _ in 0..MAX_BLOCKS {
+        for _ in 0..budget.max_blocks {
             let legs = posture::path(cur, to, self.posture, flip);
             if legs.len() < 2 {
                 reached = true;

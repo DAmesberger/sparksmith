@@ -1291,6 +1291,7 @@ pub fn stage(
                         mappings.push(TerminalMap {
                             package_terminal: next,
                             terminal: terminal.id,
+                            pin_delay: None,
                         });
                         out.changes.push(change(
                             ChangeKind::Added,
@@ -1404,6 +1405,7 @@ fn number_empty_package(
                 binding.mappings.push(TerminalMap {
                     package_terminal: id,
                     terminal,
+                    pin_delay: None,
                 });
                 added.push(change(
                     ChangeKind::Added,
@@ -1533,6 +1535,7 @@ fn rebind(
                 mappings.push(TerminalMap {
                     package_terminal: pad.id,
                     terminal,
+                    pin_delay: binding.pin_delay_of(pad.id),
                 });
             }
         }

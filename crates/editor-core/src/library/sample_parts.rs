@@ -210,6 +210,7 @@ fn sample(name: &str, kind: Kind<'_>, refs: SampleRefs, layout: Layout) -> Resul
                     .map(|(package_terminal, terminal)| TerminalMap {
                         package_terminal: *package_terminal,
                         terminal,
+                        pin_delay: None,
                     })
                     .collect(),
                 footprints: vec![refs.footprint],

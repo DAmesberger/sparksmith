@@ -1,7 +1,7 @@
 {
   "format": 1,
   "id": "plan-and-route",
-  "version": "1.1",
+  "version": "1.2",
   "harness_profile": "compact",
   "title": "Plan and route",
   "summary": "Plan the board layer by layer — connectors, power, domains, returns and fast lanes — review revisions, place parts and autoroute.",
@@ -102,7 +102,7 @@
     {"id": "suggest", "kind": "tool", "title": "Suggest proposals", "call": "plan.suggest", "params": {}},
     {"id": "revise", "kind": "model", "title": "Revise", "goal": "Review plan.notes and plan.suggest, turn short notes and bottlenecks into typed proposals with plan.propose (previewing with plan.notes when helpful), and resolve each through plan.decide.", "method": "method.md#stage-2-revise", "output": "revision_summary"},
     {"id": "place", "kind": "model", "title": "Place", "goal": "Compute rough positions with plan.rough_place, preview legal constraint placement with plan.place dry_run, resolve shortfalls and commit placement with plan.place.", "method": "method.md#stage-3-place", "output": "placement_summary"},
-    {"id": "route", "kind": "model", "title": "Route", "goal": "Run layout.autoroute preferring the floorplan, inspect layout.route_report, and repair only affected corridors and nets until clean or no further gain.", "method": "method.md#stage-4-route", "output": "routing_summary"},
+    {"id": "route", "kind": "model", "title": "Route", "goal": "Run layout.autoroute preferring the floorplan, inspect layout.route_report and its RouteDiagnostics, apply targeted fork-verified revisions via plan.suggest/plan.propose/plan.decide, selectively unroute and reroute affected nets in a bounded closed loop monotonically improving the lexicographic A5 board objective.", "method": "method.md#stage-4-route", "output": "routing_summary"},
     {"id": "route_report", "kind": "tool", "title": "Route report", "call": "layout.route_report", "params": {}},
     {"id": "issues", "kind": "tool", "title": "Check issues", "call": "project.issues", "params": {"scope": {"kind": "all"}}},
     {"id": "summary", "kind": "result", "title": "Plan and route",

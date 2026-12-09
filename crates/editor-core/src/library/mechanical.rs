@@ -566,6 +566,7 @@ pub fn make_variant(
                     .map(|n| TerminalMap {
                         package_terminal: PackageTerminalId(n),
                         terminal: TerminalId(n),
+                        pin_delay: None,
                     })
                     .collect(),
                 footprints: vec![footprint],

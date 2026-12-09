@@ -45,6 +45,10 @@ pub const MAX_TUNE_MM: f64 = 1000.0;
 /// Segments within this angle are parallel, in sine.
 const PARALLEL_SIN: f64 = 0.017;
 
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 /// One net's routed length, mm.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 pub struct NetLength {
@@ -52,15 +56,130 @@ pub struct NetLength {
     pub tracks: f64,
     /// Via barrels between the layers the net uses there.
     pub vias: f64,
+    /// Equivalent package-internal pin delay length summed across the net's pads, mm.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub pin_delay: f64,
     pub total: f64,
     pub segments: usize,
     pub via_count: usize,
 }
 
-/// Every net's routed length (nets without copper are absent); see
-/// [`CopperGraph::net_lengths`].
+/// Speed of light in vacuum, mm per femtosecond (`c = 299,792,458 m/s`).
+const C_MM_PER_FS: f64 = 2.997_924_58e-4;
+
+/// Convert a declared [`PinDelay`] into equivalent electrical trace length (mm)
+/// on `layer` using the stackup's effective permittivity (or dielectric Dk).
+pub fn pin_delay_length_mm(
+    project: &Project,
+    layer: CopperLayer,
+    delay: crate::library::PinDelay,
+) -> f64 {
+    match delay {
+        crate::library::PinDelay::LengthNm { length_nm } => length_nm.to_mm_f64().max(0.0),
+        crate::library::PinDelay::DelayFs { delay_fs } => {
+            if delay_fs == 0 {
+                return 0.0;
+            }
+            let er_eff = effective_permittivity(project, layer);
+            (delay_fs as f64) * C_MM_PER_FS / er_eff.sqrt()
+        }
+    }
+}
+
+fn effective_permittivity(project: &Project, layer: CopperLayer) -> f64 {
+    if let Ok(line) = impedance::structure(&project.stackup, layer) {
+        let w = project.rules.track_width(None).value.max(0.05);
+        let eff = match line.structure {
+            impedance::Structure::Microstrip { h, er } => {
+                impedance::formulas::microstrip(w, h, line.t, er).1
+            }
+            impedance::Structure::EmbeddedMicrostrip { h, cover, er } => {
+                impedance::formulas::embedded_microstrip(w, h, line.t, cover, er).1
+            }
+            impedance::Structure::Stripline { er, .. } => er,
+        };
+        if eff.is_finite() && eff >= 1.0 {
+            return eff;
+        }
+    }
+    let mut sum_dk: f64 = 0.0;
+    let mut sum_t: f64 = 0.0;
+    for d in &project.stackup.dielectrics {
+        if let Some(dk) = d.dk
+            && dk.is_finite()
+            && dk >= 1.0
+            && d.thickness_mm.is_finite()
+            && d.thickness_mm > 0.0
+        {
+            sum_dk += dk * d.thickness_mm;
+            sum_t += d.thickness_mm;
+        }
+    }
+    if sum_t > 0.0 {
+        (sum_dk / sum_t).max(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Package-internal pin delay converted to equivalent length (mm) for one pad.
+pub(crate) fn pad_pin_delay_mm(project: &Project, pad: &super::WorldPad) -> f64 {
+    let Some(instance) = project.instance(pad.instance) else {
+        return 0.0;
+    };
+    let Ok(resolved) = crate::instances::resolve(&project.library, instance) else {
+        return 0.0;
+    };
+    let Some(physical) = resolved.physical else {
+        return 0.0;
+    };
+    let Some(pkg_term) = physical
+        .footprint
+        .definition
+        .pads
+        .iter()
+        .find(|p| p.id == pad.pad)
+        .and_then(|p| p.terminal)
+    else {
+        return 0.0;
+    };
+    let Some(delay) = physical.binding.definition.pin_delay_of(pkg_term) else {
+        return 0.0;
+    };
+    pin_delay_length_mm(project, pad.layer.into(), delay)
+}
+
+/// Sum of declared package-internal pin delays across connected pads on `net`, mm.
+pub fn net_pin_delay_mm(project: &Project, graph: &CopperGraph, net: Id) -> f64 {
+    graph
+        .pads()
+        .iter()
+        .filter(|p| p.net == net)
+        .map(|p| pad_pin_delay_mm(project, p))
+        .sum()
+}
+
+fn attach_pin_delays(
+    project: &Project,
+    graph: &CopperGraph,
+    copper: &mut BTreeMap<Id, NetLength>,
+) {
+    for (&net, entry) in copper.iter_mut() {
+        let pd = net_pin_delay_mm(project, graph, net);
+        if pd > 0.0 {
+            entry.pin_delay = pd;
+            entry.total = entry.tracks + entry.vias + pd;
+        }
+    }
+}
+
+/// Every net's routed length (nets without copper are absent); includes
+/// declared package-internal pin delays.
 pub fn net_lengths(project: &Project) -> BTreeMap<Id, NetLength> {
-    CopperGraph::of(project).net_lengths()
+    let graph = CopperGraph::of(project);
+    let mut out = graph.net_lengths();
+    attach_pin_delays(project, &graph, &mut out);
+    out
 }
 
 /// One net's routed length.
@@ -83,8 +202,10 @@ impl Measured {
 
     /// [`Measured::of`] with the signal paths of `pairs` alone.
     fn of_pairs(project: &Project, graph: &CopperGraph, pairs: &[DiffPair]) -> Self {
+        let mut copper = graph.net_lengths();
+        attach_pin_delays(project, graph, &mut copper);
         let mut out = Self {
-            copper: graph.net_lengths(),
+            copper,
             pairs: BTreeMap::new(),
             paths: BTreeMap::new(),
         };
@@ -127,10 +248,11 @@ pub fn signal_length(project: &Project, net: Id) -> f64 {
 pub fn signal_length_with(project: &Project, graph: &CopperGraph, net: Id) -> f64 {
     match project.rules.pair_of(net) {
         Some(_) => Measured::of(project, graph).length(net),
-        None => graph
-            .net_lengths()
-            .get(&net)
-            .map_or(0.0, |length| length.total),
+        None => {
+            let mut copper = graph.net_lengths();
+            attach_pin_delays(project, graph, &mut copper);
+            copper.get(&net).map_or(0.0, |length| length.total)
+        }
     }
 }
 
@@ -671,6 +793,7 @@ pub(crate) fn checks_from(
         }
     }
     single_ended_impedance(project, settings, &mut findings);
+    findings.extend(super::return_path::findings(project, graph.get()));
     findings
 }
 
@@ -1029,4 +1152,102 @@ pub fn validate(project: &Project) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod pin_delay_tests {
+    use super::*;
+    use crate::Engine;
+    use crate::library::PinDelay;
+    use crate::units::Nm;
+
+    #[test]
+    fn pin_delay_length_nm_and_delay_fs_plumb_into_net_lengths() {
+        let Ok(engine) = Engine::demo() else {
+            return;
+        };
+        let mut project = engine.project().clone();
+        let net_id = project
+            .nets
+            .iter()
+            .find(|n| n.terminals.len() >= 2)
+            .map(|n| n.id)
+            .unwrap_or(1);
+
+        // Route a dummy track on each demo net so `net_lengths` includes them.
+        for (idx, n) in project.nets.iter().enumerate() {
+            let y = 5.0 + idx as f64;
+            project.tracks.push(crate::model::Track {
+                id: 9500 + idx as u64,
+                net: n.id,
+                start: [5.0, y],
+                end: [15.0, y],
+                width: 0.25,
+                layer: CopperLayer::Top,
+                locked: false,
+            });
+        }
+
+        let base_map = net_lengths(&project);
+        let base_len = base_map.get(&net_id).cloned().unwrap_or(NetLength {
+            tracks: 0.0,
+            vias: 0.0,
+            pin_delay: 0.0,
+            total: 0.0,
+            segments: 0,
+            via_count: 0,
+        });
+        assert!(base_len.pin_delay.abs() < 1e-9);
+
+        // Attach a 2.5 mm `PinDelay::LengthNm` on the first binding terminal
+        // and a 10_000 fs (10 ps) `PinDelay::DelayFs` on the second terminal.
+        let delay_mm_expected = 2.5;
+        let delay_fs = 10_000u64;
+        let mut attached = 0usize;
+        for b in &mut project.library.bindings {
+            for tm in &mut b.definition.mappings {
+                if attached == 0 {
+                    tm.pin_delay = Some(PinDelay::LengthNm {
+                        length_nm: Nm::from_mm_f64_rounded(delay_mm_expected).unwrap_or(Nm::ZERO),
+                    });
+                    attached += 1;
+                } else if attached == 1 {
+                    tm.pin_delay = Some(PinDelay::DelayFs { delay_fs });
+                    attached += 1;
+                }
+            }
+        }
+        assert!(attached >= 2, "demo binding should have at least 2 terminals");
+
+        let with_len = net_lengths(&project);
+        let total_pin_delay: f64 = with_len.values().map(|l| l.pin_delay).sum();
+        let expected_fs_mm =
+            pin_delay_length_mm(&project, CopperLayer::Top, PinDelay::DelayFs { delay_fs });
+        assert!(
+            expected_fs_mm > 0.5 && expected_fs_mm < 3.5,
+            "10 ps should convert to ~1.5-3 mm equivalent length, got {expected_fs_mm}"
+        );
+        assert!(
+            total_pin_delay >= delay_mm_expected + expected_fs_mm - 1e-4,
+            "expected net_lengths to accumulate PinDelay (got {total_pin_delay})"
+        );
+        // Verify `total == tracks + vias + pin_delay` on every net.
+        for nl in with_len.values() {
+            assert!(
+                (nl.total - (nl.tracks + nl.vias + nl.pin_delay)).abs() < 1e-6,
+                "NetLength::total must include pin_delay"
+            );
+        }
+        // Verify `HalfPath::total()` includes `pin_delay`.
+        let hp = path::HalfPath {
+            from: "U1.1".into(),
+            to: "U2.1".into(),
+            tracks: 10.0,
+            vias: 1.6,
+            pin_delay: 2.5,
+            spans: BTreeMap::new(),
+            via_fill: false,
+        };
+        assert!((hp.total() - 14.1).abs() < 1e-9);
+    }
 }

@@ -329,6 +329,8 @@ declare_findings! {
     QuantityKindUnits => ("quantity_kind.units", Error, Some(Stage::Publish), "Units"),
     ReferenceMissing => ("reference.missing", Warning, None, "Missing from the project library"),
     ReferenceOwnerMismatch => ("reference.owner_mismatch", Error, Some(Stage::Publish), "Owned by another component"),
+    ReferencePlaneGap => ("reference_plane.gap", Warning, None, "Trace over reference plane gap"),
+    ReferencePlaneSplit => ("reference_plane.split", Warning, None, "Trace crosses reference plane split"),
     ResourceKind => ("resource.kind", Error, Some(Stage::Publish), "Kind"),
     ResourceLabel => ("resource.label", Error, Some(Stage::Publish), "Label"),
     ResourceRoleCapacity => ("resource.role_capacity", Error, Some(Stage::Publish), "Role capacity"),

@@ -8,6 +8,7 @@ use crate::diagnostics::ObjectRef;
 use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::limits::BoardRules;
+use crate::layout::return_path::ReferencePlaneIndex;
 use crate::layout::route_space::{LayerSpace, RouteSpace, SpaceObstacle, SpacePortal};
 use crate::model::CopperLayer;
 use schemars::JsonSchema;
@@ -72,6 +73,15 @@ pub struct TopoParams {
     pub banned_vias: BTreeSet<u32>,
     /// Counted expansion budget (deterministic, no wall clocks).
     pub max_expansions: usize,
+    /// When true, blind/buried/microvia sites may be traversed in addition to
+    /// through vias.
+    pub allow_non_through_vias: bool,
+    /// When true, portals crossing a reference-plane split or gap are refused
+    /// as hard constraints; otherwise plane splits incur `plane_split_penalty`.
+    pub needs_unbroken_reference: bool,
+    /// Soft cost penalty (mm) added when crossing an adjacent reference-plane
+    /// split while `needs_unbroken_reference` is false.
+    pub plane_split_penalty: f64,
 }
 
 impl TopoParams {
@@ -95,8 +105,23 @@ impl TopoParams {
     }
 }
 
-/// Optional per-portal extra cost, soft multipliers, and overuse permission
-/// used by PathFinder global routing (Slice A4a) and floorplan guidance.
+/// Per-via-site congestion penalty table (PathFinder v2 present + history).
+#[derive(Clone, Debug, Default)]
+pub struct ViaSitePricing {
+    /// Additional additive cost penalty per `via_site` index, mm.
+    pub penalties: Vec<f64>,
+}
+
+impl ViaSitePricing {
+    pub fn penalty(&self, via_idx: usize) -> f64 {
+        let p = self.penalties.get(via_idx).copied().unwrap_or(0.0);
+        if p.is_finite() && p > 0.0 { p } else { 0.0 }
+    }
+}
+
+/// Optional per-portal extra cost, soft multipliers, via-site congestion
+/// pricing, and overuse permission used by PathFinder global routing (Slice
+/// A4a/A4c) and floorplan guidance.
 #[derive(Clone, Debug, Default)]
 pub struct PortalPricing {
     /// Additional additive cost penalty per `(layer_idx, portal_id)`.
@@ -105,6 +130,8 @@ pub struct PortalPricing {
     /// (`1.0` when unset; `< 1.0` discounts floorplan corridors/areas, `> 1.0`
     /// softly deters crossing Quiet/KeepClear/Isolation areas for non-members).
     pub multipliers: Vec<Vec<f64>>,
+    /// PathFinder v2 via-site congestion penalties (present + history).
+    pub via_pricing: ViaSitePricing,
     /// When true, portals with `clear_width_mm > 0` may be crossed even if
     /// their static single-net capacity is tight (negotiated congestion
     /// resolves overuse across rounds).
@@ -144,11 +171,18 @@ impl PortalPricing {
     }
 }
 
-/// Precomputed lookup of candidate via sites per `(layer_idx, region_id)`.
+/// Precomputed lookup of candidate via sites per `(layer_idx, region_id)` and
+/// adjacent reference-plane split/gap flags per `(layer_idx, portal_id)`.
 #[derive(Clone, Debug, Default)]
 pub struct SpaceGraphAux {
     /// For each layer index in `RouteSpace::layers`, map `region_id -> via_site indices`.
     pub region_vias: Vec<Vec<Vec<usize>>>,
+    /// True when crossing portal `(layer_idx, portal_id)` traverses an adjacent
+    /// reference-plane split (two distinct reference nets).
+    pub portal_split: Vec<Vec<bool>>,
+    /// True when crossing portal `(layer_idx, portal_id)` traverses an adjacent
+    /// reference-plane gap (no adjacent plane copper).
+    pub portal_gap: Vec<Vec<bool>>,
 }
 
 impl SpaceGraphAux {
@@ -169,7 +203,67 @@ impl SpaceGraphAux {
                 }
             }
         }
-        Self { region_vias }
+        Self {
+            region_vias,
+            portal_split: Vec::new(),
+            portal_gap: Vec::new(),
+        }
+    }
+
+    /// Build `SpaceGraphAux` with precomputed adjacent reference-plane split and
+    /// gap coverage for every portal edge.
+    pub fn with_reference_planes(space: &RouteSpace, ref_index: &ReferencePlaneIndex) -> Self {
+        let mut aux = Self::of(space);
+        let mut portal_split = Vec::with_capacity(space.layers.len());
+        let mut portal_gap = Vec::with_capacity(space.layers.len());
+        for ls in &space.layers {
+            let mut splits = vec![false; ls.portals.len()];
+            let mut gaps = vec![false; ls.portals.len()];
+            if ref_index.has_adjacent_computed_plane(ls.layer) {
+                for (pid, p) in ls.portals.iter().enumerate() {
+                    if p.is_constraint {
+                        continue;
+                    }
+                    let (Some(r0), Some(r1)) = (p.regions[0], p.regions[1]) else {
+                        continue;
+                    };
+                    let (Some(reg0), Some(reg1)) = (
+                        ls.regions.get(r0 as usize),
+                        ls.regions.get(r1 as usize),
+                    ) else {
+                        continue;
+                    };
+                    let (is_split, is_gap) = ref_index.portal_crosses_split_or_gap(
+                        ls.layer,
+                        reg0.centroid,
+                        reg1.centroid,
+                    );
+                    splits[pid] = is_split;
+                    gaps[pid] = is_gap;
+                }
+            }
+            portal_split.push(splits);
+            portal_gap.push(gaps);
+        }
+        aux.portal_split = portal_split;
+        aux.portal_gap = portal_gap;
+        aux
+    }
+
+    pub fn portal_crosses_split(&self, layer_idx: usize, portal_id: u32) -> bool {
+        self.portal_split
+            .get(layer_idx)
+            .and_then(|v| v.get(portal_id as usize))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn portal_over_gap(&self, layer_idx: usize, portal_id: u32) -> bool {
+        self.portal_gap
+            .get(layer_idx)
+            .and_then(|v| v.get(portal_id as usize))
+            .copied()
+            .unwrap_or(false)
     }
 }
 
@@ -432,8 +526,15 @@ pub fn find_path(
     }
     let h_scale = min_scale.clamp(0.1, 1.0);
 
-    let via_cap = params.max_vias.min(4) as u8;
-    let mut best_g: BTreeMap<NodeKey, f64> = BTreeMap::new();
+    let via_cap = params.max_vias.min(u8::MAX as u32) as u8;
+    // Pareto frontier `(vias, best_cost)` per `(layer_idx, region)`:
+    // any arrival `(v2, g2)` with an existing `(v1, g1)` satisfying
+    // `v1 <= v2 && g1 <= g2` is strictly dominated and pruned in O(1).
+    let mut pareto: Vec<Vec<Vec<(u8, f64)>>> = space
+        .layers
+        .iter()
+        .map(|l| vec![Vec::new(); l.regions.len()])
+        .collect();
     let mut parent: BTreeMap<NodeKey, (ParentEdge, Point)> = BTreeMap::new();
     let mut heap: BinaryHeap<Reverse<(u64, u64, NodeKey)>> = BinaryHeap::new();
 
@@ -444,7 +545,16 @@ pub fn find_path(
             .map_or(0.0, |ls| (params.layer_factor(ls.layer) - 1.0) * 0.25);
         let g = layer_penalty;
         let h = euclid(pt, end) * h_scale;
-        best_g.insert(key, g);
+        if let Some(entries) = pareto
+            .get_mut(key.layer_idx)
+            .and_then(|v| v.get_mut(key.region as usize))
+        {
+            if entries.iter().any(|&(v, old)| v <= key.vias && old <= g + 1e-9) {
+                continue;
+            }
+            entries.retain(|&(v, old)| !(v >= key.vias && old >= g - 1e-9));
+            entries.push((key.vias, g));
+        }
         parent.insert(key, (ParentEdge::Start, pt));
         heap.push(Reverse((cost_key(g + h), cost_key(g), key)));
     }
@@ -453,7 +563,16 @@ pub fn find_path(
     let mut goal_reached: Option<(NodeKey, f64)> = None;
 
     while let Some(Reverse((_, g_quant, cur))) = heap.pop() {
-        let Some(&cur_g) = best_g.get(&cur) else {
+        let Some(cur_g) = pareto
+            .get(cur.layer_idx)
+            .and_then(|v| v.get(cur.region as usize))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|&&(v, _)| v == cur.vias)
+                    .map(|&(_, g)| g)
+            })
+        else {
             continue;
         };
         if cost_key(cur_g) < g_quant {
@@ -492,6 +611,11 @@ pub fn find_path(
             if !portal_passable(ls, portal, rules, params, pricing.allow_overuse) {
                 continue;
             }
+            let crosses_split = aux.portal_crosses_split(cur.layer_idx, pid);
+            let over_gap = aux.portal_over_gap(cur.layer_idx, pid);
+            if params.needs_unbroken_reference && (crosses_split || over_gap) {
+                continue;
+            }
             let mid = portal.midpoint();
             let step_dist = euclid(cur_pt, mid).max(0.01);
             let corr = if params.corridor_portals.contains(&(ls.layer, pid)) {
@@ -505,15 +629,30 @@ pub fn find_path(
             } else {
                 corr * mult
             };
-            let congestion = pricing.penalty(cur.layer_idx, pid);
+            let split_pen = if crosses_split && params.plane_split_penalty.is_finite() {
+                params.plane_split_penalty.max(0.0)
+            } else {
+                0.0
+            };
+            let congestion = pricing.penalty(cur.layer_idx, pid) + split_pen;
             let next_g = cur_g + step_dist * l_factor * portal_scale + congestion;
             let next_key = NodeKey {
                 layer_idx: cur.layer_idx,
                 region: next_reg,
                 vias: cur.vias,
             };
-            if best_g.get(&next_key).is_none_or(|&old| next_g + 1e-9 < old) {
-                best_g.insert(next_key, next_g);
+            if let Some(entries) = pareto
+                .get_mut(next_key.layer_idx)
+                .and_then(|v| v.get_mut(next_key.region as usize))
+            {
+                if entries
+                    .iter()
+                    .any(|&(v, old)| v <= next_key.vias && old <= next_g + 1e-9)
+                {
+                    continue;
+                }
+                entries.retain(|&(v, old)| !(v >= next_key.vias && old >= next_g - 1e-9));
+                entries.push((next_key.vias, next_g));
                 parent.insert(
                     next_key,
                     (
@@ -540,12 +679,14 @@ pub fn find_path(
                 let Some(site) = space.via_sites.get(vi) else {
                     continue;
                 };
-                if params.banned_vias.contains(&site.id)
+                if (!params.allow_non_through_vias && !site.kind.is_through())
+                    || params.banned_vias.contains(&site.id)
                     || site.max_diameter_mm + 1e-6 < params.via_diameter
                 {
                     continue;
                 }
                 let step_to_via = euclid(cur_pt, site.position) * l_factor;
+                let via_congestion = pricing.via_pricing.penalty(vi);
                 for (&target_layer, &target_region) in &site.region_by_layer {
                     let Some(&target_li) = layer_indices.get(&target_layer) else {
                         continue;
@@ -559,14 +700,24 @@ pub fn find_path(
                     if !region_traversable(target_ls, target_region, params) {
                         continue;
                     }
-                    let next_g = cur_g + step_to_via + params.via_cost;
+                    let next_g = cur_g + step_to_via + params.via_cost + via_congestion;
                     let next_key = NodeKey {
                         layer_idx: target_li,
                         region: target_region,
                         vias: cur.vias + 1,
                     };
-                    if best_g.get(&next_key).is_none_or(|&old| next_g + 1e-9 < old) {
-                        best_g.insert(next_key, next_g);
+                    if let Some(entries) = pareto
+                        .get_mut(next_key.layer_idx)
+                        .and_then(|v| v.get_mut(next_key.region as usize))
+                    {
+                        if entries
+                            .iter()
+                            .any(|&(v, old)| v <= next_key.vias && old <= next_g + 1e-9)
+                        {
+                            continue;
+                        }
+                        entries.retain(|&(v, old)| !(v >= next_key.vias && old >= next_g - 1e-9));
+                        entries.push((next_key.vias, next_g));
                         parent.insert(
                             next_key,
                             (

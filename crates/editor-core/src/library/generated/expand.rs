@@ -343,6 +343,7 @@ pub fn definitions(
                         terminal: TerminalId(
                             terminals.of(&format!("t:{}", entry.terminal), "terminal")?,
                         ),
+                        pin_delay: None,
                     })
                 })
                 .collect::<Result<_>>()?;

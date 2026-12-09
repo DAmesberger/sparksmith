@@ -16,10 +16,9 @@ use sparksmith_core::layout::LayoutCommand;
 use sparksmith_core::layout::autoroute::{
     AutorouteBrief, AutorouteReport, ConnectReport, RouteConnectRequest, RouteReport,
     RoutingProfile, UnrouteReport, UnrouteRequest, plan_autoroute, plan_route_connect,
-    route_report, unroute,
+    route_report_diagnosed, unroute,
 };
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
-use std::collections::{BTreeMap, BTreeSet};
 
 /// Parameters for `layout.route_connect`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -186,8 +185,8 @@ impl Session {
     }
 
     pub(super) fn route_report(&self) -> Result<Value> {
-        let report: RouteReport =
-            route_report(self.engine.project(), &BTreeMap::new(), &BTreeSet::new());
+        let profile = load_profile("default").unwrap_or_default();
+        let report: RouteReport = route_report_diagnosed(self.engine.project(), &profile);
         Ok(serde_json::to_value(report)?)
     }
 }

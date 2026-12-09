@@ -7,6 +7,7 @@
 //!   (`board.rs`) and per-net status reporting (`report.rs`).
 pub mod board;
 pub mod connect;
+pub mod diagnostics;
 pub mod floorplan;
 pub mod funnel;
 pub mod global;
@@ -19,11 +20,18 @@ pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
 pub use connect::{
     ConnectReport, RouteConnectRequest, diff_route_edits, plan_route_connect, route_connect,
 };
+pub use diagnostics::{
+    BottleneckPart, CorridorTelemetry, LayerSaturation, PortalOverflow, RepairOption,
+    ReturnPathBreak, ReturnPathBreakKind, RouteDiagnostics, build_diagnostics, diagnose_board,
+};
 pub use floorplan::{FloorplanGuidance, FloorplanNetHint, nets_leaving_floorplan_corridors};
-pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global};
+pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context};
 pub use profile::RoutingProfile;
-pub use report::{NetRouteRow, NetRouteStatus, RouteReport, route_report};
-pub use topo::{CutObstacle, CutReport};
+pub use report::{
+    NetRouteRow, NetRouteStatus, RouteReport, route_report, route_report_diagnosed,
+    route_report_with_diagnostics,
+};
+pub use topo::{CutObstacle, CutReport, ViaSitePricing};
 pub use unroute::{UnrouteReport, UnrouteRequest};
 
 #[cfg(test)]

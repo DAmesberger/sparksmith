@@ -18,6 +18,7 @@ use super::profiles::{NetProfilesReport, compute_net_profiles};
 use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance};
 use crate::ids::Id;
 use crate::instances;
+use crate::layout::dc_drop::{self, DcContact, DcDropRequest, DcDropResult, ViaBarrelSpec};
 use crate::layout::physical::{HoleFeature, HoleOwner, LandOwner};
 use crate::layout::{self, impedance, physical, placed_keepouts};
 use crate::library::graphics::{DrawingLayer, Item};
@@ -227,6 +228,8 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
                 project,
                 &board,
                 &profiles,
+                &placements_by_instance,
+                &rough_by_instance,
                 rail,
                 branch,
                 &branch_key,
@@ -2111,10 +2114,13 @@ fn collect_segment_ring_cuts(a: Point, b: Point, ring: &[Point], ts: &mut Vec<f6
 // 6. CurrentWidth
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn eval_current_width(
     project: &Project,
     board: &SolvedBoard,
     profiles: &NetProfilesReport,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
     rail: &PowerRailPlan,
     branch: &PowerBranch,
     branch_key: &str,
@@ -2311,21 +2317,78 @@ fn eval_current_width(
                 reason,
             }
         }
-        PowerCarrier::Plane { .. } => PlanNote {
-            id,
-            kind: NoteKind::CurrentWidth,
-            status: NoteStatus::NotEstimated,
-            element_id: Some(rail.net),
-            layer: Some(layer),
-            title,
-            need: Some(fmt_mm(need_mm)),
-            have: None,
-            margin: None,
-            need_value: Some(need_mm),
-            have_value: None,
-            unit: Some("mm".into()),
-            reason: "plane current carrying capacity requires the resistance solver".into(),
-        },
+        PowerCarrier::Plane { layer: plane_layer } => {
+            let Some((dc, ep_source)) = solve_planar_branch_dc_drop(
+                project,
+                board,
+                placements,
+                roughs,
+                rail,
+                branch,
+                *plane_layer,
+                foil_mm,
+                current_a,
+            ) else {
+                return PlanNote {
+                    id,
+                    kind: NoteKind::CurrentWidth,
+                    status: NoteStatus::NotEstimated,
+                    element_id: Some(rail.net),
+                    layer: Some(layer),
+                    title,
+                    need: Some(fmt_mm(need_mm)),
+                    have: None,
+                    margin: None,
+                    need_value: Some(need_mm),
+                    have_value: None,
+                    unit: Some("mm".into()),
+                    reason: "plane branch endpoints unknown".into(),
+                };
+            };
+            // Effective uniform width at peak plane current density J_max:
+            //   w_eff = I / (J_max * t_foil).
+            let have_mm = if dc.j_max_a_per_mm2 > 1e-12 {
+                current_a / (dc.j_max_a_per_mm2 * foil_mm)
+            } else {
+                need_mm
+            };
+            let margin_mm = have_mm - need_mm;
+            let status = if margin_mm >= -EPS_MM {
+                NoteStatus::Fits
+            } else {
+                NoteStatus::Short
+            };
+            let hs = dc.hotspot.to_mm_f64();
+            let reason = format!(
+                "{current_a:.3} A at {rise_c:.1} °C rise on {} ({foil_um:.0} µm Cu; {} {}, {}) needs {} equivalent width; DC-drop solver ({ep_source}) gives R = {:.1} mΩ, ΔV = {:.2} mV, peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm (effective width {}).",
+                layer.name(),
+                table.source,
+                table.edition,
+                table.figure,
+                fmt_mm(need_mm),
+                dc.r_eq_ohm * 1000.0,
+                dc.delta_v_v * 1000.0,
+                dc.j_max_a_per_mm2,
+                hs[0],
+                hs[1],
+                fmt_mm(have_mm),
+            );
+            PlanNote {
+                id,
+                kind: NoteKind::CurrentWidth,
+                status,
+                element_id: Some(rail.net),
+                layer: Some(layer),
+                title,
+                need: Some(fmt_mm(need_mm)),
+                have: Some(fmt_mm(have_mm)),
+                margin: Some(fmt_signed_mm(margin_mm)),
+                need_value: Some(need_mm),
+                have_value: Some(have_mm),
+                unit: Some("mm".into()),
+                reason,
+            }
+        }
     }
 }
 
@@ -2498,14 +2561,110 @@ fn eval_voltage_drop(
 
     let (width_nm, layer) = match branch.carrier {
         PowerCarrier::Pour { .. } | PowerCarrier::Plane { .. } => {
-            return not_estimated_note(
-                id,
-                NoteKind::VoltageDrop,
-                Some(rail.net),
-                branch_layer,
-                title,
-                "pour and plane voltage drop requires the resistance solver",
+            let Some(layer) = branch_layer else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::VoltageDrop,
+                    Some(rail.net),
+                    None,
+                    title,
+                    "branch layer could not be resolved",
+                );
+            };
+            let Some(current_ua) =
+                resolve_authoritative_branch_current_ua(profiles, rail, branch).filter(|&c| c > 0)
+            else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::VoltageDrop,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "branch current unknown",
+                );
+            };
+            let Some(foil_mm) = project
+                .stackup
+                .copper_span(layer)
+                .map(|(lo, hi)| hi - lo)
+                .filter(|t| t.is_finite() && *t > 0.0)
+            else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::VoltageDrop,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "copper foil thickness unavailable on branch layer",
+                );
+            };
+            let current_a = f64::from(current_ua) / 1_000_000.0;
+            let Some((dc, ep_source)) = solve_planar_branch_dc_drop(
+                project,
+                board,
+                placements,
+                roughs,
+                rail,
+                branch,
+                layer,
+                foil_mm,
+                current_a,
+            ) else {
+                return not_estimated_note(
+                    id,
+                    NoteKind::VoltageDrop,
+                    Some(rail.net),
+                    Some(layer),
+                    title,
+                    "branch endpoints unknown (no matching part or area positions)",
+                );
+            };
+            let v_drop_mv = dc.delta_v_v * 1000.0;
+            let voltage_mv = rail.voltage_mv.or_else(|| {
+                profiles
+                    .net(rail.net)
+                    .and_then(|p| p.voltage_mv.authoritative().copied())
+            });
+            let (have_text, pct_suffix) = match voltage_mv {
+                Some(v_mv) if v_mv > 0 => {
+                    let pct = (v_drop_mv / v_mv as f64) * 100.0;
+                    (
+                        format!("{v_drop_mv:.2} mV ({pct:.2}%)"),
+                        format!(" ({pct:.2}% of {:.2} V)", v_mv as f64 / 1000.0),
+                    )
+                }
+                _ => (format!("{v_drop_mv:.2} mV"), String::new()),
+            };
+            let carrier_word = match branch.carrier {
+                PowerCarrier::Pour { .. } => "Pour",
+                PowerCarrier::Plane { .. } => "Plane",
+                PowerCarrier::Track { .. } => "Track",
+            };
+            let foil_um = foil_mm * 1000.0;
+            let r_mohm = dc.r_eq_ohm * 1000.0;
+            let hs = dc.hotspot.to_mm_f64();
+            let reason = format!(
+                "{carrier_word} on {} ({foil_um:.0} µm Cu, {ep_source}): R_eq = {r_mohm:.2} mΩ at {current_a:.3} A gives {v_drop_mv:.2} mV drop{pct_suffix}; peak J = {:.1} A/mm² at ({:.1}, {:.1}) mm.",
+                layer.name(),
+                dc.j_max_a_per_mm2,
+                hs[0],
+                hs[1],
             );
+            return PlanNote {
+                id,
+                kind: NoteKind::VoltageDrop,
+                status: NoteStatus::Fits,
+                element_id: Some(rail.net),
+                layer: Some(layer),
+                title,
+                need: None,
+                have: Some(have_text),
+                margin: None,
+                need_value: None,
+                have_value: Some(v_drop_mv),
+                unit: Some("mV".into()),
+                reason,
+            };
         }
         PowerCarrier::Track { width_nm, layer } => (width_nm, layer),
     };
@@ -2678,6 +2837,140 @@ fn resolve_branch_length_mm(
     }
 
     None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_planar_branch_dc_drop(
+    project: &Project,
+    board: &SolvedBoard,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    rail: &PowerRailPlan,
+    branch: &PowerBranch,
+    layer: CopperLayer,
+    foil_mm: f64,
+    current_a: f64,
+) -> Option<(DcDropResult, String)> {
+    // 1. Resolve source/sink coordinates from `branch.from`/`branch.to`, else rail source/loads.
+    let (sources, sinks, ep_source) = if let (Some(p_from), Some(p_to)) = (
+        resolve_named_point(project, board, placements, roughs, layer, &branch.from),
+        resolve_named_point(project, board, placements, roughs, layer, &branch.to),
+    ) {
+        (
+            vec![DcContact {
+                position: p_from,
+                radius_mm: 0.6,
+                thermal_spokes: None,
+            }],
+            vec![DcContact {
+                position: p_to,
+                radius_mm: 0.6,
+                thermal_spokes: None,
+            }],
+            format!("{} to {}", branch.from, branch.to),
+        )
+    } else if let Some(src_id) = rail.source_instance
+        && let Some(p_src) = instance_position_mm(placements, roughs, src_id)
+    {
+        let sink_pts: Vec<DcContact> = rail
+            .loads
+            .iter()
+            .filter_map(|l| instance_position_mm(placements, roughs, l.instance))
+            .map(|position| DcContact {
+                position,
+                radius_mm: 0.6,
+                thermal_spokes: None,
+            })
+            .collect();
+        if sink_pts.is_empty() {
+            return None;
+        }
+        let src_name = project
+            .instance(src_id)
+            .map_or("source", |i| i.designator.as_str());
+        (
+            vec![DcContact {
+                position: p_src,
+                radius_mm: 0.6,
+                thermal_spokes: None,
+            }],
+            sink_pts,
+            format!("{src_name} to loads"),
+        )
+    } else {
+        return None;
+    };
+
+    // 2. Gather conducting copper regions: computed fills on `layer` for `rail.net`
+    //    take precedence; otherwise use the PlanArea polygon (Pour) or board outline (Plane).
+    let mut regions: Vec<Vec<Vec<Point>>> = Vec::new();
+    for fill in &project.fills {
+        if fill.layer == layer
+            && fill.net == Some(rail.net)
+            && let Some(computed) = &fill.computed
+        {
+            for r in &computed.regions {
+                let mut rings = Vec::with_capacity(1 + r.holes.len());
+                rings.push(r.outer.clone());
+                rings.extend(r.holes.iter().cloned());
+                regions.push(rings);
+            }
+        }
+    }
+    if regions.is_empty() {
+        match &branch.carrier {
+            PowerCarrier::Pour { area } => {
+                let (area_layer_map, plan_area) = find_area_by_id(project, *area)?;
+                let ring = loop_polygon_on_board(board, area_layer_map, &plan_area.boundary)?;
+                let pts: Vec<Point> = ring.iter().map(|p| p.to_mm_f64()).collect();
+                if pts.len() < 3 {
+                    return None;
+                }
+                regions.push(vec![pts]);
+            }
+            PowerCarrier::Plane { .. } => {
+                let outer = flatten(&board.outer, OUTLINE_FLATTEN_MM);
+                if outer.len() < 3 {
+                    return None;
+                }
+                let mut rings = vec![outer];
+                for cutout in &board.cutouts {
+                    let hole = flatten(&cutout.outline, OUTLINE_FLATTEN_MM);
+                    if hole.len() >= 3 {
+                        rings.push(hole);
+                    }
+                }
+                regions.push(rings);
+            }
+            PowerCarrier::Track { .. } => return None,
+        }
+    }
+
+    // 3. Optional via barrel resistance when `branch.via_count` is stated.
+    let via_barrels = branch.via_count.filter(|&n| n > 0).map(|count| {
+        let class = layout::net_class(project, rail.net);
+        let (drill_mm, _) = project.rules.via_size(class).value;
+        let span_mm = project.stackup.thickness_mm().max(0.2);
+        ViaBarrelSpec {
+            count: count as usize,
+            drill_mm,
+            plating_mm: 0.020,
+            span_mm,
+        }
+    });
+
+    let res = dc_drop::solve_dc_drop(&DcDropRequest {
+        regions,
+        foil_thickness_mm: foil_mm,
+        resistivity_ohm_mm: COPPER_RESISTIVITY_OHM_MM,
+        sources,
+        sinks,
+        current_a,
+        via_barrels,
+        max_grid_axis: 64,
+    })?;
+
+    Some((res, ep_source))
 }
 
 fn instance_position_mm(

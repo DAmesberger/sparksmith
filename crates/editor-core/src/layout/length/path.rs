@@ -49,6 +49,8 @@ pub struct HalfPath {
     pub tracks: f64,
     /// Via barrels on the path, mm.
     pub vias: f64,
+    /// Equivalent package-internal pin delay length across the two endpoint pads, mm.
+    pub pin_delay: f64,
     /// The stretches of each track on the path, as distances from its start.
     pub spans: BTreeMap<Id, Vec<(f64, f64)>>,
     /// The path runs through a fill island.
@@ -57,7 +59,7 @@ pub struct HalfPath {
 
 impl HalfPath {
     pub fn total(&self) -> f64 {
-        self.tracks + self.vias
+        self.tracks + self.vias + self.pin_delay
     }
 }
 
@@ -110,6 +112,13 @@ impl Half<'_> {
             .map_or_else(String::new, |pad| pad_name(self.project, self.names, pad))
     }
 
+    fn pad_delay_mm(&self, vertex: usize) -> f64 {
+        self.paths
+            .pad_at(vertex)
+            .and_then(|p| self.graph.pads().get(p.pad))
+            .map_or(0.0, |pad| super::pad_pin_delay_mm(self.project, pad))
+    }
+
     /// Lay the path `edges` between pads `start` and `end` out as a
     /// [`HalfPath`].
     fn half(&self, start: usize, end: usize, edges: &[usize]) -> HalfPath {
@@ -118,6 +127,7 @@ impl Half<'_> {
             to: self.label(end),
             tracks: 0.0,
             vias: 0.0,
+            pin_delay: self.pad_delay_mm(start) + self.pad_delay_mm(end),
             spans: BTreeMap::new(),
             via_fill: false,
         };

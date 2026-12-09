@@ -33,12 +33,25 @@ use std::collections::VecDeque;
 
 mod pair;
 
-/// Most generations of pushes (the step pushes, the pushed push, …).
-pub(super) const MAX_DEPTH: usize = 8;
-/// Most single pushes one shove makes.
-pub(super) const MAX_SHOVES: usize = 96;
-/// Most collision queries one shove makes before it gives up.
-pub(super) const MAX_PROBES: usize = 1_500;
+/// Counted push-and-shove budgets (populated from `RoutingProfile` defaults).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShoveBudget {
+    pub max_depth: usize,
+    pub max_shoves: usize,
+    pub max_probes: usize,
+}
+
+impl Default for ShoveBudget {
+    fn default() -> Self {
+        let profile = crate::layout::autoroute::RoutingProfile::default();
+        Self {
+            max_depth: profile.shove_max_depth,
+            max_shoves: profile.shove_max_shoves,
+            max_probes: profile.shove_max_probes,
+        }
+    }
+}
+
 /// Most immovable obstacles merged into one push's hull.
 const MAX_MERGES: usize = 4;
 /// Most tracks one chain gathers.
@@ -75,11 +88,21 @@ fn piece(ctx: &Ctx<'_>, state: &State, pusher: Pusher, k: usize) -> Option<Piece
 /// Push everything the fixed copper of `state` collides with out of its
 /// way. `Err` names what could not move.
 pub(super) fn shove(ctx: &Ctx<'_>, state: &mut State) -> Result<(), Hit> {
+    shove_with_budget(ctx, state, ShoveBudget::default())
+}
+
+/// Push everything the fixed copper of `state` collides with out of its
+/// way under explicit counted `budget`. `Err` names what could not move.
+pub(super) fn shove_with_budget(
+    ctx: &Ctx<'_>,
+    state: &mut State,
+    budgets: ShoveBudget,
+) -> Result<(), Hit> {
     let mut queue: VecDeque<(Pusher, usize)> = (0..state.fixed.len())
         .map(|f| (Pusher::Fixed(f), 0))
         .collect();
-    let mut budget = MAX_SHOVES;
-    let stop = ctx.probes.get().saturating_add(MAX_PROBES);
+    let mut budget = budgets.max_shoves;
+    let stop = ctx.probes.get().saturating_add(budgets.max_probes);
     while let Some((pusher, depth)) = queue.pop_front() {
         let mut k = 0;
         while k < pieces(state, pusher) {
@@ -106,7 +129,7 @@ pub(super) fn shove(ctx: &Ctx<'_>, state: &mut State) -> Result<(), Hit> {
                     break;
                 };
                 if !ctx.movable(state, hit.target)
-                    || depth + 1 > MAX_DEPTH
+                    || depth + 1 > budgets.max_depth
                     || budget == 0
                     || ctx.probes.get() > stop
                 {

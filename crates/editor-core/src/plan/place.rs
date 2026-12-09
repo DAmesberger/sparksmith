@@ -179,6 +179,9 @@ struct LocalPartFootprint {
     courtyards: Vec<(Side, Vec<Point>)>,
     /// Pad copper/hole outlines in datum-local mm coordinates.
     pads: Vec<(PadLayerKind, Vec<Point>)>,
+    /// Connected copper pads `(net_id, datum_local_center_mm)` for HPWL and
+    /// airwire-crossing placement scoring.
+    net_pads: Vec<(Id, Point)>,
     /// Axis-aligned bounds in datum-local mm coordinates (union of courtyards & pads).
     local_bounds: Bounds,
     /// Approximate courtyard area in um² for deterministic large-first ordering.
@@ -266,6 +269,26 @@ impl LocalPartFootprint {
             courtyards.push((Side::Component, vec![c[0], c[1], c[2], c[3]]));
         }
 
+        // Collect connected pad centres in datum-local coordinates for HPWL
+        // and airwire-crossing placement scoring.
+        let mut net_by_terminal: BTreeMap<crate::ids::TerminalId, Id> = BTreeMap::new();
+        for net in &project.nets {
+            for ep in &net.terminals {
+                if ep.instance == instance {
+                    net_by_terminal.insert(ep.terminal, net.id);
+                }
+            }
+        }
+        let mut net_pads: Vec<(Id, Point)> = Vec::new();
+        for pad in &footprint.pads {
+            if let Some(pkg_term) = pad.terminal
+                && let Some(term) = physical.binding.definition.terminal_of(pkg_term)
+                && let Some(&net_id) = net_by_terminal.get(&term)
+            {
+                net_pads.push((net_id, to_datum.apply(pad.position())));
+            }
+        }
+
         let local_bounds =
             union_bounds.unwrap_or_else(|| Bounds::point([0.0, 0.0]).inflated(FALLBACK_HALF_MM));
         let size = local_bounds.size();
@@ -274,6 +297,7 @@ impl LocalPartFootprint {
         Some(Self {
             courtyards,
             pads,
+            net_pads,
             local_bounds,
             area_um2,
         })
@@ -285,6 +309,7 @@ impl LocalPartFootprint {
         Self {
             courtyards: vec![(Side::Component, vec![c[0], c[1], c[2], c[3]])],
             pads: Vec::new(),
+            net_pads: Vec::new(),
             local_bounds,
             area_um2: 4_000_000,
         }
@@ -2188,6 +2213,23 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
     let mut placed_results: Vec<PlacedPartResult> = Vec::new();
     let mut operations: Vec<LayoutCommand> = Vec::new();
 
+    // Precompute tight cut-portal midpoints on the existing placed board so
+    // the placer softly repulses new placements away from congested bottlenecks.
+    let cut_points: Vec<Point> = if !project.placements.is_empty() {
+        let space = crate::layout::route_space::RouteSpace::of(project);
+        let mut pts = Vec::new();
+        for ls in &space.layers {
+            for p in &ls.portals {
+                if !p.is_constraint && p.default_capacity == 0 && p.clear_width_mm > 1e-4 {
+                    pts.push(p.midpoint());
+                }
+            }
+        }
+        pts
+    } else {
+        Vec::new()
+    };
+
     for id in ordered_targets {
         let Some(fp) = footprints.get(&id) else {
             unplaceable.push(UnplaceablePart {
@@ -2226,6 +2268,30 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
         let candidate_rotations = candidate_rotations_for(id, anchor_pose.rotation, &intents);
         let side = anchor_pose.side;
 
+        // Collect already-placed neighbor pad coordinates on nets shared with `id`.
+        let shared_nets: BTreeSet<Id> = fp.net_pads.iter().map(|(n, _)| *n).collect();
+        let mut neighbor_pads: BTreeMap<Id, Vec<Point>> = BTreeMap::new();
+        if !shared_nets.is_empty() {
+            for (&other_id, &other_pose) in &final_poses {
+                if other_id == id {
+                    continue;
+                }
+                let Some(other_fp) = footprints.get(&other_id) else {
+                    continue;
+                };
+                let tr = LocalPartFootprint::pose_transform(
+                    other_pose.position.to_mm_f64(),
+                    other_pose.rotation,
+                    other_pose.side,
+                );
+                for &(net_id, local_pt) in &other_fp.net_pads {
+                    if shared_nets.contains(&net_id) {
+                        neighbor_pads.entry(net_id).or_default().push(tr.apply(local_pt));
+                    }
+                }
+            }
+        }
+
         let ctx = SearchContext {
             instance: id,
             fp,
@@ -2239,6 +2305,8 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
             intents: &intents,
             final_poses: &final_poses,
             keep_clear_areas: &keep_clear_areas,
+            neighbor_pads: &neighbor_pads,
+            cut_points: &cut_points,
             pad_edge_clearance,
             courtyard_clearance,
             pad_clearance,
@@ -2440,18 +2508,29 @@ struct SearchContext<'a> {
     intents: &'a IntentIndex,
     final_poses: &'a BTreeMap<Id, Pose>,
     keep_clear_areas: &'a [&'a ResolvedArea],
+    neighbor_pads: &'a BTreeMap<Id, Vec<Point>>,
+    cut_points: &'a [Point],
     pad_edge_clearance: f64,
     courtyard_clearance: f64,
     pad_clearance: f64,
 }
 
-/// Canonical deterministic score for a legal candidate pose: lower is better.
-/// `(hard_intent_violations, shortfall_um, keep_clear_penalty, dist2_to_anchor_nm2, rot_idx, x_nm, y_nm)`
+/// Repulsion radius around congested routing cuts for placement scoring, mm.
+const CUT_REPULSION_RADIUS_MM: f64 = 2.0;
+
+/// Canonical deterministic fixed-point score for a legal candidate pose: lower is better.
+/// Prioritizes hard/soft placement intents, then KeepClear areas, then cut
+/// repulsion, airwire crossings, deterministic HPWL + anchor distance, and
+/// coordinate tie-breakers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct CandidateScore {
     intent_violations: u32,
     shortfall_um: i64,
     keep_clear_hits: u32,
+    cut_repulsion_um: i64,
+    airwire_crossings: u32,
+    anchor_and_hpwl_um: i64,
+    hpwl_um: i64,
     dist2_nm2: i128,
     rot_idx: usize,
     x_nm: i64,
@@ -2528,15 +2607,76 @@ fn score_candidate(
         }
     }
 
+    // 5. Cut repulsion penalty (fixed-point micrometres) away from tight cuts.
+    let mut cut_repulsion_mm = 0.0_f64;
+    for &cut_pt in ctx.cut_points {
+        let d = distance(pos_mm, cut_pt);
+        if d < CUT_REPULSION_RADIUS_MM {
+            cut_repulsion_mm += CUT_REPULSION_RADIUS_MM - d;
+        }
+    }
+    let cut_repulsion_um = (cut_repulsion_mm * 1000.0).round() as i64;
+
+    // 6. Deterministic fixed-point HPWL wirelength & airwire-crossing rotation penalty.
+    let mut hpwl_mm = 0.0_f64;
+    let mut airwire_crossings = 0_u32;
+    if !ctx.neighbor_pads.is_empty() && !ctx.fp.net_pads.is_empty() {
+        let tr = LocalPartFootprint::pose_transform(pos_mm, rot, ctx.side);
+        let mut segs: Vec<(Id, Point, Point)> = Vec::with_capacity(ctx.fp.net_pads.len());
+        for &(net_id, local_pt) in &ctx.fp.net_pads {
+            let Some(targets) = ctx.neighbor_pads.get(&net_id) else {
+                continue;
+            };
+            let world_pt = tr.apply(local_pt);
+            if let Some(&nearest) = targets.iter().min_by(|a, b| {
+                let da = (world_pt[0] - a[0]).abs() + (world_pt[1] - a[1]).abs();
+                let db = (world_pt[0] - b[0]).abs() + (world_pt[1] - b[1]).abs();
+                da.total_cmp(&db)
+            }) {
+                hpwl_mm += (world_pt[0] - nearest[0]).abs() + (world_pt[1] - nearest[1]).abs();
+                segs.push((net_id, world_pt, nearest));
+            }
+        }
+        for i in 0..segs.len() {
+            for j in (i + 1)..segs.len() {
+                if segs[i].0 != segs[j].0
+                    && placement_airwires_cross(segs[i].1, segs[i].2, segs[j].1, segs[j].2)
+                {
+                    airwire_crossings = airwire_crossings.saturating_add(1);
+                }
+            }
+        }
+    }
+    let hpwl_um = (hpwl_mm * 1000.0).round() as i64;
+    let anchor_dist_um = (distance(pos_mm, ctx.anchor.to_mm_f64()) * 1000.0).round() as i64;
+    let anchor_and_hpwl_um = anchor_dist_um.saturating_add(hpwl_um / 4);
+
     CandidateScore {
         intent_violations: violations,
         shortfall_um: (shortfall_mm * 1000.0).round() as i64,
         keep_clear_hits,
+        cut_repulsion_um,
+        airwire_crossings,
+        anchor_and_hpwl_um,
+        hpwl_um,
         dist2_nm2: dist2(pos, ctx.anchor),
         rot_idx,
         x_nm: pos.x_nm.get(),
         y_nm: pos.y_nm.get(),
     }
+}
+
+fn placement_airwires_cross(a: Point, b: Point, c: Point, d: Point) -> bool {
+    let orient = |p: Point, q: Point, r: Point| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let o1 = orient(a, b, c);
+    let o2 = orient(a, b, d);
+    let o3 = orient(c, d, a);
+    let o4 = orient(c, d, b);
+    const EPS: f64 = 1e-6;
+    ((o1 > EPS && o2 < -EPS) || (o1 < -EPS && o2 > EPS))
+        && ((o3 > EPS && o4 < -EPS) || (o3 < -EPS && o4 > EPS))
 }
 
 fn try_candidate_point(
@@ -2563,7 +2703,11 @@ fn try_candidate_point(
         let score = score_candidate(ctx, pt_nm, rot, rot_idx);
         if best.is_none_or(|(bs, _, _)| score < bs) {
             *best = Some((score, pt_nm, rot));
-            if score.intent_violations == 0 && score.keep_clear_hits == 0 && score.dist2_nm2 == 0 {
+            if score.intent_violations == 0
+                && score.keep_clear_hits == 0
+                && score.cut_repulsion_um == 0
+                && score.dist2_nm2 == 0
+            {
                 improved_to_perfect = true;
             }
         }
