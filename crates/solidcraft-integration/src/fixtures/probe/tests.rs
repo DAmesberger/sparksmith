@@ -38,6 +38,7 @@ fn native_file_recomputes_with_only_the_upstream_engine()
     probe.execute(Command::Save(FilePath { path: path.clone() }))?;
     drop(probe);
     // No Sparksmith rebuild/update code is used to regenerate this file.
+    crate::ensure_engine_commands();
     let mut upstream = Session::default();
     call(
         &mut upstream,

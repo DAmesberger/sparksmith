@@ -399,11 +399,9 @@ pub fn face_rings(body: &solidcraft_engine::kernel::Body, z: f64) -> Result<Ring
 /// Points along `curve` over `interval` (its plan view), each on the
 /// curve, no chord standing off it by more than [`CHORD_MM`].
 fn sample(curve: &Curve, interval: [f64; 2], budget: &mut usize) -> Result<Vec<[f64; 2]>> {
-    use solidcraft_engine::geom::brep::eval::CurveEval;
-    let eval = CurveEval::new(curve)
-        .map_err(|e| Error::Verification(format!("an edge's curve does not evaluate: {e}")))?;
+    use solidcraft_engine::kernel::curves::curve_point;
     let at = |t: f64| -> Result<[f64; 2]> {
-        eval.point(t)
+        curve_point(curve, t)
             .filter(|p| p.x.is_finite() && p.y.is_finite())
             .map(|p| [p.x, p.y])
             .ok_or_else(|| Error::Verification(format!("an edge has no point at {t}")))

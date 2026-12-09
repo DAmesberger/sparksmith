@@ -83,6 +83,7 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// pattern's bodies. Rounds on the base's upright corners and top edges.
 /// Saved at a 2 × 5 header of 2.54 mm; the generator gives every value.
 pub fn author_pin_header() -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": "Pin header"}));
     let params = [
@@ -486,6 +487,7 @@ fn author_molded(lead: MoldedLead, band: bool) -> Vec<u8> {
         (MoldedLead::JLead, false) => "Molded two-terminal, J-leads",
         (MoldedLead::JLead, true) => "Molded two-terminal, J-leads, band",
     };
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     let mm = |v: f64| format!("{} mm", (v * 1e6).round() / 1e6);
@@ -856,6 +858,7 @@ fn author_melf(band: bool) -> Vec<u8> {
         .min(0.15 * tl)
         .min(0.1 * rc)
         .min((rc - bd / 2.0).max(0.0) + 0.5 * tl);
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(
         &mut s,
@@ -1035,6 +1038,7 @@ enum Chip {
 /// `lens_round` with the die and its bond pad inside. Saved at an 0603
 /// (1608 metric); the generator gives every value.
 fn author_chip(kind: Chip) -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     let title = match kind {
         Chip::Resistor => "Chip resistor body",
@@ -1304,6 +1308,7 @@ pub enum NoLead {
 /// 0.5 mm (four sides) or a DFN-8 3 × 3 mm, 0.65 mm; the generator gives
 /// every value.
 pub fn author_no_lead(four: bool, pad: bool, kind: NoLead) -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     let title = match (four, pad, kind) {
         (_, _, NoLead::Lga) => "LGA package".to_owned(),
@@ -1810,6 +1815,7 @@ const NO_LEAD_SLOTS: usize = 40;
 /// original 2 × 2 × 0.75 mm DFN-6 at 0.65 mm with a 1.2 × 0.9 mm pad; the
 /// generator gives every value.
 fn author_no_lead_terminals() -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(
         &mut s,
@@ -2070,6 +2076,7 @@ const GRID_VOIDS: usize = 16;
 /// at a 4 × 5 grid of 0.8 mm on a 5 × 4 mm body (with cut-outs: rows B–C,
 /// columns 2–4 empty); the generator gives every value.
 pub fn author_grid(balls: bool, voids: bool) -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     let title = match (balls, voids) {
         (true, false) => "Ball grid array",
@@ -2623,6 +2630,7 @@ fn author_tabbed(side: TabbedSide) -> Vec<u8> {
     if side == TabbedSide::TabLead {
         params.extend(lead_profile_params("tab_lead", "tab_length"));
     }
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     let rows: Vec<serde_json::Value> = params
@@ -2775,6 +2783,7 @@ fn author_tabbed(side: TabbedSide) -> Vec<u8> {
 /// tabbed files. Saved at the WS2812B's values; the generator gives every
 /// input value.
 fn author_plcc_led() -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": "PLCC LED package"}));
     let rows = vec![
@@ -3310,6 +3319,7 @@ fn wing_sketch(s: &mut Session, row: &WingRow, half_body: &str, span: &str) -> S
 /// Saved at SOIC-8 (two sides) or LQFP-48 7 × 7 mm (four); the generator
 /// gives every dimension.
 fn author_gull_wing(four: bool, bevel: bool) -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     let title = if four {
         "Gull-wing package, four sides (QFP)"
@@ -3832,6 +3842,7 @@ fn sketch_outline(s: &mut Session, tag: &str, start: [&str; 2], steps: &[Step<'_
 /// the antenna under black soldermask instead of green (the module's own
 /// colour, a file of its own since an appearance is no parameter).
 pub fn author_module(diagonal: bool, castellated: bool, black: bool) -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     let title = match (castellated, diagonal) {
         (false, false) => "Radio module",
@@ -4962,6 +4973,7 @@ fn assign_look(s: &mut Session, bodies: &[&str], material: MaterialId) {
 /// A new design `title` with the user parameters `(name, expression,
 /// unit, comment)` and the `marking-top` size parameters.
 fn new_part(title: &str, params: &[(&str, &str, &str, &str)], mark: [&str; 2]) -> Session {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     let mut rows: Vec<serde_json::Value> = params
@@ -5551,6 +5563,7 @@ pub fn author_usb4105() -> Vec<u8> {
 /// shell and the stakes' clearance in their slots are estimates, as their
 /// comments say. No CAD or EDA library data was copied.
 pub fn author_usb_c_receptacle() -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(
         &mut s,
@@ -5794,6 +5807,7 @@ pub fn author_usb_c_receptacle() -> Vec<u8> {
 // The solder deposit is an illustrative rounded bead. Its centre follows the
 // selected pair of lands. The assembly variant decides whether it is placed.
 fn author_solder_bridge() -> Vec<u8> {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name":"Solder jumper bridge"}));
     import(

@@ -10,8 +10,9 @@
 //! evidence of the look.
 use super::*;
 use crate::layer_view::ViewLayer;
+use crate::pcb_renderer::{PcbFrame, PcbRenderer, PcbViewportCallback, StudioPreset};
 use egui_wgpu::wgpu;
-use solidcraft_viewport_gpu::view::StudioPreset;
+use solidcraft_viewport_gpu::view::Renderer;
 use sparksmith_core::{Fabrication, Layer, MaskColour, PadFinish, Project};
 use sparksmith_solidcraft::material::BodyKind;
 
@@ -65,12 +66,14 @@ impl Gpu {
             depth: Some(wgpu::TextureFormat::Depth32Float),
             ..window
         };
-        let mut renderer = Renderer::with_window_target(&device, scene, window, None);
+        let renderer = Renderer::with_window_target(&device, scene, window, None);
+        let mut pcb_renderer = PcbRenderer::new(&device, &queue, FORMAT);
         for preset in StudioPreset::ALL {
-            renderer.set_studio_environment(&device, &queue, &StudioEnvironment::bake(preset));
+            pcb_renderer.set_studio_environment(&device, &queue, &StudioEnvironment::bake(preset));
         }
         let mut resources = egui_wgpu::CallbackResources::default();
         resources.insert(renderer);
+        resources.insert(pcb_renderer);
         Some(Gpu {
             device,
             queue,
@@ -81,7 +84,7 @@ impl Gpu {
 
     /// Tuning overrides from `SPARKSMITH_TWEAK` (`ao=…,exposure=…,intensity=…,
     /// lights=…`), for comparing pictures; nothing is overridden without it.
-    fn tweak(frame: &mut Frame) {
+    fn tweak(frame: &mut PcbFrame) {
         let Ok(spec) = std::env::var("SPARKSMITH_TWEAK") else {
             return;
         };
@@ -92,18 +95,18 @@ impl Gpu {
             let Ok(value) = value.parse::<f32>() else {
                 continue;
             };
-            match (key, frame.product_look.as_mut()) {
-                ("ao", _) => frame.ao_radius = value,
-                ("exposure", Some(look)) => look.exposure = value,
-                ("intensity", Some(look)) => look.intensity = value,
-                ("rotation", Some(look)) => look.rotation = value.to_radians(),
-                ("studio", Some(look)) => {
+            match key {
+                "ao" => frame.frame.ao_radius = value,
+                "exposure" => frame.product_look.exposure = value,
+                "intensity" => frame.product_look.intensity = value,
+                "rotation" => frame.product_look.rotation = value.to_radians(),
+                "studio" => {
                     if let Some(preset) = StudioPreset::from_id(value as u32) {
-                        look.studio = preset;
+                        frame.product_look.studio = preset;
                     }
                 }
-                ("lights", _) => {
-                    for light in frame.product_lights.iter_mut().flatten() {
+                "lights" => {
+                    for light in frame.frame.product_lights.iter_mut().flatten() {
                         for c in &mut light[4..7] {
                             *c *= value;
                         }
@@ -125,19 +128,7 @@ impl Gpu {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Material shapes compile over a few frames (their base response until then).
-        let mut picture = self.draw_once(viewport, w, h, ssaa);
-        for _ in 0..256 {
-            let pending = self
-                .resources
-                .get::<Renderer>()
-                .is_some_and(|r| r.material_stats().pending > 0);
-            if !pending {
-                break;
-            }
-            picture = self.draw_once(viewport, w, h, ssaa);
-        }
-        picture
+        self.draw_once(viewport, w, h, ssaa)
     }
 
     /// One frame, as the window draws it.
@@ -151,9 +142,6 @@ impl Gpu {
                 &sparksmith_solidcraft::render::view_bounds(&viewport.bounds),
             )
             .to_f32();
-        let mut frame = viewport.frame(view_proj, [w as f32, h as f32], ssaa);
-        Self::tweak(&mut frame);
-        let cb = ViewportCallback(frame);
         let color = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("sparksmith picture"),
             size: wgpu::Extent3d {
@@ -174,14 +162,35 @@ impl Gpu {
             size_in_pixels: [w, h],
             pixels_per_point: 1.0,
         };
-        let extra = egui_wgpu::CallbackTrait::prepare(
-            &cb,
-            &self.device,
-            &self.queue,
-            &screen,
-            &mut encoder,
-            &mut self.resources,
-        );
+        let realistic = viewport.realistic();
+        let pcb_cb = realistic.then(|| {
+            let mut pf = viewport.pcb_frame(view_proj, [w as f32, h as f32], ssaa);
+            Self::tweak(&mut pf);
+            PcbViewportCallback(pf)
+        });
+        let std_cb = (!realistic)
+            .then(|| ViewportCallback(viewport.frame(view_proj, [w as f32, h as f32], ssaa)));
+        let extra = if let Some(cb) = &pcb_cb {
+            egui_wgpu::CallbackTrait::prepare(
+                cb,
+                &self.device,
+                &self.queue,
+                &screen,
+                &mut encoder,
+                &mut self.resources,
+            )
+        } else if let Some(cb) = &std_cb {
+            egui_wgpu::CallbackTrait::prepare(
+                cb,
+                &self.device,
+                &self.queue,
+                &screen,
+                &mut encoder,
+                &mut self.resources,
+            )
+        } else {
+            Vec::new()
+        };
         {
             let mut pass = encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -208,7 +217,11 @@ impl Gpu {
                 pixels_per_point: 1.0,
                 screen_size_px: [w, h],
             };
-            egui_wgpu::CallbackTrait::paint(&cb, info, &mut pass, &self.resources);
+            if let Some(cb) = &pcb_cb {
+                egui_wgpu::CallbackTrait::paint(cb, info, &mut pass, &self.resources);
+            } else if let Some(cb) = &std_cb {
+                egui_wgpu::CallbackTrait::paint(cb, info, &mut pass, &self.resources);
+            }
         }
         let row = (w * 4).div_ceil(256) * 256;
         let read = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -702,11 +715,11 @@ fn show_layers(
     view: crate::layer_view::LayerView,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let model = v.model.as_ref().ok_or("no model")?;
-    let (stream, _) =
+    let (stream, pcb, _) =
         crate::model_scene::pack(&model.geometry, &v.decals.geometry, &view, &model.stack)?;
     v.set_layers(view);
     v.repack = None;
-    v.publish_stream(stream);
+    v.publish_stream(stream, pcb);
     Ok(())
 }
 

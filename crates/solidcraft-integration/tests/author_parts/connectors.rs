@@ -190,6 +190,7 @@ pub fn cut_round(s: &mut Session, name: &str, target: &str, tools: &[&str]) {
 /// A new design `title` with the user parameters `(name, expression,
 /// unit, comment)`.
 pub fn new_design(title: &str, params: &[(&str, String, &str, &str)]) -> Session {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     let rows: Vec<serde_json::Value> = params

@@ -19,7 +19,7 @@ struct Host {
     device: wgpu::Device,
     queue: wgpu::Queue,
     renderer: std::sync::Weak<egui::epaint::mutex::RwLock<egui_wgpu::Renderer>>,
-    lost: egui_wgpu::DeviceLost,
+    lost: solidcraft_viewport_gpu::DeviceLost,
     format: wgpu::TextureFormat,
     capability: std::sync::OnceLock<Capability>,
     split: bool,
@@ -112,7 +112,7 @@ pub fn fixture_state(
             device: device.clone(),
             queue: queue.clone(),
             renderer: Arc::downgrade(renderer),
-            lost: egui_wgpu::DeviceLost::watch(device),
+            lost: solidcraft_viewport_gpu::DeviceLost::watch(device),
             format,
             capability: match policy {
                 FixturePolicy::Production => std::sync::OnceLock::new(),
@@ -327,7 +327,7 @@ impl CallbackTrait for Source {
         if replace {
             inner.gpu = None;
             inner.counts.clear_live();
-            let (gpu, failure) = egui_wgpu::capture_errors(device, || {
+            let (gpu, failure) = solidcraft_viewport_gpu::capture_errors(device, || {
                 Gpu::new(device, self.shared.host.format, screen.size_in_pixels, steps, offset, &mut inner.counts)
             });
             if let Some(error) = failure {
@@ -345,7 +345,7 @@ impl CallbackTrait for Source {
         let Inner { gpu, counts, .. } = &mut *inner;
         let Some(gpu) = gpu else { return Vec::new() };
         gpu.ready_serial = serial;
-        let (_, failed) = egui_wgpu::capture_errors(device, || gpu.grow_markers(device, marker_count, counts));
+        let (_, failed) = solidcraft_viewport_gpu::capture_errors(device, || gpu.grow_markers(device, marker_count, counts));
         if let Some(error) = failed {
             log::warn!("blur marker resources refused: {error}");
             inner.failure = Some("GPU refused blur marker resources");
@@ -471,6 +471,23 @@ impl CallbackTrait for PanelMarker {
     }
 }
 
+fn render_run(
+    renderer: &egui_wgpu::Renderer,
+    pass: &mut wgpu::RenderPass<'static>,
+    jobs: &[egui::ClippedPrimitive],
+    screen: &ScreenDescriptor,
+    mesh_offset: usize,
+) {
+    let skipped = || egui::ClippedPrimitive {
+        clip_rect: egui::Rect::ZERO,
+        primitive: egui::epaint::Primitive::Mesh(egui::Mesh::default()),
+    };
+    let mut run = Vec::with_capacity(mesh_offset + jobs.len());
+    run.extend(std::iter::repeat_with(skipped).take(mesh_offset));
+    run.extend(jobs.iter().cloned());
+    renderer.render(pass, &run, screen);
+}
+
 impl FrameCompositor for Shared {
     fn begin_viewport(&self, viewport: u64) {
         self.painting_owner.store(viewport == egui::ViewportId::ROOT.0.value(), std::sync::atomic::Ordering::Relaxed);
@@ -548,7 +565,7 @@ impl FrameCompositor for Shared {
             }
             if start < end {
                 let mut ui = load_pass(encoder, "blur_ui_segment", &composition);
-                renderer.render_with_mesh_offset(&mut ui, &jobs[start..end], screen, mesh_offset);
+                render_run(renderer, &mut ui, &jobs[start..end], screen, mesh_offset);
                 mesh_offset += jobs[start..end].iter().filter(|job| matches!(&job.primitive, egui::epaint::Primitive::Mesh(_))).count();
                 segment_passes += 1;
             }

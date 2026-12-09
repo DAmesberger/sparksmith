@@ -35,6 +35,7 @@
 //! upstream revision 4f3ac07, unchanged in the pinned fork; see
 //! ATTRIBUTION.md), adapted to a Z-up board.
 use crate::layer_view::{LayerView, ViewLayer};
+use crate::pcb_renderer::PcbScene;
 use solidcraft_viewport_gpu::view::{
     BlockBuilder, GpuScene, InstanceLook, InstancedMesh, LOD_PX, PaletteIndex, SceneBlock,
     SharedTris, TRI_SIZE, TriClass,
@@ -163,6 +164,7 @@ struct CachedChunk {
 
 #[derive(Clone)]
 struct CachedPlacedGraph {
+    look_key: LookKey,
     look: Arc<LoweredLook>,
     verts: Vec<VertexPair>,
 }
@@ -432,9 +434,11 @@ fn patch_instance_buffer(
 pub struct ModelScene {
     pub geometry: Vec<sparksmith_solidcraft::scene::Geometry>,
     /// Every body's opaque vertices (`tris`, grouped by view layer in
-    /// [`ViewLayer`] order), its palette and its material stream (`graphs`).
-    /// The viewport takes it.
+    /// [`ViewLayer`] order) and its palette. The viewport takes it.
     pub stream: GpuScene,
+    /// Shaded PCB material stream and material table for the realistic studio
+    /// renderer (`crate::pcb_renderer::PcbRenderer`).
+    pub pcb: PcbScene,
     /// Each view layer's run of `stream.tris` bytes, in buffer order.
     pub runs: Runs,
     pub shadows: Shadows,
@@ -465,6 +469,8 @@ pub struct Instanced {
     /// The material its placements are shaded with, unless the stream draws
     /// them ([`stream_shaded`]).
     pub look: Option<Arc<LoweredLook>>,
+    /// Exact look identity matching `look`.
+    pub look_key: LookKey,
     /// The index in [`ModelScene::geometry`] of each placement.
     pub bodies: Vec<usize>,
 }
@@ -475,15 +481,12 @@ const LOD_FROM: usize = 96;
 const LOD_MIN: usize = 16;
 
 impl Instanced {
-    /// `mesh`, placements of this group, shaded through its look in `scene`.
-    pub fn shaded(&self, scene: &mut GpuScene, mut mesh: InstancedMesh) -> InstancedMesh {
-        mesh.graph = self.look.as_ref().and_then(|look| {
-            scene
-                .graphs
-                .material(&look.ir, &look.words, &look.base)
-                .ok()
-        });
-        mesh
+    /// Register this group's PCB material for `mesh.key` in `pcb`.
+    pub fn shade(&self, pcb: &mut PcbScene, mesh: &InstancedMesh) {
+        if let Some(look) = &self.look {
+            let idx = pcb.material(self.look_key, look);
+            pcb.instanced_materials.insert(mesh.key, idx);
+        }
     }
 
     /// The placements `keep` keeps, moved by `display`, as a mesh of the
@@ -507,7 +510,6 @@ impl Instanced {
                 Vec::new()
             },
             closed: false,
-            graph: None,
             edges: None,
         };
         for g in self.bodies.iter().filter_map(|i| geometry.get(*i)) {
@@ -531,6 +533,7 @@ impl Instanced {
     pub fn split(
         &self,
         scene: &mut GpuScene,
+        pcb: &mut PcbScene,
         geometry: &[Geometry],
         display: Option<&Place>,
         fade: &Fade,
@@ -541,7 +544,10 @@ impl Instanced {
         let faded = self.placed(geometry, display, InstanceLook::Faded, faded, |g| {
             !fade.keeps(g)
         });
-        let kept = (kept.count() > 0).then(|| self.shaded(scene, kept));
+        let kept = (kept.count() > 0).then(|| {
+            self.shade(pcb, &kept);
+            kept
+        });
         kept.into_iter()
             .chain((faded.count() > 0).then_some(faded))
             .collect()
@@ -568,7 +574,6 @@ impl Instanced {
             look: InstanceLook::Opaque,
             levels: Vec::new(),
             closed: false,
-            graph: None,
             edges: None,
         };
         for g in self.bodies.iter().filter_map(|i| geometry.get(*i)) {
@@ -694,6 +699,7 @@ fn instance_with(
         tris: Arc<SharedTris>,
         levels: Levels,
         look: Option<Arc<LoweredLook>>,
+        look_key: LookKey,
         bodies: Vec<usize>,
         entries: Vec<(Option<u64>, [[f32; 4]; 3], u32)>,
     }
@@ -788,6 +794,7 @@ fn instance_with(
                 tris: cached_entry.tris,
                 levels: lods,
                 look,
+                look_key,
                 bodies: Vec::new(),
                 entries: Vec::new(),
             });
@@ -828,10 +835,10 @@ fn instance_with(
                 look: InstanceLook::Opaque,
                 levels: group.levels,
                 closed: false,
-                graph: None,
                 edges: None,
             },
             look: group.look,
+            look_key: group.look_key,
             bodies: group.bodies,
         });
     }
@@ -1113,7 +1120,7 @@ pub fn pack(
     decals: &[Geometry],
     view: &LayerView,
     stack: &Stack,
-) -> Result<(GpuScene, Runs), String> {
+) -> Result<(GpuScene, PcbScene, Runs), String> {
     pack_faded(geometry, decals, view, stack, None)
 }
 
@@ -1194,7 +1201,7 @@ pub fn pack_faded(
     view: &LayerView,
     stack: &Stack,
     fade: Option<&Fade>,
-) -> Result<(GpuScene, Runs), String> {
+) -> Result<(GpuScene, PcbScene, Runs), String> {
     let mut stats = BuildStats::default();
     pack_faded_with(geometry, decals, view, stack, fade, None, &mut stats)
 }
@@ -1209,7 +1216,7 @@ fn pack_faded_with(
     fade: Option<&Fade>,
     mut cache: Option<&mut PackedMeshCache>,
     stats: &mut BuildStats,
-) -> Result<(GpuScene, Runs), String> {
+) -> Result<(GpuScene, PcbScene, Runs), String> {
     let slabs_instanced = promote_slabs_to_instanced(geometry);
     let bodies: Vec<(ViewLayer, &Geometry)> = ordered_with_mode(geometry, slabs_instanced)
         .into_iter()
@@ -1230,6 +1237,7 @@ fn pack_faded_with(
         return Err(too_large());
     }
     let mut scene = palette_of(geometry);
+    let mut pcb = PcbScene::default();
     scene
         .tris
         .try_reserve_exact(total)
@@ -1277,13 +1285,10 @@ fn pack_faded_with(
                 .filter(|c| c.content_hash == content_hash)
             {
                 scene.tris.extend_from_slice(&cached.tris_bytes);
-                for (_, look, verts) in &cached.graph_batches {
-                    let material = scene
-                        .graphs
-                        .material(&look.ir, &look.words, &look.base)
-                        .map_err(|e| e.to_string())?;
+                for (look_key, look, verts) in &cached.graph_batches {
+                    let material = pcb.material(*look_key, look);
                     for &(p, n) in verts {
-                        scene.graphs.vertex(material, p, n, p);
+                        pcb.vertex(material, p, n);
                     }
                 }
                 next_chunks.insert((layer, chunk_key), cached.clone());
@@ -1294,10 +1299,7 @@ fn pack_faded_with(
                     let colour = scene.color(plain_colour(g.surface));
                     let look_key = look_graph::look_key(g.surface, g.detail);
                     let look = cache.lower_look(g)?;
-                    let material = scene
-                        .graphs
-                        .material(&look.ir, &look.words, &look.base)
-                        .map_err(|e| e.to_string())?;
+                    let material = pcb.material(look_key, &look);
                     let batch = match graph_batches.last_mut() {
                         Some((last_key, _, verts)) if *last_key == look_key => verts,
                         _ => {
@@ -1323,7 +1325,7 @@ fn pack_faded_with(
                             let (p, n) = (corner.to_f32(), normal.to_f32());
                             scene.tri(p, n, colour);
                             if shaded {
-                                scene.graphs.vertex(material, p, n, p);
+                                pcb.vertex(material, p, n);
                                 batch.push((p, n));
                             }
                         }
@@ -1358,11 +1360,9 @@ fn pack_faded_with(
             }
             let start = scene.tris.len();
             let colour = scene.color(plain_colour(g.surface));
+            let look_key = look_graph::look_key(g.surface, g.detail);
             let look = looks.get(g)?;
-            let material = scene
-                .graphs
-                .material(&look.ir, &look.words, &look.base)
-                .map_err(|e| e.to_string())?;
+            let material = pcb.material(look_key, &look);
             for indices in &g.mesh.triangles {
                 let Some(p) = g.mesh.tri(indices) else {
                     continue;
@@ -1379,7 +1379,7 @@ fn pack_faded_with(
                     let (p, n) = (corner.to_f32(), normal.to_f32());
                     scene.tri(p, n, colour);
                     if shaded {
-                        scene.graphs.vertex(material, p, n, p);
+                        pcb.vertex(material, p, n);
                     }
                 }
             }
@@ -1391,7 +1391,7 @@ fn pack_faded_with(
         }
     }
     pack_placed_with(
-        &mut scene,
+        &mut pcb,
         geometry,
         decals,
         view,
@@ -1401,7 +1401,7 @@ fn pack_faded_with(
         cover_key,
         cache,
     )?;
-    Ok((scene, runs))
+    Ok((scene, pcb, runs))
 }
 
 /// `g`'s triangles into `scene`'s see-through triangles in `colour`, lit by
@@ -1432,17 +1432,12 @@ fn faded_tris(scene: &mut GpuScene, g: &Geometry, colour: PaletteIndex) -> Resul
     Ok(())
 }
 
-/// Bytes the material stream may hold before a placed body's vertices go in.
-fn stream_bytes(scene: &GpuScene) -> usize {
-    scene.graphs.draws().iter().map(|d| d.vertices.len()).sum()
-}
-
 /// The instanced bodies the stream shades ([`stream_shaded`]) that `view`
 /// shows, fewest placements of a definition first; past [`MAX_GRAPH_BYTES`]
 /// the rest keep their plain colour.
 #[allow(clippy::too_many_arguments)]
 fn pack_placed_with(
-    scene: &mut GpuScene,
+    pcb: &mut PcbScene,
     geometry: &[Geometry],
     decals: &[Geometry],
     view: &LayerView,
@@ -1476,7 +1471,7 @@ fn pack_placed_with(
     {
         let mut next_placed: HashMap<u64, CachedPlacedGraph> = HashMap::new();
         for g in order {
-            if stream_bytes(scene) > MAX_GRAPH_BYTES {
+            if pcb.stream_bytes() > MAX_GRAPH_BYTES {
                 break;
             }
             let place = g.place.unwrap_or(Place::IDENTITY);
@@ -1502,21 +1497,15 @@ fn pack_placed_with(
                 .or_else(|| next_placed.get(&key))
                 .cloned()
             {
-                let material = scene
-                    .graphs
-                    .material(&cached.look.ir, &cached.look.words, &cached.look.base)
-                    .map_err(|e| e.to_string())?;
+                let material = pcb.material(cached.look_key, &cached.look);
                 for &(at, n) in &cached.verts {
-                    scene.graphs.vertex(material, at, n, at);
+                    pcb.vertex(material, at, n);
                 }
                 next_placed.insert(key, cached);
                 continue;
             }
             let look = cache.lower_look(g)?;
-            let material = scene
-                .graphs
-                .material(&look.ir, &look.words, &look.base)
-                .map_err(|e| e.to_string())?;
+            let material = pcb.material(look_key, &look);
             let mut verts = Vec::new();
             for indices in &g.mesh.triangles {
                 let Some(p) = g.mesh.tri(indices) else {
@@ -1543,25 +1532,30 @@ fn pack_placed_with(
                     let n = unit_direction(place.vector(normal))
                         .unwrap_or(normal)
                         .to_f32();
-                    scene.graphs.vertex(material, at, n, at);
+                    pcb.vertex(material, at, n);
                     verts.push((at, n));
                 }
             }
-            next_placed.insert(key, CachedPlacedGraph { look, verts });
+            next_placed.insert(
+                key,
+                CachedPlacedGraph {
+                    look_key,
+                    look,
+                    verts,
+                },
+            );
         }
         cache.placed_graphs = next_placed;
         return Ok(());
     }
     let mut looks = Looks::default();
     for g in order {
-        if stream_bytes(scene) > MAX_GRAPH_BYTES {
+        if pcb.stream_bytes() > MAX_GRAPH_BYTES {
             break;
         }
+        let look_key = look_graph::look_key(g.surface, g.detail);
         let look = looks.get(g)?;
-        let material = scene
-            .graphs
-            .material(&look.ir, &look.words, &look.base)
-            .map_err(|e| e.to_string())?;
+        let material = pcb.material(look_key, &look);
         let place = g.place.unwrap_or(Place::IDENTITY);
         for indices in &g.mesh.triangles {
             let Some(p) = g.mesh.tri(indices) else {
@@ -1588,7 +1582,7 @@ fn pack_placed_with(
                 let n = unit_direction(place.vector(normal))
                     .unwrap_or(normal)
                     .to_f32();
-                scene.graphs.vertex(material, at, n, at);
+                pcb.vertex(material, at, n);
             }
         }
     }
@@ -1628,7 +1622,7 @@ pub fn build_with(
     cache: &mut PackedMeshCache,
 ) -> Result<ModelScene, String> {
     let mut stats = BuildStats::default();
-    let (stream, runs) = pack_faded_with(
+    let (stream, pcb, runs) = pack_faded_with(
         &geometry,
         &[],
         &LayerView::default(),
@@ -1717,6 +1711,7 @@ pub fn build_with(
         instanced,
         geometry,
         stream,
+        pcb,
         runs,
         shadows,
         highlight,
@@ -2281,7 +2276,7 @@ pub(crate) mod tests {
         for view in views {
             let mut kept = scene.stream.tris.clone();
             keep_visible(&mut kept, &scene.runs, &view);
-            let (packed, runs) = pack(&scene.geometry, &[], &view, &scene.stack)?;
+            let (packed, pcb_packed, runs) = pack(&scene.geometry, &[], &view, &scene.stack)?;
             assert_eq!(kept, packed.tris, "{view:?}");
             assert!(runs.iter().all(|(l, _)| view.draws(*l)));
             if view != LayerView::default() {
@@ -2292,8 +2287,8 @@ pub(crate) mod tests {
                 // Not always smaller: hiding a mask shows the laminate and
                 // the tracks it covered (and drops its own underside).
                 assert_ne!(
-                    stream_bytes(&packed),
-                    stream_bytes(&scene.stream),
+                    pcb_packed.vertices,
+                    scene.pcb.vertices,
                     "{view:?} changes its material stream too"
                 );
             }
@@ -2478,26 +2473,15 @@ pub(crate) mod tests {
     fn vertices_carry_each_body_s_coat_and_pattern() -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let scene = demo_scene()?;
-        let graphs = &scene.stream.graphs;
+        let pcb = &scene.pcb;
+        let stride = crate::pcb_renderer::scene::PCB_VERTEX_SIZE;
         let mut seen = std::collections::HashSet::new();
-        // Where each draw's stream has been read to.
-        let mut read: HashMap<usize, usize> = HashMap::new();
+        let mut cursor = 0usize;
         for (_, g) in ordered(&scene.geometry)
             .into_iter()
             .filter(|(_, g)| streamed(g))
         {
             let look = look_graph::lower_look(g.surface, g.detail)?;
-            let (at, draw) = graphs
-                .draws()
-                .iter()
-                .enumerate()
-                .find(|(i, d)| {
-                    d.shape == look.ir.shape && d.vertices.len() > read.get(i).copied().unwrap_or(0)
-                })
-                .ok_or("no draw of the body's shape")?;
-            assert_eq!(draw.object, look.ir.object_space, "{:?}", g.kind);
-            let stride = if draw.object { 40 } else { 28 };
-            let start = read.entry(at).or_default();
             let shaded = g
                 .mesh
                 .triangles
@@ -2514,39 +2498,32 @@ pub(crate) mod tests {
                 })
                 .count();
             let bytes = 3 * stride * shaded;
-            let body = draw
+            let body = pcb
                 .vertices
-                .get(*start..*start + bytes)
+                .get(cursor..cursor + bytes)
                 .ok_or("short stream")?;
-            *start += bytes;
+            cursor += bytes;
             let Some(vertex) = body.chunks_exact(stride).next() else {
                 continue;
             };
-            let record = u32::from_le_bytes(vertex[24..28].try_into()?) as usize;
-            let page = graphs.pages().get(draw.page as usize).ok_or("no page")?;
-            let word = |i: usize| f32::from_bits(page.words[record * 4 + i]);
-            // The base response, then the graph's own uniforms.
+            let mat_idx = u32::from_le_bytes(vertex[24..28].try_into()?) as usize;
+            let mat = pcb.materials.get(mat_idx).ok_or("missing material")?;
+            let packed = mat.uniform_f32();
             let base = g.surface.base_color();
-            assert!((f64::from(word(0)) - base.x).abs() < 1e-3, "{:?}", g.kind);
-            assert_eq!(word(3), g.surface.metallic() as f32, "{:?}", g.kind);
-            assert_eq!(word(4), g.surface.roughness() as f32, "{:?}", g.kind);
+            assert!((f64::from(packed[0]) - base.x).abs() < 1e-3, "{:?}", g.kind);
+            assert_eq!(packed[3], g.surface.metallic() as f32, "{:?}", g.kind);
+            assert_eq!(packed[4], g.surface.roughness() as f32, "{:?}", g.kind);
             match g.surface.clear_coat() {
                 Some(coat) => {
-                    assert_eq!(word(6), 1.0, "{:?}", g.kind);
-                    assert_eq!(word(7), coat.roughness() as f32, "{:?}", g.kind);
-                    assert!((word(8) - 1.52).abs() < 1e-3, "{:?}", g.kind);
-                    assert_eq!(word(5), 1.0, "the body under the coat has IOR 1");
+                    assert_eq!(packed[6], 1.0, "{:?}", g.kind);
+                    assert_eq!(packed[7], coat.roughness() as f32, "{:?}", g.kind);
+                    assert!((packed[8] - 1.52).abs() < 1e-3, "{:?}", g.kind);
+                    assert_eq!(packed[5], 1.0, "the body under the coat has IOR 1");
                 }
-                None => assert_eq!(word(6), 0.0, "{:?}", g.kind),
+                None => assert_eq!(packed[6], 0.0, "{:?}", g.kind),
             }
-            for (i, w) in look.words.iter().enumerate() {
-                assert_eq!(
-                    page.words[record * 4 + 4 * BASE_VEC4 + i],
-                    *w,
-                    "{:?}: the graph's uniform {i}",
-                    g.kind
-                );
-            }
+            assert_eq!(mat.pattern, look.pattern, "{:?}", g.kind);
+            assert_eq!(mat.uniform_f32(), look.uniform_f32(), "{:?}", g.kind);
             seen.insert((g.kind, g.detail.pattern));
         }
         use sparksmith_solidcraft::material::Pattern;
@@ -2557,9 +2534,6 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    /// The vec4s of the base response at the head of a material record.
-    const BASE_VEC4: usize = 7;
-
     /// Placed bodies join the material stream, one copy a placement, so their
     /// metal reflects the studio like the rest of the board.
     #[test]
@@ -2567,13 +2541,7 @@ pub(crate) mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let scene = demo_scene()?;
-        let vertices: usize = scene
-            .stream
-            .graphs
-            .draws()
-            .iter()
-            .map(|d| d.vertices.len() / if d.object { 40 } else { 28 })
-            .sum();
+        let vertices = scene.pcb.vertices.len() / crate::pcb_renderer::scene::PCB_VERTEX_SIZE;
         let view = LayerView::default();
         let in_stream = |g: &&Geometry| streamed(g) || stream_shaded(g, &scene.stack);
         let triangles: usize = scene
@@ -2760,8 +2728,8 @@ pub(crate) mod tests {
         for hidden in [ViewLayer::Bodies, ViewLayer::Markings] {
             let mut view = LayerView::default();
             view.set(hidden, false);
-            let (marked, _) = pack(&scene.geometry, &[], &view, &scene.stack)?;
-            let (unmarked, _) = pack(&plain.geometry, &[], &view, &plain.stack)?;
+            let (marked, _, _) = pack(&scene.geometry, &[], &view, &scene.stack)?;
+            let (unmarked, _, _) = pack(&plain.geometry, &[], &view, &plain.stack)?;
             assert_eq!(marked.tris, unmarked.tris, "{hidden:?}");
             let mut kept = scene.stream.tris.clone();
             keep_visible(&mut kept, &scene.runs, &view);
@@ -2872,7 +2840,7 @@ pub(crate) mod tests {
             if matches!(layer, ViewLayer::Copper(_) | ViewLayer::Dielectric(_)) {
                 assert!(hidden > 0, "{layer:?} has bodies");
             }
-            let (_, runs) = pack(&scene.geometry, &[], &view, stack)?;
+            let (_, _, runs) = pack(&scene.geometry, &[], &view, stack)?;
             let packed: std::collections::BTreeSet<ViewLayer> =
                 runs.iter().map(|(l, _)| *l).collect();
             let expected: std::collections::BTreeSet<ViewLayer> = scene

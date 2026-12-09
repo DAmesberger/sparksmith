@@ -219,6 +219,7 @@ pub(crate) fn build_validation() -> solidcraft_engine::kernel::Validation {
 
 impl Native {
     fn with(mut session: Session) -> Self {
+        crate::ensure_engine_commands();
         session.set_validation(build_validation());
         let mut native = Self {
             session,
@@ -296,27 +297,15 @@ impl Native {
         world_state(&self.session)
     }
 
-    /// Put off evaluating the design after each command until [`Native::evaluate_deferred`]
-    /// (Solidcraft's `Session::defer_evaluation`): a board built in hundreds of commands is
-    /// evaluated a few times instead of after every one.
+    /// No-op on vanilla upstream Solidcraft (commands evaluate eagerly).
+    /// Retained so callers keep a single batching boundary.
     pub fn defer_evaluation(&mut self) -> Result<()> {
-        self.session
-            .defer_evaluation()
-            .map_err(|error| Error::Engine {
-                command: "defer evaluation".into(),
-                message: error.to_string(),
-            })
+        Ok(())
     }
 
-    /// Evaluate what [`Native::defer_evaluation`] put off, as one undo step; fails, leaving the
-    /// design as it was before, when a feature added meanwhile fails.
+    /// No-op on vanilla upstream Solidcraft (commands already evaluated).
     pub fn evaluate_deferred(&mut self) -> Result<()> {
-        self.session
-            .evaluate_deferred()
-            .map_err(|error| Error::Engine {
-                command: "evaluate deferred".into(),
-                message: error.to_string(),
-            })
+        Ok(())
     }
 
     /// The session itself, for adding an import feature from bytes
@@ -825,27 +814,21 @@ impl Native {
     }
 
     /// Place `component` once per offset (world axes) from where its first
-    /// occurrence is now, all in one command; returns the new occurrences
-    /// in the offsets' order.
+    /// occurrence is now; returns the new occurrences in the offsets' order.
     pub fn copy_occurrences(&mut self, component: u64, offsets: &[[f64; 3]]) -> Result<Vec<u64>> {
         if offsets.is_empty() {
             return Ok(Vec::new());
         }
         self.activate_root()?;
-        let reply = self.call(
-            "occurrence.copy",
-            json!({"component": component, "translations": offsets}),
-        )?;
-        reply
-            .get("occurrences")
-            .and_then(Value::as_array)
-            .ok_or_else(|| Error::Verification(format!("copies named no occurrences: {reply}")))?
-            .iter()
-            .map(|v| {
-                v.as_u64()
-                    .ok_or_else(|| Error::Verification(format!("bad occurrence id {v}")))
-            })
-            .collect()
+        let mut out = Vec::with_capacity(offsets.len());
+        for &offset in offsets {
+            let reply = self.call(
+                "occurrence.copy",
+                json!({"component": component, "translate": offset}),
+            )?;
+            out.push(id(&reply, "occurrence")?);
+        }
+        Ok(out)
     }
 
     /// Move an occurrence rigidly by a row-major 3×4 matrix (rotation then
@@ -1105,18 +1088,14 @@ impl Native {
         Ok(())
     }
 
-    /// Many [`Self::board_joint_at`] joints made and solved together in
-    /// one command (one by one, each solves every joint made before it).
+    /// Create [`Self::board_joint_at`] joints one by one via upstream
+    /// `joint.create`.
     pub fn board_joints(
         &mut self,
         joints: &[(BoardJoint, JointFrame, Option<String>)],
     ) -> Result<()> {
-        for chunk in joints.chunks(MAX_JOINTS_PER_CALL) {
-            let list: Vec<Value> = chunk
-                .iter()
-                .map(|(joint, frame, lift)| joint_params(joint, frame, lift.as_deref()))
-                .collect();
-            self.call("joint.create", json!({"joints": list}))?;
+        for (joint, frame, lift) in joints {
+            self.call("joint.create", joint_params(joint, frame, lift.as_deref()))?;
         }
         Ok(())
     }
@@ -1198,6 +1177,7 @@ impl Native {
             // Resolve links against the source before the copy takes its final
             // location. Upstream owns both Save As naming and native encoding;
             // the host's temporary filename must affect neither name nor links.
+            crate::ensure_engine_commands();
             let mut copy = Session::opened_at_validating(
                 (*self.session.doc).clone(),
                 None,
@@ -1239,9 +1219,6 @@ impl Native {
             })
     }
 }
-
-/// Most joints one `joint.create` makes (Solidcraft's limit a design).
-const MAX_JOINTS_PER_CALL: usize = 10_000;
 
 /// `joint.create`'s parameters for a [`BoardJoint`] holding `frame` of the
 /// occurrence, raised `lift` off the board face.

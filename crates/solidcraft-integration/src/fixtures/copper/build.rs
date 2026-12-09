@@ -24,6 +24,7 @@ fn hole(s: &mut Session, name: &str, base: Value, radius: f64, height: Value) ->
     Ok(())
 }
 pub(super) fn fixture() -> Result<Session> {
+    crate::ensure_engine_commands();
     let mut s = Session::default();
     call(
         &mut s,

@@ -117,6 +117,7 @@ impl Parameters {
 
 pub(crate) fn build(parameters: &Parameters) -> Result<Session> {
     parameters.validate()?;
+    crate::ensure_engine_commands();
     let mut s = Session::default();
     call(
         &mut s,

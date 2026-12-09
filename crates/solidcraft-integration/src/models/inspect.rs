@@ -163,6 +163,7 @@ fn material_of(
 fn read_design(bytes: &[u8], frame: &SourceFrame) -> Result<ModelInspection> {
     let doc = solidcraft_engine::io::read_design(bytes)
         .map_err(|e| Error::Invalid(format!("model.asset: {e}")))?;
+    crate::ensure_engine_commands();
     let session =
         solidcraft_engine::Session::opened_validating(doc, None, crate::native::build_validation());
     let warnings: Vec<String> = session

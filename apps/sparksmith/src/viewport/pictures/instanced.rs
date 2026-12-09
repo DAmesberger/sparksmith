@@ -345,14 +345,7 @@ fn via_display_timings() -> Result<(), Box<dyn std::error::Error>> {
         let started = std::time::Instant::now();
         let scene = crate::model_scene::build(model.geometry.clone(), &model.stack)?;
         let built = started.elapsed();
-        let stream = scene.stream.tris.len()
-            + scene
-                .stream
-                .graphs
-                .draws()
-                .iter()
-                .map(|d| d.vertices.len())
-                .sum::<usize>();
+        let stream = scene.stream.tris.len() + scene.pcb.vertices.len();
         let meshes: usize = scene
             .instanced
             .iter()

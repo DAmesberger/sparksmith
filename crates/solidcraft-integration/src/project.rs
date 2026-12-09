@@ -741,7 +741,7 @@ fn finish_with(
                 ),
             )
         };
-        let t = body.source_transform;
+        let t = *body.source_transform;
         let moved = t[3];
         let translation = t[0] == [1.0, 0.0, 0.0, 0.0]
             && t[1] == [0.0, 1.0, 0.0, 0.0]

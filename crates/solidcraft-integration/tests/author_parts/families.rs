@@ -144,6 +144,7 @@ fn params(s: &mut Session, rows: &[(&str, &str, &str, &str)]) {
 }
 
 fn new_design(title: &str) -> Session {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     s

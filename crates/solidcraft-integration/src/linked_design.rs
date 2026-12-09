@@ -1083,6 +1083,25 @@ impl LinkedDesign {
                 .message,
             });
         }
+        // Resolve the owning feature of each body locally: when an assembly's
+        // timeline exceeds upstream Solidcraft's global MAX_DEPTH (400), face
+        // names fall back to `<body>:face:<k>` without an `F<id>:` prefix.
+        let mut body_owners: BTreeMap<String, u64> = BTreeMap::new();
+        for f in self
+            .native
+            .session()
+            .doc
+            .features
+            .iter()
+            .filter(|f| !f.suppressed)
+        {
+            if !matches!(f.kind, FeatureKind::Sketch { .. }) {
+                body_owners.insert(f.name.clone(), f.id);
+            }
+            for b in &f.body_names {
+                body_owners.insert(b.clone(), f.id);
+            }
+        }
         // A feature moved when one of its faces left its plane (or, not
         // being a plane, moved at all); a face that only slid within its
         // plane (a wall face around a moved hole) does not count, but its
@@ -1092,10 +1111,12 @@ impl LinkedDesign {
             let Some(previous) = before.remove(body) else {
                 return;
             };
+            let fallback_feature = body_owners.get(body).copied();
             for face in faces {
-                let (Some((center, normal)), Some(feature)) =
-                    (previous.get(&face.name), feature_of(&face.name))
-                else {
+                let Some((center, normal)) = previous.get(&face.name) else {
+                    continue;
+                };
+                let Some(feature) = feature_of(&face.name).or(fallback_feature) else {
                     continue;
                 };
                 let d = [

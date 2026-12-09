@@ -177,11 +177,11 @@ impl Viewport {
             transformed(&self.decals.geometry, &self.display)
         };
         let fade = self.fade.as_deref();
-        if let Ok((stream, _)) =
+        if let Ok((stream, pcb, _)) =
             model_scene::pack_faded(geometry, &decals, &self.layers, &model.stack, fade)
         {
             self.repack = None;
-            self.publish_stream(stream);
+            self.publish_stream(stream, pcb);
         }
         self.shadow_view = None;
         self.publish_shadows();
