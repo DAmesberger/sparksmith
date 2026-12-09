@@ -30,6 +30,8 @@
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod board_script;
 pub mod chat;
+pub mod collab_client;
+pub mod collab_ws;
 pub mod desk;
 pub mod documents;
 pub mod engine;
