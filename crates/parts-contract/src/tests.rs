@@ -538,7 +538,9 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::ai::{AiSearchInfo, decode_search_nl};
     use crate::collab::{CollabJoinReply, CollabRole, IdLease};
     use crate::documents::ShardEntry;
-    use crate::limits::{MAX_ACCOUNT_BYTES, MAX_COLLAB_ASSET_BYTES, MAX_LIST_BYTES, MAX_SEARCH_BYTES};
+    use crate::limits::{
+        MAX_ACCOUNT_BYTES, MAX_COLLAB_ASSET_BYTES, MAX_LIST_BYTES, MAX_SEARCH_BYTES,
+    };
     use crate::project::{ProjectSort, PublicProjectsQuery, ShareFile};
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
@@ -581,14 +583,21 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
 
     // PublicProjects query parsing & canonical target.
     let default_public = Route::parse("GET", "/v1/projects").map_err(|e| format!("{e:?}"))?;
-    assert_eq!(default_public, Route::PublicProjects(PublicProjectsQuery::default()));
+    assert_eq!(
+        default_public,
+        Route::PublicProjects(PublicProjectsQuery::default())
+    );
     assert_eq!(default_public.auth(), Auth::Public);
     assert_eq!(default_public.caching(), Caching::Revalidate);
     assert_eq!(default_public.max_reply(), MAX_LIST_BYTES);
-    assert_eq!(default_public.target(), "/v1/projects?limit=50&offset=0&sort=updated");
-    let Ok(Route::PublicProjects(remixed)) =
-        Route::parse("GET", "/v1/projects?limit=12&offset=24&sort=remixes&extra=1")
-    else {
+    assert_eq!(
+        default_public.target(),
+        "/v1/projects?limit=50&offset=0&sort=updated"
+    );
+    let Ok(Route::PublicProjects(remixed)) = Route::parse(
+        "GET",
+        "/v1/projects?limit=12&offset=24&sort=remixes&extra=1",
+    ) else {
         return Err("expected PublicProjects".into());
     };
     assert_eq!(
@@ -603,16 +612,29 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     // SearchNl route bounds & format check.
     let nl = Route::parse("POST", "/v1/search/nl").map_err(|e| format!("{e:?}"))?;
     assert_eq!(nl, Route::SearchNl);
-    assert_eq!((nl.method(), nl.auth(), nl.caching()), (Method::Post, Auth::Required, Caching::Never));
-    assert_eq!((nl.max_request(), nl.max_reply()), (MAX_ACCOUNT_BYTES, MAX_SEARCH_BYTES));
+    assert_eq!(
+        (nl.method(), nl.auth(), nl.caching()),
+        (Method::Post, Auth::Required, Caching::Never)
+    );
+    assert_eq!(
+        (nl.max_request(), nl.max_reply()),
+        (MAX_ACCOUNT_BYTES, MAX_SEARCH_BYTES)
+    );
     assert!(matches!(
         decode_search_nl::<Value>(br#"{"format":2,"query":"q","total":0,"results":[]}"#),
         Err(Error::Invalid(m)) if m.contains('2')
     ));
 
     // Collab routes, roles, leases, token redaction and error codes.
-    assert!(CollabRole::Owner.can_edit() && CollabRole::Editor.can_edit() && !CollabRole::Viewer.can_edit());
-    let lease = IdLease { start: 100, end: 250 };
+    assert!(
+        CollabRole::Owner.can_edit()
+            && CollabRole::Editor.can_edit()
+            && !CollabRole::Viewer.can_edit()
+    );
+    let lease = IdLease {
+        start: 100,
+        end: 250,
+    };
     assert_eq!(lease.len(), 150);
     assert!(!lease.is_empty());
     assert!(IdLease { start: 10, end: 10 }.is_empty());
@@ -623,10 +645,22 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     let asset_path = format!("/v1/projects/maker/blinky/collab/assets/{hash}");
     let put = Route::parse("PUT", &asset_path).map_err(|e| format!("{e:?}"))?;
     let get = Route::parse("GET", &asset_path).map_err(|e| format!("{e:?}"))?;
-    assert_eq!((put.method(), put.auth(), put.caching()), (Method::Put, Auth::Required, Caching::Never));
-    assert_eq!((put.max_request(), put.max_reply()), (MAX_COLLAB_ASSET_BYTES, MAX_ACCOUNT_BYTES));
-    assert_eq!((get.method(), get.auth(), get.caching()), (Method::Get, Auth::Required, Caching::ImmutablePrivate));
-    assert_eq!((get.max_request(), get.max_reply()), (0, MAX_COLLAB_ASSET_BYTES));
+    assert_eq!(
+        (put.method(), put.auth(), put.caching()),
+        (Method::Put, Auth::Required, Caching::Never)
+    );
+    assert_eq!(
+        (put.max_request(), put.max_reply()),
+        (MAX_COLLAB_ASSET_BYTES, MAX_ACCOUNT_BYTES)
+    );
+    assert_eq!(
+        (get.method(), get.auth(), get.caching()),
+        (Method::Get, Auth::Required, Caching::ImmutablePrivate)
+    );
+    assert_eq!(
+        (get.max_request(), get.max_reply()),
+        (0, MAX_COLLAB_ASSET_BYTES)
+    );
     assert_eq!(get.reply_media_type(), ShareFile::Project.media_type());
     assert_eq!(
         [

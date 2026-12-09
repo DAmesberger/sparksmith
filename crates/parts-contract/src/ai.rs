@@ -209,7 +209,8 @@ pub struct SearchNlRow<H> {
 
 /// Decode a connected natural-language search reply, refusing another format.
 pub fn decode_search_nl<H: DeserializeOwned>(bytes: &[u8]) -> Result<SearchNlReply<H>> {
-    let reply: SearchNlReply<H> = decode(bytes, MAX_SEARCH_BYTES, "a natural-language search reply")?;
+    let reply: SearchNlReply<H> =
+        decode(bytes, MAX_SEARCH_BYTES, "a natural-language search reply")?;
     if reply.format != FORMAT {
         return Err(Error::Invalid(format!(
             "registry search reply format {} is not supported ({FORMAT} is)",
