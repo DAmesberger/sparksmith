@@ -343,7 +343,11 @@ pub trait WindowHost {
     /// Render an offscreen PNG snapshot of the requested workspace/view
     /// (`view.render_snapshot`). A host without offscreen snapshot support
     /// (including headless CLI/CI hosts) answers `host.unavailable`.
-    fn render_snapshot(&mut self, _params: &SnapshotParams) -> Result<SnapshotReply, Box<Error>> {
+    fn render_snapshot(
+        &mut self,
+        _engine: &Engine,
+        _params: &SnapshotParams,
+    ) -> Result<SnapshotReply, Box<Error>> {
         Err(unavailable("view.render_snapshot"))
     }
 }
@@ -410,7 +414,7 @@ pub fn run(
         }
         Request::RenderSnapshot(params) => {
             let clamped = params.clamped();
-            serde_json::to_value(window.render_snapshot(&clamped)?)
+            serde_json::to_value(window.render_snapshot(engine, &clamped)?)
         }
         Request::Offer(params) => {
             let offer = check_offer(workflows, &params)?;
@@ -773,7 +777,11 @@ mod snapshot_tests {
         fn open(&mut self, engine: &Engine, params: &OpenParams) -> Result<Context, Box<Error>> {
             self.inner.open(engine, params)
         }
-        fn render_snapshot(&mut self, params: &SnapshotParams) -> Result<SnapshotReply, Box<Error>> {
+        fn render_snapshot(
+            &mut self,
+            _engine: &Engine,
+            params: &SnapshotParams,
+        ) -> Result<SnapshotReply, Box<Error>> {
             self.last_params = Some(params.clone());
             let (width_px, height_px) = params.clamped_dimensions();
             let view = match (params.workspace, params.mode) {

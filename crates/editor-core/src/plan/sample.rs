@@ -26,13 +26,14 @@ use super::geometry::{area_polygon, interior_point};
 use super::notes::evaluate_notes_with_strategy;
 use super::place::{PlaceRequest, PlacementPlan, plan_legal_placement};
 use crate::diagnostics::{Error, Result};
-use crate::geometry::{Bounds, Point, distance};
+use crate::geometry::{Bounds, Point, distance, polygon_contains, segment_distance};
 use crate::ids::Id;
 use crate::instances;
 use crate::layout::autoroute::strategy::RoutingStrategy;
 use crate::layout::{self, LayoutCommand, board_placeable, placed_keepouts};
-use crate::model::floorplan::{PlacementIntent, RoughPosition};
-use crate::model::{Layer, Placement, Project};
+use crate::model::board::SolvedBoard;
+use crate::model::floorplan::{AreaUse, CorridorNetGroup, PlacementIntent, RoughPosition};
+use crate::model::{CopperLayer, Layer, Placement, Project};
 use crate::units::{Angle, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -893,6 +894,11 @@ fn build_flow_problem(
         }
     }
 
+    // Respect surface-layer floorplan KeepClear / Isolation / Reserve / Quiet
+    // areas (without `Parts` use) and surface-layer bus / fast-lane corridors
+    // as repulsion keepout boxes on both CPU and GPU flow rollouts.
+    collect_floorplan_flow_keepouts(project, &board, &mut keepouts);
+
     // Build undirected weighted netlist attraction edges (clique-normalized per net).
     let mut edge_weights: BTreeMap<(u32, u32), f32> = BTreeMap::new();
     for net in &project.nets {
@@ -1429,6 +1435,7 @@ fn score_candidate_project(
 
     let unmet_intents = plan.unmet_intents.len();
     let unplaceable = plan.unplaceable.len();
+    let corridor_encroachments = count_surface_floorplan_encroachments(candidate);
     let board_diag = (bb.max[0] - bb.min[0]).hypot(bb.max[1] - bb.min[1]).max(1.0);
 
     // Composite 0..=100 score (higher is better).
@@ -1438,6 +1445,7 @@ fn score_candidate_project(
         + (unmet_intents as f64) * 15.0
         + (unplaceable as f64) * 25.0
         + (short_notes as f64) * 8.0
+        + (corridor_encroachments as f64) * 12.0
         + l4_clean_pass_prob.map_or(0.0, |p| (1.0 - p) * 20.0);
     let score = (100.0 - penalty).clamp(0.0, 100.0);
 
@@ -1452,6 +1460,163 @@ fn score_candidate_project(
         l4_clean_pass_prob: l4_clean_pass_prob.map(round3),
         score: round2(score),
     }
+}
+
+/// Collect surface-layer (`Top`/`Bottom`) floorplan `KeepClear`/`Isolation`/
+/// `Reserve`/`Quiet` non-part areas and surface-layer `PlanCorridor`/`fast_lane`
+/// spine ribbons as repulsion boxes so `L5` flow rollouts (both CPU and `wgpu`
+/// GPU) actively keep unrelated parts clear of routing highways and keep-clear
+/// zones.
+fn collect_floorplan_flow_keepouts(
+    project: &Project,
+    board: &SolvedBoard,
+    out: &mut Vec<FlowKeepoutBox>,
+) {
+    let mut layers: Vec<&crate::model::floorplan::LayerMap> =
+        project.floorplan.layers.iter().collect();
+    layers.sort_by_key(|m| m.layer);
+
+    for lm in layers {
+        if !matches!(lm.layer, CopperLayer::Top | CopperLayer::Bottom) {
+            continue;
+        }
+        // 1. Floorplan non-part keep-clear / isolation / reserve / quiet areas.
+        for area in &lm.areas {
+            let is_keep_clear_like = area.uses.iter().any(|u| {
+                matches!(
+                    u,
+                    AreaUse::KeepClear | AreaUse::Isolation | AreaUse::Reserve | AreaUse::Quiet
+                )
+            });
+            if !is_keep_clear_like
+                || area.uses.contains(&AreaUse::Parts)
+                || !area.members.parts.is_empty()
+            {
+                continue;
+            }
+            if let Some(poly) = area_polygon(board, lm, area)
+                && let Some(b) = Bounds::of(poly.iter().copied())
+            {
+                out.push(FlowKeepoutBox {
+                    min_mm: [b.min[0] as f32, b.min[1] as f32],
+                    max_mm: [b.max[0] as f32, b.max[1] as f32],
+                });
+            }
+        }
+
+        // 2. Surface-layer bus corridors & fast lanes: decompose each spine
+        //    segment into an axis-aligned clearance ribbon box.
+        for corridor in &lm.corridors {
+            let half_w = (corridor.width_nm.to_mm_f64() * 0.5).clamp(0.4, 4.0) as f32;
+            for seg in corridor.spine.windows(2) {
+                let a = seg[0].to_mm_f64();
+                let b = seg[1].to_mm_f64();
+                let x0 = a[0].min(b[0]) as f32 - half_w;
+                let y0 = a[1].min(b[1]) as f32 - half_w;
+                let x1 = a[0].max(b[0]) as f32 + half_w;
+                let y1 = a[1].max(b[1]) as f32 + half_w;
+                if x1 > x0 && y1 > y0 {
+                    out.push(FlowKeepoutBox {
+                        min_mm: [x0, y0],
+                        max_mm: [x1, y1],
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Count unlocked placed components whose centers encroach on a surface-layer
+/// floorplan `KeepClear`/`Isolation`/`Reserve` area (non-member) or a
+/// surface-layer `PlanCorridor`/`fast_lane` ribbon for nets the part does not
+/// connect to.
+fn count_surface_floorplan_encroachments(project: &Project) -> usize {
+    if project.floorplan.layers.is_empty() {
+        return 0;
+    }
+    let board = project.board();
+    // Map each instance -> set of net IDs connected to its terminals.
+    let mut nets_by_inst: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
+    for net in &project.nets {
+        for ep in &net.terminals {
+            nets_by_inst.entry(ep.instance).or_default().insert(net.id);
+        }
+    }
+
+    let mut encroachments = 0usize;
+    for lm in &project.floorplan.layers {
+        let side = match lm.layer {
+            CopperLayer::Top => Layer::Top,
+            CopperLayer::Bottom => Layer::Bottom,
+            CopperLayer::Inner(_) => continue,
+        };
+
+        // Check non-part KeepClear / Isolation / Reserve areas.
+        for area in &lm.areas {
+            let restricted = area.uses.iter().any(|u| {
+                matches!(u, AreaUse::KeepClear | AreaUse::Isolation | AreaUse::Reserve)
+            });
+            if !restricted || area.uses.contains(&AreaUse::Parts) {
+                continue;
+            }
+            let Some(poly) = area_polygon(&board, lm, area) else {
+                continue;
+            };
+            if poly.len() < 3 {
+                continue;
+            }
+            for pl in &project.placements {
+                if pl.locked || pl.layer != side || area.members.parts.contains(&pl.instance) {
+                    continue;
+                }
+                if polygon_contains(&poly, pl.position) {
+                    encroachments += 1;
+                }
+            }
+        }
+
+        // Check surface-layer corridors & fast lanes (excluding parts connected to corridor nets).
+        for corridor in &lm.corridors {
+            if corridor.spine.len() < 2 {
+                continue;
+            }
+            let mut corridor_nets: BTreeSet<Id> = BTreeSet::new();
+            for grp in &corridor.net_groups {
+                match grp {
+                    CorridorNetGroup::Net { net } => {
+                        corridor_nets.insert(*net);
+                    }
+                    CorridorNetGroup::DiffPair { pair } => {
+                        if let Some(dp) = project.rules.diff_pair(*pair) {
+                            corridor_nets.insert(dp.positive);
+                            corridor_nets.insert(dp.negative);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let half_w = (corridor.width_nm.to_mm_f64() * 0.5).max(0.4);
+            let spine: Vec<Point> = corridor.spine.iter().map(|p| p.to_mm_f64()).collect();
+            for pl in &project.placements {
+                if pl.locked || pl.layer != side {
+                    continue;
+                }
+                if nets_by_inst
+                    .get(&pl.instance)
+                    .is_some_and(|ns| ns.iter().any(|n| corridor_nets.contains(n)))
+                {
+                    continue;
+                }
+                let inside = spine
+                    .windows(2)
+                    .any(|w| segment_distance(pl.position, w[0], w[1]) <= half_w);
+                if inside {
+                    encroachments += 1;
+                }
+            }
+        }
+    }
+    encroachments
 }
 
 fn spatial_distance_mm(a: &EvaluatedCandidate, b: &EvaluatedCandidate, movable_ids: &[Id]) -> f64 {

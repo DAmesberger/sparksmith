@@ -2299,7 +2299,7 @@ impl Drawn<'_> {
         let display = self.display;
         let films_cache = memo.take_fill_films();
         let open_cache = memo.take_open_laminate();
-        let films = || {
+        let films = || -> Result<_> {
             let mut next = appearance::TileCache::default();
             let out = fill::films_with(
                 display,
@@ -2311,7 +2311,7 @@ impl Drawn<'_> {
             )?;
             Ok((out, next))
         };
-        let open = || {
+        let open = || -> Result<_> {
             let mut next = appearance::TileCache::default();
             let out = appearance::open_laminate_with(
                 display,
