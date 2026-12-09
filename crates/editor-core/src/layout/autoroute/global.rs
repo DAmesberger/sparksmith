@@ -588,9 +588,9 @@ pub fn solve_global_with_context_and_strategy(
     if let Some(l3b) = strategy.and_then(|s| s.l3b.as_ref()) {
         let portal_graph = build_l3b_portal_graph(project, space, guidance, &tasks);
         let preds = l3b.predict(&portal_graph);
-        let max_warm = (profile.history_increment * 2.0).max(0.5);
-        let warm_scale = l3b.warm_start_scale.clamp(0.0, 4.0);
-        let pref_strength = l3b.layer_pref_strength.clamp(0.0, 0.35);
+        let max_warm = (profile.history_increment * 0.65).max(0.25);
+        let warm_scale = l3b.warm_start_scale.clamp(0.0, 1.5);
+        let pref_strength = l3b.layer_pref_strength.clamp(0.0, 0.16);
 
         let mut l3b_mults: Vec<Vec<f64>> = space
             .layers
@@ -599,16 +599,16 @@ pub fn solve_global_with_context_and_strategy(
             .collect();
         for (&(li, pid), pred) in portal_graph.coords.iter().zip(&preds) {
             let p_idx = pid as usize;
-            if pred.p_cong > 0.35
+            if pred.p_cong > 0.55
                 && let Some(slot) = base_portal_history
                     .get_mut(li)
                     .and_then(|v| v.get_mut(p_idx))
             {
-                let bonus = ((pred.p_cong - 0.35) / 0.65 * warm_scale).clamp(0.0, max_warm);
+                let bonus = ((pred.p_cong - 0.55) / 0.45 * warm_scale).clamp(0.0, max_warm);
                 *slot += bonus;
             }
             if let Some(mslot) = l3b_mults.get_mut(li).and_then(|v| v.get_mut(p_idx)) {
-                *mslot = (1.0 - pref_strength * pred.layer_pref).clamp(0.75, 1.35);
+                *mslot = (1.0 - pref_strength * pred.layer_pref).clamp(0.85, 1.20);
             }
         }
         for mult_table in &mut task_multipliers {
@@ -687,8 +687,16 @@ pub fn solve_global_with_context_and_strategy(
             let eff_hist_inc = profile.history_increment * l6_action.history_inc_mult;
             let eff_via_hist_inc = profile.via_history_increment * l6_action.history_inc_mult;
             if strategy.and_then(|s| s.l6.as_ref()).is_some() {
+                // Guard against via rash on early/uncongested rounds while
+                // allowing late congested rounds to ease slightly.
+                let via_floor = if round >= max_rounds / 2 && prev_overused_portals > 0 {
+                    0.92
+                } else {
+                    1.0
+                };
+                let eff_via_mult = l6_action.via_cost_mult.max(via_floor);
                 for (i, task) in tasks.iter_mut().enumerate() {
-                    task.params.via_cost = base_via_costs[i] * l6_action.via_cost_mult;
+                    task.params.via_cost = base_via_costs[i] * eff_via_mult;
                     task.params.plane_layer_factor =
                         (base_plane_factors[i] * l6_action.plane_factor_mult).max(1.0);
                 }

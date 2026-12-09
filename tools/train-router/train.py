@@ -606,19 +606,25 @@ def _craftsmanship_target_action(state: list[float], craft: dict[str, Any], clea
     bend_count = float(craft.get("bend_count", 0))
     corridor_adh = float(craft.get("corridor_adherence", 1.0))
 
-    # Penalize via rash when vias are high without severe congestion; ease when blocked.
-    via_mult = 1.15 if (via_count > 10 and overused_p < 0.2) else (0.85 if not clean_pass else 1.05)
+    # Preserve clean, minimal-via routing on uncongested rounds; only ease
+    # slightly on genuinely stuck late negotiation rounds.
+    if round_frac >= 0.5 and (overused_p > 0.30 or overused_v > 0.25):
+        via_mult = 0.94
+    elif via_count > 12 and overused_p < 0.25:
+        via_mult = 1.18
+    else:
+        via_mult = 1.08 if clean_pass else 1.02
     # Escalate history slightly faster when congestion persists past early rounds.
-    hist_mult = 1.25 if (overused_p > 0.25 or overused_v > 0.2) else (0.95 if round_frac < 0.25 else 1.0)
+    hist_mult = 1.22 if (overused_p > 0.25 or overused_v > 0.2) else (0.95 if round_frac < 0.25 else 1.0)
     # Smooth present growth when corridor adherence or bend count needs clean settling.
-    growth_mult = 1.10 if (overused_p > 0.3) else (0.92 if (bend_count > 40 or corridor_adh < 0.85) else 1.0)
+    growth_mult = 1.08 if (overused_p > 0.3) else (0.94 if (bend_count > 40 or corridor_adh < 0.85) else 1.0)
     # Keep plane avoidance firm unless clean routing failed.
-    plane_mult = 1.15 if clean_pass else 0.90
+    plane_mult = 1.15 if clean_pass else 0.96
     return [
-        float(np.clip(via_mult, 0.55, 1.45)),
-        float(np.clip(hist_mult, 0.55, 1.45)),
-        float(np.clip(growth_mult, 0.78, 1.22)),
-        float(np.clip(plane_mult, 0.65, 1.35)),
+        float(np.clip(via_mult, 0.90, 1.35)),
+        float(np.clip(hist_mult, 0.70, 1.40)),
+        float(np.clip(growth_mult, 0.85, 1.20)),
+        float(np.clip(plane_mult, 0.85, 1.35)),
     ]
 
 

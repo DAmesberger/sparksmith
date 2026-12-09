@@ -238,9 +238,10 @@ impl FloorplanGuidance {
                         hint.priority_boost = hint.priority_boost.max(FAST_LANE_PRIORITY_BOOST);
                         let vc = profile.fast_lane_via_cost_mm.max(0.0);
                         hint.via_cost_mm = Some(hint.via_cost_mm.map_or(vc, |prev| prev.max(vc)));
-                    } else {
-                        push_layer_unique(&mut hint.prefer_layers, layer);
                     }
+                    // Non-fast-lane corridors guide nets softly via `corridor_portals`
+                    // discounts on `layer` without forcing `non_preferred_layer_factor`
+                    // penalties on other signal layers when a bus overflows.
                     for &pid in &matched_portals {
                         hint.corridor_portals.insert((layer, pid));
                     }

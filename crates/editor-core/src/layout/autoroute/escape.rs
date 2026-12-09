@@ -9,7 +9,7 @@
 //! shortest augmenting paths (Johnson potentials, nanometre integer costs,
 //! lexicographic tie-breaking), realized strictly through `router::plan`, and
 //! verified via exact DRC.
-use super::connect::{diff_route_edits, own_plane_layers};
+use super::connect::{diff_route_edits, own_plane_layers, plane_layers_for};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, distance};
 use crate::ids::{Id, PadId};
@@ -879,6 +879,10 @@ fn fanout_bga_mcf(
         //     quad `(tr, tc)` is adjacent to ball `(r, c)` iff `tr in {r, r+1}` and `tc in {c, c+1}`
         //     with `1 <= tr < rows` and `1 <= tc < cols`.
         let own_planes = own_plane_layers(work, pad.net);
+        let foreign_planes = plane_layers_for(work, &[pad.net]);
+        let has_signal_escape_layer = escape_layers
+            .iter()
+            .any(|&l| l != pad_layer && !foreign_planes.contains(&l));
         let via_ok = via_class::check_change(work, pad.net, escape_layers[0], true).is_ok();
         if via_ok {
             for qr in [r, r + 1] {
@@ -898,7 +902,8 @@ fn fanout_bga_mcf(
 
                     // From via `(qr, qc)`, step 45° onto any of its 4 adjacent ball-aligned
                     // highway intersections `(qr-1, qc-1), (qr-1, qc), (qr, qc-1), (qr, qc)`
-                    // on every non-pad escape layer the via spans!
+                    // on every non-pad signal escape layer the via spans (never cutting
+                    // through foreign reference/power plane pours unless no signal layer exists).
                     let adj_hw = [
                         (qr - 1, qc - 1),
                         (qr - 1, qc),
@@ -909,7 +914,18 @@ fn fanout_bga_mcf(
                         if elayer == pad_layer || !vc.layers.contains(&elayer) {
                             continue;
                         }
-                        let layer_pen = mm_to_nm(1.2 + 0.35 * li as f64);
+                        if has_signal_escape_layer && foreign_planes.contains(&elayer) {
+                            continue;
+                        }
+                        if via_class::check_change(work, pad.net, elayer, true).is_err() {
+                            continue;
+                        }
+                        let plane_pen = if foreign_planes.contains(&elayer) {
+                            20.0
+                        } else {
+                            0.0
+                        };
+                        let layer_pen = mm_to_nm(1.2 + 0.35 * li as f64 + plane_pen);
                         for &(hr, hc) in &adj_hw {
                             let step_nm = mm_to_nm(distance(vc.pos, highway_pos(hr, hc)));
                             mcf.add_edge(vc.out_node, hw_in[li][hr][hc], 1, layer_pen + step_nm);
@@ -923,6 +939,12 @@ fn fanout_bga_mcf(
                 mcf.add_edge(pnode, vc.in_node, 1, mm_to_nm(0.8));
                 for (li, &elayer) in escape_layers.iter().enumerate() {
                     if elayer == pad_layer || !vc.layers.contains(&elayer) {
+                        continue;
+                    }
+                    if has_signal_escape_layer && foreign_planes.contains(&elayer) {
+                        continue;
+                    }
+                    if via_class::check_change(work, pad.net, elayer, true).is_err() {
                         continue;
                     }
                     let layer_pen = mm_to_nm(1.5 + 0.35 * li as f64);
@@ -1358,12 +1380,30 @@ fn realize_single_escape(
     let max_fit_w = (pitch - clr - 0.02).max(min_w);
     let fan_w = pref_w.min(max_fit_w).max(min_w);
     let (net_drill, net_via_d) = work.rules.via_size(class).value;
-    let drill = net_drill
-        .min(default_drill)
-        .max(work.rules.effective().holes.drill_min);
-    let diam = net_via_d
+    let min_drill = work.rules.effective().holes.drill_min;
+    let min_ring = work.rules.effective().holes.via_annular_ring_min;
+    let min_diam = min_drill + 2.0 * min_ring;
+    let mut drill = net_drill.min(default_drill).max(min_drill);
+    let mut diam = net_via_d
         .min(default_via_d)
-        .max(drill + 2.0 * work.rules.effective().holes.via_annular_ring_min);
+        .max(drill + 2.0 * min_ring);
+    // For fine-pitch BGA dogbone escapes, smoothly scale via size down within
+    // legal DRC minimums so interstitial quad vias clear all 4 adjacent balls.
+    if plan.via_pos.is_some() && pitch <= 1.35 {
+        let diag_dist = pitch * std::f64::consts::FRAC_1_SQRT_2;
+        let pad_r = 0.5 * pad.size[0].max(pad.size[1]);
+        let pad_via_clr = rules.clearance(
+            CopperObject::Via,
+            Some(pad.net),
+            CopperObject::Pad,
+            None,
+        );
+        let fit_diam = 2.0 * (diag_dist - pad_r - pad_via_clr - 0.015);
+        if fit_diam.is_finite() && fit_diam < diam {
+            diam = fit_diam.max(min_diam);
+            drill = (diam - 2.0 * min_ring).clamp(min_drill, drill);
+        }
+    }
     let tented = work.rules.effective().mask.tent_vias;
 
     let mut trial = work.clone();
