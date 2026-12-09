@@ -633,6 +633,54 @@ pub struct Fabrication {
     pub silkscreen_colour: SilkscreenColour,
 }
 
+/// Transient server-leased disjoint range `[next, end)` of local numeric IDs
+/// active during a cooperative editing session. Never persisted in
+/// `.sparksmith` files: local-only projects keep sequential allocation from
+/// [`Project::next_id`] and [`Project::next_net`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalIdLease {
+    pub next: Id,
+    pub end: Id,
+}
+
+impl LocalIdLease {
+    pub const fn new(start: Id, end: Id) -> Self {
+        Self { next: start, end }
+    }
+
+    pub const fn from_contract(lease: sparksmith_parts_contract::collab::IdLease) -> Self {
+        Self {
+            next: lease.start,
+            end: lease.end,
+        }
+    }
+
+    pub const fn to_contract(self) -> sparksmith_parts_contract::collab::IdLease {
+        sparksmith_parts_contract::collab::IdLease {
+            start: self.next,
+            end: self.end,
+        }
+    }
+
+    pub const fn remaining(self) -> u64 {
+        self.end.saturating_sub(self.next)
+    }
+
+    pub const fn is_exhausted(self) -> bool {
+        self.next >= self.end
+    }
+
+    /// Take the next ID from this lease block, or `None` if exhausted.
+    pub fn allocate(&mut self) -> Option<Id> {
+        if self.next >= self.end || self.next == 0 {
+            return None;
+        }
+        let id = self.next;
+        self.next = id.checked_add(1)?;
+        Some(id)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
@@ -743,6 +791,12 @@ pub struct Project {
     /// (`docs/design/autorouter.md` §3.1).
     #[serde(default, skip_serializing_if = "floorplan_is_empty")]
     pub floorplan: Shared<floorplan::Floorplan>,
+    /// Transient server-leased disjoint ID block active only during a live
+    /// cooperative editing session; never persisted to `.sparksmith` files and
+    /// ignored by structural equality.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub id_lease: Unsaved<Option<LocalIdLease>>,
 }
 
 /// The item of `items` with identity `id`. Collections are kept in
@@ -867,12 +921,44 @@ impl Project {
             refused_import_tracks: Vec::new(),
             variants: AssemblyVariants::default(),
             floorplan: Shared::default(),
+            id_lease: Unsaved(None),
         }
     }
 }
 
 impl Project {
+    /// Install or clear a transient server-leased disjoint ID range for live
+    /// cooperative editing. Local-only projects keep this unset (`None`).
+    pub fn set_id_lease(&mut self, lease: Option<LocalIdLease>) {
+        self.id_lease = Unsaved(lease);
+    }
+
+    /// The active transient cooperative ID lease, if any.
+    pub fn id_lease(&self) -> Option<LocalIdLease> {
+        self.id_lease.0
+    }
+
+    /// Clear any active transient cooperative ID lease, returning to
+    /// sequential local allocation.
+    pub fn clear_id_lease(&mut self) {
+        self.id_lease = Unsaved(None);
+    }
+
     pub fn allocate(&mut self) -> crate::Result<Id> {
+        if let Some(lease) = &mut self.id_lease.0 {
+            let id = lease.allocate().ok_or_else(|| {
+                crate::Error::Limit(
+                    "collab.lease_exhausted: cooperative ID lease exhausted; renew lease to continue"
+                        .into(),
+                )
+            })?;
+            if let Some(after) = id.checked_add(1)
+                && after > self.next_id
+            {
+                self.next_id = after;
+            }
+            return Ok(id);
+        }
         let id = self.next_id;
         self.next_id = id
             .checked_add(1)
@@ -880,6 +966,20 @@ impl Project {
         Ok(id)
     }
     pub fn allocate_net(&mut self) -> crate::Result<Id> {
+        if let Some(lease) = &mut self.id_lease.0 {
+            let id = lease.allocate().ok_or_else(|| {
+                crate::Error::Limit(
+                    "collab.lease_exhausted: cooperative ID lease exhausted; renew lease to continue"
+                        .into(),
+                )
+            })?;
+            if let Some(after) = id.checked_add(1)
+                && after > self.next_net
+            {
+                self.next_net = after;
+            }
+            return Ok(id);
+        }
         let id = self.next_net;
         self.next_net = id
             .checked_add(1)

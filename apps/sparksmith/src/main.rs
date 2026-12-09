@@ -7,6 +7,8 @@ mod assistant;
 mod build_info;
 #[cfg(test)]
 mod bundle_tests;
+#[allow(dead_code)]
+mod collab_ui;
 mod commands;
 mod context_menu;
 mod document_version;

@@ -40,6 +40,7 @@ mod tests;
 pub mod units;
 pub mod updates;
 pub mod validate;
+include!("collab.rs");
 pub use commands::{BoardPlace, InstanceCommand, LibraryCommand, OffGridPin, Outcome};
 pub use completeness::bom;
 use completeness::{CheckTarget, DefinitionReport, InstanceReport};
