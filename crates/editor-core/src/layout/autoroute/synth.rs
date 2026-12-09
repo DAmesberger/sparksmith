@@ -865,7 +865,7 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
         let dx = t.end[0] - t.start[0];
         let dy = t.end[1] - t.start[1];
         let len = (dx * dx + dy * dy).sqrt();
-        if len < 1e-6 {
+        if len < 1e-9 {
             continue;
         }
         let ux = dx / len;

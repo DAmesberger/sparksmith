@@ -279,7 +279,7 @@ fn oriented_shrunk_portal(
         // proportionally scale so the slot still sits at the right relative order.
         let free_span = (len - inset_l - inset_r).max(0.0);
         let total_reserve = reserve_left + reserve_right;
-        if total_reserve > 0.0 && free_span > 1e-6 {
+        if total_reserve > 0.0 && free_span > 1e-9 {
             let scale = if total_reserve < free_span {
                 1.0
             } else {

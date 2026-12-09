@@ -445,8 +445,8 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
             let t1 = tracks[inc[1]];
             t0.locked
                 || t1.locked
-                || (t0.width - width).abs() > 1e-6
-                || (t1.width - width).abs() > 1e-6
+                || (t0.width - width).abs() > 1e-9
+                || (t1.width - width).abs() > 1e-9
         };
 
         let mut used = vec![false; tracks.len()];
@@ -797,7 +797,7 @@ fn align_smd_pad_exits(
                 let dx = next_pt[0] - pad_pt[0];
                 let dy = next_pt[1] - pad_pt[1];
                 // Already cleanly orthogonal along pad centerline? Skip!
-                if dx.abs() < 1e-4 || dy.abs() < 1e-4 {
+                if dx.abs() < 0.005 || dy.abs() < 0.005 {
                     continue;
                 }
                 // Compute preferred orthogonal exit axis along the pad's major/minor
