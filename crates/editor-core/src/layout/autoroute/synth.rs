@@ -1522,6 +1522,7 @@ impl BoardBuilder {
             mappings,
             footprints: vec![FootprintRef::new(fp_id, Revision::FIRST)],
             unavailable: Vec::new(),
+            swap_groups: Vec::new(),
         };
 
         self.project.library.components.push(Published {
