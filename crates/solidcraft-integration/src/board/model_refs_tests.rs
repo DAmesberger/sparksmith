@@ -12,6 +12,7 @@ type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The box part: (bytes, the body's name).
 pub(super) fn boxed() -> (Vec<u8>, String) {
+    crate::ensure_engine_commands();
     let mut s = Session::default();
     s.execute("file.new", &json!({"name": "part"})).unwrap();
     let made = s

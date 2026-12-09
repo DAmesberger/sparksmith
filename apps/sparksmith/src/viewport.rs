@@ -25,9 +25,12 @@
 use crate::layer_view::{LayerView, ViewLayer};
 use crate::lighting;
 use crate::model_scene::{self, ModelScene, ShadowVertex, next_key};
+use crate::pcb_renderer::{
+    PcbFrame, PcbRenderer, PcbScene, PcbSlot, PcbViewportCallback, StudioEnvironment,
+};
 use solidcraft_viewport_egui::ViewportCallback;
 use solidcraft_viewport_gpu::view::{
-    self as gpu, Frame, GpuScene, GpuTarget, Palette, Renderer, SceneSlot, StudioEnvironment,
+    self as gpu, Frame, GpuScene, GpuTarget, Palette, SceneSlot,
 };
 use sparksmith_solidcraft::{
     geom::{Aabb3, Vec3, prelude::*},
@@ -117,7 +120,7 @@ struct Repack {
     generation: u64,
     layers: LayerView,
     fade: Option<Arc<model_scene::Fade>>,
-    result: Receiver<Result<GpuScene, String>>,
+    result: Receiver<Result<(GpuScene, PcbScene), String>>,
 }
 
 pub struct Viewport {
@@ -142,6 +145,8 @@ pub struct Viewport {
     ring_boxes: std::cell::OnceCell<Vec<Aabb3>>,
     slot: SceneSlot,
     key: u64,
+    pcb_slot: PcbSlot,
+    pcb_key: u64,
     sketch_key: u64,
     sketch_slot: SceneSlot,
     hl_slot: SceneSlot,
@@ -233,12 +238,16 @@ impl Viewport {
         // Bodies come meshed (no GPU plan evaluation); GPU errors no scope
         // catches are logged by the viewport.
         solidcraft_viewport_egui::install(rs, scene, window, false, false, |_| {});
+        rs.renderer
+            .write()
+            .callback_resources
+            .insert(PcbRenderer::new(&rs.device, &rs.queue, rs.target_format));
         Self::bake_studio(rs, ctx);
         Self::detached()
     }
 
     /// Bake the product look's studio on a worker thread (tens of
-    /// milliseconds) and install it into the renderer; until then the look
+    /// milliseconds) and install it into the PCB renderer; until then the look
     /// draws with the direct lights only.
     fn bake_studio(rs: &egui_wgpu::RenderState, ctx: &egui::Context) {
         let (rs, ctx) = (rs.clone(), ctx.clone());
@@ -248,7 +257,7 @@ impl Viewport {
             .spawn(sparksmith_core::library::standards::carried(move || {
                 let env = StudioEnvironment::bake(preset);
                 let mut renderer = rs.renderer.write();
-                if let Some(r) = renderer.callback_resources.get_mut::<Renderer>() {
+                if let Some(r) = renderer.callback_resources.get_mut::<PcbRenderer>() {
                     r.set_studio_environment(&rs.device, &rs.queue, &env);
                 }
                 drop(renderer);
@@ -273,6 +282,9 @@ impl Viewport {
             return;
         }
         self.realistic = on;
+        self.shadow_view = None;
+        self.publish_shadows();
+        self.publish_highlight();
         if self.model.is_some() {
             self.start_repack();
         }
@@ -296,6 +308,8 @@ impl Viewport {
             ring_boxes: Default::default(),
             slot: Arc::new(Mutex::new(None)),
             key: next_key(),
+            pcb_slot: Arc::new(Mutex::new(None)),
+            pcb_key: next_key(),
             sketch_slot: Arc::new(Mutex::new(None)),
             sketch_key: next_key(),
             hl_slot: Arc::new(Mutex::new(None)),
@@ -417,12 +431,13 @@ impl Viewport {
             self.model_bounds = model.bounds;
         }
         let mut stream = std::mem::take(&mut model.stream);
+        let mut pcb = std::mem::take(&mut model.pcb);
         // Built with every layer. The material stream cannot drop runs in
         // place: another view shows plain faces until its repack lands.
         let every_layer = self.layers == LayerView::default();
         if !every_layer {
             model_scene::keep_visible(&mut stream.tris, &model.runs, &self.layers);
-            stream.graphs = Default::default();
+            pcb = PcbScene::default();
         }
         // The follow-the-net look is packed again too; the model shows as
         // built until then.
@@ -433,7 +448,7 @@ impl Viewport {
         self.forget_rings();
         self.generation = self.generation.wrapping_add(1);
         self.repack = None;
-        self.publish_stream(stream);
+        self.publish_stream(stream, pcb);
         if !as_built {
             self.start_repack();
         }
@@ -548,7 +563,7 @@ impl Viewport {
             .spawn(sparksmith_core::library::standards::carried(move || {
                 let packed =
                     model_scene::pack_faded(&geometry, &decals, &view, &stack, look.as_deref())
-                        .map(|(scene, _)| scene);
+                        .map(|(scene, pcb, _)| (scene, pcb));
                 let _ = send.send(packed);
             }));
         self.repack = match spawned {
@@ -568,13 +583,13 @@ impl Viewport {
             return false;
         };
         match repack.result.try_recv() {
-            Ok(Ok(stream))
+            Ok(Ok((stream, pcb)))
                 if repack.generation == self.generation
                     && repack.layers == self.layers
                     && repack.fade == self.fade =>
             {
                 self.repack = None;
-                self.publish_stream(stream);
+                self.publish_stream(stream, pcb);
                 false
             }
             Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
@@ -604,15 +619,20 @@ impl Viewport {
     /// material preview, and a face turned from them has no light at all:
     /// header pins read dark brown and two of the board's edges black. So
     /// the Standard look publishes the stream without its materials.
-    fn publish_stream(&mut self, mut stream: GpuScene) {
-        stream.instanced = self.instanced(&mut stream);
+    fn publish_pcb(slot: &PcbSlot, key: &mut u64, pcb: PcbScene) {
+        if let Ok(mut slot) = slot.lock() {
+            *slot = Some(pcb);
+            *key = next_key();
+        }
+    }
+
+    fn publish_stream(&mut self, mut stream: GpuScene, mut pcb: PcbScene) {
+        stream.instanced = self.instanced(&mut stream, &mut pcb);
         if !self.realistic {
-            stream.graphs = Default::default();
-            for mesh in &mut stream.instanced {
-                mesh.graph = None;
-            }
+            pcb = PcbScene::default();
         }
         Self::publish(&self.slot, &mut self.key, stream);
+        Self::publish_pcb(&self.pcb_slot, &mut self.pcb_key, pcb);
     }
 
     /// The display transform as a placement, or `None` for none.
@@ -632,7 +652,7 @@ impl Viewport {
 
     /// The shown layers' instanced meshes, in the colours of `scene`'s palette
     /// (the model's are in it by [`model_scene::palette_of`]; decals' join it).
-    fn instanced(&self, scene: &mut GpuScene) -> Vec<gpu::InstancedMesh> {
+    fn instanced(&self, scene: &mut GpuScene, pcb: &mut PcbScene) -> Vec<gpu::InstancedMesh> {
         let Some(model) = &self.model else {
             return Vec::new();
         };
@@ -641,10 +661,10 @@ impl Viewport {
         let mut out = Vec::new();
         if let Some(fade) = self.fade.as_deref() {
             for i in model.instanced.iter().filter(shown) {
-                out.extend(i.split(scene, &model.geometry, display.as_ref(), fade));
+                out.extend(i.split(scene, pcb, &model.geometry, display.as_ref(), fade));
             }
             for i in self.decals.meshes.iter().filter(shown) {
-                out.extend(i.split(scene, &self.decals.geometry, display.as_ref(), fade));
+                out.extend(i.split(scene, pcb, &self.decals.geometry, display.as_ref(), fade));
             }
             return out;
         }
@@ -663,7 +683,8 @@ impl Viewport {
                     )
                 }
             };
-            out.push(i.shaded(scene, mesh));
+            i.shade(pcb, &mesh);
+            out.push(mesh);
         }
         for i in self.decals.meshes.iter().filter(shown) {
             let color = scene.color(i.colour);
@@ -674,7 +695,8 @@ impl Viewport {
                 color,
                 |_| true,
             );
-            out.push(i.shaded(scene, mesh));
+            i.shade(pcb, &mesh);
+            out.push(mesh);
         }
         out
     }
@@ -1081,10 +1103,9 @@ impl Viewport {
             // has, and the solid bodies keep the studio.
             product_lights: (self.realistic && self.fade.is_none())
                 .then(|| lighting::studio(&self.camera, &self.bounds)),
-            product_look: self.realistic.then(lighting::look),
-            units_per_mm: 1.0,
             moving: None,
             edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
+            occlusion: false,
             motions: Default::default(),
             ground: None,
             preview_bounds: None,
@@ -1096,6 +1117,7 @@ impl Viewport {
             sketch_slot: self.sketch_slot.clone(),
             hl_key: self.hl_key,
             hl_slot: self.hl_slot.clone(),
+            hover_body: None,
             pv_key: self.pv_key,
             pv_slot: if self.pv_key == 0 {
                 self.empty.clone()
@@ -1110,6 +1132,7 @@ impl Viewport {
             size_px,
             clip: [[0.0; 4]; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
             clip_hatch: [0; solidcraft_viewport_gpu::view::MAX_SECTION_PLANES],
+            selection_all: false,
             cap: [0.0; 4],
             images: vec![],
             clouds: vec![],
@@ -1130,6 +1153,22 @@ impl Viewport {
             selection_tint: [0.8, 0.7, 0.1],
             hatch: Default::default(),
             sky: [0.0; 4],
+        }
+    }
+
+    /// Realistic PCB frame drawn by Sparksmith's [`PcbRenderer`].
+    pub(crate) fn pcb_frame(
+        &self,
+        view_proj: [[f32; 4]; 4],
+        size_px: [f32; 2],
+        ssaa: f32,
+    ) -> PcbFrame {
+        PcbFrame {
+            frame: self.frame(view_proj, size_px, ssaa),
+            pcb_key: self.pcb_key,
+            pcb_slot: self.pcb_slot.clone(),
+            product_look: lighting::look(),
+            units_per_mm: 1.0,
         }
     }
 
@@ -1173,9 +1212,15 @@ impl Viewport {
             )
             .to_f32();
         let ssaa = self.supersampling(ui.ctx(), &view_proj, size_px);
-        let cb = ViewportCallback(self.frame(view_proj, size_px, ssaa));
-        ui.painter()
-            .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+        if self.realistic {
+            let cb = PcbViewportCallback(self.pcb_frame(view_proj, size_px, ssaa));
+            ui.painter()
+                .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+        } else {
+            let cb = ViewportCallback(self.frame(view_proj, size_px, ssaa));
+            ui.painter()
+                .add(egui_wgpu::Callback::new_paint_callback(rect, cb));
+        }
         let ring = egui::Stroke::new(RING_STROKE_PT, crate::palette::board().selected);
         for ([x, y], r) in self.selection_rings(w, h) {
             let centre = rect.min + egui::vec2(x as f32, y as f32);
@@ -2249,7 +2294,7 @@ mod tests {
         assert_eq!(kind(&viewport), Some(BodyKind::CopperTrack));
         settle(&mut viewport)?;
         let model = viewport.model.as_ref().ok_or("no model")?;
-        let (expected, _) =
+        let (expected, _, _) =
             model_scene::pack(&model.geometry, &[], viewport.layers(), &model.stack)?;
         assert_eq!(pbr_bytes(&viewport.slot), expected.tris);
         assert!(expected.tris.len() < full);
@@ -2316,7 +2361,7 @@ mod tests {
         let mut view = LayerView::default();
         view.set_laminate(&scene.stack, false);
         view.set(ViewLayer::Silkscreen(Layer::Top), false);
-        let (expected, _) = model_scene::pack(&scene.geometry, &[], &view, &scene.stack)?;
+        let (expected, _, _) = model_scene::pack(&scene.geometry, &[], &view, &scene.stack)?;
         let mut viewport = Viewport::detached();
         viewport.set_layers(view);
         viewport.set_model(scene);

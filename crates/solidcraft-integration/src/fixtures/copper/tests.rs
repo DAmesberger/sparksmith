@@ -129,6 +129,7 @@ fn native_reopen_retains_identity_and_regenerates_copper() -> Result<()> {
         .into_owned();
     let mut b = Board::fixture()?;
     b.execute(Command::Save { path: path.clone() })?;
+    crate::ensure_engine_commands();
     let mut s = Session::default();
     call(&mut s, "doc.open", json!({"path":path,"read_only":true}))?;
     call(

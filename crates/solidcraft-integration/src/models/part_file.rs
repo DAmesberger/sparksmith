@@ -559,6 +559,7 @@ fn evaluate_now(bytes: &[u8], values: &PartValues, key: [u8; 32]) -> Result<Eval
     }
     #[cfg(not(target_arch = "wasm32"))]
     let clock = std::time::Instant::now();
+    crate::ensure_engine_commands();
     let session = Session::opened_validating(doc, None, crate::native::build_validation());
     #[cfg(not(target_arch = "wasm32"))]
     let evaluate_ms = clock.elapsed().as_secs_f64() * 1e3;
@@ -1155,7 +1156,7 @@ pub fn insert_design(
         }
         for f in &src.features {
             let mut g = f.clone();
-            g.remap_clone(&ids, &names, &renamed, &parameters, &BTreeMap::new(), doc)
+            g.remap_clone(&ids, &names, &renamed, &parameters, None)
                 .map_err(|e| engine(format!("{}: {e}", f.name)))?;
             // The clone leaves a sketch pattern's inputs (count, spacing,
             // angle, Quantity) naming the source's parameters; rename them
@@ -1178,11 +1179,43 @@ pub fn insert_design(
         }
     }
     session.refresh();
+    // Upstream Solidcraft caps persistent face/edge naming depth at 400 across
+    // the document's timeline. Once a large board passes that depth, newly built
+    // bodies carry positional face names (`{body}:face:{k}`), so inserted
+    // features whose stored persistent `edge_names`/`face_names` expect
+    // feature-based names fail with `Reselect`. Clearing those persistent names
+    // on the newly inserted component lets Solidcraft resolve via geometric
+    // `edge_refs` and positions instead.
+    let prefix = format!("{stem} ");
+    let hit_depth_reselect = session.model.results.iter().any(|r| {
+        r.name.starts_with(&prefix)
+            && r.error
+                .as_deref()
+                .is_some_and(|e| solidcraft_engine::doc::reselect_parts(e).is_some())
+    });
+    if hit_depth_reselect {
+        let mut cleared = false;
+        {
+            let doc = session.doc_mut();
+            for f in &mut doc.features {
+                if f.component == created.component
+                    && (!f.edge_names.is_empty() || !f.face_names.is_empty())
+                {
+                    f.edge_names.clear();
+                    f.face_names.clear();
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            session.refresh();
+        }
+    }
     if let Some(error) = session
         .model
         .results
         .iter()
-        .filter(|r| r.name.starts_with(&format!("{stem} ")))
+        .filter(|r| r.name.starts_with(&prefix))
         .find_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name)))
     {
         return Err(Error::Verification(format!(

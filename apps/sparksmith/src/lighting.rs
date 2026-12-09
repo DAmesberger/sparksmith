@@ -15,7 +15,7 @@
 //! workspace `preview()` does (MIT, revision 4f3ac07; see ATTRIBUTION.md):
 //! `[x, y, z, kind, r, g, b, outer, axis xyz, inner, ref_dist², min_dist, …]`
 //! with kind 0 directional (xyz toward the light), 1 point, 4 ambient.
-use solidcraft_viewport_gpu::view::{ProductLook, StudioPreset};
+use crate::pcb_renderer::{ProductLook, StudioPreset};
 use sparksmith_solidcraft::{
     geom::{Aabb3, Vec3},
     viewport::Camera,

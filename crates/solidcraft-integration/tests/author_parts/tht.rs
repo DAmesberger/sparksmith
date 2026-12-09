@@ -358,6 +358,7 @@ fn strip_cut(
 /// A new design `title` with the user parameters `(name, expression,
 /// unit, comment)`.
 fn design(title: &str, params: &[(&str, &str, &str, &str)]) -> Session {
+    sparksmith_solidcraft::ensure_engine_commands();
     let mut s = Session::default();
     run(&mut s, "file.new", json!({"name": title}));
     let rows: Vec<serde_json::Value> = params

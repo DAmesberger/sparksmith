@@ -51,6 +51,18 @@ pub mod dims {
     };
 }
 
+/// Installs Solidcraft's external command-family slot once per process so
+/// `Session::execute` never panics on command lookup. Sparksmith does not
+/// invoke Solidcraft's CAM command family, so it installs an empty table for
+/// that slot without linking `solidcraft-engine-app`.
+pub fn ensure_engine_commands() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    static EMPTY: &[solidcraft_engine::CommandSpec] = &[];
+    INSTALLED.call_once(|| {
+        solidcraft_engine::cmd::install(&[("cam", EMPTY)]);
+    });
+}
+
 /// Native foundation fixtures (parametric probe and copper sample). They are
 /// acceptance tests for Solidcraft capabilities, not product features.
 #[cfg(test)]
@@ -96,10 +108,9 @@ pub(crate) mod test_units {
     }
 }
 
-/// The Solidcraft revision Sparksmith builds against: the `pcbcraft-smlib-open`
-/// branch of the DAmesberger/solidcraft fork (upstream a34756830 plus the
-/// opt-in product look, via scaling and a font-order fix).
-pub const SOLIDCRAFT_REVISION: &str = "64bebfef0a77dab8c79666114c7601c9dda55d12";
+/// The Solidcraft revision Sparksmith builds against: vanilla upstream
+/// `tangency-labs/solidcraft` (`main`).
+pub const SOLIDCRAFT_REVISION: &str = "2d0d3d4b5f709086ff4c8095a037c50bc3634f92";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

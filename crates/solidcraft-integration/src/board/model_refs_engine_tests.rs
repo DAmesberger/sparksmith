@@ -378,6 +378,7 @@ fn revise(engine: &Engine, part: Id, bytes: &[u8]) -> Fallible<(Engine, Componen
 /// The box built in another order (the hole first), so its +x face has
 /// another persistent name: the face the dimension names is gone.
 fn reordered() -> Vec<u8> {
+    crate::ensure_engine_commands();
     let mut s = solidcraft_engine::Session::default();
     s.execute("file.new", &serde_json::json!({"name": "part"}))
         .unwrap();

@@ -90,6 +90,18 @@ mod tests {
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+    /// The published PCB material scene, cloned.
+    fn published_pcb(
+        viewport: &Viewport,
+    ) -> Result<crate::pcb_renderer::PcbScene, Box<dyn std::error::Error>> {
+        viewport
+            .pcb_slot
+            .lock()
+            .map_err(|_| "pcb slot poisoned")?
+            .clone()
+            .ok_or_else(|| "nothing published".into())
+    }
+
     /// The published model scene, cloned.
     fn published(viewport: &Viewport) -> Result<GpuScene, Box<dyn std::error::Error>> {
         viewport
@@ -237,7 +249,8 @@ mod tests {
                 .all(|a| *a == model_scene::FADE_ALPHA)
         );
         // The material stream shades the net only.
-        let shaded: usize = scene.graphs.draws().iter().map(|d| d.vertices.len()).sum();
+        let pcb = published_pcb(&viewport)?;
+        let shaded: usize = pcb.vertices.len();
         assert!(shaded > 0, "the net keeps its material");
         // Placed and large bodies (the laminate, the mask) fade as placements.
         let model = viewport.model.as_ref().ok_or("no model")?;
@@ -255,12 +268,22 @@ mod tests {
                 .any(|m| m.look == InstanceLook::Faded),
             "the board fades"
         );
+        // Faded-only meshes never receive an instanced PCB material overlay.
+        let opaque_keys: std::collections::HashSet<u64> = scene
+            .instanced
+            .iter()
+            .filter(|m| m.look == InstanceLook::Opaque)
+            .map(|m| m.key)
+            .collect();
         for m in scene
             .instanced
             .iter()
-            .filter(|m| m.look == InstanceLook::Faded)
+            .filter(|m| m.look == InstanceLook::Faded && !opaque_keys.contains(&m.key))
         {
-            assert!(m.graph.is_none(), "a faded body has no material overlay");
+            assert!(
+                !pcb.instanced_materials.contains_key(&m.key),
+                "a faded body has no material overlay"
+            );
         }
         Ok(())
     }
@@ -385,11 +408,13 @@ mod tests {
                 .iter()
                 .all(|a| *a == model_scene::X_RAY_ALPHA)
         );
+        let pcb = published_pcb(&viewport)?;
         assert!(
             scene
                 .instanced
                 .iter()
-                .all(|m| m.look == InstanceLook::Faded && m.graph.is_none()),
+                .all(|m| m.look == InstanceLook::Faded
+                    && !pcb.instanced_materials.contains_key(&m.key)),
             "the vias are see-through placements too"
         );
         assert_eq!(viewport.generation, generation, "no new model");
@@ -453,18 +478,18 @@ mod tests {
         let mut viewport = vias(8)?;
         let before = meshes(&viewport);
         let generation = viewport.generation;
-        let shaded = |s: &GpuScene| {
-            !s.graphs.draws().is_empty() || s.instanced.iter().any(|m| m.graph.is_some())
+        let shaded = |v: &Viewport| -> Result<bool, Box<dyn std::error::Error>> {
+            Ok(!published_pcb(v)?.is_empty())
         };
-        assert!(shaded(&published(&viewport)?), "Realistic by default");
+        assert!(shaded(&viewport)?, "Realistic by default");
         viewport.set_realistic(false);
         settle(&mut viewport)?;
         let standard = published(&viewport)?;
-        assert!(!shaded(&standard), "no material in the Standard look");
+        assert!(!shaded(&viewport)?, "no material in the Standard look");
         assert!(!standard.tris.is_empty() && !standard.instanced.is_empty());
         viewport.set_realistic(true);
         settle(&mut viewport)?;
-        assert!(shaded(&published(&viewport)?));
+        assert!(shaded(&viewport)?);
         assert_eq!(viewport.generation, generation, "no new model");
         assert_eq!(meshes(&viewport), before, "the cached meshes are kept");
         Ok(())

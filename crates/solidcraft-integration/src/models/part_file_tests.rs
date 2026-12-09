@@ -33,6 +33,7 @@ fn bytes() -> &'static [u8] {
 /// A small part file made with Solidcraft commands: one box per entry
 /// (corner, size, appearance), optional marking plane.
 fn small_part(boxes: &[([f64; 3], [f64; 3], Option<&str>)], marking: bool) -> Vec<u8> {
+    crate::ensure_engine_commands();
     let mut s = Session::default();
     s.execute("file.new", &json!({"name": "part"})).unwrap();
     s.execute(
@@ -242,6 +243,7 @@ fn convention_breaks_are_findings_and_block_the_insert() -> Fallible {
     assert!(codes(&part).contains(&("part_file.seating", true)));
     assert!(codes(&part).contains(&("part_file.no_marking", false)));
     // A marking plane without its size, and the origin outside the part.
+    crate::ensure_engine_commands();
     let mut s = Session::new(solidcraft_engine::io::read_design(&good)?);
     s.execute(
         "construct.plane.offset",
@@ -279,6 +281,7 @@ fn convention_breaks_are_findings_and_block_the_insert() -> Fallible {
 
 #[test]
 fn a_nested_part_is_refused() -> Fallible {
+    crate::ensure_engine_commands();
     let mut s = Session::new(solidcraft_engine::io::read_design(&small_part(
         &[([-1.0, -0.5, 0.0], [2.0, 1.0, 1.0], Some("gold"))],
         true,
@@ -305,6 +308,7 @@ fn a_nested_part_is_refused() -> Fallible {
 
 /// The evaluated part's total volume, mm³, through Solidcraft's measure.
 fn volume(part: &EvaluatedPart) -> Fallible<f64> {
+    crate::ensure_engine_commands();
     let mut s = Session::new((*part.source).clone());
     let measured = s.execute("inspect.measure", &json!({}))?;
     Ok(measured["total"]["volume_mm3"].as_f64().unwrap_or(0.0))
@@ -430,6 +434,7 @@ fn the_mechanical_built_ins_pass_their_check_and_follow_their_values() -> Fallib
 #[test]
 fn many_part_designs_with_edge_rounds_insert_into_one_board() -> Fallible {
     let _context = crate::looks::test_context().map(|c| c.enter());
+    crate::ensure_engine_commands();
     let mut s = Session::new(solidcraft_engine::io::read_design(&small_part(
         &[([-1.0, -0.5, 0.0], [2.0, 1.0, 1.0], Some("epoxy-mould"))],
         true,

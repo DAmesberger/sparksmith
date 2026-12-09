@@ -185,11 +185,10 @@ impl Viewport {
             return;
         }
         let mut scene = solidcraft_viewport_gpu::view::GpuScene::default();
-        scene.instanced = self.instanced(&mut scene);
-        if let Ok(mut slot) = self.slot.lock() {
-            *slot = Some(scene);
-            self.key = model_scene::next_key();
-        }
+        let mut pcb = crate::pcb_renderer::PcbScene::default();
+        scene.instanced = self.instanced(&mut scene, &mut pcb);
+        Self::publish(&self.slot, &mut self.key, scene);
+        Self::publish_pcb(&self.pcb_slot, &mut self.pcb_key, pcb);
     }
 
     /// The decal meshes as drawn now, for tests.

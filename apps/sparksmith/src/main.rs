@@ -43,6 +43,7 @@ mod system_quit;
 // Wired into the Place palette by the registry slice.
 mod part_preview;
 mod pcb_editor;
+mod pcb_renderer;
 mod pin_mux;
 mod place_palette;
 mod recent_projects;
