@@ -12,6 +12,10 @@ use super::connect::{
 };
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::profile::RoutingProfile;
+use super::strategy::{
+    CostScheduleAction, L6_NUM_FEATURES, RoutingStrategy, build_l3b_portal_graph, build_l6_state,
+    extract_l3a_features,
+};
 use super::topo::{
     self, CutObstacle, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
     ViaSitePricing,
@@ -179,6 +183,21 @@ pub struct GlobalViaOverflow {
     pub nets: Vec<Id>,
 }
 
+/// Per-round PathFinder telemetry emitted when `round_log` is supplied (for
+/// `L1` trace export and `L6` offline-RL schedule training).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RoundTelemetry {
+    pub round: usize,
+    pub priority_try: usize,
+    pub state: [f64; L6_NUM_FEATURES],
+    pub action: CostScheduleAction,
+    pub overused_portals: usize,
+    pub overused_vias: usize,
+    pub unrouted_count: usize,
+    pub total_vias: usize,
+    pub total_length_mm: f64,
+}
+
 /// Output of the global negotiated router (Slice A4a / A4c).
 #[derive(Clone, Debug)]
 pub struct GlobalPlan {
@@ -208,6 +227,17 @@ pub fn solve_global(
     brief: &AutorouteBrief,
     profile: &RoutingProfile,
 ) -> GlobalPlan {
+    solve_global_with_strategy(project, brief, profile, None)
+}
+
+/// Run PathFinder v2 with an optional learned [`RoutingStrategy`] (`L3a`/`L3b`/`L6`).
+/// Falls back bit-identically to [`solve_global`] when `strategy` is `None`.
+pub fn solve_global_with_strategy(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    strategy: Option<&RoutingStrategy>,
+) -> GlobalPlan {
     let space = RouteSpace::of(project);
     let ref_index = ReferencePlaneIndex::of(project);
     let aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
@@ -216,7 +246,7 @@ pub fn solve_global(
     } else {
         FloorplanGuidance::default()
     };
-    solve_global_with_context(
+    solve_global_with_context_and_strategy(
         project,
         brief,
         profile,
@@ -225,6 +255,8 @@ pub fn solve_global(
         &guidance,
         &BTreeMap::new(),
         &BTreeMap::new(),
+        strategy,
+        None,
     )
 }
 
@@ -241,6 +273,36 @@ pub fn solve_global_with_context(
     guidance: &FloorplanGuidance,
     extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
     extra_via_history: &BTreeMap<u32, f64>,
+) -> GlobalPlan {
+    solve_global_with_context_and_strategy(
+        project,
+        brief,
+        profile,
+        space,
+        aux,
+        guidance,
+        extra_portal_history,
+        extra_via_history,
+        None,
+        None,
+    )
+}
+
+/// Run PathFinder v2 reusing caller-provided context with optional learned
+/// [`RoutingStrategy`] (`L3a` ordering, `L3b` portal warm-start & layer priors,
+/// `L6` per-round schedule) and optional per-round telemetry recorder.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_context_and_strategy(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
+    extra_via_history: &BTreeMap<u32, f64>,
+    strategy: Option<&RoutingStrategy>,
+    mut round_log: Option<&mut Vec<RoundTelemetry>>,
 ) -> GlobalPlan {
     let rules = BoardRules::of(project);
     let graph = CopperGraph::of(project);
@@ -435,19 +497,36 @@ pub fn solve_global_with_context(
         });
     }
 
-    // Deterministic initial ordering: pairs first, then descending priority
-    // (fast lanes before buses before normal nets), then ascending length.
+    // Deterministic initial ordering: pairs first, then optional L3a learned
+    // quantized score (when loaded), then descending priority (fast lanes
+    // before buses before normal nets), then ascending length.
     let mut order: Vec<usize> = (0..tasks.len()).collect();
-    order.sort_by(|&a, &b| {
-        let ta = &tasks[a];
-        let tb = &tasks[b];
-        tb.is_pair
-            .cmp(&ta.is_pair)
-            .then(tb.priority.cmp(&ta.priority))
-            .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
-            .then(ta.net.cmp(&tb.net))
-            .then(ta.id.cmp(&tb.id))
-    });
+    if let Some(l3a) = strategy.and_then(|s| s.l3a.as_ref()) {
+        let feats = extract_l3a_features(&tasks, space, project.board_size);
+        let keys: Vec<i64> = feats.iter().map(|f| l3a.order_key(f)).collect();
+        order.sort_by(|&a, &b| {
+            let ta = &tasks[a];
+            let tb = &tasks[b];
+            tb.is_pair
+                .cmp(&ta.is_pair)
+                .then(keys[b].cmp(&keys[a]))
+                .then(tb.priority.cmp(&ta.priority))
+                .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
+                .then(ta.net.cmp(&tb.net))
+                .then(ta.id.cmp(&tb.id))
+        });
+    } else {
+        order.sort_by(|&a, &b| {
+            let ta = &tasks[a];
+            let tb = &tasks[b];
+            tb.is_pair
+                .cmp(&ta.is_pair)
+                .then(tb.priority.cmp(&ta.priority))
+                .then_with(|| euclid(ta.start, ta.end).total_cmp(&euclid(tb.start, tb.end)))
+                .then(ta.net.cmp(&tb.net))
+                .then(ta.id.cmp(&tb.id))
+        });
+    }
 
     if tasks.is_empty() {
         return GlobalPlan {
@@ -505,6 +584,51 @@ pub fn solve_global_with_context(
         }
     }
 
+    // Optional L3b learned portal congestion warm-start & soft layer preference.
+    if let Some(l3b) = strategy.and_then(|s| s.l3b.as_ref()) {
+        let portal_graph = build_l3b_portal_graph(project, space, guidance, &tasks);
+        let preds = l3b.predict(&portal_graph);
+        let max_warm = (profile.history_increment * 2.0).max(0.5);
+        let warm_scale = l3b.warm_start_scale.clamp(0.0, 4.0);
+        let pref_strength = l3b.layer_pref_strength.clamp(0.0, 0.35);
+
+        let mut l3b_mults: Vec<Vec<f64>> = space
+            .layers
+            .iter()
+            .map(|l| vec![1.0; l.portals.len()])
+            .collect();
+        for (&(li, pid), pred) in portal_graph.coords.iter().zip(&preds) {
+            let p_idx = pid as usize;
+            if pred.p_cong > 0.35
+                && let Some(slot) = base_portal_history
+                    .get_mut(li)
+                    .and_then(|v| v.get_mut(p_idx))
+            {
+                let bonus = ((pred.p_cong - 0.35) / 0.65 * warm_scale).clamp(0.0, max_warm);
+                *slot += bonus;
+            }
+            if let Some(mslot) = l3b_mults.get_mut(li).and_then(|v| v.get_mut(p_idx)) {
+                *mslot = (1.0 - pref_strength * pred.layer_pref).clamp(0.75, 1.35);
+            }
+        }
+        for mult_table in &mut task_multipliers {
+            if mult_table.is_empty() {
+                *mult_table = l3b_mults.clone();
+            } else {
+                for (layer_dst, layer_src) in mult_table.iter_mut().zip(&l3b_mults) {
+                    for (dst, &src) in layer_dst.iter_mut().zip(layer_src.iter()) {
+                        *dst *= src;
+                    }
+                }
+            }
+        }
+    }
+
+    // Record immutable base task costs so optional L6 per-round multipliers
+    // scale cleanly without drift.
+    let base_via_costs: Vec<f64> = tasks.iter().map(|t| t.params.via_cost).collect();
+    let base_plane_factors: Vec<f64> = tasks.iter().map(|t| t.params.plane_layer_factor).collect();
+
     let mut best_paths: BTreeMap<usize, TopoPath> = BTreeMap::new();
     let mut best_overuse = usize::MAX;
     let mut best_cuts: BTreeMap<Id, Vec<CutReport>> = BTreeMap::new();
@@ -518,22 +642,57 @@ pub fn solve_global_with_context(
         if p_try > 0 {
             priority_retries = p_try;
         }
-        let mut demand = IncrementalDemand::new(
-            space,
-            base_portal_history.clone(),
-            base_via_history.clone(),
-        );
+        let mut demand =
+            IncrementalDemand::new(space, base_portal_history.clone(), base_via_history.clone());
         let mut current_paths: BTreeMap<usize, TopoPath> = BTreeMap::new();
         let mut current_cuts: BTreeMap<Id, Vec<CutReport>> = BTreeMap::new();
         let mut last_overused_tasks: Vec<usize> = Vec::new();
 
         let max_rounds = profile.max_negotiation_rounds.max(1);
+        let mut prev_overused_portals = 0usize;
+        let mut prev_overused_vias = 0usize;
+        let mut prev_unrouted = tasks.len();
+        let mut prev_total_overuse = 0i64;
+        let mut prev_overuse_delta = 0i64;
+
         for round in 0..max_rounds {
             total_rounds += 1;
-            let present_fac =
-                profile.present_factor_initial * powi(profile.present_factor_growth, round);
-            let via_present_fac =
-                profile.via_present_factor * powi(profile.present_factor_growth, round);
+            let l6_state = build_l6_state(
+                round,
+                max_rounds,
+                prev_overused_portals,
+                prev_overused_vias,
+                prev_unrouted,
+                prev_overuse_delta,
+                space.layers.len(),
+                tasks.len(),
+                p_try,
+                profile.max_priority_retries,
+            );
+            let l6_action = strategy
+                .and_then(|s| s.l6.as_ref())
+                .map_or_else(CostScheduleAction::default, |pol| pol.predict(&l6_state));
+            let eff_growth =
+                (profile.present_factor_growth * l6_action.present_growth_mult).clamp(1.05, 2.5);
+            let present_fac = if strategy.and_then(|s| s.l6.as_ref()).is_some() {
+                profile.present_factor_initial * powi(eff_growth, round)
+            } else {
+                profile.present_factor_initial * powi(profile.present_factor_growth, round)
+            };
+            let via_present_fac = if strategy.and_then(|s| s.l6.as_ref()).is_some() {
+                profile.via_present_factor * powi(eff_growth, round)
+            } else {
+                profile.via_present_factor * powi(profile.present_factor_growth, round)
+            };
+            let eff_hist_inc = profile.history_increment * l6_action.history_inc_mult;
+            let eff_via_hist_inc = profile.via_history_increment * l6_action.history_inc_mult;
+            if strategy.and_then(|s| s.l6.as_ref()).is_some() {
+                for (i, task) in tasks.iter_mut().enumerate() {
+                    task.params.via_cost = base_via_costs[i] * l6_action.via_cost_mult;
+                    task.params.plane_layer_factor =
+                        (base_plane_factors[i] * l6_action.plane_factor_mult).max(1.0);
+                }
+            }
             let allow_overuse = round + 1 < max_rounds;
 
             // Refresh penalties ONLY on touched portals/via sites for the new round's factor.
@@ -606,12 +765,38 @@ pub fn solve_global_with_context(
             last_overused_tasks.clear();
             let (overused_portals, overused_vias) = demand.update_history_and_collect_overuse(
                 space,
-                profile.history_increment,
-                profile.via_history_increment,
+                eff_hist_inc,
+                eff_via_hist_inc,
                 &mut last_overused_tasks,
             );
 
             let unrouted_count = tasks.len().saturating_sub(current_paths.len());
+            if let Some(log) = round_log.as_deref_mut() {
+                let mut total_vias = 0usize;
+                let mut total_length_mm = 0.0;
+                for path in current_paths.values() {
+                    total_vias += path.vias.len();
+                    total_length_mm += path.cost;
+                }
+                log.push(RoundTelemetry {
+                    round,
+                    priority_try: p_try,
+                    state: l6_state,
+                    action: l6_action,
+                    overused_portals,
+                    overused_vias,
+                    unrouted_count,
+                    total_vias,
+                    total_length_mm,
+                });
+            }
+            let cur_total_overuse = (overused_portals + overused_vias) as i64;
+            prev_overuse_delta = cur_total_overuse - prev_total_overuse;
+            prev_total_overuse = cur_total_overuse;
+            prev_overused_portals = overused_portals;
+            prev_overused_vias = overused_vias;
+            prev_unrouted = unrouted_count;
+
             let score = overused_portals + overused_vias + unrouted_count * 10;
             if score < best_overuse {
                 best_overuse = score;
@@ -707,11 +892,7 @@ struct IncrementalDemand {
 }
 
 impl IncrementalDemand {
-    fn new(
-        space: &RouteSpace,
-        portal_history: Vec<Vec<f64>>,
-        via_history: Vec<f64>,
-    ) -> Self {
+    fn new(space: &RouteSpace, portal_history: Vec<Vec<f64>>, via_history: Vec<f64>) -> Self {
         let portal_users = space
             .layers
             .iter()
