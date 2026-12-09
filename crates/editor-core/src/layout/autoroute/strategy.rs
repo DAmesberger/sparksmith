@@ -2084,8 +2084,9 @@ pub fn plan_autoroute_with_strategy(
 
     let mut diagnostics =
         build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
-    diagnostics.repair_windows = repair_summary.windows;
-    diagnostics.conflict_cores = repair_summary.conflict_cores;
+    if !repair_summary.unsat_cores.is_empty() {
+        diagnostics.attach_unsat_cores(repair_summary.unsat_cores);
+    }
     let route_rep =
         route_report_with_diagnostics(&work, &blockers, &left_corridors, Some(diagnostics.clone()));
 

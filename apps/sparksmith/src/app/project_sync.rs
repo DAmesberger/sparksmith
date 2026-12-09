@@ -667,6 +667,7 @@ impl App {
     /// or signed out.
     pub(super) fn hub_status_chip(&mut self, ui: &mut egui::Ui) {
         let signed_in = self.signed_in_handle();
+        let is_signed_in = signed_in.is_some();
         let current_path = self.files.path().map(PathBuf::from);
         let (label, hover_text) = match signed_in {
             Some(handle) => {
@@ -707,8 +708,12 @@ impl App {
             .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
         if response.on_hover_text(hover_text).clicked() {
-            let ctx = ui.ctx().clone();
-            self.open_project_sync(&ctx);
+            if is_signed_in {
+                let ctx = ui.ctx().clone();
+                self.open_project_sync(&ctx);
+            } else {
+                self.open_sign_in_flow();
+            }
         }
     }
 
