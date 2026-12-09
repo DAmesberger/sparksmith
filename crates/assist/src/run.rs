@@ -60,6 +60,10 @@ pub struct RunConfig {
     /// A bench case's reasoning level per prompt name, over the harness's;
     /// empty: the harness decides.
     pub reasoning_by_prompt: BTreeMap<String, crate::model::reasoning::Reasoning>,
+    /// Optional AI privacy mode (`X-Sparksmith-Mode`) for Sparksmith account.
+    pub ai_mode: Option<crate::model::AiPrivacyMode>,
+    /// Optional `{publisher}/{project}` slug (`X-Sparksmith-Project`).
+    pub hub_project: Option<String>,
 }
 
 impl RunConfig {
@@ -87,6 +91,8 @@ impl RunConfig {
             reach: shipped.reach.clone(),
             plugins: BTreeMap::new(),
             reasoning_by_prompt: BTreeMap::new(),
+            ai_mode: None,
+            hub_project: None,
         })
     }
 
@@ -442,6 +448,8 @@ pub(crate) struct Conversation<'a> {
     /// How much each request reasons; none: the harness loop's level, else
     /// the connection's default.
     pub(crate) reasoning: Option<crate::model::reasoning::Reasoning>,
+    /// Active workflow design phase (`X-Sparksmith-Phase`), when known.
+    pub(crate) phase: Option<crate::model::DesignPhase>,
 }
 
 /// What drives conversations, shared by a workflow's model steps: the
@@ -479,6 +487,7 @@ pub(crate) fn converse(
         max_requests,
         mut retry_refused_answer,
         reasoning,
+        phase,
     } = conversation;
     let reasoning = reasoning.or(harness.reasoning);
     let mut request_budget = Budget {
@@ -575,6 +584,9 @@ pub(crate) fn converse(
             max_output_tokens: limit,
             timeout: allowance.duration,
             reasoning,
+            phase: phase.map(crate::model::DesignPhase::as_header),
+            ai_mode: config.ai_mode.map(crate::model::AiPrivacyMode::as_header),
+            hub_project: config.hub_project.as_deref(),
         };
         let prompt_tokens = if first {
             // Count exactly when the backend can; otherwise the estimate.

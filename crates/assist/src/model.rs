@@ -162,6 +162,350 @@ pub struct ToolSpec {
     pub input_schema: Value,
 }
 
+/// Telemetry returned by `ai.sparksmith.io` in `x-sparksmith-*` response
+/// headers. Always `None` for BYO / local / offline endpoints.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted: Option<u32>,
+}
+
+impl RelayTelemetry {
+    /// Parses `x-sparksmith-*` response headers (case-insensitive names).
+    /// Returns `None` when no relay telemetry headers were present.
+    pub fn from_headers(headers: &[(String, String)]) -> Option<Self> {
+        let mut meta = Self::default();
+        for (name, value) in headers {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match name.to_ascii_lowercase().as_str() {
+                "x-sparksmith-mode" => meta.mode = Some(trimmed.to_owned()),
+                "x-sparksmith-harness" => meta.harness = Some(trimmed.to_owned()),
+                "x-sparksmith-tier" => meta.tier = Some(trimmed.to_owned()),
+                "x-sparksmith-phase" => meta.phase = Some(trimmed.to_owned()),
+                "x-sparksmith-cache" => meta.cache = Some(trimmed.to_owned()),
+                "x-sparksmith-knowledge" => {
+                    meta.knowledge = trimmed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                }
+                "x-sparksmith-compacted" => {
+                    meta.compacted = trimmed.parse::<u32>().ok().filter(|&n| n > 0);
+                }
+                _ => {}
+            }
+        }
+        (!meta.is_empty()).then_some(meta)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.harness.is_none()
+            && self.tier.is_none()
+            && self.phase.is_none()
+            && self.knowledge.is_empty()
+            && self.cache.is_none()
+            && self.compacted.is_none()
+    }
+}
+
+/// Active board-design phase sent in `X-Sparksmith-Phase` to `ai.sparksmith.io`
+/// and displayed in the native Mission-Control chat header bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesignPhase {
+    Qa,
+    PartDesign,
+    Schematic,
+    Floorplan,
+    Placement,
+    Routing,
+    Repair,
+    Fabrication,
+    VisualCritique,
+    GeneralEdit,
+}
+
+impl DesignPhase {
+    /// Exact canonical `X-Sparksmith-Phase` header value.
+    pub const fn as_header(self) -> &'static str {
+        match self {
+            Self::Qa => "qa",
+            Self::PartDesign => "part_design",
+            Self::Schematic => "schematic",
+            Self::Floorplan => "floorplan",
+            Self::Placement => "placement",
+            Self::Routing => "routing",
+            Self::Repair => "repair",
+            Self::Fabrication => "fabrication",
+            Self::VisualCritique => "visual_critique",
+            Self::GeneralEdit => "general_edit",
+        }
+    }
+
+    /// Parse a canonical `X-Sparksmith-Phase` value or any relay-accepted alias.
+    pub fn parse_header(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "qa" | "read_only" => Some(Self::Qa),
+            "part_design" | "part-design" | "datasheet" => Some(Self::PartDesign),
+            "schematic" => Some(Self::Schematic),
+            "floorplan" | "plan" | "characterize" | "revise" => Some(Self::Floorplan),
+            "placement" | "place" => Some(Self::Placement),
+            "routing" | "route" => Some(Self::Routing),
+            "repair" | "debug" | "drc" | "erc" => Some(Self::Repair),
+            "fabrication" | "fab" | "dfm" | "export" => Some(Self::Fabrication),
+            "visual_critique" | "visual-critique" | "visual" => Some(Self::VisualCritique),
+            "general_edit" | "edit" => Some(Self::GeneralEdit),
+            _ => None,
+        }
+    }
+
+    /// Short human-readable label for the Mission-Control header pill.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Qa => "Q&A",
+            Self::PartDesign => "Part Design",
+            Self::Schematic => "Schematic",
+            Self::Floorplan => "Floorplan",
+            Self::Placement => "Placement",
+            Self::Routing => "Routing",
+            Self::Repair => "Repair",
+            Self::Fabrication => "Fab",
+            Self::VisualCritique => "Visual Critique",
+            Self::GeneralEdit => "Edit",
+        }
+    }
+
+    /// Infers the active phase from a workflow id and step id.
+    pub fn infer_from_workflow_step(workflow_id: &str, step_id: &str) -> Self {
+        let step = step_id.to_ascii_lowercase();
+        if let Some(parsed) = Self::parse_header(&step) {
+            return parsed;
+        }
+        if step.contains("visual") || step.contains("snapshot") || step.contains("critique") {
+            return Self::VisualCritique;
+        }
+        if step.contains("schematic") || step.contains("wire") {
+            return Self::Schematic;
+        }
+        if step.contains("floorplan")
+            || step.contains("characteriz")
+            || step.contains("revis")
+            || step.contains("anchor")
+            || step.contains("plan")
+            || step.contains("suggest")
+        {
+            return Self::Floorplan;
+        }
+        if step.contains("place") || step.contains("sample") {
+            return Self::Placement;
+        }
+        if step.contains("autoroute") || step.contains("route") || step.contains("tune") || step.contains("fanout") {
+            return Self::Routing;
+        }
+        if step.contains("repair") || step.contains("issue") || step.contains("drc") || step.contains("erc") {
+            return Self::Repair;
+        }
+        if step.contains("fab") || step.contains("panel") || step.contains("export") || step.contains("odb") {
+            return Self::Fabrication;
+        }
+        if step.contains("part")
+            || step.contains("pinout")
+            || step.contains("body")
+            || step.contains("datasheet")
+            || step.contains("footprint")
+        {
+            return Self::PartDesign;
+        }
+        if step.contains("req") || step.contains("ask") || step.contains("qa") {
+            return Self::Qa;
+        }
+        let wf = workflow_id.to_ascii_lowercase();
+        if wf.contains("part") || wf.contains("datasheet") {
+            Self::PartDesign
+        } else if wf.contains("route") {
+            Self::Floorplan
+        } else {
+            Self::GeneralEdit
+        }
+    }
+
+    /// Infers a design phase from a tool call verb and target entry name
+    /// (for example `"apply"` with `"schematic.connect_net_label"` or
+    /// `"act"` with `"layout.autoroute"`). Returns `None` for neutral
+    /// read-only discovery calls so the active phase does not flap.
+    pub fn infer_from_tool_call(verb: &str, entry: Option<&str>) -> Option<Self> {
+        let target = entry.unwrap_or(verb).to_ascii_lowercase();
+        if target.starts_with("view.render_snapshot") || target.contains("snapshot") {
+            return Some(Self::VisualCritique);
+        }
+        if target.starts_with("fabrication.") || target.starts_with("fab.") {
+            return Some(Self::Fabrication);
+        }
+        if target.starts_with("schematic.") {
+            return Some(Self::Schematic);
+        }
+        if target == "plan.place"
+            || target == "plan.rough_place"
+            || target == "plan.sample_placements"
+            || target == "plan.place_candidates"
+        {
+            return Some(Self::Placement);
+        }
+        if target == "layout.placement_lock"
+            || target.starts_with("plan.")
+            || target.starts_with("rules.")
+            || target.starts_with("net_class.")
+            || target.starts_with("impedance.")
+        {
+            return Some(Self::Floorplan);
+        }
+        if target == "layout.autoroute"
+            || target == "layout.route_report"
+            || target == "layout.route_space"
+            || target == "layout.tune_pairs"
+            || target == "layout.fanout"
+            || target == "layout.add_track"
+            || target == "layout.add_via"
+        {
+            return Some(Self::Routing);
+        }
+        if target == "layout.unroute"
+            || target == "project.issues"
+            || target.starts_with("checks.")
+        {
+            return Some(Self::Repair);
+        }
+        if target.starts_with("library.")
+            || target.starts_with("component.")
+            || target.starts_with("assist.pinout")
+            || target.starts_with("assist.document")
+        {
+            return Some(Self::PartDesign);
+        }
+        if target.starts_with("layout.") {
+            return Some(Self::GeneralEdit);
+        }
+        match verb {
+            "apply" | "act" => Some(Self::GeneralEdit),
+            _ => None,
+        }
+    }
+
+    /// Infers a starting phase from a window context line (`"PCB · Floorplan"`,
+    /// `"Schematic · Main"`, `"Component"`, `"PCB · 3D"`, etc.).
+    pub fn infer_from_context(context: &str) -> Self {
+        let lower = context.to_ascii_lowercase();
+        if lower.contains("floorplan") {
+            Self::Floorplan
+        } else if lower.contains("3d") {
+            Self::VisualCritique
+        } else if lower.contains("schematic") {
+            Self::Schematic
+        } else if lower.contains("component") {
+            Self::PartDesign
+        } else if lower.contains("pcb") || lower.contains("layout") {
+            Self::GeneralEdit
+        } else {
+            Self::Qa
+        }
+    }
+
+    /// Infers the most recent phase from a conversation history by scanning
+    /// recent tool calls backwards, falling back to the latest user context.
+    pub fn infer_from_messages(messages: &[Message]) -> Self {
+        for message in messages.iter().rev() {
+            for part in message.content.iter().rev() {
+                if let Part::ToolCall { name, input, .. } = part {
+                    let entry = input["name"]
+                        .as_str()
+                        .or_else(|| {
+                            input["operations"]
+                                .as_array()
+                                .and_then(|ops| ops.last())
+                                .and_then(|op| op["op"].as_str())
+                        });
+                    if let Some(phase) = Self::infer_from_tool_call(name, entry) {
+                        return phase;
+                    }
+                }
+            }
+        }
+        for message in messages.iter().rev() {
+            if message.role == Role::User {
+                for part in &message.content {
+                    if let Part::Text { text, .. } = part {
+                        let first_line = text.lines().next().unwrap_or(text);
+                        if first_line.starts_with("The window shows:") {
+                            return Self::infer_from_context(first_line);
+                        }
+                    }
+                }
+            }
+        }
+        Self::Qa
+    }
+}
+
+/// Privacy routing mode for `ai.sparksmith.io` (`X-Sparksmith-Mode` header
+/// and `/v1/account/ai/preferences`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AiPrivacyMode {
+    #[serde(rename = "eu-sovereign")]
+    EuSovereign,
+    #[default]
+    #[serde(rename = "eu-hybrid")]
+    EuHybrid,
+    #[serde(rename = "frontier")]
+    Frontier,
+}
+
+impl AiPrivacyMode {
+    pub const ALL: [Self; 3] = [Self::EuSovereign, Self::EuHybrid, Self::Frontier];
+
+    pub const fn as_header(self) -> &'static str {
+        match self {
+            Self::EuSovereign => "eu-sovereign",
+            Self::EuHybrid => "eu-hybrid",
+            Self::Frontier => "frontier",
+        }
+    }
+
+    pub fn parse_header(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "eu-sovereign" | "eu_sovereign" | "sovereign" => Some(Self::EuSovereign),
+            "eu-hybrid" | "eu_hybrid" | "hybrid" => Some(Self::EuHybrid),
+            "frontier" | "max-frontier" => Some(Self::Frontier),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::EuSovereign => "EU Sovereign",
+            Self::EuHybrid => "EU Hybrid",
+            Self::Frontier => "Max Frontier",
+        }
+    }
+}
+
 /// One model request. A backend sends this and nothing else; the history is
 /// append-only, so earlier turns reach the model unchanged.
 #[derive(Clone, Copy, Debug)]
@@ -176,6 +520,15 @@ pub struct ModelRequest<'a> {
     /// How much this request reasons; none: the connection's default
     /// ([`reasoning::ReasoningSetting::level`]).
     pub reasoning: Option<reasoning::Reasoning>,
+    /// Optional design phase (`X-Sparksmith-Phase`), sent ONLY to
+    /// [`Provider::SparksmithAccount`].
+    pub phase: Option<&'a str>,
+    /// Optional privacy mode (`X-Sparksmith-Mode`), sent ONLY to
+    /// [`Provider::SparksmithAccount`].
+    pub ai_mode: Option<&'a str>,
+    /// Optional `{publisher}/{project}` slug (`X-Sparksmith-Project`), sent
+    /// ONLY to [`Provider::SparksmithAccount`].
+    pub hub_project: Option<&'a str>,
 }
 
 impl ModelRequest<'_> {
@@ -246,6 +599,10 @@ pub struct ModelReply {
     /// characters.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_estimated: bool,
+    /// Optional telemetry headers returned by `ai.sparksmith.io`; absent for
+    /// BYO / local / offline endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_meta: Option<RelayTelemetry>,
 }
 
 /// A connected model.
@@ -357,6 +714,9 @@ pub fn check_reasoning(backend: &mut dyn ModelBackend) -> ReasoningCheck {
             max_output_tokens: REASONING_CHECK_TOKENS,
             timeout: None,
             reasoning: Some(level),
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         })
     };
     let reasoned = |reply: &ModelReply| {
@@ -458,6 +818,9 @@ fn check_on(backend: &mut dyn ModelBackend) -> Result<String> {
         max_output_tokens: CHECK_OUTPUT_TOKENS,
         timeout: None,
         reasoning: None,
+        phase: None,
+        ai_mode: None,
+        hub_project: None,
     })?;
     Ok(reply.model)
 }
@@ -538,5 +901,115 @@ mod tests {
             assert!(body.get(absent).is_none(), "{absent} in {body}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn relay_telemetry_parses_headers_case_insensitively() {
+        let headers = vec![
+            ("X-Sparksmith-Mode".into(), "eu-sovereign".into()),
+            ("x-sparksmith-harness".into(), "glm".into()),
+            ("x-sparksmith-tier".into(), "frontier".into()),
+            ("x-sparksmith-phase".into(), "routing".into()),
+            ("x-sparksmith-cache".into(), "hit".into()),
+            (
+                "x-sparksmith-knowledge".into(),
+                "esp32, usbc, multilayer_stackup".into(),
+            ),
+            ("x-sparksmith-compacted".into(), "4".into()),
+        ];
+        let meta = RelayTelemetry::from_headers(&headers);
+        assert_eq!(
+            meta,
+            Some(RelayTelemetry {
+                mode: Some("eu-sovereign".into()),
+                harness: Some("glm".into()),
+                tier: Some("frontier".into()),
+                phase: Some("routing".into()),
+                knowledge: vec![
+                    "esp32".into(),
+                    "usbc".into(),
+                    "multilayer_stackup".into()
+                ],
+                cache: Some("hit".into()),
+                compacted: Some(4),
+            })
+        );
+        assert_eq!(RelayTelemetry::from_headers(&[]), None);
+        assert_eq!(
+            RelayTelemetry::from_headers(&[("content-type".into(), "application/json".into())]),
+            None
+        );
+    }
+
+    #[test]
+    fn design_phase_headers_aliases_and_inference() {
+        let canonical = [
+            (DesignPhase::Qa, "qa"),
+            (DesignPhase::PartDesign, "part_design"),
+            (DesignPhase::Schematic, "schematic"),
+            (DesignPhase::Floorplan, "floorplan"),
+            (DesignPhase::Placement, "placement"),
+            (DesignPhase::Routing, "routing"),
+            (DesignPhase::Repair, "repair"),
+            (DesignPhase::Fabrication, "fabrication"),
+            (DesignPhase::VisualCritique, "visual_critique"),
+            (DesignPhase::GeneralEdit, "general_edit"),
+        ];
+        for (phase, header) in canonical {
+            assert_eq!(phase.as_header(), header);
+            assert_eq!(DesignPhase::parse_header(header), Some(phase));
+        }
+        assert_eq!(DesignPhase::parse_header("part-design"), Some(DesignPhase::PartDesign));
+        assert_eq!(DesignPhase::parse_header("characterize"), Some(DesignPhase::Floorplan));
+        assert_eq!(DesignPhase::parse_header("visual"), Some(DesignPhase::VisualCritique));
+        assert_eq!(DesignPhase::parse_header("dfm"), Some(DesignPhase::Fabrication));
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("build-board", "anchor_lock"),
+            DesignPhase::Floorplan
+        );
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("build-board", "place_options"),
+            DesignPhase::Placement
+        );
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("build-board", "autoroute_loop"),
+            DesignPhase::Routing
+        );
+        assert_eq!(
+            DesignPhase::infer_from_workflow_step("build-board", "visual_critique"),
+            DesignPhase::VisualCritique
+        );
+        assert_eq!(
+            DesignPhase::infer_from_tool_call("apply", Some("schematic.connect_net_label")),
+            Some(DesignPhase::Schematic)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_tool_call("act", Some("layout.autoroute")),
+            Some(DesignPhase::Routing)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_tool_call("act", Some("view.render_snapshot")),
+            Some(DesignPhase::VisualCritique)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_tool_call("act", Some("fabrication.generate")),
+            Some(DesignPhase::Fabrication)
+        );
+        assert_eq!(
+            DesignPhase::infer_from_context("The window shows: {\"workspace\":\"pcb\",\"view\":\"floorplan\"}"),
+            DesignPhase::Floorplan
+        );
+    }
+
+    #[test]
+    fn ai_privacy_mode_round_trips() {
+        for (mode, wire) in [
+            (AiPrivacyMode::EuSovereign, "eu-sovereign"),
+            (AiPrivacyMode::EuHybrid, "eu-hybrid"),
+            (AiPrivacyMode::Frontier, "frontier"),
+        ] {
+            assert_eq!(mode.as_header(), wire);
+            assert_eq!(AiPrivacyMode::parse_header(wire), Some(mode));
+        }
     }
 }

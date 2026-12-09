@@ -38,6 +38,7 @@ fn prepare(dir: &Path) -> Fallible {
             stop: StopReason::ToolCalls,
             usage: Usage::default(),
             usage_estimated: false,
+            relay_meta: None,
         })?);
     }
     std::fs::write(dir.join("run.jsonl"), lines.join("\n") + "\n")?;

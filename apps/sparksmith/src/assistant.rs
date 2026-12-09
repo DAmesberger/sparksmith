@@ -26,16 +26,20 @@ pub mod questions;
 pub mod worker;
 
 pub use conversation::{
-    Allow, AskCard, Conversation, Item, RowState, State, TurnSummary, context_line,
+    Allow, AnchorItem, AnchorKind, AnchorLockCard, AskCard, AutorouteRepairCard, ConflictCoreItem,
+    Conversation, CritiqueItem, CritiqueState, Item, MissionStep, MissionStepState,
+    PlacementOption, PlacementPickerCard, RowState, State, TurnSummary, VisualCritiqueFabCard,
+    context_line,
 };
 
 use crate::kit;
 use egui::{Ui, vec2};
 use sparksmith_assist::chat::ChatLibrary;
-use sparksmith_assist::model::Message;
+use sparksmith_assist::model::{AiPrivacyMode, Message, Provider};
 use sparksmith_automation::Session;
 use sparksmith_core::Document;
 use sparksmith_ui::chat_cards;
+use sparksmith_ui::mission_cards;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button, type_face};
 use std::collections::HashSet;
@@ -104,6 +108,37 @@ pub enum Action {
     ProposalAlternative(sparksmith_core::Id),
     /// Open Floorplan view and frame the elements of a proposal.
     ProposalShow(sparksmith_core::Id),
+    /// Select AI privacy routing mode when connected to `ai.sparksmith.io`.
+    SelectPrivacyMode(AiPrivacyMode),
+    /// Lock selected mechanical anchors (`layout.placement_lock` + `plan.edge_lock`) or skip.
+    MissionAnchorLock {
+        card_id: u64,
+        refdes: Vec<String>,
+        edge_ids: Vec<u64>,
+        skip: bool,
+    },
+    /// Apply a scored `L5` placement option (`plan.place`) from the placement picker card.
+    MissionPlacementApply {
+        card_id: u64,
+        option_index: usize,
+    },
+    /// Request fork-verified repair proposals (`plan.suggest`) from `RouteDiagnostics`.
+    MissionAutorouteSuggest {
+        card_id: u64,
+    },
+    /// Accept the staged repair proposal (`plan.decide`) from the autoroute repair card.
+    MissionAutorouteApplyRepair {
+        card_id: u64,
+        proposal_id: Option<sparksmith_core::Id>,
+    },
+    /// Re-render the visual critique snapshot (`view.render_snapshot`).
+    MissionVisualRefresh {
+        card_id: u64,
+    },
+    /// Generate fabrication / ODB++ / panel outputs (`fabrication.generate`).
+    MissionGenerateFab {
+        card_id: u64,
+    },
 }
 
 /// The turn a message opened: its handle, its undo label, the revision
@@ -287,6 +322,8 @@ pub struct Assistant {
     pub proposal_why_expanded: HashSet<sparksmith_core::Id>,
     /// Open floorplan proposal currently hovered in the transcript (drives canvas preview).
     pub proposal_hovered: Option<sparksmith_core::Id>,
+    /// Placement picker option currently hovered (`(card_id, option_index)`).
+    pub placement_option_hovered: Option<(u64, usize)>,
     /// Entries the person allowed for this session on an Ask card: they
     /// run without asking until the app quits, in any project.
     pub allowed_session: HashSet<String>,
@@ -337,6 +374,7 @@ impl Default for Assistant {
             expanded: HashSet::new(),
             proposal_why_expanded: HashSet::new(),
             proposal_hovered: None,
+            placement_option_hovered: None,
             allowed_session: HashSet::new(),
             permissions: None,
             capabilities: None,
@@ -450,6 +488,7 @@ impl Assistant {
         let t = Tokens::get();
         let mut actions = Vec::new();
         self.proposal_hovered = None;
+        self.placement_option_hovered = None;
         self.header(ui, &mut actions);
         kit::rule(ui);
         self.refresh_mentions(ui.ctx(), now, cards.attached());
@@ -515,6 +554,11 @@ impl Assistant {
                     | Action::Card(_)
                     | Action::Answer { .. }
                     | Action::Continue(_)
+                    | Action::MissionAnchorLock { .. }
+                    | Action::MissionPlacementApply { .. }
+                    | Action::MissionAutorouteSuggest { .. }
+                    | Action::MissionAutorouteApplyRepair { .. }
+                    | Action::MissionGenerateFab { .. }
             )
         }) {
             self.follow = true;
@@ -658,6 +702,82 @@ impl Assistant {
             }
             _ => {}
         }
+        self.render_mission_header(ui, actions);
+    }
+
+    fn render_mission_header(&self, ui: &mut Ui, actions: &mut Vec<Action>) {
+        let connected_relay = self.conversation.provider == Some(Provider::SparksmithAccount);
+        let has_phase = self.conversation.active_phase.is_some();
+        let has_steps = !self.conversation.mission_checklist.is_empty();
+        let has_telemetry = connected_relay && self.conversation.relay_telemetry.is_some();
+        if !has_phase && !has_steps && !has_telemetry && !connected_relay {
+            return;
+        }
+        let phase_label = self
+            .conversation
+            .active_phase
+            .map_or("Ready", |phase| phase.label());
+        let steps: Vec<mission_cards::MissionStepView<'_>> = self
+            .conversation
+            .mission_checklist
+            .iter()
+            .map(|step| mission_cards::MissionStepView {
+                id: &step.id,
+                title: &step.title,
+                status: match step.state {
+                    MissionStepState::Pending => mission_cards::MissionStepStatus::Pending,
+                    MissionStepState::Active => mission_cards::MissionStepStatus::Active,
+                    MissionStepState::Done => mission_cards::MissionStepStatus::Done,
+                    MissionStepState::Warning => mission_cards::MissionStepStatus::Warning,
+                },
+            })
+            .collect();
+        let knowledge_refs: Vec<&str> = self
+            .conversation
+            .relay_telemetry
+            .as_ref()
+            .map(|meta| meta.knowledge.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let telemetry = if connected_relay {
+            self.conversation
+                .relay_telemetry
+                .as_ref()
+                .map(|meta| mission_cards::RelayTelemetryView {
+                    mode: meta.mode.as_deref(),
+                    harness: meta.harness.as_deref(),
+                    tier: meta.tier.as_deref(),
+                    phase: meta.phase.as_deref(),
+                    knowledge: &knowledge_refs,
+                    cache: meta.cache.as_deref(),
+                    compacted: meta.compacted,
+                })
+        } else {
+            None
+        };
+        let privacy_mode = match self.conversation.ai_privacy_mode {
+            AiPrivacyMode::EuSovereign => mission_cards::PrivacyModeOption::EuSovereign,
+            AiPrivacyMode::EuHybrid => mission_cards::PrivacyModeOption::EuHybrid,
+            AiPrivacyMode::Frontier => mission_cards::PrivacyModeOption::Frontier,
+        };
+        let view = mission_cards::MissionHeaderView {
+            phase_label,
+            steps: &steps,
+            telemetry,
+            connected_relay,
+            privacy_mode,
+            locked_sovereign: self.conversation.locked_sovereign,
+        };
+        ui.add_space(Tokens::get().space_4);
+        if let Some(mission_cards::MissionHeaderAction::SelectPrivacyMode(chosen)) =
+            mission_cards::mission_header_bar(ui, &view)
+        {
+            let mode = match chosen {
+                mission_cards::PrivacyModeOption::EuSovereign => AiPrivacyMode::EuSovereign,
+                mission_cards::PrivacyModeOption::EuHybrid => AiPrivacyMode::EuHybrid,
+                mission_cards::PrivacyModeOption::Frontier => AiPrivacyMode::Frontier,
+            };
+            actions.push(Action::SelectPrivacyMode(mode));
+        }
     }
 
     fn transcript(
@@ -763,6 +883,187 @@ impl Assistant {
                 }
                 Item::Run(key) => self.blocks.show_key(ui, *key, engine),
                 Item::Proposal(_) => {}
+                Item::AnchorLock(card) => {
+                    let rows: Vec<mission_cards::AnchorRow<'_>> = card
+                        .anchors
+                        .iter()
+                        .map(|a| mission_cards::AnchorRow {
+                            id: &a.id,
+                            label: &a.label,
+                            kind: match a.kind {
+                                AnchorKind::Connector => mission_cards::AnchorKind::Connector,
+                                AnchorKind::MountingHole => mission_cards::AnchorKind::MountingHole,
+                                AnchorKind::BoardEdge => mission_cards::AnchorKind::BoardEdge,
+                                AnchorKind::Keepout => mission_cards::AnchorKind::Keepout,
+                            },
+                            detail: &a.detail,
+                            already_locked: a.already_locked,
+                        })
+                        .collect();
+                    let view = mission_cards::AnchorLockView {
+                        title: &card.title,
+                        summary: &card.summary,
+                        anchors: &rows,
+                        status_note: card.status_note.as_deref(),
+                    };
+                    let id = egui::Id::unique(("mission-anchor-lock", card.id));
+                    match mission_cards::anchor_lock_card(
+                        ui,
+                        id,
+                        &view,
+                        &mut card.selected,
+                        card.status_note.is_none(),
+                    ) {
+                        Some(mission_cards::AnchorLockAction::LockSelected) => {
+                            let refdes = card
+                                .anchors
+                                .iter()
+                                .filter(|a| card.selected.contains(&a.id))
+                                .filter_map(|a| a.refdes.clone())
+                                .collect();
+                            let edge_ids = card
+                                .anchors
+                                .iter()
+                                .filter(|a| card.selected.contains(&a.id))
+                                .filter_map(|a| a.edge_id)
+                                .collect();
+                            actions.push(Action::MissionAnchorLock {
+                                card_id: card.id,
+                                refdes,
+                                edge_ids,
+                                skip: false,
+                            });
+                        }
+                        Some(mission_cards::AnchorLockAction::Skip) => {
+                            actions.push(Action::MissionAnchorLock {
+                                card_id: card.id,
+                                refdes: Vec::new(),
+                                edge_ids: Vec::new(),
+                                skip: true,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                Item::PlacementPicker(card) => {
+                    let options: Vec<mission_cards::PlacementOptionView<'_>> = card
+                        .options
+                        .iter()
+                        .map(|opt| mission_cards::PlacementOptionView {
+                            label: &opt.label,
+                            title: &opt.title,
+                            hpwl_mm: opt.hpwl_mm,
+                            airwire_crossings: opt.airwire_crossings,
+                            routability_pct: opt.routability_pct,
+                            plan_notes_short: opt.plan_notes_short,
+                            plan_notes_label: &opt.plan_notes_label,
+                            rationale: &opt.rationale,
+                            recommended: opt.recommended,
+                        })
+                        .collect();
+                    let view = mission_cards::PlacementPickerView {
+                        title: &card.title,
+                        summary: &card.summary,
+                        options: &options,
+                        status_note: card.status_note.as_deref(),
+                    };
+                    let (choice, hovered) =
+                        mission_cards::placement_picker_card(ui, &view, card.status_note.is_none());
+                    if let Some(opt_idx) = hovered {
+                        self.placement_option_hovered = Some((card.id, opt_idx));
+                    }
+                    if let Some(mission_cards::PlacementPickerAction::Apply(option_index)) = choice
+                    {
+                        actions.push(Action::MissionPlacementApply {
+                            card_id: card.id,
+                            option_index,
+                        });
+                    }
+                }
+                Item::AutorouteRepair(card) => {
+                    let cores: Vec<mission_cards::ConflictCoreRow<'_>> = card
+                        .conflict_cores
+                        .iter()
+                        .map(|c| mission_cards::ConflictCoreRow {
+                            id: &c.id,
+                            nets: &c.nets,
+                            region: &c.region,
+                            detail: &c.detail,
+                        })
+                        .collect();
+                    let view = mission_cards::AutorouteRepairView {
+                        title: &card.title,
+                        open_nets: card.open_nets,
+                        portal_overflows: card.portal_overflows,
+                        return_path_breaks: card.return_path_breaks,
+                        drc_errors: card.drc_errors,
+                        conflict_cores: &cores,
+                        repair_summary: card.repair_summary.as_deref(),
+                        can_apply_repair: card.proposal_id.is_some()
+                            || card.repair_summary.is_some(),
+                        status_note: card.status_note.as_deref(),
+                    };
+                    match mission_cards::autoroute_repair_card(
+                        ui,
+                        &view,
+                        card.status_note.is_none(),
+                    ) {
+                        Some(mission_cards::AutorouteRepairAction::SuggestFixes) => {
+                            actions.push(Action::MissionAutorouteSuggest { card_id: card.id });
+                        }
+                        Some(mission_cards::AutorouteRepairAction::ApplyRepair) => {
+                            actions.push(Action::MissionAutorouteApplyRepair {
+                                card_id: card.id,
+                                proposal_id: card.proposal_id,
+                            });
+                        }
+                        None => {}
+                    }
+                }
+                Item::VisualCritiqueFab(card) => {
+                    let items: Vec<mission_cards::CritiqueItemRow<'_>> = card
+                        .items
+                        .iter()
+                        .map(|it| mission_cards::CritiqueItemRow {
+                            status: match it.state {
+                                CritiqueState::Pass => mission_cards::CritiqueStatus::Pass,
+                                CritiqueState::Warn => mission_cards::CritiqueStatus::Warn,
+                                CritiqueState::Fixable => mission_cards::CritiqueStatus::Fixable,
+                            },
+                            title: &it.title,
+                            detail: &it.detail,
+                        })
+                        .collect();
+                    let snapshot = card.snapshot.map(|(tex, width, height)| {
+                        mission_cards::SnapshotPreview {
+                            texture: egui::TextureId::Managed(tex),
+                            width,
+                            height,
+                        }
+                    });
+                    let view = mission_cards::VisualCritiqueFabView {
+                        title: &card.title,
+                        snapshot,
+                        snapshot_caption: &card.snapshot_caption,
+                        items: &items,
+                        fab_summary: &card.fab_summary,
+                        blocking_count: card.blocking_count,
+                        status_note: card.status_note.as_deref(),
+                    };
+                    match mission_cards::visual_critique_fab_card(
+                        ui,
+                        &view,
+                        card.status_note.is_none(),
+                    ) {
+                        Some(mission_cards::VisualCritiqueFabAction::RefreshSnapshot) => {
+                            actions.push(Action::MissionVisualRefresh { card_id: card.id });
+                        }
+                        Some(mission_cards::VisualCritiqueFabAction::GenerateFab) => {
+                            actions.push(Action::MissionGenerateFab { card_id: card.id });
+                        }
+                        None => {}
+                    }
+                }
                 Item::Condensed { line, record } => {
                     kit::rule(ui);
                     if disclosure(ui, open, line, "", None).clicked() {

@@ -294,6 +294,7 @@ fn converse_on(
             max_requests: config.budget.max_requests,
             retry_refused_answer: 0,
             reasoning: None,
+            phase: None,
         },
     );
     facts.elapsed_seconds = started.elapsed().as_secs_f64();
@@ -419,6 +420,9 @@ fn the_run_s_tool_definitions_are_mcp_s_bytes() -> Fallible {
             max_output_tokens: 1,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         },
     );
     for (sent, served) in body["tools"].as_array().into_iter().flatten().zip(&served) {
@@ -895,6 +899,7 @@ fn a_late_completed_reply_keeps_estimated_accounting_without_running_tools() -> 
             ..Default::default()
         },
         usage_estimated: true,
+        relay_meta: None,
     });
     let mut config = local_config(131_072)?;
     config.budget.max_duration = Some(Duration::from_secs(5));

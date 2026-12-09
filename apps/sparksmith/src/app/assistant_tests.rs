@@ -53,6 +53,7 @@ fn reply(content: Vec<Part>, stop: StopReason) -> ModelReply {
             ..Usage::default()
         },
         usage_estimated: false,
+        relay_meta: None,
     }
 }
 
@@ -993,6 +994,7 @@ fn byo_models_show_usd_estimate_and_sparksmith_account_never_does() -> Fallible 
         stop: StopReason::EndTurn,
         usage,
         usage_estimated: false,
+        relay_meta: None,
     };
 
     // 1. BYO Anthropic (Claude Sonnet 4.5): 100k*$3/M + 10k*$15/M = $0.45

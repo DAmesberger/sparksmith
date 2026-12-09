@@ -167,6 +167,7 @@ pub fn start(
 /// What a workflow run's thread tells the window.
 pub enum FromRun {
     Workflow(WorkflowEvent),
+    ModelEvent(Event),
     Tool(ToolRequest),
     /// Work on the chat's session; `done` once it ran.
     Work(Work, Sender<()>),
@@ -281,6 +282,11 @@ struct ChatPerson<'a> {
 impl Person for ChatPerson<'_> {
     fn event(&mut self, event: &WorkflowEvent) {
         let _ = self.tx.send(FromRun::Workflow(event.clone()));
+        (self.wake)();
+    }
+
+    fn model_event(&mut self, event: &Event) {
+        let _ = self.tx.send(FromRun::ModelEvent(event.clone()));
         (self.wake)();
     }
 

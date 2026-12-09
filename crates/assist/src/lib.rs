@@ -150,6 +150,9 @@ pub enum Event {
     /// The harness sent the model its nudge (`note`) after `tokens` of
     /// reading with nothing changed; the turn goes on.
     Nudged { tokens: u64, note: String },
+    /// Telemetry headers returned by `ai.sparksmith.io` for the last request;
+    /// never emitted for BYO / local / offline endpoints.
+    RelayTelemetry(crate::model::RelayTelemetry),
 }
 
 /// Where a tool call is.

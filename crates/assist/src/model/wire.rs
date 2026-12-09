@@ -80,6 +80,11 @@ pub trait Wire {
     fn clean_reply(&self, reply: super::ModelReply) -> Result<super::ModelReply> {
         Ok(reply)
     }
+    /// Response headers captured from the last completed HTTP reply
+    /// (lowercased names), used to read `x-sparksmith-*` relay telemetry.
+    fn last_response_headers(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// The real thing, over ureq ([`crate::http`]): a request is given up when
@@ -88,6 +93,7 @@ pub trait Wire {
 pub struct HttpWire {
     agents: Agents,
     http: Http,
+    last_headers: Vec<(String, String)>,
 }
 
 #[derive(Clone)]
@@ -100,6 +106,7 @@ struct Http {
 
 /// What a streaming request's thread says.
 enum Step {
+    Headers(Vec<(String, String)>),
     Event(SseEvent),
     RateLimited {
         retry_after: Option<Duration>,
@@ -110,7 +117,10 @@ enum Step {
 
 /// What a non-streaming POST's thread says.
 enum PostStep {
-    Done(Result<Value>),
+    Done {
+        result: Result<Value>,
+        headers: Vec<(String, String)>,
+    },
     RateLimited {
         retry_after: Option<Duration>,
         error: Error,
@@ -192,6 +202,22 @@ fn owned(headers: &[(&str, &str)]) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Extracts `x-sparksmith-*` telemetry headers before reading a response body.
+fn extract_relay_headers(response: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| {
+            let lower = name.as_str().to_ascii_lowercase();
+            if lower.starts_with("x-sparksmith-") {
+                value.to_str().ok().map(|v| (lower, v.to_owned()))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 impl std::fmt::Debug for HttpWire {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpWire")
@@ -213,6 +239,7 @@ impl HttpWire {
                 auth,
                 silence: Silence::default(),
             },
+            last_headers: Vec::new(),
         })
     }
 }
@@ -230,6 +257,7 @@ impl Wire for HttpWire {
         body: &Value,
         timeout: Option<Duration>,
     ) -> Result<Value> {
+        self.last_headers.clear();
         let started = std::time::Instant::now();
         let mut waited = Duration::ZERO;
         let mut attempt = 0usize;
@@ -253,9 +281,10 @@ impl Wire for HttpWire {
                 })
                 .map_err(Error::Http)?;
             match running.next() {
-                Next::Step(PostStep::Done(answer)) => {
+                Next::Step(PostStep::Done { result, headers }) => {
                     running.done();
-                    return answer.map(|value| self.clean_value(value));
+                    self.last_headers = headers;
+                    return result.map(|value| self.clean_value(value));
                 }
                 Next::Step(PostStep::RateLimited { retry_after, error }) => {
                     running.done();
@@ -285,6 +314,7 @@ impl Wire for HttpWire {
         timeout: Option<Duration>,
         on: &mut dyn FnMut(SseEvent) -> Result<bool>,
     ) -> Result<Streamed> {
+        self.last_headers.clear();
         let started = std::time::Instant::now();
         let mut waited = Duration::ZERO;
         let mut attempt = 0usize;
@@ -311,6 +341,9 @@ impl Wire for HttpWire {
                         &headers_owned,
                         &body_owned,
                         remaining,
+                        &mut |headers| {
+                            let _ = said.send(Step::Headers(headers));
+                        },
                         &mut |event| Ok(said.send(Step::Event(event)).is_ok()),
                     ) {
                         Ok(end) => {
@@ -331,6 +364,9 @@ impl Wire for HttpWire {
                     Next::Cancelled => return Ok(Streamed::Stopped),
                     Next::Gone => {
                         return Err(Error::Http("the request ended without an answer".into()));
+                    }
+                    Next::Step(Step::Headers(headers)) => {
+                        self.last_headers = headers;
                     }
                     Next::Step(Step::Event(event)) => {
                         let more =
@@ -444,6 +480,10 @@ impl Wire for HttpWire {
         }
         Ok(reply)
     }
+
+    fn last_response_headers(&self) -> Vec<(String, String)> {
+        self.last_headers.clone()
+    }
 }
 
 impl Http {
@@ -475,10 +515,19 @@ impl Http {
             Ok(SendOutcome::RateLimited { retry_after, error }) => {
                 return PostStep::RateLimited { retry_after, error };
             }
-            Err(err) => return PostStep::Done(Err(err)),
+            Err(err) => {
+                return PostStep::Done {
+                    result: Err(err),
+                    headers: Vec::new(),
+                };
+            }
         };
+        let captured = extract_relay_headers(&response);
         let result = self.read_text(&mut response).and_then(|t| reply_value(&t));
-        PostStep::Done(result)
+        PostStep::Done {
+            result,
+            headers: captured,
+        }
     }
 
     fn post_stream(
@@ -488,6 +537,7 @@ impl Http {
         headers: &[(String, String)],
         body: &Value,
         timeout: Option<Duration>,
+        on_headers: &mut dyn FnMut(Vec<(String, String)>),
         on: &mut dyn FnMut(SseEvent) -> Result<bool>,
     ) -> std::result::Result<Streamed, StreamStartErr> {
         let mut response = match self.send(agent, path, headers, body, timeout) {
@@ -497,6 +547,10 @@ impl Http {
             }
             Err(err) => return Err(StreamStartErr::Other(err)),
         };
+        let captured = extract_relay_headers(&response);
+        if !captured.is_empty() {
+            on_headers(captured);
+        }
         let events = response
             .headers()
             .get("content-type")
@@ -738,6 +792,8 @@ pub struct ScriptedWire {
     pub gets: std::collections::BTreeMap<String, Value>,
     /// The GETs asked, in order, as [`Self::gets`] names them.
     pub got: Vec<String>,
+    /// Canned response headers returned by [`Wire::last_response_headers`].
+    pub response_headers: Vec<(String, String)>,
 }
 
 #[cfg(test)]
@@ -754,6 +810,10 @@ impl ScriptedWire {
 impl Wire for ScriptedWire {
     fn label(&self) -> String {
         "a test script".into()
+    }
+
+    fn last_response_headers(&self) -> Vec<(String, String)> {
+        self.response_headers.clone()
     }
 
     fn get(&mut self, path: &str, root: bool, _headers: &[(&str, &str)]) -> Result<Value> {
@@ -905,6 +965,9 @@ mod tests {
                 max_output_tokens: 100,
                 timeout: None,
                 reasoning: None,
+                phase: None,
+                ai_mode: None,
+                hub_project: None,
             };
             let mut shown = String::new();
             let reply = backend.stream(
@@ -974,6 +1037,9 @@ mod tests {
                     max_output_tokens: 100,
                     timeout: None,
                     reasoning: None,
+                    phase: None,
+                    ai_mode: None,
+                    hub_project: None,
                 };
                 let mut shown = String::new();
                 let reply = backend.stream(
@@ -1012,6 +1078,7 @@ mod tests {
             stop: super::super::StopReason::ToolCalls,
             usage: Default::default(),
             usage_estimated: false,
+            relay_meta: None,
         };
         let cleaned = wire.clean_reply(reply)?;
         assert!(!format!("{cleaned:?}").contains(key));
@@ -1052,6 +1119,9 @@ mod tests {
                     max_output_tokens: 100,
                     timeout: None,
                     reasoning: None,
+                    phase: None,
+                    ai_mode: None,
+                    hub_project: None,
                 };
                 let mut deltas = Vec::new();
                 let result = if streamed {
@@ -1119,6 +1189,9 @@ mod tests {
             max_output_tokens: 100,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         };
         let error = backend
             .stream(
@@ -1170,6 +1243,9 @@ mod tests {
                 max_output_tokens: 100,
                 timeout: None,
                 reasoning: None,
+                phase: None,
+                ai_mode: None,
+                hub_project: None,
             };
             let (mut text, mut thinking) = (String::new(), String::new());
             backend.stream(
@@ -1567,6 +1643,9 @@ mod tests {
                     max_output_tokens: 100,
                     timeout: None,
                     reasoning: None,
+                    phase: None,
+                    ai_mode: None,
+                    hub_project: None,
                 };
                 let ended = backend.stream(&request, &mut |_| {}, &AtomicBool::new(false));
                 let _ = handle.join();

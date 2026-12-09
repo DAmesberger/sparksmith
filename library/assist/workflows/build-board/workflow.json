@@ -1,0 +1,131 @@
+{
+  "format": 1,
+  "id": "build-board",
+  "version": "1.0",
+  "harness_profile": "compact",
+  "title": "Build board",
+  "summary": "Design a complete PCB end to end: requirements and parts, schematic and ERC, floorplan with anchor lock, 3-option placement, autoroute repair, and visual critique to fab.",
+  "intents": [
+    "design a board from scratch",
+    "build a PCB",
+    "create a complete board end to end"
+  ],
+  "needs": [
+    {"module": "project", "major": 13, "minor": 0},
+    {"module": "schematic", "major": 3, "minor": 5},
+    {"module": "rules", "major": 4, "minor": 4},
+    {"module": "plan", "major": 1, "minor": 2},
+    {"module": "layout", "major": 5, "minor": 7},
+    {"module": "checks", "major": 3, "minor": 4},
+    {"module": "fab", "major": 4, "minor": 0},
+    {"module": "assist", "major": 2, "minor": 6},
+    {"module": "view", "major": 3, "minor": 0}
+  ],
+  "reach": {
+    "project": "edit",
+    "schematic": "edit",
+    "rules": "edit",
+    "plan": "edit",
+    "layout": "edit",
+    "checks": "read",
+    "fab": "ask",
+    "assist": "edit",
+    "view": "show"
+  },
+  "inputs": {
+    "brief": {
+      "type": "text",
+      "title": "Board requirements",
+      "help": "Functional requirements, power rails, interfaces, mechanical constraints, and target fabrication profile",
+      "optional": false,
+      "multiline": true,
+      "max": 8192
+    },
+    "profile": {
+      "type": "text",
+      "title": "Routing and fab profile",
+      "help": "Routing profile name from library/routing/ (default when omitted)",
+      "optional": true,
+      "default": "default",
+      "max": 64
+    }
+  },
+  "outputs": {
+    "requirements_parts": {
+      "help": "Confirmed requirements, power tree, interfaces, and verified parts/BOM ready for schematic capture.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: board dimensions, layer count, rails, key ICs and confirmed constraints"},
+        "selected_parts": {"type": "list", "optional": true, "help": "Chosen component names and designators"},
+        "open_questions": {"type": "list", "optional": true, "help": "Any remaining unconfirmed assumptions"}
+      }
+    },
+    "schematic_summary": {
+      "help": "Completed schematic sheets with nets, net labels, buses and clean ERC.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: placed symbols, connected nets/buses and ERC status"},
+        "net_count": {"type": "integer", "optional": true, "help": "Number of connected electrical nets"},
+        "erc_issues": {"type": "list", "optional": true, "help": "Any remaining ERC warnings or errors"}
+      }
+    },
+    "floorplan_anchors": {
+      "help": "Per-layer floorplan, locked mechanical anchors (connectors, mounting holes, edges) and plan.notes check.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: locked anchors, areas, fast lanes, power tree and plan.notes status"},
+        "locked_anchors": {"type": "list", "optional": true, "help": "Designators and board edges locked with layout.placement_lock and plan.edge_lock"},
+        "short_notes": {"type": "list", "optional": true, "help": "Any plan.notes rows still reading short"}
+      }
+    },
+    "placement_choice": {
+      "help": "Three scored L5 placement candidates compared and the selected option committed with plan.place.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: chosen option (A/B/C), HPWL, crossings, L4 routability and placed part count"},
+        "chosen_option": {"type": "text", "optional": true, "help": "Option A, Option B, or Option C"},
+        "placed_count": {"type": "integer", "optional": true, "help": "Number of parts legally placed on the board"}
+      }
+    },
+    "routing_repair": {
+      "help": "Neurosymbolic autoroute, gloss, diff-pair tuning, fanout and bounded RouteDiagnostics repair loop outcome.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: routed nets, vias, tuning/fanout status and remaining open cuts or DRC findings"},
+        "routed_nets": {"type": "integer", "optional": true, "help": "Number of cleanly routed nets"},
+        "open_nets": {"type": "list", "optional": true, "help": "Any remaining open nets with A9 conflict core details"}
+      }
+    },
+    "visual_fab_summary": {
+      "help": "Visual self-critique from view.render_snapshot, panelization suggestion and ODB++ v8.1 / Gerber X2 export readiness.",
+      "fields": {
+        "summary": {"type": "text", "help": "One line: visual critique findings, panel layout and ODB++/Gerber export outcome"},
+        "critique_findings": {"type": "list", "optional": true, "help": "Visual critique pass/warn/fixable notes"},
+        "fab_outputs": {"type": "list", "optional": true, "help": "Generated fabrication archives or panel files"}
+      }
+    }
+  },
+  "steps": [
+    {"id": "ask", "kind": "input", "title": "Board requirements", "inputs": ["brief", "profile"]},
+    {"id": "inspect_project", "kind": "tool", "title": "Inspect project", "call": "project.inspect", "params": {}},
+    {"id": "requirements_and_parts", "kind": "model", "title": "Requirements & parts", "goal": "Clarify requirements in one grouped card if needed, select or draft verified parts, set stackup and design rules, and confirm BOM readiness.", "method": "method.md#stage-1-requirements-and-parts", "output": "requirements_parts"},
+    {"id": "schematic_and_erc", "kind": "model", "title": "Schematic & ERC", "goal": "Build the schematic cleanly using schematic.connect_net_label and buses, assign net classes and ties, and resolve all blocking ERC findings.", "method": "method.md#stage-2-schematic-and-erc", "output": "schematic_summary"},
+    {"id": "floorplan_anchor_lock", "kind": "model", "title": "Floorplan & anchor lock", "goal": "Create the per-layer floorplan, lock fixed connectors, mounting holes and board edges via layout.placement_lock and plan.edge_lock, and verify plan.notes.", "method": "method.md#stage-3-floorplan-and-anchor-lock", "output": "floorplan_anchors"},
+    {"id": "placement_picker", "kind": "model", "title": "3-option placement", "goal": "Generate 3 scored L5 placement candidates (Option A/B/C) with plan.sample_placements, compare HPWL, airwire crossings, L4 routability and plan.notes, and commit the chosen option with plan.place.", "method": "method.md#stage-4-placement-options", "output": "placement_choice"},
+    {"id": "autoroute_repair", "kind": "model", "title": "Autoroute & repair", "goal": "Run layout.autoroute preferring the floorplan, inspect RouteDiagnostics, run bounded plan.suggest/plan.decide repair rounds, then apply layout.tune_pairs and layout.fanout as needed.", "method": "method.md#stage-5-autoroute-gloss-and-repair", "output": "routing_repair"},
+    {"id": "route_report", "kind": "tool", "title": "Route report", "call": "layout.route_report", "params": {}},
+    {"id": "issues", "kind": "tool", "title": "Check issues", "call": "project.issues", "params": {"scope": {"kind": "all"}}},
+    {"id": "visual_critique_fab", "kind": "model", "title": "Visual critique & fab", "goal": "Inspect board renders via view.render_snapshot, run structured visual self-critique, evaluate fab.panel_suggest and fabrication.preflight, and prepare ODB++ v8.1 and Gerber X2 production outputs.", "method": "method.md#stage-6-visual-critique-and-fab-export", "output": "visual_fab_summary"},
+    {"id": "summary", "kind": "result", "title": "Build board",
+     "items": [
+       {"title": "Requirements & parts", "from": "/steps/requirements_and_parts/summary"},
+       {"title": "Schematic & ERC", "from": "/steps/schematic_and_erc/summary"},
+       {"title": "Floorplan & anchors", "from": "/steps/floorplan_anchor_lock/summary"},
+       {"title": "Placement", "from": "/steps/placement_picker/summary"},
+       {"title": "Routing & repair", "from": "/steps/autoroute_repair/summary"},
+       {"title": "Route report", "from": "/steps/route_report"},
+       {"title": "Issues", "from": "/steps/issues"},
+       {"title": "Visual critique & fab", "from": "/steps/visual_critique_fab/summary"}
+     ],
+     "actions": [
+       {"title": "Open Schematic", "call": "view.open", "params": {"workspace": "schematic"}},
+       {"title": "Show Floorplan", "call": "view.open", "params": {"workspace": "pcb", "view": "floorplan"}},
+       {"title": "Show in 3D", "call": "view.open", "params": {"workspace": "pcb", "view": "3d"}}
+     ]}
+  ]
+}

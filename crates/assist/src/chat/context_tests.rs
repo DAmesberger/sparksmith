@@ -271,6 +271,7 @@ impl ModelBackend for Summariser {
             stop: StopReason::EndTurn,
             usage: Usage::default(),
             usage_estimated: false,
+            relay_meta: None,
         })
     }
     fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> crate::Result<Option<u64>> {

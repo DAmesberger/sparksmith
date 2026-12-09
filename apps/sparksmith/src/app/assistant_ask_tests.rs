@@ -67,6 +67,7 @@ fn reply(content: Vec<Part>, stop: StopReason) -> ModelReply {
             ..Usage::default()
         },
         usage_estimated: false,
+        relay_meta: None,
     }
 }
 

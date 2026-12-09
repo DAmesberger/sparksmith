@@ -459,6 +459,10 @@ impl AppHost<'_> {
                     // answer gets one more, to send it corrected.
                     retry_refused_answer: u32::from(ask.tools.is_empty()),
                     reasoning: step_reasoning(&self.config, &self.harness.policies, ask.prompt),
+                    phase: Some(crate::model::DesignPhase::infer_from_workflow_step(
+                        &self.bundle.loaded.workflow.id,
+                        ask.prompt,
+                    )),
                 },
             );
             self.document_facts = std::mem::take(&mut context.facts);

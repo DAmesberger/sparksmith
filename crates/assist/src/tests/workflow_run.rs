@@ -1006,6 +1006,7 @@ impl ModelBackend for Served {
                 ..Default::default()
             },
             usage_estimated: false,
+            relay_meta: None,
         })
     }
 }
