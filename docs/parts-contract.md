@@ -8,11 +8,12 @@ It is a leaf (`cargo xtask layers`): no workspace crate, no I/O, no network, no 
 
 | Module | Contents |
 | --- | --- |
-| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 4 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI), and the compatibility rule |
+| `version` | `MAJOR` 1 (on the wire: the `/v1` path and each catalog document's `format`), `MINOR` 7 (this crate's, never on the wire; 2 added the account's private shard, 3 publisher keys listed and revoked, 4 AI credit and search with AI, 5 project visibility changes, 6 project remixes, 7 public project showcase, connected hybrid natural-language search, additive plan/AI/shard fields and cooperative editing rooms), and the compatibility rule |
 | `route` | `Route`: every route's method, path and query, sign-in (`Auth`), the role it needs, reply and request bounds, `Caching`, the reply's media type; `Route::parse` for a server, `Route::target` for the client |
-| `documents` | the index, shards, search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
-| `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data), publisher and usage, bearer headers |
-| `ai` | the account's AI credit and search with AI, money in nano-euros |
+| `documents` | the index, shards (with optional `category` and `aliases` on `ShardEntry` since 1.7), search replies and bundle replies, generic over the core's `SourceCatalog`, `Hit` and `Bundle`; review words |
+| `account` | device sign-in requests and replies, polling, the account with its role, plan (id, name and limits, all data; since 1.7 `collab_rooms`, `collab_editors`, `collab_guest_links`, `nl_search_per_month`), publisher and usage, bearer headers |
+| `ai` | the account's AI credit, search with AI (since 1.7 `semantic`, `included_per_month`, `included_remaining` on `AiSearchInfo`) and connected natural-language search (`POST /v1/search/nl`), money in nano-euros |
+| `collab` | cooperative editing rooms, distinct participant roles (`CollabRole`), disjoint `IdLease`, op envelopes, live presence and CAS binary assets (since 1.7) |
 | `publish` | publisher names and keys, entry ids, versions and kinds, SPDX licences, visibility, trust, moderation, the submission, "my parts" and review-queue rows, the owner's and the admin's requests |
 | `project` | project revision uploads with their previews, the owner's revision history and project list, the typed BOM, the share page and its files |
 | `legal` | the legal notice and the wrong-data report, their receipt, the account export |
@@ -67,6 +68,7 @@ Visibility is `public`, `private` or `link`; trust (public versions that passed 
 | --- | --- | --- |
 | `GET /v1/account/ai` | none, `AccountAi`: the balance, what is free of it, this month's spending, the latest requests (time, model, tokens, cost; never what was asked or answered), the latest credits, the list prices to show and whether search with AI is on; never kept | always |
 | `POST /v1/search/ai` | `SearchAiRequest` (a part described in one line), `SearchAiReply`: the query to run as an ordinary search, how it reads, whether it fell back to the text as typed, whether it came from the cache, what it cost and the balance after; never kept | always |
+| `POST /v1/search/nl` | `SearchNlRequest` (text, optional limit/category, `include_snippets`), `SearchNlReply<H>`: ranked catalog hits with structured query, chips, intent, per-hit reasons/snippets, billing and timing (4 MiB reply bound; never kept; since 1.7) | always |
 
 AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request needs free credit or is refused with 402 `ai.no_credit`. The server works out what a request costs; a client shows the amounts it is given and never computes a price. `POST /v1/search/ai` charges nothing when the text is a query already or a plain search finds enough (`needed: false`), and nothing for a text asked before (`cached: true`). Purposes and credit kinds are open words, shown as they are. The relay's own routes that reserve and settle credit are internal to the server and not part of this contract.
 
@@ -74,6 +76,7 @@ AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request 
 
 | Route | Body, reply | Sign-in | Caching |
 | --- | --- | --- | --- |
+| `GET /v1/projects?limit=&offset=&sort=` | `PublicProjectsReply` (public showcase projects, `sort` = `updated` or `remixes`; preview `top.png` derived from `ShareFile::Top`; since 1.7) | never | revalidate |
 | `GET /v1/account/projects?limit=&offset=` | `ProjectList` | always | never kept |
 | `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=` | `RevisionList` | the owner | never kept |
 | `POST /v1/projects/{publisher}/{project}/revisions` | `ProjectUpload` (the file and previews as base64, the BOM), `OwnerRevision` | the owner | never kept |
@@ -82,6 +85,10 @@ AI is prepaid: money is whole nano-euros (`_neur`, 10⁻⁹ EUR), and a request 
 | `POST /v1/projects/{publisher}/{project}/visibility` | `VisibilityRequest`, replies 204 (since 1.5) | the owner | never kept |
 | `GET /v1/share/{publisher}/{project}` | `SharePage` | never | revalidate |
 | `GET /v1/share/{publisher}/{project}/{model.glb,top.png,bottom.png,project.sparksmith}` | the file's bytes, of its own media type | never | revalidate |
+| `POST /v1/projects/{publisher}/{project}/collab` | `CollabJoinRequest`, `CollabJoinReply` (room id, `CollabRole`, base revision, `seq`, disjoint `IdLease`, session id, optional ws token, participants; since 1.7) | always | never kept |
+| `GET /v1/projects/{publisher}/{project}/collab/ws` | WebSocket stream of `CollabOpEnvelope` and `CollabPresence` (since 1.7) | always | never kept |
+| `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}` | content-addressed binary asset bytes (up to 64 MiB; since 1.7) | always | never kept |
+| `GET /v1/projects/{publisher}/{project}/collab/assets/{sha256}` | binary asset bytes (`application/octet-stream`; since 1.7) | always | immutable, private |
 
 A revision is named by the SHA-256 of the file and names its parent; an upload whose parent is not the latest revision is refused with 409 `project.diverged`, and nothing is overwritten. The project takes the visibility, licence and download choice of its latest upload. The machine name is the owner's alone: it is only in `OwnerRevision`, which only the owner's routes send; `RevisionInfo`, which a share page carries, has no field for it.
 
@@ -101,7 +108,7 @@ The client sends no conditional request and reads no caching header; the caching
 
 ## Errors
 
-Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409), `content.removed` (410), `shard.too_large` (507: the account's private shard would exceed its 64 MiB bound; since 1.2) `publisher.key_revoked` (403: a revoked key signed the upload, or is registered again; since 1.3), and since 1.4 `account.suspended` (403, the message says why), `ai.not_signed_in` (401, as `auth.required`), `ai.no_credit` (402), `ai.plan` (403: the plan does not include AI), `ai.off` (404: search with AI is switched off on this server) and `ai.unavailable` (502: the AI provider failed; nothing was charged). Each message says in plain words what to do, over a quota what to delete.
+Besides the catalog's and sign-in's codes, a server refuses with `request.invalid` (400), `auth.role` and `auth.stale` (403), `plan.visibility`, `quota.private` and `quota.storage` (403), `quota.revision` (413), `quota.gate` (429, until the next UTC midnight), `publisher.required` and `publisher.reserved` (403), `publisher.taken` and `publisher.fixed` (409), `signature.invalid` and `manifest.mismatch` (400), `entry.not_owner` (403), `entry.exists` and `entry.public` (409), `project.diverged` (409), `content.removed` (410), `shard.too_large` (507: the account's private shard would exceed its 64 MiB bound; since 1.2) `publisher.key_revoked` (403: a revoked key signed the upload, or is registered again; since 1.3), and since 1.4 `account.suspended` (403, the message says why), `ai.not_signed_in` (401, as `auth.required`), `ai.no_credit` (402), `ai.plan` (403: the plan does not include AI), `ai.off` (404: search with AI is switched off on this server) and `ai.unavailable` (502: the AI provider failed; nothing was charged), and since 1.7 `collab.plan` (403: plan does not include cooperative editing or room allowance reached), `collab.room_full` (409: concurrent editor limit reached), `collab.read_only` (403: viewer role cannot edit or upload assets), `collab.base_mismatch` (409: client base revision differs from the room's), `collab.not_found` (404: no room or CAS asset found) and `collab.asset_too_large` (413: binary asset exceeds size limit). Each message says in plain words what to do, over a quota what to delete.
 
 ## The entry manifest
 
@@ -117,7 +124,7 @@ A shard entry's `glb` is sent by the server; its meaning is not stated, and the 
 
 ## Library ids
 
-Every part published to one registry, public, link or private, is in one library: `library::registry_library(base_url)`, the first 16 bytes of the SHA-256 of `sparksmith registry library`, a line feed and the registry's host (`library::registry_host`: the base URL's authority, lower-case, without user information, the scheme's default port, a path or a trailing slash; `parts.sparksmith.io`). A submission's bundle carries it, and a server refuses another (400 `request.invalid`). The shard of the registry's published parts and every account's private shard (`GET /v1/account/shard`) list their versions under it, so a part keeps its library, and every copy placed from it its origin, when its visibility changes; a client checks a bundle against the shard that lists it. Folder libraries a registry also serves keep their own ids.
+Every part published to one registry, public, link or private, is in one library: `library::registry_library(base_url)`, the first 16 bytes of the SHA-256 of `sparksmith registry library`, a line feed and the registry's host (`library::registry_host`: the base URL's authority, lower-case, without user information, the scheme's default port, a path or a trailing slash; `hub.sparksmith.io`). A submission's bundle carries it, and a server refuses another (400 `request.invalid`). The shard of the registry's published parts and every account's private shard (`GET /v1/account/shard`) list their versions under it, so a part keeps its library, and every copy placed from it its origin, when its visibility changes; a client checks a bundle against the shard that lists it. Folder libraries a registry also serves keep their own ids.
 
 ## Hashes
 

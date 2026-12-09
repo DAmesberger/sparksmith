@@ -339,7 +339,7 @@ pub fn build_upload(input: UploadInput<'_>) -> Result<ProjectUpload, SyncError> 
     Ok(upload)
 }
 
-/// Synchronous HTTP client for `parts.sparksmith.io` project sync routes.
+/// Synchronous HTTP client for `hub.sparksmith.io` project sync routes.
 #[derive(Clone)]
 pub struct ProjectSyncClient {
     endpoint: Endpoint,

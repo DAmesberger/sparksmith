@@ -11,7 +11,7 @@ use crate::limits::{
     MAX_BOM_DESIGNATORS, MAX_BOM_LINES, MAX_BOM_VALUES, MAX_DESIGNATOR, MAX_LABEL, MAX_LIST_ROWS,
     MAX_MACHINE, MAX_PREVIEW_MODEL_BYTES, MAX_PROJECT_BYTES, MAX_RENDER_BYTES, MAX_TITLE,
 };
-use crate::publish::{EntryName, EntryRef, PublisherSlug, Spdx, Text, Visibility};
+use crate::publish::{EntryName, EntryRef, Page, PublisherSlug, Spdx, Text, Visibility};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +180,86 @@ impl RevisionList {
 }
 
 impl ProjectList {
+    pub fn check(&self) -> Result<()> {
+        rows(self.rows.len())
+    }
+}
+
+/// How `GET /v1/projects` orders public showcase projects (1.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectSort {
+    /// Most recently updated first (`updated`).
+    #[default]
+    Updated,
+    /// Most remixed first (`remixes`).
+    Remixes,
+}
+
+impl ProjectSort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::Remixes => "remixes",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "updated" => Some(Self::Updated),
+            "remixes" => Some(Self::Remixes),
+            _ => None,
+        }
+    }
+}
+
+/// Query parameters for `GET /v1/projects` (1.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PublicProjectsQuery {
+    pub page: Page,
+    pub sort: ProjectSort,
+}
+
+/// One public project in the Hub showcase (`GET /v1/projects`, 1.7).
+/// Clients derive its top render preview URL from [`ShareFile::Top`]
+/// (`Route::ShareFile(project, ShareFile::Top)`) rather than carrying absolute
+/// URLs on the wire.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicProjectRow {
+    pub project: ProjectRef,
+    pub title: Text<MAX_TITLE>,
+    /// Latest public revision (contains no owner machine name).
+    pub revision: RevisionInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub licence: Option<Spdx>,
+    /// Whether [`ShareFile::Project`] is offered for download.
+    #[serde(default)]
+    pub download: bool,
+    /// Number of shared remixes of this project.
+    #[serde(default)]
+    pub remix_count: u64,
+    /// Seconds since the Unix epoch when the project was last updated.
+    pub updated_at: u64,
+    /// Original project if this is a remix of a public project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remix_of: Option<RemixOf>,
+}
+
+impl PublicProjectRow {
+    /// Route for this project's `top.png` preview image.
+    pub fn top_preview_route(&self) -> crate::route::Route {
+        crate::route::Route::ShareFile(self.project.clone(), ShareFile::Top)
+    }
+}
+
+/// `GET /v1/projects`: one page of public showcase projects (1.7).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicProjectsReply {
+    pub total: usize,
+    pub rows: Vec<PublicProjectRow>,
+}
+
+impl PublicProjectsReply {
     pub fn check(&self) -> Result<()> {
         rows(self.rows.len())
     }

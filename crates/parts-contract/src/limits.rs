@@ -127,6 +127,13 @@ pub const MAX_REPORT_BYTES: u64 = 64 * 1024;
 /// Bytes of an account's export.
 pub const MAX_EXPORT_BYTES: u64 = 64 * 1024 * 1024;
 
+// Cooperative editing (contract 1.7).
+
+/// Bytes of one cooperative editing operation envelope.
+pub const MAX_COLLAB_OP_BYTES: u64 = 1024 * 1024;
+/// Bytes of one content-addressed cooperative editing binary asset.
+pub const MAX_COLLAB_ASSET_BYTES: u64 = MAX_ASSET_BYTES as u64;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

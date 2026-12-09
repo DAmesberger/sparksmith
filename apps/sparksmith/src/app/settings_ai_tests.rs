@@ -1163,7 +1163,7 @@ fn sparksmith_account_provider_shows_balance_and_gates_zero_credit() -> Fallible
     test_keyring::ACCOUNT_SIGNED_IN.with(|s| *s.borrow_mut() = false);
     test_keyring::set_account_ai(None);
     ax.app.settings_window.ai.set_test_account(
-        "https://parts.sparksmith.io".into(),
+        "https://hub.sparksmith.io".into(),
         Some(AccountView::SignedOut),
         true,
     );
@@ -1197,7 +1197,7 @@ fn sparksmith_account_provider_shows_balance_and_gates_zero_credit() -> Fallible
         ..AccountAi::default()
     })));
     ax.app.settings_window.ai.set_test_account(
-        "https://parts.sparksmith.io".into(),
+        "https://hub.sparksmith.io".into(),
         Some(AccountView::SignedIn(Some("ada@example.com".into()))),
         true,
     );

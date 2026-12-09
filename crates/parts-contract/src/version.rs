@@ -51,7 +51,12 @@ pub const MAJOR: u32 = 1;
 /// (`POST /v1/projects/{publisher}/{project}/visibility`).
 /// 6: remixes (`remix_of` on `ProjectUpload` and `SharePage`, the share
 /// page's `remixes`).
-pub const MINOR: u32 = 6;
+/// 7: public project showcase (`GET /v1/projects`), connected hybrid
+/// natural-language search (`POST /v1/search/nl`), additive `PlanLimits`,
+/// `AiSearchInfo` and `ShardEntry` fields, and cooperative editing rooms
+/// (`POST /v1/projects/{publisher}/{project}/collab`,
+/// `GET .../collab/ws`, `PUT`/`GET .../collab/assets/{sha256}`, `collab.*`).
+pub const MINOR: u32 = 7;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

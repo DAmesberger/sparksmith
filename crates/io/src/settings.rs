@@ -57,7 +57,7 @@ pub const MAX_REGISTRY_URL: usize = 256;
 /// The registry URL Settings › Libraries offers: the hosted production
 /// registry. A registry on this machine (development) is set there as the
 /// URL, never shipped as the default.
-pub const DEFAULT_REGISTRY_URL: &str = "https://parts.sparksmith.io";
+pub const DEFAULT_REGISTRY_URL: &str = "https://hub.sparksmith.io";
 
 /// One online parts registry (part-search §6, registry R0 §10), searched
 /// after every local source. Off unless the person turns it on.
@@ -91,7 +91,7 @@ pub fn check_registry_url(url: &str) -> Result<()> {
     };
     let host = rest.trim_end_matches('/');
     if host.is_empty() || host.contains(['/', '?', '#', '@', ' ']) {
-        return bad("give the host and an optional port only, as parts.sparksmith.io");
+        return bad("give the host and an optional port only, as hub.sparksmith.io");
     }
     if !host
         .chars()
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn the_shipped_default_registry_is_the_production_one() -> Result<()> {
-        assert_eq!(DEFAULT_REGISTRY_URL, "https://parts.sparksmith.io");
+        assert_eq!(DEFAULT_REGISTRY_URL, "https://hub.sparksmith.io");
         check_registry_url(DEFAULT_REGISTRY_URL)
     }
 
@@ -1248,15 +1248,15 @@ mod tests {
         write_settings(&path, &settings)?;
         assert_eq!(read_settings(&path)?, settings);
         for url in [
-            "parts.sparksmith.io",
+            "hub.sparksmith.io",
             "http://",
             "http://host/path",
             "http://user@host",
-            "ftp://parts.sparksmith.io",
+            "ftp://hub.sparksmith.io",
         ] {
             assert!(check_registry_url(url).is_err(), "{url}");
         }
-        for url in ["https://parts.sparksmith.io", "http://127.0.0.1:8787/"] {
+        for url in ["https://hub.sparksmith.io", "http://127.0.0.1:8787/"] {
             check_registry_url(url)?;
         }
         Ok(())

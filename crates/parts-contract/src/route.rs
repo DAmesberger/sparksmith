@@ -3,12 +3,12 @@
 use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
-    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES,
-    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
-    MAX_REPORT_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES,
-    MAX_TARGET_BYTES,
+    DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BUNDLE_BYTES, MAX_COLLAB_ASSET_BYTES,
+    MAX_EXPORT_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES,
+    MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES,
+    MAX_SHARE_BYTES, MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
-use crate::project::{ProjectRef, ShareFile};
+use crate::project::{ProjectRef, ProjectSort, PublicProjectsQuery, ShareFile};
 use crate::publish::{EntryId, EntryName, EntryRef, EntryVersion, Page, PublisherSlug};
 use crate::sign::Ed25519Key;
 
@@ -20,6 +20,7 @@ pub const MEDIA_TYPE: &str = "application/json";
 pub enum Method {
     Get,
     Post,
+    Put,
     Delete,
 }
 
@@ -28,6 +29,7 @@ impl Method {
         match self {
             Self::Get => "GET",
             Self::Post => "POST",
+            Self::Put => "PUT",
             Self::Delete => "DELETE",
         }
     }
@@ -109,6 +111,9 @@ pub enum Route {
     /// [`crate::ai::SearchAiReply`]; charged to the account's AI credit
     /// (1.4).
     SearchAi,
+    /// `POST /v1/search/nl`: [`crate::ai::SearchNlRequest`], replies
+    /// [`crate::ai::SearchNlReply`] (1.7).
+    SearchNl,
     /// `POST /v1/publisher`: [`crate::publish::PublisherRequest`], replies
     /// [`crate::publish::Publisher`].
     Publisher,
@@ -148,9 +153,26 @@ pub enum Route {
     /// `POST /v1/admin/projects/{publisher}/{project}/moderation`:
     /// [`crate::publish::ModerationRequest`].
     ModerateProject(ProjectRef),
+    /// `GET /v1/projects?limit=&offset=&sort=`:
+    /// [`crate::project::PublicProjectsReply`] (1.7).
+    PublicProjects(PublicProjectsQuery),
     /// `GET /v1/account/projects?limit=&offset=`:
     /// [`crate::project::ProjectList`].
     MyProjects(Page),
+    /// `POST /v1/projects/{publisher}/{project}/collab`:
+    /// [`crate::collab::CollabJoinRequest`], replies
+    /// [`crate::collab::CollabJoinReply`] (1.7).
+    CollabJoin(ProjectRef),
+    /// `GET /v1/projects/{publisher}/{project}/collab/ws`: WebSocket
+    /// cooperative editing stream carrying [`crate::collab::CollabOpEnvelope`]
+    /// and [`crate::collab::CollabPresence`] (1.7).
+    CollabWs(ProjectRef),
+    /// `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}`: store a
+    /// content-addressed binary asset for a cooperative editing room (1.7).
+    CollabAssetPut(ProjectRef, ContentHash),
+    /// `GET /v1/projects/{publisher}/{project}/collab/assets/{sha256}`: fetch a
+    /// content-addressed binary asset for a cooperative editing room (1.7).
+    CollabAssetGet(ProjectRef, ContentHash),
     /// `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=`:
     /// [`crate::project::RevisionList`].
     Revisions(ProjectRef, Page),
@@ -203,6 +225,7 @@ impl Route {
             Self::DeviceCode
             | Self::DeviceToken
             | Self::SearchAi
+            | Self::SearchNl
             | Self::Publisher
             | Self::RevokeKey(_)
             | Self::Submit
@@ -212,9 +235,11 @@ impl Route {
             | Self::Review(_)
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
+            | Self::CollabJoin(_)
             | Self::UploadRevision(_)
             | Self::Notice
             | Self::DataReport => Method::Post,
+            Self::CollabAssetPut(..) => Method::Put,
             Self::Revoke | Self::DeleteVersion(_) | Self::DeleteProject(_) => Method::Delete,
             Self::Index
             | Self::Shard(_)
@@ -226,7 +251,10 @@ impl Route {
             | Self::MyParts(_)
             | Self::AccountShard
             | Self::ReviewQueue(_)
+            | Self::PublicProjects(_)
             | Self::MyProjects(_)
+            | Self::CollabWs(_)
+            | Self::CollabAssetGet(..)
             | Self::Revisions(..)
             | Self::ProjectFile(..)
             | Self::Share(_)
@@ -258,6 +286,7 @@ impl Route {
             Self::Revoke => "/v1/auth/token".into(),
             Self::AccountAi => "/v1/account/ai".into(),
             Self::SearchAi => "/v1/search/ai".into(),
+            Self::SearchNl => "/v1/search/nl".into(),
             Self::Publisher => "/v1/publisher".into(),
             Self::PublisherKeys => "/v1/publisher/keys".into(),
             Self::RevokeKey(key) => format!("/v1/publisher/keys/{key}/revoke"),
@@ -276,7 +305,13 @@ impl Route {
                 "/v1/admin/projects/{}/{}/moderation",
                 p.publisher, p.project
             ),
+            Self::PublicProjects(_) => "/v1/projects".into(),
             Self::MyProjects(_) => "/v1/account/projects".into(),
+            Self::CollabJoin(p) => format!("{}/collab", project(p)),
+            Self::CollabWs(p) => format!("{}/collab/ws", project(p)),
+            Self::CollabAssetPut(p, hash) | Self::CollabAssetGet(p, hash) => {
+                format!("{}/collab/assets/{hash}", project(p))
+            }
             Self::Revisions(p, _) | Self::UploadRevision(p) => {
                 format!("{}/revisions", project(p))
             }
@@ -307,6 +342,12 @@ impl Route {
                 query.limit,
                 query.offset
             ),
+            Self::PublicProjects(q) => format!(
+                "/v1/projects?limit={}&offset={}&sort={}",
+                q.page.limit,
+                q.page.offset,
+                q.sort.as_str()
+            ),
             Self::MyParts(p)
             | Self::ReviewQueue(p)
             | Self::MyProjects(p)
@@ -321,6 +362,7 @@ impl Route {
             Self::Index
             | Self::Shard(_)
             | Self::Search(_)
+            | Self::PublicProjects(_)
             | Self::DeviceCode
             | Self::DeviceToken
             | Self::Share(_)
@@ -330,6 +372,7 @@ impl Route {
             | Self::Revoke
             | Self::AccountAi
             | Self::SearchAi
+            | Self::SearchNl
             | Self::Publisher
             | Self::PublisherKeys
             | Self::RevokeKey(_)
@@ -345,6 +388,10 @@ impl Route {
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
             | Self::MyProjects(_)
+            | Self::CollabJoin(_)
+            | Self::CollabWs(_)
+            | Self::CollabAssetPut(..)
+            | Self::CollabAssetGet(..)
             | Self::Revisions(..)
             | Self::UploadRevision(_)
             | Self::ProjectFile(..)
@@ -370,12 +417,15 @@ impl Route {
         match self {
             Self::Index => MAX_INDEX_BYTES,
             Self::Shard(_) | Self::AccountShard => MAX_SHARD_BYTES,
-            Self::Search(_) => MAX_SEARCH_BYTES,
+            Self::Search(_) | Self::SearchNl => MAX_SEARCH_BYTES,
             Self::Bundle(_) => MAX_BUNDLE_BYTES,
-            Self::MyParts(_) | Self::ReviewQueue(_) | Self::MyProjects(_) | Self::Revisions(..) => {
-                MAX_LIST_BYTES
-            }
+            Self::MyParts(_)
+            | Self::ReviewQueue(_)
+            | Self::PublicProjects(_)
+            | Self::MyProjects(_)
+            | Self::Revisions(..) => MAX_LIST_BYTES,
             Self::ProjectFile(..) => MAX_PROJECT_BYTES as u64,
+            Self::CollabAssetGet(..) => MAX_COLLAB_ASSET_BYTES,
             Self::Share(_) => MAX_SHARE_BYTES,
             Self::ShareFile(_, file) => file.max_bytes() as u64,
             Self::Export => MAX_EXPORT_BYTES,
@@ -397,6 +447,9 @@ impl Route {
             | Self::Review(_)
             | Self::ModeratePart(_)
             | Self::ModerateProject(_)
+            | Self::CollabJoin(_)
+            | Self::CollabWs(_)
+            | Self::CollabAssetPut(..)
             | Self::UploadRevision(_)
             | Self::DeleteProject(_)
             | Self::Notice
@@ -409,9 +462,10 @@ impl Route {
         match self {
             Self::Submit => MAX_SUBMISSION_BYTES,
             Self::UploadRevision(_) => MAX_PROJECT_UPLOAD_BYTES,
+            Self::CollabAssetPut(..) => MAX_COLLAB_ASSET_BYTES,
             Self::Notice | Self::DataReport => MAX_REPORT_BYTES,
             _ => match self.method() {
-                Method::Post => MAX_ACCOUNT_BYTES,
+                Method::Post | Method::Put => MAX_ACCOUNT_BYTES,
                 Method::Get | Method::Delete => 0,
             },
         }
@@ -421,11 +475,14 @@ impl Route {
         match self {
             Self::Index
             | Self::Search(_)
+            | Self::PublicProjects(_)
             | Self::Share(_)
             | Self::ShareFile(..)
             | Self::Manifest(_) => Caching::Revalidate,
             Self::Shard(_) => Caching::Immutable,
-            Self::Bundle(_) | Self::ProjectFile(..) => Caching::ImmutablePrivate,
+            Self::Bundle(_) | Self::ProjectFile(..) | Self::CollabAssetGet(..) => {
+                Caching::ImmutablePrivate
+            }
             _ => Caching::Never,
         }
     }
@@ -434,7 +491,7 @@ impl Route {
     /// [`MEDIA_TYPE`].
     pub fn reply_media_type(&self) -> &'static str {
         match self {
-            Self::ProjectFile(..) => ShareFile::Project.media_type(),
+            Self::ProjectFile(..) | Self::CollabAssetGet(..) => ShareFile::Project.media_type(),
             Self::ShareFile(_, file) => file.media_type(),
             _ => MEDIA_TYPE,
         }
@@ -456,6 +513,8 @@ impl Route {
             "auth/token" => Self::Revoke,
             "account/ai" => Self::AccountAi,
             "search/ai" => Self::SearchAi,
+            "search/nl" => Self::SearchNl,
+            "projects" => Self::PublicProjects(public_projects_query(query)?),
             "publisher" => Self::Publisher,
             "publisher/keys" => Self::PublisherKeys,
             "parts" => Self::Submit,
@@ -516,6 +575,17 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
         ["admin", "projects", p, n, "moderation"] => project(p, n).map(Route::ModerateProject),
         ["projects", p, n] => project(p, n).map(Route::DeleteProject),
         ["projects", p, n, "visibility"] => project(p, n).map(Route::ProjectVisibility),
+        ["projects", p, n, "collab"] => project(p, n).map(Route::CollabJoin),
+        ["projects", p, n, "collab", "ws"] => project(p, n).map(Route::CollabWs),
+        ["projects", p, n, "collab", "assets", hash] => {
+            project(p, n).zip(ContentHash::parse(hash)).map(|(r, h)| {
+                if method == Method::Put.as_str() {
+                    Route::CollabAssetPut(r, h)
+                } else {
+                    Route::CollabAssetGet(r, h)
+                }
+            })
+        }
         ["projects", p, n, "revisions"] => match project(p, n) {
             Some(r) if method == Method::Post.as_str() => Some(Route::UploadRevision(r)),
             Some(r) => Some(Route::Revisions(r, page(query)?)),
@@ -548,6 +618,19 @@ fn page(query: &str) -> std::result::Result<Page, Refused> {
         }
     }
     Ok(out)
+}
+
+/// Public showcase query: pagination (`limit`, `offset`) and optional `sort`.
+fn public_projects_query(query: &str) -> std::result::Result<PublicProjectsQuery, Refused> {
+    let page = page(query)?;
+    let mut sort = ProjectSort::default();
+    for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
+        if name == "sort" {
+            sort = ProjectSort::parse(value)
+                .ok_or_else(|| Refused::Invalid("sort must be updated or remixes".into()))?;
+        }
+    }
+    Ok(PublicProjectsQuery { page, sort })
 }
 
 fn search_query(query: &str) -> std::result::Result<SearchQuery, Refused> {

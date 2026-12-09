@@ -1,0 +1,143 @@
+//! Paid-tier cooperative editing (contract 1.7): room join, WebSocket op
+//! envelopes, live presence, disjoint local ID leases, and content-addressed
+//! binary assets scoped to `{publisher}/{project}` ([`ProjectRef`]).
+//!
+//! Participant permissions use [`CollabRole`], kept strictly separate from
+//! site moderation [`crate::account::Role`].
+use crate::account::Token;
+use crate::ids::ContentHash;
+use crate::project::ProjectRef;
+use serde::{Deserialize, Serialize};
+
+/// A participant's permissions in a cooperative editing room (1.7).
+/// Distinct from moderation [`crate::account::Role`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollabRole {
+    /// Read-only participant: receives ops and presence, cannot edit or upload assets.
+    #[default]
+    Viewer,
+    /// May edit the project, lease IDs, and upload CAS assets.
+    Editor,
+    /// Project owner with full room control.
+    Owner,
+}
+
+impl CollabRole {
+    /// Whether this role may submit editing operations and upload assets.
+    pub fn can_edit(self) -> bool {
+        matches!(self, Self::Owner | Self::Editor)
+    }
+}
+
+/// A disjoint half-open range `[start, end)` of local numeric IDs leased to
+/// one editor so concurrent creations never collide (1.7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdLease {
+    pub start: u64,
+    pub end: u64,
+}
+
+impl IdLease {
+    pub fn is_empty(self) -> bool {
+        self.start >= self.end
+    }
+
+    pub fn len(self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// `POST /v1/projects/{publisher}/{project}/collab`: request to open or join a
+/// cooperative editing room (1.7).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabJoinRequest {
+    /// The project revision SHA-256 the client holds, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_revision: Option<ContentHash>,
+    /// Optional guest or collaborator invite token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_token: Option<Token>,
+    /// Human-readable client label (for example the machine name).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub client_name: String,
+}
+
+/// `POST /v1/projects/{publisher}/{project}/collab` reply (1.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabJoinReply {
+    /// Opaque room identifier assigned by the server.
+    pub room_id: String,
+    pub project: ProjectRef,
+    pub role: CollabRole,
+    /// Base project revision SHA-256 the room is anchored on.
+    pub base_revision: ContentHash,
+    /// Latest committed operation sequence number in this room.
+    #[serde(default)]
+    pub seq: u64,
+    /// Disjoint local ID lease for editors and owners; `None` for viewers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_lease: Option<IdLease>,
+    /// Unique identifier for this participant's session in the room.
+    pub session_id: String,
+    /// Optional short-lived WebSocket session token (redacted in `Debug`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_token: Option<Token>,
+    /// Currently connected participants.
+    #[serde(default)]
+    pub participants: Vec<CollabPresence>,
+    /// Maximum concurrent editors allowed in this room by the owner's plan.
+    #[serde(default)]
+    pub max_editors: u32,
+}
+
+/// One cooperative editing operation envelope exchanged over
+/// `GET /v1/projects/{publisher}/{project}/collab/ws` (1.7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabOpEnvelope<P = serde_json::Value> {
+    pub room_id: String,
+    /// Server-assigned monotonic sequence number (`0` when submitted by a client).
+    #[serde(default)]
+    pub seq: u64,
+    /// Client-generated idempotency identifier for deduplicating echoed ops.
+    pub client_op_id: String,
+    /// Session identifier of the participant who authored the operation.
+    pub actor: String,
+    /// Base revision SHA-256 the operation targets.
+    pub base_revision: ContentHash,
+    /// Timestamp in seconds since the Unix epoch.
+    #[serde(default)]
+    pub sent_at: u64,
+    /// Encoded operation payload.
+    pub payload: P,
+}
+
+/// Live presence state of one participant in a cooperative editing room (1.7).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabPresence {
+    pub session_id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub role: CollabRole,
+    /// Active workspace name (e.g. `"schematic"`, `"layout"`, `"3d"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+    /// Cursor position in integer nanometres `[x_nm, y_nm]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_nm: Option<[i64; 2]>,
+    /// Selected item identifiers, if shared.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<String>,
+    /// Seconds since the Unix epoch when this presence was updated.
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+/// Receipt returned when storing a content-addressed binary asset via
+/// `PUT /v1/projects/{publisher}/{project}/collab/assets/{sha256}` (1.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollabAssetReceipt {
+    pub sha256: ContentHash,
+    pub bytes: u64,
+}

@@ -52,6 +52,12 @@ pub struct ShardEntry {
     /// not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glb: Option<String>,
+    /// Optional catalog category for browsing and filtering (1.7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// Optional human-written search aliases (1.7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
 }
 
 /// What a review word says.

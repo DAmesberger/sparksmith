@@ -85,6 +85,8 @@ impl Registry {
                 id: row.id.to_string(),
                 review: "unreviewed".into(),
                 glb: None,
+                category: None,
+                aliases: Vec::new(),
             })
             .collect();
         match source_catalog(first.library, "Fixture registry (private)", &records) {

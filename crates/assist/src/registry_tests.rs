@@ -70,6 +70,8 @@ fn fixture() -> std::result::Result<(Bundle, Shard), Box<dyn std::error::Error>>
             id: format!("fixture/{lineage}"),
             review: "unreviewed".into(),
             glb: None,
+            category: None,
+            aliases: Vec::new(),
         })
         .collect();
     Ok((
@@ -252,7 +254,12 @@ fn account_ai() -> sparksmith_parts_contract::ai::AccountAi {
             price("zai-org/GLM-5.3", "0.882", "0.2212", "3.528"),
             price("zai-org/GLM-5.3-Flash", "0.14", "0.035", "0.56"),
         ],
-        search: Some(AiSearchInfo { few_results: 1 }),
+        search: Some(AiSearchInfo {
+            few_results: 1,
+            semantic: true,
+            included_per_month: Some(100),
+            included_remaining: Some(98),
+        }),
     }
 }
 
@@ -274,6 +281,10 @@ fn account_reply() -> Account {
                     storage_bytes: 1 << 30,
                     revision_bytes: 64 << 20,
                     gate_per_day: 20,
+                    collab_rooms: 0,
+                    collab_editors: 0,
+                    collab_guest_links: 0,
+                    nl_search_per_month: 0,
                 },
             })
         });
@@ -364,6 +375,84 @@ impl Registry {
         match route {
             Route::AccountShard => return (200, vec![], self.account_shard()),
             Route::PublisherKeys => return (200, vec![], json(&publisher_keys(&self.account()))),
+            Route::PublicProjects(_) => {
+                let publisher = PublisherSlug::parse("maker");
+                let name = sparksmith_parts_contract::publish::EntryName::parse("blinky");
+                let title = sparksmith_parts_contract::publish::Text::new("Blinky");
+                let rows = match (publisher, name, title) {
+                    (Some(publisher), Some(project), Some(title)) => {
+                        vec![sparksmith_parts_contract::project::PublicProjectRow {
+                            project: sparksmith_parts_contract::project::ProjectRef {
+                                publisher,
+                                project,
+                            },
+                            title,
+                            revision: sparksmith_parts_contract::project::RevisionInfo {
+                                sha256: bytes_hash(b"fixture-project"),
+                                parent: None,
+                                bytes: 15,
+                                uploaded_at: 1_765_200_000,
+                            },
+                            licence: sparksmith_parts_contract::publish::Spdx::parse("CC0-1.0"),
+                            download: true,
+                            remix_count: 2,
+                            updated_at: 1_765_200_000,
+                            remix_of: None,
+                        }]
+                    }
+                    _ => Vec::new(),
+                };
+                let reply = sparksmith_parts_contract::project::PublicProjectsReply {
+                    total: rows.len(),
+                    rows,
+                };
+                return (200, vec![], json(&reply));
+            }
+            Route::SearchNl => {
+                let Ok(req) =
+                    serde_json::from_slice::<sparksmith_parts_contract::ai::SearchNlRequest>(body)
+                else {
+                    return (
+                        400,
+                        vec![],
+                        error_body(codes::REQUEST_INVALID, "invalid search/nl body"),
+                    );
+                };
+                let limit = req
+                    .limit
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(10)
+                    .min(MAX_SEARCH_ROWS);
+                let shards = std::slice::from_ref(&self.shard);
+                let report = search_shards(shards, "EX-R0603", limit, 0).unwrap_or_default();
+                let reply = sparksmith_parts_contract::ai::SearchNlReply {
+                    format: FORMAT,
+                    snapshot: "fixture-1".into(),
+                    query: "EX-R0603".into(),
+                    chips: report.chips,
+                    intent: format!("Find parts matching {}", req.text),
+                    total: report.total,
+                    results: report
+                        .results
+                        .into_iter()
+                        .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
+                            hit: r.hit,
+                            id: r.id,
+                            review: r.review,
+                            reasons: vec!["0603 package".into()],
+                            snippet: req
+                                .include_snippets
+                                .then(|| "10 kΩ thick-film chip resistor".into()),
+                        })
+                        .collect(),
+                    fell_back: false,
+                    cached: false,
+                    cost_neur: 0,
+                    balance_neur: Some(1_991_700_800),
+                    took_us: 12,
+                };
+                return (200, vec![], json(&reply));
+            }
             Route::MyProjects(_) => {
                 let list = sparksmith_parts_contract::project::ProjectList {
                     total: 0,
@@ -781,10 +870,10 @@ fn publishing_vectors(
                 project: project.clone(),
                 title: text("Blinky")?,
                 revision: latest.clone(),
-                licence,
+                licence: licence.clone(),
                 download: true,
                 bom,
-                remix_of: Some(remix_of),
+                remix_of: Some(remix_of.clone()),
                 remixes: Remixes {
                     total: 2,
                     public: vec![ProjectRef {
@@ -867,6 +956,120 @@ fn publishing_vectors(
             }),
         ),
         ("no-credit.json", no_credit.bytes()),
+        (
+            "public-projects.json",
+            json(&sparksmith_parts_contract::project::PublicProjectsReply {
+                total: 1,
+                rows: vec![sparksmith_parts_contract::project::PublicProjectRow {
+                    project: project.clone(),
+                    title: text("Blinky")?,
+                    revision: latest.clone(),
+                    licence,
+                    download: true,
+                    remix_count: 2,
+                    updated_at: latest.uploaded_at,
+                    remix_of: Some(remix_of),
+                }],
+            }),
+        ),
+        (
+            "search-nl-request.json",
+            json(&sparksmith_parts_contract::ai::SearchNlRequest {
+                text: "a 10k 0603 resistor".into(),
+                limit: Some(10),
+                category: Some("resistors".into()),
+                include_snippets: true,
+            }),
+        ),
+        (
+            "search-nl.json",
+            {
+                let shards = std::slice::from_ref(&registry.shard);
+                let report = search_shards(shards, "EX-R0603", 2, 0).unwrap_or_default();
+                json(&sparksmith_parts_contract::ai::SearchNlReply {
+                    format: FORMAT,
+                    snapshot: "fixture-1".into(),
+                    query: "resistor pkg:0603 res:10k".into(),
+                    chips: vec!["“resistor”".into(), "package 0603".into()],
+                    intent: "10 kΩ 0603 surface-mount resistor".into(),
+                    total: report.total,
+                    results: report
+                        .results
+                        .into_iter()
+                        .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
+                            hit: r.hit,
+                            id: r.id,
+                            review: r.review,
+                            reasons: vec!["0603 package".into()],
+                            snippet: Some("10 kΩ thick-film chip resistor".into()),
+                        })
+                        .collect(),
+                    fell_back: false,
+                    cached: false,
+                    cost_neur: 0,
+                    balance_neur: Some(1_991_700_800),
+                    took_us: 42,
+                })
+            },
+        ),
+        (
+            "collab-join-request.json",
+            json(&sparksmith_parts_contract::collab::CollabJoinRequest {
+                base_revision: Some(latest.sha256),
+                invite_token: None,
+                client_name: "Sparksmith on bench".into(),
+            }),
+        ),
+        (
+            "collab-join.json",
+            json(&sparksmith_parts_contract::collab::CollabJoinReply {
+                room_id: "room-blinky-1".into(),
+                project: project.clone(),
+                role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                base_revision: latest.sha256,
+                seq: 4,
+                id_lease: Some(sparksmith_parts_contract::collab::IdLease {
+                    start: 1000,
+                    end: 2000,
+                }),
+                session_id: "sess-1".into(),
+                ws_token: Some(Token("ws-secret-token".into())),
+                participants: vec![sparksmith_parts_contract::collab::CollabPresence {
+                    session_id: "sess-1".into(),
+                    display_name: "Maker".into(),
+                    role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                    workspace: Some("layout".into()),
+                    cursor_nm: Some([12_500_000, -4_000_000]),
+                    selection: vec!["R1".into()],
+                    updated_at: 1_765_200_100,
+                }],
+                max_editors: 4,
+            }),
+        ),
+        (
+            "collab-op.json",
+            json(&sparksmith_parts_contract::collab::CollabOpEnvelope {
+                room_id: "room-blinky-1".into(),
+                seq: 5,
+                client_op_id: "op-1".into(),
+                actor: "sess-1".into(),
+                base_revision: latest.sha256,
+                sent_at: 1_765_200_105,
+                payload: serde_json::json!({"kind": "move", "id": "R1", "dx_nm": 1_000_000}),
+            }),
+        ),
+        (
+            "collab-presence.json",
+            json(&sparksmith_parts_contract::collab::CollabPresence {
+                session_id: "sess-1".into(),
+                display_name: "Maker".into(),
+                role: sparksmith_parts_contract::collab::CollabRole::Owner,
+                workspace: Some("layout".into()),
+                cursor_nm: Some([12_500_000, -4_000_000]),
+                selection: vec!["R1".into()],
+                updated_at: 1_765_200_100,
+            }),
+        ),
     ];
     let entry = EntryRef {
         id: id.clone(),
@@ -875,6 +1078,7 @@ fn publishing_vectors(
     let routes = vec![
         Route::AccountAi,
         Route::SearchAi,
+        Route::SearchNl,
         Route::Publisher,
         Route::PublisherKeys,
         Route::RevokeKey(publisher_key),
@@ -888,7 +1092,15 @@ fn publishing_vectors(
         Route::Review(entry.clone()),
         Route::ModeratePart(id),
         Route::ModerateProject(project.clone()),
+        Route::PublicProjects(sparksmith_parts_contract::project::PublicProjectsQuery {
+            page,
+            sort: sparksmith_parts_contract::project::ProjectSort::Updated,
+        }),
         Route::MyProjects(page),
+        Route::CollabJoin(project.clone()),
+        Route::CollabWs(project.clone()),
+        Route::CollabAssetPut(project.clone(), latest.sha256),
+        Route::CollabAssetGet(project.clone(), latest.sha256),
         Route::Revisions(project.clone(), page),
         Route::UploadRevision(project.clone()),
         Route::ProjectVisibility(project.clone()),
@@ -905,7 +1117,17 @@ fn publishing_vectors(
     let line = |method: &str, target: &str| (method.to_owned(), target.to_owned());
     let refused = vec![
         line("GET", "/v1/search/ai"),
+        line("GET", "/v1/search/nl"),
         line("POST", "/v1/account/ai"),
+        line("POST", "/v1/projects"),
+        line("GET", "/v1/projects?sort=popular"),
+        line("GET", "/v1/projects/maker/blinky/collab"),
+        line("POST", "/v1/projects/maker/blinky/collab/ws"),
+        line(
+            "DELETE",
+            &format!("/v1/projects/maker/blinky/collab/assets/{}", latest.sha256),
+        ),
+        line("PUT", "/v1/projects/maker/blinky/collab/assets/ABC"),
         line("GET", "/v1/publisher"),
         line("GET", &format!("/v1/publisher/keys/{publisher_key}/revoke")),
         line(
@@ -1078,6 +1300,10 @@ fn the_fixture_registry_passes_the_contracts_conformance_test() -> TestResult {
                     .post(&url)
                     .header("authorization", &auth)
                     .header("content-type", MEDIA_TYPE)
+                    .send(request.body.clone().unwrap_or_default()),
+                Method::Put => agent
+                    .put(&url)
+                    .header("authorization", &auth)
                     .send(request.body.clone().unwrap_or_default()),
             };
             let mut reply = sent.map_err(|e| e.to_string())?;
@@ -2011,6 +2237,58 @@ fn registry_diagnostics_redact_device_codes_and_bearers_in_memory() -> TestResul
             "the registry refused: could not use [redacted]"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn client_lists_public_projects_and_runs_nl_search() -> TestResult {
+    use sparksmith_parts_contract::ai::SearchNlRequest;
+    use sparksmith_parts_contract::project::{ProjectSort, PublicProjectsQuery, ShareFile};
+    use sparksmith_parts_contract::publish::Page;
+
+    let registry = self::registry()?;
+    let base = serve(registry)?;
+    let store = Arc::new(Memory::default());
+    let client = client_with(&base, None, &store)?;
+
+    // Public projects work without a sign-in and derive top.png from ShareFile::Top.
+    let public = client.list_public_projects(PublicProjectsQuery {
+        page: Page {
+            limit: 10,
+            offset: 0,
+        },
+        sort: ProjectSort::Remixes,
+    })?;
+    assert_eq!(public.total, 1);
+    assert_eq!(public.rows[0].title.as_str(), "Blinky");
+    assert_eq!(public.rows[0].remix_count, 2);
+    assert_eq!(
+        public.rows[0].top_preview_route(),
+        Route::ShareFile(public.rows[0].project.clone(), ShareFile::Top)
+    );
+
+    // NL search requires a sign-in.
+    let request = SearchNlRequest {
+        text: "10k 0603 resistor".into(),
+        limit: Some(5),
+        category: Some("resistors".into()),
+        include_snippets: true,
+    };
+    let signed_out = client.search_nl(&request).err().unwrap_or_default();
+    assert_eq!(signed_out, account::SIGN_IN_NEEDED);
+
+    // Signed in, NL search returns online hits with reasons and snippets.
+    store.set(account::SERVICE, &base, TOKEN)?;
+    let signed_in_client = client_with(&base, None, &store)?;
+    let reply = signed_in_client.search_nl(&request)?;
+    assert_eq!(reply.format, FORMAT);
+    assert!(!reply.results.is_empty());
+    assert!(matches!(
+        reply.results[0].hit.entry.source,
+        Source::Online(_)
+    ));
+    assert_eq!(reply.results[0].reasons, vec!["0603 package"]);
+    assert!(reply.results[0].snippet.is_some());
     Ok(())
 }
 

@@ -57,6 +57,10 @@
     ],
     [
       "POST",
+      "/v1/search/nl"
+    ],
+    [
+      "POST",
       "/v1/publisher"
     ],
     [
@@ -109,7 +113,27 @@
     ],
     [
       "GET",
+      "/v1/projects?limit=50&offset=0&sort=updated"
+    ],
+    [
+      "GET",
       "/v1/account/projects?limit=50&offset=0"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/collab"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/collab/ws"
+    ],
+    [
+      "PUT",
+      "/v1/projects/maker/blinky/collab/assets/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/collab/assets/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
     ],
     [
       "GET",
@@ -214,8 +238,36 @@
       "/v1/search/ai"
     ],
     [
+      "GET",
+      "/v1/search/nl"
+    ],
+    [
       "POST",
       "/v1/account/ai"
+    ],
+    [
+      "POST",
+      "/v1/projects"
+    ],
+    [
+      "GET",
+      "/v1/projects?sort=popular"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/collab"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/collab/ws"
+    ],
+    [
+      "DELETE",
+      "/v1/projects/maker/blinky/collab/assets/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93"
+    ],
+    [
+      "PUT",
+      "/v1/projects/maker/blinky/collab/assets/ABC"
     ],
     [
       "GET",
