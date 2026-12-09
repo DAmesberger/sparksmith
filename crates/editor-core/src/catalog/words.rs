@@ -1,9 +1,10 @@
 //! How a word of a search names text, the one rule every part search
-//! follows (the catalog's index, the generators' presets): a word matches
-//! where a word of the text starts, never inside one ("fuse" does not find
-//! "Littelfuse"), and a word also means the words the search vocabulary
-//! gives it (`generic-families.json`'s `synonyms`: "button" also asks for
-//! "tactile"). The vocabulary is library data; nothing here names a word.
+//! follows (the catalog's index, the generators' presets, shipped parts):
+//! a word matches where a word of the text starts, never inside one
+//! ("fuse" does not find "Littelfuse"), and a word also means the words the
+//! search vocabulary and ontology give it (`catalog/search-ontology.json`
+//! and `generic-families.json`'s `synonyms`). The vocabulary is library data;
+//! nothing here names a domain word.
 use crate::library::standards;
 
 /// Whether `needle` (lower case) starts at a word boundary of `hay`
@@ -30,6 +31,43 @@ pub fn starts_word(hay: &str, needle: &str) -> bool {
         previous = Some(c);
     }
     false
+}
+
+/// Light English plural folding for search tokens: `"resistors"` -> `"resistor"`,
+/// `"switches"` -> `"switch"`, `"batteries"` -> `"battery"`, while preserving
+/// short tokens, numeric tokens, and electronics acronyms ending in `s` (`tvs`,
+/// `nmos`, `pmos`, `cmos`, `smps`, `vds`, `vgs`, `rds`, `bus`, `plus`).
+pub fn singularize(word: &str) -> Option<String> {
+    if word.len() < 4 || !word.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+        return None;
+    }
+    if word.ends_with("ies") && word.len() >= 5 {
+        return Some(format!("{}y", &word[..word.len() - 3]));
+    }
+    if (word.ends_with("ches") || word.ends_with("shes") || word.ends_with("xes"))
+        && word.len() >= 6
+    {
+        return Some(word[..word.len() - 2].to_owned());
+    }
+    if let Some(stem) = word.strip_suffix('s') {
+        // Keep words ending in double-s, -us, -is, -os (nmos/pmos/cmos), -ps (smps),
+        // -ds (vds/rds), -gs (vgs), -vs (tvs).
+        if stem.ends_with('s')
+            || stem.ends_with('u')
+            || stem.ends_with('i')
+            || stem.ends_with('o')
+            || stem.ends_with("mp")
+            || stem.ends_with("vd")
+            || stem.ends_with("vg")
+            || stem.ends_with("rd")
+        {
+            return None;
+        }
+        if stem.len() >= 3 {
+            return Some(stem.to_owned());
+        }
+    }
+    None
 }
 
 /// Split a trailing unit suffix off a leading numeric token (`"3.3v"` →
@@ -66,21 +104,85 @@ fn attached_unit_spaced(word: &str) -> Option<String> {
     valid_unit.then(|| format!("{} {unit}", &word[..split]))
 }
 
-/// `word` (lower case) and every word the search vocabulary says it also
-/// means, `word` first; just `word` without the shipped standards.
-pub fn meanings(word: &str) -> Vec<String> {
-    let mut out = vec![word.to_owned()];
+/// One expanded meaning of a search word, recording whether it came from a
+/// synonym expansion (which receives a `0.85x` BM25F discount) vs direct/folded form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Meaning {
+    pub text: String,
+    pub is_synonym: bool,
+}
+
+/// `word` (lower case) and every expanded meaning from plural folding,
+/// attached-unit spacing, `generic-families.json` synonyms, and
+/// `search-ontology.json` equivalents/expansions. Direct forms come first
+/// (`is_synonym: false`), followed by ontology synonyms (`is_synonym: true`).
+pub fn expanded_meanings(word: &str) -> Vec<Meaning> {
+    let mut out: Vec<Meaning> = Vec::new();
+    let mut push = |text: String, is_synonym: bool| {
+        if text.is_empty() {
+            return;
+        }
+        if let Some(existing) = out.iter_mut().find(|m| m.text == text) {
+            if !is_synonym {
+                existing.is_synonym = false;
+            }
+        } else {
+            out.push(Meaning { text, is_synonym });
+        }
+    };
+
+    push(word.to_owned(), false);
     if let Some(spaced) = attached_unit_spaced(word) {
-        out.push(spaced);
+        push(spaced, false);
     }
+    let singular = singularize(word);
+    if let Some(ref s) = singular {
+        push(s.clone(), false);
+    }
+
+    let lookup_forms: Vec<&str> = std::iter::once(word)
+        .chain(singular.as_deref())
+        .collect();
+
     if let Ok(standards) = standards::get() {
-        for synonym in &standards.generic.synonyms {
-            if synonym.word.eq_ignore_ascii_case(word) {
-                out.extend(synonym.means.iter().map(|m| m.to_lowercase()));
+        for form in &lookup_forms {
+            for synonym in &standards.generic.synonyms {
+                if synonym.word.eq_ignore_ascii_case(form) {
+                    for m in &synonym.means {
+                        push(m.to_lowercase(), true);
+                    }
+                }
+            }
+            for group in &standards.search_ontology.equivalents {
+                if group.iter().any(|g| g.eq_ignore_ascii_case(form)) {
+                    for g in group {
+                        let lower = g.to_lowercase();
+                        if !lower.eq_ignore_ascii_case(word) {
+                            push(lower, true);
+                        }
+                    }
+                }
+            }
+            for exp in &standards.search_ontology.expansions {
+                if exp.word.eq_ignore_ascii_case(form) {
+                    for m in &exp.means {
+                        push(m.to_lowercase(), true);
+                    }
+                }
             }
         }
     }
     out
+}
+
+/// `word` (lower case) and every word the search vocabulary says it also
+/// means, `word` first; just `word` (plus light plural/unit spacing) without
+/// the shipped standards.
+pub fn meanings(word: &str) -> Vec<String> {
+    expanded_meanings(word)
+        .into_iter()
+        .map(|m| m.text)
+        .collect()
 }
 
 #[cfg(test)]
@@ -110,5 +212,23 @@ mod tests {
         let hay = "3.3 v 600 ma ldo regulator, sot25 (diodes ap2112k-3.3)";
         assert!(meanings("3.3v").iter().any(|m| starts_word(hay, m)));
         assert!(meanings("600ma").iter().any(|m| starts_word(hay, m)));
+    }
+
+    #[test]
+    fn plural_folding_and_ontology_synonyms() {
+        let _ctx = crate::library::standards::Context::fixture().map(|c| c.enter());
+        assert_eq!(singularize("resistors").as_deref(), Some("resistor"));
+        assert_eq!(singularize("capacitors").as_deref(), Some("capacitor"));
+        assert_eq!(singularize("switches").as_deref(), Some("switch"));
+        assert_eq!(singularize("batteries").as_deref(), Some("battery"));
+        assert_eq!(singularize("nmos"), None);
+        assert_eq!(singularize("tvs"), None);
+        assert_eq!(singularize("smps"), None);
+
+        assert!(meanings("buck").iter().any(|m| m == "step-down"));
+        assert!(meanings("op-amp").iter().any(|m| m == "operational amplifier"));
+        assert!(meanings("tvs").iter().any(|m| m == "esd"));
+        assert!(meanings("decoupling").iter().any(|m| m == "capacitor"));
+        assert!(meanings("nfet").iter().any(|m| m == "n-channel mosfet"));
     }
 }

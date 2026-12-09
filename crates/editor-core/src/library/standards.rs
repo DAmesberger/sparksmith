@@ -50,6 +50,10 @@ pub struct Standards {
     /// The part categories (`catalog/categories.json`).
     pub categories: Categories,
     pub pairs: crate::rules::signal::PairCatalog,
+    /// The curated search ontology (`catalog/search-ontology.json`):
+    /// electronics synonym groups, package aliases and families, and
+    /// search-mode unit aliases.
+    pub search_ontology: SearchOntology,
 }
 
 impl Standards {
@@ -63,9 +67,11 @@ impl Standards {
         symbols: SymbolDrawings,
         categories: Categories,
         pairs: crate::rules::signal::PairCatalog,
+        search_ontology: SearchOntology,
     ) -> Result<Self> {
         pairs.check()?;
         categories.check()?;
+        search_ontology.check()?;
         for family in &generic.families {
             if let Some(path) = &family.category
                 && categories.find(path).is_none()
@@ -125,6 +131,7 @@ impl Standards {
             symbols,
             categories,
             pairs,
+            search_ontology,
         })
     }
 }
@@ -537,6 +544,146 @@ pub struct ValueSlot {
 pub struct Synonym {
     pub word: String,
     pub means: Vec<String>,
+}
+
+/// One package alias group: a canonical package name, its equivalent JEDEC,
+/// imperial/metric or vendor aliases, and optional nominal body size in mm.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PackageAliasGroup {
+    pub canonical: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_mm: Option<[f64; 2]>,
+}
+
+/// Curated electronics search ontology (`catalog/search-ontology.json`).
+/// Uses its own generous bounds ([`MAX_ONTOLOGY_ITEMS`]) independent of the
+/// generic-part grammar's 32-item cap.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SearchOntology {
+    pub format: u32,
+    #[serde(default)]
+    pub about: String,
+    /// Bidirectional synonym/acronym groups: every term in a group expands to
+    /// the other terms in the group.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub equivalents: Vec<Vec<String>>,
+    /// Directional query expansions (`"decoupling"` -> `["capacitor", "mlcc"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expansions: Vec<Synonym>,
+    /// Package equivalence classes (imperial<->metric chip codes, JEDEC/vendor aliases).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_aliases: Vec<PackageAliasGroup>,
+    /// Package family prefixes treated as related (e.g. `qfn`/`vqfn`/`wqfn`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_families: Vec<Vec<String>>,
+    /// Case-insensitive search-mode base unit aliases (e.g. `"v"` -> `"V"`, `"ohm"` -> `"Ω"`).
+    /// Prefix case (`m` vs `M`) is preserved separately during search unit parsing.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unit_aliases: std::collections::BTreeMap<String, String>,
+}
+
+impl Default for SearchOntology {
+    fn default() -> Self {
+        Self {
+            format: FORMAT,
+            about: String::new(),
+            equivalents: Vec::new(),
+            expansions: Vec::new(),
+            package_aliases: Vec::new(),
+            package_families: Vec::new(),
+            unit_aliases: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+/// Bound on search ontology tables (lifted above the 32-item grammar cap).
+const MAX_ONTOLOGY_ITEMS: usize = 512;
+
+impl SearchOntology {
+    pub fn check(&self) -> Result<()> {
+        check_format(self.format, "the search ontology")?;
+        let too_many = |what: &str| {
+            Error::Limit(format!(
+                "the search ontology lists more than {MAX_ONTOLOGY_ITEMS} {what}"
+            ))
+        };
+        if self.equivalents.len() > MAX_ONTOLOGY_ITEMS {
+            return Err(too_many("synonym groups"));
+        }
+        for group in &self.equivalents {
+            if group.len() < 2
+                || group.len() > MAX_ONTOLOGY_ITEMS
+                || group.iter().any(|w| w.trim().is_empty())
+            {
+                return Err(Error::Invalid(
+                    "each search ontology synonym group needs at least two non-empty terms".into(),
+                ));
+            }
+        }
+        if self.expansions.len() > MAX_ONTOLOGY_ITEMS {
+            return Err(too_many("directional expansions"));
+        }
+        for exp in &self.expansions {
+            if exp.word.trim().is_empty()
+                || exp.means.is_empty()
+                || exp.means.len() > MAX_ONTOLOGY_ITEMS
+                || exp.means.iter().any(|m| m.trim().is_empty())
+            {
+                return Err(Error::Invalid(
+                    "each search ontology expansion needs a word and non-empty target words".into(),
+                ));
+            }
+        }
+        if self.package_aliases.len() > MAX_ONTOLOGY_ITEMS {
+            return Err(too_many("package alias groups"));
+        }
+        for pkg in &self.package_aliases {
+            if pkg.canonical.trim().is_empty()
+                || pkg.aliases.len() > MAX_ONTOLOGY_ITEMS
+                || pkg.aliases.iter().any(|a| a.trim().is_empty())
+            {
+                return Err(Error::Invalid(
+                    "each package alias group needs a canonical name and non-empty aliases".into(),
+                ));
+            }
+            if let Some([l, w]) = pkg.body_mm
+                && (!l.is_finite() || !w.is_finite() || l <= 0.0 || w <= 0.0)
+            {
+                return Err(Error::Invalid(
+                    "a package alias group's body_mm dimensions must be positive finite numbers"
+                        .into(),
+                ));
+            }
+        }
+        if self.package_families.len() > MAX_ONTOLOGY_ITEMS {
+            return Err(too_many("package families"));
+        }
+        for fam in &self.package_families {
+            if fam.is_empty()
+                || fam.len() > MAX_ONTOLOGY_ITEMS
+                || fam.iter().any(|f| f.trim().is_empty())
+            {
+                return Err(Error::Invalid(
+                    "each package family needs non-empty family names".into(),
+                ));
+            }
+        }
+        if self.unit_aliases.len() > MAX_ONTOLOGY_ITEMS {
+            return Err(too_many("unit aliases"));
+        }
+        for (alias, canonical) in &self.unit_aliases {
+            if alias.trim().is_empty() || canonical.trim().is_empty() {
+                return Err(Error::Invalid(
+                    "each unit alias needs a non-empty alias and canonical symbol".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A unit a length slot reads, with its scale to metres.
@@ -1077,7 +1224,20 @@ pub mod fixture {
             "standards/differential-pairs.json",
             shipped!("standards/differential-pairs.json"),
         )?;
-        Standards::new(fields, marking, generic, symbols, categories, pairs)
+        let search_ontology: SearchOntology = parse(
+            "catalog/search-ontology.json",
+            shipped!("catalog/search-ontology.json"),
+        )?;
+        search_ontology.check()?;
+        Standards::new(
+            fields,
+            marking,
+            generic,
+            symbols,
+            categories,
+            pairs,
+            search_ontology,
+        )
     }
 }
 

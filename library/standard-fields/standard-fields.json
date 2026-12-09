@@ -688,6 +688,303 @@
         }
       },
       "links": []
+    },
+    {
+      "lineage": "1f4a82c9e6d347b1a50c8e2d749f6b31",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Output voltage",
+        "description": "Built-in field: a regulator's or converter's regulated output voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "2a7c5e14d8b943f09c6e1b4a805d2f79",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Input voltage",
+        "description": "Built-in field: a regulator's or converter's input supply voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "3b9e6d20f1a44c858e7f2c5b916a3e48",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Dropout voltage",
+        "description": "Built-in field: a linear regulator's minimum input-to-output voltage drop.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "4c1f7e38a2b54d969f8a3d6c027b4f57",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Quiescent current",
+        "description": "Built-in field: a regulator's or IC's no-load ground supply current.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "4c7ea92816d34fb09a65d8c3f1072eb6"
+        }
+      ]
+    },
+    {
+      "lineage": "5d208f49b3c64ea7a09b4e7d138c5066",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "On-resistance (RDS(on))",
+        "description": "Built-in field: a MOSFET's drain-source on-state resistance.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "a1c37e5490d24b6f8e12c9037bd6f418"
+        }
+      ]
+    },
+    {
+      "lineage": "6e31905ac4d74fb8b1ac5f8e249d6175",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Gate threshold voltage (VGS(th))",
+        "description": "Built-in field: a MOSFET's gate-source threshold voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "7f42a16bd5e840c9c2bd609f35ae7284",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Drain-source voltage (VDS)",
+        "description": "Built-in field: a MOSFET's maximum drain-source breakdown voltage.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "92d5c04e7ab1486d8f39e6b10c47da23"
+        }
+      ]
+    },
+    {
+      "lineage": "8053b27ce6f941dad3ce71a046bf8393",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "ESR",
+        "description": "Built-in field: a capacitor's equivalent series resistance.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "a1c37e5490d24b6f8e12c9037bd6f418"
+        }
+      ]
+    },
+    {
+      "lineage": "9164c38df70a42ebe4df82b157c094a2",
+      "revision": 1,
+      "kind": "field",
+      "meta": {
+        "name": "Saturation current",
+        "description": "Built-in field: an inductor's DC saturation current rating.",
+        "provenance": "Built into Sparksmith."
+      },
+      "definition": {
+        "kind": "field",
+        "body": {
+          "next_local": 1,
+          "value_type": {
+            "type": "quantity",
+            "kind": {
+              "id": 1,
+              "revision": 1
+            },
+            "min": 0.0,
+            "max": null
+          },
+          "default": null,
+          "required_at": null
+        }
+      },
+      "links": [
+        {
+          "local": 1,
+          "lineage": "4c7ea92816d34fb09a65d8c3f1072eb6"
+        }
+      ]
     }
   ],
   "assets": []

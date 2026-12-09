@@ -30,6 +30,7 @@ impl Session {
         let Ok(parts) = super::shipped_parts::builtin_parts() else {
             return;
         };
+        let _context = self.engine.enter_context();
         let found = parts.find(text);
         if found.is_empty() {
             return;

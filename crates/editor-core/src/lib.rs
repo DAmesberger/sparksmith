@@ -309,6 +309,14 @@ pub enum Query {
         /// as hidden.
         #[serde(default)]
         include_drafts: bool,
+        /// Optional structured filter clauses (e.g. `["pkg:SOT-23-5", "has:footprint"]`)
+        /// appended to `query`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        filters: Vec<String>,
+        /// When true, request Tier-2 natural-language search on a connected
+        /// online registry that supports it; degrades gracefully offline.
+        #[serde(default)]
+        natural_language: bool,
     },
     /// The fields, package labels and completeness badges that the entries
     /// matching a query carry, with value counts.
@@ -997,6 +1005,9 @@ pub struct Engine {
     /// the next state's is made. Shared with this engine's forks, so a
     /// report a worker makes on a fork serves the engine it forked.
     checked: Arc<std::sync::Mutex<Option<Arc<issues::incremental::Checked>>>>,
+    /// Cached catalog index for `(opening, revision, sources)` so keystrokes
+    /// reuse the built BM25F/trigram index instead of rebuilding every time.
+    catalog_cache: Arc<std::sync::Mutex<Option<CachedCatalogIndex>>>,
     /// What the last applied operation re-routed of the copper its moved
     /// parts dragged ([`Engine::rerouted`]).
     rerouted: layout::router::reroute::Rerouted,
@@ -1011,6 +1022,15 @@ pub struct Engine {
     /// (review finding 15): a commit that would not fit is refused.
     room: format::room::Room,
     sheet_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// Cached pre-built catalog index keyed by document `(opening, revision)` and
+/// the exact live `Arc<SourceCatalog>` identities.
+struct CachedCatalogIndex {
+    opening: u64,
+    revision: u64,
+    sources: Vec<std::sync::Weak<catalog::SourceCatalog>>,
+    index: Arc<catalog::Index>,
 }
 
 /// A validated sheet placement from a worker. Only the engine can construct
@@ -1158,6 +1178,7 @@ impl Engine {
             check_settings: layout::CheckSettings::default(),
             copper: std::sync::OnceLock::new(),
             checked: Arc::default(),
+            catalog_cache: Arc::default(),
             rerouted: layout::router::reroute::Rerouted::default(),
             generators: None,
             context: Self::fixture_context(),
@@ -1984,6 +2005,7 @@ impl Engine {
             check_settings: self.check_settings,
             copper: self.copper.clone(),
             checked: self.checked.clone(),
+            catalog_cache: self.catalog_cache.clone(),
             generators: self.generators.clone(),
             context: self.context.clone(),
             // Only the batch's end is committed here, and measured then.
@@ -2061,6 +2083,7 @@ impl Engine {
             check_settings: self.check_settings,
             copper: self.copper.clone(),
             checked: self.checked.clone(),
+            catalog_cache: self.catalog_cache.clone(),
             rerouted: self.rerouted.clone(),
             generators: self.generators.clone(),
             context: self.context.clone(),
@@ -2644,6 +2667,38 @@ impl Engine {
         self.query_using(query, context, None)
     }
 
+    /// Return the cached catalog index for this document revision and `sources`,
+    /// building and caching it on first use.
+    fn catalog_index(&self, sources: &[Arc<catalog::SourceCatalog>]) -> Result<Arc<catalog::Index>> {
+        if let Ok(guard) = self.catalog_cache.lock()
+            && let Some(cached) = guard.as_ref()
+            && cached.opening == self.opening
+            && cached.revision == self.revision
+            && cached.sources.len() == sources.len()
+            && cached
+                .sources
+                .iter()
+                .zip(sources)
+                .all(|(w, s)| w.strong_count() > 0 && std::ptr::eq(w.as_ptr(), Arc::as_ptr(s)))
+        {
+            return Ok(Arc::clone(&cached.index));
+        }
+        let built = Arc::new(catalog::Index::with_sources(
+            &self.document.project,
+            &self.document.drafts,
+            sources,
+        )?);
+        if let Ok(mut guard) = self.catalog_cache.lock() {
+            *guard = Some(CachedCatalogIndex {
+                opening: self.opening,
+                revision: self.revision,
+                sources: sources.iter().map(Arc::downgrade).collect(),
+                index: Arc::clone(&built),
+            });
+        }
+        Ok(built)
+    }
+
     /// [`query_with`](Self::query_with) with the host's footprint
     /// evaluator, which `library.footprint_preview` needs.
     pub fn query_using(
@@ -2653,21 +2708,26 @@ impl Engine {
         evaluator: Option<&dyn library::FootprintEvaluator>,
     ) -> Result<QueryResult> {
         let _context = self.enter_context();
-        let index = || {
-            catalog::Index::with_sources(
-                &self.document.project,
-                &self.document.drafts,
-                &context.sources,
-            )
-        };
         match query {
             Query::Search {
                 query,
                 limit,
                 include_drafts,
+                filters,
+                natural_language: _,
             } => {
-                let index = index()?;
-                let parsed = index.parse(&query)?;
+                let index = self.catalog_index(&context.sources)?;
+                let combined = if filters.is_empty() {
+                    query
+                } else {
+                    let mut parts = Vec::with_capacity(1 + filters.len());
+                    if !query.trim().is_empty() {
+                        parts.push(query);
+                    }
+                    parts.extend(filters.into_iter().filter(|f| !f.trim().is_empty()));
+                    parts.join(" ")
+                };
+                let parsed = index.parse(&combined)?;
                 Ok(QueryResult::Search(index.search(
                     &parsed,
                     context,
@@ -2682,7 +2742,7 @@ impl Engine {
                 query,
                 include_drafts,
             } => {
-                let index = index()?;
+                let index = self.catalog_index(&context.sources)?;
                 let parsed = index.parse(&query)?;
                 Ok(QueryResult::Facets(index.facets(&parsed, include_drafts)))
             }

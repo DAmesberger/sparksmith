@@ -2457,6 +2457,8 @@ mod tests {
             query: String::new(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());

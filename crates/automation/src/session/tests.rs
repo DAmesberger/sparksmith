@@ -550,6 +550,8 @@ fn library_search_through_json_matches_the_engine_and_places() -> TestResult {
         query: "res:4k7..22k pkg:0603".into(),
         limit: None,
         include_drafts: false,
+        filters: Vec::new(),
+        natural_language: false,
     })?;
     assert_eq!(reply["result"], serde_json::to_value(&direct)?);
     let results = reply["result"]["result"]["results"]

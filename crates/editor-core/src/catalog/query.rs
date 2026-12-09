@@ -330,6 +330,10 @@ pub enum Term {
     /// `pkg:i0402` or `pkg:m0402`: a chip size code in one system only.
     /// A bare `pkg:0402` matches both meanings (and package labels).
     SizeCode { system: SizeSystem, code: String },
+    /// Soft/preferred pin count hint from natural tokens like `16-pin` or `16 pin`.
+    /// Boosts entries matching `count` pins without hard-rejecting when other
+    /// terms match.
+    PinHint { count: u32, text: String },
 }
 
 /// Which size-code system a `pkg:i…` / `pkg:m…` filter names.
@@ -414,6 +418,7 @@ impl Term {
                     SizeSystem::Metric => "metric",
                 }
             ),
+            Self::PinHint { count, .. } => format!("{count}-pin"),
         }
     }
 }
@@ -493,7 +498,7 @@ pub fn parse_query(
             message: format!("a query is at most {MAX_QUERY} bytes"),
         });
     }
-    let tokens = tokens(text).map_err(|message| QueryError {
+    let tokens = reglued_tokens(text).map_err(|message| QueryError {
         term: text.trim().into(),
         message,
     })?;
@@ -513,6 +518,11 @@ pub fn parse_query(
             Term::Text { text: fold(&token) }
         } else if let Some((key, op, value)) = split_predicate(&token) {
             predicate(key, op, value, vocabulary).map_err(fail)?
+        } else if let Some(count) = parse_pin_hint(&token) {
+            Term::PinHint {
+                count,
+                text: fold(&token),
+            }
         } else {
             bare(&token, vocabulary)
         };
@@ -526,11 +536,190 @@ pub fn parse_query(
 /// filter bar removes one term (its chip) or sets aside a term it cannot
 /// read by these ranges, so the query keeps one tokenizer.
 pub fn term_spans(text: &str) -> std::result::Result<Vec<std::ops::Range<usize>>, String> {
-    Ok(tokens(text)?.into_iter().map(|token| token.2).collect())
+    Ok(reglued_tokens(text)?
+        .into_iter()
+        .map(|token| token.2)
+        .collect())
 }
 
 /// One token: its text, whether it was quoted, and its source range.
 type Token = (String, bool, std::ops::Range<usize>);
+
+/// Whether `token` is a standalone comparison operator (`<`, `<=`, `>`, `>=`, `≤`, `≥`).
+fn is_standalone_op(token: &str) -> bool {
+    matches!(token, "<" | "<=" | ">" | ">=" | "≤" | "≥")
+}
+
+/// Whether `token` is a plain positive/signed number that is NOT a leading-zero
+/// chip size code (like `0402` or `0603`), suitable for gluing with a following unit.
+fn is_glueable_number(token: &str) -> bool {
+    let trimmed = token.trim_start_matches(['+', '-', '−', '±']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Preserve leading-zero chip size codes (`0201`, `0402`, `0603`, `0805`).
+    if trimmed.starts_with('0') && trimmed.len() >= 3 && !trimmed.contains('.') {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut digits = 0usize;
+    for b in trimmed.bytes() {
+        if b.is_ascii_digit() {
+            digits += 1;
+        } else if b == b'.' && !seen_dot {
+            seen_dot = true;
+        } else {
+            return false;
+        }
+    }
+    digits > 0 && !trimmed.ends_with('.')
+}
+
+/// Whether `token` is a standalone unit token suitable for gluing to a preceding number
+/// (`uF`, `µF`, `V`, `mA`, `mOhm`, `kΩ`, `Hz`, `MHz`, `%`, etc.).
+fn is_standalone_unit(token: &str) -> bool {
+    if token == "%" {
+        return true;
+    }
+    if token.is_empty() || token.len() > 8 {
+        return false;
+    }
+    let lower = token.to_lowercase();
+    if matches!(
+        lower.as_str(),
+        "v" | "mv"
+            | "kv"
+            | "uv"
+            | "µv"
+            | "a"
+            | "ma"
+            | "ua"
+            | "µa"
+            | "na"
+            | "f"
+            | "pf"
+            | "nf"
+            | "uf"
+            | "µf"
+            | "mf"
+            | "h"
+            | "nh"
+            | "uh"
+            | "µh"
+            | "mh"
+            | "w"
+            | "mw"
+            | "kw"
+            | "uw"
+            | "µw"
+            | "hz"
+            | "khz"
+            | "mhz"
+            | "ghz"
+            | "ohm"
+            | "ohms"
+            | "mohm"
+            | "kohm"
+            | "gohm"
+            | "Ω"
+            | "mΩ"
+            | "kΩ"
+            | "gΩ"
+            | "ω"
+            | "mω"
+            | "kω"
+            | "gω"
+            | "ppm"
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Parse `"16-pin"`, `"16pin"`, `"16-pins"`, `"16pins"` as a soft pin count hint.
+fn parse_pin_hint(token: &str) -> Option<u32> {
+    let lower = token.to_ascii_lowercase();
+    let num = lower
+        .strip_suffix("-pins")
+        .or_else(|| lower.strip_suffix("-pin"))
+        .or_else(|| lower.strip_suffix("pins"))
+        .or_else(|| lower.strip_suffix("pin"))?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num.parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_PINS_TERM)
+}
+
+/// Tokenize and apply smart re-gluing:
+/// - `"<"` + `"20mOhm"` (or `"<"` + `"20"` + `"mOhm"`) -> `"<20mOhm"`
+/// - `"10"` + `"uF"` -> `"10uF"`, `"3.3"` + `"V"` -> `"3.3V"`
+/// - `"16"` + `"pin"` / `"pins"` -> `"16-pin"`
+fn reglued_tokens(text: &str) -> std::result::Result<Vec<Token>, String> {
+    let raw = tokens(text)?;
+    let mut out: Vec<Token> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let (tok, quoted, span) = &raw[i];
+        if *quoted {
+            out.push((tok.clone(), true, span.clone()));
+            i += 1;
+            continue;
+        }
+        // Glue `"16"` + `"pin"` / `"pins"` -> `"16-pin"`.
+        if !tok.is_empty()
+            && tok.bytes().all(|b| b.is_ascii_digit())
+            && !tok.starts_with('0')
+            && let Some((next_tok, false, next_span)) = raw.get(i + 1)
+            && (next_tok.eq_ignore_ascii_case("pin") || next_tok.eq_ignore_ascii_case("pins"))
+            && tok
+                .parse::<u32>()
+                .ok()
+                .is_some_and(|n| n > 0 && n <= MAX_PINS_TERM)
+        {
+            out.push((format!("{tok}-pin"), false, span.start..next_span.end));
+            i += 2;
+            continue;
+        }
+        // Glue standalone operator (`<`, `<=`, `>`, `>=`, `≤`, `≥`) + value (+ optional unit).
+        if is_standalone_op(tok)
+            && let Some((next_tok, false, next_span)) = raw.get(i + 1)
+            && next_tok
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '−' | '±'))
+        {
+            if is_glueable_number(next_tok)
+                && let Some((unit_tok, false, unit_span)) = raw.get(i + 2)
+                && is_standalone_unit(unit_tok)
+            {
+                out.push((
+                    format!("{tok}{next_tok}{unit_tok}"),
+                    false,
+                    span.start..unit_span.end,
+                ));
+                i += 3;
+                continue;
+            }
+            out.push((format!("{tok}{next_tok}"), false, span.start..next_span.end));
+            i += 2;
+            continue;
+        }
+        // Glue number + standalone unit (`10` + `uF` -> `10uF`, `3.3` + `V` -> `3.3V`).
+        if is_glueable_number(tok)
+            && let Some((next_tok, false, next_span)) = raw.get(i + 1)
+            && is_standalone_unit(next_tok)
+        {
+            out.push((format!("{tok}{next_tok}"), false, span.start..next_span.end));
+            i += 2;
+            continue;
+        }
+        out.push((tok.clone(), false, span.clone()));
+        i += 1;
+    }
+    Ok(out)
+}
 
 /// Whitespace-separated tokens; `"…"` keeps spaces and is always text.
 fn tokens(text: &str) -> std::result::Result<Vec<Token>, String> {
@@ -573,14 +762,18 @@ fn tokens(text: &str) -> std::result::Result<Vec<Token>, String> {
     Ok(out)
 }
 
-/// `key op value`, where op is the first of `>= <= > < = :` after a
+/// `key op value`, where op is the first of `>= <= ≥ ≤ > < = :` after a
 /// non-empty key.
 fn split_predicate(token: &str) -> Option<(&str, Op, &str)> {
-    let at = token.find(['>', '<', '=', ':']).filter(|&i| i > 0)?;
+    let at = token.find(['>', '<', '≥', '≤', '=', ':']).filter(|&i| i > 0)?;
     let (key, rest) = token.split_at(at);
     let (op, value) = if let Some(v) = rest.strip_prefix(">=") {
         (Op::Ge, v)
     } else if let Some(v) = rest.strip_prefix("<=") {
+        (Op::Le, v)
+    } else if let Some(v) = rest.strip_prefix('≥') {
+        (Op::Ge, v)
+    } else if let Some(v) = rest.strip_prefix('≤') {
         (Op::Le, v)
     } else if let Some(v) = rest.strip_prefix('>') {
         (Op::Gt, v)
@@ -590,6 +783,26 @@ fn split_predicate(token: &str) -> Option<(&str, Op, &str)> {
         (Op::Eq, rest.get(1..).unwrap_or_default())
     };
     Some((key, op, value))
+}
+
+/// Leading-operator bare predicate (`<20mOhm`, `>=500mA`, `<=1%`).
+fn split_leading_op(token: &str) -> Option<(Op, &str)> {
+    let (op, rest) = if let Some(v) = token.strip_prefix(">=") {
+        (Op::Ge, v)
+    } else if let Some(v) = token.strip_prefix("<=") {
+        (Op::Le, v)
+    } else if let Some(v) = token.strip_prefix('≥') {
+        (Op::Ge, v)
+    } else if let Some(v) = token.strip_prefix('≤') {
+        (Op::Le, v)
+    } else if let Some(v) = token.strip_prefix('>') {
+        (Op::Gt, v)
+    } else if let Some(v) = token.strip_prefix('<') {
+        (Op::Lt, v)
+    } else {
+        return None;
+    };
+    (!rest.is_empty()).then_some((op, rest))
 }
 
 fn predicate(
@@ -901,7 +1114,16 @@ fn field_test(
     }
 }
 
-/// A predicate value as an SI quantity of `kind`.
+/// The shipped search-mode unit aliases, or an empty map when no standards
+/// context is entered.
+fn search_unit_aliases() -> BTreeMap<String, String> {
+    crate::library::standards::get()
+        .map(|s| s.search_ontology.unit_aliases.clone())
+        .unwrap_or_default()
+}
+
+/// A predicate value as an SI quantity of `kind`, with search-mode case-insensitive
+/// base unit resolution (preserving `m` vs `M`).
 ///
 /// After a field-name key, the value reads like a property entry: a plain
 /// number or a bare multiplier is in the kind's default unit. A unit key
@@ -914,22 +1136,32 @@ fn quantity_value(
     kind: &VocabularyKind,
     unit_key: Option<&str>,
 ) -> std::result::Result<f64, String> {
+    let aliases = search_unit_aliases();
     let units = &kind.quantity.units;
     let kind_name = if kind.name.trim().is_empty() {
         "this quantity kind".to_owned()
     } else {
         fold(kind.name.trim())
     };
-    let parsed = quantity::parse_in_unit(text, units, &kind.quantity.default_unit, unit_key)
-        .map_err(|e| {
-            let message = e.to_string();
-            if unit_key.is_some() {
-                message.replace("this quantity kind", &kind_name)
-            } else {
-                message
-            }
-        })?;
-    if unit_key.is_some() && !parsed.suffix.is_empty() && units.resolve(&parsed.suffix).is_none() {
+    let parsed = quantity::parse_search_in_unit(
+        text,
+        units,
+        &kind.quantity.default_unit,
+        unit_key,
+        &aliases,
+    )
+    .map_err(|e| {
+        let message = e.to_string();
+        if unit_key.is_some() {
+            message.replace("this quantity kind", &kind_name)
+        } else {
+            message
+        }
+    })?;
+    if unit_key.is_some()
+        && !parsed.suffix.is_empty()
+        && units.resolve_search(&parsed.suffix, &aliases).is_none()
+    {
         return Err(format!(
             "{} {} has no unit of {kind_name}",
             parsed.number, parsed.suffix
@@ -984,46 +1216,171 @@ fn body_mm(text: &str) -> Option<Vec<f64>> {
         .collect()
 }
 
-/// A token without an operator: always text, and also a value of every
-/// quantity field it reads as when it carries a letter (`10k`, `4k7`,
-/// `100nF`). Plain numbers such as `0603` stay text. Without a unit, a
-/// multiplier is read only for the fields that take it bare
-/// ([`takes_bare`]): `100n` is a capacitance, not 100 nΩ.
+/// A token without an explicit `key:value` operator:
+/// - Leading-operator bare predicates (`<20mOhm`, `>=500mA`, `<=1%`)
+/// - Bare quantity ranges (`3.3V..5V`, `10k..100k`)
+/// - Bare quantities with unit or allowed bare multiplier (`10k`, `4k7`, `100nF`, `3.3v`, `500ma`)
+/// - Bare tolerances (`1%`, `±0.5%`, `100ppm`)
+/// - Bare enum choices (`X7R`, `C0G`/`NP0`, `Red`)
+///
+/// Plain numbers such as `0603` stay text.
 fn bare(token: &str, vocabulary: &Vocabulary) -> Term {
     let text = fold(token);
-    let starts = token.chars().next().is_some_and(|c| {
-        c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '−') || c.is_alphabetic()
-    });
-    let lettered = token
-        .chars()
-        .any(|c| c.is_alphabetic() || c == 'Ω' || c == 'µ');
+    let aliases = search_unit_aliases();
+    let (op, value_str) = match split_leading_op(token) {
+        Some((op, rest)) => (op, rest),
+        None => (Op::Eq, token),
+    };
+    // Known package codes (including metric chip codes like `1608M`, `1005M`,
+    // `3216M`) stay text so `1608M` is never hijacked as 1608 MΩ.
+    if op == Op::Eq && super::package_norm::is_known_package(token) {
+        return Term::Text { text };
+    }
     let mut readings = Vec::new();
-    if starts && lettered {
+
+    // 1. Bare quantity range (`3.3V..5V`, `10k..100k`).
+    if op == Op::Eq
+        && let Some((low, high)) = value_str.split_once("..")
+        && !low.trim().is_empty()
+        && !high.trim().is_empty()
+    {
+        let (low, high) = (low.trim(), high.trim());
         for field in &vocabulary.fields {
-            let (ValueType::Quantity { .. }, Some(kind)) = (&field.value_type, &field.kind) else {
+            let (ValueType::Quantity { .. } | ValueType::Range { .. }, Some(kind)) =
+                (&field.value_type, &field.kind)
+            else {
                 continue;
             };
-            if let Ok(si) = quantity_value(token, kind, None) {
-                let written = token.to_lowercase();
-                let unitless = !kind.quantity.units.units.iter().any(|u| {
-                    std::iter::once(&u.symbol)
-                        .chain(&u.aliases)
-                        .any(|s| !s.is_empty() && written.ends_with(&s.to_lowercase()))
+            let Ok(lo) = quantity::parse_search_in_unit(
+                low,
+                &kind.quantity.units,
+                &kind.quantity.default_unit,
+                None,
+                &aliases,
+            ) else {
+                continue;
+            };
+            let Ok(hi) = quantity::parse_search_in_unit(
+                high,
+                &kind.quantity.units,
+                &kind.quantity.default_unit,
+                None,
+                &aliases,
+            ) else {
+                continue;
+            };
+            let lo_explicit = !lo.suffix.is_empty()
+                && kind
+                    .quantity
+                    .units
+                    .resolve_search(&lo.suffix, &aliases)
+                    .is_some();
+            let hi_explicit = !hi.suffix.is_empty()
+                && kind
+                    .quantity
+                    .units
+                    .resolve_search(&hi.suffix, &aliases)
+                    .is_some();
+            let lo_ok = lo_explicit || (!lo.suffix.is_empty() && takes_bare(low, field, kind));
+            let hi_ok = hi_explicit || (!hi.suffix.is_empty() && takes_bare(high, field, kind));
+            if !(lo_ok && hi_ok) {
+                continue;
+            }
+            let min = lo.quantity.value();
+            let max = hi.quantity.value();
+            if min <= max {
+                let fmt = |v| {
+                    quantity::format(
+                        v,
+                        &kind.quantity.units,
+                        &kind.quantity.default_unit,
+                        None,
+                    )
+                };
+                readings.push(FieldTest {
+                    field: field.field,
+                    unitless: !(lo_explicit || hi_explicit),
+                    value_type: Some(field.value_type.clone()),
+                    test: Test::Between { min, max },
+                    display: format!("{} {} .. {}", field.name, fmt(min), fmt(max)),
                 });
-                if unitless && !takes_bare(token, field, kind) {
+            }
+        }
+        if !readings.is_empty() {
+            return Term::Value { text, readings };
+        }
+    }
+
+    // 2. Bare tolerance (`1%`, `±0.5%`, `<=1%`, `100ppm`).
+    let tol_like = value_str.contains('%')
+        || value_str.contains('±')
+        || value_str.to_ascii_lowercase().ends_with("ppm");
+    if tol_like {
+        for field in &vocabulary.fields {
+            if !matches!(field.value_type, ValueType::Tolerance { .. }) {
+                continue;
+            }
+            let kind = field.kind.as_ref().map(|k| &k.quantity);
+            if let Ok(parsed) = fields::parse_value(value_str, &field.value_type, kind)
+                && let FieldValue::Tolerance { minus, plus } = parsed
+            {
+                let shown = fields::display(&parsed, &field.value_type, kind);
+                readings.push(FieldTest {
+                    field: field.field,
+                    unitless: false,
+                    value_type: Some(field.value_type.clone()),
+                    test: Test::Tolerance {
+                        op,
+                        minus: minus.to_f64(),
+                        plus: plus.to_f64(),
+                    },
+                    display: format!("{} {} {shown}", field.name, op.symbol()),
+                });
+            }
+        }
+    }
+
+    // 3. Bare quantity (`10k`, `4k7`, `100nF`, `3.3v`, `500ma`, `<20mOhm`, `>=500mA`).
+    let starts = value_str.chars().next().is_some_and(|c| {
+        c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | '−') || c.is_alphabetic()
+    });
+    let lettered = value_str
+        .chars()
+        .any(|c| c.is_alphabetic() || c == 'Ω' || c == 'µ');
+    if starts && lettered {
+        for field in &vocabulary.fields {
+            let (ValueType::Quantity { .. } | ValueType::Range { .. }, Some(kind)) =
+                (&field.value_type, &field.kind)
+            else {
+                continue;
+            };
+            if let Ok(parsed) = quantity::parse_search_in_unit(
+                value_str,
+                &kind.quantity.units,
+                &kind.quantity.default_unit,
+                None,
+                &aliases,
+            ) {
+                let explicit = !parsed.suffix.is_empty()
+                    && kind
+                        .quantity
+                        .units
+                        .resolve_search(&parsed.suffix, &aliases)
+                        .is_some();
+                let unitless = !explicit;
+                if unitless && !takes_bare(value_str, field, kind) {
                     continue;
                 }
+                let si = parsed.quantity.value();
                 readings.push(FieldTest {
                     field: field.field,
                     unitless,
                     value_type: Some(field.value_type.clone()),
-                    test: Test::Compare {
-                        op: Op::Eq,
-                        value: si,
-                    },
+                    test: Test::Compare { op, value: si },
                     display: format!(
-                        "{} = {}",
+                        "{} {} {}",
                         field.name,
+                        op.symbol(),
                         quantity::format(
                             si,
                             &kind.quantity.units,
@@ -1035,6 +1392,29 @@ fn bare(token: &str, vocabulary: &Vocabulary) -> Term {
             }
         }
     }
+
+    // 4. Bare enum choices (`X7R`, `C0G`/`NP0`, `Red`, etc.) when no operator.
+    if op == Op::Eq && readings.is_empty() {
+        let candidates = super::words::meanings(&text);
+        for field in &vocabulary.fields {
+            let ValueType::Enum { choices } = &field.value_type else {
+                continue;
+            };
+            if let Some(choice) = choices.iter().find(|c| {
+                let cf = fold(&c.label);
+                candidates.iter().any(|m| m == &cf)
+            }) {
+                readings.push(FieldTest {
+                    field: field.field,
+                    unitless: false,
+                    value_type: Some(field.value_type.clone()),
+                    test: Test::Choice { choice: choice.id },
+                    display: format!("{} = {}", field.name, choice.label),
+                });
+            }
+        }
+    }
+
     if readings.is_empty() {
         Term::Text { text }
     } else {
@@ -1061,8 +1441,13 @@ fn takes_bare(token: &str, field: &VocabularyField, kind: &VocabularyKind) -> bo
         return false;
     };
     let units = &kind.quantity.units;
-    let Ok(parsed) = quantity::parse_in_unit(token, units, &kind.quantity.default_unit, None)
-    else {
+    let Ok(parsed) = quantity::parse_search_in_unit(
+        token,
+        units,
+        &kind.quantity.default_unit,
+        None,
+        &standards.search_ontology.unit_aliases,
+    ) else {
         return false;
     };
     slot.bare.contains(&parsed.suffix)

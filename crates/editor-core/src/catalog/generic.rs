@@ -149,7 +149,7 @@ fn slot_of(
 
 /// What a slot read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Bound {
+pub(crate) enum Bound {
     Count(u32),
     Length(Decimal),
     Code { code: String, metric: bool },
@@ -196,16 +196,17 @@ fn read_code(text: &str) -> Option<Bound> {
 }
 
 /// A quantity through the one parser, so it stays an exact decimal: `10k`,
-/// `4k7`, `10 kΩ`. It is not read as this kind when its suffix is neither a
-/// unit of the kind nor one the kind reads bare, or when it is not positive.
+/// `4k7`, `10 kΩ`, `10uf`, `16v`. It is not read as this kind when its suffix
+/// is neither a unit of the kind nor one the kind reads bare, or when it is
+/// not positive.
 fn read_value(standards: &Standards, text: &str, kind: usize) -> Option<Bound> {
     let kind = standards.generic.value_slots.get(kind)?;
     let units = standards.fields.units(&kind.field)?;
     let symbol = units.units.first()?.symbol.clone();
-    let text = text.replace("Ohm", "ohm").replace("OHM", "ohm");
-    let parsed = quantity::parse(&text, units, &symbol).ok()?;
+    let aliases = &standards.search_ontology.unit_aliases;
+    let parsed = quantity::parse_search_in_unit(text, units, &symbol, None, aliases).ok()?;
     let suffix = &parsed.suffix;
-    let bare = units.resolve(suffix).is_none();
+    let bare = units.resolve_search(suffix, aliases).is_none();
     // "0603" alone is a size code, not 603 Ω.
     let code_like = suffix.is_empty() && text.starts_with('0') && !text.contains('.');
     if code_like || (bare && !kind.bare.iter().any(|b| b == suffix)) {
@@ -305,6 +306,267 @@ fn walk(
         }
     }
     step.optional && walk(standards, rest, words, found)
+}
+
+/// Pre-glue adjacent tokens for bag-of-slots generic passive matching
+/// (`["10", "uF"]` -> `"10uF"`, `["metric", "1608"]` -> `"metric 1608"`).
+fn glue_bag_words(words: &[&str]) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i];
+        let lower = w.to_ascii_lowercase();
+        if (lower == "metric" || lower == "imperial")
+            && let Some(&next) = words.get(i + 1)
+            && (3..=5).contains(&next.len())
+            && next.bytes().all(|b| b.is_ascii_digit())
+        {
+            out.push(format!("{lower} {next}"));
+            i += 2;
+            continue;
+        }
+        let leading_zero_code = w.starts_with('0') && w.len() >= 3 && !w.contains('.');
+        let is_plain_num = !w.is_empty()
+            && !leading_zero_code
+            && w.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && w.bytes().any(|b| b.is_ascii_digit())
+            && !w.ends_with('.');
+        if is_plain_num
+            && let Some(&next) = words.get(i + 1)
+            && !next.is_empty()
+            && (next == "%"
+                || (next.len() <= 6
+                    && next
+                        .chars()
+                        .all(|c| c.is_ascii_alphabetic() || matches!(c, 'µ' | 'μ' | 'Ω' | 'ω'))))
+        {
+            out.push(format!("{w}{next}"));
+            i += 2;
+            continue;
+        }
+        out.push(w.to_owned());
+        i += 1;
+    }
+    out
+}
+
+/// Canonical literal words naming `family` in the grammar (`"resistor"`, `"capacitor"`, ...).
+fn family_literals(family: &FamilyPatterns) -> Vec<String> {
+    let mut out = Vec::new();
+    for pattern in &family.patterns {
+        for tok in pattern.split_whitespace() {
+            if !tok.contains('{') {
+                let lower = tok.to_ascii_lowercase();
+                if lower != "case" && !out.contains(&lower) {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `token` names `family` directly or via search ontology synonyms
+/// (`"cap"` -> `"capacitor"`, `"mlcc"` -> `"capacitor"`, `"res"` -> `"resistor"`).
+fn names_family(token: &str, literals: &[String]) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if literals.iter().any(|l| l == &lower) {
+        return true;
+    }
+    let meanings = super::words::meanings(&lower);
+    literals.iter().any(|l| meanings.iter().any(|m| m == l))
+}
+
+/// Read an auxiliary field value declared in `family.fields` (`Rated voltage`,
+/// `Tolerance`, `Dielectric`, `Rated power`, `Rated current`, `Forward voltage`,
+/// `Colour`) from one token.
+fn read_auxiliary_field(
+    standards: &Standards,
+    family: &FamilyPatterns,
+    token: &str,
+    used_fields: &[String],
+) -> Option<GenericValue> {
+    let aliases = &standards.search_ontology.unit_aliases;
+    for field_name in &family.fields {
+        if used_fields.iter().any(|f| f == field_name) {
+            continue;
+        }
+        // Tolerance (`1%`, `±0.5%`, `5%`).
+        if field_name.eq_ignore_ascii_case("Tolerance")
+            && (token.contains('%') || token.contains('±'))
+        {
+            let value_type = crate::fields::ValueType::Tolerance {
+                basis: crate::fields::ToleranceBasis::Relative,
+            };
+            if let Ok(parsed) = crate::fields::parse_value(token, &value_type, None) {
+                let text = crate::fields::display(&parsed, &value_type, None);
+                return Some(GenericValue {
+                    field: field_name.clone(),
+                    text,
+                });
+            }
+        }
+        // Enum fields (`Dielectric`: X7R, C0G/NP0; `Colour`: Red, Green, ...).
+        if let Some(choices) = standards.fields.choices(field_name) {
+            let lower = token.to_ascii_lowercase();
+            let meanings = super::words::meanings(&lower);
+            if let Some(choice) = choices
+                .iter()
+                .find(|c| meanings.iter().any(|m| m.eq_ignore_ascii_case(c)))
+            {
+                return Some(GenericValue {
+                    field: field_name.clone(),
+                    text: choice.clone(),
+                });
+            }
+        }
+        // Quantity fields (`Rated voltage`, `Rated power`, `Rated current`, `Forward voltage`)
+        // require an explicit unit so plain numbers/codes never collide.
+        if let Some(units) = standards.fields.units(field_name)
+            && let Some(first) = units.units.first()
+            && let Ok(parsed) =
+                quantity::parse_search_in_unit(token, units, &first.symbol, None, aliases)
+            && !parsed.suffix.is_empty()
+            && units.resolve_search(&parsed.suffix, aliases).is_some()
+            && !parsed.si.is_zero()
+            && !parsed.si.is_negative()
+        {
+            return Some(GenericValue {
+                field: field_name.clone(),
+                text: quantity::format_decimal(parsed.si, units, &first.symbol, None),
+            });
+        }
+    }
+    None
+}
+
+/// Order-independent bag-of-slots matcher for generic passive families
+/// (resistor, capacitor, inductor, LED, tantalum, electrolytic). Allows
+/// queries like `"10uF 0603 X7R 16V"`, `"0603 10uF 16V"`, `"10k 1% 0603"` in
+/// any token order and populates all extracted properties.
+pub(crate) fn match_bag_of_slots(
+    standards: &Standards,
+    family: &FamilyPatterns,
+    words: &[&str],
+) -> Option<(Vec<(String, Bound)>, bool)> {
+    if !matches!(
+        family.family,
+        GenericFamily::Resistor
+            | GenericFamily::Capacitor
+            | GenericFamily::Inductor
+            | GenericFamily::Led
+            | GenericFamily::Tantalum
+            | GenericFamily::Electrolytic
+    ) {
+        return None;
+    }
+    let has_code_slot = family.patterns.iter().any(|p| p.contains("{size:code}"));
+    let has_package_slot = family.patterns.iter().any(|p| p.contains("{package:list}"));
+    if !has_code_slot && !has_package_slot {
+        return None;
+    }
+
+    // Primary value slot index declared by this family (ohm, farad, henry).
+    let primary_value_slot: Option<(String, usize)> = family.patterns.iter().find_map(|p| {
+        let steps = parse_pattern(&standards.generic, p).ok()?;
+        for step in steps {
+            for piece in step.pieces {
+                if let Piece::Slot(name, Slot::Value(idx)) = piece {
+                    // Prefer the non-voltage value slot (`value:ohm`, `value:farad`, `value:henry`).
+                    if name != "voltage" {
+                        return Some((name, idx));
+                    }
+                }
+            }
+        }
+        None
+    });
+
+    let own_literals = family_literals(family);
+    let other_literals: Vec<String> = standards
+        .generic
+        .families
+        .iter()
+        .filter(|f| f.family != family.family)
+        .flat_map(family_literals)
+        .filter(|l| !own_literals.contains(l))
+        .collect();
+
+    let tokens = glue_bag_words(words);
+    if tokens.is_empty() || tokens.len() > MAX_WORDS {
+        return None;
+    }
+
+    let mut bounds: Vec<(String, Bound)> = Vec::new();
+    let mut used_fields: Vec<String> = Vec::new();
+    let mut has_size_or_pkg = false;
+    let mut has_family_word = false;
+    let mut has_primary_value = false;
+    let mut pkg_candidate: Option<String> = None;
+
+    for token in &tokens {
+        let lower = token.to_ascii_lowercase();
+        if lower == "case" && has_package_slot {
+            continue;
+        }
+        if names_family(&lower, &own_literals) {
+            has_family_word = true;
+            continue;
+        }
+        // Reject if a token explicitly names a different family (e.g. "resistor" for Capacitor).
+        if other_literals.iter().any(|o| o == &lower) {
+            return None;
+        }
+        // 1. Primary value slot (resistance / capacitance / inductance).
+        if !has_primary_value
+            && let Some((ref slot_name, kind_idx)) = primary_value_slot
+            && let Some(Bound::Value(gv)) = read_value(standards, token, kind_idx)
+        {
+            used_fields.push(gv.field.clone());
+            bounds.push((slot_name.clone(), Bound::Value(gv)));
+            has_primary_value = true;
+            continue;
+        }
+        // 2. Chip size code (`0603`, `0402`, `1608M`, `metric 1608`).
+        if has_code_slot
+            && !has_size_or_pkg
+            && let Some(code) = read_code(token)
+        {
+            bounds.push(("size".to_owned(), code));
+            has_size_or_pkg = true;
+            continue;
+        }
+        // 3. Auxiliary standard fields of this family (`Rated voltage`, `Tolerance`,
+        // `Dielectric`, `Rated power`, `Rated current`, `Colour`, `Forward voltage`).
+        if let Some(gv) = read_auxiliary_field(standards, family, token, &used_fields) {
+            let slot_name = gv.field.to_ascii_lowercase();
+            used_fields.push(gv.field.clone());
+            bounds.push((slot_name, Bound::Value(gv)));
+            continue;
+        }
+        // 4. Listed package token for tantalum/electrolytic (only if family word present).
+        if has_package_slot && !has_size_or_pkg && pkg_candidate.is_none() {
+            pkg_candidate = Some(token.clone());
+            continue;
+        }
+        // Unrecognized token -> reject bag-of-slots for this family.
+        return None;
+    }
+
+    if let Some(pkg) = pkg_candidate {
+        if !has_family_word {
+            return None;
+        }
+        bounds.push(("package".to_owned(), Bound::Package(pkg)));
+        has_size_or_pkg = true;
+    }
+
+    // Must specify a package/size AND either name the family or give its primary value.
+    if !has_size_or_pkg || !(has_family_word || has_primary_value) {
+        return None;
+    }
+
+    Some((bounds, has_family_word))
 }
 
 /// One interpretation badge of a result row.

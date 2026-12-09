@@ -217,18 +217,72 @@ impl BuiltinParts {
     }
 
     /// The built-in part files a search text names: every word of `query`
-    /// is in the part's name, title or summary, in any letter case. An
-    /// empty text names none.
+    /// matches the part's name, title or summary using catalog case folding,
+    /// ontology synonyms, plural folding and package aliases. An empty text
+    /// names none.
     pub fn find(&self, query: &str) -> Vec<&BuiltinPart> {
-        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
-        if words.is_empty() {
+        let raw: Vec<&str> = query.split_whitespace().collect();
+        if raw.is_empty() {
             return Vec::new();
+        }
+        // Glue `"16"` + `"pin"`/`"pins"` -> `"16-pin"` consistently with query.rs.
+        let mut words: Vec<String> = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            let w = raw[i];
+            if !w.is_empty()
+                && w.bytes().all(|b| b.is_ascii_digit())
+                && !w.starts_with('0')
+                && let Some(&next) = raw.get(i + 1)
+                && (next.eq_ignore_ascii_case("pin") || next.eq_ignore_ascii_case("pins"))
+            {
+                words.push(sparksmith_core::catalog::fold(&format!("{w}-pin")));
+                i += 2;
+                continue;
+            }
+            words.push(sparksmith_core::catalog::fold(w));
+            i += 1;
         }
         self.parts
             .iter()
             .filter(|part| {
-                let text = format!("{} {} {}", part.name, part.title, part.summary).to_lowercase();
-                words.iter().all(|word| text.contains(word.as_str()))
+                let text = sparksmith_core::catalog::fold(&format!(
+                    "{} {} {}",
+                    part.name, part.title, part.summary
+                ));
+                words.iter().all(|word| {
+                    // Handle soft pin-count tokens (`16-pin` -> `16 contacts` / `16 pin` / `16-pin`).
+                    if let Some(num) = word
+                        .strip_suffix("-pins")
+                        .or_else(|| word.strip_suffix("-pin"))
+                        .or_else(|| word.strip_suffix("pins"))
+                        .or_else(|| word.strip_suffix("pin"))
+                        && !num.is_empty()
+                        && num.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return [
+                            format!("{num}-pin"),
+                            format!("{num} pin"),
+                            format!("{num}pin"),
+                            format!("{num} contact"),
+                            format!("{num} contacts"),
+                        ]
+                        .iter()
+                        .any(|p| text.contains(p.as_str()));
+                    }
+                    let mut candidates = sparksmith_core::catalog::words::meanings(word);
+                    for alias in sparksmith_core::catalog::package_norm::aliases_of(word)
+                        .into_iter()
+                        .skip(1)
+                    {
+                        if !candidates.contains(&alias) {
+                            candidates.push(alias);
+                        }
+                    }
+                    candidates
+                        .iter()
+                        .any(|m| text.contains(m.as_str()))
+                })
             })
             .collect()
     }
@@ -497,7 +551,15 @@ mod tests {
         assert_eq!(names("heatsink"), ["finned-heatsink"]);
         assert_eq!(names("spacer"), ["round-spacer"]);
         assert_eq!(names("nut"), ["smd-nut"]);
-        for usb in ["usb-c", "USB C", "type-c", "usb connector", "receptacle"] {
+        for usb in [
+            "usb-c",
+            "USB C",
+            "type-c",
+            "usb connector",
+            "receptacle",
+            "USB-C 16-pin receptacle",
+            "USB-C 16 pin receptacle",
+        ] {
             assert_eq!(names(usb), ["gct-usb4105"], "{usb}");
         }
         assert!(names("heatsink nut").is_empty(), "every word counts");

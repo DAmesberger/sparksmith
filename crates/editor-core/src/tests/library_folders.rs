@@ -1459,6 +1459,8 @@ fn folder_catalogs_are_deterministic_and_search_with_the_project() -> Result<()>
             query: "EX-".into(),
             limit: Some(500),
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         },
         &context,
     )? {
