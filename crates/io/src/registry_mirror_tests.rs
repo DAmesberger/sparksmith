@@ -32,8 +32,8 @@ fn fixture(dir: &Path) -> Result<(Bundle, Shard, Vec<u8>, ContentHash)> {
 fn host_keys_are_folder_names() -> Result<()> {
     assert_eq!(host_key("http://localhost:8787")?, "localhost_8787");
     assert_eq!(
-        host_key("https://Parts.Sparksmith.io/v1")?,
-        "parts.sparksmith.io"
+        host_key("https://Hub.Sparksmith.io/v1")?,
+        "hub.sparksmith.io"
     );
     assert!(host_key("ftp://x").is_err());
     assert!(host_key("http://").is_err());

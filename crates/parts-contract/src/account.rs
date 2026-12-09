@@ -183,6 +183,18 @@ pub struct PlanLimits {
     pub revision_bytes: u64,
     /// Versions the account may submit to the gate per UTC day.
     pub gate_per_day: u32,
+    /// Concurrent cooperative editing rooms the account may host (1.7).
+    #[serde(default)]
+    pub collab_rooms: u32,
+    /// Concurrent editors allowed in one cooperative editing room (1.7).
+    #[serde(default)]
+    pub collab_editors: u32,
+    /// Active guest invite links allowed per room (1.7).
+    #[serde(default)]
+    pub collab_guest_links: u32,
+    /// Connected natural-language searches included per calendar month (1.7).
+    #[serde(default)]
+    pub nl_search_per_month: u32,
 }
 
 /// What an account uses of its [`PlanLimits`].

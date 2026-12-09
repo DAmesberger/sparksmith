@@ -48,6 +48,16 @@ pub const SEARCH_AI_REQUEST: &[u8] = include_bytes!("../vectors/search-ai-reques
 pub const SEARCH_AI: &[u8] = include_bytes!("../vectors/search-ai.json");
 /// 402: not enough AI credit (1.4).
 pub const NO_CREDIT: &[u8] = include_bytes!("../vectors/no-credit.json");
+/// `GET /v1/projects` (1.7).
+pub const PUBLIC_PROJECTS: &[u8] = include_bytes!("../vectors/public-projects.json");
+/// `POST /v1/search/nl`: its body and its reply (1.7).
+pub const SEARCH_NL_REQUEST: &[u8] = include_bytes!("../vectors/search-nl-request.json");
+pub const SEARCH_NL: &[u8] = include_bytes!("../vectors/search-nl.json");
+/// Cooperative editing join request, reply, op envelope and presence (1.7).
+pub const COLLAB_JOIN_REQUEST: &[u8] = include_bytes!("../vectors/collab-join-request.json");
+pub const COLLAB_JOIN: &[u8] = include_bytes!("../vectors/collab-join.json");
+pub const COLLAB_OP: &[u8] = include_bytes!("../vectors/collab-op.json");
+pub const COLLAB_PRESENCE: &[u8] = include_bytes!("../vectors/collab-presence.json");
 
 /// Hashes and request lines both sides must agree on.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

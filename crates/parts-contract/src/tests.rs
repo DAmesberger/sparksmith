@@ -293,6 +293,13 @@ fn the_publishing_vectors_read_and_write_as_committed() -> Fallible {
     round_trips::<crate::ai::AccountAi>(vectors::ACCOUNT_AI)?;
     round_trips::<crate::ai::SearchAiRequest>(vectors::SEARCH_AI_REQUEST)?;
     round_trips::<crate::ai::SearchAiReply>(vectors::SEARCH_AI)?;
+    round_trips::<crate::project::PublicProjectsReply>(vectors::PUBLIC_PROJECTS)?;
+    round_trips::<crate::ai::SearchNlRequest>(vectors::SEARCH_NL_REQUEST)?;
+    round_trips::<crate::ai::SearchNlReply<Box<RawValue>>>(vectors::SEARCH_NL)?;
+    round_trips::<crate::collab::CollabJoinRequest>(vectors::COLLAB_JOIN_REQUEST)?;
+    round_trips::<crate::collab::CollabJoinReply>(vectors::COLLAB_JOIN)?;
+    round_trips::<crate::collab::CollabOpEnvelope>(vectors::COLLAB_OP)?;
+    round_trips::<crate::collab::CollabPresence>(vectors::COLLAB_PRESENCE)?;
     let no_credit = ErrorBody::read(vectors::NO_CREDIT);
     assert_eq!(no_credit.error.code, crate::status::codes::AI_NO_CREDIT);
     assert_eq!(no_credit.bytes(), vectors::NO_CREDIT);
@@ -487,18 +494,18 @@ fn a_registry_library_is_its_host() {
     use crate::library::{registry_host, registry_library};
     let ids = |url: &str| registry_library(url).map(|id| id.to_string());
     assert_eq!(
-        ids("https://parts.sparksmith.io").as_deref(),
-        Some("bcc1df0b3b057def2ac910a6913985c2")
+        ids("https://hub.sparksmith.io").as_deref(),
+        Some("5186629b9c78f555e321b43a27e0b3aa")
     );
     for same in [
-        "https://Parts.Sparksmith.io/",
-        "https://parts.sparksmith.io:443",
-        "http://parts.sparksmith.io",
-        "https://parts.sparksmith.io/v1?x#y",
+        "https://Hub.Sparksmith.io/",
+        "https://hub.sparksmith.io:443",
+        "http://hub.sparksmith.io",
+        "https://hub.sparksmith.io/v1?x#y",
     ] {
         assert_eq!(
             registry_host(same).as_deref(),
-            Some("parts.sparksmith.io"),
+            Some("hub.sparksmith.io"),
             "{same}"
         );
     }
@@ -507,8 +514,8 @@ fn a_registry_library_is_its_host() {
         Some("891a66a0ac6a32cdc5d8ae27cbac2b11")
     );
     assert_ne!(
-        ids("https://parts.sparksmith.io:8443"),
-        ids("https://parts.sparksmith.io")
+        ids("https://hub.sparksmith.io:8443"),
+        ids("https://hub.sparksmith.io")
     );
     assert_eq!(
         registry_host("http://[::1]:8787").as_deref(),
@@ -523,4 +530,121 @@ fn a_registry_library_is_its_host() {
     ] {
         assert_eq!(registry_library(refused), None, "{refused}");
     }
+}
+
+#[test]
+fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
+    use crate::account::PlanLimits;
+    use crate::ai::{AiSearchInfo, decode_search_nl};
+    use crate::collab::{CollabJoinReply, CollabRole, IdLease};
+    use crate::documents::ShardEntry;
+    use crate::limits::{MAX_ACCOUNT_BYTES, MAX_COLLAB_ASSET_BYTES, MAX_LIST_BYTES, MAX_SEARCH_BYTES};
+    use crate::project::{ProjectSort, PublicProjectsQuery, ShareFile};
+    use crate::route::{Auth, Caching, Method};
+    use crate::status::codes;
+
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 7));
+
+    // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
+    let legacy_limits: PlanLimits = serde_json::from_str(
+        r#"{"private_parts":25,"private_projects":1,"link":false,"storage_bytes":1,"revision_bytes":1,"gate_per_day":20}"#,
+    )?;
+    assert_eq!(
+        (
+            legacy_limits.collab_rooms,
+            legacy_limits.collab_editors,
+            legacy_limits.collab_guest_links,
+            legacy_limits.nl_search_per_month,
+        ),
+        (0, 0, 0, 0)
+    );
+
+    // AiSearchInfo stays Copy and backward-compatible with 1.4 JSON.
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<AiSearchInfo>();
+    let legacy_ai_search: AiSearchInfo = serde_json::from_str(r#"{"few_results":1}"#)?;
+    assert!(!legacy_ai_search.semantic);
+    assert_eq!(legacy_ai_search.included_per_month, None);
+    assert_eq!(legacy_ai_search.included_remaining, None);
+
+    // ShardEntry stays backward-compatible with 1.6 JSON and round-trips new fields.
+    let legacy_entry: ShardEntry = serde_json::from_str(
+        r#"{"lineage":"0000000000000000000000000000a008","id":"maker/ex-r0603","review":"reviewed"}"#,
+    )?;
+    assert_eq!(legacy_entry.category, None);
+    assert!(legacy_entry.aliases.is_empty());
+    let mut rich_entry = legacy_entry;
+    rich_entry.category = Some("resistors".into());
+    rich_entry.aliases = vec!["10k".into(), "0603-10k".into()];
+    let rich_back: ShardEntry = serde_json::from_slice(&serde_json::to_vec(&rich_entry)?)?;
+    assert_eq!(rich_back, rich_entry);
+
+    // PublicProjects query parsing & canonical target.
+    let default_public = Route::parse("GET", "/v1/projects").map_err(|e| format!("{e:?}"))?;
+    assert_eq!(default_public, Route::PublicProjects(PublicProjectsQuery::default()));
+    assert_eq!(default_public.auth(), Auth::Public);
+    assert_eq!(default_public.caching(), Caching::Revalidate);
+    assert_eq!(default_public.max_reply(), MAX_LIST_BYTES);
+    assert_eq!(default_public.target(), "/v1/projects?limit=50&offset=0&sort=updated");
+    let Ok(Route::PublicProjects(remixed)) =
+        Route::parse("GET", "/v1/projects?limit=12&offset=24&sort=remixes&extra=1")
+    else {
+        return Err("expected PublicProjects".into());
+    };
+    assert_eq!(
+        (remixed.page.limit, remixed.page.offset, remixed.sort),
+        (12, 24, ProjectSort::Remixes)
+    );
+    assert!(matches!(
+        Route::parse("GET", "/v1/projects?sort=unknown"),
+        Err(Refused::Invalid(_))
+    ));
+
+    // SearchNl route bounds & format check.
+    let nl = Route::parse("POST", "/v1/search/nl").map_err(|e| format!("{e:?}"))?;
+    assert_eq!(nl, Route::SearchNl);
+    assert_eq!((nl.method(), nl.auth(), nl.caching()), (Method::Post, Auth::Required, Caching::Never));
+    assert_eq!((nl.max_request(), nl.max_reply()), (MAX_ACCOUNT_BYTES, MAX_SEARCH_BYTES));
+    assert!(matches!(
+        decode_search_nl::<Value>(br#"{"format":2,"query":"q","total":0,"results":[]}"#),
+        Err(Error::Invalid(m)) if m.contains('2')
+    ));
+
+    // Collab routes, roles, leases, token redaction and error codes.
+    assert!(CollabRole::Owner.can_edit() && CollabRole::Editor.can_edit() && !CollabRole::Viewer.can_edit());
+    let lease = IdLease { start: 100, end: 250 };
+    assert_eq!(lease.len(), 150);
+    assert!(!lease.is_empty());
+    assert!(IdLease { start: 10, end: 10 }.is_empty());
+    let join: CollabJoinReply = serde_json::from_slice(vectors::COLLAB_JOIN)?;
+    assert!(!format!("{join:?}").contains("ws-secret-token"));
+
+    let hash = "24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93";
+    let asset_path = format!("/v1/projects/maker/blinky/collab/assets/{hash}");
+    let put = Route::parse("PUT", &asset_path).map_err(|e| format!("{e:?}"))?;
+    let get = Route::parse("GET", &asset_path).map_err(|e| format!("{e:?}"))?;
+    assert_eq!((put.method(), put.auth(), put.caching()), (Method::Put, Auth::Required, Caching::Never));
+    assert_eq!((put.max_request(), put.max_reply()), (MAX_COLLAB_ASSET_BYTES, MAX_ACCOUNT_BYTES));
+    assert_eq!((get.method(), get.auth(), get.caching()), (Method::Get, Auth::Required, Caching::ImmutablePrivate));
+    assert_eq!((get.max_request(), get.max_reply()), (0, MAX_COLLAB_ASSET_BYTES));
+    assert_eq!(get.reply_media_type(), ShareFile::Project.media_type());
+    assert_eq!(
+        [
+            codes::COLLAB_PLAN,
+            codes::COLLAB_ROOM_FULL,
+            codes::COLLAB_READ_ONLY,
+            codes::COLLAB_BASE_MISMATCH,
+            codes::COLLAB_NOT_FOUND,
+            codes::COLLAB_ASSET_TOO_LARGE,
+        ],
+        [
+            "collab.plan",
+            "collab.room_full",
+            "collab.read_only",
+            "collab.base_mismatch",
+            "collab.not_found",
+            "collab.asset_too_large",
+        ]
+    );
+    Ok(())
 }

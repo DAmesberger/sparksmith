@@ -135,6 +135,22 @@ pub mod codes {
     /// 502: the AI provider could not be reached or answered nonsense;
     /// nothing was charged. Trying again later may work.
     pub const AI_UNAVAILABLE: &str = "ai.unavailable";
+
+    // Cooperative editing (contract 1.7).
+
+    /// 403: the account's plan does not include cooperative editing or its
+    /// room allowance is used up.
+    pub const COLLAB_PLAN: &str = "collab.plan";
+    /// 409: the cooperative editing room has reached its concurrent editor limit.
+    pub const COLLAB_ROOM_FULL: &str = "collab.room_full";
+    /// 403: the participant has viewer permissions and may not edit or upload assets.
+    pub const COLLAB_READ_ONLY: &str = "collab.read_only";
+    /// 409: the client's base revision does not match the room's base revision.
+    pub const COLLAB_BASE_MISMATCH: &str = "collab.base_mismatch";
+    /// 404: no cooperative editing room or asset was found.
+    pub const COLLAB_NOT_FOUND: &str = "collab.not_found";
+    /// 413: the binary asset exceeds the allowed size.
+    pub const COLLAB_ASSET_TOO_LARGE: &str = "collab.asset_too_large";
 }
 
 impl ErrorBody {

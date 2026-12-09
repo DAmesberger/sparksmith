@@ -34,8 +34,10 @@ use sparksmith_core::library::bundle::{Bundle, SourceRevision};
 use sparksmith_core::model::{NewBoard, Project};
 use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
 use sparksmith_parts_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
+use sparksmith_parts_contract::ai::{SearchNlReply, SearchNlRequest, decode_search_nl};
 use sparksmith_parts_contract::documents::{self as wire, Index as RegistryIndex};
 use sparksmith_parts_contract::limits::MAX_CATALOG_BYTES;
+use sparksmith_parts_contract::project::{PublicProjectsQuery, PublicProjectsReply};
 use sparksmith_parts_contract::publish::PublisherSlug;
 use sparksmith_parts_contract::route::{Route, SearchQuery};
 use sparksmith_parts_contract::status::{self, ErrorBody};
@@ -599,6 +601,64 @@ impl RegistryClient {
                 .map_err(|offline| if offline.is_empty() { error } else { offline }),
             Err(Failed::Other(error)) => Err(error),
         }
+    }
+
+    /// Connected hybrid natural-language search (`POST /v1/search/nl`, 1.7).
+    /// Requires a signed-in account.
+    pub fn search_nl(&self, request: &SearchNlRequest) -> Result<SearchNlReply<Hit>, String> {
+        let Some(token) = self.token() else {
+            return Err(account::SIGN_IN_NEEDED.into());
+        };
+        let body = json(request);
+        let reply = self
+            .send(
+                Request::Write(&token, Some(&body)),
+                &Route::SearchNl,
+                self.silence(|n| n.account),
+            )
+            .map_err(String::from)?;
+        if reply.status == 401 {
+            self.token_refused();
+            return Err(account::SIGN_IN_NEEDED.into());
+        }
+        if reply.status >= 300 {
+            return Err(self.refusal(&reply));
+        }
+        let mut decoded: SearchNlReply<Hit> =
+            decode_search_nl(&reply.bytes).map_err(|e| match e {
+                sparksmith_parts_contract::Error::Unreadable(e) => {
+                    format!("the registry's natural-language search reply is unreadable: {e}")
+                }
+                other => other.to_string(),
+            })?;
+        decoded.results.retain_mut(|row| {
+            let Some(library) = row.hit.entry.source.library() else {
+                return false;
+            };
+            row.hit.entry.source = Source::Online(library);
+            row.hit.entry.source_lineage.is_some()
+        });
+        Ok(decoded)
+    }
+
+    /// Public Hub project showcase (`GET /v1/projects`, 1.7). Needs no account.
+    pub fn list_public_projects(
+        &self,
+        query: PublicProjectsQuery,
+    ) -> Result<PublicProjectsReply, String> {
+        let route = Route::PublicProjects(query);
+        let bytes = self
+            .get(&route, self.silence(|n| n.search))
+            .map_err(String::from)?;
+        let reply: PublicProjectsReply =
+            sparksmith_parts_contract::decode_reply(&route, &bytes).map_err(|e| match e {
+                sparksmith_parts_contract::Error::Unreadable(e) => {
+                    format!("the registry's public projects reply is unreadable: {e}")
+                }
+                other => other.to_string(),
+            })?;
+        reply.check().map_err(|e| e.to_string())?;
+        Ok(reply)
     }
 
     /// The same search over the mirrored shards, with the core's own
