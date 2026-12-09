@@ -981,37 +981,34 @@ fn publishing_vectors(
                 include_snippets: true,
             }),
         ),
-        (
-            "search-nl.json",
-            {
-                let shards = std::slice::from_ref(&registry.shard);
-                let report = search_shards(shards, "EX-R0603", 2, 0).unwrap_or_default();
-                json(&sparksmith_parts_contract::ai::SearchNlReply {
-                    format: FORMAT,
-                    snapshot: "fixture-1".into(),
-                    query: "resistor pkg:0603 res:10k".into(),
-                    chips: vec!["“resistor”".into(), "package 0603".into()],
-                    intent: "10 kΩ 0603 surface-mount resistor".into(),
-                    total: report.total,
-                    results: report
-                        .results
-                        .into_iter()
-                        .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
-                            hit: r.hit,
-                            id: r.id,
-                            review: r.review,
-                            reasons: vec!["0603 package".into()],
-                            snippet: Some("10 kΩ thick-film chip resistor".into()),
-                        })
-                        .collect(),
-                    fell_back: false,
-                    cached: false,
-                    cost_neur: 0,
-                    balance_neur: Some(1_991_700_800),
-                    took_us: 42,
-                })
-            },
-        ),
+        ("search-nl.json", {
+            let shards = std::slice::from_ref(&registry.shard);
+            let report = search_shards(shards, "EX-R0603", 2, 0).unwrap_or_default();
+            json(&sparksmith_parts_contract::ai::SearchNlReply {
+                format: FORMAT,
+                snapshot: "fixture-1".into(),
+                query: "resistor pkg:0603 res:10k".into(),
+                chips: vec!["“resistor”".into(), "package 0603".into()],
+                intent: "10 kΩ 0603 surface-mount resistor".into(),
+                total: report.total,
+                results: report
+                    .results
+                    .into_iter()
+                    .map(|r| sparksmith_parts_contract::ai::SearchNlRow {
+                        hit: r.hit,
+                        id: r.id,
+                        review: r.review,
+                        reasons: vec!["0603 package".into()],
+                        snippet: Some("10 kΩ thick-film chip resistor".into()),
+                    })
+                    .collect(),
+                fell_back: false,
+                cached: false,
+                cost_neur: 0,
+                balance_neur: Some(1_991_700_800),
+                took_us: 42,
+            })
+        }),
         (
             "collab-join-request.json",
             json(&sparksmith_parts_contract::collab::CollabJoinRequest {

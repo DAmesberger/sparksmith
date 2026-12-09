@@ -650,8 +650,8 @@ impl RegistryClient {
         let bytes = self
             .get(&route, self.silence(|n| n.search))
             .map_err(String::from)?;
-        let reply: PublicProjectsReply =
-            sparksmith_parts_contract::decode_reply(&route, &bytes).map_err(|e| match e {
+        let reply: PublicProjectsReply = sparksmith_parts_contract::decode_reply(&route, &bytes)
+            .map_err(|e| match e {
                 sparksmith_parts_contract::Error::Unreadable(e) => {
                     format!("the registry's public projects reply is unreadable: {e}")
                 }
