@@ -310,6 +310,7 @@ pub(super) fn print_event(event: Event) {
         | Event::ReasoningDelta(_)
         | Event::Condensed(_)
         | Event::Nudged { .. }
+        | Event::RelayTelemetry(_)
         | Event::Usage(_)
         | Event::Call {
             state: CallState::Writing | CallState::Running { .. },

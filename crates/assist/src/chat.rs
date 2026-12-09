@@ -17,8 +17,8 @@ use crate::harness::{
     CondenseHistory, HistoryStrategy, ReplyStrategy, ShapeReply, SurfaceStrategy,
 };
 use crate::model::{
-    Budget, Message, ModelBackend, ModelProfile, ModelReply, ModelRequest, Part, Role, StopReason,
-    ToolSpec,
+    AiPrivacyMode, Budget, DesignPhase, Message, ModelBackend, ModelProfile, ModelReply,
+    ModelRequest, Part, Role, StopReason, ToolSpec,
 };
 use crate::usage::Tally;
 use crate::{Error, Result};
@@ -149,6 +149,12 @@ pub struct ChatConfig {
     pub condense: String,
     /// The note after a long read-only stretch ([`Policy::nudge_tokens`]).
     pub nudge: String,
+    /// Optional starting design phase for this turn (`X-Sparksmith-Phase`).
+    pub initial_phase: Option<DesignPhase>,
+    /// Optional AI privacy mode (`X-Sparksmith-Mode`) for Sparksmith account.
+    pub ai_mode: Option<AiPrivacyMode>,
+    /// Optional `{publisher}/{project}` slug (`X-Sparksmith-Project`).
+    pub hub_project: Option<String>,
 }
 
 impl ChatConfig {
@@ -179,6 +185,9 @@ impl ChatConfig {
             reply_strategy: harness.reply_strategy(),
             condense: library.condense.clone(),
             nudge: library.nudge.clone(),
+            initial_phase: None,
+            ai_mode: None,
+            hub_project: None,
         })
     }
 
@@ -391,6 +400,9 @@ pub fn turn(
     // policy's allowance with nothing changed sends the model the nudge,
     // with the tool results it reads next; the turn goes on.
     let mut changed_at = 0u64;
+    let mut active_phase = config
+        .initial_phase
+        .unwrap_or_else(|| DesignPhase::infer_from_messages(history));
     let end = loop {
         let spent = usage(&tally).tokens;
         if spent.saturating_sub(changed_at) > policy.nudge_tokens
@@ -446,6 +458,9 @@ pub fn turn(
             max_output_tokens: allowance.output_within(profile.output.per_request),
             timeout: allowance.duration,
             reasoning: None,
+            phase: Some(active_phase.as_header()),
+            ai_mode: config.ai_mode.map(AiPrivacyMode::as_header),
+            hub_project: config.hub_project.as_deref(),
         };
         let received = match (crate::request::Driver {
             backend,
@@ -550,6 +565,15 @@ pub fn turn(
                 continue;
             }
             config.surface_view.apply(&name, &mut input);
+            let tool_entry = input["name"].as_str().or_else(|| {
+                input["operations"]
+                    .as_array()
+                    .and_then(|ops| ops.last())
+                    .and_then(|op| op["op"].as_str())
+            });
+            if let Some(inferred) = DesignPhase::infer_from_tool_call(&name, tool_entry) {
+                active_phase = inferred;
+            }
             events(row(CallState::Running {
                 input: input.clone(),
             }));

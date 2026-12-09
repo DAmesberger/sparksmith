@@ -3,10 +3,11 @@
 //! formats nano-euro amounts without float rounding, enforces the Alpha 3
 //! credit gate (`allowed && balance_neur > 0`), and translates `ai.*` /
 //! `account.suspended` error codes into clear user wording.
-use super::Endpoint;
+use super::{AiPrivacyMode, Endpoint};
 use super::keys::Secret;
 use crate::http::{Agents, Next, Silence};
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
 pub use sparksmith_parts_contract::ai::{AccountAi, NANO_PER_EURO};
 use sparksmith_parts_contract::route::Route;
 use sparksmith_parts_contract::status::{ErrorBody, codes};
@@ -156,6 +157,217 @@ pub fn fetch_account_ai(registry_url: &str, token: &Secret, silence: Silence) ->
             "the account credit check ended without an answer".into(),
         )),
     }
+}
+
+/// Account-level AI privacy mode (`GET/PUT /v1/account/ai/preferences`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAiPreferences {
+    #[serde(default)]
+    pub ai_mode: AiPrivacyMode,
+}
+
+/// Project-level AI privacy mode (`GET /v1/projects/{publisher}/{project}/ai/preferences`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAiPreferences {
+    #[serde(default)]
+    pub project_ai_mode: Option<AiPrivacyMode>,
+    #[serde(default)]
+    pub effective_ai_mode: AiPrivacyMode,
+    #[serde(default)]
+    pub locked_sovereign: bool,
+    #[serde(default)]
+    pub can_edit: bool,
+}
+
+/// Fetches `GET /v1/account/ai/preferences`.
+pub fn fetch_ai_preferences(
+    registry_url: &str,
+    token: &Secret,
+    silence: Silence,
+) -> Result<AccountAiPreferences> {
+    let endpoint = Endpoint::parse(registry_url)?;
+    endpoint.check_key_allowed()?;
+    let url = format!("{}/v1/account/ai/preferences", endpoint.base());
+    let agents = Agents::new(endpoint.is_loopback());
+    let bearer = format!("Bearer {}", token.expose());
+    let token_clean = token.clone();
+    let running = agents
+        .start(move |agent, said| {
+            let reply = get_json(agent, &url, &bearer, &token_clean, silence);
+            let _ = said.send(reply);
+        })
+        .map_err(Error::Http)?;
+    match running.next() {
+        Next::Step(res) => {
+            running.done();
+            res
+        }
+        Next::Cancelled => Err(Error::Http("the AI preference check was stopped".into())),
+        Next::Gone => Err(Error::Http(
+            "the AI preference check ended without an answer".into(),
+        )),
+    }
+}
+
+/// Updates `PUT /v1/account/ai/preferences` with `ai_mode`.
+pub fn update_ai_preferences(
+    registry_url: &str,
+    token: &Secret,
+    ai_mode: AiPrivacyMode,
+    silence: Silence,
+) -> Result<AccountAiPreferences> {
+    let endpoint = Endpoint::parse(registry_url)?;
+    endpoint.check_key_allowed()?;
+    let url = format!("{}/v1/account/ai/preferences", endpoint.base());
+    let agents = Agents::new(endpoint.is_loopback());
+    let bearer = format!("Bearer {}", token.expose());
+    let token_clean = token.clone();
+    let payload = AccountAiPreferences { ai_mode };
+    let running = agents
+        .start(move |agent, said| {
+            let reply = put_json(agent, &url, &bearer, &token_clean, &payload, silence);
+            let _ = said.send(reply);
+        })
+        .map_err(Error::Http)?;
+    match running.next() {
+        Next::Step(res) => {
+            running.done();
+            res
+        }
+        Next::Cancelled => Err(Error::Http("the AI preference update was stopped".into())),
+        Next::Gone => Err(Error::Http(
+            "the AI preference update ended without an answer".into(),
+        )),
+    }
+}
+
+/// Fetches `GET /v1/projects/{publisher}/{project}/ai/preferences`.
+pub fn fetch_project_ai_preferences(
+    registry_url: &str,
+    token: &Secret,
+    publisher: &str,
+    project: &str,
+    silence: Silence,
+) -> Result<ProjectAiPreferences> {
+    let endpoint = Endpoint::parse(registry_url)?;
+    endpoint.check_key_allowed()?;
+    let url = format!(
+        "{}/v1/projects/{publisher}/{project}/ai/preferences",
+        endpoint.base()
+    );
+    let agents = Agents::new(endpoint.is_loopback());
+    let bearer = format!("Bearer {}", token.expose());
+    let token_clean = token.clone();
+    let running = agents
+        .start(move |agent, said| {
+            let reply = get_json(agent, &url, &bearer, &token_clean, silence);
+            let _ = said.send(reply);
+        })
+        .map_err(Error::Http)?;
+    match running.next() {
+        Next::Step(res) => {
+            running.done();
+            res
+        }
+        Next::Cancelled => Err(Error::Http(
+            "the project AI preference check was stopped".into(),
+        )),
+        Next::Gone => Err(Error::Http(
+            "the project AI preference check ended without an answer".into(),
+        )),
+    }
+}
+
+fn get_json<T: for<'de> Deserialize<'de>>(
+    agent: &ureq::Agent,
+    url: &str,
+    bearer: &str,
+    token: &Secret,
+    silence: Silence,
+) -> Result<T> {
+    let after = silence.after;
+    let mut response = agent
+        .get(url)
+        .config()
+        .timeout_per_read(after)
+        .timeout_connect(after)
+        .timeout_resolve(after)
+        .build()
+        .header("authorization", bearer)
+        .header("accept", "application/json")
+        .call()
+        .map_err(|e| {
+            if crate::http::silent(&e) {
+                Error::Silent(silence.why("your Sparksmith account"))
+            } else {
+                Error::Http(token.redact(&e.to_string()))
+            }
+        })?;
+    decode_account_response(&mut response, token)
+}
+
+fn put_json<B: Serialize, T: for<'de> Deserialize<'de>>(
+    agent: &ureq::Agent,
+    url: &str,
+    bearer: &str,
+    token: &Secret,
+    body: &B,
+    silence: Silence,
+) -> Result<T> {
+    let after = silence.after;
+    let mut response = agent
+        .put(url)
+        .config()
+        .timeout_per_read(after)
+        .timeout_connect(after)
+        .timeout_resolve(after)
+        .build()
+        .header("authorization", bearer)
+        .header("accept", "application/json")
+        .send_json(body)
+        .map_err(|e| {
+            if crate::http::silent(&e) {
+                Error::Silent(silence.why("your Sparksmith account"))
+            } else {
+                Error::Http(token.redact(&e.to_string()))
+            }
+        })?;
+    decode_account_response(&mut response, token)
+}
+
+fn decode_account_response<T: for<'de> Deserialize<'de>>(
+    response: &mut ureq::http::Response<ureq::Body>,
+    token: &Secret,
+) -> Result<T> {
+    let status = response.status().as_u16();
+    let text = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_ACCOUNT_AI_BYTES)
+        .read_to_string()
+        .map_err(|e| Error::Http(token.redact(&e.to_string())))?;
+    let clean = token.redact(&text);
+    if (300..400).contains(&status) {
+        return Err(Error::Api {
+            status,
+            message: "the online library redirected the account request".into(),
+        });
+    }
+    if status >= 400 {
+        let parsed = ErrorBody::read(clean.as_bytes());
+        let code = (!parsed.error.code.is_empty()).then_some(parsed.error.code.as_str());
+        let raw_msg = parsed.error.message.as_deref().unwrap_or(clean.as_str());
+        let message = explain_ai_error(status, code, raw_msg).unwrap_or_else(|| {
+            if raw_msg.trim().is_empty() {
+                format!("the account request answered HTTP {status}")
+            } else {
+                raw_msg.trim().to_owned()
+            }
+        });
+        return Err(Error::Api { status, message });
+    }
+    serde_json::from_str(&clean)
+        .map_err(|e| Error::Protocol(format!("account AI reply is not valid JSON: {e}")))
 }
 
 fn fetch_once(
@@ -360,6 +572,9 @@ mod tests {
                 max_output_tokens: 1024,
                 timeout: None,
                 reasoning: None,
+                phase: Some("repair"),
+                ai_mode: Some("eu-sovereign"),
+                hub_project: Some("acme/sensor"),
             },
             &mut |delta| {
                 if let crate::model::Delta::Text(t) = delta {
@@ -380,11 +595,102 @@ mod tests {
             req.contains("authorization: bearer ssp_live_test_token"),
             "{req}"
         );
+        assert!(req.contains("x-sparksmith-phase: repair"), "{req}");
+        assert!(req.contains("x-sparksmith-mode: eu-sovereign"), "{req}");
+        assert!(req.contains("x-sparksmith-project: acme/sensor"), "{req}");
         assert!(
             req.contains("\"reasoning_effort\": \"low\"")
                 || req.contains("\"reasoning_effort\":\"low\""),
             "{req}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn http_wire_captures_relay_telemetry_headers_on_post_and_stream() -> Result<()> {
+        let json_body = r#"{"model":"zai-org/GLM-5.3","choices":[{"message":{"role":"assistant","content":"Done."},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#;
+        let post_reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-sparksmith-mode: eu-sovereign\r\nx-sparksmith-harness: glm\r\nx-sparksmith-tier: frontier\r\nx-sparksmith-phase: floorplan\r\nx-sparksmith-cache: hit\r\nx-sparksmith-knowledge: esp32,usbc\r\nx-sparksmith-compacted: 3\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{json_body}",
+            json_body.len()
+        );
+        let sse_body = concat!(
+            "data: {\"model\":\"zai-org/GLM-5.3\",\"choices\":[{\"delta\":{\"content\":\"Streamed.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let stream_reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nx-sparksmith-mode: eu-hybrid\r\nx-sparksmith-tier: full\r\nx-sparksmith-phase: routing\r\nx-sparksmith-cache: miss\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{sse_body}",
+            sse_body.len()
+        );
+        let (base, handle) = fixture_server(vec![post_reply, stream_reply])?;
+        let profile = ModelProfile::sparksmith_account("");
+        let endpoint = Endpoint::parse(&base)?;
+        let mut backend = connect_with_key(&profile, &endpoint, Secret::new("ssp_hdr_test"))?;
+        let messages = [Message {
+            role: Role::User,
+            content: vec![Part::text("Plan")],
+        }];
+        let req = ModelRequest {
+            system: "sys",
+            tools: &[],
+            messages: &messages,
+            max_output_tokens: 64,
+            timeout: None,
+            reasoning: None,
+            phase: Some("floorplan"),
+            ai_mode: Some("eu-sovereign"),
+            hub_project: None,
+        };
+        let post_out = backend.send(&req)?;
+        let meta = post_out
+            .relay_meta
+            .ok_or_else(|| Error::Protocol("missing POST relay_meta".into()))?;
+        assert_eq!(meta.mode.as_deref(), Some("eu-sovereign"));
+        assert_eq!(meta.harness.as_deref(), Some("glm"));
+        assert_eq!(meta.tier.as_deref(), Some("frontier"));
+        assert_eq!(meta.phase.as_deref(), Some("floorplan"));
+        assert_eq!(meta.cache.as_deref(), Some("hit"));
+        assert_eq!(meta.knowledge, vec!["esp32", "usbc"]);
+        assert_eq!(meta.compacted, Some(3));
+
+        let cancel = AtomicBool::new(false);
+        let stream_out = backend.stream(&req, &mut |_| {}, &cancel)?;
+        let smeta = stream_out
+            .relay_meta
+            .ok_or_else(|| Error::Protocol("missing stream relay_meta".into()))?;
+        assert_eq!(smeta.mode.as_deref(), Some("eu-hybrid"));
+        assert_eq!(smeta.tier.as_deref(), Some("full"));
+        assert_eq!(smeta.phase.as_deref(), Some("routing"));
+        assert_eq!(smeta.cache.as_deref(), Some("miss"));
+        let _ = handle.join();
+        Ok(())
+    }
+
+    #[test]
+    fn ai_preferences_routes_round_trip() -> Result<()> {
+        let get_body = r#"{"ai_mode":"eu-sovereign"}"#;
+        let put_body = r#"{"ai_mode":"frontier"}"#;
+        let proj_body = r#"{"project_ai_mode":"eu-sovereign","effective_ai_mode":"eu-sovereign","locked_sovereign":true,"can_edit":false}"#;
+        let (base, handle) = fixture_server(vec![
+            http_reply("200 OK", "application/json", get_body),
+            http_reply("200 OK", "application/json", put_body),
+            http_reply("200 OK", "application/json", proj_body),
+        ])?;
+        let tok = Secret::new("ssp_pref_test")
+            .ok_or_else(|| Error::Config("missing token".into()))?;
+        let pref = fetch_ai_preferences(&base, &tok, Silence::default())?;
+        assert_eq!(pref.ai_mode, AiPrivacyMode::EuSovereign);
+        let updated = update_ai_preferences(&base, &tok, AiPrivacyMode::Frontier, Silence::default())?;
+        assert_eq!(updated.ai_mode, AiPrivacyMode::Frontier);
+        let proj = fetch_project_ai_preferences(&base, &tok, "acme", "board", Silence::default())?;
+        assert!(proj.locked_sovereign);
+        assert_eq!(proj.effective_ai_mode, AiPrivacyMode::EuSovereign);
+        let seen = handle.join().unwrap_or_default();
+        assert_eq!(seen.len(), 3);
+        assert!(seen[0].to_ascii_lowercase().starts_with("get /v1/account/ai/preferences "));
+        assert!(seen[1].to_ascii_lowercase().starts_with("put /v1/account/ai/preferences "));
+        assert!(seen[2]
+            .to_ascii_lowercase()
+            .starts_with("get /v1/projects/acme/board/ai/preferences "));
         Ok(())
     }
 
@@ -435,6 +741,9 @@ mod tests {
                     max_output_tokens: 64,
                     timeout: None,
                     reasoning: None,
+                    phase: None,
+                    ai_mode: None,
+                    hub_project: None,
                 })
                 .err()
                 .ok_or_else(|| Error::Protocol("expected refusal".into()))?;

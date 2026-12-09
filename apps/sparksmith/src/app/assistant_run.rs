@@ -204,16 +204,18 @@ impl App {
         } else {
             self.chat_grant()
         };
+        let ai_mode = self.assistant.conversation.ai_privacy_mode;
+        let hub_project = self.assistant.conversation.hub_project.clone();
         let started = grant
             .and_then(|(grant, _)| {
-                Ok((
-                    grant,
-                    run_config(
-                        model.profile.clone(),
-                        budget,
-                        self.settings_window.ai.config_dir().as_deref(),
-                    )?,
-                ))
+                let mut config = run_config(
+                    model.profile.clone(),
+                    budget,
+                    self.settings_window.ai.config_dir().as_deref(),
+                )?;
+                config.ai_mode = Some(ai_mode);
+                config.hub_project = hub_project.clone();
+                Ok((grant, config))
             })
             .and_then(|(grant, config)| {
                 let wake = ctx.clone();
@@ -628,6 +630,7 @@ impl App {
             };
             match message {
                 FromRun::Workflow(event) => self.run_event(&event),
+                FromRun::ModelEvent(event) => self.assistant.conversation.apply(event),
                 FromRun::Tool(request) => self.run_or_prepare(ctx, request, false, 1),
                 FromRun::Work(work, done) => {
                     let host = self.files.host_file();
@@ -646,12 +649,26 @@ impl App {
 
     fn run_event(&mut self, event: &WorkflowEvent) {
         match event {
-            WorkflowEvent::Started { run, .. } => {
+            WorkflowEvent::Started {
+                run,
+                workflow,
+                steps,
+                ..
+            } => {
                 if let Some(job) = &mut self.assistant.run {
                     job.run = Some(run.clone());
                 }
+                self.assistant
+                    .conversation
+                    .start_mission_workflow(workflow, steps);
             }
-            WorkflowEvent::Step { .. } => self.assistant.conversation.state = State::Running,
+            WorkflowEvent::Step { step, .. } => {
+                self.assistant.conversation.state = State::Running;
+                self.assistant.conversation.set_mission_step_active(step);
+            }
+            WorkflowEvent::StepDone { step, .. } => {
+                self.assistant.conversation.set_mission_step_done(step);
+            }
             WorkflowEvent::Card { card, .. }
                 if !matches!(
                     card,

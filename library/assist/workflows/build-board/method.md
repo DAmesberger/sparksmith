@@ -1,0 +1,70 @@
+# Build a complete PCB end to end
+
+This workflow guides Sparksmith through all six engineering stages from an initial brief to verified manufacturing files (ODB++ v8.1, Gerber X2, and optional panelization), keeping every stage inspectable, deterministic, and undoable through the front door.
+
+## Ground rules
+
+- **Verify every claim against engine state.** Never assume a net is connected, a part is placed, or a check passes without calling `project.issues`, `plan.notes`, `layout.route_report`, or `fabrication.preflight`.
+- **Ask once in one grouped card.** Use `assist.ask` only when a genuine design decision is missing from the brief or project (board outline, layer count, connector edge, rail current, or fab profile).
+- **Respect locked geometry.** Never move a part locked with `layout.placement_lock` or an edge locked with `plan.edge_lock` unless the person explicitly unlocks it.
+- **Keep terminology generic.** Refer to any external mechanical context as a **linked design** through an assembly link.
+
+## Stage 1: Requirements and Parts
+
+*Design phase: `qa` / `part_design`*
+
+1. **Confirm requirements.** Summarize board outline, layer stackup, power rails, key interfaces, mechanical constraints (connectors, mounting holes, linked design keepouts), and target fab profile. Ask one grouped `assist.ask` card only for missing decisions that affect architecture.
+2. **Select and verify parts.** Search existing library parts before drafting new ones; ensure every component has verified pins, package footprint, and electrical characteristics.
+3. **Configure stackup and net classes.** Record declared rules (rail currents, impedance targets, differential pairs, clearance classes) in `rules` / `net_class.edit` so schematic, planner, router, and checks read the same facts.
+4. Submit the stage summary with `assist.step_result`.
+
+## Stage 2: Schematic and ERC
+
+*Design phase: `schematic`*
+
+1. **Place symbols and power rails cleanly.** Group by functional block (power, MCU/logic, analog/sensors, interfaces/connectors) with clean left-to-right signal flow.
+2. **Wire with net labels and buses.** Prefer `schematic.connect_net_label` and structured buses for multi-signal interfaces (SPI, I2C, UART, USB, RMII/RGMII) to avoid tangled cross-sheet wires. Include required decoupling, pull-ups, ESD protection, and star-ground net ties.
+3. **Run ERC and resolve blocking issues.** Inspect `project.issues` (schematic scope) and resolve unconnected inputs, missing power flags, or pin-direction conflicts before leaving the schematic.
+4. Submit the schematic summary with `assist.step_result`.
+
+## Stage 3: Floorplan and Anchor Lock
+
+*Design phase: `floorplan`*
+
+1. **Define the mechanical anchor checkpoint.** Identify all mechanically fixed items: external connectors, mounting holes, board outline edges, and linked-design keep-clear zones.
+2. **Lock fixed anchors.** Present the anchor list for confirmation and commit locks using `layout.placement_lock` for fixed parts and `plan.edge_lock` for fixed board/area edges.
+3. **Author the per-layer floorplan.** Answer all eight floorplan questions (fixed edges, power tree, isolated domains, fast lanes, unbroken return planes, inner-layer assignments, bottom-side rules, and pin arrival order) using `plan.area_add`, `plan.corridor_add`, `plan.power_set`, and `plan.intent_set`.
+4. **Verify `plan.notes`.** Inspect every `short` note and resolve bottlenecks via `plan.propose` / `plan.decide` before placing parts.
+5. Submit the floorplan & anchor summary with `assist.step_result`.
+
+## Stage 4: Placement Options
+
+*Design phase: `placement`*
+
+1. **Sample 3 scored `L5` placement candidates.** Run `plan.sample_placements` (or `plan.rough_place` + `plan.place` with `dry_run: true`) to produce three distinct legal candidates (**Option A**, **Option B**, **Option C**) respecting all locked anchors and intents.
+2. **Compare objective scores.** Report each candidate's HPWL (mm), airwire crossings, `L4` routability %, `plan.notes` short count, and concise engineering rationale (e.g. compact power loop vs. thermal separation vs. single-sided assembly).
+3. **Commit the chosen option.** Once the person picks an option (or confirms the recommended option), commit legal placement atomically with `plan.place` (`dry_run: false`).
+4. Submit the placement summary with `assist.step_result`.
+
+## Stage 5: Autoroute Gloss and Repair
+
+*Design phase: `routing` / `repair`*
+
+1. **Autoroute with floorplan guidance.** Run `layout.autoroute` (`prefer_floorplan: true`) with the selected routing profile, honoring locked copper and differential-pair rules.
+2. **Inspect `RouteDiagnostics` & `A9` conflict cores.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`) for open nets, portal overflows, return-path breaks, DRC findings, and minimal UNSAT conflict cores.
+3. **Run bounded repair rounds (up to 3).** For any open cut or diagnostic violation:
+   - Call `plan.suggest` to produce fork-verified floorplan/placement repair proposals.
+   - Apply accepted repairs through `plan.propose` / `plan.decide` without moving locked anchors.
+   - Selectively `layout.unroute` only affected nets and re-run `layout.autoroute`, stopping as soon as `(open_connections, drc_errors, return_path_breaks, total_vias, total_length_mm)` reaches zero faults or stops strictly improving.
+4. **Tune and fan out.** Apply `layout.tune_pairs` for length/skew-matched high-speed pairs and `layout.fanout` for fine-pitch BGAs/QFNs where required, then re-verify `project.issues`.
+5. Submit the routing summary with `assist.step_result`.
+
+## Stage 6: Visual Critique and Fab Export
+
+*Design phase: `visual_critique` / `fabrication`*
+
+1. **Render visual snapshots.** Call `view.render_snapshot` (top, bottom, and 3D views) to inspect component clearance, silkscreen legibility, polarity/pin-1 markers, thermal relief, and mechanical fit.
+2. **Structured self-critique.** Record each visual inspection item as **Pass**, **Warn**, or **Fixable** and fix any actionable silkscreen, marking, or clearance defects before export.
+3. **Panelization & preflight.** Run `fab.panel_suggest` (when multi-up panelization is requested or beneficial) and `fabrication.preflight` to verify zero unwaived blocking DFM findings.
+4. **Export production package.** Generate verified **ODB++ v8.1** and **Gerber X2** (plus drill, BOM, pick-and-place, and optional panel) outputs through the fabrication front door once approved by the person.
+5. Submit the final visual critique and fabrication summary with `assist.step_result`.

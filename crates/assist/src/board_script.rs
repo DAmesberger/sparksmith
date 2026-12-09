@@ -94,6 +94,7 @@ impl ModelBackend for Scripted {
                 stop: StopReason::EndTurn,
                 usage,
                 usage_estimated: true,
+                relay_meta: None,
             });
         };
         let content = step(request.messages)
@@ -113,6 +114,7 @@ impl ModelBackend for Scripted {
             stop: StopReason::ToolCalls,
             usage,
             usage_estimated: true,
+            relay_meta: None,
         })
     }
     fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {

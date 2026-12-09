@@ -28,7 +28,7 @@ use crate::kit::severity::Level;
 use serde_json::{Value, json};
 use sparksmith_assist::chat::{ChatConfig, End, Outcome, ReachProfile};
 use sparksmith_assist::desk::{self, Called};
-use sparksmith_assist::model::{Connection, KeySource, Message, Part, Provider};
+use sparksmith_assist::model::{Connection, DesignPhase, KeySource, Message, Part, Provider};
 use sparksmith_assist::settings::{self as ai, AssistSettings, Limits, Permissions, Rule, Shipped};
 use sparksmith_automation::front::{self, Answer, Asker, Call, CallCx, NoOne, Surface};
 use sparksmith_automation::workflow::ask::AskReply;
@@ -503,6 +503,350 @@ impl App {
                 self.pcb.set_preview_proposal(Some(proposal));
                 self.pcb.frame_proposal(self.engine.project(), proposal);
             }
+            Action::SelectPrivacyMode(mode) => {
+                if !self.assistant.conversation.locked_sovereign {
+                    self.assistant.conversation.ai_privacy_mode = mode;
+                }
+            }
+            Action::MissionAnchorLock {
+                card_id,
+                refdes,
+                edge_ids,
+                skip,
+            } => self.mission_anchor_lock(card_id, &refdes, &edge_ids, skip),
+            Action::MissionPlacementApply {
+                card_id,
+                option_index,
+            } => self.mission_placement_apply(card_id, option_index),
+            Action::MissionAutorouteSuggest { card_id } => self.mission_autoroute_suggest(card_id),
+            Action::MissionAutorouteApplyRepair {
+                card_id,
+                proposal_id,
+            } => self.mission_autoroute_apply_repair(card_id, proposal_id),
+            Action::MissionVisualRefresh { card_id } => self.mission_visual_refresh(card_id),
+            Action::MissionGenerateFab { card_id } => self.mission_generate_fab(card_id),
+        }
+    }
+
+    /// Runs a sequence of front-door calls inside a single undoable turn
+    /// (`project.turn_begin` .. `project.turn_end`) as the built-in agent.
+    fn run_mission_front_door(
+        &mut self,
+        label: &str,
+        calls: Vec<(String, Value)>,
+    ) -> Result<Vec<Value>, String> {
+        let (grant, _) = self.chat_grant()?;
+        let path = self.files.path().map(std::path::Path::to_path_buf);
+        let (mut window, engine, assistant) = self.window_for_assistant(None);
+        assistant.session.lend(engine, path.as_deref(), |session| {
+            let begun = front::envelope(session.call(
+                CallCx {
+                    who: Principal::LocalAgent { grant: &grant },
+                    asker: &mut NoOne,
+                    verbose: false,
+                    window: None,
+                },
+                call("project.turn_begin", json!({"label": label})),
+            ));
+            let Some(turn) = begun["result"]["turn"].as_str().map(str::to_owned) else {
+                let why = begun["error"]["message"]
+                    .as_str()
+                    .unwrap_or("could not open undoable turn")
+                    .to_owned();
+                return Err(why);
+            };
+            let mut results = Vec::with_capacity(calls.len());
+            let mut failed: Option<String> = None;
+            for (entry, params) in calls {
+                let mut req = call(&entry, params);
+                req.turn = Some(turn.clone());
+                let reply = front::envelope(session.call(
+                    CallCx {
+                        who: Principal::LocalAgent { grant: &grant },
+                        asker: &mut NoOne,
+                        verbose: false,
+                        window: Some(&mut window),
+                    },
+                    req,
+                ));
+                if reply["ok"] == true {
+                    results.push(reply["result"].clone());
+                } else {
+                    failed = Some(
+                        reply["error"]["message"]
+                            .as_str()
+                            .unwrap_or("command refused")
+                            .to_owned(),
+                    );
+                    break;
+                }
+            }
+            let _ = session.call(
+                CallCx {
+                    who: Principal::LocalAgent { grant: &grant },
+                    asker: &mut NoOne,
+                    verbose: false,
+                    window: None,
+                },
+                call("project.turn_end", json!({"turn": turn})),
+            );
+            match failed {
+                Some(why) => Err(why),
+                None => Ok(results),
+            }
+        })
+    }
+
+    fn mission_anchor_lock(
+        &mut self,
+        card_id: u64,
+        refdes: &[String],
+        edge_ids: &[u64],
+        skip: bool,
+    ) {
+        if skip {
+            if let Some(card) = self.assistant.conversation.anchor_lock_mut(card_id) {
+                card.status_note = Some("Skipped anchor lock checkpoint.".into());
+            }
+            self.assistant.notes.push(
+                "The person skipped the mechanical anchor lock checkpoint; continue to placement."
+                    .into(),
+            );
+            return;
+        }
+        let mut ops = Vec::new();
+        for name in refdes {
+            if let Some(inst) = self
+                .engine
+                .project()
+                .instances
+                .iter()
+                .find(|i| i.designator == *name)
+            {
+                ops.push((
+                    "layout.placement_lock".to_owned(),
+                    json!({"instance": inst.id, "locked": true}),
+                ));
+            }
+        }
+        if !edge_ids.is_empty() {
+            ops.push((
+                "plan.edge_lock".to_owned(),
+                json!({"layer": "Top", "edges": edge_ids, "locked": true}),
+            ));
+        }
+        let locked_count = refdes.len() + edge_ids.len();
+        let outcome = if ops.is_empty() {
+            Ok(Vec::new())
+        } else {
+            self.run_mission_front_door("Lock mechanical anchors", ops)
+        };
+        match outcome {
+            Ok(_) => {
+                let status = format!("Locked {locked_count} anchor(s) in 1 undo step.");
+                if let Some(card) = self.assistant.conversation.anchor_lock_mut(card_id) {
+                    card.status_note = Some(status.clone());
+                }
+                self.assistant.conversation.active_phase = Some(DesignPhase::Placement);
+                self.assistant.notes.push(format!(
+                    "Anchor lock checkpoint completed ({status}). Proceed to placement."
+                ));
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Anchor lock refused: {why}"));
+                self.assistant
+                    .notes
+                    .push(format!("Anchor lock failed: {why}"));
+            }
+        }
+    }
+
+    fn mission_placement_apply(&mut self, card_id: u64, option_index: usize) {
+        let Some((label, params)) = self
+            .assistant
+            .conversation
+            .placement_picker_mut(card_id)
+            .and_then(|card| card.options.get(option_index))
+            .map(|opt| (opt.label.clone(), opt.params.clone()))
+        else {
+            return;
+        };
+        let mut place_params = match params {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        place_params.insert(
+            "expected_revision".into(),
+            json!(self.engine.revision()),
+        );
+        place_params.insert("dry_run".into(), json!(false));
+        match self.run_mission_front_door(
+            &format!("Apply {label}"),
+            vec![("plan.place".to_owned(), Value::Object(place_params))],
+        ) {
+            Ok(_) => {
+                let status = format!("Applied {label} in 1 undo step.");
+                if let Some(card) = self.assistant.conversation.placement_picker_mut(card_id) {
+                    card.status_note = Some(status.clone());
+                }
+                self.assistant.conversation.active_phase = Some(DesignPhase::Routing);
+                self.assistant.notes.push(format!(
+                    "The person applied placement {label} ({status}). Proceed to autorouting."
+                ));
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Placement {label} refused: {why}"));
+                self.assistant
+                    .notes
+                    .push(format!("Applying {label} failed: {why}"));
+            }
+        }
+    }
+
+    fn mission_autoroute_suggest(&mut self, card_id: u64) {
+        match self.run_mission_front_door(
+            "Suggest routing repairs",
+            vec![("plan.suggest".to_owned(), json!({}))],
+        ) {
+            Ok(replies) => {
+                let summary = replies
+                    .first()
+                    .and_then(|r| r["suggestions"].as_array())
+                    .and_then(|list| list.first())
+                    .and_then(|first| first["summary"].as_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "Staged floorplan repair suggestion ready.".into());
+                let open_id = self
+                    .engine
+                    .project()
+                    .floorplan
+                    .proposals
+                    .iter()
+                    .rev()
+                    .find(|p| p.status == sparksmith_core::model::floorplan::ProposalStatus::Open)
+                    .map(|p| p.id);
+                if let Some(card) = self.assistant.conversation.autoroute_repair_mut(card_id) {
+                    card.repair_summary = Some(summary.clone());
+                    if open_id.is_some() {
+                        card.proposal_id = open_id;
+                    }
+                }
+                self.assistant.conversation.active_phase = Some(DesignPhase::Repair);
+                self.assistant
+                    .notes
+                    .push(format!("plan.suggest completed: {summary}"));
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Suggest fixes refused: {why}"));
+            }
+        }
+    }
+
+    fn mission_autoroute_apply_repair(
+        &mut self,
+        card_id: u64,
+        proposal_id: Option<sparksmith_core::Id>,
+    ) {
+        let target = proposal_id.or_else(|| {
+            self.engine
+                .project()
+                .floorplan
+                .proposals
+                .iter()
+                .rev()
+                .find(|p| p.status == sparksmith_core::model::floorplan::ProposalStatus::Open)
+                .map(|p| p.id)
+        });
+        let Some(proposal) = target else {
+            self.say(
+                Level::Warning,
+                "No open repair proposal to apply; click Suggest fixes first.",
+            );
+            return;
+        };
+        let params = json!({
+            "proposal": proposal,
+            "outcome": "accepted",
+            "by": "person",
+            "note": "Applied from Mission Control autoroute repair card"
+        });
+        match self.run_mission_front_door(
+            "Apply routing repair",
+            vec![("plan.decide".to_owned(), params)],
+        ) {
+            Ok(_) => {
+                let status = "Applied routing repair in 1 undo step.".to_owned();
+                if let Some(card) = self.assistant.conversation.autoroute_repair_mut(card_id) {
+                    card.status_note = Some(status.clone());
+                }
+                self.assistant.conversation.active_phase = Some(DesignPhase::Routing);
+                self.assistant.notes.push(
+                    "The person applied the staged routing repair via plan.decide; re-route affected nets and verify."
+                        .into(),
+                );
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Apply repair refused: {why}"));
+            }
+        }
+    }
+
+    fn mission_visual_refresh(&mut self, card_id: u64) {
+        if sparksmith_automation::session::metadata::find("view.render_snapshot").is_some() {
+            match self.run_mission_front_door(
+                "Render visual critique snapshot",
+                vec![("view.render_snapshot".to_owned(), json!({"view": "3d"}))],
+            ) {
+                Ok(_) => {
+                    if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id)
+                    {
+                        card.snapshot_caption = "Snapshot refreshed.".into();
+                    }
+                    self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
+                    self.assistant
+                        .notes
+                        .push("Visual critique snapshot refreshed via view.render_snapshot.".into());
+                    return;
+                }
+                Err(why) => {
+                    self.say(Level::Warning, format!("Snapshot render refused: {why}"));
+                    return;
+                }
+            }
+        }
+        self.assistant
+            .notes
+            .push("The person requested a fresh visual critique snapshot.".into());
+    }
+
+    fn mission_generate_fab(&mut self, card_id: u64) {
+        let entry = if sparksmith_automation::session::metadata::find("fabrication.generate")
+            .is_some()
+        {
+            "fabrication.generate"
+        } else {
+            "fabrication.preflight"
+        };
+        match self.run_mission_front_door(
+            "Generate fabrication package",
+            vec![(entry.to_owned(), json!({}))],
+        ) {
+            Ok(_) => {
+                let status = format!("Completed {entry} cleanly.");
+                if let Some(card) = self.assistant.conversation.visual_critique_fab_mut(card_id) {
+                    card.status_note = Some(status.clone());
+                }
+                self.assistant.conversation.active_phase = Some(DesignPhase::Fabrication);
+                self.assistant
+                    .notes
+                    .push(format!("Fabrication step finished ({status})."));
+            }
+            Err(why) => {
+                self.say(Level::Warning, format!("Fabrication refused: {why}"));
+                self.assistant
+                    .notes
+                    .push(format!("Fabrication generation refused: {why}"));
+            }
         }
     }
 
@@ -597,7 +941,7 @@ impl App {
             .config_dir()
             .as_deref()
             .map(sparksmith_assist::profile::user_folder);
-        let config = match ChatConfig::with_profiles(
+        let mut config = match ChatConfig::with_profiles(
             &library,
             model.profile.clone(),
             budget,
@@ -645,6 +989,16 @@ impl App {
             return;
         };
         let context = context["result"].clone();
+        let context_summary = assistant::context_line(&context);
+        let inferred_phase = self
+            .assistant
+            .conversation
+            .active_phase
+            .unwrap_or_else(|| DesignPhase::infer_from_context(&context_summary));
+        self.assistant.conversation.active_phase = Some(inferred_phase);
+        config.initial_phase = Some(inferred_phase);
+        config.ai_mode = Some(self.assistant.conversation.ai_privacy_mode);
+        config.hub_project = self.assistant.conversation.hub_project.clone();
         self.assistant.turn = Some(OpenTurn::new(turn, label, &self.engine));
         // The message's files: attached to the conversation (a workflow's
         // files input is filled from them) and named to the model.
@@ -656,7 +1010,7 @@ impl App {
             .collect();
         self.assistant.conversation.sent(
             text.clone(),
-            assistant::context_line(&context),
+            context_summary,
             names.clone(),
         );
         self.assistant.composer.clear();

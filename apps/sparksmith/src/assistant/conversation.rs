@@ -3,7 +3,7 @@
 //! the column's header names. No egui here.
 use serde_json::Value;
 use sparksmith_assist::chat::{self, CallState, Event, Hit, Use};
-use sparksmith_assist::model::Provider;
+use sparksmith_assist::model::{AiPrivacyMode, DesignPhase, Provider, RelayTelemetry};
 use sparksmith_assist::settings::Limits;
 use sparksmith_assist::usage::{Usage, estimate_byo_usd, format_usd_estimate};
 
@@ -160,6 +160,137 @@ pub struct LimitStop {
     pub continued: bool,
 }
 
+/// Status of a Mission-Control workflow step in the chat header bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MissionStepState {
+    Pending,
+    Active,
+    Done,
+    Warning,
+}
+
+/// One step in the Mission-Control header checklist.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissionStep {
+    pub id: String,
+    pub title: String,
+    pub state: MissionStepState,
+}
+
+/// Kind of mechanical anchor shown on an [`AnchorLockCard`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnchorKind {
+    Connector,
+    MountingHole,
+    BoardEdge,
+    Keepout,
+}
+
+/// One candidate mechanical anchor in [`AnchorLockCard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorItem {
+    pub id: String,
+    pub label: String,
+    pub kind: AnchorKind,
+    pub detail: String,
+    pub already_locked: bool,
+    /// Optional component refdes for `layout.placement_lock`.
+    pub refdes: Option<String>,
+    /// Optional floorplan edge id for `plan.edge_lock`.
+    pub edge_id: Option<u64>,
+}
+
+/// Interactive Mechanical Anchor & Lock checkpoint card in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchorLockCard {
+    pub id: u64,
+    pub title: String,
+    pub summary: String,
+    pub anchors: Vec<AnchorItem>,
+    pub selected: Vec<String>,
+    pub status_note: Option<String>,
+}
+
+/// One scored `L5` placement option in [`PlacementPickerCard`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementOption {
+    pub label: String,
+    pub title: String,
+    pub hpwl_mm: f64,
+    pub airwire_crossings: u32,
+    pub routability_pct: u8,
+    pub plan_notes_short: u32,
+    pub plan_notes_label: String,
+    pub rationale: String,
+    pub recommended: bool,
+    /// Parameters forwarded to `plan.place` when applied.
+    pub params: Value,
+}
+
+/// 3-option scored `L5` Placement & Floorplan picker card in the transcript.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacementPickerCard {
+    pub id: u64,
+    pub title: String,
+    pub summary: String,
+    pub options: Vec<PlacementOption>,
+    pub status_note: Option<String>,
+}
+
+/// One exact `A9` minimal UNSAT conflict core in [`AutorouteRepairCard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictCoreItem {
+    pub id: String,
+    pub nets: String,
+    pub region: String,
+    pub detail: String,
+}
+
+/// Live autoroute / `RouteDiagnostics` repair card in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutorouteRepairCard {
+    pub id: u64,
+    pub title: String,
+    pub open_nets: u32,
+    pub portal_overflows: u32,
+    pub return_path_breaks: u32,
+    pub drc_errors: u32,
+    pub conflict_cores: Vec<ConflictCoreItem>,
+    pub repair_summary: Option<String>,
+    pub proposal_id: Option<sparksmith_core::Id>,
+    pub status_note: Option<String>,
+}
+
+/// Status of one visual self-critique item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CritiqueState {
+    Pass,
+    Warn,
+    Fixable,
+}
+
+/// One visual self-critique checklist entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CritiqueItem {
+    pub state: CritiqueState,
+    pub title: String,
+    pub detail: String,
+}
+
+/// Embedded snapshot preview + visual critique + fab export CTA card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VisualCritiqueFabCard {
+    pub id: u64,
+    pub title: String,
+    /// Optional managed egui texture handle id + `(width, height)`.
+    pub snapshot: Option<(u64, u32, u32)>,
+    pub snapshot_caption: String,
+    pub items: Vec<CritiqueItem>,
+    pub fab_summary: String,
+    pub blocking_count: u32,
+    pub status_note: Option<String>,
+}
+
 /// One item of the transcript.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -187,6 +318,14 @@ pub enum Item {
     Run(u64),
     /// A floorplan proposal card (`project.floorplan.proposals` by id).
     Proposal(sparksmith_core::Id),
+    /// Interactive Mechanical Anchor & Lock checkpoint card.
+    AnchorLock(AnchorLockCard),
+    /// 3-option scored `L5` Placement & Floorplan picker card.
+    PlacementPicker(PlacementPickerCard),
+    /// Live autoroute diagnostics & repair loop card.
+    AutorouteRepair(AutorouteRepairCard),
+    /// Embedded snapshot preview, visual critique checklist, and Fab CTA card.
+    VisualCritiqueFab(VisualCritiqueFabCard),
     /// The divider where the chat condensed what the model is sent
     /// (`docs/assistant-panel.md` §6.5): its line, and the kept record it
     /// unfolds to. The transcript above is unchanged.
@@ -217,6 +356,21 @@ pub struct Conversation {
     spent_usd_complete: bool,
     /// The person's limits the turn running was given, if they set any.
     pub limits: Option<Limits>,
+    /// Latest `x-sparksmith-*` telemetry returned by `ai.sparksmith.io`;
+    /// `None` when offline or using a BYO/local provider.
+    pub relay_telemetry: Option<RelayTelemetry>,
+    /// Current inferred or relay-confirmed design phase.
+    pub active_phase: Option<DesignPhase>,
+    /// Live step progress checklist for Mission Control.
+    pub mission_checklist: Vec<MissionStep>,
+    /// Selected AI privacy routing mode when connected to `ai.sparksmith.io`.
+    pub ai_privacy_mode: AiPrivacyMode,
+    /// True when the linked Hub project hard-locks `eu-sovereign`.
+    pub locked_sovereign: bool,
+    /// Optional `{publisher}/{project}` slug sent in `X-Sparksmith-Project`.
+    pub hub_project: Option<String>,
+    /// Active workflow id (for inferring step phases).
+    pub active_workflow_id: Option<String>,
     /// The reply and reasoning items the current request's deltas grow.
     reply_at: Option<usize>,
     reasoning_at: Option<usize>,
@@ -237,6 +391,13 @@ impl Default for Conversation {
             spent_usd: None,
             spent_usd_complete: true,
             limits: None,
+            relay_telemetry: None,
+            active_phase: None,
+            mission_checklist: Vec::new(),
+            ai_privacy_mode: AiPrivacyMode::default(),
+            locked_sovereign: false,
+            hub_project: None,
+            active_workflow_id: None,
             reply_at: None,
             reasoning_at: None,
             next_id: 1,
@@ -373,6 +534,15 @@ impl Conversation {
                     "Older tool replies the model had read were cleared; it asks again when it needs them.".into()
                 }),
             }),
+            Event::RelayTelemetry(meta) => {
+                if let Some(phase) = meta.phase.as_deref().and_then(DesignPhase::parse_header) {
+                    self.active_phase = Some(phase);
+                }
+                if let Some(mode) = meta.mode.as_deref().and_then(AiPrivacyMode::parse_header) {
+                    self.ai_privacy_mode = mode;
+                }
+                self.relay_telemetry = Some(meta);
+            }
             // Internal harness nudges stay in diagnostics/traces rather than
             // cluttering the user's chat transcript.
             Event::Nudged { .. } | Event::Response { .. } | Event::Warning(_) => {}
@@ -438,9 +608,19 @@ impl Conversation {
         match state {
             CallState::Writing => row.state = RowState::Writing,
             CallState::Running { input } => {
+                let entry = input["name"].as_str().or_else(|| {
+                    input["operations"]
+                        .as_array()
+                        .and_then(|ops| ops.last())
+                        .and_then(|op| op["op"].as_str())
+                });
+                let inferred = DesignPhase::infer_from_tool_call(name, entry);
                 row.line = call_line(name, &input);
                 row.input = detail(&serde_json::to_string_pretty(&input).unwrap_or_default());
                 row.state = RowState::Running;
+                if let Some(phase) = inferred {
+                    self.active_phase = Some(phase);
+                }
             }
             CallState::Done { reply, .. } => {
                 row.reply = detail(&reply);
@@ -476,6 +656,74 @@ impl Conversation {
             Item::Summary(card) if card.id == id => Some(card),
             _ => None,
         })
+    }
+
+    pub fn anchor_lock_mut(&mut self, id: u64) -> Option<&mut AnchorLockCard> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::AnchorLock(card) if card.id == id => Some(card),
+            _ => None,
+        })
+    }
+
+    pub fn placement_picker_mut(&mut self, id: u64) -> Option<&mut PlacementPickerCard> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::PlacementPicker(card) if card.id == id => Some(card),
+            _ => None,
+        })
+    }
+
+    pub fn autoroute_repair_mut(&mut self, id: u64) -> Option<&mut AutorouteRepairCard> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::AutorouteRepair(card) if card.id == id => Some(card),
+            _ => None,
+        })
+    }
+
+    pub fn visual_critique_fab_mut(&mut self, id: u64) -> Option<&mut VisualCritiqueFabCard> {
+        self.items.iter_mut().find_map(|item| match item {
+            Item::VisualCritiqueFab(card) if card.id == id => Some(card),
+            _ => None,
+        })
+    }
+
+    /// Populates the Mission-Control checklist when a workflow run starts.
+    pub fn start_mission_workflow(
+        &mut self,
+        workflow_id: &str,
+        steps: &[sparksmith_assist::workflow::event::StepRow],
+    ) {
+        self.active_workflow_id = Some(workflow_id.to_owned());
+        self.mission_checklist = steps
+            .iter()
+            .map(|s| MissionStep {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                state: MissionStepState::Pending,
+            })
+            .collect();
+    }
+
+    /// Marks the active step in the Mission-Control checklist and updates the
+    /// active design phase from the workflow step id.
+    pub fn set_mission_step_active(&mut self, step_id: &str) {
+        let wf = self.active_workflow_id.as_deref().unwrap_or_default();
+        self.active_phase = Some(DesignPhase::infer_from_workflow_step(wf, step_id));
+        for step in &mut self.mission_checklist {
+            if step.id == step_id {
+                step.state = MissionStepState::Active;
+            } else if step.state == MissionStepState::Active {
+                step.state = MissionStepState::Done;
+            }
+        }
+    }
+
+    /// Marks a workflow step completed in the Mission-Control checklist.
+    pub fn set_mission_step_done(&mut self, step_id: &str) {
+        for step in &mut self.mission_checklist {
+            if step.id == step_id {
+                step.state = MissionStepState::Done;
+            }
+        }
     }
 
     /// A turn ended: its card, with what the turn and the conversation

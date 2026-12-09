@@ -35,6 +35,7 @@ mod icon_set;
 pub mod items;
 mod kit;
 pub mod list;
+pub mod mission_cards;
 mod proj;
 pub mod severity;
 #[cfg(test)]

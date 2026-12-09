@@ -55,6 +55,7 @@ fn reply(content: Vec<Part>, stop: StopReason) -> ModelReply {
             ..Usage::default()
         },
         usage_estimated: false,
+        relay_meta: None,
     }
 }
 
@@ -856,5 +857,105 @@ fn each_prompt_that_reads_tool_output_treats_it_as_data() -> Fallible {
     ] {
         assert!(text.contains(rule), "the {name} prompt lacks {rule:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn turn_tracks_phase_across_tool_calls_and_emits_relay_telemetry() -> Fallible {
+    use crate::model::{AiPrivacyMode, DesignPhase, RelayTelemetry};
+    struct CapturingModel {
+        phases: Vec<Option<String>>,
+        modes: Vec<Option<String>>,
+        projects: Vec<Option<String>>,
+        replies: VecDeque<ModelReply>,
+    }
+    impl ModelBackend for CapturingModel {
+        fn label(&self) -> String {
+            "capturing".into()
+        }
+        fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
+            self.phases.push(request.phase.map(str::to_owned));
+            self.modes.push(request.ai_mode.map(str::to_owned));
+            self.projects.push(request.hub_project.map(str::to_owned));
+            self.replies
+                .pop_front()
+                .ok_or_else(|| Error::Protocol("no more replies".into()))
+        }
+        fn count_prompt_tokens(&mut self, _: &ModelRequest<'_>) -> Result<Option<u64>> {
+            Ok(None)
+        }
+    }
+    let mut first = calls(vec![call(
+        "c1",
+        "act",
+        json!({"name": "layout.autoroute", "params": {}}),
+    )]);
+    first.relay_meta = Some(RelayTelemetry {
+        mode: Some("eu-sovereign".into()),
+        tier: Some("frontier".into()),
+        phase: Some("floorplan".into()),
+        cache: Some("hit".into()),
+        knowledge: vec!["usbc".into()],
+        ..RelayTelemetry::default()
+    });
+    let mut second = text("Routed cleanly.");
+    second.relay_meta = Some(RelayTelemetry {
+        mode: Some("eu-sovereign".into()),
+        tier: Some("frontier".into()),
+        phase: Some("routing".into()),
+        cache: Some("hit".into()),
+        ..RelayTelemetry::default()
+    });
+    let mut model = CapturingModel {
+        phases: Vec::new(),
+        modes: Vec::new(),
+        projects: Vec::new(),
+        replies: VecDeque::from([first, second]),
+    };
+    let mut cfg = config()?;
+    cfg.initial_phase = Some(DesignPhase::Floorplan);
+    cfg.ai_mode = Some(AiPrivacyMode::EuSovereign);
+    cfg.hub_project = Some("acme/sensor-board".into());
+    struct OkTools;
+    impl Tools for OkTools {
+        fn call(&mut self, _verb: &str, _input: &Value) -> Value {
+            json!({"ok": true, "result": {"routed": 4}})
+        }
+    }
+    let mut history = Vec::new();
+    let mut tools = OkTools;
+    let mut telemetry = Vec::new();
+    let outcome = turn(
+        &cfg,
+        &mut model,
+        &mut history,
+        vec![Part::text("Route the board")],
+        &mut tools,
+        &mut |event| {
+            if let Event::RelayTelemetry(meta) = event {
+                telemetry.push(meta);
+            }
+        },
+        &AtomicBool::new(false),
+    );
+    assert_eq!(outcome.end, End::Answered);
+    assert_eq!(
+        model.phases,
+        vec![Some("floorplan".into()), Some("routing".into())]
+    );
+    assert_eq!(
+        model.modes,
+        vec![Some("eu-sovereign".into()), Some("eu-sovereign".into())]
+    );
+    assert_eq!(
+        model.projects,
+        vec![
+            Some("acme/sensor-board".into()),
+            Some("acme/sensor-board".into())
+        ]
+    );
+    assert_eq!(telemetry.len(), 2);
+    assert_eq!(telemetry[0].phase.as_deref(), Some("floorplan"));
+    assert_eq!(telemetry[1].phase.as_deref(), Some("routing"));
     Ok(())
 }

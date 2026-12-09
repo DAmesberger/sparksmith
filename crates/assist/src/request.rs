@@ -177,6 +177,9 @@ impl Driver<'_> {
             max_output_tokens: request.max_output_tokens,
             timeout: allowance.duration,
             reasoning: None,
+            phase: request.phase,
+            ai_mode: request.ai_mode,
+            hub_project: request.hub_project,
         };
         let n = self.tally.requests.saturating_add(1);
         (self.events)(Event::Request {
@@ -231,6 +234,9 @@ impl Driver<'_> {
             seconds,
         });
         (self.events)(Event::Usage(meter(self.tally, self.budget, self.started)));
+        if let Some(ref meta) = reply.relay_meta {
+            (self.events)(Event::RelayTelemetry(meta.clone()));
+        }
         let terminal = if self.cancel.load(Ordering::Relaxed) {
             reply.stop = StopReason::Stopped;
             None
@@ -313,6 +319,7 @@ mod tests {
                     ..Usage::default()
                 },
                 usage_estimated: false,
+                relay_meta: None,
             })
         }
     }
@@ -345,6 +352,9 @@ mod tests {
                 max_output_tokens: 100,
                 timeout: None,
                 reasoning: None,
+                phase: None,
+                ai_mode: None,
+                hub_project: None,
             };
             assert_eq!(driver.send(&request, 10, false).is_err(), fail);
             assert!(matches!(
@@ -396,6 +406,9 @@ mod tests {
                 max_output_tokens: 10,
                 timeout: None,
                 reasoning: None,
+                phase: None,
+                ai_mode: None,
+                hub_project: None,
             };
             assert!(driver.send(&request, 10, false).is_err());
             assert_eq!(model.calls, 0);

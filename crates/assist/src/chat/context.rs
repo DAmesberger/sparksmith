@@ -994,6 +994,9 @@ pub fn summarise(
         max_output_tokens,
         timeout: None,
         reasoning: None,
+        phase: None,
+        ai_mode: None,
+        hub_project: None,
     };
     let reply = send(&request)?;
     if reply.stop != StopReason::EndTurn {

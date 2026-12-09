@@ -64,7 +64,37 @@ impl<W: Wire> OpenAiBackend<W> {
             stop: StopReason::Stopped,
             usage: Usage::default(),
             usage_estimated: false,
+            relay_meta: None,
         })
+    }
+
+    /// Sparksmith AI relay request headers (`X-Sparksmith-*`).
+    /// STRICT INVARIANT: sent ONLY when `Provider::SparksmithAccount` — NEVER
+    /// leaked to BYO OpenAI/Anthropic/OpenRouter/local endpoints.
+    fn relay_headers<'a>(&self, request: &'a ModelRequest<'a>) -> Vec<(&'static str, &'a str)> {
+        if self.profile.provider != super::Provider::SparksmithAccount {
+            return Vec::new();
+        }
+        let mut headers = Vec::with_capacity(3);
+        if let Some(phase) = request.phase.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push(("X-Sparksmith-Phase", phase));
+        }
+        if let Some(mode) = request.ai_mode.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push(("X-Sparksmith-Mode", mode));
+        }
+        if let Some(project) = request.hub_project.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push(("X-Sparksmith-Project", project));
+        }
+        headers
+    }
+
+    /// Reads `x-sparksmith-*` response telemetry headers when connected to
+    /// `Provider::SparksmithAccount`.
+    fn attach_relay_meta(&self, mut reply: ModelReply) -> ModelReply {
+        if self.profile.provider == super::Provider::SparksmithAccount {
+            reply.relay_meta = super::RelayTelemetry::from_headers(&self.wire.last_response_headers());
+        }
+        reply
     }
 }
 
@@ -560,6 +590,7 @@ pub fn parse_reply(
         stop,
         usage,
         usage_estimated,
+        relay_meta: None,
     })
 }
 
@@ -572,11 +603,12 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
         let started = Instant::now();
         let body = request_body(&self.profile, request, self.completion_field)?;
         let path = "/chat/completions";
+        let headers = self.relay_headers(request);
         self.wire.set_silence(self.profile.silence);
         let response =
             match self
                 .wire
-                .post(path, &[], &body, remaining_time(started, request.timeout)?)
+                .post(path, &headers, &body, remaining_time(started, request.timeout)?)
             {
                 Err(Error::Api {
                     status: 400,
@@ -586,17 +618,18 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
                     self.completion_field = true;
                     let body = request_body(&self.profile, request, true)?;
                     self.wire
-                        .post(path, &[], &body, remaining_time(started, request.timeout)?)?
+                        .post(path, &headers, &body, remaining_time(started, request.timeout)?)?
                 }
                 other => other?,
             };
         let prompt_chars = body["messages"].to_string().len() as u64;
-        self.wire.clean_reply(parse_reply(
+        let reply = parse_reply(
             &response,
             &self.profile.model,
             prompt_chars,
             &mut self.calls,
-        )?)
+        )?;
+        self.wire.clean_reply(self.attach_relay_meta(reply))
     }
 
     fn stream(
@@ -607,6 +640,7 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
     ) -> Result<ModelReply> {
         let started = Instant::now();
         let path = "/chat/completions";
+        let headers = self.relay_headers(request);
         self.wire.set_silence(self.profile.silence);
         let mut redactor = self.wire.redactor();
         let mut emit = |delta| redactor.push(delta, deltas);
@@ -627,7 +661,7 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
             }
             let sent = self.wire.post_stream(
                 path,
-                &[],
+                &headers,
                 &body,
                 remaining_time(started, request.timeout)?,
                 &mut |event| {
@@ -653,12 +687,13 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
         let prompt_chars = body["messages"].to_string().len() as u64;
         let (response, stopped) = match streamed {
             Streamed::Whole(response) => {
-                let reply = self.wire.clean_reply(parse_reply(
+                let parsed = parse_reply(
                     &response,
                     &self.profile.model,
                     prompt_chars,
                     &mut self.calls,
-                )?)?;
+                )?;
+                let reply = self.wire.clean_reply(self.attach_relay_meta(parsed))?;
                 stream::deltas_of(&reply, &mut emit);
                 redactor.finish(true, deltas);
                 return Ok(reply);
@@ -691,7 +726,7 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
             reply.stop = stop;
         }
         redactor.finish(whole, deltas);
-        self.wire.clean_reply(reply)
+        self.wire.clean_reply(self.attach_relay_meta(reply))
     }
 
     fn count_prompt_tokens(&mut self, _request: &ModelRequest<'_>) -> Result<Option<u64>> {
@@ -1083,6 +1118,9 @@ mod tests {
             max_output_tokens: 777,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         };
         let body = request_body(&profile(), &request, false)?;
         assert_eq!(body["max_tokens"], 777);
@@ -1124,6 +1162,9 @@ mod tests {
             max_output_tokens: 777,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         }
     }
 
@@ -1298,6 +1339,9 @@ mod tests {
             max_output_tokens: 777,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         };
         backend.send(&request)?;
         let (path, _, first, _) = &backend.wire.posts[0];
@@ -1306,6 +1350,85 @@ mod tests {
         let (_, _, second, _) = &backend.wire.posts[1];
         assert_eq!(second["max_completion_tokens"], 777);
         assert!(second.get("max_tokens").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn sparksmith_headers_sent_only_for_sparksmith_account_and_response_telemetry_captured()
+    -> Result<()> {
+        let mut req = empty_request();
+        req.phase = Some("routing");
+        req.ai_mode = Some("eu-sovereign");
+        req.hub_project = Some("acme/sensor-board");
+
+        // 1. SparksmithAccount sends X-Sparksmith-* headers and parses response telemetry.
+        for streamed_mode in [false, true] {
+            let mut wire = ScriptedWire::new(vec![if streamed_mode {
+                stream::fixtures::chat(&reply(json!({"content": "ok"}), "stop"))
+            } else {
+                reply(json!({"content": "ok"}), "stop")
+            }]);
+            wire.response_headers = vec![
+                ("x-sparksmith-mode".into(), "eu-sovereign".into()),
+                ("x-sparksmith-harness".into(), "glm".into()),
+                ("x-sparksmith-tier".into(), "frontier".into()),
+                ("x-sparksmith-phase".into(), "routing".into()),
+                ("x-sparksmith-cache".into(), "hit".into()),
+                ("x-sparksmith-knowledge".into(), "esp32,usbc".into()),
+                ("x-sparksmith-compacted".into(), "2".into()),
+            ];
+            let mut backend = OpenAiBackend::new(ModelProfile::sparksmith_account(""), wire);
+            let out = if streamed_mode {
+                backend.stream(&req, &mut |_| {}, &AtomicBool::new(false))?
+            } else {
+                backend.send(&req)?
+            };
+            let (_, headers, _, _) = &backend.wire.posts[0];
+            assert!(
+                headers.contains(&("X-Sparksmith-Phase".into(), "routing".into())),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Mode".into(), "eu-sovereign".into())),
+                "{headers:?}"
+            );
+            assert!(
+                headers.contains(&("X-Sparksmith-Project".into(), "acme/sensor-board".into())),
+                "{headers:?}"
+            );
+            let meta = out
+                .relay_meta
+                .ok_or_else(|| Error::Protocol("missing meta".into()))?;
+            assert_eq!(meta.mode.as_deref(), Some("eu-sovereign"));
+            assert_eq!(meta.harness.as_deref(), Some("glm"));
+            assert_eq!(meta.tier.as_deref(), Some("frontier"));
+            assert_eq!(meta.phase.as_deref(), Some("routing"));
+            assert_eq!(meta.cache.as_deref(), Some("hit"));
+            assert_eq!(meta.knowledge, vec!["esp32", "usbc"]);
+            assert_eq!(meta.compacted, Some(2));
+        }
+
+        // 2. BYO OpenAiCompatible / local endpoint NEVER sends X-Sparksmith-* headers.
+        for streamed_mode in [false, true] {
+            let mut wire = ScriptedWire::new(vec![if streamed_mode {
+                stream::fixtures::chat(&reply(json!({"content": "ok"}), "stop"))
+            } else {
+                reply(json!({"content": "ok"}), "stop")
+            }]);
+            wire.response_headers = vec![("x-sparksmith-mode".into(), "eu-sovereign".into())];
+            let mut backend = OpenAiBackend::new(profile(), wire);
+            let out = if streamed_mode {
+                backend.stream(&req, &mut |_| {}, &AtomicBool::new(false))?
+            } else {
+                backend.send(&req)?
+            };
+            let (_, headers, _, _) = &backend.wire.posts[0];
+            assert!(
+                headers.is_empty(),
+                "BYO/local endpoint must never receive X-Sparksmith-* headers: {headers:?}"
+            );
+            assert_eq!(out.relay_meta, None);
+        }
         Ok(())
     }
 }

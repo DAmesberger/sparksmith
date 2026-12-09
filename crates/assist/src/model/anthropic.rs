@@ -244,6 +244,7 @@ pub fn parse_reply(response: &Value, requested_model: &str) -> Result<ModelReply
             reasoning_tokens: 0,
         },
         usage_estimated: false,
+        relay_meta: None,
     })
 }
 
@@ -634,6 +635,9 @@ mod tests {
             max_output_tokens: 32_000,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         };
         let expected = json!({
             "model": "claude-opus-5-5",
@@ -689,6 +693,9 @@ mod tests {
                 max_output_tokens: 10,
                 timeout: None,
                 reasoning: None,
+                phase: None,
+                ai_mode: None,
+                hub_project: None,
             },
         );
         for key in ["thinking", "output_config", "cache_control", "fallbacks"] {
@@ -710,6 +717,9 @@ mod tests {
             max_output_tokens: 100,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         }
     }
 

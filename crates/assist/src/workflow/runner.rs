@@ -40,7 +40,7 @@ use super::{
 use crate::desk::{self, Desk};
 use crate::documents;
 use crate::model::record::WorkflowMark;
-use crate::model::{Budget, Message, ModelBackend, Part, Role};
+use crate::model::{Budget, DesignPhase, Message, ModelBackend, Part, Role};
 use crate::report::{self, RunFacts};
 use crate::run::{self, Conversation, Driver, Finished, RunConfig, ToolContext};
 use crate::usage::Tally;
@@ -959,6 +959,7 @@ impl Runner<'_, '_> {
                 why: "missing harness profile".into(),
             });
         };
+        let phase = DesignPhase::infer_from_workflow_step(&workflow.id, &step.id);
         let conversation = Conversation {
             harness,
             system: &self.system,
@@ -972,6 +973,7 @@ impl Runner<'_, '_> {
             max_requests,
             retry_refused_answer: 0,
             reasoning: None,
+            phase: Some(phase),
         };
         let mut events = |event: Event| person.model_event(&event);
         let (stop, finished) = run::converse(
@@ -1356,5 +1358,69 @@ impl Runner<'_, '_> {
             card,
         });
         Next::On
+    }
+}
+
+#[cfg(test)]
+mod build_board_tests {
+    use super::*;
+    use crate::workflow::{Need, Workflow};
+    use std::path::PathBuf;
+
+    #[test]
+    fn build_board_workflow_parses_passes_checks_and_maps_all_six_phases() -> Result<()> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../library/assist/workflows/build-board");
+        let wf_text = std::fs::read_to_string(dir.join("workflow.json"))?;
+        let method_text = std::fs::read_to_string(dir.join("method.md"))?;
+        let workflow = Workflow::parse(&wf_text, "build-board/workflow.json")
+            .map_err(|e| Error::Config(format!("build-board parse: {e}")))?;
+        assert_eq!(workflow.format, 1);
+        assert_eq!(workflow.id, "build-board");
+        assert_eq!(workflow.version, "1.0");
+        assert_eq!(
+            workflow.check(),
+            Ok(()),
+            "build-board workflow.json check failed"
+        );
+        assert_eq!(
+            workflow.check_method(&method_text),
+            Ok(()),
+            "build-board method.md check failed"
+        );
+        for expected_need in [
+            Need { module: "project".into(), major: 13, minor: 0 },
+            Need { module: "schematic".into(), major: 3, minor: 5 },
+            Need { module: "rules".into(), major: 4, minor: 4 },
+            Need { module: "plan".into(), major: 1, minor: 2 },
+            Need { module: "layout".into(), major: 5, minor: 7 },
+            Need { module: "checks".into(), major: 3, minor: 4 },
+            Need { module: "fab".into(), major: 4, minor: 0 },
+            Need { module: "assist".into(), major: 2, minor: 6 },
+            Need { module: "view".into(), major: 3, minor: 0 },
+        ] {
+            assert!(
+                workflow.needs.contains(&expected_need),
+                "missing need {expected_need:?}"
+            );
+        }
+        let phases: Vec<(&str, DesignPhase)> = [
+            ("requirements_and_parts", DesignPhase::PartDesign),
+            ("schematic_and_erc", DesignPhase::Schematic),
+            ("floorplan_anchor_lock", DesignPhase::Floorplan),
+            ("placement_picker", DesignPhase::Placement),
+            ("autoroute_repair", DesignPhase::Routing),
+            ("visual_critique_fab", DesignPhase::VisualCritique),
+        ]
+        .into_iter()
+        .collect();
+        for (step_id, expected_phase) in phases {
+            assert_eq!(
+                DesignPhase::infer_from_workflow_step(&workflow.id, step_id),
+                expected_phase,
+                "step {step_id}"
+            );
+        }
+        Ok(())
     }
 }

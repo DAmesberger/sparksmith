@@ -339,6 +339,7 @@ mod tests {
             stop: StopReason::EndTurn,
             usage: Usage::default(),
             usage_estimated: false,
+            relay_meta: None,
         }
     }
 
@@ -350,6 +351,9 @@ mod tests {
             max_output_tokens: 1,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         }
     }
 
