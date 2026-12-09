@@ -20,15 +20,15 @@ use sparksmith_core::collab::{
     RemoteApplyReport,
 };
 use sparksmith_core::{Engine, Operation, Outcome};
-use sparksmith_parts_contract::collab::{
+use sparksmith_hub_contract::collab::{
     CollabAssetReceipt, CollabJoinReply, CollabJoinRequest,
 };
-use sparksmith_parts_contract::hash::bytes_hash;
-use sparksmith_parts_contract::ids::ContentHash;
-use sparksmith_parts_contract::limits::MAX_COLLAB_ASSET_BYTES;
-use sparksmith_parts_contract::project::ProjectRef;
-use sparksmith_parts_contract::route::Route;
-use sparksmith_parts_contract::status::{ErrorBody, codes};
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
+use sparksmith_hub_contract::project::ProjectRef;
+use sparksmith_hub_contract::route::Route;
+use sparksmith_hub_contract::status::{ErrorBody, codes};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
@@ -722,8 +722,8 @@ mod tests {
     use sparksmith_core::model::{LabelKind, Layer};
     use sparksmith_core::schematic::SchematicCommand;
     use sparksmith_core::units::PointNm;
-    use sparksmith_parts_contract::account::Token;
-    use sparksmith_parts_contract::publish::{EntryName, PublisherSlug};
+    use sparksmith_hub_contract::account::Token;
+    use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
     use std::collections::{BTreeSet, HashMap};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};

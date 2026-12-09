@@ -8,9 +8,9 @@ use super::keys::Secret;
 use crate::http::{Agents, Next, Silence};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
-pub use sparksmith_parts_contract::ai::{AccountAi, NANO_PER_EURO};
-use sparksmith_parts_contract::route::Route;
-use sparksmith_parts_contract::status::{ErrorBody, codes};
+pub use sparksmith_hub_contract::ai::{AccountAi, NANO_PER_EURO};
+use sparksmith_hub_contract::route::Route;
+use sparksmith_hub_contract::status::{ErrorBody, codes};
 
 /// Default base URL of the Sparksmith built-in AI relay.
 pub const SPARKSMITH_AI_BASE_URL: &str = "https://ai.sparksmith.io/v1";

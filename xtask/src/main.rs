@@ -429,7 +429,7 @@ fn wasm() -> Result<()> {
         "-p",
         "sparksmith-generators",
         "-p",
-        "sparksmith-parts-contract",
+        "sparksmith-hub-contract",
         "--lib",
         "--target",
         "wasm32-unknown-unknown",

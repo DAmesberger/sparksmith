@@ -1,0 +1,669 @@
+//! Phase C Organizations, Multi-PCB Program Switcher, Rolled-Up Multi-Board BOM
+//! Table & CSV Export, and 3-Way EU Sovereign AI Privacy Mode Toggle with
+//! `locked_sovereign` Lock Badge.
+//!
+//! Offline-first & zero-account invariant:
+//! - Completely hidden and unobtrusive when offline or unsigned-in.
+use crate::kit;
+use egui::{Color32, CornerRadius, FontId, Sense, Stroke, StrokeKind, Ui, vec2};
+use sparksmith_assist::hub_org::{
+    OrgDetailReply, OrgSummary, ProgramDetail, RolledUpBom, RolledUpBomLine,
+};
+use sparksmith_assist::hub_review::{AiPrivacyMode, ProjectAiPreferences};
+use sparksmith_assist::project_sync::{SyncHash, SyncProjectRef};
+use sparksmith_ui::theme::Tokens;
+use sparksmith_ui::ui_kit::{self, Button};
+
+/// Filter mode for the rolled-up multi-board BOM table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BomFitFilter {
+    #[default]
+    All,
+    FittedOnly,
+    DnpOnly,
+}
+
+/// Actions emitted by the Org / Multi-PCB Program / AI Privacy Mode UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProgramHubAction {
+    RefreshOrgs,
+    SelectOrg { org_slug: String },
+    SelectProgram { org_slug: String, program_slug: String },
+    OpenProgramBoard {
+        project: SyncProjectRef,
+        revision: Option<SyncHash>,
+    },
+    RefreshBom { org_slug: String, program_slug: String },
+    ExportBomCsv { org_slug: String, program_slug: String },
+    SetAccountAiMode(AiPrivacyMode),
+    SetProjectAiMode(Option<AiPrivacyMode>),
+}
+
+/// State of the Org & Multi-PCB Program Switcher and AI Privacy Mode panel.
+#[derive(Clone, Debug, Default)]
+pub struct ProgramHubState {
+    pub signed_in: bool,
+    pub orgs: Vec<OrgSummary>,
+    pub selected_org_slug: Option<String>,
+    pub org_detail: Option<OrgDetailReply>,
+    pub selected_program_slug: Option<String>,
+    pub program_detail: Option<ProgramDetail>,
+    pub rolled_up_bom: Option<RolledUpBom>,
+    pub bom_filter: BomFitFilter,
+    pub bom_search: String,
+    pub account_ai_mode: AiPrivacyMode,
+    pub project_ai_prefs: Option<ProjectAiPreferences>,
+    pub active_project_label: Option<String>,
+    pub busy: bool,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+}
+
+impl ProgramHubState {
+    pub fn is_offline(&self) -> bool {
+        !self.signed_in
+    }
+
+    /// Effective AI privacy mode respecting a project's `locked_sovereign` lock.
+    pub fn effective_ai_mode(&self) -> AiPrivacyMode {
+        if let Some(proj) = self.project_ai_prefs {
+            if proj.locked_sovereign {
+                AiPrivacyMode::EuSovereign
+            } else {
+                proj.effective_ai_mode
+            }
+        } else {
+            self.account_ai_mode
+        }
+    }
+
+    /// Whether the currently open Hub-linked project enforces EU Sovereign lock.
+    pub fn is_project_sovereign_locked(&self) -> bool {
+        self.project_ai_prefs
+            .is_some_and(|prefs| prefs.locked_sovereign)
+    }
+}
+
+/// Format a [`RolledUpBom`] into RFC 4180 CSV text suitable for local export
+/// when the server CSV endpoint is not called directly.
+pub fn format_rolled_up_bom_csv(bom: &RolledUpBom) -> String {
+    let mut out = String::from("key,part,summary,fitted,total_quantity,boards\n");
+    for line in &bom.lines {
+        let boards_desc = format_boards_cell(line);
+        let fitted = if line.fitted { "true" } else { "false" };
+        let part = line.part.as_deref().unwrap_or("");
+        out.push_str(&csv_escape(&line.key));
+        out.push(',');
+        out.push_str(&csv_escape(part));
+        out.push(',');
+        out.push_str(&csv_escape(&line.summary));
+        out.push(',');
+        out.push_str(fitted);
+        out.push(',');
+        out.push_str(&line.total_quantity.to_string());
+        out.push(',');
+        out.push_str(&csv_escape(&boards_desc));
+        out.push('\n');
+    }
+    out
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+fn format_boards_cell(line: &RolledUpBomLine) -> String {
+    line.boards
+        .iter()
+        .map(|b| {
+            let role = if b.board_role.is_empty() {
+                b.project.as_str()
+            } else {
+                b.board_role.as_str()
+            };
+            let des = b.designators.join(", ");
+            format!(
+                "{role} (×{} unit, {} ea): {des}",
+                b.quantity_per_unit, b.board_quantity
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Render the 3-way EU Sovereign AI Privacy Mode toggle with `locked_sovereign`
+/// lock badge.
+///
+/// Silent when `state.is_offline()`.
+pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<ProgramHubAction> {
+    let mut actions = Vec::new();
+    if state.is_offline() {
+        return actions;
+    }
+    kit::section(
+        ui,
+        "hub-ai-privacy-mode",
+        "AI Privacy Mode",
+        true,
+        None,
+        |ui| {
+            if state.is_project_sovereign_locked() {
+                paint_lock_badge(ui, "Locked: EU Sovereign");
+                if let Some(proj) = &state.active_project_label {
+                    kit::note(
+                        ui,
+                        &format!(
+                            "Hub project {proj} is hard-locked to EU Sovereign routing. All AI requests for this board run exclusively on EU Sovereign infrastructure."
+                        ),
+                    );
+                } else {
+                    kit::note(
+                        ui,
+                        "This Hub-linked project is hard-locked to EU Sovereign routing.",
+                    );
+                }
+            }
+
+            let locked = state.is_project_sovereign_locked();
+            let current = state.account_ai_mode;
+            ui.horizontal_wrapped(|ui| {
+                for mode in AiPrivacyMode::ALL {
+                    let active = if locked {
+                        mode == AiPrivacyMode::EuSovereign
+                    } else {
+                        current == mode
+                    };
+                    let enabled = !state.busy && (!locked || mode == AiPrivacyMode::EuSovereign);
+                    let style = if active {
+                        Button::Primary
+                    } else {
+                        Button::Enabled(enabled)
+                    };
+                    if ui_kit::button(ui, mode.display_label(), style).clicked()
+                        && enabled
+                        && mode != state.account_ai_mode
+                    {
+                        state.account_ai_mode = mode;
+                        actions.push(ProgramHubAction::SetAccountAiMode(mode));
+                    }
+                }
+            });
+
+            if let Some(prefs) = state.project_ai_prefs
+                && prefs.can_edit
+            {
+                ui.add_space(4.0);
+                kit::actions(ui, |ui| {
+                    if prefs.locked_sovereign {
+                        if ui_kit::button(
+                            ui,
+                            "Inherit account mode",
+                            Button::Enabled(!state.busy),
+                        )
+                        .clicked()
+                        {
+                            actions.push(ProgramHubAction::SetProjectAiMode(None));
+                        }
+                    } else if ui_kit::button(
+                        ui,
+                        "Lock project to EU Sovereign",
+                        Button::Enabled(!state.busy),
+                    )
+                    .clicked()
+                    {
+                        actions.push(ProgramHubAction::SetProjectAiMode(Some(
+                            AiPrivacyMode::EuSovereign,
+                        )));
+                    }
+                });
+            }
+        },
+    );
+    actions
+}
+
+fn paint_lock_badge(ui: &mut Ui, text: &str) {
+    let fill = Color32::from_rgb(30, 64, 175);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::WHITE);
+    let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(4),
+        fill,
+        Stroke::new(1.0, Tokens::get().border),
+        StrokeKind::Inside,
+    );
+    ui.painter()
+        .galley(rect.min + vec2(7.0, 3.0), galley, Color32::WHITE);
+}
+
+/// Render the rolled-up multi-board BOM table and CSV export action.
+///
+/// Silent when `state.is_offline()`.
+pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<ProgramHubAction> {
+    let mut actions = Vec::new();
+    if state.is_offline() {
+        return actions;
+    }
+    let Some(bom) = state.rolled_up_bom.clone() else {
+        return actions;
+    };
+    let Some(org_slug) = state.selected_org_slug.clone() else {
+        return actions;
+    };
+    let Some(program_slug) = state.selected_program_slug.clone() else {
+        return actions;
+    };
+
+    kit::section(
+        ui,
+        "hub-program-rolled-up-bom",
+        "Rolled-Up Multi-Board BOM",
+        true,
+        Some(bom.lines.len()),
+        |ui| {
+            kit::note(
+                ui,
+                &format!(
+                    "Program {} · {} boards · {} unique lines · {} total fitted parts",
+                    bom.program, bom.boards_included, bom.unique_lines, bom.total_fitted_parts
+                ),
+            );
+            let filter_opts = [
+                (BomFitFilter::All, "All parts".to_owned()),
+                (BomFitFilter::FittedOnly, "Fitted only".to_owned()),
+                (BomFitFilter::DnpOnly, "DNP only".to_owned()),
+            ];
+            kit::choice_row(ui, "Filter", &mut state.bom_filter, &filter_opts);
+            ui.add(
+                egui::TextEdit::singleline(&mut state.bom_search)
+                    .hint_text("Filter by part, summary, board, or designator…"),
+            );
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Refresh BOM", Button::Enabled(!state.busy)).clicked() {
+                    actions.push(ProgramHubAction::RefreshBom {
+                        org_slug: org_slug.clone(),
+                        program_slug: program_slug.clone(),
+                    });
+                }
+                if ui_kit::button(ui, "Export CSV", Button::Enabled(!state.busy)).clicked() {
+                    actions.push(ProgramHubAction::ExportBomCsv {
+                        org_slug: org_slug.clone(),
+                        program_slug: program_slug.clone(),
+                    });
+                }
+            });
+
+            let needle = state.bom_search.trim().to_ascii_lowercase();
+            let filtered: Vec<&RolledUpBomLine> = bom
+                .lines
+                .iter()
+                .filter(|line| match state.bom_filter {
+                    BomFitFilter::All => true,
+                    BomFitFilter::FittedOnly => line.fitted,
+                    BomFitFilter::DnpOnly => !line.fitted,
+                })
+                .filter(|line| {
+                    if needle.is_empty() {
+                        return true;
+                    }
+                    line.summary.to_ascii_lowercase().contains(&needle)
+                        || line
+                            .part
+                            .as_deref()
+                            .is_some_and(|p| p.to_ascii_lowercase().contains(&needle))
+                        || line.key.to_ascii_lowercase().contains(&needle)
+                        || line.boards.iter().any(|b| {
+                            b.project.to_ascii_lowercase().contains(&needle)
+                                || b.board_role.to_ascii_lowercase().contains(&needle)
+                                || b.designators
+                                    .iter()
+                                    .any(|d| d.to_ascii_lowercase().contains(&needle))
+                        })
+                })
+                .collect();
+
+            if filtered.is_empty() {
+                kit::note(ui, "No BOM lines match the filter.");
+            } else {
+                egui::Grid::new("hub-rolled-up-bom-grid")
+                    .striped(true)
+                    .num_columns(4)
+                    .show(ui, |ui| {
+                        ui.strong("Part / Summary");
+                        ui.strong("Qty");
+                        ui.strong("Fit");
+                        ui.strong("Boards & Designators");
+                        ui.end_row();
+                        for line in filtered {
+                            let label = match &line.part {
+                                Some(part) if !line.summary.is_empty() => {
+                                    format!("{} ({part})", line.summary)
+                                }
+                                Some(part) => part.clone(),
+                                None => line.summary.clone(),
+                            };
+                            ui.label(label);
+                            ui.label(line.total_quantity.to_string());
+                            ui.label(if line.fitted { "Fitted" } else { "DNP" });
+                            ui.label(format_boards_cell(line));
+                            ui.end_row();
+                        }
+                    });
+            }
+        },
+    );
+    actions
+}
+
+/// Full Org & Multi-PCB Program Switcher + Rolled-Up BOM + AI Privacy Mode
+/// panel.
+///
+/// Completely hidden when `state.is_offline()`.
+pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<ProgramHubAction> {
+    let mut actions = Vec::new();
+    if state.is_offline() {
+        return actions;
+    }
+
+    if let Some(err) = &state.error_message {
+        kit::refusal_wrapped(ui, err);
+    }
+    if let Some(msg) = &state.status_message {
+        kit::note(ui, msg);
+    }
+
+    actions.extend(ai_privacy_mode_ui(ui, state));
+
+    kit::section(
+        ui,
+        "hub-orgs-switcher",
+        "Organizations & Multi-PCB Programs",
+        true,
+        Some(state.orgs.len()),
+        |ui| {
+            kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Refresh organizations", Button::Enabled(!state.busy))
+                    .clicked()
+                {
+                    actions.push(ProgramHubAction::RefreshOrgs);
+                }
+            });
+            if state.orgs.is_empty() {
+                kit::note(
+                    ui,
+                    "No organizations loaded yet. Organizations group multi-PCB programs and cross-company reviewers.",
+                );
+            } else {
+                for org in &state.orgs {
+                    let selected = state.selected_org_slug.as_deref() == Some(org.slug.as_str());
+                    let summary = format!(
+                        "{} (/{}) · {} · {} programs · {}/{} editor seats (reviewers free)",
+                        org.name,
+                        org.slug,
+                        org.role.as_str(),
+                        org.program_count,
+                        org.editor_seats_used,
+                        org.editor_seats_limit
+                    );
+                    ui.push_id(&org.slug, |ui| {
+                        let btn = if selected { "Active" } else { "Switch" };
+                        if kit::summary_row(ui, &summary, (!state.busy).then_some(btn)) {
+                            state.selected_org_slug = Some(org.slug.clone());
+                            actions.push(ProgramHubAction::SelectOrg {
+                                org_slug: org.slug.clone(),
+                            });
+                        }
+                    });
+                }
+            }
+
+            if let Some(detail) = state.org_detail.clone() {
+                ui.separator();
+                ui.strong(format!("Programs in {}", detail.org.name));
+                if detail.programs.is_empty() {
+                    kit::note(ui, "No multi-PCB programs in this organization yet.");
+                } else {
+                    for prog in &detail.programs {
+                        let selected =
+                            state.selected_program_slug.as_deref() == Some(prog.slug.as_str());
+                        let summary = format!(
+                            "{} · {} boards · {} members · {} docs",
+                            prog.name, prog.board_count, prog.member_count, prog.doc_count
+                        );
+                        ui.push_id(&prog.slug, |ui| {
+                            let btn = if selected { "Selected" } else { "Open" };
+                            if kit::summary_row(ui, &summary, (!state.busy).then_some(btn)) {
+                                state.selected_program_slug = Some(prog.slug.clone());
+                                actions.push(ProgramHubAction::SelectProgram {
+                                    org_slug: detail.org.slug.clone(),
+                                    program_slug: prog.slug.clone(),
+                                });
+                            }
+                        });
+                    }
+                }
+            }
+
+            if let Some(program) = state.program_detail.clone() {
+                ui.separator();
+                ui.strong(format!(
+                    "{} / {} — Boards ({})",
+                    program.org.name,
+                    program.program.name,
+                    program.boards.len()
+                ));
+                if !program.program.description.is_empty() {
+                    kit::note(ui, &program.program.description);
+                }
+                for board in &program.boards {
+                    let slug = format!(
+                        "{}/{}",
+                        board.project.publisher.as_str(),
+                        board.project.project.as_str()
+                    );
+                    let role_prefix = if board.board_role.is_empty() {
+                        slug.clone()
+                    } else {
+                        format!("{} ({slug})", board.board_role)
+                    };
+                    let summary = format!(
+                        "{role_prefix} · ×{}/unit · {} open notes · {} approved",
+                        board.quantity_per_unit, board.open_notes, board.approved_reviews
+                    );
+                    ui.push_id(&slug, |ui| {
+                        if kit::summary_row(ui, &summary, (!state.busy).then_some("Open board")) {
+                            actions.push(ProgramHubAction::OpenProgramBoard {
+                                project: board.project.clone(),
+                                revision: board.latest_sha256,
+                            });
+                        }
+                    });
+                }
+            }
+        },
+    );
+
+    actions.extend(rolled_up_bom_ui(ui, state));
+    actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sparksmith_assist::hub_org::{
+        OrgSummary, ProgramBoard, ProgramHeader, ProgramOrgRef, ProgramSummary, RolledUpBomBoard,
+    };
+    use sparksmith_assist::hub_review::WorkspaceRole;
+    use sparksmith_assist::project_sync::{
+        SyncEntryName, SyncPublisherSlug, SyncVisibility,
+    };
+
+    fn sample_bom() -> RolledUpBom {
+        RolledUpBom {
+            program: "drone-v2".into(),
+            boards_included: 2,
+            unique_lines: 2,
+            total_fitted_parts: 6,
+            lines: vec![
+                RolledUpBomLine {
+                    key: "passives/r-10k-0402".into(),
+                    part: Some("passives/r-10k-0402".into()),
+                    summary: "10k, 1% 0402".into(),
+                    fitted: true,
+                    total_quantity: 6,
+                    boards: vec![RolledUpBomBoard {
+                        project: "acme/flight-ctrl".into(),
+                        board_role: "Main Controller".into(),
+                        quantity_per_unit: 1,
+                        board_quantity: 2,
+                        designators: vec!["R1".into(), "R2".into()],
+                    }],
+                },
+                RolledUpBomLine {
+                    key: "test-point".into(),
+                    part: None,
+                    summary: "DNP Debug Header".into(),
+                    fitted: false,
+                    total_quantity: 1,
+                    boards: vec![RolledUpBomBoard {
+                        project: "acme/esc-4in1".into(),
+                        board_role: "Motor ESC".into(),
+                        quantity_per_unit: 4,
+                        board_quantity: 1,
+                        designators: vec!["J1".into()],
+                    }],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn program_hub_is_silent_when_offline() {
+        let mut state = ProgramHubState::default();
+        assert!(state.is_offline());
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            actions = program_hub_panel_ui(ui, &mut state);
+        });
+        out.textures_delta.clear();
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn rolled_up_bom_csv_escapes_commas_and_lists_boards() {
+        let csv = format_rolled_up_bom_csv(&sample_bom());
+        assert!(csv.starts_with("key,part,summary,fitted,total_quantity,boards\n"));
+        assert!(csv.contains("\"10k, 1% 0402\""));
+        assert!(csv.contains("Main Controller (×1 unit, 2 ea): R1, R2"));
+        assert!(csv.contains(",false,1,"));
+    }
+
+    #[test]
+    fn locked_sovereign_enforces_eu_sovereign_effective_mode() {
+        let mut state = ProgramHubState {
+            signed_in: true,
+            account_ai_mode: AiPrivacyMode::Frontier,
+            project_ai_prefs: Some(ProjectAiPreferences {
+                project_ai_mode: Some(AiPrivacyMode::EuSovereign),
+                effective_ai_mode: AiPrivacyMode::EuSovereign,
+                locked_sovereign: true,
+                can_edit: true,
+            }),
+            active_project_label: Some("acme/flight-ctrl".into()),
+            ..Default::default()
+        };
+        assert!(state.is_project_sovereign_locked());
+        assert_eq!(state.effective_ai_mode(), AiPrivacyMode::EuSovereign);
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = ai_privacy_mode_ui(ui, &mut state);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn program_hub_renders_orgs_programs_boards_and_bom() -> Result<(), Box<dyn std::error::Error>> {
+        let org = OrgSummary {
+            id: 1,
+            slug: "acme-hw".into(),
+            name: "Acme Hardware".into(),
+            role: WorkspaceRole::Owner,
+            seats: 3,
+            editor_seats_limit: 9,
+            editor_seats_used: 2,
+            program_count: 1,
+            member_count: 2,
+            created_at: 1_765_100_000,
+        };
+        let prog = ProgramSummary {
+            id: 1,
+            slug: "drone-v2".into(),
+            name: "Drone v2".into(),
+            description: "Multi-board UAV".into(),
+            board_count: 2,
+            doc_count: 1,
+            member_count: 2,
+            updated_at: 1_765_200_000,
+        };
+        let board = ProgramBoard {
+            project: SyncProjectRef {
+                publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
+            },
+            board_role: "Main Controller".into(),
+            quantity_per_unit: 1,
+            visibility: SyncVisibility::Private,
+            latest_sha256: None,
+            latest_uploaded_at: None,
+            revisions: 3,
+            open_notes: 2,
+            approved_reviews: 1,
+        };
+        let mut state = ProgramHubState {
+            signed_in: true,
+            orgs: vec![org.clone()],
+            selected_org_slug: Some("acme-hw".into()),
+            org_detail: Some(OrgDetailReply {
+                org,
+                members: Vec::new(),
+                programs: vec![prog],
+            }),
+            selected_program_slug: Some("drone-v2".into()),
+            program_detail: Some(ProgramDetail {
+                org: ProgramOrgRef {
+                    id: 1,
+                    slug: "acme-hw".into(),
+                    name: "Acme Hardware".into(),
+                },
+                program: ProgramHeader {
+                    id: 1,
+                    slug: "drone-v2".into(),
+                    name: "Drone v2".into(),
+                    description: "Multi-board UAV".into(),
+                    role: WorkspaceRole::Owner,
+                },
+                boards: vec![board],
+                members: Vec::new(),
+                docs: Vec::new(),
+            }),
+            rolled_up_bom: Some(sample_bom()),
+            ..Default::default()
+        };
+
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = program_hub_panel_ui(ui, &mut state);
+        });
+        out.textures_delta.clear();
+        Ok(())
+    }
+}

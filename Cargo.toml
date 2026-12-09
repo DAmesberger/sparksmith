@@ -4,7 +4,7 @@ members = [
     "crates/editor-core",
     "crates/units-derive",
     "crates/items",
-    "crates/parts-contract",
+    "crates/hub-contract",
     "crates/io",
     "crates/solidcraft-integration",
     "crates/automation",
@@ -59,7 +59,7 @@ license = "MIT OR Apache-2.0"
 sparksmith-core = { path = "crates/editor-core" }
 sparksmith-units-derive = { path = "crates/units-derive" }
 sparksmith-items = { path = "crates/items" }
-sparksmith-parts-contract = { path = "crates/parts-contract" }
+sparksmith-hub-contract = { path = "crates/hub-contract" }
 sparksmith-io = { path = "crates/io" }
 sparksmith-solidcraft = { path = "crates/solidcraft-integration" }
 sparksmith-automation = { path = "crates/automation" }

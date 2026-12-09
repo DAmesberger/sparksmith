@@ -19,11 +19,11 @@ pub mod collab {
     use crate::schematic::{SchematicCommand, WireTarget};
     use crate::{Engine, Evaluators, MAX_UNDO, Operation, Query, QueryResult};
     use serde::{Deserialize, Serialize};
-    use sparksmith_parts_contract::hash::bytes_hash;
+    use sparksmith_hub_contract::hash::bytes_hash;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::sync::Arc;
 
-    pub use sparksmith_parts_contract::collab::{
+    pub use sparksmith_hub_contract::collab::{
         CollabOpEnvelope, CollabPresence, CollabRole, IdLease,
     };
 

@@ -3058,6 +3058,9 @@ impl SchematicEditor {
                 })
             });
         }
+        crate::review_pins_ui::paint_schematic_review_pins(ui, &painter, rect, |x_nm, y_nm| {
+            view.screen([x_nm as f64 / 1_000_000.0, y_nm as f64 / 1_000_000.0])
+        });
         if let Some(hint) = canvas_hint(self, project) {
             paint_canvas_hint(&painter, clear, &hint);
         }

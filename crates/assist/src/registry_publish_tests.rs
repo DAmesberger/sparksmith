@@ -10,13 +10,13 @@ use sparksmith_automation::session::online::{Gate, OnlineSource, Publication};
 use sparksmith_core::library::registry::{
     Content, ContentAsset, MANIFEST_FORMAT, Manifest, Signatures, Signed,
 };
-use sparksmith_parts_contract::account::Account;
-use sparksmith_parts_contract::publish::{
+use sparksmith_hub_contract::account::Account;
+use sparksmith_hub_contract::publish::{
     EntryId, EntryKind, EntryVersion, GateFinding, GateState, Moderation, PartList, PartRow,
     Publisher, PublisherRequest, PublisherSlug, Spdx, Submission, Text, Trust, Visibility,
     VisibilityRequest,
 };
-use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature};
+use sparksmith_hub_contract::sign::{Ed25519Key, Ed25519Signature};
 
 /// The fixture registry's publishing state.
 #[derive(Default)]
@@ -784,7 +784,7 @@ fn live_publish_round_trip() -> TestResult {
 
     // 6. Remove it (private parts can be deleted), then sign out.
     let token = client.token().ok_or("no token")?;
-    let entry_ref = sparksmith_parts_contract::publish::EntryRef {
+    let entry_ref = sparksmith_hub_contract::publish::EntryRef {
         id: EntryId::parse(&uploaded.id).ok_or("id")?,
         version: EntryVersion::parse(&uploaded.version).ok_or("version")?,
     };

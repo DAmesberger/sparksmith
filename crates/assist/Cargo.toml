@@ -21,7 +21,7 @@ sparksmith-io.workspace = true
 sparksmith-generator-abi = { workspace = true, features = ["step"] }
 sparksmith-generators = { workspace = true, features = ["step"] }
 # The online parts library's routes, documents and sign-in.
-sparksmith-parts-contract.workspace = true
+sparksmith-hub-contract.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error = "0.1"
@@ -47,7 +47,7 @@ keyring = { version = "3.6", default-features = false, features = ["apple-native
 
 [dev-dependencies]
 # The contract's example documents and its conformance test.
-sparksmith-parts-contract = { workspace = true, features = ["test-fixtures"] }
+sparksmith-hub-contract = { workspace = true, features = ["test-fixtures"] }
 sparksmith-core = { workspace = true, features = ["test-fixtures"] }
 sparksmith-automation = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true

@@ -1,0 +1,949 @@
+//! Phase B Board Review Workspace & AI Privacy Mode HTTP client
+//! (`sparksmith-hub-contract` 1.8).
+//!
+//! Offline-first & zero-account invariant:
+//! - [`HubReviewClient::from_keychain_optional`] silently returns `None` when
+//!   signed out or unconfigured.
+//! - Convenience `*_or_offline` / `*_or_empty` methods silently degrade when
+//!   offline or signed out, never prompting for sign-in or blocking local work.
+use crate::http::{Agents, Next, Silence};
+use crate::model::Endpoint;
+use crate::model::keys::Secret;
+use serde::de::DeserializeOwned;
+use sparksmith_hub_contract::ids::ContentHash;
+use sparksmith_hub_contract::limits::{MAX_DOC_ASSET_BYTES, MAX_RESEARCH_DOC_BYTES};
+use sparksmith_hub_contract::project::ProjectRef;
+use sparksmith_hub_contract::route::{Method, Route};
+use sparksmith_hub_contract::status::{ErrorBody, codes};
+use std::time::Duration;
+
+pub use sparksmith_hub_contract::ai::{
+    AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
+};
+pub use sparksmith_hub_contract::review::{
+    CreateNoteReplyRequest, CreateNoteRequest, CreateReviewRequest, DocAsset, DocAssetReply,
+    DocSlug, NoteReply, NoteReplyEnvelope, NoteStatus, NoteStatusFilter, NoteStatusReply, NoteView,
+    ProjectNote, ProjectNoteReply, ProjectNotesReply, ResearchDoc, ResearchDocReply,
+    ResearchDocSummary, ResearchDocsReply, ReviewDecision, ReviewDiscipline, RevisionReview,
+    RevisionReviewReply, RevisionReviewsReply, UpdateNoteStatusRequest, UpsertDocRequest,
+    WorkspaceReviewCounts, WorkspaceRole, WorkspaceSummary,
+};
+
+/// Default silence timeout for Hub workspace/review/org HTTP requests.
+pub const DEFAULT_HUB_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Errors returned by Hub Phase B/C and AI privacy mode routes.
+#[derive(Debug, thiserror::Error)]
+pub enum HubError {
+    #[error("{0}")]
+    Config(String),
+    #[error("Not signed in to {0}.")]
+    NotSignedIn(String),
+    #[error("{message}")]
+    Api {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
+    #[error("{0}")]
+    Http(String),
+}
+
+impl HubError {
+    /// Wire error code if the server returned a structured error body.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Api { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// True when the server refused a write because the caller only holds
+    /// `Reviewer` or `Viewer` permissions (`403 collab.read_only`).
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Api {
+                status: 403,
+                code: Some(c),
+                ..
+            } if c == codes::COLLAB_READ_ONLY
+        )
+    }
+}
+
+/// Shared authenticated HTTP transport used by [`HubReviewClient`] and
+/// [`crate::hub_org::HubOrgClient`].
+#[derive(Clone)]
+pub(crate) struct HubTransport {
+    endpoint: Endpoint,
+    token: Secret,
+    timeout: Duration,
+}
+
+impl HubTransport {
+    pub(crate) fn from_keychain(registry_url: &str) -> Result<Self, HubError> {
+        let token = crate::model::keys::account_token_get(registry_url)
+            .map_err(|e| HubError::Config(e.to_string()))?
+            .ok_or_else(|| HubError::NotSignedIn(registry_url.to_owned()))?;
+        Self::new(registry_url, token)
+    }
+
+    pub(crate) fn from_keychain_optional(registry_url: &str) -> Option<Self> {
+        if registry_url.trim().is_empty() {
+            return None;
+        }
+        Self::from_keychain(registry_url).ok()
+    }
+
+    pub(crate) fn new(registry_url: &str, token: Secret) -> Result<Self, HubError> {
+        let endpoint = Endpoint::parse(registry_url).map_err(|e| HubError::Config(e.to_string()))?;
+        endpoint
+            .check_key_allowed()
+            .map_err(|e| HubError::Config(e.to_string()))?;
+        Ok(Self {
+            endpoint,
+            token,
+            timeout: DEFAULT_HUB_TIMEOUT,
+        })
+    }
+
+    pub(crate) fn base_url(&self) -> &str {
+        self.endpoint.base()
+    }
+
+    pub(crate) fn json<T: DeserializeOwned>(
+        &self,
+        route: &Route,
+        body: Option<&[u8]>,
+    ) -> Result<T, HubError> {
+        let raw = self.request(
+            route,
+            body.map(|b| (b, "application/json")),
+            &[],
+        )?;
+        sparksmith_hub_contract::decode_reply(route, &raw)
+            .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))
+    }
+
+    pub(crate) fn request(
+        &self,
+        route: &Route,
+        body: Option<(&[u8], &str)>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<Vec<u8>, HubError> {
+        if let Some((bytes, _)) = body {
+            let max_req = route.max_request();
+            if max_req > 0 && (bytes.len() as u64) > max_req {
+                return Err(HubError::Config(format!(
+                    "request body ({} bytes) exceeds limit ({max_req} bytes) for {}",
+                    bytes.len(),
+                    route.path()
+                )));
+            }
+        }
+        let target = route.target();
+        let url = format!("{}{target}", self.endpoint.base());
+        let method = route.method();
+        let limit = route.max_reply();
+        let agents = Agents::new(self.endpoint.is_loopback());
+        let bearer = format!("Bearer {}", self.token.expose());
+        let token_clean = self.token.clone();
+        let payload = body.map(|(b, ct)| (b.to_vec(), ct.to_owned()));
+        let headers: Vec<(String, String)> = extra_headers
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        let silence = Silence {
+            after: Some(self.timeout),
+            set_in: "Sparksmith Hub",
+        };
+        let running = agents
+            .start(move |agent, said| {
+                let res = send_once(
+                    agent,
+                    method,
+                    &url,
+                    &bearer,
+                    &token_clean,
+                    payload
+                        .as_ref()
+                        .map(|(b, ct)| (b.as_slice(), ct.as_str())),
+                    &headers,
+                    limit,
+                    silence,
+                );
+                let _ = said.send(res);
+            })
+            .map_err(HubError::Http)?;
+        match running.next() {
+            Next::Step(res) => {
+                running.done();
+                res
+            }
+            Next::Cancelled => Err(HubError::Http("Hub request was cancelled".into())),
+            Next::Gone => Err(HubError::Http("Hub request ended without a reply".into())),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_once(
+    agent: &ureq::Agent,
+    method: Method,
+    url: &str,
+    bearer: &str,
+    token: &Secret,
+    body: Option<(&[u8], &str)>,
+    extra_headers: &[(String, String)],
+    limit: u64,
+    silence: Silence,
+) -> Result<Vec<u8>, HubError> {
+    let after = silence.after;
+    let map_err = |e: ureq::Error| {
+        if crate::http::silent(&e) {
+            HubError::Http(silence.why("Sparksmith Hub"))
+        } else {
+            HubError::Http(token.redact(&e.to_string()))
+        }
+    };
+    let mut response = match method {
+        Method::Get => {
+            let mut req = agent
+                .get(url)
+                .config()
+                .timeout_per_read(after)
+                .timeout_connect(after)
+                .timeout_resolve(after)
+                .build()
+                .header("authorization", bearer);
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.call().map_err(map_err)?
+        }
+        Method::Delete => {
+            let mut req = agent
+                .delete(url)
+                .config()
+                .timeout_per_read(after)
+                .timeout_connect(after)
+                .timeout_resolve(after)
+                .build()
+                .header("authorization", bearer);
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.call().map_err(map_err)?
+        }
+        Method::Post => {
+            let (bytes, ct) = body.unwrap_or((&[], "application/json"));
+            let mut req = agent
+                .post(url)
+                .config()
+                .timeout_per_read(after)
+                .timeout_connect(after)
+                .timeout_resolve(after)
+                .build()
+                .header("authorization", bearer)
+                .header("content-type", ct);
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.send(bytes).map_err(map_err)?
+        }
+        Method::Put => {
+            let (bytes, ct) = body.unwrap_or((&[], "application/json"));
+            let mut req = agent
+                .put(url)
+                .config()
+                .timeout_per_read(after)
+                .timeout_connect(after)
+                .timeout_resolve(after)
+                .build()
+                .header("authorization", bearer)
+                .header("content-type", ct);
+            for (k, v) in extra_headers {
+                req = req.header(k.as_str(), v.as_str());
+            }
+            req.send(bytes).map_err(map_err)?
+        }
+    };
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(HubError::Api {
+            status,
+            code: None,
+            message: "Sparksmith Hub redirected the request".into(),
+        });
+    }
+    if status == 204 {
+        return Ok(Vec::new());
+    }
+    let read_limit = limit.max(64 * 1024);
+    let raw = response
+        .body_mut()
+        .with_config()
+        .limit(read_limit)
+        .read_to_vec()
+        .map_err(|e| HubError::Http(token.redact(&e.to_string())))?;
+    if status >= 400 {
+        let parsed = ErrorBody::read(&raw);
+        let code = (!parsed.error.code.is_empty()).then_some(parsed.error.code);
+        let message = parsed
+            .error
+            .message
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| format!("Hub returned HTTP {status}"));
+        return Err(HubError::Api {
+            status,
+            code,
+            message,
+        });
+    }
+    Ok(raw)
+}
+
+/// Synchronous HTTP client for Phase B Board Review Workspace & AI Privacy Mode
+/// routes on `hub.sparksmith.io`.
+#[derive(Clone)]
+pub struct HubReviewClient {
+    transport: HubTransport,
+}
+
+impl HubReviewClient {
+    /// Construct a client using the OS keychain bearer token for `registry_url`.
+    pub fn from_keychain(registry_url: &str) -> Result<Self, HubError> {
+        Ok(Self {
+            transport: HubTransport::from_keychain(registry_url)?,
+        })
+    }
+
+    /// Offline-first constructor: returns `None` silently when unsigned-in or
+    /// unconfigured.
+    pub fn from_keychain_optional(registry_url: &str) -> Option<Self> {
+        HubTransport::from_keychain_optional(registry_url).map(|transport| Self { transport })
+    }
+
+    /// Construct a client with an explicit bearer token (for CLI / tests).
+    pub fn new(registry_url: &str, token: Secret) -> Result<Self, HubError> {
+        Ok(Self {
+            transport: HubTransport::new(registry_url, token)?,
+        })
+    }
+
+    pub fn base_url(&self) -> &str {
+        self.transport.base_url()
+    }
+
+    // --- Phase B: Workspace Summary ---
+
+    /// `GET /v1/projects/{publisher}/{project}/workspace`
+    pub fn fetch_workspace(&self, project: &ProjectRef) -> Result<WorkspaceSummary, HubError> {
+        let route = Route::ProjectWorkspace(project.clone());
+        self.transport.json(&route, None)
+    }
+
+    /// Offline-safe wrapper: silently returns `None` on network/auth failure.
+    pub fn fetch_workspace_or_offline(&self, project: &ProjectRef) -> Option<WorkspaceSummary> {
+        self.fetch_workspace(project).ok()
+    }
+
+    // --- Phase B: Spatial & General Board Review Notes ---
+
+    /// `GET /v1/projects/{publisher}/{project}/notes[?status=open|resolved|all]`
+    pub fn list_notes(
+        &self,
+        project: &ProjectRef,
+        status: Option<NoteStatusFilter>,
+    ) -> Result<Vec<ProjectNote>, HubError> {
+        let route = Route::ProjectNotes(project.clone(), status);
+        let reply: ProjectNotesReply = self.transport.json(&route, None)?;
+        Ok(reply.notes)
+    }
+
+    /// Offline-safe wrapper: silently returns an empty list on failure.
+    pub fn list_notes_or_empty(
+        &self,
+        project: &ProjectRef,
+        status: Option<NoteStatusFilter>,
+    ) -> Vec<ProjectNote> {
+        self.list_notes(project, status).unwrap_or_default()
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/notes` (`Reviewer+`)
+    pub fn create_note(
+        &self,
+        project: &ProjectRef,
+        req: &CreateNoteRequest,
+    ) -> Result<ProjectNote, HubError> {
+        let route = Route::CreateProjectNote(project.clone());
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode note request: {e}")))?;
+        let reply: ProjectNoteReply = self.transport.json(&route, Some(&body))?;
+        Ok(reply.note)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/notes/{id}/replies` (`Reviewer+`)
+    pub fn create_reply(
+        &self,
+        project: &ProjectRef,
+        note_id: u64,
+        body_text: &str,
+    ) -> Result<NoteReply, HubError> {
+        let route = Route::CreateNoteReply(project.clone(), note_id);
+        let body = serde_json::to_vec(&CreateNoteReplyRequest {
+            body: body_text.to_owned(),
+        })
+        .map_err(|e| HubError::Config(format!("cannot encode reply request: {e}")))?;
+        let reply: NoteReplyEnvelope = self.transport.json(&route, Some(&body))?;
+        Ok(reply.reply)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/notes/{id}/status` (`Reviewer+`)
+    pub fn set_note_status(
+        &self,
+        project: &ProjectRef,
+        note_id: u64,
+        status: NoteStatus,
+    ) -> Result<NoteStatusReply, HubError> {
+        let route = Route::UpdateNoteStatus(project.clone(), note_id);
+        let body = serde_json::to_vec(&UpdateNoteStatusRequest { status })
+            .map_err(|e| HubError::Config(format!("cannot encode status request: {e}")))?;
+        self.transport.json(&route, Some(&body))
+    }
+
+    /// `DELETE /v1/projects/{publisher}/{project}/notes/{id}` (author or `Admin+`)
+    pub fn delete_note(&self, project: &ProjectRef, note_id: u64) -> Result<(), HubError> {
+        let route = Route::DeleteProjectNote(project.clone(), note_id);
+        let _ = self.transport.request(&route, None, &[])?;
+        Ok(())
+    }
+
+    // --- Phase B: Formal Revision Sign-Offs ---
+
+    /// `GET /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews`
+    pub fn list_revision_reviews(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+    ) -> Result<RevisionReviewsReply, HubError> {
+        let route = Route::RevisionReviews(project.clone(), sha256);
+        self.transport.json(&route, None)
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/revisions/{sha256}/reviews` (`Reviewer+`)
+    pub fn create_revision_review(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+        req: &CreateReviewRequest,
+    ) -> Result<RevisionReview, HubError> {
+        let route = Route::CreateRevisionReview(project.clone(), sha256);
+        let body = serde_json::to_vec(req)
+            .map_err(|e| HubError::Config(format!("cannot encode review request: {e}")))?;
+        let reply: RevisionReviewReply = self.transport.json(&route, Some(&body))?;
+        Ok(reply.review)
+    }
+
+    // --- Phase B: Markdown Research Docs & CAS Attachments ---
+
+    /// `GET /v1/projects/{publisher}/{project}/docs`
+    pub fn list_docs(&self, project: &ProjectRef) -> Result<Vec<ResearchDocSummary>, HubError> {
+        let route = Route::ProjectDocs(project.clone());
+        let reply: ResearchDocsReply = self.transport.json(&route, None)?;
+        Ok(reply.docs)
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/docs/{slug}`
+    pub fn get_doc(&self, project: &ProjectRef, slug: &DocSlug) -> Result<ResearchDoc, HubError> {
+        let route = Route::ProjectDoc(project.clone(), slug.clone());
+        let reply: ResearchDocReply = self.transport.json(&route, None)?;
+        Ok(reply.doc)
+    }
+
+    /// `PUT /v1/projects/{publisher}/{project}/docs/{slug}` (`Editor+`, max 512 KiB)
+    pub fn upsert_doc(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        title: &str,
+        body_md: &str,
+    ) -> Result<ResearchDoc, HubError> {
+        let route = Route::UpsertProjectDoc(project.clone(), slug.clone());
+        let body = serde_json::to_vec(&UpsertDocRequest {
+            title: title.to_owned(),
+            body_md: body_md.to_owned(),
+        })
+        .map_err(|e| HubError::Config(format!("cannot encode research doc: {e}")))?;
+        if (body.len() as u64) > MAX_RESEARCH_DOC_BYTES {
+            return Err(HubError::Config(format!(
+                "research doc exceeds {} bytes",
+                MAX_RESEARCH_DOC_BYTES
+            )));
+        }
+        let reply: ResearchDocReply = self.transport.json(&route, Some(&body))?;
+        Ok(reply.doc)
+    }
+
+    /// `DELETE /v1/projects/{publisher}/{project}/docs/{slug}` (`Editor+`)
+    pub fn delete_doc(&self, project: &ProjectRef, slug: &DocSlug) -> Result<(), HubError> {
+        let route = Route::DeleteProjectDoc(project.clone(), slug.clone());
+        let _ = self.transport.request(&route, None, &[])?;
+        Ok(())
+    }
+
+    /// `POST /v1/projects/{publisher}/{project}/docs/{slug}/assets` (`Editor+`, max 16 MiB)
+    pub fn upload_doc_asset(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        filename: &str,
+        content_type: &str,
+        bytes: &[u8],
+    ) -> Result<DocAsset, HubError> {
+        if (bytes.len() as u64) > MAX_DOC_ASSET_BYTES {
+            return Err(HubError::Config(format!(
+                "attachment exceeds {} bytes",
+                MAX_DOC_ASSET_BYTES
+            )));
+        }
+        let clean_name = filename.trim();
+        if clean_name.is_empty()
+            || clean_name.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || clean_name.contains('/')
+            || clean_name.contains('\\')
+        {
+            return Err(HubError::Config("invalid attachment filename".into()));
+        }
+        let route = Route::UploadProjectDocAsset(project.clone(), slug.clone());
+        let raw = self.transport.request(
+            &route,
+            Some((bytes, content_type)),
+            &[("x-filename", clean_name)],
+        )?;
+        let reply: DocAssetReply = sparksmith_hub_contract::decode_reply(&route, &raw)
+            .map_err(|e| HubError::Http(format!("invalid asset reply: {e}")))?;
+        Ok(reply.asset)
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/docs/{slug}/assets/{id}`
+    pub fn download_doc_asset(
+        &self,
+        project: &ProjectRef,
+        slug: &DocSlug,
+        asset_id: u64,
+    ) -> Result<Vec<u8>, HubError> {
+        let route = Route::DownloadProjectDocAsset(project.clone(), slug.clone(), asset_id);
+        self.transport.request(&route, None, &[])
+    }
+
+    // --- Account & Per-Project AI Privacy Mode Preferences (§2b) ---
+
+    /// `GET /v1/account/ai/preferences`
+    pub fn fetch_account_ai_preferences(&self) -> Result<AccountAiPreferences, HubError> {
+        self.transport.json(&Route::AccountAiPreferences, None)
+    }
+
+    /// Offline-safe wrapper returning `None` when offline or unsigned-in.
+    pub fn fetch_account_ai_preferences_or_offline(&self) -> Option<AccountAiPreferences> {
+        self.fetch_account_ai_preferences().ok()
+    }
+
+    /// `PUT /v1/account/ai/preferences`
+    pub fn update_account_ai_preferences(
+        &self,
+        ai_mode: AiPrivacyMode,
+    ) -> Result<AccountAiPreferences, HubError> {
+        let route = Route::UpdateAccountAiPreferences;
+        let body = serde_json::to_vec(&AccountAiPreferences { ai_mode })
+            .map_err(|e| HubError::Config(format!("cannot encode AI preferences: {e}")))?;
+        self.transport.json(&route, Some(&body))
+    }
+
+    /// `GET /v1/projects/{publisher}/{project}/ai/preferences`
+    pub fn fetch_project_ai_preferences(
+        &self,
+        project: &ProjectRef,
+    ) -> Result<ProjectAiPreferences, HubError> {
+        let route = Route::ProjectAiPreferences(project.clone());
+        self.transport.json(&route, None)
+    }
+
+    /// Offline-safe wrapper returning `None` when offline or unsigned-in.
+    pub fn fetch_project_ai_preferences_or_offline(
+        &self,
+        project: &ProjectRef,
+    ) -> Option<ProjectAiPreferences> {
+        self.fetch_project_ai_preferences(project).ok()
+    }
+
+    /// `PUT /v1/projects/{publisher}/{project}/ai/preferences` (`Admin+`)
+    pub fn update_project_ai_preferences(
+        &self,
+        project: &ProjectRef,
+        ai_mode: Option<AiPrivacyMode>,
+    ) -> Result<ProjectAiPreferences, HubError> {
+        let route = Route::UpdateProjectAiPreferences(project.clone());
+        let body = serde_json::to_vec(&UpdateProjectAiPreferences { ai_mode })
+            .map_err(|e| HubError::Config(format!("cannot encode project AI preferences: {e}")))?;
+        self.transport.json(&route, Some(&body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::test_server::{WAIT, accept_within};
+    use sparksmith_hub_contract::publish::{EntryName, PublisherSlug};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn sample_project() -> Result<ProjectRef, Box<dyn std::error::Error>> {
+        Ok(ProjectRef {
+            publisher: PublisherSlug::parse("acme").ok_or("publisher")?,
+            project: EntryName::parse("flight-ctrl").ok_or("project")?,
+        })
+    }
+
+    #[derive(Debug)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    fn run_mock_server(
+        responses: Vec<(u16, &'static str, Vec<u8>)>,
+    ) -> Result<(String, std::thread::JoinHandle<Vec<RecordedRequest>>), Box<dyn std::error::Error>>
+    {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let base = format!("http://{addr}");
+        let handle = std::thread::spawn(move || {
+            let mut recorded = Vec::new();
+            for (status, content_type, body) in responses {
+                let Some(mut stream) = accept_within(&listener, WAIT) else {
+                    break;
+                };
+                if let Some(req) = read_http_request(&mut stream) {
+                    recorded.push(req);
+                }
+                let reason = match status {
+                    200 => "OK",
+                    204 => "No Content",
+                    403 => "Forbidden",
+                    _ => "Error",
+                };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                if !body.is_empty() {
+                    let _ = stream.write_all(&body);
+                }
+                let _ = stream.flush();
+            }
+            recorded
+        });
+        Ok((base, handle))
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<RecordedRequest> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head_str = String::from_utf8_lossy(&buf[..header_end]);
+        let mut lines = head_str.split("\r\n");
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_owned();
+        let target = parts.next()?.to_owned();
+        let mut headers = Vec::new();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim().to_owned();
+                if key == "content-length" {
+                    content_len = val.parse().unwrap_or(0);
+                }
+                headers.push((key, val));
+            }
+        }
+        let mut body = buf[header_end..].to_vec();
+        while body.len() < content_len {
+            let n = stream.read(&mut chunk).ok()?;
+            if n == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+        body.truncate(content_len);
+        Some(RecordedRequest {
+            method,
+            target,
+            headers,
+            body,
+        })
+    }
+
+    #[test]
+    fn phase_b_workspace_notes_reviews_docs_and_assets_wire_exact() -> TestResult {
+        let workspace_json = format!(
+            r#"{{
+              "project": {{ "publisher": "acme", "project": "flight-ctrl" }},
+              "visibility": "private",
+              "licence": "MIT",
+              "role": "owner",
+              "latest": {{ "revision": {{ "sha256": "{SAMPLE_SHA}", "parent": null, "bytes": 1234, "uploaded_at": 1765200000 }}, "machine": "bench" }},
+              "revisions": 4,
+              "open_notes": 2,
+              "total_notes": 5,
+              "docs": 1,
+              "latest_reviews": {{ "approved": 1, "changes_requested": 0 }}
+            }}"#
+        );
+        let note_json = format!(
+            r#"{{
+              "id": 1,
+              "revision_sha": "{SAMPLE_SHA}",
+              "view": "layout",
+              "x_nm": 12500000,
+              "y_nm": -4200000,
+              "layer": "F.Cu",
+              "refdes": "U1",
+              "status": "open",
+              "author_email": "alice@company-b.com",
+              "body": "Move U1 decoupling cap C4 closer to pin 3.",
+              "created_at": 1765200100,
+              "updated_at": 1765200100,
+              "replies": [{{ "id": 1, "author_email": "bob@acme.com", "body": "Done.", "created_at": 1765200200 }}]
+            }}"#
+        );
+        let notes_list_json = format!(r#"{{ "notes": [{note_json}] }}"#);
+        let note_created_json = format!(r#"{{ "note": {note_json} }}"#);
+        let reply_json = r#"{ "reply": { "id": 2, "author_email": "bob@acme.com", "body": "Verified.", "created_at": 1765200300 } }"#;
+        let status_json = r#"{ "id": 1, "status": "resolved" }"#;
+        let reviews_json = format!(
+            r#"{{ "reviews": [{{ "id": 1, "revision_sha": "{SAMPLE_SHA}", "reviewer_email": "alice@company-b.com", "discipline": "ee", "decision": "approved", "summary": "Power tree and 90-ohm USB pair verified.", "created_at": 1765200400 }}], "approved": 1, "changes_requested": 0 }}"#
+        );
+        let review_created_json = format!(
+            r#"{{ "review": {{ "id": 2, "revision_sha": "{SAMPLE_SHA}", "reviewer_email": "carol@acme.com", "discipline": "dfm", "decision": "changes_requested", "summary": "Increase annular ring.", "created_at": 1765200500 }} }}"#
+        );
+        let docs_list_json = r#"{ "docs": [{ "id": 1, "slug": "power-tree", "title": "Power Tree", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "asset_count": 1 }] }"#;
+        let doc_json = format!(
+            r##"{{ "doc": {{ "id": 1, "slug": "power-tree", "title": "Power Tree", "body_md": "# Rails", "author_email": "bob@acme.com", "created_at": 1765200100, "updated_at": 1765200200, "assets": [{{ "id": 9, "hash": "{SAMPLE_SHA}", "filename": "report.pdf", "content_type": "application/pdf", "bytes": 4, "created_at": 1765200200 }}] }} }}"##
+        );
+        let asset_created_json = format!(
+            r#"{{ "asset": {{ "id": 9, "hash": "{SAMPLE_SHA}", "filename": "report.pdf", "content_type": "application/pdf", "bytes": 4, "created_at": 1765200200 }} }}"#
+        );
+        let read_only_err = r#"{ "error": { "code": "collab.read_only", "message": "Reviewers cannot edit docs." } }"#;
+
+        let (base, handle) = run_mock_server(vec![
+            (200, "application/json", workspace_json.into_bytes()),
+            (200, "application/json", notes_list_json.into_bytes()),
+            (200, "application/json", note_created_json.into_bytes()),
+            (200, "application/json", reply_json.as_bytes().to_vec()),
+            (200, "application/json", status_json.as_bytes().to_vec()),
+            (204, "application/json", Vec::new()),
+            (200, "application/json", reviews_json.into_bytes()),
+            (200, "application/json", review_created_json.into_bytes()),
+            (200, "application/json", docs_list_json.as_bytes().to_vec()),
+            (200, "application/json", doc_json.clone().into_bytes()),
+            (403, "application/json", read_only_err.as_bytes().to_vec()),
+            (200, "application/json", asset_created_json.into_bytes()),
+            (200, "application/octet-stream", b"%PDF".to_vec()),
+            (204, "application/json", Vec::new()),
+        ])?;
+
+        let client = HubReviewClient::new(
+            &base,
+            Secret::new("ssp_test_token").ok_or("token")?,
+        )?;
+        let pref = sample_project()?;
+        let sha = ContentHash::parse(SAMPLE_SHA).ok_or("sha")?;
+        let slug = DocSlug::parse("power-tree").ok_or("slug")?;
+
+        let ws = client.fetch_workspace(&pref)?;
+        assert_eq!(ws.role, WorkspaceRole::Owner);
+        assert_eq!(ws.open_notes, 2);
+        assert_eq!(ws.latest_reviews.approved, 1);
+
+        let notes = client.list_notes(&pref, Some(NoteStatusFilter::Open))?;
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].refdes.as_deref(), Some("U1"));
+        assert_eq!(notes[0].x_nm, Some(12_500_000));
+
+        let created = client.create_note(
+            &pref,
+            &CreateNoteRequest {
+                revision_sha: Some(sha),
+                view: NoteView::Layout,
+                x_nm: Some(12_500_000),
+                y_nm: Some(-4_200_000),
+                layer: Some("F.Cu".into()),
+                refdes: Some("U1".into()),
+                body: "Move U1 decoupling cap C4 closer to pin 3.".into(),
+            },
+        )?;
+        assert_eq!(created.id, 1);
+
+        let reply = client.create_reply(&pref, 1, "Verified.")?;
+        assert_eq!(reply.id, 2);
+
+        let status = client.set_note_status(&pref, 1, NoteStatus::Resolved)?;
+        assert_eq!(status.status, NoteStatus::Resolved);
+
+        client.delete_note(&pref, 1)?;
+
+        let rev_list = client.list_revision_reviews(&pref, sha)?;
+        assert_eq!(rev_list.approved, 1);
+        assert_eq!(rev_list.reviews[0].discipline, ReviewDiscipline::Ee);
+
+        let rev_new = client.create_revision_review(
+            &pref,
+            sha,
+            &CreateReviewRequest {
+                discipline: ReviewDiscipline::Dfm,
+                decision: ReviewDecision::ChangesRequested,
+                summary: "Increase annular ring.".into(),
+            },
+        )?;
+        assert_eq!(rev_new.decision, ReviewDecision::ChangesRequested);
+
+        let docs = client.list_docs(&pref)?;
+        assert_eq!(docs.len(), 1);
+        let doc = client.get_doc(&pref, &slug)?;
+        assert_eq!(doc.assets.len(), 1);
+
+        let err = match client.upsert_doc(&pref, &slug, "Power Tree", "# Updated") {
+            Err(e) => e,
+            Ok(_) => return Err("expected 403 collab.read_only".into()),
+        };
+        assert!(err.is_read_only());
+
+        let asset = client.upload_doc_asset(&pref, &slug, "report.pdf", "application/pdf", b"%PDF")?;
+        assert_eq!(asset.id, 9);
+        let bytes = client.download_doc_asset(&pref, &slug, 9)?;
+        assert_eq!(bytes, b"%PDF");
+        client.delete_doc(&pref, &slug)?;
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(recorded.len(), 14);
+        assert_eq!(
+            (recorded[0].method.as_str(), recorded[0].target.as_str()),
+            ("GET", "/v1/projects/acme/flight-ctrl/workspace")
+        );
+        assert_eq!(
+            (recorded[1].method.as_str(), recorded[1].target.as_str()),
+            ("GET", "/v1/projects/acme/flight-ctrl/notes?status=open")
+        );
+        assert_eq!(
+            (recorded[5].method.as_str(), recorded[5].target.as_str()),
+            ("DELETE", "/v1/projects/acme/flight-ctrl/notes/1")
+        );
+        assert!(
+            recorded[11]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "x-filename" && v == "report.pdf")
+        );
+        assert!(
+            recorded
+                .iter()
+                .all(|r| r
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k == "authorization" && v == "Bearer ssp_test_token"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ai_privacy_preferences_account_and_project_lock_wire_exact() -> TestResult {
+        let (base, handle) = run_mock_server(vec![
+            (
+                200,
+                "application/json",
+                br#"{"ai_mode":"eu-hybrid"}"#.to_vec(),
+            ),
+            (
+                200,
+                "application/json",
+                br#"{"ai_mode":"eu-sovereign"}"#.to_vec(),
+            ),
+            (
+                200,
+                "application/json",
+                br#"{"project_ai_mode":"eu-sovereign","effective_ai_mode":"eu-sovereign","locked_sovereign":true,"can_edit":true}"#.to_vec(),
+            ),
+            (
+                200,
+                "application/json",
+                br#"{"project_ai_mode":null,"effective_ai_mode":"eu-hybrid","locked_sovereign":false,"can_edit":true}"#.to_vec(),
+            ),
+        ])?;
+
+        let client = HubReviewClient::new(
+            &base,
+            Secret::new("ssp_ai_token").ok_or("token")?,
+        )?;
+        let pref = sample_project()?;
+
+        let acct = client.fetch_account_ai_preferences()?;
+        assert_eq!(acct.ai_mode, AiPrivacyMode::EuHybrid);
+
+        let updated = client.update_account_ai_preferences(AiPrivacyMode::EuSovereign)?;
+        assert_eq!(updated.ai_mode, AiPrivacyMode::EuSovereign);
+
+        let proj = client.fetch_project_ai_preferences(&pref)?;
+        assert!(proj.locked_sovereign);
+        assert_eq!(proj.effective_ai_mode, AiPrivacyMode::EuSovereign);
+
+        let inherited = client.update_project_ai_preferences(&pref, None)?;
+        assert!(!inherited.locked_sovereign);
+        assert_eq!(inherited.project_ai_mode, None);
+
+        let recorded = handle.join().map_err(|_| "server thread panicked")?;
+        assert_eq!(
+            (recorded[0].method.as_str(), recorded[0].target.as_str()),
+            ("GET", "/v1/account/ai/preferences")
+        );
+        assert_eq!(
+            (recorded[1].method.as_str(), recorded[1].target.as_str()),
+            ("PUT", "/v1/account/ai/preferences")
+        );
+        assert_eq!(
+            (recorded[2].method.as_str(), recorded[2].target.as_str()),
+            ("GET", "/v1/projects/acme/flight-ctrl/ai/preferences")
+        );
+        assert_eq!(
+            (recorded[3].method.as_str(), recorded[3].target.as_str()),
+            ("PUT", "/v1/projects/acme/flight-ctrl/ai/preferences")
+        );
+        assert_eq!(recorded[3].body, br#"{"ai_mode":null}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn offline_optional_constructor_is_silent() {
+        assert!(HubReviewClient::from_keychain_optional("").is_none());
+        assert!(HubReviewClient::from_keychain_optional("not-a-url").is_none());
+    }
+}

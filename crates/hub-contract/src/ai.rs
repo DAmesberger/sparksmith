@@ -219,3 +219,98 @@ pub fn decode_search_nl<H: DeserializeOwned>(bytes: &[u8]) -> Result<SearchNlRep
     }
     Ok(reply)
 }
+
+/// Per-account and per-project AI routing & data-residency privacy mode (1.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AiPrivacyMode {
+    /// Strict EU Sovereign routing only; enforced unconditionally when locked
+    /// on a Hub-linked project.
+    #[serde(rename = "eu-sovereign")]
+    EuSovereign,
+    /// EU-first hybrid routing with frontier escalation when permitted.
+    #[default]
+    #[serde(rename = "eu-hybrid")]
+    EuHybrid,
+    /// Maximum frontier model routing.
+    #[serde(rename = "frontier")]
+    Frontier,
+}
+
+impl AiPrivacyMode {
+    pub const ALL: [Self; 3] = [Self::EuSovereign, Self::EuHybrid, Self::Frontier];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EuSovereign => "eu-sovereign",
+            Self::EuHybrid => "eu-hybrid",
+            Self::Frontier => "frontier",
+        }
+    }
+
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "eu-sovereign" => Some(Self::EuSovereign),
+            "eu-hybrid" => Some(Self::EuHybrid),
+            "frontier" => Some(Self::Frontier),
+            _ => None,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::EuSovereign => "EU Sovereign",
+            Self::EuHybrid => "EU Hybrid Frontier",
+            Self::Frontier => "Max Frontier",
+        }
+    }
+}
+
+/// `GET` / `PUT /v1/account/ai/preferences` document (1.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountAiPreferences {
+    pub ai_mode: AiPrivacyMode,
+}
+
+/// `GET` / `PUT /v1/projects/{publisher}/{project}/ai/preferences` reply (1.8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectAiPreferences {
+    /// Explicit per-project override, or `None` when inheriting the account's mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ai_mode: Option<AiPrivacyMode>,
+    /// Effective privacy mode enforced for this project.
+    pub effective_ai_mode: AiPrivacyMode,
+    /// True when the project is hard-locked to `eu-sovereign` on Hub.
+    #[serde(default)]
+    pub locked_sovereign: bool,
+    /// True when the signed-in caller (`Admin+`) may update the project override.
+    #[serde(default)]
+    pub can_edit: bool,
+}
+
+/// `PUT /v1/projects/{publisher}/{project}/ai/preferences` request (1.8).
+///
+/// Serializes `None` as `"ai_mode": null` (inherit account preference), and
+/// accepts `"eu-sovereign"`, `"eu-hybrid"`, `"frontier"`, `"inherit"`, or
+/// `null` when deserializing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateProjectAiPreferences {
+    #[serde(default, deserialize_with = "deserialize_project_ai_mode")]
+    pub ai_mode: Option<AiPrivacyMode>,
+}
+
+fn deserialize_project_ai_mode<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<AiPrivacyMode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Option<String> = Option::deserialize(deserializer)?;
+    match raw.as_deref() {
+        None | Some("inherit") => Ok(None),
+        Some(word) => AiPrivacyMode::parse(word).map(Some).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "invalid ai_mode '{word}' (expected eu-sovereign, eu-hybrid, frontier, inherit, or null)"
+            ))
+        }),
+    }
+}

@@ -5,9 +5,9 @@ use super::*;
 use crate::library_folder::folder_tests::part_bundle;
 use crate::library_folder::{create_folder, write_bundle};
 use sparksmith_core::catalog::source_catalog;
-use sparksmith_parts_contract::documents::{Index as RegistryIndex, ShardInfo};
-use sparksmith_parts_contract::limits::MAX_CATALOG_BYTES;
-use sparksmith_parts_contract::version::FORMAT;
+use sparksmith_hub_contract::documents::{Index as RegistryIndex, ShardInfo};
+use sparksmith_hub_contract::limits::MAX_CATALOG_BYTES;
+use sparksmith_hub_contract::version::FORMAT;
 
 fn fixture(dir: &Path) -> Result<(Bundle, Shard, Vec<u8>, ContentHash)> {
     let folder = create_folder(&dir.join("folder"), "Registry fixture")?;
@@ -236,7 +236,7 @@ fn a_registry_library_follows_its_host() -> Result<()> {
     assert_eq!(registry_library("https://parts.example:443")?, one);
     assert_eq!(
         Some(one),
-        sparksmith_parts_contract::library::registry_library("https://parts.example")
+        sparksmith_hub_contract::library::registry_library("https://parts.example")
     );
     assert_ne!(registry_library("https://parts.example:8443")?, one);
     assert!(registry_library("ftp://parts.example").is_err());

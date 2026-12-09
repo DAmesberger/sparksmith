@@ -26,14 +26,14 @@ use crate::ids::ContentHash;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sparksmith_generator_abi::codec;
-use sparksmith_parts_contract::hash::bytes_hash;
-use sparksmith_parts_contract::ids::SourceRevision;
-use sparksmith_parts_contract::limits::{
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::ids::SourceRevision;
+use sparksmith_hub_contract::limits::{
     MAX_ALIASES, MAX_ASSET_BYTES, MAX_ASSETS, MAX_BUNDLE_RECORDS, MAX_GENERATORS, MAX_LABEL,
     MAX_MANIFEST_BYTES, MAX_MEDIA_TYPE, MAX_SUMMARY, MAX_TITLE,
 };
-pub use sparksmith_parts_contract::publish::{EntryId, EntryKind, EntryVersion, Spdx, Text, Trust};
-use sparksmith_parts_contract::sign::{self, Ed25519Key, Ed25519Signature};
+pub use sparksmith_hub_contract::publish::{EntryId, EntryKind, EntryVersion, Spdx, Text, Trust};
+use sparksmith_hub_contract::sign::{self, Ed25519Key, Ed25519Signature};
 use std::collections::BTreeSet;
 
 /// The manifest's `format`.

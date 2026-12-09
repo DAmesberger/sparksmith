@@ -1,6 +1,7 @@
 //! Desktop Project Sync, native Sparksmith Hub browser, 1-click Remix,
+//! Phase B Board Review Workspace, Phase C Org/Program Switcher & AI Privacy Mode,
 //! subtle top-bar account/sync chip, and `sparksmith://` deep-link handler
-//! (`docs/parts-contract.md`, "Projects", contract 1.6 & 1.7).
+//! (`docs/hub-contract.md`, contract 1.6–1.8).
 //!
 //! Offline-first & zero-account invariant:
 //! - Local editing, saving, and offline library search work with no account.
@@ -10,7 +11,17 @@ use super::App;
 use crate::kit;
 use crate::kit::severity::Level;
 use crate::online_library::{AccountAction, AccountView, open_in_browser};
+use crate::program_hub_ui::{self, ProgramHubAction, ProgramHubState};
+use crate::review_pins_ui::{self, ReviewAction, ReviewWorkspaceState};
 use egui::vec2;
+use sparksmith_assist::hub_org::{
+    HubOrgClient, OrgDetailReply, OrgSlug, OrgSummary, ProgramDetail, ProgramSlug, RolledUpBom,
+};
+use sparksmith_assist::hub_review::{
+    AiPrivacyMode, CreateNoteRequest, CreateReviewRequest, DocSlug, HubReviewClient,
+    NoteStatusFilter, ProjectAiPreferences, ProjectNote, ResearchDoc, ResearchDocSummary,
+    RevisionReviewsReply, WorkspaceSummary,
+};
 use sparksmith_assist::project_sync::{
     DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
     SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
@@ -40,6 +51,7 @@ pub(crate) mod deep_link {
     const MAX_SEGMENT_LEN: usize = 128;
     const MAX_VERSION_LEN: usize = 64;
     const MAX_AUTH_PARAM_LEN: usize = 512;
+    const MAX_REFDES_LEN: usize = 32;
 
     static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static UI: OnceLock<egui::Context> = OnceLock::new();
@@ -47,10 +59,15 @@ pub(crate) mod deep_link {
     /// Standardized `sparksmith://` deep-link actions agreed with `sparksmith-hub`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum DeepLink {
-        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}]`
+        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}&note={id}&view={layout|schematic|3d}&x_nm={i64}&y_nm={i64}&refdes={U1}]`
         OpenProject {
             project: SyncProjectRef,
             revision: Option<SyncHash>,
+            note: Option<u64>,
+            view: Option<String>,
+            x_nm: Option<i64>,
+            y_nm: Option<i64>,
+            refdes: Option<String>,
         },
         /// `sparksmith://remix/project/{publisher}/{project}?rev={sha256}`
         RemixProject {
@@ -164,7 +181,35 @@ pub(crate) mod deep_link {
                     Some(rev_raw) => Some(parse_hash(rev_raw)?),
                     None => None,
                 };
-                Ok(DeepLink::OpenProject { project, revision })
+                let note = match query_value(&query, "note") {
+                    Some(raw) => Some(parse_note_id(raw)?),
+                    None => None,
+                };
+                let view = match query_value(&query, "view") {
+                    Some(raw) => Some(parse_spatial_view(raw)?),
+                    None => None,
+                };
+                let x_nm = match query_value(&query, "x_nm") {
+                    Some(raw) => Some(parse_coord_nm(raw, "x_nm")?),
+                    None => None,
+                };
+                let y_nm = match query_value(&query, "y_nm") {
+                    Some(raw) => Some(parse_coord_nm(raw, "y_nm")?),
+                    None => None,
+                };
+                let refdes = match query_value(&query, "refdes") {
+                    Some(raw) => Some(validate_refdes(raw)?),
+                    None => None,
+                };
+                Ok(DeepLink::OpenProject {
+                    project,
+                    revision,
+                    note,
+                    view,
+                    x_nm,
+                    y_nm,
+                    refdes,
+                })
             }
             ["remix", "project", publisher, project] => {
                 let project = parse_project_ref(publisher, project)?;
@@ -250,6 +295,43 @@ pub(crate) mod deep_link {
         Ok(raw.to_owned())
     }
 
+    fn parse_note_id(raw: &str) -> Result<u64, String> {
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("note parameter must be a positive integer".into());
+        }
+        raw.parse::<u64>()
+            .map_err(|_| "note parameter is out of range".to_owned())
+    }
+
+    fn parse_spatial_view(raw: &str) -> Result<String, String> {
+        let lower = raw.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "general" | "schematic" | "layout" | "3d" | "bom" => Ok(lower),
+            _ => Err("view parameter must be layout, schematic, 3d, bom, or general".into()),
+        }
+    }
+
+    fn parse_coord_nm(raw: &str, label: &str) -> Result<i64, String> {
+        if raw.is_empty() {
+            return Err(format!("{label} parameter must be an integer in nanometres"));
+        }
+        raw.parse::<i64>()
+            .map_err(|_| format!("{label} parameter must be an integer in nanometres"))
+    }
+
+    fn validate_refdes(raw: &str) -> Result<String, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_REFDES_LEN
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || !trimmed.chars().all(|c| c.is_ascii_graphic())
+        {
+            return Err("invalid refdes parameter in project link".into());
+        }
+        Ok(trimmed.to_owned())
+    }
+
     fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
         let mut pairs = Vec::new();
         if query.is_empty() {
@@ -309,6 +391,60 @@ pub(super) enum SyncTab {
     #[default]
     CurrentProject,
     BrowseHub,
+    Review,
+    Programs,
+}
+
+/// Spatial review jump target carried by a `sparksmith://open/project/...` link.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SpatialJumpTarget {
+    note: Option<u64>,
+    view: Option<String>,
+    x_nm: Option<i64>,
+    y_nm: Option<i64>,
+    refdes: Option<String>,
+}
+
+/// Result of a background Phase B review workspace job.
+enum ReviewJobDone {
+    LoadedWorkspace {
+        summary: WorkspaceSummary,
+        notes: Vec<ProjectNote>,
+        reviews: Option<RevisionReviewsReply>,
+        docs: Vec<ResearchDocSummary>,
+    },
+    LoadedDoc(ResearchDoc),
+    SavedDoc(ResearchDoc),
+    DeletedDoc(String),
+    UploadedAsset {
+        slug: String,
+        filename: String,
+    },
+    DownloadedAsset {
+        filename: String,
+        path: PathBuf,
+    },
+    Mutated(String),
+    Failed(String),
+}
+
+/// Result of a background Phase C org / program / AI privacy job.
+enum ProgramJobDone {
+    LoadedOrgs {
+        orgs: Vec<OrgSummary>,
+        account_ai_mode: Option<AiPrivacyMode>,
+        project_ai_prefs: Option<ProjectAiPreferences>,
+    },
+    LoadedOrgDetail(OrgDetailReply),
+    LoadedProgram {
+        detail: ProgramDetail,
+        bom: Option<RolledUpBom>,
+    },
+    LoadedBom(RolledUpBom),
+    ExportedBomCsv(PathBuf),
+    UpdatedAccountAiMode(AiPrivacyMode),
+    UpdatedProjectAiPrefs(ProjectAiPreferences),
+    Failed(String),
 }
 
 /// Result of a background current-project sync worker job.
@@ -433,6 +569,16 @@ pub(super) struct ProjectSyncWindow {
     preview_textures: BTreeMap<String, egui::TextureHandle>,
     /// Background thumbnail bytes stream for Community Boards.
     preview_rx: Option<Receiver<(String, Vec<u8>)>>,
+    /// Pending spatial review jump target from a `sparksmith://open/project` link.
+    pending_spatial_jump: Option<SpatialJumpTarget>,
+    /// Phase B board review workspace state (notes, discipline sign-offs, docs).
+    review_state: ReviewWorkspaceState,
+    /// Active background Phase B review worker receiver.
+    review_job: Option<Receiver<ReviewJobDone>>,
+    /// Phase C org/program switcher, rolled-up BOM, and AI privacy mode state.
+    program_state: ProgramHubState,
+    /// Active background Phase C org/program/AI worker receiver.
+    program_job: Option<Receiver<ProgramJobDone>>,
     #[cfg(test)]
     signed_in_override: Option<bool>,
     #[cfg(test)]
@@ -633,7 +779,35 @@ impl App {
     fn dispatch_deep_link(&mut self, ctx: &egui::Context, link: deep_link::DeepLink) {
         self.welcome = None;
         match link {
-            deep_link::DeepLink::OpenProject { project, revision } => {
+            deep_link::DeepLink::OpenProject {
+                project,
+                revision,
+                note,
+                view,
+                x_nm,
+                y_nm,
+                refdes,
+            } => {
+                if note.is_some()
+                    || view.is_some()
+                    || x_nm.is_some()
+                    || y_nm.is_some()
+                    || refdes.is_some()
+                {
+                    if let Some(note_id) = note {
+                        self.project_sync.review_state.selected_note_id = Some(note_id);
+                        review_pins_ui::focus_canvas_note(note_id);
+                    }
+                    self.project_sync.pending_spatial_jump = Some(SpatialJumpTarget {
+                        note,
+                        view,
+                        x_nm,
+                        y_nm,
+                        refdes,
+                    });
+                } else {
+                    self.project_sync.pending_spatial_jump = None;
+                }
                 self.project_sync.tab = SyncTab::BrowseHub;
                 self.project_sync.open = true;
                 self.start_deep_link_open_project(ctx, project, revision);
@@ -708,10 +882,32 @@ impl App {
         let mut want_remix: Option<(SyncProjectRef, Option<SyncHash>)> = None;
         let mut want_open_browser: Option<String> = None;
         let mut switch_to_hub = false;
+        let mut switch_to_review = false;
+        let mut switch_to_programs = false;
+        let mut review_actions: Vec<ReviewAction> = Vec::new();
+        let mut program_actions: Vec<ProgramHubAction> = Vec::new();
+
+        self.project_sync.review_state.signed_in = signed_in;
+        self.project_sync.review_state.busy = self.project_sync.review_job.is_some();
+        self.project_sync.program_state.signed_in = signed_in;
+        self.project_sync.program_state.busy = self.project_sync.program_job.is_some();
+        self.project_sync.program_state.active_project_label = self
+            .project_sync
+            .record
+            .as_ref()
+            .map(|r| format!("{}/{}", r.project.publisher.as_str(), r.project.project.as_str()));
+        if !signed_in {
+            review_pins_ui::clear_canvas_pins();
+            if matches!(self.project_sync.tab, SyncTab::Review | SyncTab::Programs) {
+                self.project_sync.tab = SyncTab::CurrentProject;
+            }
+        }
 
         let window_title = match self.project_sync.tab {
             SyncTab::CurrentProject => "Sync project",
             SyncTab::BrowseHub => "Sparksmith Hub",
+            SyncTab::Review => "Board Review",
+            SyncTab::Programs => "Programs & AI Privacy",
         };
 
         let closed = ui_kit::Window::new(
@@ -738,6 +934,28 @@ impl App {
                     self.project_sync.tab = SyncTab::BrowseHub;
                     switch_to_hub = true;
                 }
+                if signed_in {
+                    if self.project_sync.record.is_some() {
+                        let rev_btn = if self.project_sync.tab == SyncTab::Review {
+                            Button::Primary
+                        } else {
+                            Button::Normal
+                        };
+                        if ui_kit::button(ui, "Review", rev_btn).clicked() {
+                            self.project_sync.tab = SyncTab::Review;
+                            switch_to_review = true;
+                        }
+                    }
+                    let prog_btn = if self.project_sync.tab == SyncTab::Programs {
+                        Button::Primary
+                    } else {
+                        Button::Normal
+                    };
+                    if ui_kit::button(ui, "Programs", prog_btn).clicked() {
+                        self.project_sync.tab = SyncTab::Programs;
+                        switch_to_programs = true;
+                    }
+                }
             });
 
             if let Some((label, _)) = &self.project_sync.job {
@@ -753,7 +971,17 @@ impl App {
                 kit::note(ui, ok);
             }
 
-            if self.project_sync.tab == SyncTab::BrowseHub {
+            if self.project_sync.tab == SyncTab::Review {
+                review_actions = review_pins_ui::review_workspace_panel_ui(
+                    ui,
+                    &mut self.project_sync.review_state,
+                );
+            } else if self.project_sync.tab == SyncTab::Programs {
+                program_actions = program_hub_ui::program_hub_panel_ui(
+                    ui,
+                    &mut self.project_sync.program_state,
+                );
+            } else if self.project_sync.tab == SyncTab::BrowseHub {
                 if let Some(err) = &self.project_sync.hub_error {
                     kit::refusal_wrapped(ui, err);
                 }
@@ -1238,6 +1466,80 @@ impl App {
         {
             self.start_sync_visibility(ctx, rec, new_vis);
         }
+
+        if switch_to_review
+            && self.project_sync.review_state.summary.is_none()
+            && self.project_sync.review_job.is_none()
+        {
+            review_actions.push(ReviewAction::RefreshWorkspace);
+        }
+        if switch_to_programs
+            && self.project_sync.program_state.orgs.is_empty()
+            && self.project_sync.program_job.is_none()
+        {
+            program_actions.push(ProgramHubAction::RefreshOrgs);
+        }
+        for action in review_actions {
+            self.dispatch_review_action(ctx, action);
+        }
+        for action in program_actions {
+            self.dispatch_program_action(ctx, action);
+        }
+    }
+
+    fn dispatch_review_action(&mut self, ctx: &egui::Context, action: ReviewAction) {
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        let Some(rec) = self.project_sync.record.clone() else {
+            return;
+        };
+        let registry_url = self.sources.registry_setting().url;
+        if let ReviewAction::SelectNote(sel) = action {
+            self.project_sync.review_state.selected_note_id = sel;
+            self.project_sync.review_state.publish_to_canvas();
+            return;
+        }
+        if self.project_sync.review_job.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.review_state.error_message = None;
+        self.project_sync.review_state.status_message = None;
+        self.project_sync.review_job = Some(rx);
+        std::thread::spawn(move || {
+            let done = run_review_action_job(&registry_url, &rec, action);
+            let _ = tx.send(done);
+            wake.request_repaint();
+        });
+    }
+
+    fn dispatch_program_action(&mut self, ctx: &egui::Context, action: ProgramHubAction) {
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        if let ProgramHubAction::OpenProgramBoard { project, revision } = action {
+            self.start_deep_link_open_project(ctx, project, revision);
+            return;
+        }
+        if self.project_sync.program_job.is_some() {
+            return;
+        }
+        let registry_url = self.sources.registry_setting().url;
+        let active_project = self.project_sync.record.as_ref().map(|r| r.project.clone());
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.program_state.error_message = None;
+        self.project_sync.program_state.status_message = None;
+        self.project_sync.program_job = Some(rx);
+        std::thread::spawn(move || {
+            let done = run_program_action_job(&registry_url, active_project, action);
+            let _ = tx.send(done);
+            wake.request_repaint();
+        });
     }
 
     fn is_project_sync_signed_in(&self, registry_url: &str) -> bool {
@@ -1716,7 +2018,46 @@ impl App {
                 HubJobDone::OpenedProject { label, path } => {
                     self.project_sync.close();
                     self.files.request(crate::file_ui::Action::OpenPath(path));
-                    self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
+                    if let Some(jump) = self.project_sync.pending_spatial_jump.take() {
+                        match jump.view.as_deref() {
+                            Some("schematic") => self
+                                .window()
+                                .show_workspace(crate::shell::Workspace::Schematic),
+                            Some("layout") | Some("3d") => {
+                                self.window().show_workspace(crate::shell::Workspace::Pcb);
+                            }
+                            _ => {}
+                        }
+                        if let Some(note_id) = jump.note {
+                            self.project_sync.review_state.selected_note_id = Some(note_id);
+                            review_pins_ui::focus_canvas_note(note_id);
+                        }
+                        let mut detail = Vec::new();
+                        if let Some(id) = jump.note {
+                            detail.push(format!("note #{id}"));
+                        }
+                        if let Some(refdes) = jump.refdes {
+                            detail.push(refdes);
+                        }
+                        if let (Some(x), Some(y)) = (jump.x_nm, jump.y_nm) {
+                            detail.push(format!(
+                                "({:.2}, {:.2}) mm",
+                                x as f64 / 1_000_000.0,
+                                y as f64 / 1_000_000.0
+                            ));
+                        }
+                        let suffix = if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", detail.join(" · "))
+                        };
+                        self.say(
+                            Level::Ok,
+                            format!("Opened {label} from Sparksmith Hub{suffix}"),
+                        );
+                    } else {
+                        self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
+                    }
                 }
                 HubJobDone::Remixed(downloaded) => {
                     let slug = format!(
@@ -1775,6 +2116,417 @@ impl App {
                 );
                 self.project_sync.preview_textures.insert(key, handle);
             }
+        }
+
+        // Drain interactive review pin actions triggered directly on the canvas overlay.
+        for action in review_pins_ui::drain_canvas_actions() {
+            self.dispatch_review_action(ctx, action);
+        }
+
+        if let Some(rx) = &self.project_sync.review_job
+            && let Ok(done) = rx.try_recv()
+        {
+            self.project_sync.review_job = None;
+            match done {
+                ReviewJobDone::LoadedWorkspace {
+                    summary,
+                    notes,
+                    reviews,
+                    docs,
+                } => {
+                    self.project_sync.review_state.summary = Some(summary);
+                    self.project_sync.review_state.notes = notes;
+                    if let Some(rev) = reviews {
+                        self.project_sync.review_state.approved_count = rev.approved;
+                        self.project_sync.review_state.changes_requested_count =
+                            rev.changes_requested;
+                        self.project_sync.review_state.reviews = rev.reviews;
+                    }
+                    self.project_sync.review_state.docs = docs;
+                    self.project_sync.review_state.publish_to_canvas();
+                }
+                ReviewJobDone::LoadedDoc(doc) => {
+                    self.project_sync.review_state.set_active_doc(doc);
+                }
+                ReviewJobDone::SavedDoc(doc) => {
+                    self.project_sync.review_state.set_active_doc(doc);
+                    self.project_sync.review_state.status_message =
+                        Some("Research document saved.".into());
+                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                }
+                ReviewJobDone::DeletedDoc(slug) => {
+                    if self
+                        .project_sync
+                        .review_state
+                        .active_doc
+                        .as_ref()
+                        .is_some_and(|d| d.slug == slug)
+                    {
+                        self.project_sync.review_state.active_doc = None;
+                    }
+                    self.project_sync.review_state.status_message =
+                        Some(format!("Deleted research document /{slug}."));
+                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                }
+                ReviewJobDone::UploadedAsset { slug, filename } => {
+                    self.project_sync.review_state.status_message =
+                        Some(format!("Attached {filename} to /{slug}."));
+                    self.dispatch_review_action(ctx, ReviewAction::OpenDoc { slug });
+                }
+                ReviewJobDone::DownloadedAsset { filename, path } => {
+                    self.project_sync.review_state.status_message =
+                        Some(format!("Saved {filename} to {}.", path.display()));
+                }
+                ReviewJobDone::Mutated(msg) => {
+                    self.project_sync.review_state.status_message = Some(msg);
+                    self.dispatch_review_action(ctx, ReviewAction::RefreshWorkspace);
+                }
+                ReviewJobDone::Failed(why) => {
+                    self.project_sync.review_state.error_message = Some(why);
+                }
+            }
+        }
+
+        if let Some(rx) = &self.project_sync.program_job
+            && let Ok(done) = rx.try_recv()
+        {
+            self.project_sync.program_job = None;
+            match done {
+                ProgramJobDone::LoadedOrgs {
+                    orgs,
+                    account_ai_mode,
+                    project_ai_prefs,
+                } => {
+                    self.project_sync.program_state.orgs = orgs;
+                    if let Some(mode) = account_ai_mode {
+                        self.project_sync.program_state.account_ai_mode = mode;
+                    }
+                    self.project_sync.program_state.project_ai_prefs = project_ai_prefs;
+                }
+                ProgramJobDone::LoadedOrgDetail(detail) => {
+                    self.project_sync.program_state.org_detail = Some(detail);
+                }
+                ProgramJobDone::LoadedProgram { detail, bom } => {
+                    self.project_sync.program_state.program_detail = Some(detail);
+                    self.project_sync.program_state.rolled_up_bom = bom;
+                }
+                ProgramJobDone::LoadedBom(bom) => {
+                    self.project_sync.program_state.rolled_up_bom = Some(bom);
+                }
+                ProgramJobDone::ExportedBomCsv(path) => {
+                    self.project_sync.program_state.status_message =
+                        Some(format!("Exported rolled-up BOM CSV to {}.", path.display()));
+                }
+                ProgramJobDone::UpdatedAccountAiMode(mode) => {
+                    self.project_sync.program_state.account_ai_mode = mode;
+                    self.project_sync.program_state.status_message = Some(format!(
+                        "AI privacy mode set to {}.",
+                        mode.display_label()
+                    ));
+                }
+                ProgramJobDone::UpdatedProjectAiPrefs(prefs) => {
+                    self.project_sync.program_state.project_ai_prefs = Some(prefs);
+                    self.project_sync.program_state.status_message =
+                        Some("Project AI privacy preference updated.".into());
+                }
+                ProgramJobDone::Failed(why) => {
+                    self.project_sync.program_state.error_message = Some(why);
+                }
+            }
+        }
+    }
+}
+
+fn run_review_action_job(
+    registry_url: &str,
+    rec: &LocalSyncRecord,
+    action: ReviewAction,
+) -> ReviewJobDone {
+    let Some(client) = HubReviewClient::from_keychain_optional(registry_url) else {
+        return ReviewJobDone::Failed("Not signed in to Sparksmith Hub.".into());
+    };
+    let project = &rec.project;
+    match action {
+        ReviewAction::RefreshWorkspace => {
+            let summary = match client.fetch_workspace(project) {
+                Ok(ws) => ws,
+                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+            };
+            let notes = client.list_notes_or_empty(project, Some(NoteStatusFilter::All));
+            let latest_sha = summary
+                .latest
+                .as_ref()
+                .map(|r| r.revision.sha256)
+                .unwrap_or(rec.last_sha256);
+            let reviews = client.list_revision_reviews(project, latest_sha).ok();
+            let docs = client.list_docs(project).unwrap_or_default();
+            ReviewJobDone::LoadedWorkspace {
+                summary,
+                notes,
+                reviews,
+                docs,
+            }
+        }
+        ReviewAction::SelectNote(_) => ReviewJobDone::Mutated("Note selected.".into()),
+        ReviewAction::CreateNote {
+            view,
+            x_nm,
+            y_nm,
+            layer,
+            refdes,
+            body,
+        } => {
+            let req = CreateNoteRequest {
+                revision_sha: Some(rec.last_sha256),
+                view,
+                x_nm,
+                y_nm,
+                layer,
+                refdes,
+                body,
+            };
+            match client.create_note(project, &req) {
+                Ok(n) => ReviewJobDone::Mutated(format!("Added review note #{}.", n.id)),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            }
+        }
+        ReviewAction::ReplyNote { note_id, body } => match client.create_reply(project, note_id, &body) {
+            Ok(_) => ReviewJobDone::Mutated(format!("Posted reply to note #{note_id}.")),
+            Err(e) => ReviewJobDone::Failed(e.to_string()),
+        },
+        ReviewAction::SetNoteStatus { note_id, status } => {
+            match client.set_note_status(project, note_id, status) {
+                Ok(r) => ReviewJobDone::Mutated(format!(
+                    "Marked note #{} {}.",
+                    r.id,
+                    r.status.as_str()
+                )),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            }
+        }
+        ReviewAction::DeleteNote { note_id } => match client.delete_note(project, note_id) {
+            Ok(()) => ReviewJobDone::Mutated(format!("Deleted note #{note_id}.")),
+            Err(e) => ReviewJobDone::Failed(e.to_string()),
+        },
+        ReviewAction::SubmitSignOff {
+            discipline,
+            decision,
+            summary,
+        } => {
+            let req = CreateReviewRequest {
+                discipline,
+                decision,
+                summary,
+            };
+            match client.create_revision_review(project, rec.last_sha256, &req) {
+                Ok(rev) => ReviewJobDone::Mutated(format!(
+                    "Recorded {} {} sign-off.",
+                    rev.discipline.display_label(),
+                    rev.decision.display_label()
+                )),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            }
+        }
+        ReviewAction::OpenDoc { slug } => match DocSlug::parse(&slug) {
+            Some(parsed) => match client.get_doc(project, &parsed) {
+                Ok(doc) => ReviewJobDone::LoadedDoc(doc),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            },
+            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+        },
+        ReviewAction::SaveDoc {
+            slug,
+            title,
+            body_md,
+        } => match DocSlug::parse(&slug) {
+            Some(parsed) => match client.upsert_doc(project, &parsed, &title, &body_md) {
+                Ok(doc) => ReviewJobDone::SavedDoc(doc),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            },
+            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+        },
+        ReviewAction::DeleteDoc { slug } => match DocSlug::parse(&slug) {
+            Some(parsed) => match client.delete_doc(project, &parsed) {
+                Ok(()) => ReviewJobDone::DeletedDoc(slug),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            },
+            None => ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'.")),
+        },
+        ReviewAction::UploadDocAsset { slug } => {
+            let Some(parsed) = DocSlug::parse(&slug) else {
+                return ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'."));
+            };
+            let Some(file_path) = rfd::FileDialog::new().pick_file() else {
+                return ReviewJobDone::Mutated("Attachment upload cancelled.".into());
+            };
+            let filename = file_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("attachment.bin")
+                .to_owned();
+            let bytes = match std::fs::read(&file_path) {
+                Ok(b) => b,
+                Err(e) => return ReviewJobDone::Failed(format!("Could not read file: {e}")),
+            };
+            let content_type = match file_path.extension().and_then(|s| s.to_str()) {
+                Some("pdf") => "application/pdf",
+                Some("png") => "image/png",
+                Some("jpg") | Some("jpeg") => "image/jpeg",
+                Some("csv") => "text/csv",
+                Some("txt") | Some("md") => "text/plain",
+                _ => "application/octet-stream",
+            };
+            match client.upload_doc_asset(project, &parsed, &filename, content_type, &bytes) {
+                Ok(asset) => ReviewJobDone::UploadedAsset {
+                    slug,
+                    filename: asset.filename,
+                },
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            }
+        }
+        ReviewAction::DownloadDocAsset {
+            slug,
+            asset_id,
+            filename,
+        } => {
+            let Some(parsed) = DocSlug::parse(&slug) else {
+                return ReviewJobDone::Failed(format!("Invalid research document slug '{slug}'."));
+            };
+            let bytes = match client.download_doc_asset(project, &parsed, asset_id) {
+                Ok(b) => b,
+                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+            };
+            let dir = match default_hub_downloads_dir() {
+                Ok(d) => d,
+                Err(e) => return ReviewJobDone::Failed(e.to_string()),
+            };
+            let safe_name: String = filename
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+                .collect();
+            let out_path = dir.join(if safe_name.is_empty() {
+                format!("asset-{asset_id}.bin")
+            } else {
+                safe_name
+            });
+            if let Err(e) = std::fs::create_dir_all(&dir)
+                .and_then(|()| std::fs::write(&out_path, &bytes))
+            {
+                return ReviewJobDone::Failed(format!("Could not save attachment: {e}"));
+            }
+            ReviewJobDone::DownloadedAsset {
+                filename,
+                path: out_path,
+            }
+        }
+    }
+}
+
+fn run_program_action_job(
+    registry_url: &str,
+    active_project: Option<SyncProjectRef>,
+    action: ProgramHubAction,
+) -> ProgramJobDone {
+    let Some(org_client) = HubOrgClient::from_keychain_optional(registry_url) else {
+        return ProgramJobDone::Failed("Not signed in to Sparksmith Hub.".into());
+    };
+    let review_client = HubReviewClient::from_keychain_optional(registry_url);
+    match action {
+        ProgramHubAction::RefreshOrgs => {
+            let orgs = org_client.list_orgs_or_empty();
+            let account_ai_mode = review_client
+                .as_ref()
+                .and_then(|c| c.fetch_account_ai_preferences_or_offline())
+                .map(|p| p.ai_mode);
+            let project_ai_prefs = active_project.as_ref().and_then(|proj| {
+                review_client
+                    .as_ref()
+                    .and_then(|c| c.fetch_project_ai_preferences_or_offline(proj))
+            });
+            ProgramJobDone::LoadedOrgs {
+                orgs,
+                account_ai_mode,
+                project_ai_prefs,
+            }
+        }
+        ProgramHubAction::SelectOrg { org_slug } => match OrgSlug::parse(&org_slug) {
+            Some(slug) => match org_client.get_org(&slug) {
+                Ok(detail) => ProgramJobDone::LoadedOrgDetail(detail),
+                Err(e) => ProgramJobDone::Failed(e.to_string()),
+            },
+            None => ProgramJobDone::Failed(format!("Invalid organization slug '{org_slug}'.")),
+        },
+        ProgramHubAction::SelectProgram {
+            org_slug,
+            program_slug,
+        } => {
+            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            else {
+                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
+            };
+            match org_client.get_program(&org, &prog) {
+                Ok(detail) => {
+                    let bom = org_client.fetch_program_bom_or_offline(&org, &prog);
+                    ProgramJobDone::LoadedProgram { detail, bom }
+                }
+                Err(e) => ProgramJobDone::Failed(e.to_string()),
+            }
+        }
+        ProgramHubAction::RefreshBom {
+            org_slug,
+            program_slug,
+        } => {
+            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            else {
+                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
+            };
+            match org_client.fetch_program_bom(&org, &prog) {
+                Ok(bom) => ProgramJobDone::LoadedBom(bom),
+                Err(e) => ProgramJobDone::Failed(e.to_string()),
+            }
+        }
+        ProgramHubAction::ExportBomCsv {
+            org_slug,
+            program_slug,
+        } => {
+            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            else {
+                return ProgramJobDone::Failed("Invalid organization or program slug.".into());
+            };
+            let csv = match org_client.fetch_program_bom_csv(&org, &prog) {
+                Ok(c) => c,
+                Err(e) => return ProgramJobDone::Failed(e.to_string()),
+            };
+            let dir = match default_hub_downloads_dir() {
+                Ok(d) => d,
+                Err(e) => return ProgramJobDone::Failed(e.to_string()),
+            };
+            let path = dir.join(format!("{program_slug}-bom.csv"));
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, csv)) {
+                return ProgramJobDone::Failed(format!("Could not write CSV: {e}"));
+            }
+            ProgramJobDone::ExportedBomCsv(path)
+        }
+        ProgramHubAction::SetAccountAiMode(mode) => {
+            let Some(client) = review_client else {
+                return ProgramJobDone::Failed("Not signed in to Sparksmith Hub.".into());
+            };
+            match client.update_account_ai_preferences(mode) {
+                Ok(prefs) => ProgramJobDone::UpdatedAccountAiMode(prefs.ai_mode),
+                Err(e) => ProgramJobDone::Failed(e.to_string()),
+            }
+        }
+        ProgramHubAction::SetProjectAiMode(mode) => {
+            let (Some(client), Some(proj)) = (review_client, active_project) else {
+                return ProgramJobDone::Failed("No synced Hub project is open.".into());
+            };
+            match client.update_project_ai_preferences(&proj, mode) {
+                Ok(prefs) => ProgramJobDone::UpdatedProjectAiPrefs(prefs),
+                Err(e) => ProgramJobDone::Failed(e.to_string()),
+            }
+        }
+        ProgramHubAction::OpenProgramBoard { .. } => {
+            ProgramJobDone::Failed("Board open handled on UI thread.".into())
         }
     }
 }
@@ -1922,6 +2674,7 @@ mod tests {
     use crate::app::Workspace;
     use crate::app::ax_harness::{Ax, Fallible};
     use egui::{Key, Role};
+    use sparksmith_assist::project_sync::SyncPublisherSlug;
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -2013,6 +2766,11 @@ mod tests {
                     project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
                 },
                 revision: None,
+                note: None,
+                view: None,
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
             }
         );
 
@@ -2027,6 +2785,11 @@ mod tests {
                     project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
                 },
                 revision: Some(expected_sha),
+                note: None,
+                view: None,
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
             }
         );
 
@@ -2103,6 +2866,14 @@ mod tests {
             // Control chars / userinfo
             "sparksmith://user@open/project/alice/esp32",
             "sparksmith://open/part/ti/tps\n63020",
+            // Invalid spatial review note query parameters
+            "sparksmith://open/project/alice/esp32-node?note=abc",
+            "sparksmith://open/project/alice/esp32-node?note=-5",
+            "sparksmith://open/project/alice/esp32-node?view=invalid",
+            "sparksmith://open/project/alice/esp32-node?x_nm=12.5",
+            "sparksmith://open/project/alice/esp32-node?y_nm=nan",
+            "sparksmith://open/project/alice/esp32-node?refdes=../U1",
+            "sparksmith://open/project/alice/esp32-node?refdes=",
         ];
         for bad in cases {
             assert!(
@@ -2110,5 +2881,48 @@ mod tests {
                 "expected deep link '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn deep_link_parses_spatial_review_note_params() -> Result<(), Box<dyn std::error::Error>> {
+        let expected_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+        let uri = format!(
+            "sparksmith://open/project/acme/flight-ctrl?rev={SAMPLE_SHA}&note=42&view=layout&x_nm=12500000&y_nm=-4200000&refdes=U1"
+        );
+        let parsed = deep_link::parse(&uri)?;
+        assert_eq!(
+            parsed,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                    project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
+                },
+                revision: Some(expected_sha),
+                note: Some(42),
+                view: Some("layout".into()),
+                x_nm: Some(12_500_000),
+                y_nm: Some(-4_200_000),
+                refdes: Some("U1".into()),
+            }
+        );
+
+        let three_d =
+            deep_link::parse("sparksmith://open/project/acme/flight-ctrl?note=7&view=3D")?;
+        assert_eq!(
+            three_d,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
+                    project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,
+                },
+                revision: None,
+                note: Some(7),
+                view: Some("3d".into()),
+                x_nm: None,
+                y_nm: None,
+                refdes: None,
+            }
+        );
+        Ok(())
     }
 }

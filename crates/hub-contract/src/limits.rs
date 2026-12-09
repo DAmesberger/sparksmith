@@ -134,6 +134,13 @@ pub const MAX_COLLAB_OP_BYTES: u64 = 1024 * 1024;
 /// Bytes of one content-addressed cooperative editing binary asset.
 pub const MAX_COLLAB_ASSET_BYTES: u64 = MAX_ASSET_BYTES as u64;
 
+// Board review workspace & research docs (contract 1.8).
+
+/// Bytes of a Markdown research document request or reply (512 KiB).
+pub const MAX_RESEARCH_DOC_BYTES: u64 = 512 * 1024;
+/// Bytes of one content-addressed research document attachment (16 MiB).
+pub const MAX_DOC_ASSET_BYTES: u64 = 16 * 1024 * 1024;
+
 const _: () = assert!(MAX_ASSET_BYTES.div_ceil(3) * 4 <= MAX_PACKED_BYTES);
 const _: () = assert!((MAX_PACKED_BYTES as u64) < MAX_BUNDLE_BYTES);
 const _: () =

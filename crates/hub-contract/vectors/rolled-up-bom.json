@@ -1,0 +1,1 @@
+{"program":"drone-v2","boards_included":2,"unique_lines":1,"total_fitted_parts":6,"lines":[{"key":"passives/r-10k-0402","part":"passives/r-10k-0402","summary":"10k 1% 0402","fitted":true,"total_quantity":6,"boards":[{"project":"maker/blinky","board_role":"Main Controller","quantity_per_unit":1,"board_quantity":2,"designators":["R1","R2"]}]}]}

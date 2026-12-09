@@ -52,6 +52,14 @@
       "/v1/account/ai"
     ],
     [
+      "GET",
+      "/v1/account/ai/preferences"
+    ],
+    [
+      "PUT",
+      "/v1/account/ai/preferences"
+    ],
+    [
       "POST",
       "/v1/search/ai"
     ],
@@ -157,6 +165,138 @@
     ],
     [
       "GET",
+      "/v1/projects/maker/blinky/workspace"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/notes"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/notes?status=open"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/notes"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/notes/1/replies"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/notes/1/status"
+    ],
+    [
+      "DELETE",
+      "/v1/projects/maker/blinky/notes/1"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/revisions/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93/reviews"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/revisions/24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93/reviews"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/docs"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/docs/power-tree"
+    ],
+    [
+      "PUT",
+      "/v1/projects/maker/blinky/docs/power-tree"
+    ],
+    [
+      "DELETE",
+      "/v1/projects/maker/blinky/docs/power-tree"
+    ],
+    [
+      "POST",
+      "/v1/projects/maker/blinky/docs/power-tree/assets"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/docs/power-tree/assets/7"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/ai/preferences"
+    ],
+    [
+      "PUT",
+      "/v1/projects/maker/blinky/ai/preferences"
+    ],
+    [
+      "GET",
+      "/v1/orgs"
+    ],
+    [
+      "POST",
+      "/v1/orgs"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw"
+    ],
+    [
+      "POST",
+      "/v1/orgs/acme-hw/members"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs/acme-hw/members/1"
+    ],
+    [
+      "POST",
+      "/v1/orgs/acme-hw/programs"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/programs/drone-v2"
+    ],
+    [
+      "POST",
+      "/v1/orgs/acme-hw/programs/drone-v2/projects"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs/acme-hw/programs/drone-v2/projects/maker/blinky"
+    ],
+    [
+      "POST",
+      "/v1/orgs/acme-hw/programs/drone-v2/members"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs/acme-hw/programs/drone-v2/members/1"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/programs/drone-v2/bom"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/programs/drone-v2/docs/power-tree"
+    ],
+    [
+      "PUT",
+      "/v1/orgs/acme-hw/programs/drone-v2/docs/power-tree"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs/acme-hw/programs/drone-v2/docs/power-tree"
+    ],
+    [
+      "GET",
       "/v1/share/maker/blinky"
     ],
     [
@@ -247,11 +387,27 @@
     ],
     [
       "POST",
+      "/v1/account/ai/preferences"
+    ],
+    [
+      "POST",
       "/v1/projects"
     ],
     [
       "GET",
       "/v1/projects?sort=popular"
+    ],
+    [
+      "GET",
+      "/v1/projects/maker/blinky/notes?status=archived"
+    ],
+    [
+      "GET",
+      "/v1/orgs/acme-hw/programs/drone-v2/bom?format=xml"
+    ],
+    [
+      "DELETE",
+      "/v1/orgs"
     ],
     [
       "GET",

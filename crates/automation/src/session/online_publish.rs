@@ -29,12 +29,12 @@ use sparksmith_core::library::registry::{
 };
 use sparksmith_core::library::{Definition, Library, publish_findings};
 use sparksmith_core::{LibraryCommand, Operation, Query, QueryResult};
-use sparksmith_parts_contract::hash::bytes_hash;
-use sparksmith_parts_contract::limits::{MAX_LABEL, MAX_SUMMARY, MAX_TITLE};
-use sparksmith_parts_contract::publish::{
+use sparksmith_hub_contract::hash::bytes_hash;
+use sparksmith_hub_contract::limits::{MAX_LABEL, MAX_SUMMARY, MAX_TITLE};
+use sparksmith_hub_contract::publish::{
     EntryName, EntryVersion, PublisherSlug, Spdx, Text, Visibility,
 };
-use sparksmith_parts_contract::sign::{Ed25519Key, Ed25519Signature};
+use sparksmith_hub_contract::sign::{Ed25519Key, Ed25519Signature};
 
 /// The data licence a part carries unless the person chooses another
 /// (founder decision, 7 December 2026): public domain, so anyone may use the

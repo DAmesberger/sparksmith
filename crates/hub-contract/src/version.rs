@@ -56,7 +56,11 @@ pub const MAJOR: u32 = 1;
 /// `AiSearchInfo` and `ShardEntry` fields, and cooperative editing rooms
 /// (`POST /v1/projects/{publisher}/{project}/collab`,
 /// `GET .../collab/ws`, `PUT`/`GET .../collab/assets/{sha256}`, `collab.*`).
-pub const MINOR: u32 = 7;
+/// 8: Phase B board review workspaces, spatial notes, revision sign-offs,
+/// research docs & CAS assets; Phase C organizations, multi-PCB programs,
+/// cross-company members, rolled-up BOM JSON/CSV; and per-account/per-project
+/// AI privacy modes (`eu-sovereign`/`eu-hybrid`/`frontier`).
+pub const MINOR: u32 = 8;
 /// What every path starts with.
 pub const PREFIX: &str = "/v1";
 /// The `format` of the index, of shards, of search replies and of bundle

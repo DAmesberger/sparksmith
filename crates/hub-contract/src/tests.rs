@@ -545,7 +545,7 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
     use crate::route::{Auth, Caching, Method};
     use crate::status::codes;
 
-    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 7));
+    assert_eq!((crate::version::MAJOR, crate::version::MINOR), (1, 8));
 
     // PlanLimits stays backward-compatible with 1.6 JSON (new fields default to 0).
     let legacy_limits: PlanLimits = serde_json::from_str(
@@ -680,5 +680,196 @@ fn contract_1_7_additions_are_additive_and_validated() -> Fallible {
             "collab.asset_too_large",
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
+    use crate::ai::{
+        AccountAiPreferences, AiPrivacyMode, ProjectAiPreferences, UpdateProjectAiPreferences,
+    };
+    use crate::limits::{
+        MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_DOC_ASSET_BYTES, MAX_LIST_BYTES,
+        MAX_RESEARCH_DOC_BYTES,
+    };
+    use crate::org::{
+        BomFormat, OrgDetailReply, OrgSlug, ProgramDetail, ProgramSlug, RolledUpBom,
+    };
+    use crate::project::ProjectRef;
+    use crate::publish::{EntryName, PublisherSlug};
+    use crate::review::{
+        CreateNoteRequest, CreateReviewRequest, DocSlug, NoteStatus, NoteStatusFilter, NoteView,
+        ProjectNote, ResearchDoc, ReviewDecision, ReviewDiscipline, RevisionReview, WorkspaceRole,
+        WorkspaceSummary,
+    };
+    use crate::route::{Auth, CSV_MEDIA_TYPE, Caching, MEDIA_TYPE, Method};
+
+    // Role hierarchy: Viewer < Reviewer < Editor < Admin < Owner
+    assert!(WorkspaceRole::Viewer < WorkspaceRole::Reviewer);
+    assert!(WorkspaceRole::Reviewer < WorkspaceRole::Editor);
+    assert!(WorkspaceRole::Editor < WorkspaceRole::Admin);
+    assert!(WorkspaceRole::Admin < WorkspaceRole::Owner);
+    assert!(!WorkspaceRole::Viewer.can_review());
+    assert!(WorkspaceRole::Reviewer.can_review());
+    assert!(!WorkspaceRole::Reviewer.can_edit());
+    assert!(!WorkspaceRole::Reviewer.is_paid_seat());
+    assert!(WorkspaceRole::Editor.can_edit());
+    assert!(WorkspaceRole::Editor.is_paid_seat());
+    assert!(WorkspaceRole::Admin.can_admin());
+
+    // Exact enum wire encodings
+    assert_eq!(serde_json::to_string(&NoteView::ThreeD)?, "\"3d\"");
+    assert_eq!(
+        serde_json::to_string(&ReviewDecision::ChangesRequested)?,
+        "\"changes_requested\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ReviewDiscipline::Firmware)?,
+        "\"firmware\""
+    );
+    assert_eq!(
+        serde_json::to_string(&AiPrivacyMode::EuSovereign)?,
+        "\"eu-sovereign\""
+    );
+    assert_eq!(
+        serde_json::to_string(&AiPrivacyMode::EuHybrid)?,
+        "\"eu-hybrid\""
+    );
+    assert_eq!(
+        serde_json::to_string(&AiPrivacyMode::Frontier)?,
+        "\"frontier\""
+    );
+
+    // UpdateProjectAiPreferences accepts "inherit", null, and all three modes.
+    let inherit_word: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":"inherit"}"#)?;
+    assert_eq!(inherit_word.ai_mode, None);
+    let inherit_null: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":null}"#)?;
+    assert_eq!(inherit_null.ai_mode, None);
+    assert_eq!(serde_json::to_string(&inherit_null)?, r#"{"ai_mode":null}"#);
+    let locked: UpdateProjectAiPreferences =
+        serde_json::from_str(r#"{"ai_mode":"eu-sovereign"}"#)?;
+    assert_eq!(locked.ai_mode, Some(AiPrivacyMode::EuSovereign));
+
+    // Committed 1.8 wire vectors round-trip cleanly.
+    let ws: WorkspaceSummary = serde_json::from_slice(vectors::WORKSPACE_SUMMARY)?;
+    assert_eq!(serde_json::to_vec(&ws)?, vectors::WORKSPACE_SUMMARY);
+    let note: ProjectNote = serde_json::from_slice(vectors::PROJECT_NOTE)?;
+    assert_eq!(serde_json::to_vec(&note)?, vectors::PROJECT_NOTE);
+    assert_eq!(note.view, NoteView::Layout);
+    assert_eq!(note.status, NoteStatus::Open);
+    assert_eq!(note.resolved_at, None);
+    let rev: RevisionReview = serde_json::from_slice(vectors::REVISION_REVIEW)?;
+    assert_eq!(serde_json::to_vec(&rev)?, vectors::REVISION_REVIEW);
+    let doc: ResearchDoc = serde_json::from_slice(vectors::RESEARCH_DOC)?;
+    assert_eq!(serde_json::to_vec(&doc)?, vectors::RESEARCH_DOC);
+    let org_detail: OrgDetailReply = serde_json::from_slice(vectors::ORG_DETAIL)?;
+    assert_eq!(serde_json::to_vec(&org_detail)?, vectors::ORG_DETAIL);
+    let prog_detail: ProgramDetail = serde_json::from_slice(vectors::PROGRAM_DETAIL)?;
+    assert_eq!(serde_json::to_vec(&prog_detail)?, vectors::PROGRAM_DETAIL);
+    let bom: RolledUpBom = serde_json::from_slice(vectors::ROLLED_UP_BOM)?;
+    assert_eq!(serde_json::to_vec(&bom)?, vectors::ROLLED_UP_BOM);
+    let acct_ai: AccountAiPreferences = serde_json::from_slice(vectors::ACCOUNT_AI_PREFS)?;
+    assert_eq!(serde_json::to_vec(&acct_ai)?, vectors::ACCOUNT_AI_PREFS);
+    let proj_ai: ProjectAiPreferences = serde_json::from_slice(vectors::PROJECT_AI_PREFS)?;
+    assert_eq!(serde_json::to_vec(&proj_ai)?, vectors::PROJECT_AI_PREFS);
+    assert!(proj_ai.locked_sovereign);
+
+    // Spec JSON request shapes
+    let note_req: CreateNoteRequest = serde_json::from_str(
+        r#"{"view":"layout","x_nm":12500000,"y_nm":-4200000,"layer":"F.Cu","refdes":"U1","body":"Move C4 closer"}"#,
+    )?;
+    assert_eq!(note_req.x_nm, Some(12_500_000));
+    assert_eq!(note_req.y_nm, Some(-4_200_000));
+    let review_req: CreateReviewRequest = serde_json::from_str(
+        r#"{"discipline":"ee","decision":"approved","summary":"Power tree verified."}"#,
+    )?;
+    assert_eq!(review_req.discipline, ReviewDiscipline::Ee);
+    assert_eq!(review_req.decision, ReviewDecision::Approved);
+
+    // All Phase B, Phase C, and AI preference routes parse and round-trip target().
+    let pref = ProjectRef {
+        publisher: PublisherSlug::parse("acme").ok_or("pub")?,
+        project: EntryName::parse("flight-ctrl").ok_or("proj")?,
+    };
+    let hash = ContentHash::parse(
+        "24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93",
+    )
+    .ok_or("hash")?;
+    let slug = DocSlug::parse("power-tree").ok_or("doc slug")?;
+    let org = OrgSlug::parse("acme-hw").ok_or("org slug")?;
+    let prog = ProgramSlug::parse("drone-v2").ok_or("prog slug")?;
+
+    let routes = [
+        Route::ProjectWorkspace(pref.clone()),
+        Route::ProjectNotes(pref.clone(), None),
+        Route::ProjectNotes(pref.clone(), Some(NoteStatusFilter::Open)),
+        Route::CreateProjectNote(pref.clone()),
+        Route::CreateNoteReply(pref.clone(), 42),
+        Route::UpdateNoteStatus(pref.clone(), 42),
+        Route::DeleteProjectNote(pref.clone(), 42),
+        Route::RevisionReviews(pref.clone(), hash),
+        Route::CreateRevisionReview(pref.clone(), hash),
+        Route::ProjectDocs(pref.clone()),
+        Route::ProjectDoc(pref.clone(), slug.clone()),
+        Route::UpsertProjectDoc(pref.clone(), slug.clone()),
+        Route::DeleteProjectDoc(pref.clone(), slug.clone()),
+        Route::UploadProjectDocAsset(pref.clone(), slug.clone()),
+        Route::DownloadProjectDocAsset(pref.clone(), slug.clone(), 7),
+        Route::Orgs,
+        Route::CreateOrg,
+        Route::OrgDetail(org.clone()),
+        Route::InviteOrgMember(org.clone()),
+        Route::RemoveOrgMember(org.clone(), 9),
+        Route::CreateProgram(org.clone()),
+        Route::ProgramDetail(org.clone(), prog.clone()),
+        Route::AddProgramProject(org.clone(), prog.clone()),
+        Route::RemoveProgramProject(org.clone(), prog.clone(), pref.clone()),
+        Route::InviteProgramMember(org.clone(), prog.clone()),
+        Route::RemoveProgramMember(org.clone(), prog.clone(), 11),
+        Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Json),
+        Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Csv),
+        Route::ProgramDoc(org.clone(), prog.clone(), slug.clone()),
+        Route::UpsertProgramDoc(org.clone(), prog.clone(), slug.clone()),
+        Route::DeleteProgramDoc(org.clone(), prog.clone(), slug.clone()),
+        Route::AccountAiPreferences,
+        Route::UpdateAccountAiPreferences,
+        Route::ProjectAiPreferences(pref.clone()),
+        Route::UpdateProjectAiPreferences(pref.clone()),
+    ];
+    for route in &routes {
+        let parsed = Route::parse(route.method().as_str(), &route.target())
+            .map_err(|e| format!("{route:?}: {e:?}"))?;
+        assert_eq!(&parsed, route);
+        assert_eq!(route.auth(), Auth::Required);
+        assert_eq!(route.caching(), Caching::Never);
+    }
+
+    // Specific bounds & media types
+    let upsert = Route::UpsertProjectDoc(pref.clone(), slug.clone());
+    assert_eq!(upsert.max_request(), MAX_RESEARCH_DOC_BYTES);
+    assert_eq!(upsert.max_reply(), MAX_LIST_BYTES);
+    let upload_asset = Route::UploadProjectDocAsset(pref.clone(), slug.clone());
+    assert_eq!(upload_asset.max_request(), MAX_DOC_ASSET_BYTES);
+    assert_eq!(upload_asset.max_reply(), MAX_ACCOUNT_BYTES);
+    let dl_asset = Route::DownloadProjectDocAsset(pref, slug, 7);
+    assert_eq!(dl_asset.max_reply(), MAX_DOC_ASSET_BYTES);
+    assert_eq!(dl_asset.reply_media_type(), "application/octet-stream");
+    let bom_json = Route::ProgramBom(org.clone(), prog.clone(), BomFormat::Json);
+    assert_eq!(bom_json.max_reply(), MAX_BOM_BYTES);
+    assert_eq!(bom_json.reply_media_type(), MEDIA_TYPE);
+    let bom_csv = Route::ProgramBom(org, prog, BomFormat::Csv);
+    assert_eq!(bom_csv.target(), "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv");
+    assert_eq!(bom_csv.reply_media_type(), CSV_MEDIA_TYPE);
+    assert_eq!(bom_csv.method(), Method::Get);
+
+    // Invalid query parameters are refused
+    assert!(matches!(
+        Route::parse("GET", "/v1/projects/acme/flight-ctrl/notes?status=bogus"),
+        Err(Refused::Invalid(_))
+    ));
+    assert!(matches!(
+        Route::parse("GET", "/v1/orgs/acme-hw/programs/drone-v2/bom?format=xml"),
+        Err(Refused::Invalid(_))
+    ));
     Ok(())
 }

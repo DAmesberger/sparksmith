@@ -2,8 +2,8 @@
 //! text and never identity.
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-pub use sparksmith_parts_contract::ids::{ContentHash, LibraryId, Revision, SourceLineageId};
-use sparksmith_parts_contract::ids::{hex, unhex};
+pub use sparksmith_hub_contract::ids::{ContentHash, LibraryId, Revision, SourceLineageId};
+use sparksmith_hub_contract::ids::{hex, unhex};
 use std::fmt;
 
 /// Project object identity (instances, symbol occurrences, wires, tracks and

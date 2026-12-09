@@ -45,9 +45,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Results one search returns.
-pub const MAX_RESULTS: usize = sparksmith_parts_contract::limits::MAX_SEARCH_ROWS;
+pub const MAX_RESULTS: usize = sparksmith_hub_contract::limits::MAX_SEARCH_ROWS;
 /// Results returned when the caller gives no limit.
-pub const DEFAULT_LIMIT: usize = sparksmith_parts_contract::limits::DEFAULT_SEARCH_ROWS;
+pub const DEFAULT_LIMIT: usize = sparksmith_hub_contract::limits::DEFAULT_SEARCH_ROWS;
 /// Distinct values listed per facet.
 pub const MAX_FACET_VALUES: usize = 12;
 /// Entries one index holds.
@@ -1545,7 +1545,7 @@ fn evaluate(
     Some(EvalHit { tier, score, chips })
 }
 
-pub use sparksmith_parts_contract::documents::Hidden;
+pub use sparksmith_hub_contract::documents::Hidden;
 
 fn is_false(b: &bool) -> bool {
     !*b

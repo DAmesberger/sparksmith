@@ -12,14 +12,14 @@ use super::{Failed, RegistryClient, Reply, Request};
 use crate::model::Secret;
 use crate::model::keys::{Keychain, Store};
 use sparksmith_automation::session::online::{OnlineAccount, SignOut};
-pub use sparksmith_parts_contract::account::Account;
-use sparksmith_parts_contract::account::{
+pub use sparksmith_hub_contract::account::Account;
+use sparksmith_hub_contract::account::{
     DevicePoll, SLOW_DOWN_SECONDS, decode_account, decode_code,
 };
-pub use sparksmith_parts_contract::limits::MAX_CLIENT_NAME;
-use sparksmith_parts_contract::publish::Publisher;
-use sparksmith_parts_contract::route::Route;
-use sparksmith_parts_contract::status::ErrorBody;
+pub use sparksmith_hub_contract::limits::MAX_CLIENT_NAME;
+use sparksmith_hub_contract::publish::Publisher;
+use sparksmith_hub_contract::route::Route;
+use sparksmith_hub_contract::status::ErrorBody;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

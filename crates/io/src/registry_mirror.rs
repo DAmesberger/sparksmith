@@ -14,7 +14,7 @@
 //! back checks the same again, so a changed cache file is never trusted.
 //!
 //! The wire types and their bounds are the parts contract's
-//! (`sparksmith_parts_contract`). Run off the UI thread.
+//! (`sparksmith_hub_contract`). Run off the UI thread.
 use crate::persistence::atomic_write_with;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,8 @@ use sparksmith_core::library::bundle::{
     AssetBytes, Bundle, PackedAsset, RevisionRecord, SourceRevision, asset_hash, content_hash,
     validate_bundle,
 };
-use sparksmith_parts_contract::documents::{self, Index};
-use sparksmith_parts_contract::limits::{MAX_INDEX_BYTES, MAX_SHARD_BYTES};
+use sparksmith_hub_contract::documents::{self, Index};
+use sparksmith_hub_contract::limits::{MAX_INDEX_BYTES, MAX_SHARD_BYTES};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -169,7 +169,7 @@ pub fn host_key(url: &str) -> Result<String> {
 /// parts contract's (`library::registry_library`).
 pub fn registry_library(url: &str) -> Result<LibraryId> {
     crate::settings::check_registry_url(url)?;
-    sparksmith_parts_contract::library::registry_library(url)
+    sparksmith_hub_contract::library::registry_library(url)
         .ok_or_else(|| Error::Invalid(format!("{url}: the registry URL names no host")))
 }
 
