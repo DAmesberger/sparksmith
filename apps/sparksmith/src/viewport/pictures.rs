@@ -10,11 +10,128 @@
 //! evidence of the look.
 use super::*;
 use crate::layer_view::ViewLayer;
-use crate::pcb_renderer::{PcbFrame, PcbRenderer, PcbViewportCallback, StudioPreset};
+use crate::pcb_renderer::{
+    PcbFrame, PcbRenderer, PcbViewportCallback, PdnHeatmapOverlay, StudioPreset,
+};
 use egui_wgpu::wgpu;
 use solidcraft_viewport_gpu::view::Renderer;
-use sparksmith_core::{Fabrication, Layer, MaskColour, PadFinish, Project};
+use sparksmith_core::Project;
+#[cfg(test)]
+use sparksmith_core::{Fabrication, Layer, MaskColour, PadFinish};
+#[cfg(test)]
 use sparksmith_solidcraft::material::BodyKind;
+
+/// View mode for offscreen [`capture_snapshot_png`] renders.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotViewMode {
+    /// Realistic studio-lit 3D PCB render via [`PcbRenderer`].
+    #[default]
+    Realistic3d,
+    /// Standard modeling 3D render via Solidcraft's viewport.
+    Standard3d,
+    /// X-ray translucent 3D view exposing inner copper layers and via barrels.
+    XRay3d,
+    /// Top-side copper view with top solder mask hidden.
+    TopCopper3d,
+    /// Bottom-side copper view with bottom solder mask hidden.
+    BottomCopper3d,
+}
+
+/// Camera angle preset for offscreen [`capture_snapshot_png`] renders.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SnapshotCameraPreset {
+    #[default]
+    Iso,
+    Top,
+    Bottom,
+    Front,
+    Right,
+}
+
+/// Minimum and maximum snapshot dimension in pixels (`64..=1280`).
+pub const SNAPSHOT_MIN_PX: u32 = 64;
+pub const SNAPSHOT_MAX_PX: u32 = 1280;
+
+/// Render an offscreen PNG snapshot of `project` using the desktop viewport's
+/// `PcbViewportCallback` RGBA8 readback and PNG encoder (clamped to `64..=1280`
+/// px per axis).
+#[allow(dead_code)]
+pub fn capture_snapshot_png(
+    project: &Project,
+    mode: SnapshotViewMode,
+    camera: SnapshotCameraPreset,
+    width_px: u32,
+    height_px: u32,
+) -> Result<Vec<u8>, String> {
+    capture_snapshot_png_with_overlay(project, mode, camera, width_px, height_px, None)
+}
+
+/// Like [`capture_snapshot_png`], with an optional live 3D [`PdnHeatmapOverlay`].
+#[allow(dead_code)]
+pub fn capture_snapshot_png_with_overlay(
+    project: &Project,
+    mode: SnapshotViewMode,
+    camera: SnapshotCameraPreset,
+    width_px: u32,
+    height_px: u32,
+    overlay: Option<PdnHeatmapOverlay>,
+) -> Result<Vec<u8>, String> {
+    use sparksmith_solidcraft::viewport::StandardView;
+
+    let w = width_px.clamp(SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX);
+    let h = height_px.clamp(SNAPSHOT_MIN_PX, SNAPSHOT_MAX_PX);
+    let aspect = f64::from(w) / f64::from(h);
+
+    let model = sparksmith_solidcraft::project::build(project)
+        .map_err(|e| format!("failed to build 3D board model: {e}"))?;
+    let scene = crate::model_scene::build(model.geometry, &model.stack)?;
+    let stack = scene.stack.clone();
+
+    let mut viewport = Viewport::detached();
+    viewport.set_model(scene);
+    match mode {
+        SnapshotViewMode::Realistic3d => viewport.set_realistic(true),
+        SnapshotViewMode::Standard3d => viewport.set_realistic(false),
+        SnapshotViewMode::XRay3d => {
+            viewport.set_realistic(true);
+            viewport.set_layers(LayerView::x_ray(&stack));
+        }
+        SnapshotViewMode::TopCopper3d => {
+            viewport.set_realistic(true);
+            let mut layers = LayerView::default();
+            layers.set(ViewLayer::Mask(sparksmith_core::Layer::Top), false);
+            viewport.set_layers(layers);
+        }
+        SnapshotViewMode::BottomCopper3d => {
+            viewport.set_realistic(true);
+            let mut layers = LayerView::default();
+            layers.set(ViewLayer::Mask(sparksmith_core::Layer::Bottom), false);
+            viewport.set_layers(layers);
+        }
+    }
+    if let Some(ov) = overlay {
+        viewport.set_pdn_heatmap(Some(ov));
+    }
+
+    match camera {
+        SnapshotCameraPreset::Iso => viewport.standard_view(StandardView::Iso),
+        SnapshotCameraPreset::Top => viewport.standard_view(StandardView::Top),
+        SnapshotCameraPreset::Bottom => viewport.standard_view(StandardView::Bottom),
+        SnapshotCameraPreset::Front => viewport.view_from(Vec3::new(0.0, -1.0, 0.35)),
+        SnapshotCameraPreset::Right => viewport.view_from(Vec3::new(1.0, 0.0, 0.35)),
+    }
+    viewport.fit_to(aspect);
+
+    let mut gpu = Gpu::new()
+        .ok_or_else(|| "no GPU adapter available for offscreen snapshot capture".to_owned())?;
+    let rgba = gpu
+        .draw(&mut viewport, w, h, 1.0)
+        .ok_or_else(|| "offscreen snapshot render produced no image".to_owned())?;
+    sparksmith_solidcraft::viewport::png(w as usize, h as usize, rgba)
+        .ok_or_else(|| "PNG encoding failed for offscreen snapshot".to_owned())
+}
 
 /// What the window clears to behind the model (the light theme's sweep,
 /// mid-way).
@@ -68,7 +185,15 @@ impl Gpu {
         };
         let renderer = Renderer::with_window_target(&device, scene, window, None);
         let mut pcb_renderer = PcbRenderer::new(&device, &queue, FORMAT);
-        for preset in StudioPreset::ALL {
+        #[cfg(test)]
+        let presets = StudioPreset::ALL;
+        #[cfg(not(test))]
+        let presets = [
+            StudioPreset::Product,
+            StudioPreset::Soft,
+            StudioPreset::Contrast,
+        ];
+        for preset in presets {
             pcb_renderer.set_studio_environment(&device, &queue, &StudioEnvironment::bake(preset));
         }
         let mut resources = egui_wgpu::CallbackResources::default();
@@ -101,7 +226,16 @@ impl Gpu {
                 "intensity" => frame.product_look.intensity = value,
                 "rotation" => frame.product_look.rotation = value.to_radians(),
                 "studio" => {
-                    if let Some(preset) = StudioPreset::from_id(value as u32) {
+                    #[cfg(test)]
+                    let preset = StudioPreset::from_id(value as u32);
+                    #[cfg(not(test))]
+                    let preset = match value as u32 {
+                        0 => Some(StudioPreset::Product),
+                        1 => Some(StudioPreset::Soft),
+                        2 => Some(StudioPreset::Contrast),
+                        _ => None,
+                    };
+                    if let Some(preset) = preset {
                         frame.product_look.studio = preset;
                     }
                 }
@@ -261,12 +395,14 @@ impl Gpu {
     }
 }
 
+#[cfg(test)]
 fn project(fabrication: Fabrication) -> Result<Project, Box<dyn std::error::Error>> {
     let mut project = crate::model_scene::tests::demo_project()?;
     project.fabrication = fabrication;
     Ok(project)
 }
 
+#[cfg(test)]
 fn viewport(project: &Project) -> Result<Viewport, Box<dyn std::error::Error>> {
     let model = sparksmith_solidcraft::project::build(project)?;
     let mut viewport = Viewport::detached();
@@ -277,6 +413,7 @@ fn viewport(project: &Project) -> Result<Viewport, Box<dyn std::error::Error>> {
 
 /// Point the camera at `target` from `distance` (mm), `yaw` and `pitch` in
 /// degrees.
+#[cfg(test)]
 fn aim(viewport: &mut Viewport, target: Vec3, distance: f64, yaw: f64, pitch: f64) {
     viewport.camera.target = target;
     viewport.camera.distance = distance;
@@ -284,6 +421,7 @@ fn aim(viewport: &mut Viewport, target: Vec3, distance: f64, yaw: f64, pitch: f6
     viewport.camera.pitch = pitch.to_radians();
 }
 
+#[cfg(test)]
 fn centre(viewport: &Viewport, kind: BodyKind) -> Option<Vec3> {
     let model = viewport.model.as_ref()?;
     let g = model.geometry.iter().find(|g| g.kind == kind)?;
@@ -294,27 +432,34 @@ fn centre(viewport: &Viewport, kind: BodyKind) -> Option<Vec3> {
     ))
 }
 
+#[cfg(test)]
 fn luminance(p: &[u8]) -> f64 {
     let lin = |c: u8| sparksmith_solidcraft::material::srgb8_to_linear(c);
     0.2126 * lin(p[0]) + 0.7152 * lin(p[1]) + 0.0722 * lin(p[2])
 }
 
 /// The ENIG material and look tests and the look diagnosis.
+#[cfg(test)]
 mod look;
 
 /// The follow-the-net look as drawn, and its pictures.
+#[cfg(test)]
 mod follow;
 
 /// The ESP32-S31 example board's looks.
+#[cfg(test)]
 mod esp32;
 
 /// The generators' marking rules on placed parts.
+#[cfg(test)]
 mod marking_rules;
 
 /// Markings as the window draws them, through the model worker.
+#[cfg(test)]
 mod live_markings;
 
 /// A four-sided gull-wing and the land grids, for review.
+#[cfg(test)]
 mod lead_rows;
 
 /// The default overview of the showcase board is not flat: the studio's
@@ -497,12 +642,14 @@ fn write_pictures() -> Result<(), Box<dyn std::error::Error>> {
 
 /// The showcase board, [`sparksmith_core::Engine::showcase`]: a 4-layer
 /// board of the sample packages routed on top and bottom through vias.
+#[cfg(test)]
 fn showcase_project() -> Result<Project, Box<dyn std::error::Error>> {
     Ok(sparksmith_core::Engine::showcase()?.project().clone())
 }
 
 /// Where on the board the part `designator` stands (its placement and
 /// side).
+#[cfg(test)]
 fn part_at(project: &Project, designator: &str) -> Option<(Vec3, Layer)> {
     project.placements.iter().find_map(|p| {
         let instance = project.instance(p.instance)?;
@@ -710,6 +857,7 @@ fn write_showcase_pictures() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Show only `view`'s layers: a fresh pack of the shown bodies, what the
 /// background repack publishes in the window.
+#[cfg(test)]
 fn show_layers(
     v: &mut Viewport,
     view: crate::layer_view::LayerView,
@@ -724,6 +872,7 @@ fn show_layers(
 }
 
 /// Pictures of the 3D layer toggles.
+#[cfg(test)]
 mod layers;
 
 /// The time from opening the PCB 3D view, its model prepared in the
@@ -813,10 +962,12 @@ fn opening_3d_timings() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Vias drawn instanced: the look, uploads and timings.
+#[cfg(test)]
 mod instanced;
 
 /// A package preview with `spec` laid out for `inputs` and drawn as its
 /// decals, in a detached viewport.
+#[cfg(test)]
 fn marked_preview(
     package: &sparksmith_core::library::PackageDefinition,
     library: &sparksmith_core::library::Library,
@@ -1001,6 +1152,7 @@ fn write_wroom_board_pictures() -> Result<(), Box<dyn std::error::Error>> {
 /// (docs/mechanical-parts.md): SMD nuts in two corners, a spacer and a
 /// finned heatsink over U2, each through the same `layout.place_part`
 /// the Place 3D part command applies.
+#[cfg(test)]
 pub(crate) fn mechanical_board() -> Result<sparksmith_core::Engine, Box<dyn std::error::Error>> {
     use sparksmith_automation::session::mechanical_parts::{
         PartFileSource, PlacePartFileParams, place_part_operation,
@@ -1085,6 +1237,7 @@ fn write_mechanical_board_pictures() -> Result<(), Box<dyn std::error::Error>> {
 /// generator makes (GP2) through `library.generate_part`, its 3D model the
 /// generator's part file at its values; the demo's placed two-terminal
 /// package takes that model.
+#[cfg(test)]
 fn generated_capacitor_board() -> Result<Project, Box<dyn std::error::Error>> {
     use sparksmith_core::library::PackageModel;
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
@@ -1481,5 +1634,218 @@ fn write_ic_pictures() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(dir.join(format!("{name}-{view}.png")), png)?;
         }
     }
+    Ok(())
+}
+
+/// Live 3D PDN heatmap overlay renders cleanly over the board without
+/// rebuilding geometry, `opacity == 0.0` is an exact pixel-for-pixel no-op,
+/// and switching between `VoltageDrop` and `CurrentDensity` updates only the
+/// heatmap texture/uniform.
+#[test]
+fn pdn_heatmap_overlay_renders_cleanly_and_zero_opacity_preserves_parity()
+-> Result<(), Box<dyn std::error::Error>> {
+    use crate::pcb_renderer::{PdnHeatmapMode, PdnHeatmapOverlay};
+
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let project = showcase_project()?;
+    let mut v = viewport(&project)?;
+    let (w, h) = (256, 192);
+    let key_before = v.key;
+    let pcb_key_before = v.pcb_key;
+
+    let nx = 32u32;
+    let ny = 24u32;
+    let count = (nx * ny) as usize;
+    let mut values = Vec::with_capacity(count);
+    let copper_mask = vec![1u8; count];
+    for y in 0..ny {
+        for x in 0..nx {
+            values.push((x as f32) / (nx as f32) + 0.25 * (y as f32) / (ny as f32));
+        }
+    }
+    let bounds_mm = [
+        0.0_f32,
+        0.0_f32,
+        project.board_size[0] as f32,
+        project.board_size[1] as f32,
+    ];
+    let z_min = v.bounds.min.z as f32 - 0.2;
+    let z_max = v.bounds.max.z as f32 + 0.2;
+
+    let Some(mut gpu) = Gpu::new() else {
+        if std::env::var_os("SPARKSMITH_REQUIRE_GPU").is_some() {
+            return Err("SPARKSMITH_REQUIRE_GPU is set but no GPU adapter was found".into());
+        }
+        // Still verify CPU-side overlay publishing never rebuilds geometry.
+        let ov = PdnHeatmapOverlay::from_scalar_field(
+            bounds_mm,
+            nx,
+            ny,
+            z_min,
+            z_max,
+            0.0,
+            PdnHeatmapMode::VoltageDrop,
+            &values,
+            &copper_mask,
+            0.0,
+            1.25,
+        );
+        v.set_pdn_heatmap(Some(ov));
+        assert_eq!(v.key, key_before);
+        assert_eq!(v.pcb_key, pcb_key_before);
+        eprintln!("no GPU adapter: skipped heatmap render check");
+        return Ok(());
+    };
+
+    let baseline = gpu.draw(&mut v, w, h, 1.0).ok_or("no baseline picture")?;
+
+    // Zero-opacity overlay must preserve exact byte-for-byte visual parity.
+    let zero_ov = PdnHeatmapOverlay::from_scalar_field(
+        bounds_mm,
+        nx,
+        ny,
+        z_min,
+        z_max,
+        0.0,
+        PdnHeatmapMode::VoltageDrop,
+        &values,
+        &copper_mask,
+        0.0,
+        1.25,
+    );
+    v.set_pdn_heatmap(Some(zero_ov));
+    assert_eq!(v.key, key_before, "heatmap must not rebuild scene geometry");
+    assert_eq!(
+        v.pcb_key, pcb_key_before,
+        "heatmap must not rebuild PCB material stream"
+    );
+    let zero_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no zero-opacity picture")?;
+    assert_eq!(
+        baseline, zero_rgba,
+        "opacity == 0.0 must be an exact no-op"
+    );
+
+    // Active VoltageDrop overlay visibly tints board surfaces without rebuilding geometry.
+    let voltage_ov = PdnHeatmapOverlay::from_scalar_field(
+        bounds_mm,
+        nx,
+        ny,
+        z_min,
+        z_max,
+        0.85,
+        PdnHeatmapMode::VoltageDrop,
+        &values,
+        &copper_mask,
+        0.0,
+        1.25,
+    );
+    v.set_pdn_heatmap(Some(voltage_ov));
+    assert_eq!(v.key, key_before);
+    assert_eq!(v.pcb_key, pcb_key_before);
+    let voltage_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no voltage heatmap picture")?;
+    let changed_v = baseline
+        .chunks_exact(4)
+        .zip(voltage_rgba.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(
+        changed_v > 500,
+        "active VoltageDrop heatmap should tint board pixels (changed={changed_v})"
+    );
+
+    // Switching to CurrentDensity (Inferno ramp) updates in-place with zero rebuild.
+    let current_ov = PdnHeatmapOverlay::from_scalar_field(
+        bounds_mm,
+        nx,
+        ny,
+        z_min,
+        z_max,
+        0.85,
+        PdnHeatmapMode::CurrentDensity,
+        &values,
+        &copper_mask,
+        0.0,
+        1.25,
+    );
+    v.set_pdn_heatmap(Some(current_ov));
+    assert_eq!(v.key, key_before);
+    assert_eq!(v.pcb_key, pcb_key_before);
+    let current_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no current heatmap picture")?;
+    assert_ne!(
+        voltage_rgba, current_rgba,
+        "VoltageDrop (Magma) and CurrentDensity (Inferno) should produce distinct frames"
+    );
+
+    // Clearing heatmap restores exact baseline parity.
+    v.set_pdn_heatmap(None);
+    assert_eq!(v.key, key_before);
+    assert_eq!(v.pcb_key, pcb_key_before);
+    let cleared_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no cleared picture")?;
+    assert_eq!(baseline, cleared_rgba, "clearing heatmap restores baseline");
+    Ok(())
+}
+
+/// Offscreen `capture_snapshot_png` produces valid PNG images (`\x89PNG`) with
+/// clamped dimensions for `Top` and `Iso` camera presets.
+#[test]
+fn capture_snapshot_png_produces_valid_png_for_top_and_iso()
+-> Result<(), Box<dyn std::error::Error>> {
+    let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+    let project = showcase_project()?;
+
+    let top = capture_snapshot_png(
+        &project,
+        SnapshotViewMode::Realistic3d,
+        SnapshotCameraPreset::Top,
+        240,
+        180,
+    );
+    let top_png = match top {
+        Ok(bytes) => bytes,
+        Err(msg) if msg.contains("no GPU adapter") => {
+            if std::env::var_os("SPARKSMITH_REQUIRE_GPU").is_some() {
+                return Err(msg.into());
+            }
+            eprintln!("no GPU adapter: skipped capture_snapshot_png render check");
+            return Ok(());
+        }
+        Err(msg) => return Err(msg.into()),
+    };
+
+    let iso_png = capture_snapshot_png(
+        &project,
+        SnapshotViewMode::Realistic3d,
+        SnapshotCameraPreset::Iso,
+        240,
+        180,
+    )?;
+
+    let check_png = |bytes: &[u8], expected_w: u32, expected_h: u32| -> Result<(), String> {
+        if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+            return Err("snapshot missing valid PNG signature".to_owned());
+        }
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w != expected_w || h != expected_h {
+            return Err(format!(
+                "expected PNG dimensions {expected_w}x{expected_h}, got {w}x{h}"
+            ));
+        }
+        Ok(())
+    };
+
+    check_png(&top_png, 240, 180)?;
+    check_png(&iso_png, 240, 180)?;
+    assert_ne!(top_png, iso_png, "Top and Iso snapshots must differ");
+
+    // Verify dimension clamping (`64..=1280`).
+    let clamped_png = capture_snapshot_png(
+        &project,
+        SnapshotViewMode::Realistic3d,
+        SnapshotCameraPreset::Top,
+        16,
+        96,
+    )?;
+    check_png(&clamped_png, SNAPSHOT_MIN_PX, 96)?;
     Ok(())
 }

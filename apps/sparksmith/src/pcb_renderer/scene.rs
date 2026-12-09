@@ -85,3 +85,7 @@ impl PcbScene {
 /// Slot carrying the latest published [`PcbScene`] from the UI thread to
 /// [`super::PcbRenderer`].
 pub type PcbSlot = Arc<Mutex<Option<PcbScene>>>;
+
+/// Slot carrying the latest published [`super::heatmap::PdnHeatmapOverlay`]
+/// from the UI thread to [`super::PcbRenderer`] without rebuilding geometry.
+pub type PdnHeatmapSlot = Arc<Mutex<Option<super::heatmap::PdnHeatmapOverlay>>>;

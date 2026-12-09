@@ -26,7 +26,8 @@ use crate::layer_view::{LayerView, ViewLayer};
 use crate::lighting;
 use crate::model_scene::{self, ModelScene, ShadowVertex, next_key};
 use crate::pcb_renderer::{
-    PcbFrame, PcbRenderer, PcbScene, PcbSlot, PcbViewportCallback, StudioEnvironment,
+    PcbFrame, PcbRenderer, PcbScene, PcbSlot, PcbViewportCallback, PdnHeatmapOverlay,
+    PdnHeatmapSlot, StudioEnvironment,
 };
 use solidcraft_viewport_egui::ViewportCallback;
 use solidcraft_viewport_gpu::view::{
@@ -147,6 +148,8 @@ pub struct Viewport {
     key: u64,
     pcb_slot: PcbSlot,
     pcb_key: u64,
+    pdn_heatmap_slot: PdnHeatmapSlot,
+    pdn_heatmap_key: u64,
     sketch_key: u64,
     sketch_slot: SceneSlot,
     hl_slot: SceneSlot,
@@ -310,6 +313,8 @@ impl Viewport {
             key: next_key(),
             pcb_slot: Arc::new(Mutex::new(None)),
             pcb_key: next_key(),
+            pdn_heatmap_slot: Arc::new(Mutex::new(None)),
+            pdn_heatmap_key: 0,
             sketch_slot: Arc::new(Mutex::new(None)),
             sketch_key: next_key(),
             hl_slot: Arc::new(Mutex::new(None)),
@@ -1156,6 +1161,24 @@ impl Viewport {
         }
     }
 
+    /// Update or clear the live 3D PDN heatmap overlay without rebuilding any
+    /// board geometry or material streams.
+    #[allow(dead_code)]
+    pub fn set_pdn_heatmap(&mut self, overlay: Option<PdnHeatmapOverlay>) {
+        if let Ok(mut slot) = self.pdn_heatmap_slot.lock() {
+            match overlay {
+                Some(ov) => {
+                    *slot = Some(ov);
+                    self.pdn_heatmap_key = next_key();
+                }
+                None => {
+                    *slot = None;
+                    self.pdn_heatmap_key = 0;
+                }
+            }
+        }
+    }
+
     /// Realistic PCB frame drawn by Sparksmith's [`PcbRenderer`].
     pub(crate) fn pcb_frame(
         &self,
@@ -1167,6 +1190,8 @@ impl Viewport {
             frame: self.frame(view_proj, size_px, ssaa),
             pcb_key: self.pcb_key,
             pcb_slot: self.pcb_slot.clone(),
+            pdn_heatmap_key: self.pdn_heatmap_key,
+            pdn_heatmap_slot: self.pdn_heatmap_slot.clone(),
             product_look: lighting::look(),
             units_per_mm: 1.0,
         }
@@ -1812,13 +1837,14 @@ mod decals;
 mod display;
 mod follow;
 pub mod nav_cube;
+pub mod pictures;
 pub mod surface;
 pub use decals::DecalRequest;
+#[allow(unused_imports)]
+pub use pictures::{SnapshotCameraPreset, SnapshotViewMode, capture_snapshot_png};
 
 #[cfg(test)]
 mod navigation_tests;
-#[cfg(test)]
-mod pictures;
 #[cfg(test)]
 mod selection_tests;
 
