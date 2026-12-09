@@ -26,6 +26,10 @@ use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, Transform2, distance, polygons_overlap, polyline_polygon_distance};
 use crate::ids::Id;
 use crate::instances;
+use crate::layout::autoroute::diagnostics::{
+    RepairOption, RouteDiagnostics, diagnose_board,
+};
+use crate::layout::autoroute::profile::RoutingProfile;
 use crate::layout::impedance;
 use crate::layout::limits::{self, BoardRules};
 use crate::layout::{self, LayoutCommand};
@@ -1191,8 +1195,30 @@ fn rings_conflict(a_rings: &[LayerRing], b_rings: &[LayerRing], courtyard_cleara
 ///
 /// Every returned suggestion is validated on a fork via [`evaluate_proposal`]
 /// so every suggestion is guaranteed legal against the current project state.
+/// Suggest deterministic, fork-verified floorplan and placement proposals
+/// (`plan.suggest`). Inspects narrow corridors, rough overlaps, and routing
+/// diagnostics (running a fast global-only dry check when placed parts exist)
+/// to synthesize `ReshapeCorridor`, `ChangeLayer`, `MovePart`, and
+/// `RotatePart` proposals.
 pub fn suggest_proposals(project: &Project) -> Vec<ProposeRequest> {
+    let diag = if !project.placements.is_empty() && !project.nets.is_empty() {
+        let (_, _, d) = diagnose_board(project, &RoutingProfile::default());
+        Some(d)
+    } else {
+        None
+    };
+    suggest_proposals_with_diagnostics(project, diag.as_ref())
+}
+
+/// Suggest deterministic, fork-verified proposals consuming caller-provided
+/// [`RouteDiagnostics`] (from `layout.autoroute` or `layout.route_report`).
+pub fn suggest_proposals_with_diagnostics(
+    project: &Project,
+    diagnostics: Option<&RouteDiagnostics>,
+) -> Vec<ProposeRequest> {
     let mut suggestions = Vec::new();
+    let mut reshaped_corridors: BTreeSet<Id> = BTreeSet::new();
+    let mut moved_or_rotated: BTreeSet<Id> = BTreeSet::new();
 
     // 1. Narrow corridors (deterministic layer + corridor ID order).
     let mut layers: Vec<&crate::model::floorplan::LayerMap> =
@@ -1246,6 +1272,7 @@ pub fn suggest_proposals(project: &Project) -> Vec<ProposeRequest> {
                     }),
                 };
                 if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                    reshaped_corridors.insert(corridor.id);
                     suggestions.push(req);
                 }
             }
@@ -1347,10 +1374,371 @@ pub fn suggest_proposals(project: &Project) -> Vec<ProposeRequest> {
                 }),
             };
             if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                moved_or_rotated.insert(rp.instance);
                 suggestions.push(req);
             }
         }
     }
 
+    // 3. Closed-loop RouteDiagnostics repair options -> fork-verified
+    //    ReshapeCorridor, ChangeLayer, RotatePart, and MovePart proposals.
+    if let Some(diag) = diagnostics {
+        for option in &diag.repair_options {
+            match option {
+                RepairOption::ReshapeCorridor {
+                    corridor_id,
+                    layer,
+                    recommended_width_mm,
+                    reason,
+                } => {
+                    if reshaped_corridors.contains(corridor_id) {
+                        continue;
+                    }
+                    let Some(corridor) = project
+                        .floorplan
+                        .layer(*layer)
+                        .and_then(|lm| lm.corridors.iter().find(|c| c.id == *corridor_id))
+                    else {
+                        continue;
+                    };
+                    let Ok(width_nm) = Nm::from_mm_f64_rounded(*recommended_width_mm) else {
+                        continue;
+                    };
+                    if width_nm <= corridor.width_nm {
+                        continue;
+                    }
+                    let req = ProposeRequest {
+                        kind: ProposalKind::ReshapeCorridor,
+                        summary: format!(
+                            "Widen corridor {} on {} to {} mm to relieve routing overflow",
+                            corridor.name,
+                            layer.name(),
+                            limits::mm(*recommended_width_mm),
+                        ),
+                        operations: vec![ProposalOp::ReshapeCorridor {
+                            layer: *layer,
+                            corridor: *corridor_id,
+                            spine: corridor.spine.clone(),
+                            width_nm: Some(width_nm),
+                        }],
+                        notes_answered: vec![format!("route_corridor:{}", corridor_id)],
+                        rationale: Some(Rationale {
+                            summary: reason.clone(),
+                            facts: vec![FactRef::PlanElement { id: *corridor_id }],
+                        }),
+                    };
+                    if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                        reshaped_corridors.insert(*corridor_id);
+                        suggestions.push(req);
+                    }
+                }
+                RepairOption::ChangeLayer {
+                    corridor_id: Some(cid),
+                    from_layer,
+                    to_layer,
+                    reason,
+                    ..
+                } => {
+                    let Some(corridor) = project
+                        .floorplan
+                        .layer(*from_layer)
+                        .and_then(|lm| lm.corridors.iter().find(|c| c.id == *cid))
+                    else {
+                        continue;
+                    };
+                    let req = ProposeRequest {
+                        kind: ProposalKind::ChangeLayer,
+                        summary: format!(
+                            "Move corridor {} from {} to {} to balance layer saturation",
+                            corridor.name,
+                            from_layer.name(),
+                            to_layer.name(),
+                        ),
+                        operations: vec![ProposalOp::ChangeCorridorLayer {
+                            from_layer: *from_layer,
+                            to_layer: *to_layer,
+                            corridor: *cid,
+                        }],
+                        notes_answered: vec![format!("layer_saturation:{}", from_layer.name())],
+                        rationale: Some(Rationale {
+                            summary: reason.clone(),
+                            facts: vec![FactRef::PlanElement { id: *cid }],
+                        }),
+                    };
+                    if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                        suggestions.push(req);
+                    }
+                }
+                RepairOption::ChangeLayer {
+                    corridor_id: None, ..
+                } => {}
+                RepairOption::RotatePart {
+                    instance,
+                    designator,
+                    target_rotation_deg,
+                    crossing_reduction,
+                    hpwl_delta_mm,
+                    reason,
+                } => {
+                    if moved_or_rotated.contains(instance) {
+                        continue;
+                    }
+                    let Some(placement) = project.placement_of(*instance) else {
+                        continue;
+                    };
+                    if placement.locked {
+                        continue;
+                    }
+                    let Ok(pos_nm) = PointNm::from_mm_f64_rounded(placement.position) else {
+                        continue;
+                    };
+                    let Ok(rot) = Angle::from_degrees_f64_rounded(*target_rotation_deg) else {
+                        continue;
+                    };
+                    let req = ProposeRequest {
+                        kind: ProposalKind::RotatePart,
+                        summary: format!(
+                            "Rotate {} to {:.0}° (-{} crossings, {:+.1} mm HPWL)",
+                            designator, target_rotation_deg, crossing_reduction, hpwl_delta_mm
+                        ),
+                        operations: vec![ProposalOp::MovePart {
+                            instance: *instance,
+                            position: pos_nm,
+                            rotation: rot,
+                            side: placement.layer,
+                        }],
+                        notes_answered: vec![format!("bottleneck_rotation:{}", instance)],
+                        rationale: Some(Rationale {
+                            summary: reason.clone(),
+                            facts: vec![FactRef::Rule {
+                                key: "routing_crossings".into(),
+                            }],
+                        }),
+                    };
+                    if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                        moved_or_rotated.insert(*instance);
+                        suggestions.push(req);
+                    }
+                }
+                RepairOption::MovePart {
+                    instance,
+                    designator,
+                    target_position,
+                    reason,
+                } => {
+                    if moved_or_rotated.contains(instance) {
+                        continue;
+                    }
+                    let Some(placement) = project.placement_of(*instance) else {
+                        continue;
+                    };
+                    if placement.locked {
+                        continue;
+                    }
+                    let Ok(pos_nm) = PointNm::from_mm_f64_rounded(*target_position) else {
+                        continue;
+                    };
+                    let Ok(rot) = Angle::from_degrees_f64_rounded(placement.rotation_deg) else {
+                        continue;
+                    };
+                    let req = ProposeRequest {
+                        kind: ProposalKind::MovePart,
+                        summary: format!(
+                            "Shift {} to ({}, {}) mm to open congested routing cut",
+                            designator,
+                            limits::mm(target_position[0]),
+                            limits::mm(target_position[1]),
+                        ),
+                        operations: vec![ProposalOp::MovePart {
+                            instance: *instance,
+                            position: pos_nm,
+                            rotation: rot,
+                            side: placement.layer,
+                        }],
+                        notes_answered: vec![format!("bottleneck_cut:{}", instance)],
+                        rationale: Some(Rationale {
+                            summary: reason.clone(),
+                            facts: vec![FactRef::Rule {
+                                key: "routing_cut".into(),
+                            }],
+                        }),
+                    };
+                    if evaluate_proposal(project, &req.operations, |_| Vec::new()).is_ok() {
+                        moved_or_rotated.insert(*instance);
+                        suggestions.push(req);
+                    }
+                }
+            }
+        }
+    }
+
     suggestions
+}
+
+#[cfg(test)]
+mod closed_loop_tests {
+    use super::*;
+    use crate::Engine;
+    use crate::ids::{Endpoint, PackageTerminalId, PadId, TerminalId};
+    use crate::layout::autoroute::diagnostics::diagnose_board;
+    use crate::layout::autoroute::{AutorouteBrief, RoutingProfile, plan_autoroute};
+    use crate::library::TerminalMap;
+    use crate::model::{Layer, Net, Placement, Stackup};
+    use crate::units::PointNm;
+
+    #[test]
+    fn seeded_twisted_bus_converges_via_diagnostics_and_suggest_proposals() -> crate::Result<()> {
+        let engine = Engine::demo()?;
+        let mut project = engine.project().clone();
+        project.tracks.clear();
+        project.vias.clear();
+        project.fills.clear();
+        project.stackup = Stackup::preset(4)?;
+
+        // Clone the demo's first footprint & binding and customize it into a
+        // 4-pin vertical connector (pins 1..4 along Y at 2.54 mm pitch).
+        let base_inst = project
+            .instances
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::NotFound("demo instance".into()))?;
+        let base_phys = base_inst
+            .physical
+            .ok_or_else(|| Error::NotFound("demo physical".into()))?;
+        let fp_entry = project
+            .library
+            .footprints
+            .iter_mut()
+            .find(|f| f.id == base_phys.footprint)
+            .ok_or_else(|| Error::NotFound("demo footprint".into()))?;
+        let template_pad = fp_entry
+            .definition
+            .pads
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::NotFound("demo pad".into()))?;
+        fp_entry.definition.pads = (1..=4u32)
+            .map(|i| {
+                let mut p = template_pad.clone();
+                p.id = PadId(i);
+                p.number = format!("{i}");
+                p.terminal = Some(PackageTerminalId(i));
+                p.position = PointNm::from_mm_f64_rounded([0.0, (i as f64 - 2.5) * 2.54])
+                    .unwrap_or_default();
+                p
+            })
+            .collect();
+        if let Some(b_entry) = project
+            .library
+            .bindings
+            .iter_mut()
+            .find(|b| b.id == base_phys.binding)
+        {
+            b_entry.definition.mappings = (1..=4u32)
+                .map(|i| TerminalMap {
+                    package_terminal: PackageTerminalId(i),
+                    terminal: TerminalId(i),
+                    pin_delay: None,
+                })
+                .collect();
+        }
+
+        // Replace instances/placements/nets with two 4-pin bus headers facing
+        // each other, with J_DST twisted 180° (seeded fault -> 6 bus crossings).
+        let mut inst_src = base_inst.clone();
+        inst_src.id = 501;
+        inst_src.designator = "J_SRC".into();
+        let mut inst_dst = base_inst;
+        inst_dst.id = 502;
+        inst_dst.designator = "J_DST".into();
+        project.instances.clear();
+        project.instances.extend([inst_src, inst_dst]);
+        project.placements.clear();
+        project.placements.extend([
+            Placement {
+                instance: 501,
+                position: [12.0, 20.0],
+                rotation_deg: 0.0,
+                layer: Layer::Top,
+                locked: true,
+                fill_override: Default::default(),
+                pad_fill_overrides: Default::default(),
+            },
+            Placement {
+                instance: 502,
+                position: [28.0, 20.0],
+                rotation_deg: 180.0, // Seeded fault: twisted 180° -> 6 pairwise bus crossings!
+                layer: Layer::Top,
+                locked: false,
+                fill_override: Default::default(),
+                pad_fill_overrides: Default::default(),
+            },
+        ]);
+        project.nets.clear();
+        project.nets.extend((1..=4u32).map(|i| Net {
+            id: 700 + i as u64,
+            name: format!("BUS{i}"),
+            terminals: vec![
+                Endpoint {
+                    instance: 501,
+                    terminal: TerminalId(i),
+                },
+                Endpoint {
+                    instance: 502,
+                    terminal: TerminalId(i),
+                },
+            ],
+        }));
+
+        // Step 1: Run `diagnose_board` on the seeded-fault layout.
+        let (_, _, diag_before) = diagnose_board(&project, &RoutingProfile::default());
+        let bottleneck = diag_before
+            .bottleneck_parts
+            .iter()
+            .find(|b| b.instance == 502)
+            .ok_or_else(|| Error::NotFound("twisted connector J_DST in bottleneck_parts".into()))?;
+        assert!(
+            bottleneck.crossing_reduction >= 4,
+            "expected twisted 4-net bus to report >= 4 crossing reduction, got {}",
+            bottleneck.crossing_reduction
+        );
+        assert!(
+            bottleneck.best_rotation_deg.is_some(),
+            "expected suggested rotation for twisted connector"
+        );
+
+        // Step 2: Run `suggest_proposals_with_diagnostics` -> must emit fork-verified RotatePart.
+        let suggestions = suggest_proposals_with_diagnostics(&project, Some(&diag_before));
+        let rot_prop = suggestions
+            .iter()
+            .find(|s| s.kind == ProposalKind::RotatePart)
+            .ok_or_else(|| Error::NotFound("RotatePart proposal from RouteDiagnostics".into()))?;
+
+        // Step 3: Apply the suggested proposal to `project`.
+        apply_proposal_ops(&mut project, &rot_prop.operations)?;
+
+        // Step 4: Verify convergence — crossing reduction drops to 0 and autorouter routes 4/4 cleanly!
+        let (_, _, diag_after) = diagnose_board(&project, &RoutingProfile::default());
+        let crossings_after = diag_after
+            .bottleneck_parts
+            .iter()
+            .find(|b| b.instance == 502)
+            .map_or(0, |b| b.crossing_reduction);
+        assert_eq!(
+            crossings_after, 0,
+            "expected 0 remaining crossing reduction after applying suggested RotatePart"
+        );
+
+        let plan = plan_autoroute(
+            &project,
+            &AutorouteBrief::default(),
+            &RoutingProfile::default(),
+        )?;
+        assert_eq!(
+            plan.report.open_connections, 0,
+            "expected 4/4 bus nets routed cleanly"
+        );
+        assert_eq!(plan.report.nets_routed, 4);
+        Ok(())
+    }
 }

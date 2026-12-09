@@ -1,10 +1,19 @@
 //! Funnel (channel string-pulling) algorithm: converts a sequence of crossed
 //! triangulation portals on one layer into clean, clearance-inset waypoints for
 //! the push-and-shove detailed router.
+//!
+//! Supports both single-net string-pulling ([`pull_string`]) and
+//! sibling-ordered multi-net lateral slot allocation across shared portals
+//! ([`pull_string_with_siblings`]) with 45° diagonal setback margins.
+use super::global::GlobalPlan;
 use super::topo::{TopoLeg, TopoParams};
 use crate::geometry::Point;
+use crate::ids::Id;
 use crate::layout::limits::BoardRules;
-use crate::layout::route_space::{LayerSpace, SpaceObstacle, SpacePortal};
+use crate::layout::route_space::{LayerSpace, RouteSpace, SpaceObstacle, SpacePortal};
+use crate::model::CopperLayer;
+use crate::rules::CopperObject;
+use std::collections::BTreeMap;
 
 /// Extra clearance margin added to portal side insets so funnel corners stay
 /// strictly inside the legal corridor, mm.
@@ -12,6 +21,92 @@ const FUNNEL_MARGIN_MM: f64 = 0.02;
 
 /// Minimum segment length kept in the output waypoint polyline, mm.
 const MIN_WAYPOINT_STEP_MM: f64 = 0.05;
+
+/// `sqrt(2) - 1`: exact 45° diagonal corner setback factor so a 45° bend
+/// turning out of a portal does not clip the portal's obstacle corner.
+const DIAG_SETBACK_FACTOR: f64 = std::f64::consts::SQRT_2 - 1.0;
+
+/// One net traversing a shared portal, ordered deterministically along the
+/// portal's left-to-right axis to minimise intra-portal crossings.
+#[derive(Clone, Copy, Debug)]
+pub struct PortalSibling {
+    pub net: Id,
+    pub width_mm: f64,
+    /// Lateral projection along the portal's canonical `a -> b` axis (used to
+    /// sort siblings from `a` toward `b` without twisting).
+    pub lateral_key: f64,
+}
+
+/// Precomputed crossing-minimizing sibling ordering across every portal shared
+/// by two or more nets in a [`GlobalPlan`].
+#[derive(Clone, Debug, Default)]
+pub struct SiblingOrderTable {
+    /// `(layer, portal_id)` -> siblings sorted from portal endpoint `a` toward `b`.
+    pub slots: BTreeMap<(CopperLayer, u32), Vec<PortalSibling>>,
+}
+
+impl SiblingOrderTable {
+    /// Compute deterministic crossing-minimizing sibling orders for every
+    /// portal traversed by >= 2 distinct nets in `plan`.
+    pub fn from_global(space: &RouteSpace, plan: &GlobalPlan) -> Self {
+        let mut by_portal: BTreeMap<(CopperLayer, u32), Vec<PortalSibling>> = BTreeMap::new();
+        for task in &plan.tasks {
+            let Some(path) = plan.paths.get(&task.id) else {
+                continue;
+            };
+            for leg in &path.legs {
+                let Some(ls) = space.layers.get(leg.layer_idx) else {
+                    continue;
+                };
+                for &pid in &leg.portals {
+                    let Some(p) = ls.portals.get(pid as usize) else {
+                        continue;
+                    };
+                    let len = euclid(p.a, p.b);
+                    if len < 1e-9 {
+                        continue;
+                    }
+                    let ux = (p.b[0] - p.a[0]) / len;
+                    let uy = (p.b[1] - p.a[1]) / len;
+                    let mid = p.midpoint();
+                    // Average start/end projection onto portal `a -> b` axis:
+                    // tracks anchored closer to `a` take the `a`-side slot so
+                    // sibling buses run parallel without crossing.
+                    let s_proj = (leg.start[0] - mid[0]) * ux + (leg.start[1] - mid[1]) * uy;
+                    let e_proj = (leg.end[0] - mid[0]) * ux + (leg.end[1] - mid[1]) * uy;
+                    let lateral_key = 0.5 * (s_proj + e_proj);
+                    by_portal
+                        .entry((leg.layer, pid))
+                        .or_default()
+                        .push(PortalSibling {
+                            net: task.net,
+                            width_mm: task.width,
+                            lateral_key,
+                        });
+                }
+            }
+        }
+        let mut slots = BTreeMap::new();
+        for (key, mut list) in by_portal {
+            // Keep one entry per distinct net (widest width if a net traverses twice).
+            list.sort_by(|x, y| {
+                x.lateral_key
+                    .total_cmp(&y.lateral_key)
+                    .then(x.net.cmp(&y.net))
+            });
+            let mut dedup: Vec<PortalSibling> = Vec::new();
+            for item in list {
+                if !dedup.iter().any(|d| d.net == item.net) {
+                    dedup.push(item);
+                }
+            }
+            if dedup.len() >= 2 {
+                slots.insert(key, dedup);
+            }
+        }
+        Self { slots }
+    }
+}
 
 /// Extract a clean polyline `[leg.start, w1, w2, ..., leg.end]` threading every
 /// portal in `leg` while keeping `params.width` + clearance away from foreign
@@ -22,11 +117,24 @@ pub fn pull_string(
     rules: &BoardRules<'_>,
     params: &TopoParams,
 ) -> Vec<Point> {
+    pull_string_with_siblings(ls, leg, rules, params, None)
+}
+
+/// Extract a clean polyline with crossing-minimizing sibling lateral slot
+/// allocation across shared portals and 45° diagonal setback margin.
+pub fn pull_string_with_siblings(
+    ls: &LayerSpace,
+    leg: &TopoLeg,
+    rules: &BoardRules<'_>,
+    params: &TopoParams,
+    siblings: Option<&SiblingOrderTable>,
+) -> Vec<Point> {
     if leg.portals.is_empty() {
         return simplify(&[leg.start, leg.end]);
     }
 
-    // Build oriented, clearance-shrunk `(left, right)` portal intervals.
+    // Build oriented, clearance-shrunk `(left, right)` portal intervals
+    // (narrowed to the net's lateral slot when siblings share the portal).
     let mut portals: Vec<(Point, Point)> = Vec::with_capacity(leg.portals.len() + 1);
     for (idx, &pid) in leg.portals.iter().enumerate() {
         let Some(p) = ls.portals.get(pid as usize) else {
@@ -36,7 +144,12 @@ pub fn pull_string(
             (Some(&a), Some(&b)) => (a, b),
             _ => continue,
         };
-        let Some((left, right)) = oriented_shrunk_portal(ls, p, r_from, r_to, rules, params) else {
+        let sib_slice = siblings
+            .and_then(|t| t.slots.get(&(ls.layer, pid)))
+            .map(Vec::as_slice);
+        let Some((left, right)) =
+            oriented_shrunk_portal(ls, p, r_from, r_to, rules, params, sib_slice)
+        else {
             continue;
         };
         portals.push((left, right));
@@ -102,7 +215,9 @@ pub fn pull_string(
 }
 
 /// Orient portal `p` into `(left, right)` relative to travel from `r_from` to
-/// `r_to`, then shrink each side inward by the required clearance + half-width.
+/// `r_to`, shrink each side inward by the required clearance + half-width +
+/// 45° diagonal setback margin, and narrow to this net's lateral slot when
+/// `siblings` share the portal.
 fn oriented_shrunk_portal(
     ls: &LayerSpace,
     p: &SpacePortal,
@@ -110,6 +225,7 @@ fn oriented_shrunk_portal(
     r_to: u32,
     rules: &BoardRules<'_>,
     params: &TopoParams,
+    siblings: Option<&[PortalSibling]>,
 ) -> Option<(Point, Point)> {
     let cf = ls.regions.get(r_from as usize)?.centroid;
     let ct = ls.regions.get(r_to as usize)?.centroid;
@@ -117,7 +233,8 @@ fn oriented_shrunk_portal(
     let mid = p.midpoint();
     let to_a = [p.a[0] - mid[0], p.a[1] - mid[1]];
     // `a` is on the left of `dir` when `cross(dir, to_a) >= 0`.
-    let (lp, lo, rp, ro) = if cross(dir, to_a) >= 0.0 {
+    let a_is_left = cross(dir, to_a) >= 0.0;
+    let (lp, lo, rp, ro) = if a_is_left {
         (p.a, p.obs_a, p.b, p.obs_b)
     } else {
         (p.b, p.obs_b, p.a, p.obs_a)
@@ -126,8 +243,49 @@ fn oriented_shrunk_portal(
     if len < 1e-9 {
         return Some((lp, rp));
     }
-    let inset_l = obstacle_inset(ls.obstacles.get(lo as usize), lp, rules, params);
-    let inset_r = obstacle_inset(ls.obstacles.get(ro as usize), rp, rules, params);
+    let mut inset_l = obstacle_inset(ls.obstacles.get(lo as usize), lp, rules, params);
+    let mut inset_r = obstacle_inset(ls.obstacles.get(ro as usize), rp, rules, params);
+
+    // Reserve lateral corridor slots for left/right siblings sharing this portal.
+    if let Some(sibs) = siblings
+        && let Some(my_idx) = sibs.iter().position(|s| s.net == params.net)
+    {
+        let mut reserve_left = 0.0_f64;
+        let mut reserve_right = 0.0_f64;
+        for (idx, sib) in sibs.iter().enumerate() {
+            if idx == my_idx {
+                continue;
+            }
+            let pitch = sib.width_mm
+                + rules.clearance(
+                    CopperObject::Track,
+                    Some(params.net),
+                    CopperObject::Track,
+                    Some(sib.net),
+                );
+            // `sibs` is sorted from `p.a` toward `p.b`.
+            let sib_on_left = if a_is_left { idx < my_idx } else { idx > my_idx };
+            if sib_on_left {
+                reserve_left += pitch;
+            } else {
+                reserve_right += pitch;
+            }
+        }
+        // Only apply sibling slot reserves if the portal has room; if tight,
+        // proportionally scale so the slot still sits at the right relative order.
+        let free_span = (len - inset_l - inset_r).max(0.0);
+        let total_reserve = reserve_left + reserve_right;
+        if total_reserve > 0.0 && free_span > 1e-6 {
+            let scale = if total_reserve < free_span {
+                1.0
+            } else {
+                (free_span * 0.85) / total_reserve
+            };
+            inset_l += reserve_left * scale;
+            inset_r += reserve_right * scale;
+        }
+    }
+
     let ux = (rp[0] - lp[0]) / len;
     let uy = (rp[1] - lp[1]) / len;
 
@@ -143,7 +301,8 @@ fn oriented_shrunk_portal(
 }
 
 /// Distance from triangulation vertex `v` inward along a portal to keep a track
-/// of `params.width` clear of obstacle `obs`.
+/// of `params.width` clear of obstacle `obs`, including a 45° diagonal setback
+/// margin so mitred bends stay clear of the obstacle corner.
 fn obstacle_inset(
     obs: Option<&SpaceObstacle>,
     vertex: Point,
@@ -175,7 +334,9 @@ fn obstacle_inset(
             }
         }
     };
-    body_radius + clear + params.width * 0.5 + FUNNEL_MARGIN_MM
+    // Small 45° corner setback margin (capped so tight pin-to-pin gaps stay passable).
+    let diag_setback = ((params.width * 0.5 + clear) * DIAG_SETBACK_FACTOR * 0.25).min(0.06);
+    body_radius + clear + params.width * 0.5 + FUNNEL_MARGIN_MM + diag_setback
 }
 
 fn simplify(points: &[Point]) -> Vec<Point> {

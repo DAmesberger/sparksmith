@@ -2329,6 +2329,7 @@ fn drafts(
                     .map(|(p, t)| TerminalMap {
                         package_terminal: *p,
                         terminal: *t,
+                        pin_delay: None,
                     })
                     .collect(),
                 footprints: vec![FootprintRef::new(footprint, Revision::FIRST)],

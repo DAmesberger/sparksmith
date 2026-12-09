@@ -403,17 +403,38 @@ impl SpacePortal {
     }
 }
 
-/// Candidate through-via site verified clear against every obstacle on every
-/// layer in its span.
+/// Drilling / layer-span classification of a candidate via site.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ViaSiteKind {
+    #[default]
+    Through,
+    Blind,
+    Buried,
+    Microvia,
+}
+
+impl ViaSiteKind {
+    pub fn is_through(&self) -> bool {
+        *self == Self::Through
+    }
+}
+
+/// Candidate via site verified clear against every obstacle on every layer in
+/// its span (`Through`, `Blind`, `Buried`, or `Microvia`).
 #[derive(Clone, Debug)]
 pub struct ViaSite {
     pub id: u32,
     pub position: Point,
     /// Largest via pad diameter (mm) that clears every obstacle on all layers
-    /// for the default drill size.
+    /// in `span` for the default drill size.
     pub max_diameter_mm: f64,
+    pub kind: ViaSiteKind,
+    pub span: crate::model::ViaSpan,
     pub layers: Vec<CopperLayer>,
-    /// Region id containing `position` on each copper layer.
+    /// Region id containing `position` on each copper layer in `layers`.
     pub region_by_layer: BTreeMap<CopperLayer, u32>,
 }
 
@@ -426,13 +447,29 @@ pub struct LayerSpace {
     pub portals: Vec<SpacePortal>,
     /// Regions containing or adjacent to a given obstacle id.
     pub obstacle_regions: BTreeMap<u32, Vec<u32>>,
+    /// Spatial index over `regions` for O(1) expected [`Self::locate_region`].
+    region_grid: std::sync::Arc<BoundsGrid>,
+    /// Spatial index over `portals` for local incremental patching.
+    pub(crate) portal_grid: std::sync::Arc<BoundsGrid>,
 }
 
 impl LayerSpace {
-    /// Locate the in-board region containing `point`, if any.
+    /// Locate the in-board region containing `point`, if any, in O(1) expected
+    /// time using the region [`BoundsGrid`].
     pub fn locate_region(&self, point: Point) -> Option<u32> {
-        for r in &self.regions {
-            if point_in_triangle(point, r.vertices[0], r.vertices[1], r.vertices[2]) {
+        if self.regions.is_empty() || !point[0].is_finite() || !point[1].is_finite() {
+            return None;
+        }
+        let query = Bounds {
+            min: point,
+            max: point,
+        };
+        let mut candidates = Vec::new();
+        self.region_grid.near(&query, 1e-6, &mut candidates);
+        for idx in candidates {
+            if let Some(r) = self.regions.get(idx)
+                && point_in_triangle(point, r.vertices[0], r.vertices[1], r.vertices[2])
+            {
                 return Some(r.id);
             }
         }
@@ -449,6 +486,29 @@ impl LayerSpace {
         {
             return Some(id);
         }
+        if point[0].is_finite() && point[1].is_finite() {
+            let query = Bounds {
+                min: point,
+                max: point,
+            };
+            let mut candidates = Vec::new();
+            for reach in [1.0, 4.0] {
+                self.region_grid.near(&query, reach, &mut candidates);
+                if let Some(id) = candidates
+                    .iter()
+                    .filter_map(|&idx| self.regions.get(idx))
+                    .filter(|r| r.traversable_for(net, &self.obstacles))
+                    .min_by(|a, b| {
+                        let da = euclid(point, a.centroid);
+                        let db = euclid(point, b.centroid);
+                        da.total_cmp(&db).then(a.id.cmp(&b.id))
+                    })
+                    .map(|r| r.id)
+                {
+                    return Some(id);
+                }
+            }
+        }
         self.regions
             .iter()
             .filter(|r| r.traversable_for(net, &self.obstacles))
@@ -458,6 +518,11 @@ impl LayerSpace {
                 da.total_cmp(&db).then(a.id.cmp(&b.id))
             })
             .map(|r| r.id)
+    }
+
+    /// Query portal indices whose segment bounds lie within `reach` of `bounds`.
+    pub fn portals_near(&self, bounds: &Bounds, reach: f64, out: &mut Vec<usize>) {
+        self.portal_grid.near(bounds, reach, out);
     }
 
     /// Canonical name for a portal (`"J1 pad 7|R4 pad 1"`).
@@ -571,6 +636,117 @@ impl RouteSpace {
 
     pub fn layer(&self, layer: CopperLayer) -> Option<&LayerSpace> {
         self.layers.iter().find(|l| l.layer == layer)
+    }
+
+    /// Incrementally patch portal capacities and via-site clearance around newly
+    /// committed `added_tracks` and `added_vias` without rebuilding the full
+    /// board triangulation. Preserves all region, portal, and via-site indices
+    /// so cached [`SpaceGraphAux`] and [`FloorplanGuidance`] remain valid.
+    pub fn patch_local(
+        &mut self,
+        project: &Project,
+        added_tracks: &[crate::model::Track],
+        added_vias: &[crate::model::Via],
+    ) {
+        if added_tracks.is_empty() && added_vias.is_empty() {
+            return;
+        }
+        let rules = BoardRules::of(project);
+        let default_clear = rules.clearance(CopperObject::Track, None, CopperObject::Track, None);
+        let via_clear = rules.clearance(CopperObject::Via, None, CopperObject::Track, None);
+        let (_, default_via_diam) = project.rules.via_size(None).value;
+        let mut near = Vec::new();
+
+        for track in added_tracks {
+            let Some(ls) = self.layers.iter_mut().find(|l| l.layer == track.layer) else {
+                continue;
+            };
+            let Some(tb) = Bounds::of([track.start, track.end]) else {
+                continue;
+            };
+            let reach = track.width * 0.5 + default_clear + 0.25;
+            ls.portal_grid.near(&tb, reach, &mut near);
+            let occupied = track.width + default_clear;
+            for &pid in &near {
+                let Some(p) = ls.portals.get_mut(pid) else {
+                    continue;
+                };
+                if p.is_constraint || p.clear_width_mm <= 0.0 {
+                    continue;
+                }
+                let gap = crate::geometry::segments_gap(p.a, p.b, track.start, track.end);
+                if gap <= track.width * 0.5 + default_clear {
+                    p.clear_width_mm = (p.clear_width_mm - occupied).max(0.0);
+                }
+            }
+            // Shrink or invalidate via sites near this track on its layer.
+            for site in &mut self.via_sites {
+                if site.max_diameter_mm <= 0.0 || !site.layers.contains(&track.layer) {
+                    continue;
+                }
+                let d = segment_distance(site.position, track.start, track.end);
+                let avail_r = d - track.width * 0.5 - via_clear;
+                let max_d = (2.0 * avail_r).max(0.0);
+                if max_d < site.max_diameter_mm {
+                    site.max_diameter_mm = if max_d + 1e-6 < default_via_diam {
+                        0.0
+                    } else {
+                        max_d
+                    };
+                }
+            }
+        }
+
+        let stack = project.stackup.layers();
+        for via in added_vias {
+            let via_r = via.diameter * 0.5;
+            let vb = Bounds {
+                min: via.position,
+                max: via.position,
+            };
+            let reach = via_r + via_clear + 0.25;
+            let occupied = via.diameter + via_clear;
+            for ls in &mut self.layers {
+                if !via_span_includes(via.span, ls.layer, &stack) {
+                    continue;
+                }
+                ls.portal_grid.near(&vb, reach, &mut near);
+                for &pid in &near {
+                    let Some(p) = ls.portals.get_mut(pid) else {
+                        continue;
+                    };
+                    if p.is_constraint || p.clear_width_mm <= 0.0 {
+                        continue;
+                    }
+                    let d = segment_distance(via.position, p.a, p.b);
+                    if d <= via_r + via_clear {
+                        p.clear_width_mm = (p.clear_width_mm - occupied).max(0.0);
+                    }
+                }
+            }
+            for site in &mut self.via_sites {
+                if site.max_diameter_mm <= 0.0 {
+                    continue;
+                }
+                let shares_layer = site
+                    .layers
+                    .iter()
+                    .any(|&l| via_span_includes(via.span, l, &stack));
+                if !shares_layer {
+                    continue;
+                }
+                let d = euclid(site.position, via.position);
+                let avail_r = d - via_r - via_clear;
+                let max_d = (2.0 * avail_r).max(0.0);
+                if max_d < site.max_diameter_mm {
+                    site.max_diameter_mm = if max_d + 1e-6 < default_via_diam {
+                        0.0
+                    } else {
+                        max_d
+                    };
+                }
+            }
+        }
     }
 
     /// Produce the wire report for `layout.route_space`, optionally narrowed
@@ -1454,6 +1630,15 @@ fn build_layer(
         }
     }
 
+    let region_grid = std::sync::Arc::new(BoundsGrid::new(
+        regions.iter().map(|r| Bounds::of(r.vertices)),
+        0.0,
+    ));
+    let portal_grid = std::sync::Arc::new(BoundsGrid::new(
+        portals.iter().map(|p| Bounds::of([p.a, p.b])),
+        0.0,
+    ));
+
     BuiltLayer {
         space: LayerSpace {
             layer,
@@ -1461,6 +1646,8 @@ fn build_layer(
             regions,
             portals,
             obstacle_regions,
+            region_grid,
+            portal_grid,
         },
         cdt,
         face_to_region,
@@ -1554,6 +1741,22 @@ fn portal_class_capacity(
 // Candidate via sites
 // ---------------------------------------------------------------------------
 
+fn via_span_includes(span: crate::model::ViaSpan, layer: CopperLayer, layers: &[CopperLayer]) -> bool {
+    match span {
+        crate::model::ViaSpan::Through => layers.contains(&layer),
+        crate::model::ViaSpan::Between { from, to } => {
+            let (Some(a), Some(b), Some(at)) = (
+                layers.iter().position(|l| *l == from),
+                layers.iter().position(|l| *l == to),
+                layers.iter().position(|l| *l == layer),
+            ) else {
+                return false;
+            };
+            (a.min(b)..=a.max(b)).contains(&at)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compute_via_sites(
     project: &Project,
@@ -1580,13 +1783,38 @@ fn compute_via_sites(
         .map(|(_, r)| r)
         .collect();
 
-    // Build unified spatial grids for O(1) via-site verification across all layers.
+    // Build unified spatial grids for O(1) via-site verification with per-layer
+    // occupancy masks so Through, Blind, Buried, and Microvia spans are all discovered.
     struct CheckItem<'a> {
         ring: &'a CopperRing,
         object: CopperObject,
         net: Option<Id>,
+        /// Bitmask of stack layer indices where this obstacle exists (all-ones = through all layers).
+        layer_mask: u64,
     }
-    let mut owned_rings: Vec<(CopperRing, CopperObject, Option<Id>)> = Vec::new();
+    let all_layers_mask: u64 = if stack.len() >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << stack.len()) - 1
+    };
+    let mask_of_layer = |l: CopperLayer| -> u64 {
+        stack
+            .iter()
+            .position(|&s| s == l)
+            .filter(|&i| i < 64)
+            .map_or(all_layers_mask, |i| 1u64 << i)
+    };
+    let mask_of_span = |span: crate::model::ViaSpan| -> u64 {
+        let mut m = 0u64;
+        for (i, &l) in stack.iter().enumerate().take(64) {
+            if via_span_includes(span, l, stack) {
+                m |= 1u64 << i;
+            }
+        }
+        m
+    };
+
+    let mut owned_rings: Vec<(CopperRing, CopperObject, Option<Id>, u64)> = Vec::new();
     for track in &project.tracks {
         if options.exclude_nets.contains(&track.net) || options.exclude_tracks.contains(&track.id) {
             continue;
@@ -1595,41 +1823,57 @@ fn compute_via_sites(
             CopperRing::capsule(track.start, track.end, track.width * 0.5),
             CopperObject::Track,
             Some(track.net),
+            mask_of_layer(track.layer),
         ));
     }
     for via in &project.vias {
         if options.exclude_nets.contains(&via.net) || options.exclude_vias.contains(&via.id) {
             continue;
         }
+        let m = mask_of_span(via.span);
         owned_rings.push((
             CopperRing::capsule(via.position, via.position, via.diameter * 0.5),
             CopperObject::Via,
             Some(via.net),
+            m,
         ));
         owned_rings.push((
             CopperRing::capsule(via.position, via.position, via.drill * 0.5),
             CopperObject::ViaHole,
             Some(via.net),
+            m,
         ));
     }
     for h in all_holes {
         if matches!(h.owner, HoleOwner::Pad { .. } | HoleOwner::MountingHole(_)) {
-            owned_rings.push((h.feature.ring(), CopperObject::hole(h.plated), h.net));
+            owned_rings.push((
+                h.feature.ring(),
+                CopperObject::hole(h.plated),
+                h.net,
+                all_layers_mask,
+            ));
         }
     }
     let mut items: Vec<CheckItem<'_>> = Vec::with_capacity(all_lands.len() + owned_rings.len());
     for land in all_lands {
+        let m = if land.through {
+            all_layers_mask
+        } else {
+            mask_of_layer(land.layer.into())
+        };
         items.push(CheckItem {
             ring: &land.ring,
             object: CopperObject::Pad,
             net: land.net(),
+            layer_mask: m,
         });
     }
-    for (ring, obj, net) in &owned_rings {
+    for (ring, obj, net, layer_mask) in &owned_rings {
         items.push(CheckItem {
             ring,
             object: *obj,
             net: *net,
+            layer_mask: *layer_mask,
         });
     }
     let max_reach = rules.max_clearance() + pad_diam + 1.0;
@@ -1734,41 +1978,103 @@ fn compute_via_sites(
             continue;
         }
 
-        // Check all nearby copper and holes on every layer of the through span,
-        // simultaneously measuring max allowable pad diameter.
+        // Check all nearby copper and holes per layer so Through, Blind, Buried,
+        // and Microvia spans are evaluated accurately.
         let Some(query_bounds) = pad_ring.bounds else {
             continue;
         };
         grid.near(&query_bounds, max_reach, &mut near);
-        let mut legal = true;
-        let mut max_radius = 2.0_f64; // Cap reported max radius at 2 mm (4 mm dia).
+        let n_layers = stack.len().min(64);
+        let mut layer_legal = vec![true; n_layers];
+        let mut layer_max_r = vec![2.0_f64; n_layers]; // Cap reported max radius at 2 mm (4 mm dia).
         let center_ring = CopperRing::of_circle(pos, 0.0);
         for &idx in &near {
             let Some(item) = items.get(idx) else {
                 continue;
             };
             let need_pad = rules.clearance(CopperObject::Via, None, item.object, item.net);
-            if pad_ring.closer_than(item.ring, need_pad) {
-                legal = false;
-                break;
-            }
+            let pad_hit = pad_ring.closer_than(item.ring, need_pad);
             let need_drill = rules.clearance(CopperObject::ViaHole, None, item.object, item.net);
-            if drill_ring.closer_than(item.ring, need_drill) {
-                legal = false;
-                break;
+            let drill_hit = drill_ring.closer_than(item.ring, need_drill);
+            let blocked = pad_hit || drill_hit;
+            let dist_to_obs = if blocked {
+                0.0
+            } else {
+                (center_ring.gap(item.ring, 2.0 + need_pad + item.ring.slack) - item.ring.slack)
+                    .max(0.0)
+            };
+            for li in 0..n_layers {
+                if (item.layer_mask & (1u64 << li)) == 0 || !layer_legal[li] {
+                    continue;
+                }
+                if blocked {
+                    layer_legal[li] = false;
+                } else {
+                    layer_max_r[li] = layer_max_r[li].min((dist_to_obs - need_pad).max(min_via_r));
+                }
             }
-            let dist_to_obs = (center_ring.gap(item.ring, max_radius + need_pad + item.ring.slack)
-                - item.ring.slack)
-                .max(0.0);
-            max_radius = max_radius.min((dist_to_obs - need_pad).max(min_via_r));
-        }
-        if !legal {
-            continue;
         }
 
-        // Locate the containing region on every layer in O(log n).
+        // Determine the best legal contiguous span: Through if every layer is clear,
+        // else the longest contiguous sub-span of >= 2 layers (Microvia / Blind / Buried).
+        let all_ok = !layer_legal.is_empty() && layer_legal.iter().all(|&ok| ok);
+        let chosen_span: Option<(usize, usize, ViaSiteKind, crate::model::ViaSpan)> = if all_ok {
+            Some((
+                0,
+                n_layers - 1,
+                ViaSiteKind::Through,
+                crate::model::ViaSpan::Through,
+            ))
+        } else if n_layers >= 4 {
+            let mut best_run: Option<(usize, usize)> = None;
+            let mut start = 0usize;
+            while start < n_layers {
+                if !layer_legal[start] {
+                    start += 1;
+                    continue;
+                }
+                let mut end = start;
+                while end + 1 < n_layers && layer_legal[end + 1] {
+                    end += 1;
+                }
+                if end > start
+                    && best_run.is_none_or(|(bs, be)| (end - start) > (be - bs))
+                {
+                    best_run = Some((start, end));
+                }
+                start = end + 1;
+            }
+            best_run.map(|(lo, hi)| {
+                let from = stack[lo];
+                let to = stack[hi];
+                let touches_outer = lo == 0 || hi == n_layers - 1;
+                let kind = if touches_outer && hi - lo == 1 {
+                    ViaSiteKind::Microvia
+                } else if touches_outer {
+                    ViaSiteKind::Blind
+                } else {
+                    ViaSiteKind::Buried
+                };
+                (lo, hi, kind, crate::model::ViaSpan::Between { from, to })
+            })
+        } else {
+            None
+        };
+        let Some((span_lo, span_hi, kind, span)) = chosen_span else {
+            continue;
+        };
+        let max_radius = layer_max_r[span_lo..=span_hi]
+            .iter()
+            .copied()
+            .fold(2.0_f64, f64::min);
+        let span_layers: Vec<CopperLayer> = stack[span_lo..=span_hi].to_vec();
+
+        // Locate the containing region on every layer in `span_layers` in O(log n).
         let mut region_by_layer = BTreeMap::new();
         for (i, ls) in layers.iter().enumerate() {
+            if !span_layers.contains(&ls.layer) {
+                continue;
+            }
             if let Some(cdt) = layer_cdts.get(i)
                 && let Some(fmap) = layer_face_to_region.get(i)
             {
@@ -1809,7 +2115,9 @@ fn compute_via_sites(
             id: sites.len() as u32,
             position: pos,
             max_diameter_mm: (2.0 * max_radius).max(pad_diam),
-            layers: stack.to_vec(),
+            kind,
+            span,
+            layers: span_layers,
             region_by_layer,
         });
     }

@@ -954,7 +954,7 @@ mod tests {
         assert_eq!(cw_trunk.status, NoteStatus::NotEstimated);
         assert_eq!(cw_trunk.reason, "temperature rise or current table unset");
 
-        // VoltageDrop on Pour & Plane -> NotEstimated ("pour and plane voltage drop requires the resistance solver").
+        // VoltageDrop on Pour & Plane with unresolved endpoints -> NotEstimated.
         let vd_pour = report
             .by_id(&format!("voltage_drop:{net0}:island"))
             .ok_or_else(|| missing("voltage_drop pour"))?;
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(vd_pour.status, NoteStatus::NotEstimated);
         assert_eq!(
             vd_pour.reason,
-            "pour and plane voltage drop requires the resistance solver"
+            "branch endpoints unknown (no matching part or area positions)"
         );
 
         let vd_plane = report
@@ -971,7 +971,7 @@ mod tests {
         assert_eq!(vd_plane.status, NoteStatus::NotEstimated);
         assert_eq!(
             vd_plane.reason,
-            "pour and plane voltage drop requires the resistance solver"
+            "branch endpoints unknown (no matching part or area positions)"
         );
 
         // VoltageDrop on Track with unknown current -> NotEstimated ("branch current unknown").

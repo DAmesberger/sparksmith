@@ -80,6 +80,10 @@ pub struct SignalRules {
     /// gap; unset: the rules' `pair gap tolerance`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pair_gap_tolerance: Option<f64>,
+    /// Require an unbroken adjacent reference plane under routed traces
+    /// (enforced by return-path DRC and autorouter plane-split avoidance).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_unbroken_reference: bool,
 }
 
 impl SignalRules {

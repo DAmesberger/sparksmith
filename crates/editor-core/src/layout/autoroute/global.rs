@@ -1,10 +1,11 @@
-//! Slice A4a: Global negotiated topological router (PathFinder over `RouteSpace`
-//! portals + priority-search net-order retry on stall).
+//! Slice A4a / A4c: Unified PathFinder v2 global negotiated topological router
+//! over `RouteSpace` portals and multi-span `ViaSite`s.
 //!
-//! Pure and deterministic: produces a topological corridor (`TopoPath`) per open
-//! connection without drawing copper, honoring differential pairs first, net
-//! class layer/via rules, plane-layer pricing, and optional brief preferences
-//! (corridors, preferred layers, priorities, via budgets).
+//! Pure and deterministic: unifies differential pairs (`2w + gap` envelope +
+//! `PairVias` footprint), fast lanes, buses, and single-ended nets in one
+//! negotiated congestion loop with incremental portal/via-site demand tables,
+//! `ViaSitePricing` (present + history), reference-plane split awareness, and
+//! priority-search net-order retry on stall.
 use super::connect::{
     net_constraints, open_pair_instance_edges, own_plane_layers, plane_layers_for,
     resolve_corridor_portals,
@@ -13,12 +14,14 @@ use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::profile::RoutingProfile;
 use super::topo::{
     self, CutObstacle, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
+    ViaSitePricing,
 };
 use crate::diagnostics::ObjectRef;
 use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::limits::BoardRules;
+use crate::layout::return_path::{ReferencePlaneIndex, net_reference_requirement};
 use crate::layout::route_space::RouteSpace;
 use crate::layout::router::RouteMode;
 use crate::layout::{self, WorldPad, pair};
@@ -152,7 +155,31 @@ pub struct GlobalTask {
     pub params: TopoParams,
 }
 
-/// Output of the global negotiated router (Slice A4a).
+/// One overused portal recorded at the end of PathFinder v2 negotiation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalPortalOverflow {
+    pub layer: CopperLayer,
+    pub portal_id: u32,
+    pub portal_name: String,
+    pub midpoint: Point,
+    pub clear_width_mm: f64,
+    pub demand_mm: f64,
+    pub nets: Vec<Id>,
+    pub side_a: CutObstacle,
+    pub side_b: CutObstacle,
+}
+
+/// One overused via site recorded at the end of PathFinder v2 negotiation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlobalViaOverflow {
+    pub via_site_id: u32,
+    pub position: Point,
+    pub demand: usize,
+    pub capacity: usize,
+    pub nets: Vec<Id>,
+}
+
+/// Output of the global negotiated router (Slice A4a / A4c).
 #[derive(Clone, Debug)]
 pub struct GlobalPlan {
     pub converged: bool,
@@ -167,24 +194,56 @@ pub struct GlobalPlan {
     pub cuts_by_net: BTreeMap<Id, Vec<CutReport>>,
     /// Nets whose chosen topology left their hinted soft corridor.
     pub left_corridor: BTreeSet<Id>,
+    /// Portal congestion overflows captured for `RouteDiagnostics`.
+    pub portal_overflows: Vec<GlobalPortalOverflow>,
+    /// Via-site congestion overflows captured for `RouteDiagnostics`.
+    pub via_overflows: Vec<GlobalViaOverflow>,
 }
 
-/// Run Slice A4a PathFinder negotiated congestion + priority-search global
-/// topological routing over all open connections in scope.
+/// Run PathFinder v2 negotiated congestion + priority-search global topological
+/// routing over all open connections in scope (builds fresh `RouteSpace` and
+/// `FloorplanGuidance`).
 pub fn solve_global(
     project: &Project,
     brief: &AutorouteBrief,
     profile: &RoutingProfile,
 ) -> GlobalPlan {
     let space = RouteSpace::of(project);
-    let aux = SpaceGraphAux::of(&space);
-    let rules = BoardRules::of(project);
-    let graph = CopperGraph::of(project);
+    let ref_index = ReferencePlaneIndex::of(project);
+    let aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
     let guidance = if brief.prefer_floorplan && !project.floorplan.is_empty() {
         FloorplanGuidance::from_project(project, &space, profile)
     } else {
         FloorplanGuidance::default()
     };
+    solve_global_with_context(
+        project,
+        brief,
+        profile,
+        &space,
+        &aux,
+        &guidance,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+/// Run PathFinder v2 reusing caller-provided `space`, `aux`, `guidance`, and
+/// optional feedback history penalties from earlier detailed realization
+/// failures (`extra_portal_history`, `extra_via_history`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_context(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
+    extra_via_history: &BTreeMap<u32, f64>,
+) -> GlobalPlan {
+    let rules = BoardRules::of(project);
+    let graph = CopperGraph::of(project);
 
     let scope: Option<BTreeSet<Id>> = if brief.nets.is_empty() {
         None
@@ -196,7 +255,8 @@ pub fn solve_global(
     let mut tasks: Vec<GlobalTask> = Vec::new();
     let mut pair_nets_covered: BTreeSet<Id> = BTreeSet::new();
 
-    // 1. Differential pairs FIRST.
+    // 1. Differential pairs (unified into the same PathFinder v2 loop with
+    //    `2*w + gap` envelope width and `PairVias` footprint).
     for dp in &project.rules.diff_pairs {
         if !in_scope(dp.positive) && !in_scope(dp.negative) {
             continue;
@@ -209,7 +269,9 @@ pub fn solve_global(
         let Ok((allowed_layers, via_budget)) = net_constraints(
             project,
             dp.positive,
-            pref.and_then(|p| p.max_vias).or(brief.max_vias),
+            pref.and_then(|p| p.max_vias)
+                .or(brief.max_vias)
+                .or(Some(profile.default_max_vias)),
         ) else {
             continue;
         };
@@ -219,13 +281,14 @@ pub fn solve_global(
         let corridor_names = merged.corridor;
         let priority = merged.priority;
         let via_cost = merged.via_cost;
-        let corridor_portals = resolve_corridor_portals(&space, &corridor_names);
+        let corridor_portals = resolve_corridor_portals(space, &corridor_names);
         let style = pair::style(project, dp.positive, allowed_layers[0]);
         let envelope = 2.0 * style.width + style.gap;
         let class = layout::net_class(project, dp.positive);
         let (drill, diam) = project.rules.via_size(class).value;
         let vpitch = pair::via_pitch(project, [dp.positive, dp.negative], drill, diam, style);
         let planes = plane_layers_for(project, &[dp.positive, dp.negative]);
+        let (needs_unbroken_reference, _) = net_reference_requirement(project, dp.positive);
 
         for (start_pads, end_pads) in open_pair_instance_edges(project, dp) {
             let start = midpoint(start_pads[0].position, start_pads[1].position);
@@ -276,13 +339,15 @@ pub fn solve_global(
                     banned_portals: BTreeSet::new(),
                     banned_vias: BTreeSet::new(),
                     max_expansions: profile.max_expansions_per_net,
+                    allow_non_through_vias: false,
+                    needs_unbroken_reference,
+                    plane_split_penalty: profile.plane_split_penalty_mm,
                 },
             });
         }
     }
 
-    // 2. Single-ended open connections (skipping plane-filled nets that are
-    //    already served by board-wide fills, and skipping pair nets).
+    // 2. Single-ended open connections (fast lanes, buses, ordinary signals).
     for (pad_a, pad_b) in graph.airwires() {
         let net = pad_a.net;
         if !in_scope(net) || pair_nets_covered.contains(&net) {
@@ -295,7 +360,9 @@ pub fn solve_global(
         let Ok((allowed_layers, via_budget)) = net_constraints(
             project,
             net,
-            pref.and_then(|p| p.max_vias).or(brief.max_vias),
+            pref.and_then(|p| p.max_vias)
+                .or(brief.max_vias)
+                .or(Some(profile.default_max_vias)),
         ) else {
             continue;
         };
@@ -307,8 +374,9 @@ pub fn solve_global(
         let corridor_names = merged.corridor;
         let priority = merged.priority;
         let via_cost = merged.via_cost;
-        let corridor_portals = resolve_corridor_portals(&space, &corridor_names);
+        let corridor_portals = resolve_corridor_portals(space, &corridor_names);
         let planes = plane_layers_for(project, &[net]);
+        let (needs_unbroken_reference, _) = net_reference_requirement(project, net);
         let start_layers: Vec<CopperLayer> = allowed_layers
             .iter()
             .copied()
@@ -360,12 +428,15 @@ pub fn solve_global(
                 banned_portals: BTreeSet::new(),
                 banned_vias: BTreeSet::new(),
                 max_expansions: profile.max_expansions_per_net,
+                allow_non_through_vias: false,
+                needs_unbroken_reference,
+                plane_split_penalty: profile.plane_split_penalty_mm,
             },
         });
     }
 
-    // Deterministic initial ordering: pairs first, then descending priority,
-    // then ascending straight-line length, then net id & task id.
+    // Deterministic initial ordering: pairs first, then descending priority
+    // (fast lanes before buses before normal nets), then ascending length.
     let mut order: Vec<usize> = (0..tasks.len()).collect();
     order.sort_by(|&a, &b| {
         let ta = &tasks[a];
@@ -388,11 +459,13 @@ pub fn solve_global(
             paths: BTreeMap::new(),
             cuts_by_net: BTreeMap::new(),
             left_corridor: BTreeSet::new(),
+            portal_overflows: Vec::new(),
+            via_overflows: Vec::new(),
         };
     }
 
     // Precompute per-task floorplan portal multipliers once before negotiation.
-    let task_multipliers: Vec<Vec<Vec<f64>>> = tasks
+    let mut task_multipliers: Vec<Vec<Vec<f64>>> = tasks
         .iter()
         .map(|task| match task.params.pair_nets {
             Some(pair_nets) => guidance.portal_multipliers_for(&pair_nets),
@@ -400,9 +473,43 @@ pub fn solve_global(
         })
         .collect();
 
+    // Map via_site.id -> index in `space.via_sites` for O(1) incremental via accounting.
+    let via_id_to_idx: BTreeMap<u32, usize> = space
+        .via_sites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id, i))
+        .collect();
+
+    // Seed initial portal & via history from any detailed realization feedback.
+    let mut base_portal_history: Vec<Vec<f64>> = space
+        .layers
+        .iter()
+        .map(|l| vec![0.0; l.portals.len()])
+        .collect();
+    for (li, ls) in space.layers.iter().enumerate() {
+        for (&(layer, pid), &pen) in extra_portal_history {
+            if layer == ls.layer
+                && let Some(slot) = base_portal_history
+                    .get_mut(li)
+                    .and_then(|v| v.get_mut(pid as usize))
+            {
+                *slot += pen;
+            }
+        }
+    }
+    let mut base_via_history: Vec<f64> = vec![0.0; space.via_sites.len()];
+    for (&vid, &pen) in extra_via_history {
+        if let Some(&vi) = via_id_to_idx.get(&vid) {
+            base_via_history[vi] += pen;
+        }
+    }
+
     let mut best_paths: BTreeMap<usize, TopoPath> = BTreeMap::new();
     let mut best_overuse = usize::MAX;
     let mut best_cuts: BTreeMap<Id, Vec<CutReport>> = BTreeMap::new();
+    let mut best_portal_overflows: Vec<GlobalPortalOverflow> = Vec::new();
+    let mut best_via_overflows: Vec<GlobalViaOverflow> = Vec::new();
     let mut total_rounds = 0usize;
     let mut priority_retries = 0usize;
     let mut converged = false;
@@ -411,11 +518,11 @@ pub fn solve_global(
         if p_try > 0 {
             priority_retries = p_try;
         }
-        let mut history: Vec<Vec<f64>> = space
-            .layers
-            .iter()
-            .map(|l| vec![0.0; l.portals.len()])
-            .collect();
+        let mut demand = IncrementalDemand::new(
+            space,
+            base_portal_history.clone(),
+            base_via_history.clone(),
+        );
         let mut current_paths: BTreeMap<usize, TopoPath> = BTreeMap::new();
         let mut current_cuts: BTreeMap<Id, Vec<CutReport>> = BTreeMap::new();
         let mut last_overused_tasks: Vec<usize> = Vec::new();
@@ -425,31 +532,40 @@ pub fn solve_global(
             total_rounds += 1;
             let present_fac =
                 profile.present_factor_initial * powi(profile.present_factor_growth, round);
-            let mut portal_users: Vec<Vec<Vec<(usize, Id, f64)>>> = space
-                .layers
-                .iter()
-                .map(|l| vec![Vec::new(); l.portals.len()])
-                .collect();
-            current_paths.clear();
+            let via_present_fac =
+                profile.via_present_factor * powi(profile.present_factor_growth, round);
+            let allow_overuse = round + 1 < max_rounds;
+
+            // Refresh penalties ONLY on touched portals/via sites for the new round's factor.
+            demand.refresh_all_active(space, &rules, present_fac, via_present_fac);
             current_cuts.clear();
 
             for &tid in &order {
                 let task = &tasks[tid];
-                let multipliers = task_multipliers.get(tid).cloned().unwrap_or_default();
-                let pricing = build_pricing(
-                    &space,
-                    &rules,
-                    &history,
-                    &portal_users,
+                // Rip up ONLY `tid`'s previous portals & vias from the incremental table.
+                if let Some(prev_path) = current_paths.remove(&tid) {
+                    demand.remove_path(
+                        space,
+                        &rules,
+                        tid,
+                        &prev_path,
+                        &via_id_to_idx,
+                        present_fac,
+                        via_present_fac,
+                    );
+                }
+                let multipliers = std::mem::take(&mut task_multipliers[tid]);
+                let pricing = PortalPricing {
+                    penalties: std::mem::take(&mut demand.portal_penalties),
                     multipliers,
-                    task.net,
-                    task.width,
-                    present_fac,
-                    round + 1 < max_rounds,
-                );
-                match topo::find_path(
-                    &space,
-                    &aux,
+                    via_pricing: ViaSitePricing {
+                        penalties: std::mem::take(&mut demand.via_penalties),
+                    },
+                    allow_overuse,
+                };
+                let outcome = topo::find_path(
+                    space,
+                    aux,
                     &rules,
                     task.start,
                     &task.start_layers,
@@ -459,18 +575,24 @@ pub fn solve_global(
                     task.end_pad_obj,
                     &task.params,
                     &pricing,
-                ) {
+                );
+                demand.portal_penalties = pricing.penalties;
+                demand.via_penalties = pricing.via_pricing.penalties;
+                task_multipliers[tid] = pricing.multipliers;
+                match outcome {
                     TopoOutcome::Found(tp) => {
-                        for leg in &tp.legs {
-                            for &pid in &leg.portals {
-                                if let Some(slot) = portal_users
-                                    .get_mut(leg.layer_idx)
-                                    .and_then(|v| v.get_mut(pid as usize))
-                                {
-                                    slot.push((tid, task.net, task.width));
-                                }
-                            }
-                        }
+                        demand.add_path(
+                            space,
+                            &rules,
+                            tid,
+                            task.net,
+                            task.width,
+                            if task.is_pair { 2 } else { 1 },
+                            &tp,
+                            &via_id_to_idx,
+                            present_fac,
+                            via_present_fac,
+                        );
                         current_paths.insert(tid, tp);
                     }
                     TopoOutcome::Blocked { cuts } => {
@@ -479,45 +601,27 @@ pub fn solve_global(
                 }
             }
 
-            // Evaluate overused portals and update PathFinder history costs.
-            let mut overused_portals = 0usize;
+            // Evaluate overused portals and via sites ONLY across active entries,
+            // updating PathFinder history costs incrementally.
             last_overused_tasks.clear();
-            for (li, ls) in space.layers.iter().enumerate() {
-                for (pid, p) in ls.portals.iter().enumerate() {
-                    let Some(users) = portal_users.get(li).and_then(|v| v.get(pid)) else {
-                        continue;
-                    };
-                    if users.is_empty() {
-                        continue;
-                    }
-                    let nets_w: Vec<(Id, f64)> = users.iter().map(|&(_, n, w)| (n, w)).collect();
-                    let demand = p.demand_mm(&ls.obstacles, &rules, &nets_w);
-                    if demand > p.clear_width_mm {
-                        overused_portals += 1;
-                        let overuse = demand - p.clear_width_mm;
-                        if let Some(h) = history.get_mut(li).and_then(|v| v.get_mut(pid)) {
-                            *h += profile.history_increment * (1.0 + overuse);
-                        }
-                        for &(tid, _, _) in users {
-                            last_overused_tasks.push(tid);
-                        }
-                    }
-                }
-            }
+            let (overused_portals, overused_vias) = demand.update_history_and_collect_overuse(
+                space,
+                profile.history_increment,
+                profile.via_history_increment,
+                &mut last_overused_tasks,
+            );
 
             let unrouted_count = tasks.len().saturating_sub(current_paths.len());
-            let score = overused_portals + unrouted_count * 10;
+            let score = overused_portals + overused_vias + unrouted_count * 10;
             if score < best_overuse {
                 best_overuse = score;
                 best_paths = current_paths.clone();
                 best_cuts = current_cuts.clone();
-                // Also record overused portals as cuts when still congested.
-                if overused_portals > 0 {
-                    record_overuse_cuts(&space, &rules, &portal_users, &mut best_cuts);
-                }
+                best_portal_overflows = demand.collect_portal_overflows(space, &mut best_cuts);
+                best_via_overflows = demand.collect_via_overflows(space);
             }
 
-            if overused_portals == 0 && unrouted_count == 0 {
+            if overused_portals == 0 && overused_vias == 0 && unrouted_count == 0 {
                 converged = true;
                 break;
             }
@@ -527,7 +631,7 @@ pub fn solve_global(
             break;
         }
         // Priority-search retry: promote the first non-pair task involved in
-        // an overused portal or blockage to the front (right after pairs).
+        // an overused portal/via or blockage to the front (right after pairs).
         let first_non_pair = order
             .iter()
             .position(|&tid| !tasks[tid].is_pair)
@@ -580,105 +684,378 @@ pub fn solve_global(
         paths: best_paths,
         cuts_by_net: best_cuts,
         left_corridor,
+        portal_overflows: best_portal_overflows,
+        via_overflows: best_via_overflows,
     }
 }
 
-type PortalUsageTable = [Vec<Vec<(usize, Id, f64)>>];
+/// Incremental portal and via-site demand + congestion penalty tracker for
+/// PathFinder v2. Only touched portals and via sites are recomputed per net.
+struct IncrementalDemand {
+    portal_users: Vec<Vec<Vec<(usize, Id, f64)>>>,
+    portal_demand_mm: Vec<Vec<f64>>,
+    portal_history: Vec<Vec<f64>>,
+    portal_penalties: Vec<Vec<f64>>,
+    active_portals: BTreeSet<(usize, usize)>,
 
-#[allow(clippy::too_many_arguments)]
-fn build_pricing(
-    space: &RouteSpace,
-    rules: &BoardRules<'_>,
-    history: &[Vec<f64>],
-    portal_users: &PortalUsageTable,
-    multipliers: Vec<Vec<f64>>,
-    net: Id,
-    width: f64,
-    present_fac: f64,
-    allow_overuse: bool,
-) -> PortalPricing {
-    let mut penalties = Vec::with_capacity(space.layers.len());
-    for (li, ls) in space.layers.iter().enumerate() {
-        let mut layer_pen = vec![0.0; ls.portals.len()];
-        for (pid, p) in ls.portals.iter().enumerate() {
-            if p.is_constraint {
-                continue;
-            }
-            let hist = history
-                .get(li)
-                .and_then(|v| v.get(pid))
-                .copied()
-                .unwrap_or(0.0);
-            let present = match portal_users.get(li).and_then(|v| v.get(pid)) {
-                Some(users) if !users.is_empty() => {
-                    let mut nets_w: Vec<(Id, f64)> =
-                        users.iter().map(|&(_, n, w)| (n, w)).collect();
-                    nets_w.push((net, width));
-                    let demand = p.demand_mm(&ls.obstacles, rules, &nets_w);
-                    if demand > p.clear_width_mm {
-                        let overuse = demand - p.clear_width_mm;
-                        present_fac * (1.0 + overuse / width.max(0.1))
-                    } else {
-                        0.0
-                    }
+    /// Per via-site index: `(task_id, net_id, footprint_slots)`.
+    via_users: Vec<Vec<(usize, Id, usize)>>,
+    via_demand: Vec<usize>,
+    via_history: Vec<f64>,
+    via_penalties: Vec<f64>,
+    active_vias: BTreeSet<usize>,
+}
+
+impl IncrementalDemand {
+    fn new(
+        space: &RouteSpace,
+        portal_history: Vec<Vec<f64>>,
+        via_history: Vec<f64>,
+    ) -> Self {
+        let portal_users = space
+            .layers
+            .iter()
+            .map(|l| vec![Vec::new(); l.portals.len()])
+            .collect();
+        let portal_demand_mm = space
+            .layers
+            .iter()
+            .map(|l| vec![0.0; l.portals.len()])
+            .collect();
+        let portal_penalties = portal_history.clone();
+        let mut active_portals = BTreeSet::new();
+        for (li, row) in portal_history.iter().enumerate() {
+            for (pid, &h) in row.iter().enumerate() {
+                if h > 0.0 {
+                    active_portals.insert((li, pid));
                 }
-                _ => 0.0,
-            };
-            layer_pen[pid] = hist + present;
+            }
         }
-        penalties.push(layer_pen);
+        let n_vias = space.via_sites.len();
+        let via_penalties = via_history.clone();
+        let mut active_vias = BTreeSet::new();
+        for (vi, &h) in via_history.iter().enumerate() {
+            if h > 0.0 {
+                active_vias.insert(vi);
+            }
+        }
+        Self {
+            portal_users,
+            portal_demand_mm,
+            portal_history,
+            portal_penalties,
+            active_portals,
+            via_users: vec![Vec::new(); n_vias],
+            via_demand: vec![0; n_vias],
+            via_history,
+            via_penalties,
+            active_vias,
+        }
     }
-    PortalPricing {
-        penalties,
-        multipliers,
-        allow_overuse,
-    }
-}
 
-fn record_overuse_cuts(
-    space: &RouteSpace,
-    rules: &BoardRules<'_>,
-    portal_users: &PortalUsageTable,
-    cuts_by_net: &mut BTreeMap<Id, Vec<CutReport>>,
-) {
-    for (li, ls) in space.layers.iter().enumerate() {
-        for (pid, p) in ls.portals.iter().enumerate() {
-            let Some(users) = portal_users.get(li).and_then(|v| v.get(pid)) else {
-                continue;
-            };
+    fn recompute_portal(
+        &mut self,
+        space: &RouteSpace,
+        rules: &BoardRules<'_>,
+        li: usize,
+        pid: usize,
+        present_fac: f64,
+    ) {
+        let Some(ls) = space.layers.get(li) else {
+            return;
+        };
+        let Some(p) = ls.portals.get(pid) else {
+            return;
+        };
+        let users = &self.portal_users[li][pid];
+        let demand = if users.is_empty() {
+            0.0
+        } else {
+            let nets_w: Vec<(Id, f64)> = users.iter().map(|&(_, n, w)| (n, w)).collect();
+            p.demand_mm(&ls.obstacles, rules, &nets_w)
+        };
+        self.portal_demand_mm[li][pid] = demand;
+        let hist = self.portal_history[li][pid];
+        // Present penalty reflects current occupancy so an additional net entering
+        // a tight or already-full portal immediately sees congestion cost.
+        let present = if !users.is_empty() && !p.is_constraint {
+            let typical_w = users.first().map_or(0.2, |u| u.2).max(0.1);
+            let projected = demand + typical_w;
+            if projected > p.clear_width_mm {
+                let overuse = projected - p.clear_width_mm;
+                present_fac * (1.0 + overuse / typical_w)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        self.portal_penalties[li][pid] = hist + present;
+        if !users.is_empty() || hist > 0.0 {
+            self.active_portals.insert((li, pid));
+        }
+    }
+
+    fn recompute_via(&mut self, vi: usize, via_present_fac: f64) {
+        let demand: usize = self.via_users[vi].iter().map(|&(_, _, slots)| slots).sum();
+        self.via_demand[vi] = demand;
+        let hist = self.via_history[vi];
+        // Capacity of one via site is 1 single-ended via (or 1 pair footprint when alone);
+        // any additional user sharing the site triggers steep present congestion.
+        let present = if demand > 0 {
+            let projected_overuse = demand as f64;
+            via_present_fac * projected_overuse
+        } else {
+            0.0
+        };
+        self.via_penalties[vi] = hist + present;
+        if demand > 0 || hist > 0.0 {
+            self.active_vias.insert(vi);
+        }
+    }
+
+    fn refresh_all_active(
+        &mut self,
+        space: &RouteSpace,
+        rules: &BoardRules<'_>,
+        present_fac: f64,
+        via_present_fac: f64,
+    ) {
+        let portals: Vec<(usize, usize)> = self.active_portals.iter().copied().collect();
+        for (li, pid) in portals {
+            self.recompute_portal(space, rules, li, pid, present_fac);
+        }
+        let vias: Vec<usize> = self.active_vias.iter().copied().collect();
+        for vi in vias {
+            self.recompute_via(vi, via_present_fac);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_path(
+        &mut self,
+        space: &RouteSpace,
+        rules: &BoardRules<'_>,
+        tid: usize,
+        net: Id,
+        width: f64,
+        via_slots: usize,
+        path: &TopoPath,
+        via_id_to_idx: &BTreeMap<u32, usize>,
+        present_fac: f64,
+        via_present_fac: f64,
+    ) {
+        let mut touched_portals = BTreeSet::new();
+        for leg in &path.legs {
+            for &pid in &leg.portals {
+                let p = pid as usize;
+                if let Some(slot) = self
+                    .portal_users
+                    .get_mut(leg.layer_idx)
+                    .and_then(|v| v.get_mut(p))
+                {
+                    slot.push((tid, net, width));
+                    touched_portals.insert((leg.layer_idx, p));
+                }
+            }
+        }
+        for (li, pid) in touched_portals {
+            self.recompute_portal(space, rules, li, pid, present_fac);
+        }
+
+        let mut touched_vias = BTreeSet::new();
+        for &(_, _, _, vid) in &path.vias {
+            if let Some(&vi) = via_id_to_idx.get(&vid) {
+                self.via_users[vi].push((tid, net, via_slots));
+                touched_vias.insert(vi);
+            }
+        }
+        for vi in touched_vias {
+            self.recompute_via(vi, via_present_fac);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remove_path(
+        &mut self,
+        space: &RouteSpace,
+        rules: &BoardRules<'_>,
+        tid: usize,
+        path: &TopoPath,
+        via_id_to_idx: &BTreeMap<u32, usize>,
+        present_fac: f64,
+        via_present_fac: f64,
+    ) {
+        let mut touched_portals = BTreeSet::new();
+        for leg in &path.legs {
+            for &pid in &leg.portals {
+                let p = pid as usize;
+                if let Some(slot) = self
+                    .portal_users
+                    .get_mut(leg.layer_idx)
+                    .and_then(|v| v.get_mut(p))
+                {
+                    slot.retain(|&(t, _, _)| t != tid);
+                    touched_portals.insert((leg.layer_idx, p));
+                }
+            }
+        }
+        for (li, pid) in touched_portals {
+            self.recompute_portal(space, rules, li, pid, present_fac);
+        }
+
+        let mut touched_vias = BTreeSet::new();
+        for &(_, _, _, vid) in &path.vias {
+            if let Some(&vi) = via_id_to_idx.get(&vid) {
+                self.via_users[vi].retain(|&(t, _, _)| t != tid);
+                touched_vias.insert(vi);
+            }
+        }
+        for vi in touched_vias {
+            self.recompute_via(vi, via_present_fac);
+        }
+    }
+
+    fn update_history_and_collect_overuse(
+        &mut self,
+        space: &RouteSpace,
+        history_increment: f64,
+        via_history_increment: f64,
+        overused_tasks: &mut Vec<usize>,
+    ) -> (usize, usize) {
+        let mut overused_portals = 0usize;
+        for &(li, pid) in &self.active_portals {
+            let users = &self.portal_users[li][pid];
             if users.is_empty() {
                 continue;
             }
-            let nets_w: Vec<(Id, f64)> = users.iter().map(|&(_, n, w)| (n, w)).collect();
-            let demand = p.demand_mm(&ls.obstacles, rules, &nets_w);
+            let Some(p) = space.layers.get(li).and_then(|ls| ls.portals.get(pid)) else {
+                continue;
+            };
+            let demand = self.portal_demand_mm[li][pid];
             if demand > p.clear_width_mm {
-                let side = |obs_id: u32| {
-                    ls.obstacles.get(obs_id as usize).map_or(
-                        CutObstacle {
-                            label: "?".into(),
-                            object: None,
-                            net: None,
-                        },
-                        |o| CutObstacle {
-                            label: o.label.clone(),
-                            object: o.object,
-                            net: o.net,
-                        },
-                    )
-                };
-                let cut = CutReport {
-                    layer: ls.layer,
-                    portal: ls.portal_name(p),
-                    clear_width_mm: (p.clear_width_mm * 10_000.0).round() / 10_000.0,
-                    needed_mm: (demand * 10_000.0).round() / 10_000.0,
-                    side_a: side(p.obs_a),
-                    side_b: side(p.obs_b),
-                };
-                for &(_, n, _) in users {
-                    cuts_by_net.entry(n).or_default().push(cut.clone());
+                overused_portals += 1;
+                let overuse = demand - p.clear_width_mm;
+                self.portal_history[li][pid] += history_increment * (1.0 + overuse);
+                for &(tid, _, _) in users {
+                    overused_tasks.push(tid);
                 }
             }
         }
+
+        let mut overused_vias = 0usize;
+        for &vi in &self.active_vias {
+            let users = &self.via_users[vi];
+            if users.len() <= 1 {
+                continue;
+            }
+            // Multiple distinct tasks share one via site -> overuse!
+            let unique_nets: BTreeSet<Id> = users.iter().map(|&(_, n, _)| n).collect();
+            if unique_nets.len() > 1 {
+                overused_vias += 1;
+                let overuse = (unique_nets.len() - 1) as f64;
+                self.via_history[vi] += via_history_increment * (1.0 + overuse);
+                for &(tid, _, _) in users {
+                    overused_tasks.push(tid);
+                }
+            }
+        }
+
+        (overused_portals, overused_vias)
+    }
+
+    fn collect_portal_overflows(
+        &self,
+        space: &RouteSpace,
+        cuts_by_net: &mut BTreeMap<Id, Vec<CutReport>>,
+    ) -> Vec<GlobalPortalOverflow> {
+        let mut out = Vec::new();
+        for &(li, pid) in &self.active_portals {
+            let users = &self.portal_users[li][pid];
+            if users.is_empty() {
+                continue;
+            }
+            let Some(ls) = space.layers.get(li) else {
+                continue;
+            };
+            let Some(p) = ls.portals.get(pid) else {
+                continue;
+            };
+            let demand = self.portal_demand_mm[li][pid];
+            if demand <= p.clear_width_mm {
+                continue;
+            }
+            let side = |obs_id: u32| {
+                ls.obstacles.get(obs_id as usize).map_or(
+                    CutObstacle {
+                        label: "?".into(),
+                        object: None,
+                        net: None,
+                    },
+                    |o| CutObstacle {
+                        label: o.label.clone(),
+                        object: o.object,
+                        net: o.net,
+                    },
+                )
+            };
+            let side_a = side(p.obs_a);
+            let side_b = side(p.obs_b);
+            let pname = ls.portal_name(p);
+            let cut = CutReport {
+                layer: ls.layer,
+                portal: pname.clone(),
+                clear_width_mm: (p.clear_width_mm * 10_000.0).round() / 10_000.0,
+                needed_mm: (demand * 10_000.0).round() / 10_000.0,
+                side_a: side_a.clone(),
+                side_b: side_b.clone(),
+            };
+            let mut nets: Vec<Id> = users.iter().map(|&(_, n, _)| n).collect();
+            nets.sort_unstable();
+            nets.dedup();
+            for &n in &nets {
+                cuts_by_net.entry(n).or_default().push(cut.clone());
+            }
+            out.push(GlobalPortalOverflow {
+                layer: ls.layer,
+                portal_id: p.id,
+                portal_name: pname,
+                midpoint: p.midpoint(),
+                clear_width_mm: p.clear_width_mm,
+                demand_mm: demand,
+                nets,
+                side_a,
+                side_b,
+            });
+        }
+        out
+    }
+
+    fn collect_via_overflows(&self, space: &RouteSpace) -> Vec<GlobalViaOverflow> {
+        let mut out = Vec::new();
+        for &vi in &self.active_vias {
+            let users = &self.via_users[vi];
+            if users.len() <= 1 {
+                continue;
+            }
+            let mut nets: Vec<Id> = users.iter().map(|&(_, n, _)| n).collect();
+            nets.sort_unstable();
+            nets.dedup();
+            if nets.len() <= 1 {
+                continue;
+            }
+            let Some(site) = space.via_sites.get(vi) else {
+                continue;
+            };
+            out.push(GlobalViaOverflow {
+                via_site_id: site.id,
+                position: site.position,
+                demand: self.via_demand[vi],
+                capacity: 1,
+                nets,
+            });
+        }
+        out
     }
 }
 

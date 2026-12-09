@@ -454,6 +454,7 @@ pub fn bodies(spec: &Spec<'_>, f: &Fixture) -> Vec<DraftEdit> {
             .map(|(package_terminal, terminal)| TerminalMap {
                 package_terminal: PackageTerminalId(*package_terminal),
                 terminal: TerminalId(*terminal),
+                pin_delay: None,
             })
             .collect(),
         footprints: vec![FootprintRef::new(f.footprint, first)],

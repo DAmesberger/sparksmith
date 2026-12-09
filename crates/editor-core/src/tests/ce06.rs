@@ -398,6 +398,7 @@ fn mcu_bodies(m: &Mcu) -> Vec<DraftEdit> {
             .map(|i| TerminalMap {
                 package_terminal: PackageTerminalId(i),
                 terminal: TerminalId(i),
+                pin_delay: None,
             })
             .collect(),
         footprints: vec![FootprintRef::new(m.footprint, first)],

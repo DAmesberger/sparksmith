@@ -7,25 +7,28 @@
 //! `router::pair_plan` (A2), selectively rips up and reroutes colliding unlocked
 //! nets on failure, and produces a deterministic `RouteEditSet` + `AutorouteReport`.
 use super::connect::{
-    RouteConnectRequest, SingleOutcome, connect_pad_pair, diff_route_edits,
-    fanout_smd_pads_to_plane, fanout_specific_pads_to_plane, net_constraints, own_plane_layers,
-    route_pair_connect,
+    RouteConnectRequest, SingleOutcome, connect_pad_pair, connect_pad_pair_cached,
+    diff_route_edits, fanout_smd_pads_to_plane, fanout_specific_pads_to_plane, net_constraints,
+    own_plane_layers, route_pair_connect_with_context,
 };
+use super::diagnostics::{RouteDiagnostics, build_diagnostics};
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
-use super::global::{AutorouteBrief, GlobalConnKind, solve_global};
+use super::funnel::SiblingOrderTable;
+use super::global::{AutorouteBrief, GlobalConnKind, solve_global_with_context};
 use super::profile::RoutingProfile;
-use super::report::{NetRouteRow, RouteReport, route_report};
-use super::topo::{CutReport, PortalPricing};
+use super::report::{NetRouteRow, RouteReport, route_report_with_diagnostics};
+use super::topo::{CutReport, PortalPricing, SpaceGraphAux};
 use super::unroute::{self, UnrouteRequest};
 use crate::diagnostics::{ObjectRef, Result};
 use crate::geometry::Point;
 use crate::ids::Id;
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::fill::{FillCache, compute_stale};
+use crate::layout::return_path::ReferencePlaneIndex;
 use crate::layout::route_space::RouteSpace;
 use crate::layout::several::Objects;
 use crate::layout::{self, RouteEditSet, WorldPad};
-use crate::model::Project;
+use crate::model::{CopperLayer, Project};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,6 +57,8 @@ pub struct AutorouteReport {
     pub findings_resolved: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub summary_lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RouteDiagnostics>,
 }
 
 /// Complete planned atomic edit for `layout.autoroute` (applied as one undo step).
@@ -102,7 +107,55 @@ pub fn plan_autoroute(
 
     let use_floorplan = brief.prefer_floorplan && !work.floorplan.is_empty();
 
-    // Stage 1: Differential pairs FIRST (highest priority, coupled via pair_plan).
+    // Build RouteSpace + ReferencePlaneIndex + FloorplanGuidance ONCE and
+    // maintain incrementally with `RouteSpace::patch_local` across realizations.
+    let mut space = RouteSpace::of(&work);
+    let ref_index = ReferencePlaneIndex::of(&work);
+    let aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
+    let guidance = if use_floorplan {
+        FloorplanGuidance::from_project(&work, &space, profile)
+    } else {
+        FloorplanGuidance::default()
+    };
+
+    // Stage 1: Unified PathFinder v2 global negotiated topological routing
+    // covering differential pairs (`2w + gap` + `PairVias`), fast lanes,
+    // buses, and single-ended nets together in ONE loop.
+    let mut extra_portal_history: BTreeMap<(CopperLayer, u32), f64> = BTreeMap::new();
+    let mut extra_via_history: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut global = solve_global_with_context(
+        &work,
+        brief,
+        profile,
+        &space,
+        &aux,
+        &guidance,
+        &extra_portal_history,
+        &extra_via_history,
+    );
+    let mut total_neg_rounds = global.negotiation_rounds;
+    let mut left_corridors = global.left_corridor.clone();
+    for (n, cuts) in &global.cuts_by_net {
+        blockers
+            .entry(*n)
+            .or_insert((None, Vec::new()))
+            .1
+            .extend(cuts.clone());
+    }
+
+    // Collect precomputed global paths for differential pairs by `DiffPairId`.
+    let mut pair_global_paths: BTreeMap<crate::rules::signal::DiffPairId, super::topo::TopoPath> =
+        BTreeMap::new();
+    for task in &global.tasks {
+        if let GlobalConnKind::Pair { pair_id, .. } = &task.kind
+            && let Some(path) = global.paths.get(&task.id)
+        {
+            pair_global_paths.entry(*pair_id).or_insert_with(|| path.clone());
+        }
+    }
+
+    // Stage 2a: Realize differential pairs FIRST (coupled via `pair_plan`,
+    // seeded with their unified PathFinder v2 global corridor).
     let pair_ids: Vec<_> = work.rules.diff_pairs.iter().map(|p| p.id).collect();
     for pair_id in pair_ids {
         let Some(dp) = work.rules.diff_pair(pair_id).cloned() else {
@@ -116,23 +169,22 @@ pub fn plan_autoroute(
         let pref = brief
             .net_pref(&work, dp.positive)
             .or_else(|| brief.net_pref(&work, dp.negative));
-        let (prefer_layers, corridor) = if use_floorplan {
-            let cur_space = RouteSpace::of(&work);
-            let cur_guidance = FloorplanGuidance::from_project(&work, &cur_space, profile);
-            let fp_hint = cur_guidance.pair_hint([dp.positive, dp.negative]);
+        let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+            let fp_hint = guidance.pair_hint([dp.positive, dp.negative]);
             let merged = merge_net_prefs(pref, fp_hint.as_ref(), 100, profile.pair_via_cost_mm);
             let mut corr = merged.corridor;
-            for name in cur_guidance.corridor_portal_names(&cur_space, &[dp.positive, dp.negative])
-            {
+            for name in guidance.corridor_portal_names(&space, &[dp.positive, dp.negative]) {
                 if !corr.contains(&name) {
                     corr.push(name);
                 }
             }
-            (merged.prefer_layers, corr)
+            let pricing = guidance.portal_pricing_for(&[dp.positive, dp.negative]);
+            (merged.prefer_layers, corr, pricing)
         } else {
             (
                 pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
                 pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                PortalPricing::default(),
             )
         };
         let req = RouteConnectRequest {
@@ -144,15 +196,25 @@ pub fn plan_autoroute(
             mode: brief.mode,
             ..Default::default()
         };
-        if let Ok(rep) = route_pair_connect(&mut work, pair_id, &req)
-            && !rep.routed
-        {
-            blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
-            blockers.insert(dp.negative, (rep.blocked, rep.cuts));
+        let t_before = work.tracks.len();
+        let v_before = work.vias.len();
+        if let Ok(rep) = route_pair_connect_with_context(
+            &mut work,
+            pair_id,
+            &req,
+            &fp_pricing,
+            pair_global_paths.get(&pair_id),
+        ) {
+            if !rep.routed {
+                blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
+                blockers.insert(dp.negative, (rep.blocked, rep.cuts));
+            } else {
+                space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+            }
         }
     }
 
-    // Stage 2: Plane-filled rails (GND, +3V3, etc.) — short legal SMD pad via
+    // Stage 2b: Plane-filled rails (GND, +3V3, etc.) — short legal SMD pad via
     // fanouts onto their board-wide fill layer so decoupling pads tie straight
     // into planes before signal buses fill the outer layers.
     let mut plane_nets: Vec<Id> = work
@@ -171,61 +233,51 @@ pub fn plan_autoroute(
         }
         let class = layout::net_class(&work, *net);
         let width = work.rules.track_width(class).value;
+        let t_before = work.tracks.len();
+        let v_before = work.vias.len();
         let _ = fanout_smd_pads_to_plane(&mut work, *net, width, &own_planes, brief.mode);
+        space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
     }
 
-    // Stage 3: Global negotiated topological routing (A4a) over all remaining
-    // open signal & power connections.
-    let global = solve_global(&work, brief, profile);
-    let left_corridors = global.left_corridor.clone();
-    for (n, cuts) in &global.cuts_by_net {
-        blockers
-            .entry(*n)
-            .or_insert((None, Vec::new()))
-            .1
-            .extend(cuts.clone());
-    }
-
-    // Realize global tasks strictly through `connect::connect_pad_pair`
-    // (`router::plan`), prioritizing higher-priority tasks (fast lanes and
-    // explicit brief priorities) first while preserving deterministic bus
-    // order among equal-priority nets.
+    // Stage 3: Detailed realization of single-ended global tasks strictly in
+    // negotiated `global.order`, using sibling-ordered multi-net funnel slots,
+    // cached `RouteSpace` + `FloorplanGuidance`, and incremental local patching.
     struct FailedTask {
         net: Id,
         blocker: Option<ObjectRef>,
     }
-    let mut realize_order: Vec<usize> = (0..global.tasks.len()).collect();
-    realize_order.sort_by(|&a, &b| {
-        let ta = &global.tasks[a];
-        let tb = &global.tasks[b];
-        tb.priority.cmp(&ta.priority).then(a.cmp(&b))
-    });
+    let siblings = SiblingOrderTable::from_global(&space, &global);
     let mut failed_tasks: Vec<FailedTask> = Vec::new();
-    for tid in realize_order {
+    let mut any_feedback = false;
+    let mut routed_nets_stage3: BTreeSet<Id> = BTreeSet::new();
+
+    for &tid in &global.order {
         let Some(task) = global.tasks.get(tid) else {
             continue;
         };
         let GlobalConnKind::Single { net, pad_a, pad_b } = &task.kind else {
             continue;
         };
-        // Skip if an earlier connection on the same net already joined these pads.
-        let g_now = CopperGraph::of(&work);
-        if pads_joined(&g_now, pad_a, pad_b) {
-            continue;
+        // Skip `CopperGraph::of` unless an earlier task on the same net already routed.
+        if routed_nets_stage3.contains(net) {
+            let g_now = CopperGraph::of(&work);
+            if pads_joined(&g_now, pad_a, pad_b) {
+                continue;
+            }
         }
         let pref = brief.net_pref(&work, *net);
         let Ok((allowed_layers, via_budget)) = net_constraints(
             &work,
             *net,
-            pref.and_then(|p| p.max_vias).or(brief.max_vias),
+            pref.and_then(|p| p.max_vias)
+                .or(brief.max_vias)
+                .or(Some(profile.default_max_vias)),
         ) else {
             continue;
         };
         let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
-            let cur_space = RouteSpace::of(&work);
-            let cur_guidance = FloorplanGuidance::from_project(&work, &cur_space, profile);
-            let merged = merge_net_prefs(pref, cur_guidance.net_hint(*net), 0, profile.via_cost_mm);
-            let pricing = cur_guidance.portal_pricing_for(&[*net]);
+            let merged = merge_net_prefs(pref, guidance.net_hint(*net), 0, profile.via_cost_mm);
+            let pricing = guidance.portal_pricing_for(&[*net]);
             (merged.prefer_layers, merged.corridor, pricing)
         } else {
             (
@@ -235,8 +287,14 @@ pub fn plan_autoroute(
             )
         };
         let pre_path = global.paths.get(&task.id);
-        match connect_pad_pair(
+        let t_before = work.tracks.len();
+        let v_before = work.vias.len();
+        let (outcome, fail_portals, fail_vias) = connect_pad_pair_cached(
             &mut work,
+            &space,
+            &aux,
+            Some(&siblings),
+            profile,
             *net,
             task.width,
             pad_a,
@@ -249,19 +307,116 @@ pub fn plan_autoroute(
             brief.mode,
             &fp_pricing,
             pre_path,
-        ) {
+        );
+        match outcome {
             SingleOutcome::Routed { .. } => {
                 blockers.remove(net);
+                routed_nets_stage3.insert(*net);
+                if work.tracks.len() > t_before || work.vias.len() > v_before {
+                    space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+                }
             }
             SingleOutcome::Blocked {
                 reason,
                 blocker,
                 cuts,
             } => {
+                // Feed detailed realization failures back into global PathFinder history.
+                for fp in fail_portals {
+                    *extra_portal_history.entry(fp).or_default() += profile.history_increment * 2.0;
+                    any_feedback = true;
+                }
+                for fv in fail_vias {
+                    *extra_via_history.entry(fv).or_default() += profile.via_history_increment * 2.0;
+                    any_feedback = true;
+                }
                 failed_tasks.push(FailedTask { net: *net, blocker });
                 blockers.insert(*net, (Some(reason), cuts));
             }
         }
+    }
+
+    // Stage 3b: Feedback-driven PathFinder v2 renegotiation pass when detailed
+    // realization failed on one or more connections and fed back portal/via
+    // history penalties.
+    if !failed_tasks.is_empty() && any_feedback {
+        let mut reneg_profile = profile.clone();
+        reneg_profile.max_negotiation_rounds = reneg_profile.max_negotiation_rounds.min(6);
+        reneg_profile.max_priority_retries = reneg_profile.max_priority_retries.min(2);
+        let reneg = solve_global_with_context(
+            &work,
+            brief,
+            &reneg_profile,
+            &space,
+            &aux,
+            &guidance,
+            &extra_portal_history,
+            &extra_via_history,
+        );
+        total_neg_rounds += reneg.negotiation_rounds;
+        left_corridors.extend(reneg.left_corridor.iter().copied());
+        let reneg_siblings = SiblingOrderTable::from_global(&space, &reneg);
+        for &tid in &reneg.order {
+            let Some(task) = reneg.tasks.get(tid) else {
+                continue;
+            };
+            let GlobalConnKind::Single { net, pad_a, pad_b } = &task.kind else {
+                continue;
+            };
+            let g_now = CopperGraph::of(&work);
+            if pads_joined(&g_now, pad_a, pad_b) {
+                continue;
+            }
+            let pref = brief.net_pref(&work, *net);
+            let Ok((allowed_layers, via_budget)) = net_constraints(
+                &work,
+                *net,
+                pref.and_then(|p| p.max_vias)
+                    .or(brief.max_vias)
+                    .or(Some(profile.default_max_vias)),
+            ) else {
+                continue;
+            };
+            let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
+                let merged = merge_net_prefs(pref, guidance.net_hint(*net), 0, profile.via_cost_mm);
+                let pricing = guidance.portal_pricing_for(&[*net]);
+                (merged.prefer_layers, merged.corridor, pricing)
+            } else {
+                (
+                    pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                    pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                    PortalPricing::default(),
+                )
+            };
+            let pre_path = reneg.paths.get(&task.id);
+            let t_before = work.tracks.len();
+            let v_before = work.vias.len();
+            let (outcome, _, _) = connect_pad_pair_cached(
+                &mut work,
+                &space,
+                &aux,
+                Some(&reneg_siblings),
+                profile,
+                *net,
+                task.width,
+                pad_a,
+                pad_b,
+                &allowed_layers,
+                &prefer_layers,
+                &corridor,
+                via_budget,
+                brief.max_detour,
+                brief.mode,
+                &fp_pricing,
+                pre_path,
+            );
+            if matches!(outcome, SingleOutcome::Routed { .. }) {
+                blockers.remove(net);
+                failed_tasks.retain(|t| t.net != *net);
+                space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+            }
+        }
+        global = reneg;
     }
 
     // Also route any remaining open connections on plane-filled nets (e.g. an
@@ -434,30 +589,81 @@ pub fn plan_autoroute(
                 continue;
             }
 
-            // Now re-route the ripped-up victim net(s)!
+            // Now re-route the ripped-up victim net(s), preserving floorplan guidance!
             let mut new_blockers: Vec<(Id, String, Vec<CutReport>)> = Vec::new();
+            let v_space = if use_floorplan {
+                Some(RouteSpace::of(&trial))
+            } else {
+                None
+            };
+            let v_guidance = v_space
+                .as_ref()
+                .map(|sp| FloorplanGuidance::from_project(&trial, sp, profile));
             for &v_net in &victim_nets {
                 let v_pref = brief.net_pref(&trial, v_net);
-                if let Ok(v_rep) = super::connect::route_connect(
-                    &mut trial,
-                    &RouteConnectRequest {
-                        net: Some(v_net),
-                        prefer_layers: v_pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
-                        corridor: v_pref.map(|p| p.corridor.clone()).unwrap_or_default(),
-                        max_vias: v_pref.and_then(|p| p.max_vias).or(brief.max_vias),
-                        max_detour: brief.max_detour,
-                        mode: brief.mode,
-                        ..Default::default()
-                    },
-                ) && !v_rep.routed
-                {
-                    new_blockers.push((
+                let Ok((v_allowed, v_via_budget)) = net_constraints(
+                    &trial,
+                    v_net,
+                    v_pref
+                        .and_then(|p| p.max_vias)
+                        .or(brief.max_vias)
+                        .or(Some(profile.default_max_vias)),
+                ) else {
+                    continue;
+                };
+                let (v_prefer_layers, v_corridor, v_fp_pricing) =
+                    if let (Some(sp), Some(vg)) = (v_space.as_ref(), v_guidance.as_ref()) {
+                        let merged = merge_net_prefs(
+                            v_pref,
+                            vg.net_hint(v_net),
+                            0,
+                            profile.via_cost_mm,
+                        );
+                        let mut corr = merged.corridor;
+                        for name in vg.corridor_portal_names(sp, &[v_net]) {
+                            if !corr.contains(&name) {
+                                corr.push(name);
+                            }
+                        }
+                        let pricing = vg.portal_pricing_for(&[v_net]);
+                        (merged.prefer_layers, corr, pricing)
+                    } else {
+                        (
+                            v_pref.map(|p| p.prefer_layers.clone()).unwrap_or_default(),
+                            v_pref.map(|p| p.corridor.clone()).unwrap_or_default(),
+                            PortalPricing::default(),
+                        )
+                    };
+                let v_class = layout::net_class(&trial, v_net);
+                let v_width = trial.rules.track_width(v_class).value;
+                for _ in 0..16 {
+                    let vg_now = CopperGraph::of(&trial);
+                    let Some((vpa, vpb)) =
+                        vg_now.airwires().into_iter().find(|(a, _)| a.net == v_net)
+                    else {
+                        break;
+                    };
+                    match connect_pad_pair(
+                        &mut trial,
                         v_net,
-                        v_rep
-                            .blocked
-                            .unwrap_or_else(|| "Blocked during rip-up reroute".to_owned()),
-                        v_rep.cuts,
-                    ));
+                        v_width,
+                        &vpa,
+                        &vpb,
+                        &v_allowed,
+                        &v_prefer_layers,
+                        &v_corridor,
+                        v_via_budget,
+                        brief.max_detour,
+                        brief.mode,
+                        &v_fp_pricing,
+                        None,
+                    ) {
+                        SingleOutcome::Routed { .. } => {}
+                        SingleOutcome::Blocked { reason, cuts, .. } => {
+                            new_blockers.push((v_net, reason, cuts));
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -617,9 +823,10 @@ pub fn plan_autoroute(
         .filter(|k| !findings_after.contains_key(*k))
         .count();
 
-    // Update `left_corridors` for any net that ended up routed outside its
-    // brief corridor.
-    let rep: RouteReport = route_report(&work, &blockers, &left_corridors);
+    // Build structured RouteDiagnostics and RouteReport.
+    let diag = build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
+    let rep: RouteReport =
+        route_report_with_diagnostics(&work, &blockers, &left_corridors, Some(diag.clone()));
     let all_cuts: Vec<CutReport> = rep
         .nets
         .iter()
@@ -660,13 +867,14 @@ pub fn plan_autoroute(
             total_tracks: rep.total_tracks,
             total_vias: rep.total_vias,
             total_length_mm: rep.total_length_mm,
-            negotiation_rounds: global.negotiation_rounds,
+            negotiation_rounds: total_neg_rounds,
             ripup_rounds,
             nets: rep.nets,
             cuts: all_cuts,
             findings_new,
             findings_resolved,
             summary_lines,
+            diagnostics: Some(diag),
         },
     })
 }

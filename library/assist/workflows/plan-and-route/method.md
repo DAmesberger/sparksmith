@@ -71,14 +71,17 @@ After drawing the floorplan, run `query` `plan.notes` and inspect every row (`co
 
 ## Stage 4: Route
 
+Run a deterministic, bounded closed loop (**Route -> Inspect `RouteDiagnostics` -> Targeted Revise -> Selective Unroute + Reroute -> Verify**) that monotonically improves the lexicographic A5 board objective:
+`(open_connections, drc_error_findings, si_return_path_breaks, total_vias, total_length_mm)`.
+
 1. **Prepare the brief.** Inspect `layout.route_space` if portal capacities are tight. Keep durable rules in net classes and pass only per-run preferences (target nets, routing profile from inputs, soft layer preferences, via/detour budgets, keeping locked copper).
-2. **Autoroute preferring the floorplan.** Run `layout.autoroute` with `prefer_floorplan: true` (when supported by the host) and the chosen routing profile.
-3. **Verify independently.** Read `layout.route_report` and `project.issues` (`scope: {"kind": "all"}`). Every net's status, layers, length, vias, detour, corridor adherence, and any open cut comes from the engine, never from memory.
-4. **Targeted repair loop.** If any net is `open`, violates a class limit, or hits an unroutable cut:
-   - Read the cut and solver options (`layer`, `move_part`, `relax`, `ask`).
-   - Reshape only the affected corridor (`plan.corridor_reshape`) or edge (`plan.edge_reshape`), or adjust placement/preferences.
-   - Unroute only the affected nets with `layout.unroute` (keeping locked copper) and re-run `layout.autoroute`.
-   - Stop when every connection is routed with zero error findings, when the person stops the loop, or when a round makes no further progress (list the exact open nets and cuts).
+2. **Autoroute preferring the floorplan.** Run `layout.autoroute` with `prefer_floorplan: true` and the chosen routing profile.
+3. **Inspect `RouteDiagnostics` & verify independently.** Read `layout.route_report` (including its `diagnostics` block: `portal_overflows`, `corridors`, `layer_saturation`, `bottleneck_parts`, `return_path_breaks`, and `repair_options`) alongside `project.issues` (`scope: {"kind": "all"}`). Every net's status, layers, length, vias, detour, corridor adherence, return-path check, and open cut comes from the engine, never from memory.
+4. **Targeted revise -> selective unroute + reroute (up to 3 bounded rounds).** If any net is `open`, violates a DRC/SI/return-path rule, leaves its corridor, or hits a congested cut:
+   - Call `plan.suggest` (which consumes `RouteDiagnostics` and emits fork-verified `ReshapeCorridor`, `ChangeLayer`, `RotatePart`, and `MovePart` proposals).
+   - Record targeted proposals via `plan.propose` and resolve them through `plan.decide` (only accepting revisions that improve or preserve the lexicographic A5 objective without moving locked edges or locked parts).
+   - Unroute **only** the affected nets (or nets attached to moved/rotated parts) with `layout.unroute` (keeping locked copper) and re-run `layout.autoroute`.
+   - Re-verify via `layout.route_report` and `project.issues`. Stop immediately once `open_connections == 0`, `drc_errors == 0`, and `return_path_breaks == 0`, when the person stops the loop, or when a round makes no strict lexicographic gain (report exact remaining open nets, cuts, and `RouteDiagnostics`).
 5. Submit the routing summary with `assist.step_result`.
 
 ## Stage 5: Summary

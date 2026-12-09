@@ -2,7 +2,9 @@
 //! detour factors, compact lines, and cuts/blockers for open nets
 //! (`docs/design/autorouter.md` §5).
 use super::connect::own_plane_layers;
+use super::diagnostics::{RouteDiagnostics, diagnose_board};
 use super::floorplan::nets_leaving_floorplan_corridors;
+use super::profile::RoutingProfile;
 use super::topo::CutReport;
 use crate::geometry::Point;
 use crate::ids::Id;
@@ -60,6 +62,8 @@ pub struct RouteReport {
     pub nets: Vec<NetRouteRow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RouteDiagnostics>,
 }
 
 /// Compute a fresh `RouteReport` for `project` from its `CopperGraph` and copper.
@@ -67,6 +71,24 @@ pub fn route_report(
     project: &Project,
     extra_blockers: &BTreeMap<Id, (Option<String>, Vec<CutReport>)>,
     left_corridors: &BTreeSet<Id>,
+) -> RouteReport {
+    route_report_with_diagnostics(project, extra_blockers, left_corridors, None)
+}
+
+/// Compute a fresh `RouteReport` including recomputed open-net cut blockers,
+/// left-corridor detection, and structured [`RouteDiagnostics`].
+pub fn route_report_diagnosed(project: &Project, profile: &RoutingProfile) -> RouteReport {
+    let (blockers, left_corridors, diagnostics) = diagnose_board(project, profile);
+    route_report_with_diagnostics(project, &blockers, &left_corridors, Some(diagnostics))
+}
+
+/// Compute a fresh `RouteReport` with caller-provided blockers, left corridors,
+/// and optional [`RouteDiagnostics`].
+pub fn route_report_with_diagnostics(
+    project: &Project,
+    extra_blockers: &BTreeMap<Id, (Option<String>, Vec<CutReport>)>,
+    left_corridors: &BTreeSet<Id>,
+    diagnostics: Option<RouteDiagnostics>,
 ) -> RouteReport {
     let graph = CopperGraph::of(project);
     let airwires = graph.airwires();
@@ -222,6 +244,7 @@ pub fn route_report(
         total_length_mm: round3(total_length_mm),
         nets: rows,
         lines,
+        diagnostics,
     }
 }
 

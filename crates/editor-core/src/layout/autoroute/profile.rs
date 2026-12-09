@@ -38,12 +38,25 @@ pub struct RoutingProfile {
     /// Soft cost multiplier for non-member nets crossing an Isolation floorplan area.
     #[serde(default = "default_isolation_area_factor")]
     pub isolation_area_factor: f64,
+    /// Soft cost multiplier for non-member nets crossing a Reserve floorplan area.
+    #[serde(default = "default_reserve_area_factor")]
+    pub reserve_area_factor: f64,
+    /// Steep soft penalty (mm) for crossing an adjacent reference-plane split
+    /// when `needs_unbroken_reference` is not set as a hard rule.
+    #[serde(default = "default_plane_split_penalty_mm")]
+    pub plane_split_penalty_mm: f64,
     /// PathFinder history cost increment per overused portal round.
     pub history_increment: f64,
     /// PathFinder initial present-congestion cost multiplier.
     pub present_factor_initial: f64,
     /// PathFinder exponential growth per negotiation round.
     pub present_factor_growth: f64,
+    /// PathFinder via-site history cost increment per overused via site.
+    #[serde(default = "default_via_history_increment")]
+    pub via_history_increment: f64,
+    /// PathFinder via-site present-congestion multiplier.
+    #[serde(default = "default_via_present_factor")]
+    pub via_present_factor: f64,
     /// Maximum PathFinder global negotiation rounds.
     pub max_negotiation_rounds: usize,
     /// Maximum priority-search net-order permutations on stall.
@@ -52,8 +65,24 @@ pub struct RoutingProfile {
     pub max_ripup_rounds: usize,
     /// Counted A* expansion budget per connection.
     pub max_expansions_per_net: usize,
+    /// Default per-connection layer-change via ceiling when neither net class
+    /// nor brief overrides it.
+    #[serde(default = "default_max_vias")]
+    pub default_max_vias: u32,
     /// Default detour factor budget.
     pub detour_budget_default: f64,
+    /// Maximum recursion depth for push-and-shove cascades.
+    #[serde(default = "default_shove_max_depth")]
+    pub shove_max_depth: usize,
+    /// Maximum single pushes per shove attempt.
+    #[serde(default = "default_shove_max_shoves")]
+    pub shove_max_shoves: usize,
+    /// Maximum collision queries per shove attempt.
+    #[serde(default = "default_shove_max_probes")]
+    pub shove_max_probes: usize,
+    /// Maximum obstacle clusters walked around per walkaround attempt.
+    #[serde(default = "default_walk_max_blocks")]
+    pub walk_max_blocks: usize,
 }
 
 impl Default for RoutingProfile {
@@ -73,14 +102,23 @@ impl Default for RoutingProfile {
             quiet_area_factor: default_quiet_area_factor(),
             keep_clear_area_factor: default_keep_clear_area_factor(),
             isolation_area_factor: default_isolation_area_factor(),
+            reserve_area_factor: default_reserve_area_factor(),
+            plane_split_penalty_mm: default_plane_split_penalty_mm(),
             history_increment: 4.0,
             present_factor_initial: 1.5,
             present_factor_growth: 1.4,
+            via_history_increment: default_via_history_increment(),
+            via_present_factor: default_via_present_factor(),
             max_negotiation_rounds: 12,
             max_priority_retries: 4,
             max_ripup_rounds: 6,
             max_expansions_per_net: 24_000,
+            default_max_vias: default_max_vias(),
             detour_budget_default: 2.2,
+            shove_max_depth: default_shove_max_depth(),
+            shove_max_shoves: default_shove_max_shoves(),
+            shove_max_probes: default_shove_max_probes(),
+            walk_max_blocks: default_walk_max_blocks(),
         }
     }
 }
@@ -107,4 +145,40 @@ fn default_keep_clear_area_factor() -> f64 {
 
 fn default_isolation_area_factor() -> f64 {
     5.0
+}
+
+fn default_reserve_area_factor() -> f64 {
+    2.5
+}
+
+fn default_plane_split_penalty_mm() -> f64 {
+    40.0
+}
+
+fn default_via_history_increment() -> f64 {
+    3.0
+}
+
+fn default_via_present_factor() -> f64 {
+    2.0
+}
+
+fn default_max_vias() -> u32 {
+    8
+}
+
+fn default_shove_max_depth() -> usize {
+    8
+}
+
+fn default_shove_max_shoves() -> usize {
+    96
+}
+
+fn default_shove_max_probes() -> usize {
+    1_500
+}
+
+fn default_walk_max_blocks() -> usize {
+    24
 }
