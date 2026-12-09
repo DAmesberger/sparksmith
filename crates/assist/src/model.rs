@@ -317,13 +317,25 @@ impl DesignPhase {
         if step.contains("place") || step.contains("sample") {
             return Self::Placement;
         }
-        if step.contains("autoroute") || step.contains("route") || step.contains("tune") || step.contains("fanout") {
+        if step.contains("autoroute")
+            || step.contains("route")
+            || step.contains("tune")
+            || step.contains("fanout")
+        {
             return Self::Routing;
         }
-        if step.contains("repair") || step.contains("issue") || step.contains("drc") || step.contains("erc") {
+        if step.contains("repair")
+            || step.contains("issue")
+            || step.contains("drc")
+            || step.contains("erc")
+        {
             return Self::Repair;
         }
-        if step.contains("fab") || step.contains("panel") || step.contains("export") || step.contains("odb") {
+        if step.contains("fab")
+            || step.contains("panel")
+            || step.contains("export")
+            || step.contains("odb")
+        {
             return Self::Fabrication;
         }
         if step.contains("part")
@@ -387,9 +399,7 @@ impl DesignPhase {
         {
             return Some(Self::Routing);
         }
-        if target == "layout.unroute"
-            || target == "project.issues"
-            || target.starts_with("checks.")
+        if target == "layout.unroute" || target == "project.issues" || target.starts_with("checks.")
         {
             return Some(Self::Repair);
         }
@@ -434,14 +444,12 @@ impl DesignPhase {
         for message in messages.iter().rev() {
             for part in message.content.iter().rev() {
                 if let Part::ToolCall { name, input, .. } = part {
-                    let entry = input["name"]
-                        .as_str()
-                        .or_else(|| {
-                            input["operations"]
-                                .as_array()
-                                .and_then(|ops| ops.last())
-                                .and_then(|op| op["op"].as_str())
-                        });
+                    let entry = input["name"].as_str().or_else(|| {
+                        input["operations"]
+                            .as_array()
+                            .and_then(|ops| ops.last())
+                            .and_then(|op| op["op"].as_str())
+                    });
                     if let Some(phase) = Self::infer_from_tool_call(name, entry) {
                         return phase;
                     }
@@ -925,11 +933,7 @@ mod tests {
                 harness: Some("glm".into()),
                 tier: Some("frontier".into()),
                 phase: Some("routing".into()),
-                knowledge: vec![
-                    "esp32".into(),
-                    "usbc".into(),
-                    "multilayer_stackup".into()
-                ],
+                knowledge: vec!["esp32".into(), "usbc".into(), "multilayer_stackup".into()],
                 cache: Some("hit".into()),
                 compacted: Some(4),
             })
@@ -959,10 +963,22 @@ mod tests {
             assert_eq!(phase.as_header(), header);
             assert_eq!(DesignPhase::parse_header(header), Some(phase));
         }
-        assert_eq!(DesignPhase::parse_header("part-design"), Some(DesignPhase::PartDesign));
-        assert_eq!(DesignPhase::parse_header("characterize"), Some(DesignPhase::Floorplan));
-        assert_eq!(DesignPhase::parse_header("visual"), Some(DesignPhase::VisualCritique));
-        assert_eq!(DesignPhase::parse_header("dfm"), Some(DesignPhase::Fabrication));
+        assert_eq!(
+            DesignPhase::parse_header("part-design"),
+            Some(DesignPhase::PartDesign)
+        );
+        assert_eq!(
+            DesignPhase::parse_header("characterize"),
+            Some(DesignPhase::Floorplan)
+        );
+        assert_eq!(
+            DesignPhase::parse_header("visual"),
+            Some(DesignPhase::VisualCritique)
+        );
+        assert_eq!(
+            DesignPhase::parse_header("dfm"),
+            Some(DesignPhase::Fabrication)
+        );
         assert_eq!(
             DesignPhase::infer_from_workflow_step("build-board", "anchor_lock"),
             DesignPhase::Floorplan
@@ -996,7 +1012,9 @@ mod tests {
             Some(DesignPhase::Fabrication)
         );
         assert_eq!(
-            DesignPhase::infer_from_context("The window shows: {\"workspace\":\"pcb\",\"view\":\"floorplan\"}"),
+            DesignPhase::infer_from_context(
+                "The window shows: {\"workspace\":\"pcb\",\"view\":\"floorplan\"}"
+            ),
             DesignPhase::Floorplan
         );
     }

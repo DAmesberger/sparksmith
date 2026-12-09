@@ -2286,7 +2286,10 @@ pub fn plan_legal_placement(project: &Project, request: &PlaceRequest) -> Result
                 );
                 for &(net_id, local_pt) in &other_fp.net_pads {
                     if shared_nets.contains(&net_id) {
-                        neighbor_pads.entry(net_id).or_default().push(tr.apply(local_pt));
+                        neighbor_pads
+                            .entry(net_id)
+                            .or_default()
+                            .push(tr.apply(local_pt));
                     }
                 }
             }

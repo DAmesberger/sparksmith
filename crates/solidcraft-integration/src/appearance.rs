@@ -795,15 +795,8 @@ pub fn open_laminate_with(
             continue;
         }
         if region.fills.len().saturating_add(region.cuts.len()) >= TILED_BODY_MIN_CUTS {
-            let (pieces, _) = tiled_slab_parts(
-                &region,
-                z0,
-                z1,
-                SPATIAL_TILE_MM,
-                MASK_TILE_MM,
-                cache,
-                next,
-            );
+            let (pieces, _) =
+                tiled_slab_parts(&region, z0, z1, SPATIAL_TILE_MM, MASK_TILE_MM, cache, next);
             push_tile_pieces(
                 &mut out,
                 Some(board),
@@ -814,15 +807,8 @@ pub fn open_laminate_with(
                 pieces,
             )?;
         } else {
-            let (mesh, _) = tiled_slab_merged(
-                &region,
-                z0,
-                z1,
-                SPATIAL_TILE_MM,
-                MASK_TILE_MM,
-                cache,
-                next,
-            );
+            let (mesh, _) =
+                tiled_slab_merged(&region, z0, z1, SPATIAL_TILE_MM, MASK_TILE_MM, cache, next);
             let before = out.len();
             push(
                 &mut out,

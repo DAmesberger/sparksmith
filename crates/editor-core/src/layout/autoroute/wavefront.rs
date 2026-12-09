@@ -241,11 +241,7 @@ impl WavefrontBackend for CpuWavefrontBackend {
             }
             let li = portal.layer_idx as usize;
             let pid = portal.portal_id as usize;
-            if portal_scores
-                .get(li)
-                .and_then(|row| row.get(pid))
-                .is_none()
-            {
+            if portal_scores.get(li).and_then(|row| row.get(pid)).is_none() {
                 continue;
             }
             let layer_bit = if li < 64 { 1u64 << li } else { u64::MAX };
@@ -260,10 +256,7 @@ impl WavefrontBackend for CpuWavefrontBackend {
                 if nb.mask != 0 && (nb.mask & layer_bit) == 0 {
                     continue;
                 }
-                if nb.max_x < pmin_x
-                    || nb.min_x > pmax_x
-                    || nb.max_y < pmin_y
-                    || nb.min_y > pmax_y
+                if nb.max_x < pmin_x || nb.min_x > pmax_x || nb.max_y < pmin_y || nb.min_y > pmax_y
                 {
                     continue;
                 }

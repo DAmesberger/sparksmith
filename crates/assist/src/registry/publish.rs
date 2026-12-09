@@ -26,7 +26,6 @@ use sparksmith_automation::session::online::{
 use sparksmith_core::ids::LibraryId;
 use sparksmith_core::library::bundle::SourceRevision;
 use sparksmith_core::library::registry::Signed;
-use sparksmith_io::registry_mirror::{self as mirror, Mirror, Shard};
 use sparksmith_hub_contract::account::Account;
 use sparksmith_hub_contract::documents::{Index, ShardInfo};
 use sparksmith_hub_contract::hash::bytes_hash;
@@ -39,6 +38,7 @@ use sparksmith_hub_contract::publish::{
 use sparksmith_hub_contract::route::Route;
 use sparksmith_hub_contract::sign::{Ed25519Key, Ed25519Signature};
 use sparksmith_hub_contract::version::FORMAT;
+use sparksmith_io::registry_mirror::{self as mirror, Mirror, Shard};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -120,9 +120,9 @@ impl RegistryClient {
             .diagnostic
             .clone()
             .unwrap_or_else(|| format!("{} refused it (status {})", self.host, reply.status));
-        let after = reply.retry_after.or_else(|| {
-            sparksmith_hub_contract::status::ErrorBody::read(&reply.bytes).retry_after
-        });
+        let after = reply
+            .retry_after
+            .or_else(|| sparksmith_hub_contract::status::ErrorBody::read(&reply.bytes).retry_after);
         match (reply.status, after) {
             (429, Some(seconds)) => format!("{message} Try again {}.", retry_in(seconds)),
             _ => message,

@@ -5,9 +5,7 @@
 //! the unit board outline into concrete slot transforms, panel bounds, V-score
 //! lines, mouse-bite perforation drills, tooling holes, rail fiducials and
 //! projected part overhangs.
-use super::assembly::{
-    self, BottomRotation, PlacementConvention, PlacementOrigin, PlacementRow,
-};
+use super::assembly::{self, BottomRotation, PlacementConvention, PlacementOrigin, PlacementRow};
 use super::drill::{self, DrillHole, HoleFeature, HoleFunction};
 use super::gerber::{Aperture, Seg, Writer};
 use super::snapshot::Identity;
@@ -19,9 +17,7 @@ use crate::instances;
 use crate::layout::board_edge::BoardEdges;
 use crate::layout::{self, CopperRing};
 use crate::library::PackageModel;
-use crate::model::panel::{
-    DepanelMethod, MouseBiteSpec, PanelEdge, PanelLayout, PanelSpec,
-};
+use crate::model::panel::{DepanelMethod, MouseBiteSpec, PanelEdge, PanelLayout, PanelSpec};
 use crate::model::{Layer, Project, ViaFill};
 use sparksmith_fabcheck::panel::{
     self as fc_panel, Box2, FiducialCheck, MouseBiteParams, PanelCheckInput, PanelCheckReport,
@@ -163,7 +159,13 @@ pub fn unit_overhangs(project: &Project) -> Vec<UnitOverhang> {
     let report = layout::bodies::bodies(project);
     for placed in &report.parts {
         seen.insert(placed.instance);
-        if let Some(ov) = overhang_from_box(&placed.designator, placed.layer, placed.body, unit_bounds, &edges) {
+        if let Some(ov) = overhang_from_box(
+            &placed.designator,
+            placed.layer,
+            placed.body,
+            unit_bounds,
+            &edges,
+        ) {
             out.push(ov);
         }
     }
@@ -209,7 +211,9 @@ pub fn unit_overhangs(project: &Project) -> Vec<UnitOverhang> {
         let Some(body) = Bounds::of(projected) else {
             continue;
         };
-        if let Some(ov) = overhang_from_box(&inst.designator, placement.layer, body, unit_bounds, &edges) {
+        if let Some(ov) =
+            overhang_from_box(&inst.designator, placement.layer, body, unit_bounds, &edges)
+        {
             out.push(ov);
         }
     }
@@ -446,7 +450,8 @@ fn vscore_axes(spec: &PanelSpec) -> (bool, bool) {
                 .as_ref()
                 .map(|r| r.avoided_vscore_edges.as_slice())
                 .unwrap_or(&[]);
-            let forbid_h = avoided.contains(&PanelEdge::North) || avoided.contains(&PanelEdge::South);
+            let forbid_h =
+                avoided.contains(&PanelEdge::North) || avoided.contains(&PanelEdge::South);
             let forbid_v = avoided.contains(&PanelEdge::East) || avoided.contains(&PanelEdge::West);
             (
                 spec.hybrid_vscore_horizontal.unwrap_or(!forbid_h),
@@ -665,7 +670,12 @@ pub fn check_resolved(
     resolved: &ResolvedPanel,
 ) -> PanelCheckReport {
     let mut config = PanelRuleConfig::default();
-    if let Some(limits) = project.rules.profile.as_ref().and_then(|p| p.panel.as_ref()) {
+    if let Some(limits) = project
+        .rules
+        .profile
+        .as_ref()
+        .and_then(|p| p.panel.as_ref())
+    {
         config.vscore_copper_clearance_mm = limits.vscore_copper_clearance_nm as f64 / 1e6;
         config.router_bit_mm = limits.router_bit_dia_nm as f64 / 1e6;
         config.min_rail_width_mm = Some(limits.min_rail_width_nm as f64 / 1e6);

@@ -639,10 +639,7 @@ pub fn solve_global_with_context_strategy_and_wavefront(
     // Large-board wavefront congestion pre-pass warm-starting `PortalPricing`
     // automatically when `tasks.len() >= LARGE_BOARD_NET_THRESHOLD` or when
     // explicitly enabled / backed by a caller-supplied `WavefrontBackend`.
-    if force_wavefront
-        || wavefront_backend.is_some()
-        || tasks.len() >= LARGE_BOARD_NET_THRESHOLD
-    {
+    if force_wavefront || wavefront_backend.is_some() || tasks.len() >= LARGE_BOARD_NET_THRESHOLD {
         let wf_problem = build_wavefront_problem(space, &tasks, project.board_size);
         let default_backend = CpuWavefrontBackend;
         let backend: &dyn WavefrontBackend = wavefront_backend.unwrap_or(&default_backend);

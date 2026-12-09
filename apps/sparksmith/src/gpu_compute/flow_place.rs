@@ -682,7 +682,10 @@ pub fn run_flow_batch_cpu(input: &FlowBatchInput) -> Result<FlowBatchOutput, Str
                         }
                         let v = compute_velocity_cpu(input, &topo, &curr, b, i, tau);
                         next[idx] = clamp_board_cpu(
-                            [curr[idx][0] + v[0] * input.dt, curr[idx][1] + v[1] * input.dt],
+                            [
+                                curr[idx][0] + v[0] * input.dt,
+                                curr[idx][1] + v[1] * input.dt,
+                            ],
                             input.board_bounds_mm,
                             input.part_half_w[i],
                             input.part_half_h[i],
@@ -726,10 +729,7 @@ pub fn run_flow_batch_cpu(input: &FlowBatchInput) -> Result<FlowBatchOutput, Str
                         let vx = 0.5 * (v1[0] + v2[0]);
                         let vy = 0.5 * (v1[1] + v2[1]);
                         next[idx] = clamp_board_cpu(
-                            [
-                                curr[idx][0] + vx * input.dt,
-                                curr[idx][1] + vy * input.dt,
-                            ],
+                            [curr[idx][0] + vx * input.dt, curr[idx][1] + vy * input.dt],
                             input.board_bounds_mm,
                             input.part_half_w[i],
                             input.part_half_h[i],
@@ -957,40 +957,41 @@ impl WgpuFlowEngine {
             wgpu::BufferUsages::UNIFORM,
         )?;
 
-        let make_bg = |label, eval_buf: &wgpu::Buffer, base_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
-            self.ctx
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &self.bind_group_layout,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &uniform_buf,
-                                offset: 0,
-                                size: std::num::NonZeroU64::new(112),
-                            }),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: scene_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: eval_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: base_buf.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 4,
-                            resource: out_buf.as_entire_binding(),
-                        },
-                    ],
-                })
-        };
+        let make_bg =
+            |label, eval_buf: &wgpu::Buffer, base_buf: &wgpu::Buffer, out_buf: &wgpu::Buffer| {
+                self.ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some(label),
+                        layout: &self.bind_group_layout,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &uniform_buf,
+                                    offset: 0,
+                                    size: std::num::NonZeroU64::new(112),
+                                }),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: scene_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: eval_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: base_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: out_buf.as_entire_binding(),
+                            },
+                        ],
+                    })
+            };
 
         let bg_euler_ab = make_bg("flow_bg_a_to_b", &buf_a, &buf_a, &buf_b);
         let bg_euler_ba = make_bg("flow_bg_b_to_a", &buf_b, &buf_b, &buf_a);
@@ -1019,7 +1020,11 @@ impl WgpuFlowEngine {
                     pass.set_pipeline(&self.pipeline);
                     pass.set_bind_group(
                         0,
-                        if curr_is_a { &bg_euler_ab } else { &bg_euler_ba },
+                        if curr_is_a {
+                            &bg_euler_ab
+                        } else {
+                            &bg_euler_ba
+                        },
                         &[dyn_off],
                     );
                     pass.dispatch_workgroups(wg_x, 1, 1);
@@ -1099,7 +1104,11 @@ pub fn run_flow_batch_with_fallback(
 mod tests {
     use super::*;
 
-    fn sample_input(batch_count: u32, integrator: FlowIntegrator, with_mlp: bool) -> FlowBatchInput {
+    fn sample_input(
+        batch_count: u32,
+        integrator: FlowIntegrator,
+        with_mlp: bool,
+    ) -> FlowBatchInput {
         let num_parts = 12u32;
         let mut initial_positions = Vec::with_capacity((batch_count * num_parts) as usize);
         for b in 0..batch_count {
@@ -1201,10 +1210,8 @@ mod tests {
             return Ok(());
         };
         let engine = WgpuFlowEngine::new(ctx.clone());
-        for (integrator, with_mlp) in [
-            (FlowIntegrator::Euler, false),
-            (FlowIntegrator::Heun, true),
-        ] {
+        for (integrator, with_mlp) in [(FlowIntegrator::Euler, false), (FlowIntegrator::Heun, true)]
+        {
             let input = sample_input(48, integrator, with_mlp);
             let cpu = run_flow_batch_cpu(&input)?;
             let gpu = engine.run(&input)?;

@@ -1719,11 +1719,10 @@ fn pdn_heatmap_overlay_renders_cleanly_and_zero_opacity_preserves_parity()
         v.pcb_key, pcb_key_before,
         "heatmap must not rebuild PCB material stream"
     );
-    let zero_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no zero-opacity picture")?;
-    assert_eq!(
-        baseline, zero_rgba,
-        "opacity == 0.0 must be an exact no-op"
-    );
+    let zero_rgba = gpu
+        .draw(&mut v, w, h, 1.0)
+        .ok_or("no zero-opacity picture")?;
+    assert_eq!(baseline, zero_rgba, "opacity == 0.0 must be an exact no-op");
 
     // Active VoltageDrop overlay visibly tints board surfaces without rebuilding geometry.
     let voltage_ov = PdnHeatmapOverlay::from_scalar_field(
@@ -1742,7 +1741,9 @@ fn pdn_heatmap_overlay_renders_cleanly_and_zero_opacity_preserves_parity()
     v.set_pdn_heatmap(Some(voltage_ov));
     assert_eq!(v.key, key_before);
     assert_eq!(v.pcb_key, pcb_key_before);
-    let voltage_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no voltage heatmap picture")?;
+    let voltage_rgba = gpu
+        .draw(&mut v, w, h, 1.0)
+        .ok_or("no voltage heatmap picture")?;
     let changed_v = baseline
         .chunks_exact(4)
         .zip(voltage_rgba.chunks_exact(4))
@@ -1770,7 +1771,9 @@ fn pdn_heatmap_overlay_renders_cleanly_and_zero_opacity_preserves_parity()
     v.set_pdn_heatmap(Some(current_ov));
     assert_eq!(v.key, key_before);
     assert_eq!(v.pcb_key, pcb_key_before);
-    let current_rgba = gpu.draw(&mut v, w, h, 1.0).ok_or("no current heatmap picture")?;
+    let current_rgba = gpu
+        .draw(&mut v, w, h, 1.0)
+        .ok_or("no current heatmap picture")?;
     assert_ne!(
         voltage_rgba, current_rgba,
         "VoltageDrop (Magma) and CurrentDensity (Inferno) should produce distinct frames"

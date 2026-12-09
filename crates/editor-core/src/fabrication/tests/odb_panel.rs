@@ -6,11 +6,11 @@ use crate::fabrication::panel_suggest::{DepanelPreference, PanelSuggestRequest};
 use crate::fabrication::{
     self, FabricationCommand, FabricationOptions, FileGroup, Outputs, ProductionSnapshot, readback,
 };
+use crate::model::Layer;
 use crate::model::panel::{
     DepanelMethod, MouseBiteSpec, PanelEdge, PanelFiducial, PanelLayout, PanelSpec,
     PanelToolingHole, PerimeterRails,
 };
-use crate::model::Layer;
 use crate::rules::PanelProfileLimits;
 use crate::units::{Nm, PointNm};
 use crate::{Engine, Operation, Query, QueryResult};
@@ -226,14 +226,13 @@ fn panel_suggest_and_panel_profile_limits() -> Fallible<()> {
     }
     let engine = Engine::from_file(file)?;
 
-    let QueryResult::PanelSuggestion(suggestion) = engine.query(Query::PanelSuggest(
-        PanelSuggestRequest {
+    let QueryResult::PanelSuggestion(suggestion) =
+        engine.query(Query::PanelSuggest(PanelSuggestRequest {
             cols: Some(2),
             rows: Some(2),
             prefer_method: DepanelPreference::Auto,
             ..PanelSuggestRequest::default()
-        },
-    ))?
+        }))?
     else {
         return Err("expected PanelSuggestion".into());
     };

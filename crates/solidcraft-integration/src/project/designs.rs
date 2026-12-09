@@ -134,7 +134,10 @@ pub(super) fn prepare(
         .iter()
         .map(|part| {
             *cached_keys
-                .entry((part.stem.as_str(), std::ptr::from_ref(part.package) as usize))
+                .entry((
+                    part.stem.as_str(),
+                    std::ptr::from_ref(part.package) as usize,
+                ))
                 .or_insert_with(|| key(part))
         })
         .collect();

@@ -126,7 +126,11 @@ fn esp32_panel_suggest_forbids_vscore_on_overhanging_usbc_edge_and_2x3_step_repe
     let has_usbc_overhang = existing.iter().any(|ov| ov.designator == "J1");
     if !has_usbc_overhang
         && let Some(j1) = file.project.instance_by_designator("J1").map(|i| i.id)
-        && let Some(place) = file.project.placements.iter_mut().find(|p| p.instance == j1)
+        && let Some(place) = file
+            .project
+            .placements
+            .iter_mut()
+            .find(|p| p.instance == j1)
     {
         // Place J1 so its connector body extends past the south (-Y) board edge.
         place.position[1] = unit_bounds.min[1];
@@ -144,14 +148,13 @@ fn esp32_panel_suggest_forbids_vscore_on_overhanging_usbc_edge_and_2x3_step_repe
     );
 
     let mut engine = Engine::from_file(file)?;
-    let QueryResult::PanelSuggestion(suggestion) = engine.query(Query::PanelSuggest(
-        PanelSuggestRequest {
+    let QueryResult::PanelSuggestion(suggestion) =
+        engine.query(Query::PanelSuggest(PanelSuggestRequest {
             cols: Some(2),
             rows: Some(3),
             prefer_method: DepanelPreference::Auto,
             ..PanelSuggestRequest::default()
-        },
-    ))?
+        }))?
     else {
         return Err("expected PanelSuggestion".into());
     };

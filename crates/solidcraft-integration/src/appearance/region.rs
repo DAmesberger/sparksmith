@@ -5,8 +5,8 @@
 //! horizontal slabs: each tile clips the loops to its square, splits at
 //! every vertex and crossing height and pairs the edges in each slab into
 //! trapezoids. Walls stand wherever the region's inside meets its outside.
-use crate::geom::{Mesh, Vec3};
 use crate::geom::prelude::*;
+use crate::geom::{Mesh, Vec3};
 use sparksmith_core::Point;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -507,7 +507,8 @@ pub fn tiled_slab_parts(
         }
     }
 
-    let mut jobs: Vec<(TileKey, u64, Vec<usize>, Vec<usize>)> = Vec::with_capacity(tile_fills.len());
+    let mut jobs: Vec<(TileKey, u64, Vec<usize>, Vec<usize>)> =
+        Vec::with_capacity(tile_fills.len());
     let mut missing: Vec<usize> = Vec::new();
     let mut stats = TileStats {
         total: tile_fills.len(),
@@ -772,9 +773,12 @@ pub fn tiled_slab_merged(
         let base = u32::try_from(merged.positions.len()).unwrap_or(u32::MAX);
         merged.positions.extend_from_slice(&piece.positions);
         merged.normals.extend_from_slice(&piece.normals);
-        merged
-            .triangles
-            .extend(piece.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        merged.triangles.extend(
+            piece
+                .triangles
+                .iter()
+                .map(|t| [t[0] + base, t[1] + base, t[2] + base]),
+        );
         merged.tri_face.extend_from_slice(&piece.tri_face);
     }
     (merged, stats)
@@ -891,10 +895,7 @@ fn mesh_open_tile(
                 let m = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
                 // Quantize midpoint before assigning to a 12 mm tile so
                 // coincident edges always land in the exact same tile.
-                let qm = [
-                    (m[0] * 1e7).round() / 1e7,
-                    (m[1] * 1e7).round() / 1e7,
-                ];
+                let qm = [(m[0] * 1e7).round() / 1e7, (m[1] * 1e7).round() / 1e7];
                 if TileKey::of(qm, tile_mm) != tile_key {
                     continue;
                 }
@@ -930,7 +931,12 @@ fn mesh_open_tile(
                 continue;
             }
             let m = WALL_MARGIN_MM;
-            let grown = [sub_win[0] - m, sub_win[1] - m, sub_win[2] + m, sub_win[3] + m];
+            let grown = [
+                sub_win[0] - m,
+                sub_win[1] - m,
+                sub_win[2] + m,
+                sub_win[3] + m,
+            ];
             let around: Vec<(Vec<Point>, bool)> = sub_buckets[sub_i]
                 .iter()
                 .filter_map(|&idx| {

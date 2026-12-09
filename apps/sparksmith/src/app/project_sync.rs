@@ -25,10 +25,10 @@ use sparksmith_assist::hub_review::{
 use sparksmith_assist::project_sync::{
     DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
     SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
-    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf,
-    SyncVisibility, UploadInput, build_contract_bom, build_upload_with_remix,
-    default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
-    fetch_share_top_preview, format_bytes, suggest_project_slug,
+    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf, SyncVisibility,
+    UploadInput, build_contract_bom, build_upload_with_remix, default_hub_downloads_dir,
+    default_remix_dir, download_public_project, fetch_public_projects, fetch_share_top_preview,
+    format_bytes, suggest_project_slug,
 };
 use sparksmith_core::format::EditorFile;
 use sparksmith_ui::theme::Tokens;
@@ -311,7 +311,9 @@ pub(crate) mod deep_link {
 
     fn parse_coord_nm(raw: &str, label: &str) -> Result<i64, String> {
         if raw.is_empty() {
-            return Err(format!("{label} parameter must be an integer in nanometres"));
+            return Err(format!(
+                "{label} parameter must be an integer in nanometres"
+            ));
         }
         raw.parse::<i64>()
             .map_err(|_| format!("{label} parameter must be an integer in nanometres"))
@@ -671,8 +673,7 @@ impl App {
         let current_path = self.files.path().map(PathBuf::from);
         let (label, hover_text) = match signed_in {
             Some(handle) => {
-                let text = if self.project_sync.job.is_some()
-                    || self.project_sync.hub_job.is_some()
+                let text = if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some()
                 {
                     format!("{handle} · Syncing…")
                 } else if self.project_sync.record.is_some()
@@ -902,11 +903,14 @@ impl App {
         self.project_sync.review_state.busy = self.project_sync.review_job.is_some();
         self.project_sync.program_state.signed_in = signed_in;
         self.project_sync.program_state.busy = self.project_sync.program_job.is_some();
-        self.project_sync.program_state.active_project_label = self
-            .project_sync
-            .record
-            .as_ref()
-            .map(|r| format!("{}/{}", r.project.publisher.as_str(), r.project.project.as_str()));
+        self.project_sync.program_state.active_project_label =
+            self.project_sync.record.as_ref().map(|r| {
+                format!(
+                    "{}/{}",
+                    r.project.publisher.as_str(),
+                    r.project.project.as_str()
+                )
+            });
         if !signed_in {
             review_pins_ui::clear_canvas_pins();
             if matches!(self.project_sync.tab, SyncTab::Review | SyncTab::Programs) {
@@ -2230,10 +2234,8 @@ impl App {
                 }
                 ProgramJobDone::UpdatedAccountAiMode(mode) => {
                     self.project_sync.program_state.account_ai_mode = mode;
-                    self.project_sync.program_state.status_message = Some(format!(
-                        "AI privacy mode set to {}.",
-                        mode.display_label()
-                    ));
+                    self.project_sync.program_state.status_message =
+                        Some(format!("AI privacy mode set to {}.", mode.display_label()));
                 }
                 ProgramJobDone::UpdatedProjectAiPrefs(prefs) => {
                     self.project_sync.program_state.project_ai_prefs = Some(prefs);
@@ -2301,17 +2303,17 @@ fn run_review_action_job(
                 Err(e) => ReviewJobDone::Failed(e.to_string()),
             }
         }
-        ReviewAction::ReplyNote { note_id, body } => match client.create_reply(project, note_id, &body) {
-            Ok(_) => ReviewJobDone::Mutated(format!("Posted reply to note #{note_id}.")),
-            Err(e) => ReviewJobDone::Failed(e.to_string()),
-        },
+        ReviewAction::ReplyNote { note_id, body } => {
+            match client.create_reply(project, note_id, &body) {
+                Ok(_) => ReviewJobDone::Mutated(format!("Posted reply to note #{note_id}.")),
+                Err(e) => ReviewJobDone::Failed(e.to_string()),
+            }
+        }
         ReviewAction::SetNoteStatus { note_id, status } => {
             match client.set_note_status(project, note_id, status) {
-                Ok(r) => ReviewJobDone::Mutated(format!(
-                    "Marked note #{} {}.",
-                    r.id,
-                    r.status.as_str()
-                )),
+                Ok(r) => {
+                    ReviewJobDone::Mutated(format!("Marked note #{} {}.", r.id, r.status.as_str()))
+                }
                 Err(e) => ReviewJobDone::Failed(e.to_string()),
             }
         }
@@ -2413,15 +2415,21 @@ fn run_review_action_job(
             };
             let safe_name: String = filename
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
                 .collect();
             let out_path = dir.join(if safe_name.is_empty() {
                 format!("asset-{asset_id}.bin")
             } else {
                 safe_name
             });
-            if let Err(e) = std::fs::create_dir_all(&dir)
-                .and_then(|()| std::fs::write(&out_path, &bytes))
+            if let Err(e) =
+                std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&out_path, &bytes))
             {
                 return ReviewJobDone::Failed(format!("Could not save attachment: {e}"));
             }
@@ -2471,7 +2479,8 @@ fn run_program_action_job(
             org_slug,
             program_slug,
         } => {
-            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            let (Some(org), Some(prog)) =
+                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
             else {
                 return ProgramJobDone::Failed("Invalid organization or program slug.".into());
             };
@@ -2487,7 +2496,8 @@ fn run_program_action_job(
             org_slug,
             program_slug,
         } => {
-            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            let (Some(org), Some(prog)) =
+                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
             else {
                 return ProgramJobDone::Failed("Invalid organization or program slug.".into());
             };
@@ -2500,7 +2510,8 @@ fn run_program_action_job(
             org_slug,
             program_slug,
         } => {
-            let (Some(org), Some(prog)) = (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
+            let (Some(org), Some(prog)) =
+                (OrgSlug::parse(&org_slug), ProgramSlug::parse(&program_slug))
             else {
                 return ProgramJobDone::Failed("Invalid organization or program slug.".into());
             };
@@ -2513,7 +2524,8 @@ fn run_program_action_job(
                 Err(e) => return ProgramJobDone::Failed(e.to_string()),
             };
             let path = dir.join(format!("{program_slug}-bom.csv"));
-            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, csv)) {
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, csv))
+            {
                 return ProgramJobDone::Failed(format!("Could not write CSV: {e}"));
             }
             ProgramJobDone::ExportedBomCsv(path)
@@ -2686,7 +2698,7 @@ mod tests {
     use crate::app::ax_harness::{Ax, Fallible};
     use egui::{Key, Role};
     #[cfg(test)]
-use sparksmith_assist::project_sync::SyncPublisherSlug;
+    use sparksmith_assist::project_sync::SyncPublisherSlug;
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

@@ -1389,15 +1389,51 @@ mod build_board_tests {
             "build-board method.md check failed"
         );
         for expected_need in [
-            Need { module: "project".into(), major: 13, minor: 0 },
-            Need { module: "schematic".into(), major: 3, minor: 5 },
-            Need { module: "rules".into(), major: 4, minor: 4 },
-            Need { module: "plan".into(), major: 1, minor: 2 },
-            Need { module: "layout".into(), major: 5, minor: 7 },
-            Need { module: "checks".into(), major: 3, minor: 4 },
-            Need { module: "fab".into(), major: 4, minor: 0 },
-            Need { module: "assist".into(), major: 2, minor: 6 },
-            Need { module: "view".into(), major: 3, minor: 0 },
+            Need {
+                module: "project".into(),
+                major: 13,
+                minor: 0,
+            },
+            Need {
+                module: "schematic".into(),
+                major: 3,
+                minor: 5,
+            },
+            Need {
+                module: "rules".into(),
+                major: 4,
+                minor: 4,
+            },
+            Need {
+                module: "plan".into(),
+                major: 1,
+                minor: 2,
+            },
+            Need {
+                module: "layout".into(),
+                major: 5,
+                minor: 7,
+            },
+            Need {
+                module: "checks".into(),
+                major: 3,
+                minor: 4,
+            },
+            Need {
+                module: "fab".into(),
+                major: 4,
+                minor: 0,
+            },
+            Need {
+                module: "assist".into(),
+                major: 2,
+                minor: 6,
+            },
+            Need {
+                module: "view".into(),
+                major: 3,
+                minor: 0,
+            },
         ] {
             assert!(
                 workflow.needs.contains(&expected_need),

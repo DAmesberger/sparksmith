@@ -607,18 +607,12 @@ fn lines(r: &mut Reading<'_, '_>, parts: &BTreeMap<String, Bought>) -> Fallible<
 }
 
 /// Read back panelized pick-and-place and quantity-scaled BOM CSVs.
-fn panel_assembly(
-    r: &mut Reading<'_, '_>,
-    spec: &crate::model::panel::PanelSpec,
-) -> Fallible<()> {
+fn panel_assembly(r: &mut Reading<'_, '_>, spec: &crate::model::panel::PanelSpec) -> Fallible<()> {
     let resolved = crate::fabrication::panel::ResolvedPanel::resolve(r.project, spec)
         .map_err(|e| format!("panel resolve: {e}"))?;
-    let expected_rows = crate::fabrication::panel::panel_placement_rows(
-        r.project,
-        &resolved,
-        &r.options.placement,
-    )
-    .map_err(|e| format!("panel placement: {e}"))?;
+    let expected_rows =
+        crate::fabrication::panel::panel_placement_rows(r.project, &resolved, &r.options.placement)
+            .map_err(|e| format!("panel placement: {e}"))?;
     let pos_header = [
         "Designator",
         "Value",
@@ -628,7 +622,10 @@ fn panel_assembly(
         "Rotation (deg)",
         "Side",
     ];
-    for (side, suffix) in [(Layer::Top, "pos-top.csv"), (Layer::Bottom, "pos-bottom.csv")] {
+    for (side, suffix) in [
+        (Layer::Top, "pos-top.csv"),
+        (Layer::Bottom, "pos-bottom.csv"),
+    ] {
         let name = r.name(suffix);
         let side_expected: Vec<_> = expected_rows
             .iter()
@@ -654,7 +651,12 @@ fn panel_assembly(
     if let Some(written) = r.text(&bom_name, true)
         && written != bom_expected
     {
-        r.say(&bom_name, None, "mismatched panel BOM", "quantity-scaled panel BOM");
+        r.say(
+            &bom_name,
+            None,
+            "mismatched panel BOM",
+            "quantity-scaled panel BOM",
+        );
     }
     let parts_expected = crate::fabrication::panel::panel_bom_parts_csv(r.project, &resolved)
         .map_err(|e| format!("panel bom parts: {e}"))?;

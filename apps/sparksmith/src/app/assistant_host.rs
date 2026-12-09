@@ -845,9 +845,9 @@ impl App {
                         card.snapshot_caption = "Snapshot refreshed (3D PCB view).".into();
                     }
                     self.assistant.conversation.active_phase = Some(DesignPhase::VisualCritique);
-                    self.assistant
-                        .notes
-                        .push("Visual critique snapshot refreshed via view.render_snapshot.".into());
+                    self.assistant.notes.push(
+                        "Visual critique snapshot refreshed via view.render_snapshot.".into(),
+                    );
                     return;
                 }
                 Err(why) => {
@@ -862,13 +862,12 @@ impl App {
     }
 
     fn mission_generate_fab(&mut self, card_id: u64) {
-        let entry = if sparksmith_automation::session::metadata::find("fabrication.generate")
-            .is_some()
-        {
-            "fabrication.generate"
-        } else {
-            "fabrication.preflight"
-        };
+        let entry =
+            if sparksmith_automation::session::metadata::find("fabrication.generate").is_some() {
+                "fabrication.generate"
+            } else {
+                "fabrication.preflight"
+            };
         match self.run_mission_front_door(
             "Generate fabrication package",
             vec![(entry.to_owned(), json!({}))],
@@ -974,12 +973,8 @@ impl App {
                     .contains(&sparksmith_core::model::floorplan::AreaUse::KeepClear)
             }) {
                 let first_edge = area.boundary.first().map(|oe| oe.edge);
-                let already_locked = first_edge.is_some_and(|eid| {
-                    top_map
-                        .edges
-                        .iter()
-                        .any(|e| e.id == eid && e.locked)
-                });
+                let already_locked = first_edge
+                    .is_some_and(|eid| top_map.edges.iter().any(|e| e.id == eid && e.locked));
                 let id = format!("keepout:{}", area.id);
                 if !already_locked {
                     selected.push(id.clone());
@@ -1015,9 +1010,7 @@ impl App {
             status_note: None,
         };
         self.assistant.conversation.active_phase = Some(DesignPhase::Floorplan);
-        self.assistant
-            .conversation
-            .push(Item::AnchorLock(card));
+        self.assistant.conversation.push(Item::AnchorLock(card));
         self.assistant.follow = true;
     }
 
@@ -1053,18 +1046,14 @@ impl App {
                             .as_f64()
                             .map(|p| (p.clamp(0.0, 1.0) * 100.0).round() as u8)
                             .unwrap_or_else(|| {
-                                metrics["score"].as_f64().unwrap_or(75.0).clamp(0.0, 100.0).round()
-                                    as u8
+                                metrics["score"]
+                                    .as_f64()
+                                    .unwrap_or(75.0)
+                                    .clamp(0.0, 100.0)
+                                    .round() as u8
                             });
-                        let label = letters
-                            .get(idx)
-                            .copied()
-                            .unwrap_or("Option")
-                            .to_owned();
-                        let title = opt["label"]
-                            .as_str()
-                            .unwrap_or("Balanced")
-                            .to_owned();
+                        let label = letters.get(idx).copied().unwrap_or("Option").to_owned();
+                        let title = opt["label"].as_str().unwrap_or("Balanced").to_owned();
                         let rationale = opt["rationale"]
                             .as_str()
                             .unwrap_or("Legalized floorplan-aware candidate")
@@ -1123,15 +1112,11 @@ impl App {
                     .or_else(|| report["open_nets"].as_u64())
                     .unwrap_or(0) as u32;
                 let diag = &report["diagnostics"];
-                let portal_overflows = diag["portal_overflows"]
-                    .as_array()
-                    .map_or(0, Vec::len) as u32;
-                let return_path_breaks = diag["return_path_breaks"]
-                    .as_array()
-                    .map_or(0, Vec::len) as u32;
-                let drc_errors = report["findings_new"]
-                    .as_array()
-                    .map_or(0, Vec::len) as u32;
+                let portal_overflows =
+                    diag["portal_overflows"].as_array().map_or(0, Vec::len) as u32;
+                let return_path_breaks =
+                    diag["return_path_breaks"].as_array().map_or(0, Vec::len) as u32;
+                let drc_errors = report["findings_new"].as_array().map_or(0, Vec::len) as u32;
                 let conflict_cores: Vec<crate::assistant::ConflictCoreItem> = diag["unsat_cores"]
                     .as_array()
                     .map(|arr| {
@@ -1197,12 +1182,12 @@ impl App {
                     proposal_id: open_proposal.map(|(id, _)| id),
                     status_note: None,
                 };
-                self.assistant.conversation.active_phase = Some(if open_nets == 0 && drc_errors == 0
-                {
-                    DesignPhase::Routing
-                } else {
-                    DesignPhase::Repair
-                });
+                self.assistant.conversation.active_phase =
+                    Some(if open_nets == 0 && drc_errors == 0 {
+                        DesignPhase::Routing
+                    } else {
+                        DesignPhase::Repair
+                    });
                 self.assistant.conversation.upsert_autoroute_repair(card);
                 self.assistant.follow = true;
             }
@@ -1250,7 +1235,9 @@ impl App {
                 let fab_summary = if blocking_count == 0 {
                     "Ready for ODB++ v8.1 & Gerber X2 fabrication export.".to_owned()
                 } else {
-                    format!("Resolve {blocking_count} blocking error(s) before exporting fab files.")
+                    format!(
+                        "Resolve {blocking_count} blocking error(s) before exporting fab files."
+                    )
                 };
                 let card = crate::assistant::VisualCritiqueFabCard {
                     id: card_id,
@@ -1428,11 +1415,9 @@ impl App {
             .iter()
             .map(|p| assistant::mentions::file_name(p))
             .collect();
-        self.assistant.conversation.sent(
-            text.clone(),
-            context_summary,
-            names.clone(),
-        );
+        self.assistant
+            .conversation
+            .sent(text.clone(), context_summary, names.clone());
         self.assistant.composer.clear();
         let attached: String = files
             .iter()
@@ -2391,10 +2376,8 @@ fn decode_snapshot_texture(
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let (width, height) = rgba.dimensions();
-    let color = egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        rgba.as_raw(),
-    );
+    let color =
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba.as_raw());
     let name = format!("mission-snapshot-{card_id}");
     let handle = ctx.load_texture(name, color, egui::TextureOptions::LINEAR);
     let managed_id = match handle.id() {
@@ -2689,13 +2672,14 @@ mod tests {
                 "png_base64": ""
             }),
         );
-        assert!(ax
-            .app
-            .assistant
-            .conversation
-            .items
-            .iter()
-            .any(|it| matches!(it, Item::VisualCritiqueFab(c) if c.blocking_count == 0)));
+        assert!(
+            ax.app
+                .assistant
+                .conversation
+                .items
+                .iter()
+                .any(|it| matches!(it, Item::VisualCritiqueFab(c) if c.blocking_count == 0))
+        );
 
         Ok(())
     }

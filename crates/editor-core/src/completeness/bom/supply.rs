@@ -28,7 +28,17 @@ const LOW_STOCK_MULTIPLIER: u64 = 10;
 
 /// Supported ISO-4217 currencies for integer-micro pricing.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
     JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
@@ -121,7 +131,17 @@ pub struct PriceBreak {
 
 /// Manufacturing lifecycle status of a part.
 #[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
     JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
@@ -214,11 +234,7 @@ impl OfferQuote {
     /// honouring this offer's MOQ.
     ///
     /// Returns `(order_qty, unit_price_micros, extended_price_micros)`.
-    pub fn quote_for(
-        &self,
-        required_qty: u32,
-        currency: Currency,
-    ) -> Option<(u32, u64, u64)> {
+    pub fn quote_for(&self, required_qty: u32, currency: Currency) -> Option<(u32, u64, u64)> {
         if required_qty == 0 {
             return None;
         }
@@ -443,11 +459,8 @@ pub fn bom_supply_queries(bom: &BomReport) -> Vec<SupplyQuery> {
         );
         seen.entry(key)
             .and_modify(|q| {
-                q.quantity_needed = Some(
-                    q.quantity_needed
-                        .unwrap_or(0)
-                        .saturating_add(line.quantity),
-                );
+                q.quantity_needed =
+                    Some(q.quantity_needed.unwrap_or(0).saturating_add(line.quantity));
             })
             .or_insert_with(|| SupplyQuery {
                 mpn: mpn.to_owned(),
@@ -471,7 +484,11 @@ pub fn compute_bom_supply(
     let quantities: Vec<u32> = if build_quantities.is_empty() {
         DEFAULT_BUILD_QUANTITIES.to_vec()
     } else {
-        let mut qs: Vec<u32> = build_quantities.iter().copied().filter(|&q| q > 0).collect();
+        let mut qs: Vec<u32> = build_quantities
+            .iter()
+            .copied()
+            .filter(|&q| q > 0)
+            .collect();
         qs.sort_unstable();
         qs.dedup();
         if qs.is_empty() {
@@ -549,16 +566,15 @@ pub fn compute_bom_supply(
             .fold(0u64, |acc, o| acc.saturating_add(o.stock));
         let lifecycle = aggregate_lifecycle(&offers);
         let stale = matched.is_some_and(|r| r.stale || r.offers.iter().any(|o| o.stale));
-        let fetched_at_unix = matched
-            .and_then(|r| {
-                r.fetched_at_unix.or_else(|| {
-                    r.offers
-                        .iter()
-                        .map(|o| o.fetched_at_unix)
-                        .filter(|&t| t > 0)
-                        .min()
-                })
-            });
+        let fetched_at_unix = matched.and_then(|r| {
+            r.fetched_at_unix.or_else(|| {
+                r.offers
+                    .iter()
+                    .map(|o| o.fetched_at_unix)
+                    .filter(|&t| t > 0)
+                    .min()
+            })
+        });
 
         let mut pricing = Vec::new();
         if line.fitted {
@@ -602,9 +618,8 @@ pub fn compute_bom_supply(
                 let required_qty = line.quantity.saturating_mul(build_qty);
                 if let Some(best) = best_offer_for_qty(&offers, required_qty, currency) {
                     any_priced = true;
-                    slot.total_micros = slot
-                        .total_micros
-                        .saturating_add(best.extended_price_micros);
+                    slot.total_micros =
+                        slot.total_micros.saturating_add(best.extended_price_micros);
                     slot.priced_lines += 1;
                     if best.stock_shortfall {
                         slot.stock_shortfall_lines += 1;
@@ -855,14 +870,20 @@ pub fn verify_candidate_fit(
     // Check every requirement through both `instances::rating_findings` (which handles
     // multi-basis tolerances and unrated specs) and `fields::satisfies` directly.
     let requirements = instances::requirements(library, instance).map_err(|e| e.to_string())?;
-    let mut unmet: Vec<String> = instances::rating_findings(library, instance, candidate, &part.definition)
-        .into_iter()
-        .map(|f| f.message)
-        .collect();
+    let mut unmet: Vec<String> =
+        instances::rating_findings(library, instance, candidate, &part.definition)
+            .into_iter()
+            .map(|f| f.message)
+            .collect();
 
     if unmet.is_empty() {
         for req in &requirements {
-            if let Some(spec) = part.definition.specs.iter().find(|s| s.field.id == req.field.id) {
+            if let Some(spec) = part
+                .definition
+                .specs
+                .iter()
+                .find(|s| s.field.id == req.field.id)
+            {
                 for finding in fields::satisfies(req, spec) {
                     if !unmet.contains(&finding.message) {
                         unmet.push(finding.message);
@@ -976,8 +997,14 @@ pub fn sort_alternate_candidates(candidates: &mut [AlternateCandidate]) {
             })
             .then_with(|| (b.total_stock > 0).cmp(&(a.total_stock > 0)))
             .then_with(|| {
-                let price_a = a.unit_price_micros_100.or(a.unit_price_micros_1).unwrap_or(u64::MAX);
-                let price_b = b.unit_price_micros_100.or(b.unit_price_micros_1).unwrap_or(u64::MAX);
+                let price_a = a
+                    .unit_price_micros_100
+                    .or(a.unit_price_micros_1)
+                    .unwrap_or(u64::MAX);
+                let price_b = b
+                    .unit_price_micros_100
+                    .or(b.unit_price_micros_1)
+                    .unwrap_or(u64::MAX);
                 price_a.cmp(&price_b)
             })
             .then_with(|| b.total_stock.cmp(&a.total_stock))
@@ -1018,17 +1045,19 @@ fn best_offer_for_qty(
         };
         let replace = match &best {
             None => true,
-            Some(current) => (
-                candidate.stock_shortfall,
-                candidate.extended_price_micros,
-                &candidate.distributor,
-                &candidate.sku,
-            ) < (
-                current.stock_shortfall,
-                current.extended_price_micros,
-                &current.distributor,
-                &current.sku,
-            ),
+            Some(current) => {
+                (
+                    candidate.stock_shortfall,
+                    candidate.extended_price_micros,
+                    &candidate.distributor,
+                    &candidate.sku,
+                ) < (
+                    current.stock_shortfall,
+                    current.extended_price_micros,
+                    &current.distributor,
+                    &current.sku,
+                )
+            }
         };
         if replace {
             best = Some(candidate);
@@ -1039,11 +1068,17 @@ fn best_offer_for_qty(
 
 fn aggregate_lifecycle(offers: &[OfferQuote]) -> LifecycleStatus {
     // Most severe known lifecycle wins: Obsolete > Nrnd > Active > Unknown.
-    if offers.iter().any(|o| o.lifecycle == LifecycleStatus::Obsolete) {
+    if offers
+        .iter()
+        .any(|o| o.lifecycle == LifecycleStatus::Obsolete)
+    {
         LifecycleStatus::Obsolete
     } else if offers.iter().any(|o| o.lifecycle == LifecycleStatus::Nrnd) {
         LifecycleStatus::Nrnd
-    } else if offers.iter().any(|o| o.lifecycle == LifecycleStatus::Active) {
+    } else if offers
+        .iter()
+        .any(|o| o.lifecycle == LifecycleStatus::Active)
+    {
         LifecycleStatus::Active
     } else {
         LifecycleStatus::Unknown
@@ -1124,10 +1159,26 @@ mod tests {
                     moq: 1,
                     lifecycle: LifecycleStatus::Active,
                     breaks: vec![
-                        PriceBreak { min_qty: 1, unit_price_micros: 100_000, currency: Currency::Usd },     // $0.10
-                        PriceBreak { min_qty: 10, unit_price_micros: 40_000, currency: Currency::Usd },     // $0.04
-                        PriceBreak { min_qty: 100, unit_price_micros: 12_000, currency: Currency::Usd },    // $0.012
-                        PriceBreak { min_qty: 1000, unit_price_micros: 4_500, currency: Currency::Usd },    // $0.0045
+                        PriceBreak {
+                            min_qty: 1,
+                            unit_price_micros: 100_000,
+                            currency: Currency::Usd,
+                        }, // $0.10
+                        PriceBreak {
+                            min_qty: 10,
+                            unit_price_micros: 40_000,
+                            currency: Currency::Usd,
+                        }, // $0.04
+                        PriceBreak {
+                            min_qty: 100,
+                            unit_price_micros: 12_000,
+                            currency: Currency::Usd,
+                        }, // $0.012
+                        PriceBreak {
+                            min_qty: 1000,
+                            unit_price_micros: 4_500,
+                            currency: Currency::Usd,
+                        }, // $0.0045
                     ],
                     fetched_at_unix: 1_700_000_000,
                     stale: false,
@@ -1152,10 +1203,26 @@ mod tests {
                     moq: 1,
                     lifecycle: LifecycleStatus::Active,
                     breaks: vec![
-                        PriceBreak { min_qty: 1, unit_price_micros: 1_500_000, currency: Currency::Usd },   // $1.50
-                        PriceBreak { min_qty: 10, unit_price_micros: 1_250_000, currency: Currency::Usd },  // $1.25
-                        PriceBreak { min_qty: 100, unit_price_micros: 950_000, currency: Currency::Usd },   // $0.95
-                        PriceBreak { min_qty: 1000, unit_price_micros: 720_000, currency: Currency::Usd },  // $0.72
+                        PriceBreak {
+                            min_qty: 1,
+                            unit_price_micros: 1_500_000,
+                            currency: Currency::Usd,
+                        }, // $1.50
+                        PriceBreak {
+                            min_qty: 10,
+                            unit_price_micros: 1_250_000,
+                            currency: Currency::Usd,
+                        }, // $1.25
+                        PriceBreak {
+                            min_qty: 100,
+                            unit_price_micros: 950_000,
+                            currency: Currency::Usd,
+                        }, // $0.95
+                        PriceBreak {
+                            min_qty: 1000,
+                            unit_price_micros: 720_000,
+                            currency: Currency::Usd,
+                        }, // $0.72
                     ],
                     fetched_at_unix: 1_700_000_050,
                     stale: false,
@@ -1275,7 +1342,10 @@ mod tests {
         assert_eq!(report.rollup.low_stock_lines, 1);
         // EUR-ONLY and unresolved R2 must NOT be added to USD totals
         assert_eq!(report.rollup.unpriced_lines, 2);
-        assert_eq!(report.rollup.for_quantity(1).map(|q| q.total_micros), Some(50_000));
+        assert_eq!(
+            report.rollup.for_quantity(1).map(|q| q.total_micros),
+            Some(50_000)
+        );
         assert!(
             report
                 .rollup

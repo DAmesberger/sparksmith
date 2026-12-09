@@ -301,7 +301,8 @@ pub fn load_routing_strategy_from(
 
 /// Locate the shipped library and load its optional verified
 /// [`RoutingStrategy`] (`library/models/manifest.json`), cached per library path.
-pub fn load_routing_strategy() -> Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy> {
+pub fn load_routing_strategy()
+-> Option<sparksmith_core::layout::autoroute::strategy::RoutingStrategy> {
     let shipped = ShippedLibrary::locate().ok()?;
     load_routing_strategy_from(&shipped)
 }

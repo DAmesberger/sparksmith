@@ -1047,7 +1047,8 @@ impl Folded {
     }
 
     fn text_tier(&self, text: &str) -> Option<MatchTier> {
-        let is_plain_chip = (4..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        let is_plain_chip =
+            (4..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
         let other_matches = || {
             if is_plain_chip {
                 let metric_phrase = format!("{text} metric");
@@ -1347,10 +1348,9 @@ fn evaluate(
                                 .get(doc_idx)
                                 .and_then(|d| d.compact_mpn.as_deref());
                             let doc_name = rank.docs.get(doc_idx).map(|d| d.compact_name.as_str());
-                            if mpns
-                                .iter()
-                                .any(|m| doc_mpn == Some(m.as_str()) || doc_name == Some(m.as_str()))
-                            {
+                            if mpns.iter().any(|m| {
+                                doc_mpn == Some(m.as_str()) || doc_name == Some(m.as_str())
+                            }) {
                                 matched_tier = Some(MatchTier::Substring);
                                 term_score = 4.2;
                                 let label = entry.mpn.as_deref().unwrap_or(&entry.name);
@@ -1787,7 +1787,8 @@ impl Index {
         include_drafts: bool,
     ) -> bool {
         let skip: Vec<usize> = (0..query.terms.len()).filter(|&k| k != idx).collect();
-        let (found, _) = self.matching_with(query, meanings, &BTreeMap::new(), &skip, include_drafts);
+        let (found, _) =
+            self.matching_with(query, meanings, &BTreeMap::new(), &skip, include_drafts);
         !found.is_empty()
     }
 
@@ -1802,19 +1803,19 @@ impl Index {
     ) -> SearchReport {
         let meanings = meanings_of(query);
         let empty_overrides = BTreeMap::new();
-        let (mut matched, mut hidden) =
-            self.matching_with(query, &meanings, &empty_overrides, &[], options.include_drafts);
+        let (mut matched, mut hidden) = self.matching_with(
+            query,
+            &meanings,
+            &empty_overrides,
+            &[],
+            options.include_drafts,
+        );
         let mut relaxed = false;
         let mut did_you_mean: Option<String> = None;
         let mut ignored: Vec<String> = Vec::new();
 
         // Fallback 1: typo / fuzzy-MPN recovery when strict query returns 0 hits.
-        if matched.is_empty()
-            && query
-                .terms
-                .iter()
-                .any(|t| matches!(t, Term::Text { .. }))
-        {
+        if matched.is_empty() && query.terms.iter().any(|t| matches!(t, Term::Text { .. })) {
             let mut overrides: BTreeMap<usize, FuzzyOverride> = BTreeMap::new();
             let mut suggestion_parts: Vec<String> = Vec::new();
             let mut any_word_suggestion = false;
@@ -1851,13 +1852,8 @@ impl Index {
                 }
             }
             if !overrides.is_empty() {
-                let (fuzzy_matched, fuzzy_hidden) = self.matching_with(
-                    query,
-                    &meanings,
-                    &overrides,
-                    &[],
-                    options.include_drafts,
-                );
+                let (fuzzy_matched, fuzzy_hidden) =
+                    self.matching_with(query, &meanings, &overrides, &[], options.include_drafts);
                 if !fuzzy_matched.is_empty() {
                     matched = fuzzy_matched;
                     hidden = fuzzy_hidden;
@@ -1883,8 +1879,7 @@ impl Index {
                 .map(|(k, _)| k)
                 .collect();
             if !unknown.is_empty() && unknown.len() < query.terms.len() {
-                let mut candidates: Vec<Vec<usize>> =
-                    unknown.iter().map(|&k| vec![k]).collect();
+                let mut candidates: Vec<Vec<usize>> = unknown.iter().map(|&k| vec![k]).collect();
                 if unknown.len() > 1 {
                     candidates.push(unknown.clone());
                 }
@@ -1919,9 +1914,11 @@ impl Index {
                         ignored = dropped
                             .iter()
                             .filter_map(|&k| match query.terms.get(k) {
-                                Some(Term::Text { text } | Term::Value { text, .. } | Term::PinHint { text, .. }) => {
-                                    Some(text.clone())
-                                }
+                                Some(
+                                    Term::Text { text }
+                                    | Term::Value { text, .. }
+                                    | Term::PinHint { text, .. },
+                                ) => Some(text.clone()),
                                 Some(other) => Some(other.chip()),
                                 None => None,
                             })
@@ -1967,14 +1964,23 @@ impl Index {
                 let entry = &self.entries[i];
                 let favourite = entry.named_by(&context.favourites);
                 let recency = |k: &EntryKey| recent.get(k).copied();
-                let recent_pos = match (recency(&entry.key()), entry.user_key().as_ref().and_then(recency)) {
+                let recent_pos = match (
+                    recency(&entry.key()),
+                    entry.user_key().as_ref().and_then(recency),
+                ) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
                     (None, Some(b)) => Some(b),
                     (None, None) => None,
                 };
                 let total_score = eval.score + rank::prior_boost(entry, favourite, recent_pos);
-                (i, eval.tier, rank::quantize(total_score), favourite, eval.chips)
+                (
+                    i,
+                    eval.tier,
+                    rank::quantize(total_score),
+                    favourite,
+                    eval.chips,
+                )
             })
             .collect();
         let mut ranked = scored;

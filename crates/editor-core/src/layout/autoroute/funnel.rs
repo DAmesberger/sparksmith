@@ -264,7 +264,11 @@ fn oriented_shrunk_portal(
                     Some(sib.net),
                 );
             // `sibs` is sorted from `p.a` toward `p.b`.
-            let sib_on_left = if a_is_left { idx < my_idx } else { idx > my_idx };
+            let sib_on_left = if a_is_left {
+                idx < my_idx
+            } else {
+                idx > my_idx
+            };
             if sib_on_left {
                 reserve_left += pitch;
             } else {

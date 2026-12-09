@@ -989,7 +989,9 @@ impl PlacePalette {
         // relax unknown words over generator presets and shipped builtins only
         // (zero catalog index rebuilds).
         if matches!(self.mode, Mode::Place)
-            && report.as_ref().is_ok_and(|r| r.results.is_empty() && r.hidden.is_empty())
+            && report
+                .as_ref()
+                .is_ok_and(|r| r.results.is_empty() && r.hidden.is_empty())
             && generic.is_empty()
             && templates.hits.is_empty()
             && builtins.is_empty()
@@ -1161,11 +1163,16 @@ impl PlacePalette {
         text: &str,
     ) -> Option<(Vec<String>, Found, Vec<&'static BuiltinPart>)> {
         let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 2 || words.len() > sparksmith_core::catalog::generic::MAX_WORDS || text.contains('"') {
+        if words.len() < 2
+            || words.len() > sparksmith_core::catalog::generic::MAX_WORDS
+            || text.contains('"')
+        {
             return None;
         }
         let has_hit = |w: &str| {
-            !generators::find_presets(engine, &self.shelf, w, 1).hits.is_empty()
+            !generators::find_presets(engine, &self.shelf, w, 1)
+                .hits
+                .is_empty()
                 || part_files::builtin_parts().is_ok_and(|p| !p.find(w).is_empty())
         };
         let unknown: Vec<usize> = (0..words.len()).filter(|&i| !has_hit(words[i])).collect();
@@ -1595,10 +1602,8 @@ impl PlacePalette {
                     {
                         render_match_chips(ui, &hit.matched);
                     }
-                    if let Some(suggestion) = self
-                        .results
-                        .as_ref()
-                        .and_then(|r| r.did_you_mean.as_ref())
+                    if let Some(suggestion) =
+                        self.results.as_ref().and_then(|r| r.did_you_mean.as_ref())
                     {
                         ui.horizontal(|ui| {
                             if ui_kit::button(
@@ -2730,10 +2735,17 @@ fn render_match_chips(ui: &mut Ui, chips: &[MatchChip]) {
     for chip in chips {
         let accent = matches!(
             chip.kind,
-            MatchChipKind::Parametric | MatchChipKind::Package | MatchChipKind::Mpn | MatchChipKind::Pins
+            MatchChipKind::Parametric
+                | MatchChipKind::Package
+                | MatchChipKind::Mpn
+                | MatchChipKind::Pins
         );
         let ink = if accent { t.accent } else { t.form_dim };
-        let fill = if accent { t.accent_soft } else { t.dialog_footer };
+        let fill = if accent {
+            t.accent_soft
+        } else {
+            t.dialog_footer
+        };
         let galley = painter.layout_no_wrap(
             chip.label.clone(),
             egui::FontId::proportional(t.font_small),

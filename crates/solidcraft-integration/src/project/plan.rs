@@ -1599,10 +1599,7 @@ impl PanelPlan {
     /// Every panel-only flat body (perimeter rails, breakaway tabs, and rail
     /// fiducial copper discs) in deterministic order.
     pub fn extra_bodies(&self) -> impl Iterator<Item = &PlanBody> {
-        self.rails
-            .iter()
-            .chain(&self.tabs)
-            .chain(&self.fiducials)
+        self.rails.iter().chain(&self.tabs).chain(&self.fiducials)
     }
 
     /// Instance already-built single-board 3D [`Geometry`](crate::scene::Geometry)
@@ -2201,7 +2198,11 @@ mod panel_plan_tests {
             .ok_or_else(|| Error::Verification("expected mixed panel plan".into()))?;
         assert_eq!(panel.slots.len(), 4);
         assert_eq!(
-            panel.slots.iter().map(|s| s.rotation_deg).collect::<Vec<_>>(),
+            panel
+                .slots
+                .iter()
+                .map(|s| s.rotation_deg)
+                .collect::<Vec<_>>(),
             vec![0, 90, 180, 270]
         );
         assert!(panel.rails.is_empty());

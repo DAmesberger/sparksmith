@@ -20,9 +20,7 @@ use sparksmith_core::collab::{
     RemoteApplyReport,
 };
 use sparksmith_core::{Engine, Operation, Outcome};
-use sparksmith_hub_contract::collab::{
-    CollabAssetReceipt, CollabJoinReply, CollabJoinRequest,
-};
+use sparksmith_hub_contract::collab::{CollabAssetReceipt, CollabJoinReply, CollabJoinRequest};
 use sparksmith_hub_contract::hash::bytes_hash;
 use sparksmith_hub_contract::ids::ContentHash;
 use sparksmith_hub_contract::limits::MAX_COLLAB_ASSET_BYTES;
@@ -666,8 +664,7 @@ impl CollabRoomClient {
     }
 
     fn maybe_request_lease_renewal(&mut self) -> Result<(), CollabError> {
-        if !self.lease_renewal_in_flight
-            && self.session.needs_lease_renewal(LEASE_RENEW_LOW_WATER)
+        if !self.lease_renewal_in_flight && self.session.needs_lease_renewal(LEASE_RENEW_LOW_WATER)
         {
             self.lease_renewal_in_flight = true;
             self.send_wire(&CollabWireMessage::RenewLease)?;
@@ -1168,9 +1165,11 @@ mod tests {
                                 guard.next_lease_start = end;
                                 IdLease { start, end }
                             };
-                            if let Ok(json) = serde_json::to_string(
-                                &CollabWireMessage::LeaseGranted { id_lease: lease },
-                            ) {
+                            if let Ok(json) =
+                                serde_json::to_string(&CollabWireMessage::LeaseGranted {
+                                    id_lease: lease,
+                                })
+                            {
                                 let _ = conn.send_text(&json);
                             }
                         }
@@ -1302,10 +1301,7 @@ mod tests {
             Vec::new(),
             1000,
         )?;
-        let Outcome::InstancePlaced {
-            instance: id_a, ..
-        } = out_a1
-        else {
+        let Outcome::InstancePlaced { instance: id_a, .. } = out_a1 else {
             return Err("expected InstancePlaced for A".into());
         };
 
@@ -1323,10 +1319,7 @@ mod tests {
             Vec::new(),
             1001,
         )?;
-        let Outcome::InstancePlaced {
-            instance: id_b, ..
-        } = out_b1
-        else {
+        let Outcome::InstancePlaced { instance: id_b, .. } = out_b1 else {
             return Err("expected InstancePlaced for B".into());
         };
         assert_ne!(id_a, id_b);
@@ -1464,13 +1457,8 @@ mod tests {
 
         let secret = |s: &str| Secret::new(s).ok_or("invalid test secret");
         // A. Team-tier entitlement gate returns clean non-blocking PlanRequired error.
-        let gated_relay = MockRelay::start(
-            project_ref.clone(),
-            base_hash,
-            tokens.clone(),
-            true,
-            1_000,
-        )?;
+        let gated_relay =
+            MockRelay::start(project_ref.clone(), base_hash, tokens.clone(), true, 1_000)?;
         let plan_err = CollabRoomClient::connect(
             CollabHttpClient::new(&gated_relay.base_url, secret("tok-a")?)?,
             project_ref.clone(),

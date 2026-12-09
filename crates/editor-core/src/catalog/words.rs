@@ -140,9 +140,7 @@ pub fn expanded_meanings(word: &str) -> Vec<Meaning> {
         push(s.clone(), false);
     }
 
-    let lookup_forms: Vec<&str> = std::iter::once(word)
-        .chain(singular.as_deref())
-        .collect();
+    let lookup_forms: Vec<&str> = std::iter::once(word).chain(singular.as_deref()).collect();
 
     if let Ok(standards) = standards::get() {
         for form in &lookup_forms {
@@ -226,7 +224,11 @@ mod tests {
         assert_eq!(singularize("smps"), None);
 
         assert!(meanings("buck").iter().any(|m| m == "step-down"));
-        assert!(meanings("op-amp").iter().any(|m| m == "operational amplifier"));
+        assert!(
+            meanings("op-amp")
+                .iter()
+                .any(|m| m == "operational amplifier")
+        );
         assert!(meanings("tvs").iter().any(|m| m == "esd"));
         assert!(meanings("decoupling").iter().any(|m| m == "capacitor"));
         assert!(meanings("nfet").iter().any(|m| m == "n-channel mosfet"));

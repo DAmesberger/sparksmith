@@ -157,7 +157,9 @@ pub fn plan_autoroute(
         if let GlobalConnKind::Pair { pair_id, .. } = &task.kind
             && let Some(path) = global.paths.get(&task.id)
         {
-            pair_global_paths.entry(*pair_id).or_insert_with(|| path.clone());
+            pair_global_paths
+                .entry(*pair_id)
+                .or_insert_with(|| path.clone());
         }
     }
 
@@ -334,7 +336,8 @@ pub fn plan_autoroute(
                     any_feedback = true;
                 }
                 for fv in fail_vias {
-                    *extra_via_history.entry(fv).or_default() += profile.via_history_increment * 2.0;
+                    *extra_via_history.entry(fv).or_default() +=
+                        profile.via_history_increment * 2.0;
                     any_feedback = true;
                 }
                 failed_tasks.push(FailedTask { net: *net, blocker });
@@ -620,12 +623,8 @@ pub fn plan_autoroute(
                 };
                 let (v_prefer_layers, v_corridor, v_fp_pricing) =
                     if let (Some(sp), Some(vg)) = (v_space.as_ref(), v_guidance.as_ref()) {
-                        let merged = merge_net_prefs(
-                            v_pref,
-                            vg.net_hint(v_net),
-                            0,
-                            profile.via_cost_mm,
-                        );
+                        let merged =
+                            merge_net_prefs(v_pref, vg.net_hint(v_net), 0, profile.via_cost_mm);
                         let mut corr = merged.corridor;
                         for name in vg.corridor_portal_names(sp, &[v_net]) {
                             if !corr.contains(&name) {

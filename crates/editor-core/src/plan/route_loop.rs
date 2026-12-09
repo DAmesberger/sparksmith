@@ -205,11 +205,7 @@ pub fn run_neurosymbolic_route_loop(
             let routed = apply_plan_to_clone(&cand, &plan);
             let craft = evaluate_craftsmanship(&routed, &plan.report);
             let score = BoardScore::of(&plan.report, &craft);
-            if score > best_score
-                && round_best
-                    .as_ref()
-                    .is_none_or(|(bs, ..)| score > *bs)
-            {
+            if score > best_score && round_best.as_ref().is_none_or(|(bs, ..)| score > *bs) {
                 round_best = Some((
                     score,
                     routed,
@@ -267,11 +263,7 @@ pub fn run_neurosymbolic_route_loop(
             let routed = apply_plan_to_clone(&cand, &plan);
             let craft = evaluate_craftsmanship(&routed, &plan.report);
             let score = BoardScore::of(&plan.report, &craft);
-            if score > best_score
-                && round_best
-                    .as_ref()
-                    .is_none_or(|(bs, ..)| score > *bs)
-            {
+            if score > best_score && round_best.as_ref().is_none_or(|(bs, ..)| score > *bs) {
                 round_best = Some((
                     score,
                     routed,
@@ -329,10 +321,7 @@ pub fn run_neurosymbolic_route_loop(
                     let routed = apply_plan_to_clone(&cand, &plan);
                     let craft = evaluate_craftsmanship(&routed, &plan.report);
                     let score = BoardScore::of(&plan.report, &craft);
-                    if score > best_score
-                        && round_best
-                            .as_ref()
-                            .is_none_or(|(bs, ..)| score > *bs)
+                    if score > best_score && round_best.as_ref().is_none_or(|(bs, ..)| score > *bs)
                     {
                         round_best = Some((
                             score,
@@ -349,16 +338,8 @@ pub fn run_neurosymbolic_route_loop(
             }
         }
 
-        if let Some((
-            new_score,
-            new_proj,
-            new_rep,
-            new_craft,
-            action,
-            l5_opt,
-            was_prop,
-            was_swap,
-        )) = round_best
+        if let Some((new_score, new_proj, new_rep, new_craft, action, l5_opt, was_prop, was_swap)) =
+            round_best
         {
             let open_after = new_rep.open_connections;
             let drc_after = new_rep.findings_new.len();

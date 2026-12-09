@@ -206,7 +206,9 @@ fn validate_pdn_input(input: &PdnGridInput) -> Result<(), String> {
         && input.sheet_resistance_ohm_per_sq > 0.0
         && input.copper_thickness_mm > 0.0)
     {
-        return Err("PDN pitch, sheet resistance, and copper thickness must be positive".to_owned());
+        return Err(
+            "PDN pitch, sheet resistance, and copper thickness must be positive".to_owned(),
+        );
     }
     Ok(())
 }
@@ -436,16 +438,16 @@ impl WgpuPdnSolver {
                 cache: None,
             });
 
-        let current_pipeline = ctx
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("sparksmith_pdn_current_pipeline"),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some("compute_current_density"),
-                compilation_options: Default::default(),
-                cache: None,
-            });
+        let current_pipeline =
+            ctx.device
+                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("sparksmith_pdn_current_pipeline"),
+                    layout: Some(&pipeline_layout),
+                    module: &module,
+                    entry_point: Some("compute_current_density"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                });
 
         Self {
             ctx,
@@ -469,7 +471,11 @@ impl WgpuPdnSolver {
         let mut cell_info = Vec::with_capacity(count * 4);
         let mut init_v = Vec::with_capacity(count);
         for idx in 0..count {
-            let cu = if input.copper_mask[idx] != 0 { 1.0 } else { 0.0 };
+            let cu = if input.copper_mask[idx] != 0 {
+                1.0
+            } else {
+                0.0
+            };
             let dir = if input.dirichlet_mask[idx] != 0 {
                 1.0
             } else {
@@ -480,7 +486,12 @@ impl WgpuPdnSolver {
             } else {
                 0.0
             };
-            cell_info.extend_from_slice(&[cu, dir, input.dirichlet_voltage_v[idx], input.sink_current_a[idx]]);
+            cell_info.extend_from_slice(&[
+                cu,
+                dir,
+                input.dirichlet_voltage_v[idx],
+                input.sink_current_a[idx],
+            ]);
             init_v.push(v0);
         }
 

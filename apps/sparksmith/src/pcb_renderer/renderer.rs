@@ -385,7 +385,11 @@ fn make_ao_maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u3
             .create_view(&Default::default())
     };
     let rw = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-    let depth = view("pcb_ao_depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    let depth = view(
+        "pcb_ao_depth",
+        DEPTH_FORMAT,
+        wgpu::TextureUsages::RENDER_ATTACHMENT,
+    );
     let values = view("pcb_ao_values", wgpu::TextureFormat::R32Uint, rw);
     let normals = view("pcb_ao_normals", AO_NORMAL_FORMAT, rw);
     let raw = view("pcb_ao_raw", AO_TERM_FORMAT, rw);
@@ -422,7 +426,10 @@ fn make_ao_maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u3
     }
 }
 
-fn make_heatmap_texture(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+fn make_heatmap_texture(
+    device: &wgpu::Device,
+    size: [u32; 2],
+) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("pcb_pdn_heatmap"),
         size: wgpu::Extent3d {
@@ -1455,14 +1462,13 @@ impl PcbRenderer {
             return;
         }
         let max_dim = self.max_texture.max(1);
-        let ss_size = supersampled_size(cb.size_px, cb.ssaa, self.max_texture, 1).unwrap_or_else(
-            || {
+        let ss_size =
+            supersampled_size(cb.size_px, cb.ssaa, self.max_texture, 1).unwrap_or_else(|| {
                 [
                     (cb.size_px[0].round() as u32).clamp(1, max_dim),
                     (cb.size_px[1].round() as u32).clamp(1, max_dim),
                 ]
-            },
-        );
+            });
         if self.offscreen.as_ref().is_none_or(|o| o.size != ss_size) {
             self.offscreen = Some(make_offscreen(
                 device,
@@ -1596,7 +1602,12 @@ impl PcbRenderer {
                     pass.set_vertex_buffer(0, tris.buffer.slice(..));
                     pass.draw(0..tris.count, 0..1);
                 }
-                draw_instanced_list(&mut pass, &self.ao_inst, &self.model.instanced, InstanceLook::Opaque);
+                draw_instanced_list(
+                    &mut pass,
+                    &self.ao_inst,
+                    &self.model.instanced,
+                    InstanceLook::Opaque,
+                );
                 if !cb.pv_hide
                     && let Some(tris) = &self.preview.tris
                 {
@@ -1880,11 +1891,7 @@ fn shared_gpu(
         &tris.vertices,
         wgpu::BufferUsages::VERTEX,
     );
-    let idx_bytes: Vec<u8> = tris
-        .indices
-        .iter()
-        .flat_map(|i| i.to_le_bytes())
-        .collect();
+    let idx_bytes: Vec<u8> = tris.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
     let indices = ibl::buffer_init(
         device,
         "pcb_shared_indices",
@@ -1905,7 +1912,8 @@ fn update_trans_sorted(device: &wgpu::Device, dst: &mut SceneGpu, back: [f32; 3]
         dst.trans = None;
         return;
     }
-    let dot = dst.trans_back[0] * back[0] + dst.trans_back[1] * back[1] + dst.trans_back[2] * back[2];
+    let dot =
+        dst.trans_back[0] * back[0] + dst.trans_back[1] * back[1] + dst.trans_back[2] * back[2];
     if dst.trans.is_some() && dot.is_finite() && dot > 0.999 {
         return;
     }
@@ -1922,9 +1930,7 @@ fn read_f32(bytes: &[u8], offset: usize) -> f32 {
 }
 
 fn read_rows(entry: &[u8]) -> [[f32; 4]; 3] {
-    std::array::from_fn(|r| {
-        std::array::from_fn(|c| read_f32(entry, (r * 4 + c) * 4))
-    })
+    std::array::from_fn(|r| std::array::from_fn(|c| read_f32(entry, (r * 4 + c) * 4)))
 }
 
 fn cull_instanced(
@@ -1967,7 +1973,9 @@ fn cull_instanced(
                     || inst.records.is_none()
                     || max_bucket > (inst.placements.len() / INSTANCE_SIZE);
                 if need_rebuild {
-                    let count = (inst.placements.len() / INSTANCE_SIZE).max(max_bucket).max(1);
+                    let count = (inst.placements.len() / INSTANCE_SIZE)
+                        .max(max_bucket)
+                        .max(1);
                     let bytes: Vec<u8> = std::iter::repeat_n(mat_idx.to_le_bytes(), count)
                         .flatten()
                         .collect();
@@ -2098,7 +2106,12 @@ fn build_uniform_bytes(pf: &PcbFrame, size_px: [f32; 2], linear: bool) -> Vec<u8
     for col in inv_vp {
         push4(col);
     }
-    push4([cb.back[0], cb.back[1], cb.back[2], if linear { 1.0 } else { 0.0 }]);
+    push4([
+        cb.back[0],
+        cb.back[1],
+        cb.back[2],
+        if linear { 1.0 } else { 0.0 },
+    ]);
     push4(cb.eye);
     push4([size_px[0], size_px[1], 0.0, 0.0]);
     push4([cb.ao_radius, cb.ao_samples as f32, 0.0, 0.0]);
@@ -2117,7 +2130,11 @@ fn build_uniform_bytes(pf: &PcbFrame, size_px: [f32; 2], linear: bool) -> Vec<u8
     let lights = cb.product_lights.as_deref().unwrap_or(&[]);
     let light_count = lights.len().min(21);
     push4([
-        if cb.product_lights.is_some() { 1.0 } else { 0.0 },
+        if cb.product_lights.is_some() {
+            1.0
+        } else {
+            0.0
+        },
         light_count as f32,
         0.0,
         0.0,

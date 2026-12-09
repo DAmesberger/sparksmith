@@ -334,7 +334,11 @@ impl Rig {
             let theta = PI * (f64::from(i) + 0.5) / f64::from(steps_t);
             for j in 0..steps_p {
                 let phi = 2.0 * PI * (f64::from(j) + 0.5) / f64::from(steps_p);
-                let d = [theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos()];
+                let d = [
+                    theta.sin() * phi.cos(),
+                    theta.sin() * phi.sin(),
+                    theta.cos(),
+                ];
                 let cosine = dot(n, d);
                 if cosine > 0.0 {
                     let w = theta.sin()

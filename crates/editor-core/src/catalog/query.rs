@@ -765,7 +765,9 @@ fn tokens(text: &str) -> std::result::Result<Vec<Token>, String> {
 /// `key op value`, where op is the first of `>= <= ≥ ≤ > < = :` after a
 /// non-empty key.
 fn split_predicate(token: &str) -> Option<(&str, Op, &str)> {
-    let at = token.find(['>', '<', '≥', '≤', '=', ':']).filter(|&i| i > 0)?;
+    let at = token
+        .find(['>', '<', '≥', '≤', '=', ':'])
+        .filter(|&i| i > 0)?;
     let (key, rest) = token.split_at(at);
     let (op, value) = if let Some(v) = rest.strip_prefix(">=") {
         (Op::Ge, v)
@@ -1290,12 +1292,7 @@ fn bare(token: &str, vocabulary: &Vocabulary) -> Term {
             let max = hi.quantity.value();
             if min <= max {
                 let fmt = |v| {
-                    quantity::format(
-                        v,
-                        &kind.quantity.units,
-                        &kind.quantity.default_unit,
-                        None,
-                    )
+                    quantity::format(v, &kind.quantity.units, &kind.quantity.default_unit, None)
                 };
                 readings.push(FieldTest {
                     field: field.field,

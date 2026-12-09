@@ -27,14 +27,25 @@ pub enum BomFitFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProgramHubAction {
     RefreshOrgs,
-    SelectOrg { org_slug: String },
-    SelectProgram { org_slug: String, program_slug: String },
+    SelectOrg {
+        org_slug: String,
+    },
+    SelectProgram {
+        org_slug: String,
+        program_slug: String,
+    },
     OpenProgramBoard {
         project: SyncProjectRef,
         revision: Option<SyncHash>,
     },
-    RefreshBom { org_slug: String, program_slug: String },
-    ExportBomCsv { org_slug: String, program_slug: String },
+    RefreshBom {
+        org_slug: String,
+        program_slug: String,
+    },
+    ExportBomCsv {
+        org_slug: String,
+        program_slug: String,
+    },
     SetAccountAiMode(AiPrivacyMode),
     SetProjectAiMode(Option<AiPrivacyMode>),
 }
@@ -202,12 +213,8 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
                 ui.add_space(4.0);
                 kit::actions(ui, |ui| {
                     if prefs.locked_sovereign {
-                        if ui_kit::button(
-                            ui,
-                            "Inherit account mode",
-                            Button::Enabled(!state.busy),
-                        )
-                        .clicked()
+                        if ui_kit::button(ui, "Inherit account mode", Button::Enabled(!state.busy))
+                            .clicked()
                         {
                             actions.push(ProgramHubAction::SetProjectAiMode(None));
                         }
@@ -231,9 +238,9 @@ pub fn ai_privacy_mode_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Progr
 
 fn paint_lock_badge(ui: &mut Ui, text: &str) {
     let fill = Color32::from_rgb(30, 64, 175);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::WHITE);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), FontId::proportional(11.0), Color32::WHITE);
     let (rect, _) = ui.allocate_exact_size(galley.size() + vec2(14.0, 6.0), Sense::hover());
     ui.painter().rect(
         rect,
@@ -507,9 +514,7 @@ mod tests {
         OrgSummary, ProgramBoard, ProgramHeader, ProgramOrgRef, ProgramSummary, RolledUpBomBoard,
     };
     use sparksmith_assist::hub_review::WorkspaceRole;
-    use sparksmith_assist::project_sync::{
-        SyncEntryName, SyncPublisherSlug, SyncVisibility,
-    };
+    use sparksmith_assist::project_sync::{SyncEntryName, SyncPublisherSlug, SyncVisibility};
 
     fn sample_bom() -> RolledUpBom {
         RolledUpBom {
@@ -597,7 +602,8 @@ mod tests {
     }
 
     #[test]
-    fn program_hub_renders_orgs_programs_boards_and_bom() -> Result<(), Box<dyn std::error::Error>> {
+    fn program_hub_renders_orgs_programs_boards_and_bom() -> Result<(), Box<dyn std::error::Error>>
+    {
         let org = OrgSummary {
             id: 1,
             slug: "acme-hw".into(),

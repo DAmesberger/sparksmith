@@ -198,11 +198,7 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
             ui.horizontal_wrapped(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 for option in PrivacyModeOption::ALL {
-                    let active = if view.locked_sovereign {
-                        option == PrivacyModeOption::EuSovereign
-                    } else {
-                        option == view.privacy_mode
-                    };
+                    let active = if view.locked_sovereign { option == PrivacyModeOption::EuSovereign } else { option == view.privacy_mode };
                     let enabled = !view.locked_sovereign;
                     let style = match (enabled, active) {
                         (false, _) => Button::Enabled(false),
@@ -210,11 +206,8 @@ pub fn mission_header_bar(ui: &mut Ui, view: &MissionHeaderView<'_>) -> Option<M
                         (true, false) => Button::Small,
                     };
                     let resp = button(ui, option.label(), style);
-                    let resp = if view.locked_sovereign {
-                        resp.on_disabled_hover_text("Locked to EU Sovereign by Hub project policy.")
-                    } else {
-                        resp
-                    };
+                    let resp =
+                        if view.locked_sovereign { resp.on_disabled_hover_text("Locked to EU Sovereign by Hub project policy.") } else { resp };
                     if enabled && !active && resp.clicked() {
                         action = Some(MissionHeaderAction::SelectPrivacyMode(option));
                     }
@@ -276,13 +269,7 @@ pub enum AnchorLockAction {
 /// mounting holes, and fixed board edges with toggle checkboxes and a one-click
 /// **"Lock selected & continue"** action (emitting `layout.placement_lock` +
 /// `plan.edge_lock` intents).
-pub fn anchor_lock_card(
-    ui: &mut Ui,
-    id: egui::Id,
-    view: &AnchorLockView<'_>,
-    selected: &mut Vec<String>,
-    active: bool,
-) -> Option<AnchorLockAction> {
+pub fn anchor_lock_card(ui: &mut Ui, id: egui::Id, view: &AnchorLockView<'_>, selected: &mut Vec<String>, active: bool) -> Option<AnchorLockAction> {
     let t = Tokens::get();
     chat_cards::card(ui, view.title, "Anchor Lock", |ui| {
         if let Some(status) = view.status_note {
@@ -303,11 +290,7 @@ pub fn anchor_lock_card(
                 for anchor in view.anchors {
                     let mut checked = selected.iter().any(|s| s == anchor.id);
                     ui.horizontal(|ui| {
-                        let title = if anchor.already_locked {
-                            format!("{} (locked)", anchor.label)
-                        } else {
-                            anchor.label.to_owned()
-                        };
+                        let title = if anchor.already_locked { format!("{} (locked)", anchor.label) } else { anchor.label.to_owned() };
                         if checkbox(ui, &title, &mut checked).changed() {
                             if checked {
                                 if !selected.iter().any(|s| s == anchor.id) {
@@ -326,21 +309,14 @@ pub fn anchor_lock_card(
             };
             if view.anchors.len() > max_rows {
                 let height = max_rows as f32 * (t.form_checkbox_height + t.space_12);
-                egui::ScrollArea::vertical()
-                    .id_salt(id.with("anchors"))
-                    .max_height(height)
-                    .auto_shrink([false, true])
-                    .show(ui, draw_rows);
+                egui::ScrollArea::vertical().id_salt(id.with("anchors")).max_height(height).auto_shrink([false, true]).show(ui, draw_rows);
             } else {
                 draw_rows(ui);
             }
         }
         let can_lock = view.anchors.is_empty() || !selected.is_empty();
         let why_not = if can_lock { "" } else { "Select at least one anchor to lock" };
-        let buttons = [
-            FooterButton::new("Skip"),
-            FooterButton::primary("Lock selected & continue").unless(why_not),
-        ];
+        let buttons = [FooterButton::new("Skip"), FooterButton::primary("Lock selected & continue").unless(why_not)];
         let key = chat_cards::card_key(ui, active);
         match (chat_cards::footer(ui, &buttons), key) {
             (Some(1), _) | (None, Some(CardKey::Accept)) if can_lock => Some(AnchorLockAction::LockSelected),
@@ -392,11 +368,7 @@ pub enum PlacementPickerAction {
 /// 3-option scored `L5` Placement & Floorplan picker (Option A/B/C):
 /// shows HPWL, airwire crossings, `L4` routability %, `plan.notes` badge,
 /// rationale, live hover preview index, and **"Apply Option A/B/C"** buttons.
-pub fn placement_picker_card(
-    ui: &mut Ui,
-    view: &PlacementPickerView<'_>,
-    _active: bool,
-) -> (Option<PlacementPickerAction>, Option<usize>) {
+pub fn placement_picker_card(ui: &mut Ui, view: &PlacementPickerView<'_>, _active: bool) -> (Option<PlacementPickerAction>, Option<usize>) {
     let t = Tokens::get();
     let mut action = None;
     let mut hovered = None;
@@ -414,10 +386,7 @@ pub fn placement_picker_card(
         for (index, opt) in view.options.iter().enumerate() {
             let opt_frame = egui::Frame::NONE
                 .fill(t.input_fill())
-                .stroke(Stroke::new(
-                    1.0,
-                    if opt.recommended { t.form_primary } else { t.border },
-                ))
+                .stroke(Stroke::new(1.0, if opt.recommended { t.form_primary } else { t.border }))
                 .corner_radius(t.radius_sm)
                 .inner_margin(egui::Margin::same(t.space_6 as i8));
             let opt_inner_w = dimension(ui.available_width() - 2.0 * t.space_6 - 2.0);
@@ -425,19 +394,8 @@ pub fn placement_picker_card(
                 ui.set_width(opt_inner_w);
                 ui.set_max_width(opt_inner_w);
                 ui.spacing_mut().item_spacing.y = t.space_4;
-                let heading = if opt.title.is_empty() {
-                    opt.label.to_owned()
-                } else {
-                    format!("{} · {}", opt.label, opt.title)
-                };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(heading)
-                            .font(type_face::semibold(t.font_label))
-                            .color(t.form_ink),
-                    )
-                    .wrap(),
-                );
+                let heading = if opt.title.is_empty() { opt.label.to_owned() } else { format!("{} · {}", opt.label, opt.title) };
+                ui.add(egui::Label::new(RichText::new(heading).font(type_face::semibold(t.font_label)).color(t.form_ink)).wrap());
                 ui.horizontal(|ui| {
                     if opt.recommended {
                         pill(ui, "Recommended", t.selected_bg, t.selected_ink, Some(t.form_primary));
@@ -450,10 +408,7 @@ pub fn placement_picker_card(
                     };
                     pill(ui, &notes_text, t.panel, notes_ink, Some(notes_ink));
                 });
-                let metrics_line = format!(
-                    "HPWL {:.1} mm · {} crossings · {}% routable",
-                    opt.hpwl_mm, opt.airwire_crossings, opt.routability_pct
-                );
+                let metrics_line = format!("HPWL {:.1} mm · {} crossings · {}% routable", opt.hpwl_mm, opt.airwire_crossings, opt.routability_pct);
                 chat_cards::line(ui, &metrics_line);
                 if !opt.rationale.is_empty() {
                     chat_cards::note(ui, opt.rationale);
@@ -510,11 +465,7 @@ pub enum AutorouteRepairAction {
 /// overflows, return-path breaks, exact `A9` minimal UNSAT conflict cores) with
 /// one-click **"Suggest fixes"** (`plan.suggest`) and **"Apply repair"**
 /// (`plan.decide`).
-pub fn autoroute_repair_card(
-    ui: &mut Ui,
-    view: &AutorouteRepairView<'_>,
-    active: bool,
-) -> Option<AutorouteRepairAction> {
+pub fn autoroute_repair_card(ui: &mut Ui, view: &AutorouteRepairView<'_>, active: bool) -> Option<AutorouteRepairAction> {
     let t = Tokens::get();
     chat_cards::card(ui, view.title, "Route Diagnostics", |ui| {
         if let Some(status) = view.status_note {
@@ -523,24 +474,14 @@ pub fn autoroute_repair_card(
         }
         ui.horizontal(|ui| {
             metric_pill(ui, &format!("{} open nets", view.open_nets), view.open_nets == 0);
-            metric_pill(
-                ui,
-                &format!("{} portal overflows", view.portal_overflows),
-                view.portal_overflows == 0,
-            );
+            metric_pill(ui, &format!("{} portal overflows", view.portal_overflows), view.portal_overflows == 0);
         });
         ui.horizontal(|ui| {
-            metric_pill(
-                ui,
-                &format!("{} return breaks", view.return_path_breaks),
-                view.return_path_breaks == 0,
-            );
+            metric_pill(ui, &format!("{} return breaks", view.return_path_breaks), view.return_path_breaks == 0);
             metric_pill(ui, &format!("{} DRC errors", view.drc_errors), view.drc_errors == 0);
         });
         if !view.conflict_cores.is_empty() {
-            ui.add(egui::Label::new(
-                RichText::new("Conflict cores (A9)").font(type_face::medium(t.font_small)).color(t.form_dim),
-            ));
+            ui.add(egui::Label::new(RichText::new("Conflict cores (A9)").font(type_face::medium(t.font_small)).color(t.form_dim)));
             for core in view.conflict_cores.iter().take(6) {
                 let row_frame = egui::Frame::NONE
                     .fill(t.input_fill())
@@ -565,11 +506,7 @@ pub fn autoroute_repair_card(
             if view.conflict_cores.len() > 6 {
                 chat_cards::note(ui, &format!("{} more conflict cores", view.conflict_cores.len() - 6));
             }
-        } else if view.open_nets == 0
-            && view.portal_overflows == 0
-            && view.return_path_breaks == 0
-            && view.drc_errors == 0
-        {
+        } else if view.open_nets == 0 && view.portal_overflows == 0 && view.return_path_breaks == 0 && view.drc_errors == 0 {
             chat_cards::note(ui, "All routed nets pass diagnostics with zero open cuts.");
         }
         if let Some(repair) = view.repair_summary
@@ -577,20 +514,11 @@ pub fn autoroute_repair_card(
         {
             chat_cards::note(ui, &format!("Staged repair: {repair}"));
         }
-        let apply_why = if view.can_apply_repair {
-            ""
-        } else {
-            "Run Suggest fixes first to stage a repair proposal"
-        };
-        let buttons = [
-            FooterButton::new("Suggest fixes"),
-            FooterButton::primary("Apply repair").unless(apply_why),
-        ];
+        let apply_why = if view.can_apply_repair { "" } else { "Run Suggest fixes first to stage a repair proposal" };
+        let buttons = [FooterButton::new("Suggest fixes"), FooterButton::primary("Apply repair").unless(apply_why)];
         let key = chat_cards::card_key(ui, active);
         match (chat_cards::footer(ui, &buttons), key) {
-            (Some(1), _) | (None, Some(CardKey::Accept)) if view.can_apply_repair => {
-                Some(AutorouteRepairAction::ApplyRepair)
-            }
+            (Some(1), _) | (None, Some(CardKey::Accept)) if view.can_apply_repair => Some(AutorouteRepairAction::ApplyRepair),
             (Some(0), _) => Some(AutorouteRepairAction::SuggestFixes),
             _ => None,
         }
@@ -661,11 +589,7 @@ pub enum VisualCritiqueFabAction {
 /// Embedded snapshot preview (`view.render_snapshot`), structured visual
 /// self-critique checklist items (pass/warn/fixable), and one-click
 /// **"Generate Fab / ODB++ / Panel"** CTA.
-pub fn visual_critique_fab_card(
-    ui: &mut Ui,
-    view: &VisualCritiqueFabView<'_>,
-    active: bool,
-) -> Option<VisualCritiqueFabAction> {
+pub fn visual_critique_fab_card(ui: &mut Ui, view: &VisualCritiqueFabView<'_>, active: bool) -> Option<VisualCritiqueFabAction> {
     let t = Tokens::get();
     chat_cards::card(ui, view.title, "Visual Critique & Fab", |ui| {
         if let Some(status) = view.status_note {
@@ -686,10 +610,7 @@ pub fn visual_critique_fab_card(
                 .corner_radius(t.radius_sm)
                 .inner_margin(egui::Margin::same(t.space_4 as i8));
             Container::show_backing(ui, frame, |ui| {
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    preview.texture,
-                    vec2(draw_w, draw_h),
-                )));
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(preview.texture, vec2(draw_w, draw_h))));
                 if !view.snapshot_caption.is_empty() {
                     chat_cards::note(ui, view.snapshot_caption);
                 }
@@ -703,16 +624,8 @@ pub fn visual_critique_fab_card(
                 let glyph_size = t.font_label;
                 let (rect, _) = ui.allocate_exact_size(vec2(glyph_size, glyph_size), egui::Sense::hover());
                 severity::severity_glyph(ui.painter(), rect.center(), glyph_size, item.status.level());
-                ui.add(egui::Label::new(
-                    RichText::new(item.title).font(type_face::medium(t.font_label)).color(t.form_ink),
-                ));
-                pill(
-                    ui,
-                    item.status.label(),
-                    t.input_fill(),
-                    severity::ink(item.status.level()),
-                    Some(severity::ink(item.status.level())),
-                );
+                ui.add(egui::Label::new(RichText::new(item.title).font(type_face::medium(t.font_label)).color(t.form_ink)));
+                pill(ui, item.status.label(), t.input_fill(), severity::ink(item.status.level()), Some(severity::ink(item.status.level())));
             });
             if !item.detail.is_empty() {
                 chat_cards::note(ui, item.detail);
@@ -723,20 +636,11 @@ pub fn visual_critique_fab_card(
             chat_cards::line(ui, view.fab_summary);
         }
 
-        let fab_why = if view.blocking_count > 0 {
-            "Resolve blocking findings before generating fabrication outputs"
-        } else {
-            ""
-        };
-        let buttons = [
-            FooterButton::new("Re-render snapshot"),
-            FooterButton::primary("Generate Fab / ODB++ / Panel").unless(fab_why),
-        ];
+        let fab_why = if view.blocking_count > 0 { "Resolve blocking findings before generating fabrication outputs" } else { "" };
+        let buttons = [FooterButton::new("Re-render snapshot"), FooterButton::primary("Generate Fab / ODB++ / Panel").unless(fab_why)];
         let key = chat_cards::card_key(ui, active);
         match (chat_cards::footer(ui, &buttons), key) {
-            (Some(1), _) | (None, Some(CardKey::Accept)) if view.blocking_count == 0 => {
-                Some(VisualCritiqueFabAction::GenerateFab)
-            }
+            (Some(1), _) | (None, Some(CardKey::Accept)) if view.blocking_count == 0 => Some(VisualCritiqueFabAction::GenerateFab),
             (Some(0), _) => Some(VisualCritiqueFabAction::RefreshSnapshot),
             _ => None,
         }
@@ -751,10 +655,7 @@ fn pill(ui: &mut Ui, label: &str, fill: Color32, ink: Color32, border: Option<Co
         .stroke(stroke)
         .corner_radius(t.radius_sm)
         .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_2 as i8));
-    Container::show_backing(ui, frame, |ui| {
-        ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(ink)))
-    })
-    .inner
+    Container::show_backing(ui, frame, |ui| ui.add(egui::Label::new(RichText::new(label).size(t.font_small).color(ink)))).inner
 }
 
 fn metric_pill(ui: &mut Ui, label: &str, ok: bool) {
@@ -967,7 +868,13 @@ mod tests {
     fn anchor_lock_card_toggles_and_locks_selected_across_sizes() {
         let anchors = [
             AnchorRow { id: "J1", label: "J1 · USB-C", kind: AnchorKind::Connector, detail: "Bottom edge, centered", already_locked: false },
-            AnchorRow { id: "H1", label: "H1 · M3 Mounting", kind: AnchorKind::MountingHole, detail: "Top-left corner (4, 4 mm)", already_locked: false },
+            AnchorRow {
+                id: "H1",
+                label: "H1 · M3 Mounting",
+                kind: AnchorKind::MountingHole,
+                detail: "Top-left corner (4, 4 mm)",
+                already_locked: false,
+            },
         ];
         for size in SIZES {
             for column in COLUMNS {

@@ -1266,8 +1266,8 @@ fn publishing_vectors(
         id: id.clone(),
         version,
     };
-    let doc_slug = sparksmith_hub_contract::review::DocSlug::parse("power-tree")
-        .ok_or("doc slug")?;
+    let doc_slug =
+        sparksmith_hub_contract::review::DocSlug::parse("power-tree").ok_or("doc slug")?;
     let org_slug = sparksmith_hub_contract::org::OrgSlug::parse("acme-hw").ok_or("org slug")?;
     let prog_slug =
         sparksmith_hub_contract::org::ProgramSlug::parse("drone-v2").ok_or("program slug")?;

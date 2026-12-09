@@ -8,8 +8,8 @@ use crate::ids::{Endpoint, SheetId};
 use crate::instances;
 use crate::library::Rotation;
 use crate::model::{
-    Bus, BusEntry, BusEntryId, BusId, BusKind, HarnessDefinition, HarnessMember,
-    HarnessMemberKind, LabelKind, Project, WireEnd,
+    Bus, BusEntry, BusEntryId, BusId, BusKind, HarnessDefinition, HarnessMember, HarnessMemberKind,
+    LabelKind, Project, WireEnd,
 };
 use crate::nets;
 use crate::units::{NM_PER_MM, Nm, PointNm};
@@ -259,9 +259,7 @@ pub fn define_harness(
 pub fn remove_harness(project: &mut Project, name: &str) -> Result<()> {
     let key = name.to_lowercase();
     let before = project.harnesses.len();
-    project
-        .harnesses
-        .retain(|h| h.name.to_lowercase() != key);
+    project.harnesses.retain(|h| h.name.to_lowercase() != key);
     if project.harnesses.len() == before {
         return Err(not_found("Unknown harness definition."));
     }
@@ -463,12 +461,7 @@ fn plan_connect_bus_member(
     Ok(PlannedBusConnect { entry, pin_labels })
 }
 
-fn pin_has_local_label(
-    project: &Project,
-    sheet: SheetId,
-    endpoint: Endpoint,
-    name: &str,
-) -> bool {
+fn pin_has_local_label(project: &Project, sheet: SheetId, endpoint: Endpoint, name: &str) -> bool {
     let pin_end = WireEnd::Terminal(endpoint);
     project.wires_at(pin_end).any(|wire| {
         let other = if wire.from == pin_end {
@@ -631,10 +624,7 @@ mod tests {
             .map(|i| ((i + 1) as u32, [0.0, -(i as f64) * 5.0]))
             .collect();
         let pkg_terms: Vec<(u32, String)> = (1..=12).map(|i| (i, i.to_string())).collect();
-        let pkg_refs: Vec<(u32, &str)> = pkg_terms
-            .iter()
-            .map(|(i, s)| (*i, s.as_str()))
-            .collect();
+        let pkg_refs: Vec<(u32, &str)> = pkg_terms.iter().map(|(i, s)| (*i, s.as_str())).collect();
         let mapping: Vec<(u32, u32)> = (1..=12).map(|i| (i, i)).collect();
         let units = vec![(1u32, "A", unit_pins)];
         component(
@@ -831,7 +821,12 @@ mod tests {
 
         // Root Sheet 1:
         // Sync sheet pins -> propagates bus-typed DATA[0..7] sheet pin automatically!
-        let synced = run(&mut engine, C::SyncSheetPins { symbol: sheet_symbol })?;
+        let synced = run(
+            &mut engine,
+            C::SyncSheetPins {
+                symbol: sheet_symbol,
+            },
+        )?;
         let pin_ids = match synced {
             Outcome::SheetPinsAdded { pins } => pins,
             _ => return Err(Error::Invalid("expected SheetPinsAdded".into())),
@@ -856,10 +851,7 @@ mod tests {
             &mut engine,
             C::AddBus {
                 sheet: Some(root),
-                points: vec![
-                    pt(40.0, pin_pos_mm[1]),
-                    pt(pin_pos_mm[0], pin_pos_mm[1]),
-                ],
+                points: vec![pt(40.0, pin_pos_mm[1]), pt(pin_pos_mm[0], pin_pos_mm[1])],
                 label: Some("DATA[7..0]".into()),
                 kind: BusKind::Vector {
                     base: "DATA".into(),
@@ -1252,4 +1244,3 @@ mod tests {
         Ok(())
     }
 }
-

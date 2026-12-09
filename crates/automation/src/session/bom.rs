@@ -157,7 +157,13 @@ impl Session {
         }
 
         // Also include every latest Part in the project library when no extra filter was given.
-        if params.query.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if params
+            .query
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
             for part in self.engine.project().library.latest_parts() {
                 project_candidates.push(PartRef::new(part.id, part.revision));
             }
@@ -598,10 +604,26 @@ mod tests {
                 moq: 1,
                 lifecycle: LifecycleStatus::Active,
                 breaks: vec![
-                    PriceBreak { min_qty: 1, unit_price_micros: 100_000, currency: Currency::Usd },
-                    PriceBreak { min_qty: 10, unit_price_micros: 50_000, currency: Currency::Usd },
-                    PriceBreak { min_qty: 100, unit_price_micros: 15_000, currency: Currency::Usd },
-                    PriceBreak { min_qty: 1000, unit_price_micros: 5_000, currency: Currency::Usd },
+                    PriceBreak {
+                        min_qty: 1,
+                        unit_price_micros: 100_000,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 10,
+                        unit_price_micros: 50_000,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 100,
+                        unit_price_micros: 15_000,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 1000,
+                        unit_price_micros: 5_000,
+                        currency: Currency::Usd,
+                    },
                 ],
                 fetched_at_unix: 1_700_000_000,
                 stale: false,
@@ -622,10 +644,22 @@ mod tests {
         let report: BomSupplyReport = serde_json::from_value(live["result"].clone())?;
         assert!(report.source_configured);
         assert!(!report.rollup.staleness.offline_only);
-        assert_eq!(report.rollup.for_quantity(1).map(|q| q.total_micros), Some(100_000));
-        assert_eq!(report.rollup.for_quantity(10).map(|q| q.total_micros), Some(500_000));
-        assert_eq!(report.rollup.for_quantity(100).map(|q| q.total_micros), Some(1_500_000));
-        assert_eq!(report.rollup.for_quantity(1000).map(|q| q.total_micros), Some(5_000_000));
+        assert_eq!(
+            report.rollup.for_quantity(1).map(|q| q.total_micros),
+            Some(100_000)
+        );
+        assert_eq!(
+            report.rollup.for_quantity(10).map(|q| q.total_micros),
+            Some(500_000)
+        );
+        assert_eq!(
+            report.rollup.for_quantity(100).map(|q| q.total_micros),
+            Some(1_500_000)
+        );
+        assert_eq!(
+            report.rollup.for_quantity(1000).map(|q| q.total_micros),
+            Some(5_000_000)
+        );
         Ok(())
     }
 
@@ -640,8 +674,7 @@ mod tests {
             .clone();
 
         // Assign primary part to R1
-        let primary_part =
-            publish_part_for(&mut engine, "R1", "PRIMARY-10K", "Yageo", None, None)?;
+        let primary_part = publish_part_for(&mut engine, "R1", "PRIMARY-10K", "Yageo", None, None)?;
         let rev = engine.revision();
         engine.apply(
             rev,
@@ -766,10 +799,8 @@ mod tests {
         else {
             return Err("expected DraftCreated for binding".into());
         };
-        let bad_binding_ref = sparksmith_core::ids::BindingRef::new(
-            bad_binding_id,
-            sparksmith_core::Revision::FIRST,
-        );
+        let bad_binding_ref =
+            sparksmith_core::ids::BindingRef::new(bad_binding_id, sparksmith_core::Revision::FIRST);
 
         bad_comp_def.representations = vec![bad_sym_ref];
         bad_comp_def.implementations = vec![bad_binding_ref];
@@ -795,10 +826,8 @@ mod tests {
                 close: false,
             }),
         )?;
-        let bad_comp_ref = sparksmith_core::ids::ComponentRef::new(
-            bad_comp_id,
-            sparksmith_core::Revision::FIRST,
-        );
+        let bad_comp_ref =
+            sparksmith_core::ids::ComponentRef::new(bad_comp_id, sparksmith_core::Revision::FIRST);
 
         let good_specs: Vec<RatedSpec> = instances::requirements(&engine.project().library, &r1)?
             .into_iter()

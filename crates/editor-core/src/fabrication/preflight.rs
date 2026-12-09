@@ -586,7 +586,9 @@ fn production_findings(project: &Project, drafts: &Drafts, items: &mut Vec<Prefl
                     "panel.invalid",
                     Severity::Error,
                     e.to_string(),
-                    Some("Fix or clear the panel spec with fab.panel_set or fab.panel_clear".into()),
+                    Some(
+                        "Fix or clear the panel spec with fab.panel_set or fab.panel_clear".into(),
+                    ),
                     Vec::new(),
                 ));
             }

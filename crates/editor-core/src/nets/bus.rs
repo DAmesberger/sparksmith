@@ -229,9 +229,7 @@ fn expand_members_inner(
                 if visited.contains(&key) {
                     return None;
                 }
-                let def = harnesses
-                    .iter()
-                    .find(|h| h.name.to_lowercase() == key)?;
+                let def = harnesses.iter().find(|h| h.name.to_lowercase() == key)?;
                 visited.insert(key.clone());
                 let nested_prefix = format!("{prefix}.{}", member.name);
                 expand_members_inner(
@@ -366,10 +364,7 @@ pub fn increment_vector_member(member: &str) -> Option<String> {
     let body = trimmed.strip_suffix(']')?;
     let base = &body[..open];
     let index_str = &body[open + 1..];
-    if base.is_empty()
-        || index_str.is_empty()
-        || !index_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    if base.is_empty() || index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let index: u16 = index_str.parse().ok()?;
@@ -379,11 +374,7 @@ pub fn increment_vector_member(member: &str) -> Option<String> {
 
 /// Given the `current` member just placed on `bus`, return the next member to prime
 /// in the UI (advancing `DATA[0]` -> `DATA[1]`, or stepping through `HarnessDefinition` members).
-pub fn next_member_name(
-    current: &str,
-    bus: &Bus,
-    harnesses: &[HarnessDefinition],
-) -> String {
+pub fn next_member_name(current: &str, bus: &Bus, harnesses: &[HarnessDefinition]) -> String {
     if let Some(members) = expand_bus_kind(&bus.kind, bus.label.as_deref(), harnesses)
         && !members.is_empty()
     {
@@ -511,14 +502,10 @@ pub fn vector_ranges_match(a: &BusKind, b: &BusKind) -> bool {
     match (a, b) {
         (
             BusKind::Vector {
-                start: s1,
-                end: e1,
-                ..
+                start: s1, end: e1, ..
             },
             BusKind::Vector {
-                start: s2,
-                end: e2,
-                ..
+                start: s2, end: e2, ..
             },
         ) => s1.min(e1) == s2.min(e2) && s1.max(e1) == s2.max(e2),
         _ => false,
@@ -662,7 +649,10 @@ mod tests {
             resolve_bus_member(&harness_bus.kind, None, "SCK", &defs),
             Some("SPI1.SCK".into())
         );
-        assert_eq!(next_member_name("SPI1.SCK", &harness_bus, &defs), "SPI1.MOSI");
+        assert_eq!(
+            next_member_name("SPI1.SCK", &harness_bus, &defs),
+            "SPI1.MOSI"
+        );
         assert_eq!(next_member_name("SPI1.CS", &harness_bus, &defs), "SPI1.SCK");
     }
 

@@ -656,7 +656,8 @@ fn solve_constrained(
     cap: f64,
     want: f64,
 ) -> Option<f64> {
-    let added = |a: f64| polyline_length(&local_constrained(style, length, bumps, a, s, 1.0)) - length;
+    let added =
+        |a: f64| polyline_length(&local_constrained(style, length, bumps, a, s, 1.0)) - length;
     if added(cap) + LENGTH_TOLERANCE_MM < want {
         return None;
     }
@@ -804,7 +805,9 @@ pub fn plan_in_region(
     region: Option<&[Point]>,
 ) -> Result<MeanderPlan> {
     let track = tuned_track(project, track_id)?;
-    if !want_mm.is_finite() || want_mm <= LENGTH_TOLERANCE_MM || want_mm > super::length::MAX_TUNE_MM
+    if !want_mm.is_finite()
+        || want_mm <= LENGTH_TOLERANCE_MM
+        || want_mm > super::length::MAX_TUNE_MM
     {
         return Err(Error::Invalid(
             "Length to add must be between 0.001 and 1000 mm".into(),
@@ -946,13 +949,22 @@ pub fn side_away_from_partner(project: &Project, track: &Track, partner_net: Id)
         if d > 3.0 {
             continue;
         }
-        let pmid = [0.5 * (pt.start[0] + pt.end[0]), 0.5 * (pt.start[1] + pt.end[1])];
+        let pmid = [
+            0.5 * (pt.start[0] + pt.end[0]),
+            0.5 * (pt.start[1] + pt.end[1]),
+        ];
         let signed = (pmid[0] - mid[0]) * nx + (pmid[1] - mid[1]) * ny;
         if nearest.is_none_or(|(bd, _)| d < bd) {
             nearest = Some((d, signed));
         }
     }
-    nearest.map(|(_, signed)| if signed >= 0.0 { Side::Right } else { Side::Left })
+    nearest.map(|(_, signed)| {
+        if signed >= 0.0 {
+            Side::Right
+        } else {
+            Side::Left
+        }
+    })
 }
 
 /// Plan a local differential-pair phase-matching bump on `track_id` strictly
@@ -1035,7 +1047,8 @@ fn offset_polyline(pts: &[Point], signed_offset: f64) -> Vec<Point> {
                 let ux = bx / blen;
                 let uy = by / blen;
                 let cos_half = (ux * n1[0] + uy * n1[1]).max(0.4);
-                let miter = (signed_offset / cos_half).clamp(-3.0 * signed_offset.abs(), 3.0 * signed_offset.abs());
+                let miter = (signed_offset / cos_half)
+                    .clamp(-3.0 * signed_offset.abs(), 3.0 * signed_offset.abs());
                 out.push([pts[i][0] + ux * miter, pts[i][1] + uy * miter]);
             }
         }
@@ -1153,9 +1166,9 @@ pub fn plan_pair_tandem_meander(
     let span = u_hi - u_lo;
     let envelope_w = pos_t.width + pitch;
     let s_min = envelope_w + track_clearance(project).max(pos_t.width);
-    let s = spacing
-        .map(|v| v.max(s_min))
-        .unwrap_or_else(|| (envelope_w + track_clearance(project).max(2.0 * pos_t.width)).max(s_min));
+    let s = spacing.map(|v| v.max(s_min)).unwrap_or_else(|| {
+        (envelope_w + track_clearance(project).max(2.0 * pos_t.width)).max(s_min)
+    });
     let cap = amplitude.unwrap_or(3.0 * s);
     let margin = s.max(envelope_w);
     let room = span - 2.0 * margin;
@@ -1192,14 +1205,20 @@ pub fn plan_pair_tandem_meander(
     for (style, side_sign, force_even) in candidates {
         let max_b = match style {
             ConstrainedStyle::Accordion => ((room / s).floor() as usize).min(MAX_BUMPS),
-            ConstrainedStyle::Trombone => (((room + s) / (2.0 * s)).floor() as usize).min(MAX_BUMPS),
+            ConstrainedStyle::Trombone => {
+                (((room + s) / (2.0 * s)).floor() as usize).min(MAX_BUMPS)
+            }
             ConstrainedStyle::Sawtooth => 0,
         };
         if max_b < if force_even { 2 } else { 1 } {
             continue;
         }
         for cur_cap in &caps {
-            let max_even = if force_even { max_b - (max_b % 2) } else { max_b };
+            let max_even = if force_even {
+                max_b - (max_b % 2)
+            } else {
+                max_b
+            };
             if max_even == 0 {
                 continue;
             }
@@ -1227,12 +1246,18 @@ pub fn plan_pair_tandem_meander(
             let mut pos_pts = offset_polyline(&center_board, pos_sign * half_pitch);
             let mut neg_pts = offset_polyline(&center_board, neg_sign * half_pitch);
             // Anchor exact ends so joints to neighboring tracks/pads remain exact.
-            if pos_pts.first().is_some_and(|&p| crate::geometry::distance(p, pos_t.start) > 1e-6) {
+            if pos_pts
+                .first()
+                .is_some_and(|&p| crate::geometry::distance(p, pos_t.start) > 1e-6)
+            {
                 pos_pts.insert(0, pos_t.start);
             } else if let Some(first) = pos_pts.first_mut() {
                 *first = pos_t.start;
             }
-            if pos_pts.last().is_some_and(|&p| crate::geometry::distance(p, pos_t.end) > 1e-6) {
+            if pos_pts
+                .last()
+                .is_some_and(|&p| crate::geometry::distance(p, pos_t.end) > 1e-6)
+            {
                 pos_pts.push(pos_t.end);
             } else if let Some(last) = pos_pts.last_mut() {
                 *last = pos_t.end;
@@ -1240,12 +1265,18 @@ pub fn plan_pair_tandem_meander(
             if !neg_same_dir {
                 neg_pts.reverse();
             }
-            if neg_pts.first().is_some_and(|&p| crate::geometry::distance(p, neg_t.start) > 1e-6) {
+            if neg_pts
+                .first()
+                .is_some_and(|&p| crate::geometry::distance(p, neg_t.start) > 1e-6)
+            {
                 neg_pts.insert(0, neg_t.start);
             } else if let Some(first) = neg_pts.first_mut() {
                 *first = neg_t.start;
             }
-            if neg_pts.last().is_some_and(|&p| crate::geometry::distance(p, neg_t.end) > 1e-6) {
+            if neg_pts
+                .last()
+                .is_some_and(|&p| crate::geometry::distance(p, neg_t.end) > 1e-6)
+            {
                 neg_pts.push(neg_t.end);
             } else if let Some(last) = neg_pts.last_mut() {
                 *last = neg_t.end;

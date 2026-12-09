@@ -394,7 +394,11 @@ impl StudioEnvironment {
                             2.0 * (x as f64 + ox) / n - 1.0,
                             2.0 * (y as f64 + oy) / n - 1.0,
                         );
-                        add(&mut c, rig.radiance_in(d, white).map(|v| v * calibration), 0.25);
+                        add(
+                            &mut c,
+                            rig.radiance_in(d, white).map(|v| v * calibration),
+                            0.25,
+                        );
                     }
                     sharp.push(c.map(|v| v as f32));
                 }
@@ -422,10 +426,7 @@ impl StudioEnvironment {
                         2.0 * (x as f64 + 0.5) / an - 1.0,
                         2.0 * (y as f64 + 0.5) / an - 1.0,
                     );
-                    ambient_texels.push(
-                        rig.ambient_in(d, white)
-                            .map(|v| (v * calibration) as f32),
-                    );
+                    ambient_texels.push(rig.ambient_in(d, white).map(|v| (v * calibration) as f32));
                 }
             }
         }

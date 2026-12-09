@@ -219,8 +219,8 @@ pub fn run_wavefront_cpu(input: &WavefrontGridInput) -> Result<WavefrontOutput, 
                 let span_y = (max_y - min_y) + 1;
                 let on_hv = (y == net.src_y) || (x == net.dst_x);
                 let on_vh = (x == net.src_x) || (y == net.dst_y);
-                let l_prob = (if on_hv { 0.5_f32 } else { 0.0 })
-                    + (if on_vh { 0.5_f32 } else { 0.0 });
+                let l_prob =
+                    (if on_hv { 0.5_f32 } else { 0.0 }) + (if on_vh { 0.5_f32 } else { 0.0 });
                 let bbox_prob = ((span_x + span_y - 1) as f32) / ((span_x * span_y) as f32);
                 let contrib = (0.5 * l_prob + 0.5 * bbox_prob) / span_l;
                 demand += contrib * net.weight;

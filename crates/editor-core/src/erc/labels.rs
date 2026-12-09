@@ -241,10 +241,7 @@ fn check_bus_pair(
     out: &mut Vec<Finding>,
 ) {
     match (a.kind, b.kind) {
-        (
-            BusKind::Vector { base: ba, .. },
-            BusKind::Vector { base: bb, .. },
-        ) => {
+        (BusKind::Vector { base: ba, .. }, BusKind::Vector { base: bb, .. }) => {
             if !ba.eq_ignore_ascii_case(bb) || !nets::bus::vector_ranges_match(a.kind, b.kind) {
                 out.push(Finding::new(
                     FindingCode::ErcBusWidthMismatch,
@@ -271,9 +268,7 @@ fn check_bus_pair(
             if !ha.eq_ignore_ascii_case(hb) || !same_members {
                 out.push(Finding::new(
                     FindingCode::ErcHarnessMismatch,
-                    format!(
-                        "Harness mismatch on {context}: {ha} does not match {hb}.",
-                    ),
+                    format!("Harness mismatch on {context}: {ha} does not match {hb}.",),
                     objects,
                 ));
             }
@@ -494,8 +489,7 @@ fn buses(project: &Project, out: &mut Vec<Finding>) {
                             ],
                         ));
                     }
-                    (Some(BusKind::Vector { .. }), None)
-                    | (None, Some(BusKind::Vector { .. })) => {
+                    (Some(BusKind::Vector { .. }), None) | (None, Some(BusKind::Vector { .. })) => {
                         out.push(Finding::new(
                             FindingCode::ErcBusWidthMismatch,
                             format!(
@@ -563,10 +557,7 @@ fn buses(project: &Project, out: &mut Vec<Finding>) {
         let has_label = project.labels.iter().any(|l| {
             l.sheet == b.sheet
                 && l.bus.is_some()
-                && nets::bus::point_on_bus_nm(
-                    [l.position.x_nm.get(), l.position.y_nm.get()],
-                    b,
-                )
+                && nets::bus::point_on_bus_nm([l.position.x_nm.get(), l.position.y_nm.get()], b)
         });
         let has_pin = project.sheet_symbols.iter().any(|s| {
             s.sheet == b.sheet
@@ -574,7 +565,10 @@ fn buses(project: &Project, out: &mut Vec<Finding>) {
                     .iter()
                     .any(|p| p.bus.is_some() && nets::bus::point_on_bus_nm(s.pin_position_nm(p), b))
         });
-        let has_touch = project.buses.iter().any(|o| nets::bus::buses_touch_nm(b, o));
+        let has_touch = project
+            .buses
+            .iter()
+            .any(|o| nets::bus::buses_touch_nm(b, o));
         if !has_entry && !has_label && !has_pin && !has_touch {
             let bus_name = b
                 .label

@@ -97,7 +97,8 @@ impl HubTransport {
     }
 
     pub(crate) fn new(registry_url: &str, token: Secret) -> Result<Self, HubError> {
-        let endpoint = Endpoint::parse(registry_url).map_err(|e| HubError::Config(e.to_string()))?;
+        let endpoint =
+            Endpoint::parse(registry_url).map_err(|e| HubError::Config(e.to_string()))?;
         endpoint
             .check_key_allowed()
             .map_err(|e| HubError::Config(e.to_string()))?;
@@ -117,11 +118,7 @@ impl HubTransport {
         route: &Route,
         body: Option<&[u8]>,
     ) -> Result<T, HubError> {
-        let raw = self.request(
-            route,
-            body.map(|b| (b, "application/json")),
-            &[],
-        )?;
+        let raw = self.request(route, body.map(|b| (b, "application/json")), &[])?;
         sparksmith_hub_contract::decode_reply(route, &raw)
             .map_err(|e| HubError::Http(format!("invalid reply for {}: {e}", route.path())))
     }
@@ -166,9 +163,7 @@ impl HubTransport {
                     &url,
                     &bearer,
                     &token_clean,
-                    payload
-                        .as_ref()
-                        .map(|(b, ct)| (b.as_slice(), ct.as_str())),
+                    payload.as_ref().map(|(b, ct)| (b.as_slice(), ct.as_str())),
                     &headers,
                     limit,
                     silence,
@@ -772,10 +767,7 @@ mod tests {
             (204, "application/json", Vec::new()),
         ])?;
 
-        let client = HubReviewClient::new(
-            &base,
-            Secret::new("ssp_test_token").ok_or("token")?,
-        )?;
+        let client = HubReviewClient::new(&base, Secret::new("ssp_test_token").ok_or("token")?)?;
         let pref = sample_project()?;
         let sha = ContentHash::parse(SAMPLE_SHA).ok_or("sha")?;
         let slug = DocSlug::parse("power-tree").ok_or("slug")?;
@@ -838,7 +830,8 @@ mod tests {
         };
         assert!(err.is_read_only());
 
-        let asset = client.upload_doc_asset(&pref, &slug, "report.pdf", "application/pdf", b"%PDF")?;
+        let asset =
+            client.upload_doc_asset(&pref, &slug, "report.pdf", "application/pdf", b"%PDF")?;
         assert_eq!(asset.id, 9);
         let bytes = client.download_doc_asset(&pref, &slug, 9)?;
         assert_eq!(bytes, b"%PDF");
@@ -864,14 +857,11 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "x-filename" && v == "report.pdf")
         );
-        assert!(
-            recorded
+        assert!(recorded.iter().all(|r| {
+            r.headers
                 .iter()
-                .all(|r| r
-                    .headers
-                    .iter()
-                    .any(|(k, v)| k == "authorization" && v == "Bearer ssp_test_token"))
-        );
+                .any(|(k, v)| k == "authorization" && v == "Bearer ssp_test_token")
+        }));
         Ok(())
     }
 
@@ -900,10 +890,7 @@ mod tests {
             ),
         ])?;
 
-        let client = HubReviewClient::new(
-            &base,
-            Secret::new("ssp_ai_token").ok_or("token")?,
-        )?;
+        let client = HubReviewClient::new(&base, Secret::new("ssp_ai_token").ok_or("token")?)?;
         let pref = sample_project()?;
 
         let acct = client.fetch_account_ai_preferences()?;

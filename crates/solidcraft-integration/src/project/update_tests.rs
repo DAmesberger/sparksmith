@@ -158,7 +158,11 @@ fn tiled_native_slab_matches_untiled_volume_and_bounds() -> Result<()> {
         &outline,
         crate::native::NATIVE_TILE_MM,
     )?;
-    assert_eq!(names.len(), 4, "24x24 mm on 12 mm grid yields 4 tile bodies");
+    assert_eq!(
+        names.len(),
+        4,
+        "24x24 mm on 12 mm grid yields 4 tile bodies"
+    );
     let tiled_world = tiled.world_state()?;
     let mut tiled_vol = 0.0_f64;
     let mut lo = [f64::INFINITY; 3];

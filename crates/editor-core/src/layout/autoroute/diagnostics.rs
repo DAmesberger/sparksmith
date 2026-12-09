@@ -14,7 +14,9 @@ use crate::diagnostics::ObjectRef;
 use crate::geometry::{Point, distance};
 use crate::ids::{Id, TerminalId};
 use crate::layout::connectivity::CopperGraph;
-use crate::layout::return_path::{ReferencePlaneIndex, ReturnPathStatus, net_reference_requirement};
+use crate::layout::return_path::{
+    ReferencePlaneIndex, ReturnPathStatus, net_reference_requirement,
+};
 use crate::layout::route_space::RouteSpace;
 use crate::model::floorplan::{CorridorNetGroup, PlanCorridor};
 use crate::model::{CopperLayer, Project};
@@ -550,17 +552,18 @@ fn analyze_bottleneck_parts(
     overflows: &[PortalOverflow],
 ) -> Vec<BottleneckPart> {
     let mut hits_by_inst: BTreeMap<Id, (usize, BTreeSet<Id>, Vec<Point>)> = BTreeMap::new();
-    let record_side = |obs: &CutObstacle,
-                       mid: Point,
-                       nets: &[Id],
-                       map: &mut BTreeMap<Id, (usize, BTreeSet<Id>, Vec<Point>)>| {
-        if let Some(ObjectRef::Pad { instance, .. }) = obs.object {
-            let entry = map.entry(instance).or_default();
-            entry.0 += 1;
-            entry.1.extend(nets.iter().copied());
-            entry.2.push(mid);
-        }
-    };
+    let record_side =
+        |obs: &CutObstacle,
+         mid: Point,
+         nets: &[Id],
+         map: &mut BTreeMap<Id, (usize, BTreeSet<Id>, Vec<Point>)>| {
+            if let Some(ObjectRef::Pad { instance, .. }) = obs.object {
+                let entry = map.entry(instance).or_default();
+                entry.0 += 1;
+                entry.1.extend(nets.iter().copied());
+                entry.2.push(mid);
+            }
+        };
     for ov in overflows {
         record_side(&ov.side_a, ov.midpoint, &ov.nets, &mut hits_by_inst);
         record_side(&ov.side_b, ov.midpoint, &ov.nets, &mut hits_by_inst);
@@ -593,10 +596,8 @@ fn analyze_bottleneck_parts(
         let Some(inst) = project.instance(inst_id) else {
             continue;
         };
-        let (cut_hits, affected_set, cut_pts) = hits_by_inst
-            .get(&inst_id)
-            .cloned()
-            .unwrap_or_default();
+        let (cut_hits, affected_set, cut_pts) =
+            hits_by_inst.get(&inst_id).cloned().unwrap_or_default();
 
         // Evaluate 0 / 90 / 180 / 270 degree rotations of `inst_id` for airwire
         // crossing count and HPWL wirelength!
@@ -612,12 +613,9 @@ fn analyze_bottleneck_parts(
                 let red = cur_crossings.saturating_sub(cr);
                 let delta = hpwl - cur_hpwl;
                 // Strictly better if fewer crossings, OR same crossings and >= 1.5 mm shorter HPWL.
-                let strictly_better =
-                    cr < cur_crossings || (cr == cur_crossings && delta < -1.5);
+                let strictly_better = cr < cur_crossings || (cr == cur_crossings && delta < -1.5);
                 if strictly_better
-                    && best_rot.is_none_or(|(_, br, bd)| {
-                        red > br || (red == br && delta < bd)
-                    })
+                    && best_rot.is_none_or(|(_, br, bd)| red > br || (red == br && delta < bd))
                 {
                     best_rot = Some((deg, red, delta));
                 }
@@ -778,10 +776,8 @@ fn synthesize_repair_options(
     // 1. Narrow or genuinely congested corridors -> ReshapeCorridor.
     for ct in corridors {
         let corridor_congested = ct.open_nets > 0
-            || (!ct.nets_left_corridor.is_empty()
-                && overflows.iter().any(|o| o.layer == ct.layer));
-        let needs_widen =
-            ct.required_width_mm > ct.planned_width_mm + 0.02 || corridor_congested;
+            || (!ct.nets_left_corridor.is_empty() && overflows.iter().any(|o| o.layer == ct.layer));
+        let needs_widen = ct.required_width_mm > ct.planned_width_mm + 0.02 || corridor_congested;
         if needs_widen {
             let target = if corridor_congested {
                 ct.required_width_mm
@@ -826,10 +822,9 @@ fn synthesize_repair_options(
                 || (ls.saturation_ratio >= 0.50 && ls.saturation_ratio > alt_sat + 0.20)
             {
                 // Find a corridor on `ls.layer` that could move to `alt_layer`.
-                if let Some(corr) = corridors
-                    .iter()
-                    .find(|c| c.layer == ls.layer && (c.open_nets > 0 || !c.nets_left_corridor.is_empty()))
-                {
+                if let Some(corr) = corridors.iter().find(|c| {
+                    c.layer == ls.layer && (c.open_nets > 0 || !c.nets_left_corridor.is_empty())
+                }) {
                     options.push(RepairOption::ChangeLayer {
                         corridor_id: Some(corr.corridor_id),
                         nets: corr.nets_left_corridor.clone(),
@@ -955,7 +950,8 @@ fn synthesize_declared_pin_swap_options(project: &Project, out: &mut Vec<RepairO
             if group_pads.len() < 2 {
                 continue;
             }
-            let (cur_cr, cur_hpwl) = eval_swap_group_metrics(&all_pads, pl.instance, &group_pads, None);
+            let (cur_cr, cur_hpwl) =
+                eval_swap_group_metrics(&all_pads, pl.instance, &group_pads, None);
             let mut best: Option<(TerminalId, TerminalId, usize, f64)> = None;
             for i in 0..group_pads.len() {
                 for j in (i + 1)..group_pads.len() {
@@ -974,9 +970,7 @@ fn synthesize_declared_pin_swap_options(project: &Project, out: &mut Vec<RepairO
                     let delta = hpwl - cur_hpwl;
                     let better = cr < cur_cr || (cr == cur_cr && delta < -1.0);
                     if better
-                        && best.is_none_or(|(_, _, br, bd)| {
-                            red > br || (red == br && delta < bd)
-                        })
+                        && best.is_none_or(|(_, _, br, bd)| red > br || (red == br && delta < bd))
                     {
                         best = Some((ta, tb, red, delta));
                     }

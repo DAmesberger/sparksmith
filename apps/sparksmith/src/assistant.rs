@@ -518,9 +518,10 @@ impl Assistant {
             .stick_to_bottom(self.follow)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let has_open_proposals = engine.project().floorplan.proposals.iter().any(|p| {
-                    p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
-                });
+                let has_open_proposals =
+                    engine.project().floorplan.proposals.iter().any(|p| {
+                        p.status == sparksmith_core::model::floorplan::ProposalStatus::Open
+                    });
                 if self.conversation.items.is_empty() && !has_open_proposals {
                     render_guided_starters(ui, cards, &mut actions);
                 }
@@ -751,10 +752,8 @@ impl Assistant {
             .map(|meta| meta.knowledge.iter().map(String::as_str).collect())
             .unwrap_or_default();
         let telemetry = if connected_relay {
-            self.conversation
-                .relay_telemetry
-                .as_ref()
-                .map(|meta| mission_cards::RelayTelemetryView {
+            self.conversation.relay_telemetry.as_ref().map(|meta| {
+                mission_cards::RelayTelemetryView {
                     mode: meta.mode.as_deref(),
                     harness: meta.harness.as_deref(),
                     tier: meta.tier.as_deref(),
@@ -762,7 +761,8 @@ impl Assistant {
                     knowledge: &knowledge_refs,
                     cache: meta.cache.as_deref(),
                     compacted: meta.compacted,
-                })
+                }
+            })
         } else {
             None
         };
@@ -1046,13 +1046,13 @@ impl Assistant {
                             detail: &it.detail,
                         })
                         .collect();
-                    let snapshot = card.snapshot.map(|(tex, width, height)| {
-                        mission_cards::SnapshotPreview {
-                            texture: egui::TextureId::Managed(tex),
-                            width,
-                            height,
-                        }
-                    });
+                    let snapshot =
+                        card.snapshot
+                            .map(|(tex, width, height)| mission_cards::SnapshotPreview {
+                                texture: egui::TextureId::Managed(tex),
+                                width,
+                                height,
+                            });
                     let view = mission_cards::VisualCritiqueFabView {
                         title: &card.title,
                         snapshot,

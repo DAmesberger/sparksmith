@@ -1277,14 +1277,14 @@ impl LinkedDesign {
                     continue;
                 }
 
-                let c0 = (((tx0 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1)
-                    as usize;
-                let c1 = (((tx1 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1)
-                    as usize;
-                let r0 = (((ty0 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1)
-                    as usize;
-                let r1 = (((ty1 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1)
-                    as usize;
+                let c0 =
+                    (((tx0 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1) as usize;
+                let c1 =
+                    (((tx1 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1) as usize;
+                let r0 =
+                    (((ty0 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1) as usize;
+                let r1 =
+                    (((ty1 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1) as usize;
 
                 let inset = step * 0.1;
                 for row in r0..=r1 {

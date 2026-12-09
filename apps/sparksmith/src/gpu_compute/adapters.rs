@@ -170,11 +170,7 @@ impl WavefrontBackend for GpuWavefrontAdapter {
                 .then(a.portal_id.cmp(&b.portal_id))
         });
         hotspots.truncate(64);
-        let max_cell_demand = out
-            .demand
-            .iter()
-            .copied()
-            .fold(0.0_f32, f32::max);
+        let max_cell_demand = out.demand.iter().copied().fold(0.0_f32, f32::max);
 
         WavefrontCongestionMap {
             grid_nx: nx as usize,

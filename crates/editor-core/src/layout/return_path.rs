@@ -283,10 +283,8 @@ impl ReferencePlaneIndex {
                 }
             }
 
-            let relieved_here = !covered_here
-                && relief_discs
-                    .iter()
-                    .any(|&(c, r)| distance(pt, c) <= r);
+            let relieved_here =
+                !covered_here && relief_discs.iter().any(|&(c, r)| distance(pt, c) <= r);
 
             if covered_here || relieved_here {
                 run_uncovered_mm = 0.0;
@@ -430,11 +428,17 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
             continue;
         }
 
-        let net_pads = pads_by_net.get(&track.net).map(Vec::as_slice).unwrap_or(&[]);
+        let net_pads = pads_by_net
+            .get(&track.net)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let (trim_a, trim_b) = pad_entry_trims(
             track,
             net_pads,
-            vias_by_net.get(&track.net).map(Vec::as_slice).unwrap_or(&[]),
+            vias_by_net
+                .get(&track.net)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
         );
         let gap_thresh = if strict {
             MIN_GAP_REPORT_MM
@@ -488,10 +492,11 @@ pub fn findings(project: &Project, graph: &CopperGraph) -> Vec<Finding> {
             ReturnPathStatus::Gap { .. } => {}
             ReturnPathStatus::NoAdjacentPlane if strict => {
                 let len = distance(track.start, track.end);
-                let entry =
-                    worst_gap
-                        .entry((track.net, track.layer))
-                        .or_insert((len, track.id, track.layer));
+                let entry = worst_gap.entry((track.net, track.layer)).or_insert((
+                    len,
+                    track.id,
+                    track.layer,
+                ));
                 if len > entry.0 {
                     *entry = (len, track.id, track.layer);
                 }
@@ -640,10 +645,13 @@ mod tests {
         );
         project.rules = engine.project().rules.clone();
         let class_id = project.rules.net_classes[0].id;
-        project.rules.assignments.push(crate::rules::NetClassAssignment {
-            net: 2,
-            class: class_id,
-        });
+        project
+            .rules
+            .assignments
+            .push(crate::rules::NetClassAssignment {
+                net: 2,
+                class: class_id,
+            });
 
         // Two separate pours on Inner(1) with a 2 mm split gap between x=14 and x=16,
         // belonging to two different nets (net 1 on left, net 3 on right).
@@ -746,6 +754,9 @@ mod tests {
         });
         let graph3 = CopperGraph::of(&project);
         let clean = findings(&project, &graph3);
-        assert!(clean.is_empty(), "expected 0 findings over solid plane, got: {clean:?}");
+        assert!(
+            clean.is_empty(),
+            "expected 0 findings over solid plane, got: {clean:?}"
+        );
     }
 }

@@ -279,9 +279,7 @@ impl BuiltinParts {
                             candidates.push(alias);
                         }
                     }
-                    candidates
-                        .iter()
-                        .any(|m| text.contains(m.as_str()))
+                    candidates.iter().any(|m| text.contains(m.as_str()))
                 })
             })
             .collect()

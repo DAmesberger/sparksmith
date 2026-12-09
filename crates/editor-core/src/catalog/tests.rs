@@ -1257,7 +1257,12 @@ fn golden_catalog() -> Result<Index> {
                 pitch: Some(0.6),
                 body: Some([0.6, 0.3, 0.25]),
             }],
-            vec![rated_qty("Resistance", 1e3, "1 kΩ", SpecMeaning::ExactNominal)?],
+            vec![rated_qty(
+                "Resistance",
+                1e3,
+                "1 kΩ",
+                SpecMeaning::ExactNominal,
+            )?],
         ),
         // 11. Step-down DC-DC converter (found via "buck")
         make_part(
@@ -1332,7 +1337,9 @@ fn golden_track7_tier1_smart_parametric_search() -> TestResult {
         "{chip_labels:?}"
     );
     assert!(
-        chip_labels.iter().any(|c| c.contains("600 mA") && c.contains("500 mA")),
+        chip_labels
+            .iter()
+            .any(|c| c.contains("600 mA") && c.contains("500 mA")),
         "{chip_labels:?}"
     );
     assert!(
@@ -1378,17 +1385,37 @@ fn golden_track7_tier1_smart_parametric_search() -> TestResult {
 
     // 5. "0603" <-> "1608M" bidirectional package normalization, without matching 0201 ("0603 metric")!
     let pkg_imp = search(&idx, "0603")?;
-    let imp_mpns: Vec<Option<&str>> = pkg_imp.results.iter().map(|h| h.entry.mpn.as_deref()).collect();
-    assert!(imp_mpns.contains(&Some("GRM1885C1H104J")), "0603 finds 1608M: {imp_mpns:?}");
-    assert!(imp_mpns.contains(&Some("RC0603FR-0710KL")), "0603 finds 0603: {imp_mpns:?}");
+    let imp_mpns: Vec<Option<&str>> = pkg_imp
+        .results
+        .iter()
+        .map(|h| h.entry.mpn.as_deref())
+        .collect();
+    assert!(
+        imp_mpns.contains(&Some("GRM1885C1H104J")),
+        "0603 finds 1608M: {imp_mpns:?}"
+    );
+    assert!(
+        imp_mpns.contains(&Some("RC0603FR-0710KL")),
+        "0603 finds 0603: {imp_mpns:?}"
+    );
     assert!(
         !imp_mpns.contains(&Some("RC0201FR-071KL")),
         "imperial 0603 must not match 0201 (0603 metric): {imp_mpns:?}"
     );
     let pkg_met = search(&idx, "1608M")?;
-    let met_mpns: Vec<Option<&str>> = pkg_met.results.iter().map(|h| h.entry.mpn.as_deref()).collect();
-    assert!(met_mpns.contains(&Some("RC0603FR-0710KL")), "1608M finds 0603: {met_mpns:?}");
-    assert!(met_mpns.contains(&Some("GRM1885C1H104J")), "1608M finds 1608M: {met_mpns:?}");
+    let met_mpns: Vec<Option<&str>> = pkg_met
+        .results
+        .iter()
+        .map(|h| h.entry.mpn.as_deref())
+        .collect();
+    assert!(
+        met_mpns.contains(&Some("RC0603FR-0710KL")),
+        "1608M finds 0603: {met_mpns:?}"
+    );
+    assert!(
+        met_mpns.contains(&Some("GRM1885C1H104J")),
+        "1608M finds 1608M: {met_mpns:?}"
+    );
 
     // 6. Ontology synonyms: "buck", "op-amp", "TVS", "decoupling cap", "NP0" -> "C0G".
     assert_eq!(
@@ -1413,16 +1440,16 @@ fn golden_track7_tier1_smart_parametric_search() -> TestResult {
         names(&decap)
     );
     let np0 = search(&idx, "NP0")?;
-    assert_eq!(
-        np0.results[0].entry.mpn.as_deref(),
-        Some("GRM1885C1H104J")
-    );
+    assert_eq!(np0.results[0].entry.mpn.as_deref(), Some("GRM1885C1H104J"));
 
     // 7. Typo recovery: "resister 0603" -> finds chip resistor + did_you_mean!
     let typo = search(&idx, "resister 0603")?;
     assert!(typo.relaxed, "expected relaxed typo fallback");
     assert_eq!(typo.did_you_mean.as_deref(), Some("resistor 0603"));
-    assert_eq!(typo.results[0].entry.mpn.as_deref(), Some("RC0603FR-0710KL"));
+    assert_eq!(
+        typo.results[0].entry.mpn.as_deref(),
+        Some("RC0603FR-0710KL")
+    );
 
     // 8. Compact & fuzzy MPN: "AP2112K33" and "AP2112K32" -> "AP2112K-3.3TRG1"!
     let mpn_compact = search(&idx, "AP2112K33")?;
@@ -1438,7 +1465,10 @@ fn golden_track7_tier1_smart_parametric_search() -> TestResult {
 
     // 9. Bare tolerance "10k 1% 0603" matches the 10k 1% 0603 resistor!
     let tol_q = search(&idx, "10k 1% 0603")?;
-    assert_eq!(tol_q.results[0].entry.mpn.as_deref(), Some("RC0603FR-0710KL"));
+    assert_eq!(
+        tol_q.results[0].entry.mpn.as_deref(),
+        Some("RC0603FR-0710KL")
+    );
 
     Ok(())
 }
@@ -1502,7 +1532,9 @@ fn golden_order_independent_generic_passives() -> TestResult {
         .collect();
     assert!(vals3.contains(&("Resistance", "10 kΩ")), "{vals3:?}");
     assert!(
-        vals3.iter().any(|(f, t)| *f == "Tolerance" && t.contains("1")),
+        vals3
+            .iter()
+            .any(|(f, t)| *f == "Tolerance" && t.contains("1")),
         "{vals3:?}"
     );
     Ok(())

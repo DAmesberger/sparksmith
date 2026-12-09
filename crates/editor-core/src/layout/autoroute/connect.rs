@@ -22,9 +22,7 @@ use crate::layout::posture::Posture;
 use crate::layout::return_path::net_reference_requirement;
 use crate::layout::route_space::RouteSpace;
 use crate::layout::router::{self, RouteIndex, RouteMode, RoutePlan, RouteStepRequest};
-use crate::layout::{
-    self, CURVE_SLACK_MM, EPS, ViaRequest, WorldPad, apply_routes, via_class,
-};
+use crate::layout::{self, CURVE_SLACK_MM, EPS, ViaRequest, WorldPad, apply_routes, via_class};
 use crate::library::{PadKind, PasteRule};
 use crate::model::fill::FillRegion;
 use crate::model::{CopperLayer, Project, Track, ViaFill, ViaSpan};
@@ -1001,8 +999,7 @@ pub(crate) fn connect_pad_pair_cached(
                         && let Some(tb) = crate::geometry::Bounds::of([bt.start, bt.end])
                     {
                         let mut near = Vec::new();
-                        ls.portal_grid
-                            .near(&tb, bt.width * 0.5 + 0.5, &mut near);
+                        ls.portal_grid.near(&tb, bt.width * 0.5 + 0.5, &mut near);
                         for pid in near {
                             if let Some(p) = ls.portals.get(pid)
                                 && crate::geometry::segments_gap(p.a, p.b, bt.start, bt.end)
@@ -1121,16 +1118,14 @@ pub(crate) fn connect_pad_pair_cached(
                             // Blocking track was added incrementally after `space` was
                             // built: ban its nearby portals directly via `portal_grid`.
                             let mut near = Vec::new();
-                            ls.portal_grid
-                                .near(&tb, bt.width * 0.5 + 0.5, &mut near);
+                            ls.portal_grid.near(&tb, bt.width * 0.5 + 0.5, &mut near);
                             for pid in near {
                                 if let Some(p) = ls.portals.get(pid)
                                     && crate::geometry::segments_gap(p.a, p.b, bt.start, bt.end)
                                         <= bt.width * 0.5 + 0.35
                                 {
                                     failed_portals.push((ls.layer, p.id));
-                                    banned_any |=
-                                        params.banned_portals.insert((ls.layer, p.id));
+                                    banned_any |= params.banned_portals.insert((ls.layer, p.id));
                                 }
                             }
                         }
@@ -1576,12 +1571,7 @@ fn step_layer_change(
 
     let index = RouteIndex::of(cand);
     let rules = BoardRules::of(cand);
-    let via_via_clear = rules.clearance(
-        CopperObject::Via,
-        Some(net),
-        CopperObject::Via,
-        None,
-    );
+    let via_via_clear = rules.clearance(CopperObject::Via, Some(net), CopperObject::Via, None);
     let via_hole_clear = rules.clearance(
         CopperObject::ViaHole,
         Some(net),
@@ -1688,13 +1678,7 @@ pub(crate) fn route_pair_connect(
     pair_id: DiffPairId,
     request: &RouteConnectRequest,
 ) -> Result<ConnectReport> {
-    route_pair_connect_with_context(
-        project,
-        pair_id,
-        request,
-        &PortalPricing::default(),
-        None,
-    )
+    route_pair_connect_with_context(project, pair_id, request, &PortalPricing::default(), None)
 }
 
 pub(crate) fn route_pair_connect_with_context(
@@ -3795,11 +3779,7 @@ fn adds_drc_defect(before: &LocalDrcAnchor, after: &Project) -> bool {
             CopperObject::BoardEdge,
             None,
         );
-        if before
-            .edges
-            .verdict(&CopperRing::of_track(t), edge_clear)
-            != EdgeVerdict::Clear
-        {
+        if before.edges.verdict(&CopperRing::of_track(t), edge_clear) != EdgeVerdict::Clear {
             return true;
         }
     }

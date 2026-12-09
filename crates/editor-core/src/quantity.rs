@@ -322,7 +322,9 @@ impl UnitSet {
         // `MOhm` -> mega + Ohm, preserving `m` vs `M` strictly).
         if let Some((factor, rest)) = split_search_prefix(text)
             && !rest.is_empty()
-            && let Some(unit) = self.unit_search(rest, unit_aliases).filter(|u| u.si_prefixes)
+            && let Some(unit) = self
+                .unit_search(rest, unit_aliases)
+                .filter(|u| u.si_prefixes)
         {
             return Some(ResolvedUnit {
                 factor: factor * unit.scale,

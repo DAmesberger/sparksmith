@@ -17,8 +17,8 @@ use super::panel::{self, ResolvedPanel, UnitOverhang};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::Bounds;
 use crate::model::panel::{
-    DepanelMethod, MouseBiteSpec, PanelEdge, PanelFiducial, PanelLayout, PanelRationale,
-    PanelSpec, PanelToolingHole, PerimeterRails,
+    DepanelMethod, MouseBiteSpec, PanelEdge, PanelFiducial, PanelLayout, PanelRationale, PanelSpec,
+    PanelToolingHole, PerimeterRails,
 };
 use crate::model::{BoardShape, Layer, Project};
 use crate::units::{Nm, PointNm};
@@ -163,10 +163,10 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
     let east_ov = edge_overhang_nm(&edge_hazards, PanelEdge::East);
     let west_ov = edge_overhang_nm(&edge_hazards, PanelEdge::West);
 
-    let forbid_h = forbidden_edges.contains(&PanelEdge::North)
-        || forbidden_edges.contains(&PanelEdge::South);
-    let forbid_v = forbidden_edges.contains(&PanelEdge::East)
-        || forbidden_edges.contains(&PanelEdge::West);
+    let forbid_h =
+        forbidden_edges.contains(&PanelEdge::North) || forbidden_edges.contains(&PanelEdge::South);
+    let forbid_v =
+        forbidden_edges.contains(&PanelEdge::East) || forbidden_edges.contains(&PanelEdge::West);
 
     // Determine candidate grid sizes `(cols, rows)`.
     let candidates_dims = candidate_grid_dims(
@@ -226,7 +226,8 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
             let util = i64::from(resolved.utilization_ppm());
             let passed_bonus = if report.passed() { 10_000_000i64 } else { 0 };
             let count_bonus = (resolved.slots.len() as i64) * 50_000;
-            let score = passed_bonus + util + count_bonus - (report.findings.len() as i64) * 1_000_000;
+            let score =
+                passed_bonus + util + count_bonus - (report.findings.len() as i64) * 1_000_000;
             let findings: Vec<String> = report.findings.iter().map(|f| f.message.clone()).collect();
 
             if best.as_ref().is_none_or(|(b, _, _, _)| score > *b) {
@@ -237,7 +238,8 @@ pub fn suggest(project: &Project, request: &PanelSuggestRequest) -> Result<Panel
 
     let (_, mut spec, resolved, check_findings) = best.ok_or_else(|| {
         Error::Invalid(
-            "fabrication.panel_suggest: unable to construct a valid panel within size limits".into(),
+            "fabrication.panel_suggest: unable to construct a valid panel within size limits"
+                .into(),
         )
     })?;
     let util_ppm = resolved.utilization_ppm();
@@ -355,7 +357,11 @@ fn min_copper_edge_gaps_mm(project: &Project, unit_bounds: Bounds) -> [f64; 4] {
         gaps[3] = gaps[3].min((b.min[0] - unit_bounds.min[0]).max(0.0));
     };
     for t in &project.tracks {
-        consider(Bounds::point(t.start).including(t.end).inflated(t.width * 0.5));
+        consider(
+            Bounds::point(t.start)
+                .including(t.end)
+                .inflated(t.width * 0.5),
+        );
     }
     for v in &project.vias {
         consider(Bounds::point(v.position).inflated(v.diameter * 0.5));
@@ -425,7 +431,9 @@ fn candidate_grid_dims(
     let mut dims = Vec::new();
     for &c in &cols_range {
         for &r in &rows_range {
-            if c * r >= 2 || (req_cols.is_some() && req_rows.is_some()) || (max_c == 1 && max_r == 1)
+            if c * r >= 2
+                || (req_cols.is_some() && req_rows.is_some())
+                || (max_c == 1 && max_r == 1)
             {
                 dims.push((c, r));
             }
@@ -472,7 +480,8 @@ fn candidate_strategies(
     let single_v_ov = (east_ov > 0) ^ (west_ov > 0);
 
     // 1. Pure V-score (only when no edge forbids V-score!)
-    if !forbid_h && !forbid_v && matches!(pref, DepanelPreference::Auto | DepanelPreference::VScore) {
+    if !forbid_h && !forbid_v && matches!(pref, DepanelPreference::Auto | DepanelPreference::VScore)
+    {
         out.push(Strategy {
             depanel: StrategyKind::VScore,
             alt_rows_180: false,
@@ -626,7 +635,11 @@ fn build_candidate_spec(
         let ov_need = if strat.alt_cols_180 {
             if cols <= 2 {
                 // Row/col 0 faces outward, col 1 rotated 180° faces outward -> clean internal seam!
-                if east_ov > 0 { 0 } else { 2 * west_ov + clear_pad_nm }
+                if east_ov > 0 {
+                    0
+                } else {
+                    2 * west_ov + clear_pad_nm
+                }
             } else {
                 2 * east_ov.max(west_ov) + clear_pad_nm
             }
@@ -665,14 +678,23 @@ fn build_candidate_spec(
         right_nm: Nm::new(if strat.rails_lr { rail_nm } else { 0 })?,
     };
 
-    let panel_w_nm =
-        rails.left_nm.get() + i64::from(cols.saturating_sub(1)) * pitch_x_nm.get() + unit_w_nm + rails.right_nm.get();
-    let panel_h_nm =
-        rails.bottom_nm.get() + i64::from(rows.saturating_sub(1)) * pitch_y_nm.get() + unit_h_nm + rails.top_nm.get();
+    let panel_w_nm = rails.left_nm.get()
+        + i64::from(cols.saturating_sub(1)) * pitch_x_nm.get()
+        + unit_w_nm
+        + rails.right_nm.get();
+    let panel_h_nm = rails.bottom_nm.get()
+        + i64::from(rows.saturating_sub(1)) * pitch_y_nm.get()
+        + unit_h_nm
+        + rails.top_nm.get();
 
     // Place 4 tooling holes and 3 asymmetric global SMT fiducials on the rails.
-    let (tooling_holes, fiducials) =
-        place_rail_features(panel_w_nm, panel_h_nm, rails, strat.rails_tb, strat.rails_lr)?;
+    let (tooling_holes, fiducials) = place_rail_features(
+        panel_w_nm,
+        panel_h_nm,
+        rails,
+        strat.rails_tb,
+        strat.rails_lr,
+    )?;
 
     let mb = MouseBiteSpec::default();
     let (depanel, hybrid_mb, hybrid_h, hybrid_v) = match strat.depanel {

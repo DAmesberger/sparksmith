@@ -136,7 +136,10 @@ pub fn build_tree(
     if let Some(layer_text) = sst {
         matrix_layers.push(MatrixLayerSpec::board("SILK_SCREEN", "sst", "POSITIVE"));
         put("steps/pcb/layers/sst/features", layer_text);
-        put("steps/pcb/layers/sst/attrlist", layer_attrlist("Legend,Top"));
+        put(
+            "steps/pcb/layers/sst/attrlist",
+            layer_attrlist("Legend,Top"),
+        );
     }
 
     // Top paste
@@ -210,7 +213,10 @@ pub fn build_tree(
     {
         matrix_layers.push(MatrixLayerSpec::board("SILK_SCREEN", "ssb", "POSITIVE"));
         put("steps/pcb/layers/ssb/features", layer_text);
-        put("steps/pcb/layers/ssb/attrlist", layer_attrlist("Legend,Bot"));
+        put(
+            "steps/pcb/layers/ssb/attrlist",
+            layer_attrlist("Legend,Bot"),
+        );
     }
 
     // Plated drills
@@ -275,7 +281,8 @@ pub fn build_tree(
     }
 
     // Components (top & bottom) + EDA data
-    let comp_data = render_components_and_eda(project, &board, &eda_layer_names, &net_feature_refs)?;
+    let comp_data =
+        render_components_and_eda(project, &board, &eda_layer_names, &net_feature_refs)?;
     if !comp_data.top_components.is_empty() {
         matrix_layers.push(MatrixLayerSpec::board(
             "COMPONENT",
@@ -307,10 +314,7 @@ pub fn build_tree(
     let mut step_names = vec!["pcb"];
     if let (Some(spec), Some(resolved)) = (&project.production.panel, &panel_resolved) {
         step_names.push("panel");
-        put(
-            "steps/panel/stephdr",
-            render_panel_stephdr(spec, resolved),
-        );
+        put("steps/panel/stephdr", render_panel_stephdr(spec, resolved));
         put("steps/panel/profile", render_panel_profile(resolved));
 
         // Panel NPTH drills (tooling holes + mouse-bite perforations)
@@ -887,9 +891,7 @@ impl<'a> OdbBoard<'a> {
     }
 
     fn designator(&self, instance: Id) -> &str {
-        self.designators
-            .get(&instance)
-            .map_or("", String::as_str)
+        self.designators.get(&instance).map_or("", String::as_str)
     }
 }
 
@@ -1271,7 +1273,12 @@ fn emit_odb_land(
                 return w.pad(t.translate, sym, 0, attrs);
             }
             if corners.iter().all(|v| (*v - max_r).abs() <= tol) && max_r < half_short {
-                let sym = w.sym(format!("rect{}x{}xr{}", fmt_um(a), fmt_um(b), fmt_um(max_r)));
+                let sym = w.sym(format!(
+                    "rect{}x{}xr{}",
+                    fmt_um(a),
+                    fmt_um(b),
+                    fmt_um(max_r)
+                ));
                 return w.pad(t.translate, sym, 0, attrs);
             }
         }
@@ -1524,7 +1531,10 @@ fn render_components_and_eda(
         }
     }
     for (pkg_name, pins) in &pkg_pins {
-        let _ = writeln!(eda, "PKG {pkg_name} 0.000000 0.000000 0.000000 0.000000 0.000000");
+        let _ = writeln!(
+            eda,
+            "PKG {pkg_name} 0.000000 0.000000 0.000000 0.000000 0.000000"
+        );
         for pin in pins {
             let _ = writeln!(eda, "PIN {pin} S 0.000000 0.000000 0.000000 U S");
         }

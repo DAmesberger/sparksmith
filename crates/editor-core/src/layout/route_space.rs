@@ -1754,7 +1754,11 @@ fn portal_class_capacity(
 // Candidate via sites
 // ---------------------------------------------------------------------------
 
-fn via_span_includes(span: crate::model::ViaSpan, layer: CopperLayer, layers: &[CopperLayer]) -> bool {
+fn via_span_includes(
+    span: crate::model::ViaSpan,
+    layer: CopperLayer,
+    layers: &[CopperLayer],
+) -> bool {
     match span {
         crate::model::ViaSpan::Through => layers.contains(&layer),
         crate::model::ViaSpan::Between { from, to } => {
@@ -2050,9 +2054,7 @@ fn compute_via_sites(
                 while end + 1 < n_layers && layer_legal[end + 1] {
                     end += 1;
                 }
-                if end > start
-                    && best_run.is_none_or(|(bs, be)| (end - start) > (be - bs))
-                {
+                if end > start && best_run.is_none_or(|(bs, be)| (end - start) > (be - bs)) {
                     best_run = Some((start, end));
                 }
                 start = end + 1;

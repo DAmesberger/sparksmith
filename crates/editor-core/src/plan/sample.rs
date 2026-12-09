@@ -1435,7 +1435,9 @@ fn score_candidate_project(
     let unmet_intents = plan.unmet_intents.len();
     let unplaceable = plan.unplaceable.len();
     let corridor_encroachments = count_surface_floorplan_encroachments(candidate);
-    let board_diag = (bb.max[0] - bb.min[0]).hypot(bb.max[1] - bb.min[1]).max(1.0);
+    let board_diag = (bb.max[0] - bb.min[0])
+        .hypot(bb.max[1] - bb.min[1])
+        .max(1.0);
 
     // Composite 0..=100 score (higher is better).
     let norm_hpwl = (hpwl_mm / (board_diag * 2.5)).clamp(0.0, 4.0);
@@ -1548,7 +1550,10 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
         // Check non-part KeepClear / Isolation / Reserve areas.
         for area in &lm.areas {
             let restricted = area.uses.iter().any(|u| {
-                matches!(u, AreaUse::KeepClear | AreaUse::Isolation | AreaUse::Reserve)
+                matches!(
+                    u,
+                    AreaUse::KeepClear | AreaUse::Isolation | AreaUse::Reserve
+                )
             });
             if !restricted || area.uses.contains(&AreaUse::Parts) {
                 continue;
@@ -1675,8 +1680,7 @@ fn select_top_three_options(
 
     // Role 1: Option B — "Thermal Spread" (maximize mean inter-part spacing while staying legal)
     if let Some(idx) = pick_best_diverse(candidates, &chosen_indices, movable_ids, |c| {
-        -c.metrics.mean_spacing_mm * 3.0
-            - c.metrics.area_utilization * 12.0
+        -c.metrics.mean_spacing_mm * 3.0 - c.metrics.area_utilization * 12.0
             + c.metrics.hpwl_mm * 0.25
             + (c.metrics.unmet_intents as f64) * 40.0
             + (c.metrics.unplaceable as f64) * 100.0

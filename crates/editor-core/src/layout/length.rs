@@ -159,11 +159,7 @@ pub fn net_pin_delay_mm(project: &Project, graph: &CopperGraph, net: Id) -> f64 
         .sum()
 }
 
-fn attach_pin_delays(
-    project: &Project,
-    graph: &CopperGraph,
-    copper: &mut BTreeMap<Id, NetLength>,
-) {
+fn attach_pin_delays(project: &Project, graph: &CopperGraph, copper: &mut BTreeMap<Id, NetLength>) {
     for (&net, entry) in copper.iter_mut() {
         let pd = net_pin_delay_mm(project, graph, net);
         if pd > 0.0 {
@@ -1217,7 +1213,10 @@ mod pin_delay_tests {
                 }
             }
         }
-        assert!(attached >= 2, "demo binding should have at least 2 terminals");
+        assert!(
+            attached >= 2,
+            "demo binding should have at least 2 terminals"
+        );
 
         let with_len = net_lengths(&project);
         let total_pin_delay: f64 = with_len.values().map(|l| l.pin_delay).sum();

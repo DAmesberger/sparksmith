@@ -8,6 +8,7 @@
 pub mod permission;
 
 pub mod catalog;
+pub mod collab;
 pub mod commands;
 pub mod completeness;
 pub mod diagnostics;
@@ -40,7 +41,6 @@ mod tests;
 pub mod units;
 pub mod updates;
 pub mod validate;
-pub mod collab;
 pub use commands::{BoardPlace, InstanceCommand, LibraryCommand, OffGridPin, Outcome};
 pub use completeness::bom;
 use completeness::{CheckTarget, DefinitionReport, InstanceReport};
@@ -2670,7 +2670,10 @@ impl Engine {
 
     /// Return the cached catalog index for this document revision and `sources`,
     /// building and caching it on first use.
-    fn catalog_index(&self, sources: &[Arc<catalog::SourceCatalog>]) -> Result<Arc<catalog::Index>> {
+    fn catalog_index(
+        &self,
+        sources: &[Arc<catalog::SourceCatalog>],
+    ) -> Result<Arc<catalog::Index>> {
         if let Ok(guard) = self.catalog_cache.lock()
             && let Some(cached) = guard.as_ref()
             && cached.opening == self.opening

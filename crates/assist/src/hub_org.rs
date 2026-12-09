@@ -437,10 +437,7 @@ mod tests {
             (204, "application/json", Vec::new()),
         ])?;
 
-        let client = HubOrgClient::new(
-            &base,
-            Secret::new("ssp_org_token").ok_or("token")?,
-        )?;
+        let client = HubOrgClient::new(&base, Secret::new("ssp_org_token").ok_or("token")?)?;
         let org = OrgSlug::parse("acme-hw").ok_or("org")?;
         let prog = ProgramSlug::parse("drone-v2").ok_or("prog")?;
         let doc_slug = DocSlug::parse("interconnect").ok_or("doc")?;
@@ -460,11 +457,13 @@ mod tests {
         assert_eq!(detail.programs.len(), 1);
         assert_eq!(detail.members[0].role, WorkspaceRole::Reviewer);
 
-        let invited = client.invite_org_member(&org, "alice@company-b.com", WorkspaceRole::Reviewer)?;
+        let invited =
+            client.invite_org_member(&org, "alice@company-b.com", WorkspaceRole::Reviewer)?;
         assert_eq!(invited.id, 4);
         client.remove_org_member(&org, 4)?;
 
-        let created_prog = client.create_program(&org, "drone-v2", "Drone v2", "Multi-board UAV")?;
+        let created_prog =
+            client.create_program(&org, "drone-v2", "Drone v2", "Multi-board UAV")?;
         assert_eq!(created_prog.board_count, 2);
 
         let prog_detail = client.get_program(&org, &prog)?;
@@ -484,8 +483,12 @@ mod tests {
         assert_eq!(added.board_role, "Motor ESC");
         client.remove_program_project(&org, &prog, &esc_ref)?;
 
-        let prog_member =
-            client.invite_program_member(&org, &prog, "alice@company-b.com", WorkspaceRole::Reviewer)?;
+        let prog_member = client.invite_program_member(
+            &org,
+            &prog,
+            "alice@company-b.com",
+            WorkspaceRole::Reviewer,
+        )?;
         assert_eq!(prog_member.email, "alice@company-b.com");
         client.remove_program_member(&org, &prog, 4)?;
 
@@ -499,7 +502,8 @@ mod tests {
 
         let doc = client.get_program_doc(&org, &prog, &doc_slug)?;
         assert_eq!(doc.slug, "interconnect");
-        let saved_doc = client.upsert_program_doc(&org, &prog, &doc_slug, "Harness", "# Interconnect")?;
+        let saved_doc =
+            client.upsert_program_doc(&org, &prog, &doc_slug, "Harness", "# Interconnect")?;
         assert_eq!(saved_doc.title, "Harness");
         client.delete_program_doc(&org, &prog, &doc_slug)?;
 
@@ -507,14 +511,26 @@ mod tests {
         assert_eq!(recorded.len(), 16);
         assert_eq!(recorded[0], ("GET".into(), "/v1/orgs".into()));
         assert_eq!(recorded[1], ("POST".into(), "/v1/orgs".into()));
-        assert_eq!(recorded[11], ("GET".into(), "/v1/orgs/acme-hw/programs/drone-v2/bom".into()));
+        assert_eq!(
+            recorded[11],
+            (
+                "GET".into(),
+                "/v1/orgs/acme-hw/programs/drone-v2/bom".into()
+            )
+        );
         assert_eq!(
             recorded[12],
-            ("GET".into(), "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv".into())
+            (
+                "GET".into(),
+                "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv".into()
+            )
         );
         assert_eq!(
             recorded[15],
-            ("DELETE".into(), "/v1/orgs/acme-hw/programs/drone-v2/docs/interconnect".into())
+            (
+                "DELETE".into(),
+                "/v1/orgs/acme-hw/programs/drone-v2/docs/interconnect".into()
+            )
         );
         Ok(())
     }

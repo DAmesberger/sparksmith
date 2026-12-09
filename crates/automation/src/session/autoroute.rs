@@ -13,9 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sparksmith_core::Operation;
 use sparksmith_core::layout::LayoutCommand;
-use sparksmith_core::layout::autoroute::strategy::{
-    RoutingStrategy, plan_autoroute_with_strategy,
-};
+use sparksmith_core::layout::autoroute::strategy::{RoutingStrategy, plan_autoroute_with_strategy};
 use sparksmith_core::layout::autoroute::{
     AutorouteBrief, AutorouteReport, ConnectReport, FanoutReport, FanoutRequest,
     RouteConnectRequest, RouteReport, RoutingProfile, TunePairsReport, TunePairsRequest,

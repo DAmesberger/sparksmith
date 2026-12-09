@@ -478,10 +478,7 @@ fn render_run(
     screen: &ScreenDescriptor,
     mesh_offset: usize,
 ) {
-    let skipped = || egui::ClippedPrimitive {
-        clip_rect: egui::Rect::ZERO,
-        primitive: egui::epaint::Primitive::Mesh(egui::Mesh::default()),
-    };
+    let skipped = || egui::ClippedPrimitive { clip_rect: egui::Rect::ZERO, primitive: egui::epaint::Primitive::Mesh(egui::Mesh::default()) };
     let mut run = Vec::with_capacity(mesh_offset + jobs.len());
     run.extend(std::iter::repeat_with(skipped).take(mesh_offset));
     run.extend(jobs.iter().cloned());

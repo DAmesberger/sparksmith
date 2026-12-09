@@ -45,10 +45,9 @@ impl std::fmt::Display for SupplyProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unconfigured => f.write_str("provider is not configured"),
-            Self::Offline(msg)
-            | Self::AuthFailed(msg)
-            | Self::Http(msg)
-            | Self::Parse(msg) => f.write_str(msg),
+            Self::Offline(msg) | Self::AuthFailed(msg) | Self::Http(msg) | Self::Parse(msg) => {
+                f.write_str(msg)
+            }
             Self::RateLimited {
                 retry_after_secs,
                 message,
@@ -467,7 +466,11 @@ mod tests {
         // 2. Within 24h TTL -> served from disk cache, zero provider calls
         clock_val.store(1_700_000_000 + 3600, Ordering::SeqCst);
         let second = source.lookup(std::slice::from_ref(&query));
-        assert_eq!(provider.calls(), 1, "fresh cache hit must not call provider");
+        assert_eq!(
+            provider.calls(),
+            1,
+            "fresh cache hit must not call provider"
+        );
         assert!(!second[0].stale);
         assert_eq!(second[0].fetched_at_unix, Some(1_700_000_000));
 

@@ -92,9 +92,7 @@ pub fn aliases_of(query_pkg: &str) -> Vec<String> {
         if matched_full || matched_prefix {
             for member in family {
                 let mf = fold(member);
-                if matched_prefix
-                    && let Some(pins) = pins
-                {
+                if matched_prefix && let Some(pins) = pins {
                     push_unique(format!("{mf}-{pins}"));
                     push_unique(format!("{mf}{pins}"));
                 } else {

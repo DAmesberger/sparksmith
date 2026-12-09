@@ -5705,7 +5705,11 @@ mod tests {
         assert!(editor.on_tool("bus", &engine).is_none());
         assert_eq!(editor.tool, Tool::Bus);
         assert_eq!(editor.drafts.bus_spec, "DATA[0..7]");
-        assert!(editor.bus_tool_click(engine.project(), [0.0, 0.0]).is_none());
+        assert!(
+            editor
+                .bus_tool_click(engine.project(), [0.0, 0.0])
+                .is_none()
+        );
         let add_bus = editor
             .bus_tool_click(engine.project(), [30.0, 0.0])
             .ok_or("expected AddBus operation")?;

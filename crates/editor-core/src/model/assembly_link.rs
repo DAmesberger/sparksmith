@@ -9,11 +9,11 @@
 //! the linked design is the host's.
 use crate::ids::ContentHash;
 use crate::library::footprint_source::{ParamName, SketchRef};
+pub use crate::model::Layer as BoardSide;
 use crate::model::dimension::{
     BodyName, FaceName, FeatureGeometry, FollowedFaceId, ReferenceStatus,
 };
 use crate::model::interface::{DatumId, PublishedDatum, Slot};
-pub use crate::model::Layer as BoardSide;
 use crate::units::{Nm, PointNm};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -291,11 +291,8 @@ impl ClearanceGrid {
         if self.top_nm.len() != count || self.bottom_nm.len() != count {
             return false;
         }
-        let non_negative = |slice: &[Option<Nm>]| {
-            slice
-                .iter()
-                .all(|v| v.is_none_or(|nm| nm.get() >= 0))
-        };
+        let non_negative =
+            |slice: &[Option<Nm>]| slice.iter().all(|v| v.is_none_or(|nm| nm.get() >= 0));
         non_negative(&self.top_nm) && non_negative(&self.bottom_nm)
     }
 

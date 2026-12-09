@@ -526,7 +526,10 @@ impl Native {
         let to_grid = |p: [f64; 2]| -> Option<IntPoint<i64>> {
             let x = (p[0] * UNITS).round();
             let y = (p[1] * UNITS).round();
-            (x.is_finite() && y.is_finite() && x.abs() <= MAX_UNITS as f64 && y.abs() <= MAX_UNITS as f64)
+            (x.is_finite()
+                && y.is_finite()
+                && x.abs() <= MAX_UNITS as f64
+                && y.abs() <= MAX_UNITS as f64)
                 .then_some(IntPoint::new(x as i64, y as i64))
         };
         let from_grid = |p: IntPoint<i64>| [p.x as f64 / UNITS, p.y as f64 / UNITS];
@@ -659,10 +662,8 @@ impl Native {
                         shi[0] = shi[0].max(pt[0]);
                         shi[1] = shi[1].max(pt[1]);
                     }
-                    let mut contours: Vec<Contour> = shape
-                        .iter()
-                        .filter_map(|r| to_contour(r))
-                        .collect();
+                    let mut contours: Vec<Contour> =
+                        shape.iter().filter_map(|r| to_contour(r)).collect();
                     if contours.is_empty() {
                         continue;
                     }

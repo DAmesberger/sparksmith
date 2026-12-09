@@ -246,7 +246,8 @@ fn find_redundant_via_jog(project: &Project, net: Id) -> Option<ViaJog> {
                 continue;
             }
             // Try each of the two layers as `alt_layer` (the bridge) and the other as `main_layer`.
-            for &(alt_layer, main_layer) in &[(layers_a[1], layers_a[0]), (layers_a[0], layers_a[1])]
+            for &(alt_layer, main_layer) in
+                &[(layers_a[1], layers_a[0]), (layers_a[0], layers_a[1])]
             {
                 // Make sure no pad on `net` relies on `alt_layer` near the bridge.
                 let pad_on_alt_at_via = pads.iter().any(|p| {
@@ -335,7 +336,9 @@ fn trace_isolated_bridge(
                     return None;
                 }
                 if net_vias.iter().any(|v| {
-                    v.id != va.id && v.id != vb.id && distance(v.position, other) <= v.diameter * 0.6
+                    v.id != va.id
+                        && v.id != vb.id
+                        && distance(v.position, other) <= v.diameter * 0.6
                 }) {
                     return None;
                 }
@@ -440,7 +443,10 @@ fn extract_chains(project: &Project, net: Id) -> Vec<TrackChain> {
             }
             let t0 = tracks[inc[0]];
             let t1 = tracks[inc[1]];
-            t0.locked || t1.locked || (t0.width - width).abs() > 1e-6 || (t1.width - width).abs() > 1e-6
+            t0.locked
+                || t1.locked
+                || (t0.width - width).abs() > 1e-6
+                || (t1.width - width).abs() > 1e-6
         };
 
         let mut used = vec![false; tracks.len()];
@@ -757,10 +763,7 @@ fn align_smd_pad_exits(
         if aligned >= MAX_PAD_EXIT_EDITS {
             break;
         }
-        let smd_pads: Vec<&WorldPad> = pads
-            .iter()
-            .filter(|p| p.net == net && !p.through)
-            .collect();
+        let smd_pads: Vec<&WorldPad> = pads.iter().filter(|p| p.net == net && !p.through).collect();
         if smd_pads.is_empty() {
             continue;
         }
@@ -781,9 +784,10 @@ fn align_smd_pad_exits(
                     let n = chain.points.len();
                     (chain.points[n - 1], chain.points[n - 2])
                 };
-                let Some(pad) = smd_pads.iter().find(|p| {
-                    p.on(chain.layer) && distance(p.position, pad_pt) <= 0.05
-                }) else {
+                let Some(pad) = smd_pads
+                    .iter()
+                    .find(|p| p.on(chain.layer) && distance(p.position, pad_pt) <= 0.05)
+                else {
                     continue;
                 };
                 let seg_len = distance(pad_pt, next_pt);
@@ -888,12 +892,8 @@ fn relax_wall_hugging_segments(
             let mut pending_cand: Option<Vec<Point>> = None;
             {
                 let rules = BoardRules::of(project);
-                let min_clear = rules.clearance(
-                    CopperObject::Track,
-                    Some(net),
-                    CopperObject::Track,
-                    None,
-                );
+                let min_clear =
+                    rules.clearance(CopperObject::Track, Some(net), CopperObject::Track, None);
                 let obstacles = Obstacles::of(project);
 
                 for k in 1..(chain.points.len() - 2) {
@@ -1182,7 +1182,10 @@ fn points_equal(a: &[Point], b: &[Point]) -> bool {
 }
 
 fn quant_pt(p: Point) -> (i64, i64) {
-    ((p[0] * 1000.0).round() as i64, (p[1] * 1000.0).round() as i64)
+    (
+        (p[0] * 1000.0).round() as i64,
+        (p[1] * 1000.0).round() as i64,
+    )
 }
 
 fn total_track_length(project: &Project) -> f64 {
@@ -1392,12 +1395,7 @@ mod tests {
                 locked: true,
             },
         )?;
-        let hug_pts = [
-            [18.0, 26.5],
-            [20.0, 28.5],
-            [34.0, 28.5],
-            [36.0, 30.5],
-        ];
+        let hug_pts = [[18.0, 26.5], [20.0, 28.5], [34.0, 28.5], [36.0, 30.5]];
         for w in hug_pts.windows(2) {
             apply(
                 &mut p,

@@ -92,7 +92,8 @@ impl<W: Wire> OpenAiBackend<W> {
     /// `Provider::SparksmithAccount`.
     fn attach_relay_meta(&self, mut reply: ModelReply) -> ModelReply {
         if self.profile.provider == super::Provider::SparksmithAccount {
-            reply.relay_meta = super::RelayTelemetry::from_headers(&self.wire.last_response_headers());
+            reply.relay_meta =
+                super::RelayTelemetry::from_headers(&self.wire.last_response_headers());
         }
         reply
     }
@@ -605,23 +606,28 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
         let path = "/chat/completions";
         let headers = self.relay_headers(request);
         self.wire.set_silence(self.profile.silence);
-        let response =
-            match self
-                .wire
-                .post(path, &headers, &body, remaining_time(started, request.timeout)?)
-            {
-                Err(Error::Api {
-                    status: 400,
-                    message,
-                }) if !self.completion_field && message.contains("max_completion_tokens") => {
-                    // OpenAI's newer models take the limit under another name.
-                    self.completion_field = true;
-                    let body = request_body(&self.profile, request, true)?;
-                    self.wire
-                        .post(path, &headers, &body, remaining_time(started, request.timeout)?)?
-                }
-                other => other?,
-            };
+        let response = match self.wire.post(
+            path,
+            &headers,
+            &body,
+            remaining_time(started, request.timeout)?,
+        ) {
+            Err(Error::Api {
+                status: 400,
+                message,
+            }) if !self.completion_field && message.contains("max_completion_tokens") => {
+                // OpenAI's newer models take the limit under another name.
+                self.completion_field = true;
+                let body = request_body(&self.profile, request, true)?;
+                self.wire.post(
+                    path,
+                    &headers,
+                    &body,
+                    remaining_time(started, request.timeout)?,
+                )?
+            }
+            other => other?,
+        };
         let prompt_chars = body["messages"].to_string().len() as u64;
         let reply = parse_reply(
             &response,

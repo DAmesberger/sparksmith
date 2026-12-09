@@ -35,9 +35,9 @@ pub use dimension::PartDimension;
 pub use fill::{Fill, Keepout};
 pub use floorplan::Floorplan;
 pub use sheet::{
-    Bus, BusEntry, BusEntryId, BusId, BusKind, HarnessDefinition, HarnessMember,
-    HarnessMemberKind, Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle,
-    ProjectProperties, Sheet, SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
+    Bus, BusEntry, BusEntryId, BusId, BusKind, HarnessDefinition, HarnessMember, HarnessMemberKind,
+    Label, LabelKind, Paper, PaperOrientation, PortShape, PowerStyle, ProjectProperties, Sheet,
+    SheetDrawing, SheetItem, SheetPin, SheetSide, SheetSymbol, Sheets,
 };
 pub use stackup::{
     BarrelPlating, COPPER_UM_RANGE, CopperFoil, CopperLayer, DIELECTRIC_MM_RANGE, DK_RANGE,

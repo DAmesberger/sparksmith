@@ -3,8 +3,8 @@
 //! formats nano-euro amounts without float rounding, enforces the Alpha 3
 //! credit gate (`allowed && balance_neur > 0`), and translates `ai.*` /
 //! `account.suspended` error codes into clear user wording.
-use super::{AiPrivacyMode, Endpoint};
 use super::keys::Secret;
+use super::{AiPrivacyMode, Endpoint};
 use crate::http::{Agents, Next, Silence};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -675,22 +675,33 @@ mod tests {
             http_reply("200 OK", "application/json", put_body),
             http_reply("200 OK", "application/json", proj_body),
         ])?;
-        let tok = Secret::new("ssp_pref_test")
-            .ok_or_else(|| Error::Config("missing token".into()))?;
+        let tok =
+            Secret::new("ssp_pref_test").ok_or_else(|| Error::Config("missing token".into()))?;
         let pref = fetch_ai_preferences(&base, &tok, Silence::default())?;
         assert_eq!(pref.ai_mode, AiPrivacyMode::EuSovereign);
-        let updated = update_ai_preferences(&base, &tok, AiPrivacyMode::Frontier, Silence::default())?;
+        let updated =
+            update_ai_preferences(&base, &tok, AiPrivacyMode::Frontier, Silence::default())?;
         assert_eq!(updated.ai_mode, AiPrivacyMode::Frontier);
         let proj = fetch_project_ai_preferences(&base, &tok, "acme", "board", Silence::default())?;
         assert!(proj.locked_sovereign);
         assert_eq!(proj.effective_ai_mode, AiPrivacyMode::EuSovereign);
         let seen = handle.join().unwrap_or_default();
         assert_eq!(seen.len(), 3);
-        assert!(seen[0].to_ascii_lowercase().starts_with("get /v1/account/ai/preferences "));
-        assert!(seen[1].to_ascii_lowercase().starts_with("put /v1/account/ai/preferences "));
-        assert!(seen[2]
-            .to_ascii_lowercase()
-            .starts_with("get /v1/projects/acme/board/ai/preferences "));
+        assert!(
+            seen[0]
+                .to_ascii_lowercase()
+                .starts_with("get /v1/account/ai/preferences ")
+        );
+        assert!(
+            seen[1]
+                .to_ascii_lowercase()
+                .starts_with("put /v1/account/ai/preferences ")
+        );
+        assert!(
+            seen[2]
+                .to_ascii_lowercase()
+                .starts_with("get /v1/projects/acme/board/ai/preferences ")
+        );
         Ok(())
     }
 

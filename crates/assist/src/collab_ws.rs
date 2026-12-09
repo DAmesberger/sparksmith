@@ -697,10 +697,10 @@ fn connect_tls(host: &str, port: u16, timeout: Duration) -> Result<WsStream, WsE
     let capture = CaptureTlsConnector {
         slot: Arc::clone(&slot),
     };
-    let connector = ()
-        .chain(TcpConnector::default())
-        .chain(RustlsConnector::default())
-        .chain(capture);
+    let connector =
+        ().chain(TcpConnector::default())
+            .chain(RustlsConnector::default())
+            .chain(capture);
 
     let config = Config::builder()
         .timeout_connect(Some(timeout))

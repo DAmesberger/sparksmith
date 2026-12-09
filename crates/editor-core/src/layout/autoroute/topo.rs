@@ -227,10 +227,9 @@ impl SpaceGraphAux {
                     let (Some(r0), Some(r1)) = (p.regions[0], p.regions[1]) else {
                         continue;
                     };
-                    let (Some(reg0), Some(reg1)) = (
-                        ls.regions.get(r0 as usize),
-                        ls.regions.get(r1 as usize),
-                    ) else {
+                    let (Some(reg0), Some(reg1)) =
+                        (ls.regions.get(r0 as usize), ls.regions.get(r1 as usize))
+                    else {
                         continue;
                     };
                     let (is_split, is_gap) = ref_index.portal_crosses_split_or_gap(
@@ -549,7 +548,10 @@ pub fn find_path(
             .get_mut(key.layer_idx)
             .and_then(|v| v.get_mut(key.region as usize))
         {
-            if entries.iter().any(|&(v, old)| v <= key.vias && old <= g + 1e-9) {
+            if entries
+                .iter()
+                .any(|&(v, old)| v <= key.vias && old <= g + 1e-9)
+            {
                 continue;
             }
             entries.retain(|&(v, old)| !(v >= key.vias && old >= g - 1e-9));

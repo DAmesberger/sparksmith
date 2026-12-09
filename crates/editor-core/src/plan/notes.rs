@@ -3463,7 +3463,10 @@ mod eval_height_tests {
 
     #[test]
     fn eval_height_flags_short_under_low_ceiling_and_clears_outside() {
-        let mut proj = crate::Engine::demo().expect("demo engine").project().clone();
+        let mut proj = crate::Engine::demo()
+            .expect("demo engine")
+            .project()
+            .clone();
         let inst_id = proj
             .instances
             .iter()

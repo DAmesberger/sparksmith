@@ -399,12 +399,11 @@ impl Nodes {
                             // Connect to any bus spine on the parent sheet touching this pin.
                             for b in project.buses.iter().filter(|b| b.sheet == symbol.sheet) {
                                 if bus::point_on_bus_nm(pin_pos, b)
-                                    && let Some(&bn) =
-                                        nodes.bus_index.get(&BusNodeKey::Bus {
-                                            scope,
-                                            bus: b.id,
-                                            member: lower.clone(),
-                                        })
+                                    && let Some(&bn) = nodes.bus_index.get(&BusNodeKey::Bus {
+                                        scope,
+                                        bus: b.id,
+                                        member: lower.clone(),
+                                    })
                                 {
                                     nodes.union(at, bn);
                                 }
@@ -462,8 +461,7 @@ impl Nodes {
                     {
                         let p = [label.position.x_nm.get(), label.position.y_nm.get()];
                         if near_tap(p)
-                            && let Some(&ln) =
-                                nodes.index.get(&(scope, WireEnd::label(label.id)))
+                            && let Some(&ln) = nodes.index.get(&(scope, WireEnd::label(label.id)))
                         {
                             nodes.union(bus_node, ln);
                         }
@@ -867,17 +865,19 @@ pub fn names(project: &Project) -> BTreeMap<Id, String> {
             }
             let replace = match bus_chosen.get(&net) {
                 None => true,
-                Some(prev) => (
-                    !hint.is_global,
-                    hint.path.symbols.len(),
-                    order(hint.sheet),
-                    &hint.name,
-                ) < (
-                    !prev.is_global,
-                    prev.path.symbols.len(),
-                    order(prev.sheet),
-                    &prev.name,
-                ),
+                Some(prev) => {
+                    (
+                        !hint.is_global,
+                        hint.path.symbols.len(),
+                        order(hint.sheet),
+                        &hint.name,
+                    ) < (
+                        !prev.is_global,
+                        prev.path.symbols.len(),
+                        order(prev.sheet),
+                        &prev.name,
+                    )
+                }
             };
             if replace {
                 bus_chosen.insert(net, hint);

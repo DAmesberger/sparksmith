@@ -790,10 +790,8 @@ impl ResolveParts {
                         if let Some(chosen) =
                             alternate_candidate_row(ui, candidate, &popover.instances)
                         {
-                            self.pending_swap = Some(assign(
-                                popover.instances.clone(),
-                                Some(candidate.part),
-                            ));
+                            self.pending_swap =
+                                Some(assign(popover.instances.clone(), Some(candidate.part)));
                             action = Some(chosen);
                             close_popover = true;
                         }
@@ -1006,10 +1004,7 @@ pub fn find_verified_alternates(
     }
 }
 
-fn supply_line_for<'a>(
-    report: &'a BomSupplyReport,
-    instances: &[Id],
-) -> Option<&'a BomSupplyLine> {
+fn supply_line_for<'a>(report: &'a BomSupplyReport, instances: &[Id]) -> Option<&'a BomSupplyLine> {
     let first = *instances.first()?;
     report
         .lines
@@ -1023,7 +1018,10 @@ pub fn rollup_summary(report: &BomSupplyReport, build_qty: u32) -> String {
         return "Local BOM only".into();
     };
     if qty.priced_lines == 0 {
-        return format!("{build_qty}× build: unpriced ({} lines)", qty.unpriced_lines);
+        return format!(
+            "{build_qty}× build: unpriced ({} lines)",
+            qty.unpriced_lines
+        );
     }
     let total = format_micros(qty.total_micros, qty.currency);
     let per_board = format_micros(qty.per_board_micros, qty.currency);
@@ -1060,7 +1058,11 @@ fn supply_cell_pill(
         return (None, "Local only".into(), String::new());
     };
     if line.offers.is_empty() {
-        return (None, "Local only".into(), "No cached or live distributor quote".into());
+        return (
+            None,
+            "Local only".into(),
+            "No cached or live distributor quote".into(),
+        );
     }
     let level = match line.lifecycle {
         LifecycleStatus::Obsolete => Some(Level::Error),
@@ -1078,7 +1080,10 @@ fn supply_cell_pill(
         .map(|p| format!(" · {}", format_micros(p.unit_price_micros, p.currency)))
         .unwrap_or_default();
     let stale_tag = if line.stale { " (stale)" } else { "" };
-    let label = format!("{}{price_part} · {stock_text}{stale_tag}", line.lifecycle.label());
+    let label = format!(
+        "{}{price_part} · {stock_text}{stale_tag}",
+        line.lifecycle.label()
+    );
     let tip = match line.fetched_at_unix {
         Some(ts) if line.stale => format!("Cached quote (stale, unix {ts})"),
         Some(ts) => format!("Cached quote (fresh, unix {ts})"),
@@ -1117,7 +1122,11 @@ fn alternate_candidate_row(
         .map(|(m, c)| format!(" · {}", format_micros(m, c)))
         .unwrap_or_default();
     let stock_part = if !candidate.offers.is_empty() {
-        format!(" · {} {}", candidate.lifecycle.label(), format_stock(candidate.total_stock))
+        format!(
+            " · {} {}",
+            candidate.lifecycle.label(),
+            format_stock(candidate.total_stock)
+        )
     } else {
         " · Local".into()
     };
@@ -1637,7 +1646,9 @@ mod tests {
             shown = run(&ctx, &mut card, &engine, vec![]).0;
         }
         assert!(
-            shown.iter().any(|(t, _)| t.contains("Local only (offline)")),
+            shown
+                .iter()
+                .any(|(t, _)| t.contains("Local only (offline)")),
             "expected local-only chip: {shown:?}"
         );
 
@@ -1653,10 +1664,26 @@ mod tests {
                 moq: 1,
                 lifecycle: LifecycleStatus::Active,
                 breaks: vec![
-                    PriceBreak { min_qty: 1, unit_price_micros: 100_000, currency: Currency::Usd },
-                    PriceBreak { min_qty: 10, unit_price_micros: 50_000, currency: Currency::Usd },
-                    PriceBreak { min_qty: 100, unit_price_micros: 12_500, currency: Currency::Usd },
-                    PriceBreak { min_qty: 1000, unit_price_micros: 4_000, currency: Currency::Usd },
+                    PriceBreak {
+                        min_qty: 1,
+                        unit_price_micros: 100_000,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 10,
+                        unit_price_micros: 50_000,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 100,
+                        unit_price_micros: 12_500,
+                        currency: Currency::Usd,
+                    },
+                    PriceBreak {
+                        min_qty: 1000,
+                        unit_price_micros: 4_000,
+                        currency: Currency::Usd,
+                    },
                 ],
                 fetched_at_unix: 1_700_000_000,
                 stale: false,

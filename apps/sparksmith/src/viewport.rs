@@ -30,9 +30,7 @@ use crate::pcb_renderer::{
     PdnHeatmapSlot, StudioEnvironment,
 };
 use solidcraft_viewport_egui::ViewportCallback;
-use solidcraft_viewport_gpu::view::{
-    self as gpu, Frame, GpuScene, GpuTarget, Palette, SceneSlot,
-};
+use solidcraft_viewport_gpu::view::{self as gpu, Frame, GpuScene, GpuTarget, Palette, SceneSlot};
 use sparksmith_solidcraft::{
     geom::{Aabb3, Vec3, prelude::*},
     scene::{Geometry, Place},
@@ -2597,7 +2595,9 @@ mod tests {
             let x = (gx as f64 + 0.5) * w / 6.0;
             let y = h * 0.5;
             assert_eq!(
-                viewport.hit(x, y, w, h).map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                viewport
+                    .hit(x, y, w, h)
+                    .map(|(d, g)| (d.to_bits(), g.item, g.kind)),
                 viewport
                     .hit_linear(x, y, w, h)
                     .map(|(d, g)| (d.to_bits(), g.item, g.kind))
@@ -2607,10 +2607,11 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_via_bounds_grid_pick_parity_and_speed()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn ten_thousand_via_bounds_grid_pick_parity_and_speed() -> Result<(), Box<dyn std::error::Error>>
+    {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        let model = sparksmith_solidcraft::project::build(&crate::model_scene::tests::via_project(2)?)?;
+        let model =
+            sparksmith_solidcraft::project::build(&crate::model_scene::tests::via_project(2)?)?;
         let mut geometry = model.geometry;
         let via = geometry
             .iter()

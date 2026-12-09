@@ -354,11 +354,7 @@ pub fn add_pin(project: &mut Project, new: NewSheetPin) -> Result<Id> {
     add_pin_with_bus(project, new, bus)
 }
 
-fn add_pin_with_bus(
-    project: &mut Project,
-    new: NewSheetPin,
-    bus: Option<BusKind>,
-) -> Result<Id> {
+fn add_pin_with_bus(project: &mut Project, new: NewSheetPin, bus: Option<BusKind>) -> Result<Id> {
     let symbol = project
         .sheet_symbol(new.symbol)
         .ok_or_else(|| not_found("Unknown sheet symbol."))?;

@@ -381,7 +381,10 @@ fn copper_panel(
         w.polarity(true);
         for bridge in board.bridges.iter().filter(|b| b.layer == layer) {
             let (start, segs) = outline_path(&bridge.outline, st);
-            w.object(&[("C", format!("{}_{}", board.designator(bridge.instance), slot.label))]);
+            w.object(&[(
+                "C",
+                format!("{}_{}", board.designator(bridge.instance), slot.label),
+            )]);
             w.region(Some("EtchedComponent"), start, &segs)?;
         }
         for track in project.tracks.iter().filter(|t| t.layer == layer) {
@@ -442,7 +445,10 @@ fn copper_panel(
     if let Some(side) = fid_side {
         w.object(&[]);
         for fid in resolved.fiducials.iter().filter(|f| f.side == side) {
-            let d = w.aperture(Aperture::circle(fid.pad_dia_mm)?, Some("FiducialPad,Global"));
+            let d = w.aperture(
+                Aperture::circle(fid.pad_dia_mm)?,
+                Some("FiducialPad,Global"),
+            );
             w.flash(d, fid.at)?;
         }
     }
@@ -574,9 +580,10 @@ fn legend_panel(
                 continue;
             }
             match graphic.instance() {
-                Some(instance) => {
-                    w.object(&[("C", format!("{}_{}", board.designator(instance), slot.label))])
-                }
+                Some(instance) => w.object(&[(
+                    "C",
+                    format!("{}_{}", board.designator(instance), slot.label),
+                )]),
                 None => w.object(&[]),
             }
             match &graphic.item {

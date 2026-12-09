@@ -179,15 +179,7 @@ pub fn repair_unresolved_windows(
             .unwrap_or_default();
 
         match solve_local_window(
-            work,
-            space,
-            seed_net,
-            &pa,
-            &pb,
-            &seed_cuts,
-            brief,
-            profile,
-            pair_nets,
+            work, space, seed_net, &pa, &pb, &seed_cuts, brief, profile, pair_nets,
         ) {
             WindowRepairOutcome::Solved { nets_repaired, .. } => {
                 summary.windows_solved += 1;
@@ -1183,13 +1175,8 @@ fn run_exact_cp_stage(
             }
             CpResult::Unsat { nodes_explored } => {
                 total_nodes += nodes_explored;
-                let core = extract_minimal_unsat_core(
-                    base_space,
-                    rules,
-                    window,
-                    &nogoods,
-                    total_nodes,
-                );
+                let core =
+                    extract_minimal_unsat_core(base_space, rules, window, &nogoods, total_nodes);
                 return WindowRepairOutcome::Unsat(core);
             }
             CpResult::BudgetExhausted { nodes_explored } => {
@@ -1237,8 +1224,7 @@ pub fn extract_minimal_unsat_core(
                 total_nodes += nodes_explored;
                 core_indices = subset;
             }
-            CpResult::Sat { nodes_explored, .. }
-            | CpResult::BudgetExhausted { nodes_explored } => {
+            CpResult::Sat { nodes_explored, .. } | CpResult::BudgetExhausted { nodes_explored } => {
                 total_nodes += nodes_explored;
             }
         }
@@ -1247,7 +1233,14 @@ pub fn extract_minimal_unsat_core(
     // Proof check minimality: core itself MUST be UNSAT, and every single-element
     // deletion (when len > 1) MUST be SAT.
     let core_is_unsat = matches!(
-        ExactCpSolver::solve(space, rules, window, core_indices.clone(), nogoods, check_budget),
+        ExactCpSolver::solve(
+            space,
+            rules,
+            window,
+            core_indices.clone(),
+            nogoods,
+            check_budget
+        ),
         CpResult::Unsat { .. }
     );
     let mut verified_minimal = core_is_unsat;
@@ -1327,9 +1320,7 @@ pub fn extract_minimal_unsat_core(
             .then(a.portal_id.cmp(&b.portal_id))
     });
 
-    let total_missing_mm = bottlenecks
-        .first()
-        .map_or(0.0, |b| b.missing_mm);
+    let total_missing_mm = bottlenecks.first().map_or(0.0, |b| b.missing_mm);
     let mut conflicting_nets: Vec<Id> = core_indices.iter().map(|&i| window.nets[i].net).collect();
     conflicting_nets.sort_unstable();
     let conflicting_net_names: Vec<String> = conflicting_nets
@@ -1456,12 +1447,8 @@ fn realize_window_assignment(
         let cand = window.corridors[idx].get(assignment[idx])?;
         let pref = brief.net_pref(&trial, wn.net);
         let (prefer_layers, corridor, fp_pricing) = if use_floorplan {
-            let merged = merge_net_prefs(
-                pref,
-                base_guidance.net_hint(wn.net),
-                0,
-                profile.via_cost_mm,
-            );
+            let merged =
+                merge_net_prefs(pref, base_guidance.net_hint(wn.net), 0, profile.via_cost_mm);
             let pricing = base_guidance.portal_pricing_for(&[wn.net]);
             (merged.prefer_layers, merged.corridor, pricing)
         } else {
@@ -1720,7 +1707,11 @@ mod tests {
 
     type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    fn build_bottleneck_board(slot_clear_mm: f64, num_nets: usize, dual_slot: bool) -> Fallible<Project> {
+    fn build_bottleneck_board(
+        slot_clear_mm: f64,
+        num_nets: usize,
+        dual_slot: bool,
+    ) -> Fallible<Project> {
         let engine = Engine::demo()?;
         let mut project = engine.project().clone();
         project.tracks.clear();
@@ -1747,8 +1738,8 @@ mod tests {
                 p.id = PadId(i);
                 p.number = format!("{i}");
                 p.terminal = Some(PackageTerminalId(i));
-                p.position = PointNm::from_mm_f64_rounded([0.0, (i as f64 - 1.5) * 3.0])
-                    .unwrap_or_default();
+                p.position =
+                    PointNm::from_mm_f64_rounded([0.0, (i as f64 - 1.5) * 3.0]).unwrap_or_default();
                 p
             })
             .collect();
@@ -1799,8 +1790,14 @@ mod tests {
                 id: 950 + u64::from(i),
                 name: format!("SIG_{i}"),
                 terminals: vec![
-                    Endpoint { instance: 910, terminal: TerminalId(i) },
-                    Endpoint { instance: 911, terminal: TerminalId(i) },
+                    Endpoint {
+                        instance: 910,
+                        terminal: TerminalId(i),
+                    },
+                    Endpoint {
+                        instance: 911,
+                        terminal: TerminalId(i),
+                    },
                 ],
             })
             .collect();

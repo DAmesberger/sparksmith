@@ -525,9 +525,7 @@ fn apply_fanout_inner(
         let mut inst_pads: Vec<WorldPad> = all_pads
             .into_iter()
             .filter(|p| {
-                p.instance == inst_id
-                    && !p.through
-                    && scope.is_none_or(|s| s.contains(&p.net))
+                p.instance == inst_id && !p.through && scope.is_none_or(|s| s.contains(&p.net))
             })
             .collect();
         if inst_pads.is_empty() {
@@ -676,10 +674,7 @@ fn fanout_bga_mcf(
     //   where SMD Top balls do NOT exist and every through-via at `(r±0.5, c±0.5)`
     //   stays a full `0.5 * pitch` clear of every horizontal/vertical highway!
     let quad_pos = |tr: usize, tc: usize| -> Point {
-        [
-            0.5 * (xs[tc - 1] + xs[tc]),
-            0.5 * (ys[tr - 1] + ys[tr]),
-        ]
+        [0.5 * (xs[tc - 1] + xs[tc]), 0.5 * (ys[tr - 1] + ys[tr])]
     };
     let highway_pos = |hr: usize, hc: usize| -> Point { [xs[hc], ys[hr]] };
 
@@ -738,7 +733,11 @@ fn fanout_bga_mcf(
                 // committed span legal.
                 (vs.kind, ViaSpan::Through, vs.layers.clone())
             } else {
-                (ViaSiteKind::Through, ViaSpan::Through, escape_layers.clone())
+                (
+                    ViaSiteKind::Through,
+                    ViaSpan::Through,
+                    escape_layers.clone(),
+                )
             };
             let in_node = mcf.add_node();
             let out_node = mcf.add_node();
@@ -894,9 +893,7 @@ fn fanout_bga_mcf(
                     let dogbone_nm = mm_to_nm(distance(pad.position, vc.pos));
                     mcf.add_edge(pnode, vc.in_node, 1, dogbone_nm);
 
-                    if !own_planes.is_empty()
-                        && vc.layers.iter().any(|l| own_planes.contains(l))
-                    {
+                    if !own_planes.is_empty() && vc.layers.iter().any(|l| own_planes.contains(l)) {
                         mcf.add_edge(vc.out_node, sink, 1, mm_to_nm(0.5));
                     }
 
@@ -904,12 +901,7 @@ fn fanout_bga_mcf(
                     // highway intersections `(qr-1, qc-1), (qr-1, qc), (qr, qc-1), (qr, qc)`
                     // on every non-pad signal escape layer the via spans (never cutting
                     // through foreign reference/power plane pours unless no signal layer exists).
-                    let adj_hw = [
-                        (qr - 1, qc - 1),
-                        (qr - 1, qc),
-                        (qr, qc - 1),
-                        (qr, qc),
-                    ];
+                    let adj_hw = [(qr - 1, qc - 1), (qr - 1, qc), (qr, qc - 1), (qr, qc)];
                     for (li, &elayer) in escape_layers.iter().enumerate() {
                         if elayer == pad_layer || !vc.layers.contains(&elayer) {
                             continue;
@@ -993,7 +985,10 @@ fn fanout_bga_mcf(
             } else if let Some(&(li, hr, hc)) = node_to_hw.get(&u) {
                 esc_layer = escape_layers[li];
                 let pt = highway_pos(hr, hc);
-                if waypoints.last().is_none_or(|&prev| distance(prev, pt) > 1e-4) {
+                if waypoints
+                    .last()
+                    .is_none_or(|&prev| distance(prev, pt) > 1e-4)
+                {
                     waypoints.push(pt);
                 }
                 last_hw = Some((hr, hc));
@@ -1137,12 +1132,10 @@ fn fanout_perimeter_mcf(
     }
     for (side, list) in &mut side_groups {
         list.sort_by(|&a, &b| match side {
-            EdgeSide::South | EdgeSide::North => pads[a]
-                .position[0]
+            EdgeSide::South | EdgeSide::North => pads[a].position[0]
                 .total_cmp(&pads[b].position[0])
                 .then(pads[a].pad.cmp(&pads[b].pad)),
-            EdgeSide::West | EdgeSide::East => pads[a]
-                .position[1]
+            EdgeSide::West | EdgeSide::East => pads[a].position[1]
                 .total_cmp(&pads[b].position[1])
                 .then(pads[a].pad.cmp(&pads[b].pad)),
         });
@@ -1261,10 +1254,7 @@ fn fanout_perimeter_mcf(
                 let post_via_wp = if own_planes.contains(&vlayer) {
                     Vec::new()
                 } else {
-                    vec![[
-                        vpos[0] + out_n[0] * 0.8,
-                        vpos[1] + out_n[1] * 0.8,
-                    ]]
+                    vec![[vpos[0] + out_n[0] * 0.8, vpos[1] + out_n[1] * 0.8]]
                 };
                 slots.push(PerimSlot {
                     escape_layer: vlayer,
@@ -1384,20 +1374,14 @@ fn realize_single_escape(
     let min_ring = work.rules.effective().holes.via_annular_ring_min;
     let min_diam = min_drill + 2.0 * min_ring;
     let mut drill = net_drill.min(default_drill).max(min_drill);
-    let mut diam = net_via_d
-        .min(default_via_d)
-        .max(drill + 2.0 * min_ring);
+    let mut diam = net_via_d.min(default_via_d).max(drill + 2.0 * min_ring);
     // For fine-pitch BGA dogbone escapes, smoothly scale via size down within
     // legal DRC minimums so interstitial quad vias clear all 4 adjacent balls.
     if plan.via_pos.is_some() && pitch <= 1.35 {
         let diag_dist = pitch * std::f64::consts::FRAC_1_SQRT_2;
         let pad_r = 0.5 * pad.size[0].max(pad.size[1]);
-        let pad_via_clr = rules.clearance(
-            CopperObject::Via,
-            Some(pad.net),
-            CopperObject::Pad,
-            None,
-        );
+        let pad_via_clr =
+            rules.clearance(CopperObject::Via, Some(pad.net), CopperObject::Pad, None);
         let fit_diam = 2.0 * (diag_dist - pad_r - pad_via_clr - 0.015);
         if fit_diam.is_finite() && fit_diam < diam {
             diam = fit_diam.max(min_diam);
@@ -1470,15 +1454,7 @@ fn realize_single_escape(
         if distance(cur, wp) < 0.05 {
             continue;
         }
-        if !route_waypoint_leg(
-            &mut trial,
-            pad.net,
-            cur,
-            wp,
-            fan_w,
-            plan.escape_layer,
-            mode,
-        ) {
+        if !route_waypoint_leg(&mut trial, pad.net, cur, wp, fan_w, plan.escape_layer, mode) {
             // Try direct straight-line fallback via `router::plan` in `Walkaround` then `Shove`.
             let fallback_ok = route_waypoint_leg(
                 &mut trial,
@@ -1935,9 +1911,14 @@ mod tests {
 
         assert_eq!(p1.report.pads_total, 48);
         assert_eq!(
-            p1.report.pads_escaped, 48,
+            p1.report.pads_escaped,
+            48,
             "expected all 48 pins of 0.4 mm QFN escaped cleanly: {:?}",
-            p1.report.pads.iter().filter(|r| !r.escaped).collect::<Vec<_>>()
+            p1.report
+                .pads
+                .iter()
+                .filter(|r| !r.escaped)
+                .collect::<Vec<_>>()
         );
         assert!(
             p1.report.findings_new.is_empty(),

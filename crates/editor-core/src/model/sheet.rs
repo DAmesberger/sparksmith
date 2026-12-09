@@ -361,7 +361,17 @@ pub struct Label {
 
 /// A schematic bus identity (shares the project's global object ID allocator).
 #[derive(
-    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
     Hash,
 )]
 #[serde(transparent)]
@@ -375,7 +385,17 @@ impl std::fmt::Display for BusId {
 
 /// A schematic bus-entry identity (shares the project's global object ID allocator).
 #[derive(
-    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
     Hash,
 )]
 #[serde(transparent)]
@@ -394,11 +414,7 @@ impl std::fmt::Display for BusEntryId {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BusKind {
     /// An indexed vector bus such as `DATA[0..7]` or `DATA[7..0]`.
-    Vector {
-        base: String,
-        start: u16,
-        end: u16,
-    },
+    Vector { base: String, start: u16, end: u16 },
     /// A named harness referencing a project [`HarnessDefinition`].
     Harness { name: String },
 }

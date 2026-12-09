@@ -1600,7 +1600,8 @@ pub struct Session {
     supply: Option<std::sync::Arc<dyn sparksmith_core::bom::supply::SupplySource>>,
     /// Optional compute backend for `plan.sample_placements` (desktop `wgpu`
     /// GPU compute with automatic pure-Rust CPU fallback).
-    flow_backend: Option<std::sync::Arc<dyn sparksmith_core::plan::sample::FlowStepBackend + Send + Sync>>,
+    flow_backend:
+        Option<std::sync::Arc<dyn sparksmith_core::plan::sample::FlowStepBackend + Send + Sync>>,
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
@@ -2910,10 +2911,10 @@ mod assembly_link;
 pub mod assist;
 pub mod autoroute;
 pub mod body;
+pub mod bom;
 pub mod discovery;
 mod firmware;
 pub(crate) mod generated_models;
-pub mod bom;
 pub mod generators;
 mod generic_search;
 pub mod help;

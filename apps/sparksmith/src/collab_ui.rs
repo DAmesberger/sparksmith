@@ -4,7 +4,9 @@
 //! zero conflicts and strict offline-first silence: when
 //! [`LiveSessionStatus::Offline`] is active, nothing is painted and no
 //! paywall or account prompt is ever shown.
-use egui::{Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2};
+use egui::{
+    Color32, CornerRadius, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Ui, Vec2,
+};
 use sparksmith_core::collab::{CollabPresence, CollabRole};
 use sparksmith_ui::theme;
 
@@ -73,10 +75,7 @@ pub fn peer_color(session_id: &str) -> Color32 {
 /// Format a peer's `@handle` pill text cleanly, stripping control characters
 /// and falling back to `"@peer"` when blank.
 pub fn peer_handle(display_name: &str) -> String {
-    let cleaned: String = display_name
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect();
+    let cleaned: String = display_name.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "@peer".into();
@@ -174,7 +173,10 @@ pub fn paint_soft_lock_badge(painter: &Painter, anchor: Pos2, lock: &SoftLock) {
     let galley = painter.layout_no_wrap(text, font, fg);
     let pad = Vec2::new(6.0, 2.5);
     let dot_space = 10.0;
-    let size = Vec2::new(galley.size().x + pad.x * 2.0 + dot_space, galley.size().y + pad.y * 2.0);
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0 + dot_space,
+        galley.size().y + pad.y * 2.0,
+    );
     let rect = Rect::from_min_size(Pos2::new(anchor.x, anchor.y - size.y - 4.0), size);
 
     painter.rect_filled(rect, CornerRadius::same(6), bg);
@@ -387,7 +389,12 @@ mod tests {
                 std::slice::from_ref(&peer),
                 "sess-1",
                 |_| Some(Pos2::new(120.0, 80.0)),
-                |_| Some(Rect::from_min_size(Pos2::new(60.0, 60.0), Vec2::new(40.0, 24.0))),
+                |_| {
+                    Some(Rect::from_min_size(
+                        Pos2::new(60.0, 60.0),
+                        Vec2::new(40.0, 24.0),
+                    ))
+                },
             );
         });
 

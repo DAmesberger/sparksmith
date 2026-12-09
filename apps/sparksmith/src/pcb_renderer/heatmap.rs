@@ -237,7 +237,9 @@ mod tests {
 
     #[test]
     fn perceptual_ramps_increase_luminance_monotonically() {
-        let luma = |c: [u8; 3]| 0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2]);
+        let luma = |c: [u8; 3]| {
+            0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
+        };
         let mut prev_m = -1.0_f32;
         let mut prev_i = -1.0_f32;
         for step in 0..=20 {
@@ -257,8 +259,10 @@ mod tests {
     fn encode_pdn_heatmap_rgba_masks_voids_and_encodes_modes() {
         let vals = [0.0_f32, 0.5, 1.0, 0.25];
         let mask = [0u8, 1, 1, 1];
-        let v_rgba = encode_pdn_heatmap_rgba(&vals, &mask, 2, 2, 0.0, 1.0, PdnHeatmapMode::VoltageDrop);
-        let j_rgba = encode_pdn_heatmap_rgba(&vals, &mask, 2, 2, 0.0, 1.0, PdnHeatmapMode::CurrentDensity);
+        let v_rgba =
+            encode_pdn_heatmap_rgba(&vals, &mask, 2, 2, 0.0, 1.0, PdnHeatmapMode::VoltageDrop);
+        let j_rgba =
+            encode_pdn_heatmap_rgba(&vals, &mask, 2, 2, 0.0, 1.0, PdnHeatmapMode::CurrentDensity);
         assert_eq!(v_rgba.len(), 16);
         assert_eq!(&v_rgba[0..4], &[0, 0, 0, 0]);
         assert_eq!(v_rgba[7], 255);

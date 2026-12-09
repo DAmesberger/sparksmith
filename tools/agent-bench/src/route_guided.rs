@@ -187,10 +187,8 @@ fn run_board(
     )?;
 
     let defaults = sparksmith_io::new_project::shipped()?;
-    let mut engine = sparksmith_core::Engine::from_file_with(
-        file.clone(),
-        &defaults.presets.glass_dk,
-    )?;
+    let mut engine =
+        sparksmith_core::Engine::from_file_with(file.clone(), &defaults.presets.glass_dk)?;
     engine.set_context(sparksmith_io::standards::shipped_context()?);
     let mut session = Session::fixture(engine);
     let lib = ChatLibrary::locate()?;

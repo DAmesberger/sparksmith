@@ -26,9 +26,7 @@ use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, Transform2, distance, polygons_overlap, polyline_polygon_distance};
 use crate::ids::{Endpoint, Id, TerminalId};
 use crate::instances;
-use crate::layout::autoroute::diagnostics::{
-    RepairOption, RouteDiagnostics, diagnose_board,
-};
+use crate::layout::autoroute::diagnostics::{RepairOption, RouteDiagnostics, diagnose_board};
 use crate::layout::autoroute::profile::RoutingProfile;
 use crate::layout::autoroute::unroute::{self, UnrouteRequest};
 use crate::layout::impedance;
@@ -1657,9 +1655,9 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
             "pin_swap: at least one terminal pair is required".into(),
         ));
     }
-    let inst = project
-        .instance(request.instance)
-        .ok_or_else(|| Error::NotFound(format!("pin_swap: unknown instance {}", request.instance)))?;
+    let inst = project.instance(request.instance).ok_or_else(|| {
+        Error::NotFound(format!("pin_swap: unknown instance {}", request.instance))
+    })?;
     let resolved = instances::resolve(&project.library, inst)?;
     let physical = resolved.physical.ok_or_else(|| {
         Error::Invalid(format!(
@@ -1688,15 +1686,22 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
                 "pin_swap: cannot swap a terminal with itself".into(),
             ));
         }
-        if !group.terminals.contains(&pair.terminal_a) || !group.terminals.contains(&pair.terminal_b)
+        if !group.terminals.contains(&pair.terminal_a)
+            || !group.terminals.contains(&pair.terminal_b)
         {
             return Err(Error::Invalid(format!(
                 "pin_swap: terminals ({}, {}) are not both in declared swap group {}",
                 pair.terminal_a.0, pair.terminal_b.0, group.name
             )));
         }
-        let img_a = perm.get(&pair.terminal_a).copied().unwrap_or(pair.terminal_a);
-        let img_b = perm.get(&pair.terminal_b).copied().unwrap_or(pair.terminal_b);
+        let img_a = perm
+            .get(&pair.terminal_a)
+            .copied()
+            .unwrap_or(pair.terminal_a);
+        let img_b = perm
+            .get(&pair.terminal_b)
+            .copied()
+            .unwrap_or(pair.terminal_b);
         perm.insert(pair.terminal_a, img_b);
         perm.insert(pair.terminal_b, img_a);
     }
@@ -1705,7 +1710,8 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
         return Err(Error::Invalid("pin_swap: swaps cancel to identity".into()));
     }
 
-    let (crossings_before, hpwl_before_mm) = measure_instance_airwire_metrics(project, request.instance);
+    let (crossings_before, hpwl_before_mm) =
+        measure_instance_airwire_metrics(project, request.instance);
 
     // Identify affected nets and refuse if any affected net has locked copper.
     let mut affected_nets: BTreeSet<Id> = BTreeSet::new();
@@ -1719,10 +1725,7 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
         }
     }
     for &nid in &affected_nets {
-        let locked_copper = project
-            .tracks
-            .iter()
-            .any(|t| t.net == nid && t.locked)
+        let locked_copper = project.tracks.iter().any(|t| t.net == nid && t.locked)
             || project.vias.iter().any(|v| v.net == nid && v.locked);
         if locked_copper {
             return Err(Error::Conflict(format!(
@@ -1768,7 +1771,8 @@ pub fn apply_pin_swap(project: &mut Project, request: &PinSwapRequest) -> Result
         }
         let old_cfg = std::mem::take(&mut ci.pin_config);
         for (t, cfg) in old_cfg {
-            ci.pin_config.insert(perm.get(&t).copied().unwrap_or(t), cfg);
+            ci.pin_config
+                .insert(perm.get(&t).copied().unwrap_or(t), cfg);
         }
         let old_fn = std::mem::take(&mut ci.functions);
         for (t, f) in old_fn {
@@ -1990,7 +1994,8 @@ fn measure_instance_airwire_metrics(project: &Project, instance: Id) -> (usize, 
     let mut crossings = 0usize;
     for i in 0..segs.len() {
         for j in (i + 1)..segs.len() {
-            if segs[i].0 != segs[j].0 && segs_cross_strict(segs[i].1, segs[i].2, segs[j].1, segs[j].2)
+            if segs[i].0 != segs[j].0
+                && segs_cross_strict(segs[i].1, segs[i].2, segs[j].1, segs[j].2)
             {
                 crossings += 1;
             }
@@ -2184,7 +2189,8 @@ mod closed_loop_tests {
     }
 
     #[test]
-    fn declarative_swap_group_uncrosses_tangled_pins_atomically_and_refuses_undeclared() -> crate::Result<()> {
+    fn declarative_swap_group_uncrosses_tangled_pins_atomically_and_refuses_undeclared()
+    -> crate::Result<()> {
         use crate::library::{SwapGroup, SwapGroupSource};
         use crate::model::{Wire, WireEnd};
 
@@ -2321,7 +2327,10 @@ mod closed_loop_tests {
                 }],
             },
         );
-        assert!(bad.is_err(), "undeclared swap group must be strictly refused");
+        assert!(
+            bad.is_err(),
+            "undeclared swap group must be strictly refused"
+        );
 
         // 2. Suggest fork-verified declarative pin swaps -> must untwist all 6 crossings!
         let suggestions = suggest_pin_swaps(&project);
@@ -2344,9 +2353,18 @@ mod closed_loop_tests {
                 swaps: prop.swaps.clone(),
             },
         )?;
-        assert_eq!(outcome.crossings_after, 0, "expected 0 crossings after atomic swap");
-        assert!(outcome.wires_updated >= 4, "expected schematic wires updated atomically");
-        assert!(outcome.nets_updated >= 4, "expected nets updated atomically");
+        assert_eq!(
+            outcome.crossings_after, 0,
+            "expected 0 crossings after atomic swap"
+        );
+        assert!(
+            outcome.wires_updated >= 4,
+            "expected schematic wires updated atomically"
+        );
+        assert!(
+            outcome.nets_updated >= 4,
+            "expected nets updated atomically"
+        );
 
         // Verify schematic wire endpoints match net terminals (1->1, 2->2, 3->3, 4->4).
         for wire in &project.wires {

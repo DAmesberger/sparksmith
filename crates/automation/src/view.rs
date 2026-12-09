@@ -370,7 +370,9 @@ impl Request {
             crate::Request::ViewContext(_) => Some(Self::Context),
             crate::Request::ViewSelect(params) => Some(Self::Select(params.clone())),
             crate::Request::ViewOpen(params) => Some(Self::Open(params.clone())),
-            crate::Request::ViewRenderSnapshot(params) => Some(Self::RenderSnapshot(params.clone())),
+            crate::Request::ViewRenderSnapshot(params) => {
+                Some(Self::RenderSnapshot(params.clone()))
+            }
             crate::Request::Offer(params) => Some(Self::Offer(params.clone())),
             crate::Request::AskPerson(params) => Some(Self::Ask(params.clone())),
             _ => None,
@@ -918,10 +920,7 @@ mod snapshot_tests {
         assert_eq!(reply["height_px"], 1280);
         assert_eq!(reply["view"], "pcb:floorplan");
         assert_eq!(reply["png_base64"], "iVBORw0KGgo=");
-        assert_eq!(
-            host.last_params.as_ref().and_then(|p| p.width_px),
-            Some(64)
-        );
+        assert_eq!(host.last_params.as_ref().and_then(|p| p.width_px), Some(64));
         assert_eq!(
             host.last_params.as_ref().and_then(|p| p.height_px),
             Some(1280)

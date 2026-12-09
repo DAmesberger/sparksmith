@@ -280,10 +280,7 @@ pub fn check_vscore_copper_clearance(input: &PanelCheckInput, out: &mut Vec<Pane
         for cu in &input.copper_boxes {
             let d = cu.distance_to_segment(vs.from, vs.to);
             if d < limit - 1e-4 && worst.is_none_or(|(w, _)| d < w) {
-                let center = [
-                    (cu.min[0] + cu.max[0]) * 0.5,
-                    (cu.min[1] + cu.max[1]) * 0.5,
-                ];
+                let center = [(cu.min[0] + cu.max[0]) * 0.5, (cu.min[1] + cu.max[1]) * 0.5];
                 worst = Some((d, center));
             }
         }

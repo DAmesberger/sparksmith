@@ -549,10 +549,7 @@ struct ClearanceHullRect {
 
 /// Merge adjacent cells on `side` sharing the same quantized clearance height
 /// into maximal axis-aligned rectangles for crisp, low-overdraw 3D hull prisms.
-fn merge_clearance_hulls(
-    clearance: &ClearanceEnvelope,
-    side: Layer,
-) -> Vec<ClearanceHullRect> {
+fn merge_clearance_hulls(clearance: &ClearanceEnvelope, side: Layer) -> Vec<ClearanceHullRect> {
     let grid = &clearance.grid;
     if !grid.is_valid() {
         return Vec::new();

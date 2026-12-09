@@ -371,7 +371,9 @@ impl PanelSpec {
             }
         }
         for fid in &self.fiducials {
-            if fid.pad_diameter_nm.get() <= 0 || fid.mask_diameter_nm.get() < fid.pad_diameter_nm.get() {
+            if fid.pad_diameter_nm.get() <= 0
+                || fid.mask_diameter_nm.get() < fid.pad_diameter_nm.get()
+            {
                 return Err(Error::Invalid(
                     "fabrication.panel_bounds: fiducial pad must be positive and mask opening at least pad diameter".into(),
                 ));

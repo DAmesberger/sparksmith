@@ -692,9 +692,7 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_DOC_ASSET_BYTES, MAX_LIST_BYTES,
         MAX_RESEARCH_DOC_BYTES,
     };
-    use crate::org::{
-        BomFormat, OrgDetailReply, OrgSlug, ProgramDetail, ProgramSlug, RolledUpBom,
-    };
+    use crate::org::{BomFormat, OrgDetailReply, OrgSlug, ProgramDetail, ProgramSlug, RolledUpBom};
     use crate::project::ProjectRef;
     use crate::publish::{EntryName, PublisherSlug};
     use crate::review::{
@@ -741,13 +739,13 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     );
 
     // UpdateProjectAiPreferences accepts "inherit", null, and all three modes.
-    let inherit_word: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":"inherit"}"#)?;
+    let inherit_word: UpdateProjectAiPreferences =
+        serde_json::from_str(r#"{"ai_mode":"inherit"}"#)?;
     assert_eq!(inherit_word.ai_mode, None);
     let inherit_null: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":null}"#)?;
     assert_eq!(inherit_null.ai_mode, None);
     assert_eq!(serde_json::to_string(&inherit_null)?, r#"{"ai_mode":null}"#);
-    let locked: UpdateProjectAiPreferences =
-        serde_json::from_str(r#"{"ai_mode":"eu-sovereign"}"#)?;
+    let locked: UpdateProjectAiPreferences = serde_json::from_str(r#"{"ai_mode":"eu-sovereign"}"#)?;
     assert_eq!(locked.ai_mode, Some(AiPrivacyMode::EuSovereign));
 
     // Committed 1.8 wire vectors round-trip cleanly.
@@ -791,10 +789,9 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
         publisher: PublisherSlug::parse("acme").ok_or("pub")?,
         project: EntryName::parse("flight-ctrl").ok_or("proj")?,
     };
-    let hash = ContentHash::parse(
-        "24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93",
-    )
-    .ok_or("hash")?;
+    let hash =
+        ContentHash::parse("24c16ea177f9c605003e2ba4d65a4a287e419d817e4eb393b7a23074d94bfe93")
+            .ok_or("hash")?;
     let slug = DocSlug::parse("power-tree").ok_or("doc slug")?;
     let org = OrgSlug::parse("acme-hw").ok_or("org slug")?;
     let prog = ProgramSlug::parse("drone-v2").ok_or("prog slug")?;
@@ -858,7 +855,10 @@ fn contract_1_8_phase_b_c_and_ai_privacy_wire_exact() -> Fallible {
     assert_eq!(bom_json.max_reply(), MAX_BOM_BYTES);
     assert_eq!(bom_json.reply_media_type(), MEDIA_TYPE);
     let bom_csv = Route::ProgramBom(org, prog, BomFormat::Csv);
-    assert_eq!(bom_csv.target(), "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv");
+    assert_eq!(
+        bom_csv.target(),
+        "/v1/orgs/acme-hw/programs/drone-v2/bom?format=csv"
+    );
     assert_eq!(bom_csv.reply_media_type(), CSV_MEDIA_TYPE);
     assert_eq!(bom_csv.method(), Method::Get);
 

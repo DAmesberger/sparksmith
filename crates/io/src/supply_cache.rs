@@ -71,7 +71,11 @@ pub fn default_cache_dir() -> Option<PathBuf> {
     } else {
         var("XDG_CACHE_HOME")
             .filter(|p| p.is_absolute())
-            .or_else(|| var("HOME").filter(|p| p.is_absolute()).map(|h| h.join(".cache")))?
+            .or_else(|| {
+                var("HOME")
+                    .filter(|p| p.is_absolute())
+                    .map(|h| h.join(".cache"))
+            })?
             .join("sparksmith")
     };
     Some(base.join("supply"))

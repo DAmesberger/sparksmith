@@ -289,9 +289,19 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
 
         if skew_before > target_skew + LENGTH_TOLERANCE_MM && pos_before > 0.0 && neg_before > 0.0 {
             let (shorter_net, partner_net, preferred_tracks, want) = if pos_before < neg_before {
-                (dp.positive, dp.negative, pos_path_tracks, neg_before - pos_before)
+                (
+                    dp.positive,
+                    dp.negative,
+                    pos_path_tracks,
+                    neg_before - pos_before,
+                )
             } else {
-                (dp.negative, dp.positive, neg_path_tracks, pos_before - neg_before)
+                (
+                    dp.negative,
+                    dp.positive,
+                    neg_path_tracks,
+                    pos_before - neg_before,
+                )
             };
             let stretch = stretch_net_with_reserve(
                 &mut work,
@@ -326,10 +336,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             if missing > LENGTH_TOLERANCE_MM {
                 format!(", missing room {:.3} mm", missing)
             } else if used_reserve {
-                format!(
-                    ", reserve {}",
-                    reserve_name.as_deref().unwrap_or("area")
-                )
+                format!(", reserve {}", reserve_name.as_deref().unwrap_or("area"))
             } else {
                 String::new()
             }
@@ -364,10 +371,7 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
         }
 
         let initial_lengths = measure_group_lengths(&work, &members);
-        let max_initial = initial_lengths
-            .values()
-            .copied()
-            .fold(0.0_f64, f64::max);
+        let max_initial = initial_lengths.values().copied().fold(0.0_f64, f64::max);
         let target_mm = group.target.unwrap_or(max_initial).max(max_initial);
         let max_dev_before = initial_lengths
             .values()
@@ -443,10 +447,9 @@ pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<
             }
 
             let (lp_final, ln_final, _, _) = measure_pair_lengths(&work, &dp);
-            for (nid, before_l, after_l) in [
-                (dp.positive, lp, lp_final),
-                (dp.negative, ln, ln_final),
-            ] {
+            for (nid, before_l, after_l) in
+                [(dp.positive, lp, lp_final), (dp.negative, ln, ln_final)]
+            {
                 let short = (target_mm - after_l - group.tolerance).max(0.0);
                 net_results.insert(
                     nid,
@@ -657,16 +660,12 @@ fn stretch_net_with_reserve(
                 }
             })
             .map(|t| {
-                let on_path = preferred_path_tracks.is_empty()
-                    || preferred_path_tracks.contains(&t.id);
+                let on_path =
+                    preferred_path_tracks.is_empty() || preferred_path_tracks.contains(&t.id);
                 (on_path, distance(t.start, t.end), t.id)
             })
             .collect();
-        candidates.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then(b.1.total_cmp(&a.1))
-                .then(a.2.cmp(&b.2))
-        });
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
 
         for (_, _, tid) in candidates {
             if remaining <= LENGTH_TOLERANCE_MM {
@@ -742,7 +741,8 @@ fn stretch_pair_tandem_with_reserve(
         if remaining <= LENGTH_TOLERANCE_MM {
             break;
         }
-        let coupled_pairs = find_coupled_track_pairs(work, dp, pos_path_tracks, neg_path_tracks, zone_opt);
+        let coupled_pairs =
+            find_coupled_track_pairs(work, dp, pos_path_tracks, neg_path_tracks, zone_opt);
         for (pos_id, neg_id) in coupled_pairs {
             if remaining <= LENGTH_TOLERANCE_MM {
                 break;
@@ -1071,8 +1071,7 @@ fn pair_skew_tolerance(
     if let Some(v) = override_mm {
         return v;
     }
-    let class = layout::net_class(project, dp.positive)
-        .and_then(|c| project.rules.class(c));
+    let class = layout::net_class(project, dp.positive).and_then(|c| project.rules.class(c));
     class
         .and_then(|c| c.signal.pair_max_skew)
         .unwrap_or(DEFAULT_PAIR_SKEW_MM)
@@ -1105,6 +1104,7 @@ fn round4(v: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use crate::ids::{Endpoint, PackageTerminalId, PadId, TerminalId};
     use crate::layout::{LayoutCommand, RouteRequest, apply};
     use crate::library::{PinDelay, TerminalMap};
@@ -1115,7 +1115,6 @@ mod tests {
     use crate::model::{Layer, Net, Placement, Stackup};
     use crate::rules::signal::{DiffPair, LengthGroup};
     use crate::units::{Nm, PointNm};
-    use crate::Engine;
 
     type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -1204,10 +1203,22 @@ mod tests {
                 id: aid,
                 name: name.into(),
                 boundary: vec![
-                    OrientedEdge { edge: e1, reversed: false },
-                    OrientedEdge { edge: e2, reversed: false },
-                    OrientedEdge { edge: e3, reversed: false },
-                    OrientedEdge { edge: e4, reversed: false },
+                    OrientedEdge {
+                        edge: e1,
+                        reversed: false,
+                    },
+                    OrientedEdge {
+                        edge: e2,
+                        reversed: false,
+                    },
+                    OrientedEdge {
+                        edge: e3,
+                        reversed: false,
+                    },
+                    OrientedEdge {
+                        edge: e4,
+                        reversed: false,
+                    },
                 ],
                 holes: Vec::new(),
                 uses: vec![AreaUse::Reserve],
@@ -1254,8 +1265,8 @@ mod tests {
                 p.id = PadId(i);
                 p.number = format!("{i}");
                 p.terminal = Some(PackageTerminalId(i));
-                p.position = PointNm::from_mm_f64_rounded([0.0, (i as f64 - 1.0) * 5.0])
-                    .unwrap_or_default();
+                p.position =
+                    PointNm::from_mm_f64_rounded([0.0, (i as f64 - 1.0) * 5.0]).unwrap_or_default();
                 p
             })
             .collect();
@@ -1266,7 +1277,11 @@ mod tests {
             .find(|c| c.id == base_inst.component.id)
         {
             if let Some(tpl_t) = comp.definition.terminals.first().cloned()
-                && !comp.definition.terminals.iter().any(|t| t.id == TerminalId(3))
+                && !comp
+                    .definition
+                    .terminals
+                    .iter()
+                    .any(|t| t.id == TerminalId(3))
             {
                 let mut t3 = tpl_t;
                 t3.id = TerminalId(3);
@@ -1274,18 +1289,13 @@ mod tests {
                 comp.definition.terminals.push(t3);
             }
         }
-        if let Some(pkg) = project
-            .library
-            .packages
-            .iter_mut()
-            .find(|p| {
-                project
-                    .library
-                    .bindings
-                    .iter()
-                    .any(|b| b.id == base_phys.binding && b.definition.package.id == p.id)
-            })
-        {
+        if let Some(pkg) = project.library.packages.iter_mut().find(|p| {
+            project
+                .library
+                .bindings
+                .iter()
+                .any(|b| b.id == base_phys.binding && b.definition.package.id == p.id)
+        }) {
             if let Some(tpl_pt) = pkg.definition.terminals.first().cloned()
                 && !pkg
                     .definition
@@ -1354,24 +1364,42 @@ mod tests {
                 id: 901,
                 name: "HS_P".into(),
                 terminals: vec![
-                    Endpoint { instance: 801, terminal: TerminalId(1) },
-                    Endpoint { instance: 802, terminal: TerminalId(1) },
+                    Endpoint {
+                        instance: 801,
+                        terminal: TerminalId(1),
+                    },
+                    Endpoint {
+                        instance: 802,
+                        terminal: TerminalId(1),
+                    },
                 ],
             },
             Net {
                 id: 902,
                 name: "HS_N".into(),
                 terminals: vec![
-                    Endpoint { instance: 801, terminal: TerminalId(2) },
-                    Endpoint { instance: 802, terminal: TerminalId(2) },
+                    Endpoint {
+                        instance: 801,
+                        terminal: TerminalId(2),
+                    },
+                    Endpoint {
+                        instance: 802,
+                        terminal: TerminalId(2),
+                    },
                 ],
             },
             Net {
                 id: 903,
                 name: "HS_CLK".into(),
                 terminals: vec![
-                    Endpoint { instance: 801, terminal: TerminalId(3) },
-                    Endpoint { instance: 802, terminal: TerminalId(3) },
+                    Endpoint {
+                        instance: 801,
+                        terminal: TerminalId(3),
+                    },
+                    Endpoint {
+                        instance: 802,
+                        terminal: TerminalId(3),
+                    },
                 ],
             },
         ];
@@ -1484,7 +1512,11 @@ mod tests {
             ..Default::default()
         };
         let planned = plan_tune_pairs(&project, &req)?;
-        assert!(planned.report.tuned, "expected meanders generated: {:?}", planned.report);
+        assert!(
+            planned.report.tuned,
+            "expected meanders generated: {:?}",
+            planned.report
+        );
         assert!(
             planned.report.all_satisfied,
             "expected pair skew + length group satisfied strictly inside reserve: {:?}",
@@ -1512,8 +1544,8 @@ mod tests {
         for t in &project.tracks {
             if t.net == 901 || t.net == 902 {
                 let baseline_y = if t.net == 901 { 15.0 } else { 20.0 };
-                let bumped = (t.start[1] - baseline_y).abs() > 1e-3
-                    || (t.end[1] - baseline_y).abs() > 1e-3;
+                let bumped =
+                    (t.start[1] - baseline_y).abs() > 1e-3 || (t.end[1] - baseline_y).abs() > 1e-3;
                 if bumped {
                     for pt in [t.start, t.end] {
                         assert!(
@@ -1527,7 +1559,10 @@ mod tests {
 
         // Exact DRC verification: 0 clearance/overlap/edge/keepout/pair.gap errors.
         let drc = tune_drc_keys(&project);
-        assert!(drc.is_empty(), "unexpected DRC findings after tune_pairs: {drc:?}");
+        assert!(
+            drc.is_empty(),
+            "unexpected DRC findings after tune_pairs: {drc:?}"
+        );
         Ok(())
     }
 }

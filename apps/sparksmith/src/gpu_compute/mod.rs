@@ -87,10 +87,7 @@ impl GpuComputeContext {
         .ok()?;
 
         let caps = adapter.get_downlevel_capabilities();
-        if !caps
-            .flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
-        {
+        if !caps.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
             return None;
         }
 
@@ -182,9 +179,7 @@ impl GpuComputeContext {
         });
         let mut encoder = self
             .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some(label),
-            });
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
         encoder.copy_buffer_to_buffer(src, 0, &staging, 0, copy_len);
         self.queue.submit([encoder.finish()]);
 

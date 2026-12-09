@@ -339,7 +339,9 @@ fn build_dc_grid_system_capped(req: &DcDropRequest, axis_cap: usize) -> Option<D
     let bounds = regions_bounds(&req.regions)?;
     let width_mm = (bounds.max[0] - bounds.min[0]).max(1e-6);
     let height_mm = (bounds.max[1] - bounds.min[1]).max(1e-6);
-    let max_axis = req.max_grid_axis.clamp(MIN_GRID_AXIS, axis_cap.max(MIN_GRID_AXIS));
+    let max_axis = req
+        .max_grid_axis
+        .clamp(MIN_GRID_AXIS, axis_cap.max(MIN_GRID_AXIS));
     let major = width_mm.max(height_mm);
     let h = major / (max_axis as f64);
     let nx = ((width_mm / h).round() as usize).clamp(MIN_GRID_AXIS, max_axis);
@@ -862,8 +864,8 @@ pub fn solve_dc_drop(req: &DcDropRequest) -> Option<DcDropResult> {
     };
 
     // Average sink potential relative to V_source = 0 gives equivalent plane drop.
-    let v_sink_avg: f64 = active_sinks.iter().map(|&k| potentials[k]).sum::<f64>()
-        / (active_sinks.len() as f64);
+    let v_sink_avg: f64 =
+        active_sinks.iter().map(|&k| potentials[k]).sum::<f64>() / (active_sinks.len() as f64);
     let r_plane_ohm = (v_sink_avg / req.current_a).max(0.0);
 
     // Thermal spoke series resistance at sources and sinks (parallel across contacts).
@@ -1298,8 +1300,8 @@ mod tests {
     }
 
     #[test]
-    fn solve_dc_drop_field_matches_analytical_bar_and_emits_valid_field_arrays()
-    -> crate::Result<()> {
+    fn solve_dc_drop_field_matches_analytical_bar_and_emits_valid_field_arrays() -> crate::Result<()>
+    {
         let length_mm = 40.0;
         let width_mm = 10.0;
         let foil_mm = 0.035;

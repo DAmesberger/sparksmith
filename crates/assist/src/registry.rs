@@ -32,7 +32,6 @@ use sparksmith_core::ids::{LibraryId, Revision, SourceLineageId};
 use sparksmith_core::library::Drafts;
 use sparksmith_core::library::bundle::{Bundle, SourceRevision};
 use sparksmith_core::model::{NewBoard, Project};
-use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
 use sparksmith_hub_contract::account::{DeviceCodeRequest, DeviceTokenRequest, Token, bearer};
 use sparksmith_hub_contract::ai::decode_search_nl;
 pub use sparksmith_hub_contract::ai::{SearchNlReply, SearchNlRequest, SearchNlRow};
@@ -42,6 +41,7 @@ use sparksmith_hub_contract::project::{PublicProjectsQuery, PublicProjectsReply}
 use sparksmith_hub_contract::publish::PublisherSlug;
 use sparksmith_hub_contract::route::{Route, SearchQuery};
 use sparksmith_hub_contract::status::{self, ErrorBody};
+use sparksmith_io::registry_mirror::{self as mirror, Mirror, MirroredIndex, Shard};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

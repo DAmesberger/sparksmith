@@ -4,9 +4,9 @@ use crate::account::Role;
 use crate::ids::{ContentHash, Revision, SourceLineageId, SourceRevision};
 use crate::limits::{
     DEFAULT_SEARCH_ROWS, MAX_ACCOUNT_BYTES, MAX_BOM_BYTES, MAX_BUNDLE_BYTES,
-    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES,
-    MAX_LIST_BYTES, MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY,
-    MAX_REPORT_BYTES, MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
+    MAX_COLLAB_ASSET_BYTES, MAX_DOC_ASSET_BYTES, MAX_EXPORT_BYTES, MAX_INDEX_BYTES, MAX_LIST_BYTES,
+    MAX_MANIFEST_BYTES, MAX_PROJECT_BYTES, MAX_PROJECT_UPLOAD_BYTES, MAX_QUERY, MAX_REPORT_BYTES,
+    MAX_RESEARCH_DOC_BYTES, MAX_SEARCH_BYTES, MAX_SHARD_BYTES, MAX_SHARE_BYTES,
     MAX_SUBMISSION_BYTES, MAX_TARGET_BYTES,
 };
 use crate::org::{BomFormat, OrgSlug, ProgramSlug};
@@ -212,7 +212,6 @@ pub enum Route {
     Manifest(EntryRef),
 
     // Phase B — Board Review Workspace (1.8).
-
     /// `GET /v1/projects/{publisher}/{project}/workspace`:
     /// [`crate::review::WorkspaceSummary`] (1.8).
     ProjectWorkspace(ProjectRef),
@@ -261,7 +260,6 @@ pub enum Route {
     DownloadProjectDocAsset(ProjectRef, DocSlug, u64),
 
     // Phase C — Organizations, Multi-PCB Programs & Rolled-Up BOM (1.8).
-
     /// `GET /v1/orgs`: [`crate::org::OrgsReply`] (1.8).
     Orgs,
     /// `POST /v1/orgs`: [`crate::org::CreateOrgRequest`], replies
@@ -305,7 +303,6 @@ pub enum Route {
     DeleteProgramDoc(OrgSlug, ProgramSlug, DocSlug),
 
     // Account & Per-Project AI Privacy Mode Preferences (1.8).
-
     /// `GET /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
     AccountAiPreferences,
     /// `PUT /v1/account/ai/preferences`: [`crate::ai::AccountAiPreferences`] (1.8).
@@ -906,15 +903,17 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
             .zip(id.parse::<u64>().ok())
             .map(|(r, id)| Route::UpdateNoteStatus(r, id)),
         ["projects", p, n, "docs"] => project(p, n).map(Route::ProjectDocs),
-        ["projects", p, n, "docs", slug] => project(p, n).zip(DocSlug::parse(slug)).map(|(r, s)| {
-            if method == Method::Put.as_str() {
-                Route::UpsertProjectDoc(r, s)
-            } else if method == Method::Delete.as_str() {
-                Route::DeleteProjectDoc(r, s)
-            } else {
-                Route::ProjectDoc(r, s)
-            }
-        }),
+        ["projects", p, n, "docs", slug] => {
+            project(p, n).zip(DocSlug::parse(slug)).map(|(r, s)| {
+                if method == Method::Put.as_str() {
+                    Route::UpsertProjectDoc(r, s)
+                } else if method == Method::Delete.as_str() {
+                    Route::DeleteProjectDoc(r, s)
+                } else {
+                    Route::ProjectDoc(r, s)
+                }
+            })
+        }
         ["projects", p, n, "docs", slug, "assets"] => project(p, n)
             .zip(DocSlug::parse(slug))
             .map(|(r, s)| Route::UploadProjectDocAsset(r, s)),
@@ -952,10 +951,12 @@ fn item(method: &str, path: &str, query: &str) -> std::result::Result<Option<Rou
             .zip(ProgramSlug::parse(prog))
             .zip(id.parse::<u64>().ok())
             .map(|((o, pr), id)| Route::RemoveProgramMember(o, pr, id)),
-        ["orgs", org, "programs", prog, "bom"] => match OrgSlug::parse(org).zip(ProgramSlug::parse(prog)) {
-            Some((o, pr)) => Some(Route::ProgramBom(o, pr, bom_format_query(query)?)),
-            None => None,
-        },
+        ["orgs", org, "programs", prog, "bom"] => {
+            match OrgSlug::parse(org).zip(ProgramSlug::parse(prog)) {
+                Some((o, pr)) => Some(Route::ProgramBom(o, pr, bom_format_query(query)?)),
+                None => None,
+            }
+        }
         ["orgs", org, "programs", prog, "docs", slug] => OrgSlug::parse(org)
             .zip(ProgramSlug::parse(prog))
             .zip(DocSlug::parse(slug))
@@ -999,9 +1000,8 @@ fn note_status_query(query: &str) -> std::result::Result<Option<NoteStatusFilter
     let mut out = None;
     for (name, value) in query.split('&').filter_map(|pair| pair.split_once('=')) {
         if name == "status" {
-            let parsed = NoteStatusFilter::parse(value).ok_or_else(|| {
-                Refused::Invalid("status must be open, resolved, or all".into())
-            })?;
+            let parsed = NoteStatusFilter::parse(value)
+                .ok_or_else(|| Refused::Invalid("status must be open, resolved, or all".into()))?;
             out = Some(parsed);
         }
     }

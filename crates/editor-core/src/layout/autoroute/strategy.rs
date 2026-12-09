@@ -1279,7 +1279,9 @@ impl L5FlowModel {
             .any(|v| !v.is_finite())
             || !self.velocity_blend.is_finite()
         {
-            return Err(Error::Invalid("L5FlowModel contains non-finite weights".into()));
+            return Err(Error::Invalid(
+                "L5FlowModel contains non-finite weights".into(),
+            ));
         }
         Ok(())
     }

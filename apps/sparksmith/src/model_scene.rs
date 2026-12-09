@@ -53,8 +53,8 @@ use sparksmith_solidcraft::{
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Upper bound on opaque vertex bytes per model: about 1 000 000 triangles,
 /// so no board that loaded before is refused.
@@ -213,7 +213,8 @@ impl PackedMeshCache {
             return *key;
         }
         let key = hash_mesh_content(mesh, film_tag);
-        self.mesh_keys.insert((ptr, film_tag), (Arc::downgrade(mesh), key));
+        self.mesh_keys
+            .insert((ptr, film_tag), (Arc::downgrade(mesh), key));
         key
     }
 
@@ -230,7 +231,8 @@ impl PackedMeshCache {
 
     /// Drop stale pointer entries whose `Arc<Mesh>` was freed.
     fn sweep_dead_pointers(&mut self) {
-        self.mesh_keys.retain(|_, (weak, _)| weak.strong_count() > 0);
+        self.mesh_keys
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
     }
 }
 
@@ -357,7 +359,9 @@ fn patch_instance_buffer(
             let removed = old_len - new_len;
             let src_start = (prefix + removed) * STRIDE;
             let dst_start = prefix * STRIDE;
-            cached.bytes.copy_within(src_start..old_len * STRIDE, dst_start);
+            cached
+                .bytes
+                .copy_within(src_start..old_len * STRIDE, dst_start);
             cached.bytes.truncate(new_len * STRIDE);
             cached.slots = new_slots;
             cached.by_item.clear();
@@ -638,10 +642,7 @@ fn is_board_slab(g: &Geometry) -> bool {
     g.item.is_none()
         && matches!(
             g.kind,
-            BodyKind::Substrate
-                | BodyKind::MaskTop
-                | BodyKind::MaskBottom
-                | BodyKind::OpenLaminate
+            BodyKind::Substrate | BodyKind::MaskTop | BodyKind::MaskBottom | BodyKind::OpenLaminate
         )
 }
 
@@ -1045,8 +1046,7 @@ fn cover_state_key(view: &LayerView, stack: &Stack) -> u64 {
     for side in [Layer::Top, Layer::Bottom] {
         stack.mask(side).hash(&mut h);
         view.draws(ViewLayer::Mask(side)).hash(&mut h);
-        view.draws(ViewLayer::from(Slot::Finish(side)))
-            .hash(&mut h);
+        view.draws(ViewLayer::from(Slot::Finish(side))).hash(&mut h);
         view.draws(ViewLayer::Silkscreen(side)).hash(&mut h);
     }
     stack.has(Slot::Substrate).hash(&mut h);
@@ -2287,8 +2287,7 @@ pub(crate) mod tests {
                 // Not always smaller: hiding a mask shows the laminate and
                 // the tracks it covered (and drops its own underside).
                 assert_ne!(
-                    pcb_packed.vertices,
-                    scene.pcb.vertices,
+                    pcb_packed.vertices, scene.pcb.vertices,
                     "{view:?} changes its material stream too"
                 );
             }
@@ -3045,7 +3044,10 @@ pub(crate) mod tests {
 
         let keys_a: Vec<u64> = scene_a.instanced.iter().map(|i| i.mesh.key).collect();
         let keys_b: Vec<u64> = scene_b.instanced.iter().map(|i| i.mesh.key).collect();
-        assert_eq!(keys_a, keys_b, "all 10k-via mesh keys preserved on 1-via edit");
+        assert_eq!(
+            keys_a, keys_b,
+            "all 10k-via mesh keys preserved on 1-via edit"
+        );
         assert_eq!(scene_b.stats.meshes_indexed, 0, "zero meshes re-indexed");
         assert_eq!(scene_b.stats.chunks_packed, 0, "zero chunks repacked");
         assert_eq!(

@@ -122,11 +122,7 @@ fn tally(tokens: Vec<String>) -> (Vec<(String, u16)>, u32) {
 }
 
 fn doc_of(entry: &CatalogEntry) -> DocStats {
-    let mpn_tokens = entry
-        .mpn
-        .as_deref()
-        .map(tokenize)
-        .unwrap_or_default();
+    let mpn_tokens = entry.mpn.as_deref().map(tokenize).unwrap_or_default();
     let name_tokens = tokenize(&entry.name);
     let mut pkg_tokens = Vec::new();
     for pkg in &entry.packages {
@@ -196,10 +192,7 @@ impl RankIndex {
 
         for doc in &docs {
             let mut seen_in_doc: Vec<&str> = Vec::new();
-            for ((sum, len), field_tokens) in sum_len
-                .iter_mut()
-                .zip(&doc.lengths)
-                .zip(&doc.fields)
+            for ((sum, len), field_tokens) in sum_len.iter_mut().zip(&doc.lengths).zip(&doc.fields)
             {
                 *sum += u64::from(*len);
                 for (tok, _) in field_tokens {
@@ -297,8 +290,8 @@ impl RankIndex {
                     .map_or(0.0, |(_, c)| f64::from(*c) * 0.85)
             };
             if count > 0.0 {
-                let norm = 1.0 - FIELD_B[f]
-                    + FIELD_B[f] * (f64::from(doc.lengths[f]) / self.avg_len[f]);
+                let norm =
+                    1.0 - FIELD_B[f] + FIELD_B[f] * (f64::from(doc.lengths[f]) / self.avg_len[f]);
                 weighted_tf += FIELD_WEIGHTS[f] * (count / norm.max(0.25));
             }
         }
@@ -483,9 +476,7 @@ pub fn damerau_levenshtein_bounded(a: &str, b: &str, max_dist: usize) -> Option<
         let mut row_min = curr[0];
         for j in lo..=hi {
             let cost = usize::from(a[i - 1] != b[j - 1]);
-            let mut val = (prev1[j] + 1)
-                .min(curr[j - 1] + 1)
-                .min(prev1[j - 1] + cost);
+            let mut val = (prev1[j] + 1).min(curr[j - 1] + 1).min(prev1[j - 1] + cost);
             if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
                 val = val.min(prev2[j - 2] + 1);
             }
@@ -525,7 +516,13 @@ fn target_display(display: &str) -> &str {
 pub(super) fn parametric_score_and_chip(field: &EntryField, test: &FieldTest) -> (f64, MatchChip) {
     let target_str = target_display(&test.display);
     match (&test.test, &field.value) {
-        (Test::Compare { op: Op::Eq, value: target }, FieldValue::Quantity { si, .. }) => {
+        (
+            Test::Compare {
+                op: Op::Eq,
+                value: target,
+            },
+            FieldValue::Quantity { si, .. },
+        ) => {
             let v = si.to_f64();
             if field.meaning == Some(SpecMeaning::MinimumRating) && *target > 0.0 && v >= *target {
                 let ratio = (v / *target).max(1.0);
@@ -583,15 +580,14 @@ pub(super) fn parametric_score_and_chip(field: &EntryField, test: &FieldTest) ->
             FieldValue::Quantity { si, .. },
         ) => {
             let v = si.to_f64();
-            let bonus = if field.meaning == Some(SpecMeaning::MinimumRating)
-                && *bound > 0.0
-                && v >= *bound
-            {
-                let ratio = (v / *bound).max(1.0);
-                0.5 + 1.0 / (1.0 + ratio.ln().abs())
-            } else {
-                0.9
-            };
+            let bonus =
+                if field.meaning == Some(SpecMeaning::MinimumRating) && *bound > 0.0 && v >= *bound
+                {
+                    let ratio = (v / *bound).max(1.0);
+                    0.5 + 1.0 / (1.0 + ratio.ln().abs())
+                } else {
+                    0.9
+                };
             let op_sym = if *op == Op::Gt { ">" } else { "≥" };
             (
                 bonus * PARAMETRIC_WEIGHT,
@@ -658,7 +654,10 @@ pub(super) fn prior_boost(entry: &CatalogEntry, favourite: bool, recent_pos: Opt
 }
 
 /// Soft pin-hint bonus when an entry's `PackageShape` or text matches `count` pins.
-pub(super) fn pin_hint_score_and_chip(entry: &CatalogEntry, count: u32) -> Option<(f64, MatchChip)> {
+pub(super) fn pin_hint_score_and_chip(
+    entry: &CatalogEntry,
+    count: u32,
+) -> Option<(f64, MatchChip)> {
     if entry.shapes.iter().any(|s| s.pins == count) {
         return Some((
             PIN_HINT_BONUS,

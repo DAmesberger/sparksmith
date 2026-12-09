@@ -66,9 +66,7 @@ pub(super) fn check_archive(
             None,
             &format!(
                 "project {},{},{}",
-                archive.info.project_name,
-                archive.info.project_guid,
-                archive.info.project_revision
+                archive.info.project_name, archive.info.project_guid, archive.info.project_revision
             ),
             &format!(
                 "{},{},{}",
@@ -179,8 +177,22 @@ fn prims_to_shapes(prims: &[oracle::Prim]) -> Fallible<polygons::Shapes> {
 fn check_unit_mask_paste_silk(r: &mut Reading<'_, '_>, name: &str, pcb: &OdbStep) -> Fallible<()> {
     let stack = &r.project.stackup;
     for (side, mask_name, paste_name, silk_name, masked, printed) in [
-        (Layer::Top, "smt", "spt", "sst", stack.mask_top, stack.silkscreen_top),
-        (Layer::Bottom, "smb", "spb", "ssb", stack.mask_bottom, stack.silkscreen_bottom),
+        (
+            Layer::Top,
+            "smt",
+            "spt",
+            "sst",
+            stack.mask_top,
+            stack.silkscreen_top,
+        ),
+        (
+            Layer::Bottom,
+            "smb",
+            "spb",
+            "ssb",
+            stack.mask_bottom,
+            stack.silkscreen_bottom,
+        ),
     ] {
         if masked {
             let label = format!("{name}:{mask_name}");
@@ -316,7 +328,12 @@ fn check_unit_eda_and_components(
     // EDA nets parity
     let eda_label = format!("{name}:eda/data");
     match &pcb.eda {
-        None => r.say(&eda_label, None, "missing eda/data", "EDA netlist and packages"),
+        None => r.say(
+            &eda_label,
+            None,
+            "missing eda/data",
+            "EDA netlist and packages",
+        ),
         Some(eda) => {
             let written_nets: BTreeSet<&str> = eda.nets.iter().map(|n| n.name.as_str()).collect();
             for net in &r.project.nets {
@@ -369,10 +386,7 @@ fn check_unit_eda_and_components(
                     r.say(
                         &comp_label,
                         Some(pos),
-                        &format!(
-                            "{} at ({:.3}, {:.3}) rot {:.2}",
-                            key.1, pos[0], pos[1], rot
-                        ),
+                        &format!("{} at ({:.3}, {:.3}) rot {:.2}", key.1, pos[0], pos[1], rot),
                         &format!(
                             "{} at ({:.3}, {:.3}) rot {:.2}",
                             key.1, row.x, row.y, row.rotation_deg
@@ -470,7 +484,12 @@ fn check_panel_step(
     }
     if !expected_npth.is_empty() {
         match panel_step.layers.get("drill_npth") {
-            None => r.say(&label, None, "missing panel drill_npth", "panel NPTH drills"),
+            None => r.say(
+                &label,
+                None,
+                "missing panel drill_npth",
+                "panel NPTH drills",
+            ),
             Some(lyr) => {
                 let written = odb::drill_hits(lyr)?;
                 let diff = drills::pair(&written, &expected_npth, HIT_MM);
@@ -478,7 +497,10 @@ fn check_panel_step(
                     r.say(
                         &label,
                         None,
-                        &format!("{} panel NPTH drills ({} matched)", diff.hits_a, diff.matched),
+                        &format!(
+                            "{} panel NPTH drills ({} matched)",
+                            diff.hits_a, diff.matched
+                        ),
                         &format!("{} expected panel NPTH drills", diff.hits_b),
                     );
                 }

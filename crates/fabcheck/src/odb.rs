@@ -68,7 +68,9 @@ fn validate_tar_path(path: &str) -> Fallible<()> {
         || path.starts_with('/')
         || path.contains('\\')
         || path.bytes().any(|b| b == 0)
-        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
         return Err(format!("odb tar: invalid archive path '{path}'").into());
     }
@@ -186,15 +188,16 @@ fn verify_tar_checksum(header: &[u8]) -> Fallible<()> {
         }
     }
     if sum != expected {
-        return Err(format!("odb tar: bad header checksum (got {sum}, expected {expected})").into());
+        return Err(
+            format!("odb tar: bad header checksum (got {sum}, expected {expected})").into(),
+        );
     }
     Ok(())
 }
 
 fn read_nul_str(field: &[u8]) -> Fallible<&str> {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
-    std::str::from_utf8(&field[..end])
-        .map_err(|e| format!("odb tar: non-UTF8 path: {e}").into())
+    std::str::from_utf8(&field[..end]).map_err(|e| format!("odb tar: non-UTF8 path: {e}").into())
 }
 
 fn parse_octal(field: &[u8]) -> Fallible<u64> {
@@ -1280,8 +1283,10 @@ fn parse_features(name: &str, text: &str) -> Fallible<OdbLayer> {
                 }
                 Some("OS") if parts.len() >= 3 => {
                     if let Some(c) = &mut cur_contour {
-                        c.segments
-                            .push(OdbContourSeg::Line([parse_f64(parts[1])?, parse_f64(parts[2])?]));
+                        c.segments.push(OdbContourSeg::Line([
+                            parse_f64(parts[1])?,
+                            parse_f64(parts[2])?,
+                        ]));
                     }
                 }
                 Some("OC") if parts.len() >= 6 => {
@@ -1335,11 +1340,19 @@ fn parse_features(name: &str, text: &str) -> Fallible<OdbLayer> {
                     6 => (180.0, true),
                     7 => (90.0, true),
                     8 => {
-                        let cw = parts.get(7).map(|s| parse_f64(s)).transpose()?.unwrap_or(0.0);
+                        let cw = parts
+                            .get(7)
+                            .map(|s| parse_f64(s))
+                            .transpose()?
+                            .unwrap_or(0.0);
                         ((-cw).rem_euclid(360.0), false)
                     }
                     9 => {
-                        let cw = parts.get(7).map(|s| parse_f64(s)).transpose()?.unwrap_or(0.0);
+                        let cw = parts
+                            .get(7)
+                            .map(|s| parse_f64(s))
+                            .transpose()?
+                            .unwrap_or(0.0);
                         ((-cw).rem_euclid(360.0), true)
                     }
                     _ => (0.0, false),
@@ -1784,7 +1797,10 @@ pub fn render_layer_polygons(layer: &OdbLayer) -> Fallible<Shapes> {
 }
 
 fn to_ring(pts: &[Point]) -> Fallible<Ring> {
-    let mut ring: Ring = pts.iter().map(|p| polygons::nm(*p)).collect::<Fallible<_>>()?;
+    let mut ring: Ring = pts
+        .iter()
+        .map(|p| polygons::nm(*p))
+        .collect::<Fallible<_>>()?;
     if polygons::area2(&ring) < 0 {
         ring.reverse();
     }

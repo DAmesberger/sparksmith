@@ -406,13 +406,18 @@ fn paint_pins_and_popover(
     if let Some(next_sel) = clicked_id {
         let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
         guard.selected_note_id = next_sel;
-        guard.pending_actions.push(ReviewAction::SelectNote(next_sel));
+        guard
+            .pending_actions
+            .push(ReviewAction::SelectNote(next_sel));
     }
 
     if let Some((note, anchor)) = selected_anchor {
         let pop_pos = pos2(
             (anchor.x + 16.0).min((surface.right() - 290.0).max(surface.left() + 8.0)),
-            (anchor.y - 12.0).clamp(surface.top() + 8.0, (surface.bottom() - 210.0).max(surface.top() + 8.0)),
+            (anchor.y - 12.0).clamp(
+                surface.top() + 8.0,
+                (surface.bottom() - 210.0).max(surface.top() + 8.0),
+            ),
         );
         let mut guard = CANVAS_PINS.lock().unwrap_or_else(PoisonError::into_inner);
         let role = guard.role;
@@ -439,7 +444,10 @@ fn paint_pins_and_popover(
                                 NoteStatus::Open => "Open",
                                 NoteStatus::Resolved => "Resolved",
                             };
-                            ui_kit::section_heading(ui, &format!("Note #{} · {status_text}", note.id));
+                            ui_kit::section_heading(
+                                ui,
+                                &format!("Note #{} · {status_text}", note.id),
+                            );
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -847,7 +855,10 @@ fn render_markdown_preview(ui: &mut Ui, markdown: &str) {
 /// Research Docs drawer.
 ///
 /// Completely silent when `state.is_offline()`.
-pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) -> Vec<ReviewAction> {
+pub fn review_workspace_panel_ui(
+    ui: &mut Ui,
+    state: &mut ReviewWorkspaceState,
+) -> Vec<ReviewAction> {
     let mut actions = drain_canvas_actions();
     if state.is_offline() {
         return actions;
@@ -925,8 +936,7 @@ pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) 
                                     egui::TextEdit::singleline(&mut state.reply_draft)
                                         .hint_text("Reply to thread…"),
                                 );
-                                let can_reply =
-                                    !state.busy && !state.reply_draft.trim().is_empty();
+                                let can_reply = !state.busy && !state.reply_draft.trim().is_empty();
                                 if ui_kit::button(ui, "Reply", Button::Enabled(can_reply)).clicked()
                                 {
                                     actions.push(ReviewAction::ReplyNote {
@@ -1014,9 +1024,7 @@ pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sparksmith_assist::hub_review::{
-        NoteReply, WorkspaceReviewCounts,
-    };
+    use sparksmith_assist::hub_review::{NoteReply, WorkspaceReviewCounts};
     use sparksmith_assist::project_sync::{
         SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug, SyncVisibility,
     };
@@ -1069,7 +1077,10 @@ mod tests {
             [0.0, 0.0, 1.0, -1.0],
             [0.0, 0.0, 0.0, 0.0],
         ];
-        assert_eq!(project_3d_to_screen([0.0, 0.0, 5.0], &behind_mat, rect), None);
+        assert_eq!(
+            project_3d_to_screen([0.0, 0.0, 5.0], &behind_mat, rect),
+            None
+        );
     }
 
     #[test]
@@ -1090,7 +1101,8 @@ mod tests {
     }
 
     #[test]
-    fn review_pins_panel_and_overlays_render_for_reviewer_and_editor() -> Result<(), Box<dyn std::error::Error>> {
+    fn review_pins_panel_and_overlays_render_for_reviewer_and_editor()
+    -> Result<(), Box<dyn std::error::Error>> {
         let project = SyncProjectRef {
             publisher: SyncPublisherSlug::parse("acme").ok_or("pub")?,
             project: SyncEntryName::parse("flight-ctrl").ok_or("proj")?,

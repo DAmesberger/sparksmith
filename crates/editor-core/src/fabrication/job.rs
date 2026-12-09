@@ -80,7 +80,10 @@ pub fn file(
     let size = match &project.production.panel {
         Some(spec) => {
             let resolved = super::panel::ResolvedPanel::resolve(project, spec)?;
-            [resolved.panel_bounds.width(), resolved.panel_bounds.height()]
+            [
+                resolved.panel_bounds.width(),
+                resolved.panel_bounds.height(),
+            ]
         }
         None => project.board().bounds().size(),
     };
