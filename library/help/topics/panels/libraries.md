@@ -1,26 +1,26 @@
 ---
 {
-  "id": "panel/libraries",
-  "kind": "panel",
-  "title": "Library sources",
-  "summary": "Manage the folders that supply reusable components to the project.",
-  "since": "0.1.0",
   "covers": {
     "entry/library.promote_preview": "9bf3709b8989b66e",
-    "entry/library.search": "b8b0cb4373806d60",
+    "entry/library.search": "92afe8b7670199ce",
     "entry/library.sources": "2c692f52f8c0092b"
   },
+  "id": "panel/libraries",
   "keywords": [
     "source folders",
     "rescan",
     "writable",
     "library catalog"
   ],
+  "kind": "panel",
   "related": [
     "guide/libraries",
     "panel/browser",
     "panel/component"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Manage the folders that supply reusable components to the project.",
+  "title": "Library sources"
 }
 ---
 

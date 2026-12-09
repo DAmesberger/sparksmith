@@ -710,7 +710,7 @@ declare_entries!(Query in project {
     RouteSpace "layout.route_space" Read "Inspect the routing space model" [in layout, link, since(5, 2), returns(route_space)],
     Preflight "fabrication.preflight" Read "Production check" [in checks, long, link, returns(preflight)],
     ProfileSuggestions "fabrication.profile_suggestions" Read "Suggest fab profiles" [in checks, long, link, since(1, 6), returns(profile_suggestions)],
-    PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, returns(panel_suggestion)],
+    PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, since(4, 0), returns(panel_suggestion)],
     InterfaceList "interface.list" Read "List the board interface" [in model3d, returns(interface_list)],
     AssemblyStatus "assembly.status" Read "Check the assembly link" [in model3d, returns(assembly_status)],
 });

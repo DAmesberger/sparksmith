@@ -1,0 +1,19 @@
+{
+  "l3a_order": {
+    "file": "l3a_order.json",
+    "sha256": "870ce51a95afc1521acd2465070d3377bed00ec69433f01305db4c1e15423b43"
+  },
+  "l3b_portal_gnn": {
+    "file": "l3b_portal_gnn.json",
+    "sha256": "d1e28e91a448eeb63c32375953c76a0918c8b5eef10ae7f2173fb87e562de50e"
+  },
+  "l4_floorplan_gnn": {
+    "file": "l4_floorplan_gnn.json",
+    "sha256": "11d1a3af19e6ccaa715ff07afe08774f7133288d61d5a0e457ad95f8f982ffef"
+  },
+  "l6_cost_policy": {
+    "file": "l6_cost_policy.json",
+    "sha256": "48d3f9c1401869038ba8cd1cee40a924a65528e35363c311388b8e7232a47889"
+  },
+  "version": 1
+}

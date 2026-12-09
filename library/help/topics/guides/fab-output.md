@@ -1,8 +1,8 @@
 ---
 {
   "covers": {
-    "entry/fabrication.preflight": "95921b1e81b43d94",
-    "entry/project.export_fabrication": "f0b41d7ede081315"
+    "entry/fabrication.preflight": "c7d6bff2d7a01ce2",
+    "entry/project.export_fabrication": "b33637b98fd3ebd5"
   },
   "id": "guide/fab-output",
   "keywords": [

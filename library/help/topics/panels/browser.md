@@ -1,13 +1,9 @@
 ---
 {
-  "id": "panel/browser",
-  "kind": "panel",
-  "title": "Browser",
-  "summary": "Navigate sheets, components and board placements from the project tree.",
-  "since": "0.1.0",
   "covers": {
-    "entry/library.search": "b8b0cb4373806d60"
+    "entry/library.search": "92afe8b7670199ce"
   },
+  "id": "panel/browser",
   "keywords": [
     "project navigator",
     "tree",
@@ -15,11 +11,15 @@
     "selection",
     "sidebar"
   ],
+  "kind": "panel",
   "related": [
     "panel/properties",
     "panel/libraries",
     "panel/issues"
-  ]
+  ],
+  "since": "0.1.0",
+  "summary": "Navigate sheets, components and board placements from the project tree.",
+  "title": "Browser"
 }
 ---
 

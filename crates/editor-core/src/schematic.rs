@@ -655,13 +655,13 @@ declare_entries!(SchematicCommand in schematic {
     SetNetDisagreements "schematic.set_net_disagreements" Edit "Record net disagreements" [since(0, 2)],
     Annotate "schematic.annotate" Edit "Annotate designators" [returns(annotated)],
     Paste "schematic.paste" Edit "Paste schematic objects" [returns(pasted)],
-    AddBus "bus.add" Edit "Draw a schematic bus",
-    RemoveBus "bus.remove" Edit "Remove a schematic bus",
-    AddBusEntry "bus_entry.add" Edit "Place a bus entry",
-    RemoveBusEntry "bus_entry.remove" Edit "Remove a bus entry",
-    DefineHarness "harness.define" Edit "Define a schematic harness",
-    RemoveHarness "harness.remove" Edit "Remove a schematic harness",
-    ConnectBusMember "schematic.connect_bus_member" Edit "Connect pins to a bus member",
+    AddBus "bus.add" Edit "Draw a schematic bus" [since(3, 5)],
+    RemoveBus "bus.remove" Edit "Remove a schematic bus" [since(3, 5)],
+    AddBusEntry "bus_entry.add" Edit "Place a bus entry" [since(3, 5)],
+    RemoveBusEntry "bus_entry.remove" Edit "Remove a bus entry" [since(3, 5)],
+    DefineHarness "harness.define" Edit "Define a schematic harness" [since(3, 5)],
+    RemoveHarness "harness.remove" Edit "Remove a schematic harness" [since(3, 5)],
+    ConnectBusMember "schematic.connect_bus_member" Edit "Connect pins to a bus member" [since(3, 5)],
 });
 
 /// What a schematic command created or changed, for the engine's outcome.

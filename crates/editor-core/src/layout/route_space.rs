@@ -2177,8 +2177,8 @@ fn insert_constraint_segment(
     let Some(vb) = insert_point_vertex(cdt, b, obstacle) else {
         return;
     };
-    if va != vb {
-        let _ = cdt.add_constraint_and_split(va, vb, |pos| CdtVertex { pos, obstacle });
+    if va != vb && cdt.can_add_constraint(va, vb) {
+        let _ = cdt.add_constraint(va, vb);
     }
 }
 
@@ -2208,8 +2208,8 @@ fn insert_constraint_loop(
     for i in 0..n {
         let va = handles[i];
         let vb = handles[(i + 1) % n];
-        if va != vb {
-            let _ = cdt.add_constraint_and_split(va, vb, |pos| CdtVertex { pos, obstacle });
+        if va != vb && cdt.can_add_constraint(va, vb) {
+            let _ = cdt.add_constraint(va, vb);
         }
     }
 }

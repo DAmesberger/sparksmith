@@ -19,6 +19,8 @@ use sparksmith_assist::project_sync::{
     default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
     fetch_share_top_preview, format_bytes, suggest_project_slug,
 };
+#[cfg(test)]
+use sparksmith_assist::project_sync::SyncPublisherSlug;
 use sparksmith_core::format::EditorFile;
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};

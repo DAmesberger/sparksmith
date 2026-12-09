@@ -789,8 +789,8 @@ declare_requests! {
     PlanNotes "plan.notes" Read "Evaluate floorplan notes" [in plan, link, since(1, 1)],
     PlanPlace "plan.place" Edit "Place parts from the floorplan" [in plan, since(1, 1)],
     PlanSuggest "plan.suggest" Read "Suggest floorplan proposals" [in plan, link, since(1, 1)],
-    BomSupplyStatus "bom.supply_status" Read "BOM cost, stock and lifecycle status" [link, since(12, 4)],
-    BomSuggestAlternates "bom.suggest_alternates" Read "Suggest verified alternate parts" [link, since(12, 4)],
+    BomSupplyStatus "bom.supply_status" Read "BOM cost, stock and lifecycle status" [link, since(13, 0)],
+    BomSuggestAlternates "bom.suggest_alternates" Read "Suggest verified alternate parts" [link, since(13, 0)],
 }
 
 impl Request {

@@ -1605,6 +1605,51 @@
     }
   },
   {
+    "id": "finding/erc.bus_member_invalid",
+    "title": "Bus entries naming a member not on the bus",
+    "summary": "Bus entries naming a member not on the bus",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Bus entries naming a member not on the bus",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/erc.bus_unconnected",
+    "title": "Buses with no connected members",
+    "summary": "Buses with no connected members",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Buses with no connected members",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/erc.bus_width_mismatch",
+    "title": "Bus widths do not match",
+    "summary": "Bus widths do not match",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Bus widths do not match",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
     "id": "finding/erc.driver_conflict",
     "title": "Drivers in conflict",
     "summary": "Drivers in conflict",
@@ -1629,6 +1674,21 @@
       "severity": "warning",
       "blocks": null,
       "group": "Global labels used once",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/erc.harness_mismatch",
+    "title": "Harnesses that do not match",
+    "summary": "Harnesses that do not match",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "error",
+      "blocks": null,
+      "group": "Harnesses that do not match",
       "fix": "",
       "fixed_by": [],
       "checks": null
@@ -4224,6 +4284,36 @@
       "severity": "error",
       "blocks": "publish",
       "group": "Owned by another component",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/reference_plane.gap",
+    "title": "Trace over reference plane gap",
+    "summary": "Trace over reference plane gap",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Trace over reference plane gap",
+      "fix": "",
+      "fixed_by": [],
+      "checks": null
+    }
+  },
+  {
+    "id": "finding/reference_plane.split",
+    "title": "Trace crosses reference plane split",
+    "summary": "Trace crosses reference plane split",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "finding",
+      "severity": "warning",
+      "blocks": null,
+      "group": "Trace crosses reference plane split",
       "fix": "",
       "fixed_by": [],
       "checks": null

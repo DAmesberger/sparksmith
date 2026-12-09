@@ -64,8 +64,8 @@ pub enum FabricationCommand {
 declare_entries!(FabricationCommand in checks {
     Waive "fabrication.waive" Ask "Waive a production finding",
     Unwaive "fabrication.unwaive" Edit "Withdraw a waiver",
-    PanelSet "fab.panel_set" Edit "Set panelization spec" [in fab],
-    PanelClear "fab.panel_clear" Edit "Clear panelization spec" [in fab],
+    PanelSet "fab.panel_set" Edit "Set panelization spec" [in fab, since(4, 0)],
+    PanelClear "fab.panel_clear" Edit "Clear panelization spec" [in fab, since(4, 0)],
 });
 
 /// Apply one waiver command; `reason_required` refuses a waiver without a

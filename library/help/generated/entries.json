@@ -51,7 +51,7 @@
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "558c0444e3fd306e",
+      "schema_digest": "e815b99d6540aded",
       "examples": []
     }
   },
@@ -79,7 +79,7 @@
       "module": "model3d",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "2d8e1ce40911f2af",
+      "schema_digest": "dcc26a032797ac8e",
       "examples": []
     }
   },
@@ -462,6 +462,90 @@
     }
   },
   {
+    "id": "entry/bom.suggest_alternates",
+    "title": "Suggest verified alternate parts",
+    "summary": "Suggest footprint-, pin-, and electrically-verified alternate parts for a BOM line.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "e2ceab7bc7ba84ff",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/bom.supply_status",
+    "title": "BOM cost, stock and lifecycle status",
+    "summary": "Join BOM lines with live or cached supply quotes and compute exact 1/10/100/1000 cost rollups.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "project",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "d34e98326aec32bb",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/bus.add",
+    "title": "Draw a schematic bus",
+    "summary": "Draw a schematic bus spine carrying a vector of signals or a named harness.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "24b21e0d962dd5a8",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/bus.remove",
+    "title": "Remove a schematic bus",
+    "summary": "Remove a bus spine and any bus entries attached to it.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "520a4f0ae1dc6b92",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/bus_entry.add",
+    "title": "Place a bus entry",
+    "summary": "Place a 45-degree bus entry tapping a member signal from a bus spine.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "c101e0d7279256a2",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/bus_entry.remove",
+    "title": "Remove a bus entry",
+    "summary": "Remove a bus entry.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "ae3d98322ba657cd",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/component.check",
     "title": "Check a definition",
     "summary": "Publish findings of exactly one draft or published revision.",
@@ -644,6 +728,48 @@
     }
   },
   {
+    "id": "entry/fab.panel_clear",
+    "title": "Clear panelization spec",
+    "summary": "Clear the project's persisted panelization specification.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "fab",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "2c692f52f8c0092b",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/fab.panel_set",
+    "title": "Set panelization spec",
+    "summary": "Persist a manufacturing panelization specification on the project.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "fab",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "c7cbc3263d6d72a8",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/fab.panel_suggest",
+    "title": "Suggest board panelization",
+    "summary": "Suggest a manufacturable panelization specification based on board geometry, overhanging 3D bodies, keepouts and fabricator panel limits.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "fab",
+      "class": "read",
+      "entry_kind": "query",
+      "schema_digest": "9b6bb4142e81ecdc",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/fabrication.preflight",
     "title": "Production check",
     "summary": "The production check before fabrication export: the design and production findings under a fab profile.",
@@ -653,7 +779,7 @@
       "module": "checks",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "95921b1e81b43d94",
+      "schema_digest": "c7d6bff2d7a01ce2",
       "examples": []
     }
   },
@@ -667,7 +793,7 @@
       "module": "checks",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "05a37081dfb85f4e",
+      "schema_digest": "42919de56ba5c584",
       "examples": []
     }
   },
@@ -695,7 +821,7 @@
       "module": "checks",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "e3f58b214de05103",
+      "schema_digest": "ece1ad06b6f29ca1",
       "examples": []
     }
   },
@@ -861,6 +987,34 @@
       "class": "read",
       "entry_kind": "query",
       "schema_digest": "d909e8b0615b28a9",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/harness.define",
+    "title": "Define a schematic harness",
+    "summary": "Define or update a project-level named harness (e.g.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "7499ac242a7a74d1",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/harness.remove",
+    "title": "Remove a schematic harness",
+    "summary": "Remove a project-level named harness definition.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "92c2e30151865925",
       "examples": []
     }
   },
@@ -1280,7 +1434,7 @@
       "module": "kicad",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "6fbb72b40b223923",
+      "schema_digest": "2fd3b2193e73d8da",
       "examples": []
     }
   },
@@ -1505,6 +1659,20 @@
       "class": "edit",
       "entry_kind": "operation",
       "schema_digest": "d3bf56d4bc3f3bc4",
+      "examples": []
+    }
+  },
+  {
+    "id": "entry/layout.fanout",
+    "title": "Escape fine-pitch and BGA pad arrays",
+    "summary": "Deterministic Yan-Wong capacitated min-cost flow escape fanout for fine-pitch perimeter (QFN/QFP/USB-C) and grid-array (BGA) components, rea…",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "39c7d9017db6e0ed",
       "examples": []
     }
   },
@@ -2028,6 +2196,20 @@
     }
   },
   {
+    "id": "entry/layout.tune_pairs",
+    "title": "Tune differential pairs and length groups",
+    "summary": "Automated intra-pair skew matching and inter-net `LengthGroup` tuning, prioritizing floorplan `AreaUse::Reserve` polygons and accounting for…",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "layout",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "6d0b62503302ef38",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/layout.tune_preview",
     "title": "Preview length tuning",
     "summary": "What `layout.tune_length` would build, without applying it.",
@@ -2368,7 +2550,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "8ca9bdba712a25da",
+      "schema_digest": "1843aa5c67592d80",
       "examples": []
     }
   },
@@ -2382,7 +2564,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "03fbb63e7c2db7d7",
+      "schema_digest": "5f94376d00e2bdf0",
       "examples": []
     }
   },
@@ -2564,7 +2746,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "03fbb63e7c2db7d7",
+      "schema_digest": "5f94376d00e2bdf0",
       "examples": []
     }
   },
@@ -2746,7 +2928,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "fa08e07bee0473fd",
+      "schema_digest": "bc04d7edcda05f46",
       "examples": []
     }
   },
@@ -2774,7 +2956,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "bb5b8d7b1373130a",
+      "schema_digest": "880ea69cf55de0ca",
       "examples": []
     }
   },
@@ -2858,7 +3040,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "222a840dd630be00",
+      "schema_digest": "5e520ffb1e3776bd",
       "examples": []
     }
   },
@@ -3054,7 +3236,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "b8b0cb4373806d60",
+      "schema_digest": "92afe8b7670199ce",
       "examples": []
     }
   },
@@ -3306,7 +3488,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "7e516d4e90613ae3",
+      "schema_digest": "4f785a201831d7a9",
       "examples": []
     }
   },
@@ -3348,7 +3530,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "e565842485cbe374",
+      "schema_digest": "5f10e6a1ebc67fbd",
       "examples": []
     }
   },
@@ -3698,7 +3880,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "4a51f5a8f741d89c",
+      "schema_digest": "c45175cddad3d524",
       "examples": []
     }
   },
@@ -3712,7 +3894,7 @@
       "module": "project",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "14514ba0313bb27d",
+      "schema_digest": "19561b1c81774b4a",
       "examples": []
     }
   },
@@ -3726,7 +3908,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "35ed00895df211fc",
+      "schema_digest": "2d2eb3a2a909f5d1",
       "examples": []
     }
   },
@@ -3754,7 +3936,7 @@
       "module": "fab",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "f0b41d7ede081315",
+      "schema_digest": "b33637b98fd3ebd5",
       "examples": []
     }
   },
@@ -3810,7 +3992,7 @@
       "module": "files",
       "class": "ask",
       "entry_kind": "action",
-      "schema_digest": "ec36e7cf1af2150b",
+      "schema_digest": "1702cd6665365dfa",
       "examples": []
     }
   },
@@ -3880,7 +4062,7 @@
       "module": "library",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "5692d65ddf854dc1",
+      "schema_digest": "fcf0f60648c2166e",
       "examples": []
     }
   },
@@ -3894,7 +4076,7 @@
       "module": "project",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "88956b56124f2c04",
+      "schema_digest": "aa347f396cd7acfa",
       "examples": []
     }
   },
@@ -4113,7 +4295,7 @@
       "module": "rules",
       "class": "read",
       "entry_kind": "query",
-      "schema_digest": "3429ae39bb806965",
+      "schema_digest": "a13c3de4fbf11310",
       "examples": []
     }
   },
@@ -4150,7 +4332,7 @@
       "module": "rules",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "3429ae39bb806965",
+      "schema_digest": "a13c3de4fbf11310",
       "examples": [
         {
           "entry": "entry/rules.set_fab_profile",
@@ -4299,6 +4481,20 @@
     }
   },
   {
+    "id": "entry/schematic.connect_bus_member",
+    "title": "Connect pins to a bus member",
+    "summary": "Attach one or more pins directly to a bus member without coordinates.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "entry",
+      "module": "schematic",
+      "class": "edit",
+      "entry_kind": "operation",
+      "schema_digest": "bfb516d2902c21d7",
+      "examples": []
+    }
+  },
+  {
     "id": "entry/schematic.connect_net_label",
     "title": "Attach a net label or power port to pins",
     "summary": "Attach a net label or power port directly to one or more pins without coordinates.",
@@ -4392,7 +4588,7 @@
       "module": "schematic",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "6963bd62a98e661f",
+      "schema_digest": "2d1add61c118ba42",
       "examples": []
     }
   },
@@ -4784,7 +4980,7 @@
       "module": "library",
       "class": "edit",
       "entry_kind": "operation",
-      "schema_digest": "35ed00895df211fc",
+      "schema_digest": "2d2eb3a2a909f5d1",
       "examples": []
     }
   },
