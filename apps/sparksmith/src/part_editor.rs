@@ -1429,6 +1429,7 @@ impl PartEditor {
         set.binding.mappings.push(TerminalMap {
             package_terminal: physical,
             terminal: electrical,
+            pin_delay: None,
         });
         self.selected = Some(electrical);
         if chip {

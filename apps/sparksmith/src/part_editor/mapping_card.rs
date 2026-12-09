@@ -104,6 +104,7 @@ impl PartEditor {
                 binding.mappings.push(TerminalMap {
                     package_terminal: physical,
                     terminal,
+                    pin_delay: None,
                 });
             }
         }
