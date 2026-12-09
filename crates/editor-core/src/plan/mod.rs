@@ -11,6 +11,7 @@ pub mod notes;
 pub mod place;
 pub mod profiles;
 pub mod propose;
+pub mod sample;
 pub mod validate;
 
 #[cfg(test)]

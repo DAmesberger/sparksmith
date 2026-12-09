@@ -622,6 +622,9 @@ pub enum Request {
     /// Show a workspace, a sheet, the PCB in 2D or 3D, or a draft.
     #[serde(rename = "view.open")]
     ViewOpen(crate::view::OpenParams),
+    /// Render an offscreen PNG snapshot of the PCB or schematic view.
+    #[serde(rename = "view.render_snapshot")]
+    ViewRenderSnapshot(crate::view::SnapshotParams),
     /// Turns: open one; its handle goes in the envelope's `turn`.
     #[serde(rename = "project.turn_begin")]
     TurnBegin(turns::TurnBeginParams),
@@ -664,6 +667,9 @@ pub enum Request {
     /// Generate deterministic, fork-verified floorplan proposals for fixable bottlenecks.
     #[serde(rename = "plan.suggest")]
     PlanSuggest(plan::PlanSuggestParams),
+    /// Sample Top-3 diverse, legally placed board options using L5 flow-matching placement.
+    #[serde(rename = "plan.sample_placements")]
+    PlanSamplePlacements(sparksmith_core::plan::sample::SamplePlacementsRequest),
     /// Join BOM lines with live or cached supply quotes and compute exact 1/10/100/1000 cost rollups.
     #[serde(rename = "bom.supply_status")]
     BomSupplyStatus(bom::SupplyStatusParams),
@@ -777,6 +783,7 @@ declare_requests! {
     ViewContext "view.context" Read "What the window shows" [in view, reach(Window), needs(Window), since(1, 0)],
     ViewSelect "view.select" Show "Select in the window" [in view, reach(Window), needs(Window), since(1, 0)],
     ViewOpen "view.open" Show "Open a workspace or view" [in view, reach(Window), needs(Window), since(1, 0)],
+    ViewRenderSnapshot "view.render_snapshot" Read "Render an offscreen snapshot" [in view, link, reach(Window), needs(Window), since(3, 1)],
     TurnBegin "project.turn_begin" Read "Begin a turn" [since(6, 2)],
     TurnEnd "project.turn_end" Read "End a turn" [since(6, 2)],
     RouteConnect "layout.route_connect" Edit "Route one net or pair by goal" [in layout, since(5, 3)],
@@ -789,6 +796,7 @@ declare_requests! {
     PlanNotes "plan.notes" Read "Evaluate floorplan notes" [in plan, link, since(1, 1)],
     PlanPlace "plan.place" Edit "Place parts from the floorplan" [in plan, since(1, 1)],
     PlanSuggest "plan.suggest" Read "Suggest floorplan proposals" [in plan, link, since(1, 1)],
+    PlanSamplePlacements "plan.sample_placements" Read "Sample flow-matched placement options" [in plan, link, since(1, 3)],
     BomSupplyStatus "bom.supply_status" Read "BOM cost, stock and lifecycle status" [link, since(13, 0)],
     BomSuggestAlternates "bom.suggest_alternates" Read "Suggest verified alternate parts" [link, since(13, 0)],
 }
@@ -1243,6 +1251,11 @@ impl Request {
                 "Show workspace component, schematic or pcb; view layout or 3d for the PCB, sheet for the schematic, definition (a draft's lineage) for the Component editor. Answers what the window then shows, as view.context. No revision, no undo step, no rebuild. Refused while the person is busy in the window (live.busy).",
             ),
             entry!(
+                ViewRenderSnapshot,
+                "Render an offscreen PNG snapshot of the PCB (layout, floorplan or 3D) or schematic view.",
+                "Render an offscreen PNG image of workspace pcb (mode layout, floorplan or 3d; camera top, bottom, iso or current) or schematic at width_px by height_px (clamped to 64..=1280 pixels). Read-only; takes no revision or undo step. A host without offscreen snapshot support answers host.unavailable.",
+            ),
+            entry!(
                 InspectModelFile,
                 "Read a STEP, GLB or .solidcraft model file and report its bodies, materials and bounds.",
                 "Read a STEP AP214/242, GLB or .solidcraft model file and report its bodies (keys, source colours, glTF materials), bounds and whether it has textures, for the import wizard's explicit mapping. Not a document change.",
@@ -1408,6 +1421,11 @@ impl Request {
                 PlanSuggest,
                 "Generate fork-verified floorplan proposals for narrow corridors and overlapping rough parts.",
                 "Inspect the floorplan deterministically for clear fixable bottlenecks (narrow corridors and rough positions overlapping placed courtyards) and return fork-validated ProposeRequests ready to submit via plan.propose without modifying the document.",
+            ),
+            entry!(
+                PlanSamplePlacements,
+                "Sample Top-3 diverse, legally placed board options using L5 flow-matching placement.",
+                "Evaluate a deterministic batch of 32..=64 flow-matching placement trajectories, strictly preserving all locked placements and floorplan anchors, legalize top diverse candidates through plan.place, score each via plan.notes, HPWL, airwire crossings and spacing, and return up to three distinct options (Compact Routing, Thermal Spread, Balanced) without modifying the document.",
             ),
             entry!(
                 BomSupplyStatus,
@@ -2324,6 +2342,7 @@ impl Session {
             request @ (Request::ViewContext(_)
             | Request::ViewSelect(_)
             | Request::ViewOpen(_)
+            | Request::ViewRenderSnapshot(_)
             | Request::Offer(_)
             | Request::AskPerson(_)) => {
                 return Err(crate::Error::refused(crate::view::unavailable(
@@ -2342,6 +2361,7 @@ impl Session {
             Request::PlanNotes(params) => return self.plan_notes(params),
             Request::PlanPlace(params) => return self.plan_place(params),
             Request::PlanSuggest(_) => return self.plan_suggest(),
+            Request::PlanSamplePlacements(params) => return self.plan_sample_placements(params),
             Request::BomSupplyStatus(params) => return self.bom_supply_status(params),
             Request::BomSuggestAlternates(params) => return self.bom_suggest_alternates(params),
         }
@@ -2734,6 +2754,39 @@ impl Session {
         });
         crate::front::envelope(result)
     }
+
+    fn plan_sample_placements(
+        &self,
+        params: sparksmith_core::plan::sample::SamplePlacementsRequest,
+    ) -> Result<Value> {
+        let _context = self.engine.enter_context();
+        let res = sparksmith_core::plan::sample::sample_placements(
+            self.engine.project(),
+            &params,
+            None,
+        )?;
+        Ok(serde_json::to_value(PlanSamplePlacementsReply {
+            revision: self.engine.revision(),
+            batch_evaluated: res.batch_evaluated,
+            flow_steps: res.flow_steps,
+            used_l5_model: res.used_l5_model,
+            locked_preserved: res.locked_preserved,
+            options: res.options,
+        })?)
+    }
+}
+
+/// Reply for `plan.sample_placements`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlanSamplePlacementsReply {
+    pub revision: u64,
+    pub batch_evaluated: usize,
+    pub flow_steps: usize,
+    pub used_l5_model: bool,
+    pub locked_preserved: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<sparksmith_core::plan::sample::ScoredPlacementOption>,
 }
 
 pub fn envelope(result: Result<Value>) -> Value {

@@ -24,6 +24,10 @@ pub const COPPER_RESISTIVITY_OHM_MM: f64 = 1.7241e-5;
 /// Default maximum grid cells along the longer bounding-box axis.
 const DEFAULT_MAX_GRID_AXIS: usize = 96;
 
+/// Maximum grid cells along the longer bounding-box axis for full-field PDN
+/// solves (including `wgpu` GPU compute backends up to `512×512`).
+pub const MAX_PDN_GRID_AXIS: usize = 512;
+
 /// Minimum grid cells along the shorter bounding-box axis when copper spans it.
 const MIN_GRID_AXIS: usize = 8;
 
@@ -134,6 +138,548 @@ pub struct DcDropResult {
     /// Jacobi-PCG iterations executed and whether relative tolerance converged.
     pub iterations: usize,
     pub converged: bool,
+}
+
+/// Full-grid 2D voltage-drop and current-density field over a copper pour or plane,
+/// suitable for both CPU inspection and GPU heatmap overlays (`nx * ny` row-major).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DcDropField {
+    /// Grid bounding box in integer nanometres `[min, max]`.
+    pub bounds_nm: [PointNm; 2],
+    pub nx: usize,
+    pub ny: usize,
+    /// Per-cell solved voltage relative to source reference (Volts), length `nx * ny`.
+    pub voltage_v: Vec<f32>,
+    /// Per-cell surface current density magnitude (A/mm²), length `nx * ny`.
+    pub current_density_a_per_mm2: Vec<f32>,
+    /// Per-cell active copper mask (`1` = reachable conducting copper, `0` = void), length `nx * ny`.
+    pub mask: Vec<u8>,
+    /// Minimum voltage across active copper cells, Volts.
+    pub v_min: f32,
+    /// Maximum voltage across active copper cells, Volts.
+    pub v_max: f32,
+    /// Peak current density across active copper cells, A/mm².
+    pub j_max: f32,
+}
+
+/// Exported Cartesian finite-volume PDN conductance system ready for either
+/// [`CpuPdnGridBackend`] or an external GPU compute solver (`wgpu`, up to `512×512`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DcGridSystem {
+    /// Grid bounding box in millimetres `[min, max]`.
+    pub bounds_mm: [Point; 2],
+    /// Grid bounding box in integer nanometres `[min, max]`.
+    pub bounds_nm: [PointNm; 2],
+    pub nx: usize,
+    pub ny: usize,
+    /// Grid cell spacing in millimetres.
+    pub dx_mm: f64,
+    pub dy_mm: f64,
+    /// Uniform horizontal and vertical adjacent-cell conductances, Siemens.
+    pub gx_s: f64,
+    pub gy_s: f64,
+    /// Copper foil thickness (mm) and sheet resistance (Ω/sq).
+    pub foil_thickness_mm: f64,
+    pub sheet_resistance_ohm_per_sq: f64,
+    /// Per-cell reachable conducting copper mask (`1` active, `0` inactive), length `nx * ny`.
+    pub mask: Vec<u8>,
+    /// Per-cell Dirichlet anchor flag (`1` fixed at `dirichlet_v[idx]`, `0` free), length `nx * ny`.
+    pub is_dirichlet: Vec<u8>,
+    /// Per-cell Dirichlet boundary potential (Volts, `0.0` at sources), length `nx * ny`.
+    pub dirichlet_v: Vec<f64>,
+    /// Per-cell diagonal conductance `sum(G_neighbors)` (Siemens), length `nx * ny`.
+    pub diag_g: Vec<f64>,
+    /// Per-cell injected current right-hand side (Amperes), length `nx * ny`.
+    pub rhs_a: Vec<f64>,
+    /// Linear cell indices (`iy * nx + ix`) covered by source contacts.
+    pub source_cells: Vec<usize>,
+    /// Linear cell indices (`iy * nx + ix`) covered by reachable sink contacts.
+    pub sink_cells: Vec<usize>,
+    /// Total copper cells inside the layer mask (for [`DcDropResult::active_cells`]).
+    pub total_copper_cells: usize,
+}
+
+/// Solved nodal voltage field returned by a [`PdnGridBackend`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdnGridSolution {
+    /// Per-cell voltage (Volts), length `nx * ny` (`0.0` on masked-out cells).
+    pub voltage_v: Vec<f64>,
+    pub iterations: usize,
+    pub converged: bool,
+}
+
+/// Pluggable solver backend for [`DcGridSystem`] (pure-Rust CPU Jacobi-PCG
+/// default, or desktop `wgpu` GPU compute solver up to `512×512`).
+pub trait PdnGridBackend: Send + Sync {
+    fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution;
+}
+
+/// Deterministic pure-Rust CPU Jacobi-preconditioned Conjugate Gradient backend.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuPdnGridBackend;
+
+impl PdnGridBackend for CpuPdnGridBackend {
+    fn solve_grid(&self, system: &DcGridSystem) -> PdnGridSolution {
+        let total = system.nx * system.ny;
+        let mut full_v = vec![0.0_f64; total];
+
+        // Assign compact indices to active non-Dirichlet cells.
+        let mut cell_to_free: Vec<Option<usize>> = vec![None; total];
+        let mut free_to_cell: Vec<usize> = Vec::new();
+        for idx in 0..total {
+            if system.mask[idx] != 0 {
+                if system.is_dirichlet[idx] != 0 {
+                    full_v[idx] = system.dirichlet_v[idx];
+                } else {
+                    cell_to_free[idx] = Some(free_to_cell.len());
+                    free_to_cell.push(idx);
+                }
+            }
+        }
+        let m = free_to_cell.len();
+        if m == 0 {
+            return PdnGridSolution {
+                voltage_v: full_v,
+                iterations: 0,
+                converged: true,
+            };
+        }
+
+        let nx = system.nx;
+        let ny = system.ny;
+        let mut diag = vec![0.0_f64; m];
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(4); m];
+        let mut rhs = vec![0.0_f64; m];
+
+        for (fi, &cell) in free_to_cell.iter().enumerate() {
+            let ix = cell % nx;
+            let iy = cell / nx;
+            diag[fi] = system.diag_g[cell].max(1e-18);
+            let mut b = system.rhs_a[cell];
+
+            // 4-neighbor finite-volume stencil.
+            if ix > 0 {
+                let nb = cell - 1;
+                if system.mask[nb] != 0 {
+                    if let Some(fj) = cell_to_free[nb] {
+                        rows[fi].push((fj, system.gx_s));
+                    } else if system.is_dirichlet[nb] != 0 {
+                        b += system.gx_s * system.dirichlet_v[nb];
+                    }
+                }
+            }
+            if ix + 1 < nx {
+                let nb = cell + 1;
+                if system.mask[nb] != 0 {
+                    if let Some(fj) = cell_to_free[nb] {
+                        rows[fi].push((fj, system.gx_s));
+                    } else if system.is_dirichlet[nb] != 0 {
+                        b += system.gx_s * system.dirichlet_v[nb];
+                    }
+                }
+            }
+            if iy > 0 {
+                let nb = cell - nx;
+                if system.mask[nb] != 0 {
+                    if let Some(fj) = cell_to_free[nb] {
+                        rows[fi].push((fj, system.gy_s));
+                    } else if system.is_dirichlet[nb] != 0 {
+                        b += system.gy_s * system.dirichlet_v[nb];
+                    }
+                }
+            }
+            if iy + 1 < ny {
+                let nb = cell + nx;
+                if system.mask[nb] != 0 {
+                    if let Some(fj) = cell_to_free[nb] {
+                        rows[fi].push((fj, system.gy_s));
+                    } else if system.is_dirichlet[nb] != 0 {
+                        b += system.gy_s * system.dirichlet_v[nb];
+                    }
+                }
+            }
+            rhs[fi] = b;
+        }
+
+        let iter_budget = MAX_PCG_ITERS.max((nx + ny) * 8);
+        let (x, iterations, converged) = jacobi_pcg(&diag, &rows, &rhs, iter_budget, PCG_REL_TOL);
+        for (fi, &cell) in free_to_cell.iter().enumerate() {
+            full_v[cell] = x[fi];
+        }
+
+        PdnGridSolution {
+            voltage_v: full_v,
+            iterations,
+            converged,
+        }
+    }
+}
+
+/// Build the full Cartesian [`DcGridSystem`] for `req` (supporting grid axes up
+/// to [`MAX_PDN_GRID_AXIS`] = 512). Returns `None` if inputs are invalid, copper
+/// is empty, or source and sink are electrically disconnected.
+pub fn build_dc_grid_system(req: &DcDropRequest) -> Option<DcGridSystem> {
+    build_dc_grid_system_capped(req, MAX_PDN_GRID_AXIS)
+}
+
+fn build_dc_grid_system_capped(req: &DcDropRequest, axis_cap: usize) -> Option<DcGridSystem> {
+    if !req.current_a.is_finite()
+        || req.current_a <= 0.0
+        || !req.foil_thickness_mm.is_finite()
+        || req.foil_thickness_mm <= 0.0
+        || !req.resistivity_ohm_mm.is_finite()
+        || req.resistivity_ohm_mm <= 0.0
+        || req.regions.is_empty()
+        || req.sources.is_empty()
+        || req.sinks.is_empty()
+    {
+        return None;
+    }
+
+    let bounds = regions_bounds(&req.regions)?;
+    let width_mm = (bounds.max[0] - bounds.min[0]).max(1e-6);
+    let height_mm = (bounds.max[1] - bounds.min[1]).max(1e-6);
+    let max_axis = req.max_grid_axis.clamp(MIN_GRID_AXIS, axis_cap.max(MIN_GRID_AXIS));
+    let major = width_mm.max(height_mm);
+    let h = major / (max_axis as f64);
+    let nx = ((width_mm / h).round() as usize).clamp(MIN_GRID_AXIS, max_axis);
+    let ny = ((height_mm / h).round() as usize).clamp(MIN_GRID_AXIS, max_axis);
+    let dx = width_mm / (nx as f64);
+    let dy = height_mm / (ny as f64);
+
+    let index = RegionIndex::new(&req.regions);
+    let total = nx * ny;
+    let mut cell_to_node: Vec<Option<usize>> = vec![None; total];
+    let mut node_coords: Vec<(usize, usize)> = Vec::new();
+    for iy in 0..ny {
+        let cy = bounds.min[1] + (iy as f64 + 0.5) * dy;
+        for ix in 0..nx {
+            let cx = bounds.min[0] + (ix as f64 + 0.5) * dx;
+            if index.region_at([cx, cy]).is_some() {
+                let nid = node_coords.len();
+                cell_to_node[iy * nx + ix] = Some(nid);
+                node_coords.push((ix, iy));
+            }
+        }
+    }
+    let n = node_coords.len();
+    if n < 2 {
+        return None;
+    }
+
+    let source_nodes = map_contacts_to_nodes(
+        &req.sources,
+        &bounds,
+        nx,
+        ny,
+        dx,
+        dy,
+        &cell_to_node,
+        &node_coords,
+    );
+    let sink_nodes = map_contacts_to_nodes(
+        &req.sinks,
+        &bounds,
+        nx,
+        ny,
+        dx,
+        dy,
+        &cell_to_node,
+        &node_coords,
+    );
+    if source_nodes.is_empty() || sink_nodes.is_empty() {
+        return None;
+    }
+
+    // BFS over 4-neighbor active copper cells starting from source nodes.
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    for &s in &source_nodes {
+        if !visited[s] {
+            visited[s] = true;
+            queue.push_back(s);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        let (ix, iy) = node_coords[u];
+        let neighbors = [
+            (ix > 0).then(|| iy * nx + (ix - 1)),
+            (ix + 1 < nx).then(|| iy * nx + (ix + 1)),
+            (iy > 0).then(|| (iy - 1) * nx + ix),
+            (iy + 1 < ny).then(|| (iy + 1) * nx + ix),
+        ];
+        for nb_cell in neighbors.into_iter().flatten() {
+            if let Some(v) = cell_to_node[nb_cell]
+                && !visited[v]
+            {
+                visited[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+
+    let active_sinks: Vec<usize> = sink_nodes.into_iter().filter(|&k| visited[k]).collect();
+    if active_sinks.is_empty() {
+        return None;
+    }
+
+    let r_sq = req.sheet_resistance_ohm_per_sq();
+    let g_sheet = 1.0 / r_sq;
+    let gx_s = g_sheet * (dy / dx);
+    let gy_s = g_sheet * (dx / dy);
+
+    let mut mask = vec![0u8; total];
+    for (u, &(ix, iy)) in node_coords.iter().enumerate() {
+        if visited[u] {
+            mask[iy * nx + ix] = 1;
+        }
+    }
+
+    let mut is_dirichlet = vec![0u8; total];
+    let dirichlet_v = vec![0.0_f64; total];
+    let mut source_cells = Vec::with_capacity(source_nodes.len());
+    for &s in &source_nodes {
+        let (ix, iy) = node_coords[s];
+        let cell = iy * nx + ix;
+        is_dirichlet[cell] = 1;
+        source_cells.push(cell);
+    }
+
+    let mut sink_cells = Vec::with_capacity(active_sinks.len());
+    let mut free_sink_cells = Vec::new();
+    for &sk in &active_sinks {
+        let (ix, iy) = node_coords[sk];
+        let cell = iy * nx + ix;
+        sink_cells.push(cell);
+        if is_dirichlet[cell] == 0 {
+            free_sink_cells.push(cell);
+        }
+    }
+
+    let mut diag_g = vec![0.0_f64; total];
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let cell = iy * nx + ix;
+            if mask[cell] == 0 {
+                continue;
+            }
+            let mut sum_g = 0.0_f64;
+            if ix > 0 && mask[cell - 1] != 0 {
+                sum_g += gx_s;
+            }
+            if ix + 1 < nx && mask[cell + 1] != 0 {
+                sum_g += gx_s;
+            }
+            if iy > 0 && mask[cell - nx] != 0 {
+                sum_g += gy_s;
+            }
+            if iy + 1 < ny && mask[cell + nx] != 0 {
+                sum_g += gy_s;
+            }
+            diag_g[cell] = sum_g.max(1e-18);
+        }
+    }
+
+    let mut rhs_a = vec![0.0_f64; total];
+    if !free_sink_cells.is_empty() {
+        let i_per_sink = req.current_a / (free_sink_cells.len() as f64);
+        for &cell in &free_sink_cells {
+            rhs_a[cell] += i_per_sink;
+        }
+    }
+
+    let bounds_nm = [
+        PointNm::new(
+            Nm::from_mm_f64_rounded(bounds.min[0]).unwrap_or(Nm::ZERO),
+            Nm::from_mm_f64_rounded(bounds.min[1]).unwrap_or(Nm::ZERO),
+        ),
+        PointNm::new(
+            Nm::from_mm_f64_rounded(bounds.max[0]).unwrap_or(Nm::ZERO),
+            Nm::from_mm_f64_rounded(bounds.max[1]).unwrap_or(Nm::ZERO),
+        ),
+    ];
+
+    Some(DcGridSystem {
+        bounds_mm: [bounds.min, bounds.max],
+        bounds_nm,
+        nx,
+        ny,
+        dx_mm: dx,
+        dy_mm: dy,
+        gx_s,
+        gy_s,
+        foil_thickness_mm: req.foil_thickness_mm,
+        sheet_resistance_ohm_per_sq: r_sq,
+        mask,
+        is_dirichlet,
+        dirichlet_v,
+        diag_g,
+        rhs_a,
+        source_cells,
+        sink_cells,
+        total_copper_cells: n,
+    })
+}
+
+/// Solve both summary [`DcDropResult`] and full-grid [`DcDropField`] over masked
+/// copper `regions` using the pure-Rust [`CpuPdnGridBackend`].
+pub fn solve_dc_drop_field(req: &DcDropRequest) -> Option<(DcDropResult, DcDropField)> {
+    let backend = CpuPdnGridBackend;
+    solve_dc_drop_field_with_backend(req, &backend)
+}
+
+/// Solve both summary [`DcDropResult`] and full-grid [`DcDropField`] over masked
+/// copper `regions` using a caller-supplied [`PdnGridBackend`] (CPU or GPU).
+pub fn solve_dc_drop_field_with_backend(
+    req: &DcDropRequest,
+    backend: &dyn PdnGridBackend,
+) -> Option<(DcDropResult, DcDropField)> {
+    let system = build_dc_grid_system(req)?;
+    let solution = backend.solve_grid(&system);
+    assemble_dc_drop_field(req, &system, &solution)
+}
+
+/// Convert a solved [`DcGridSystem`] + [`PdnGridSolution`] into the paired
+/// [`DcDropResult`] summary and dense [`DcDropField`] arrays.
+pub fn assemble_dc_drop_field(
+    req: &DcDropRequest,
+    system: &DcGridSystem,
+    solution: &PdnGridSolution,
+) -> Option<(DcDropResult, DcDropField)> {
+    let nx = system.nx;
+    let ny = system.ny;
+    let total = nx * ny;
+    if solution.voltage_v.len() != total || system.sink_cells.is_empty() {
+        return None;
+    }
+
+    let v_sink_avg: f64 = system
+        .sink_cells
+        .iter()
+        .map(|&cell| solution.voltage_v[cell])
+        .sum::<f64>()
+        / (system.sink_cells.len() as f64);
+    let r_plane_ohm = (v_sink_avg / req.current_a).max(0.0);
+
+    let r_sq = system.sheet_resistance_ohm_per_sq;
+    let r_src_spokes = contacts_spoke_resistance(&req.sources, r_sq);
+    let r_snk_spokes = contacts_spoke_resistance(&req.sinks, r_sq);
+    let r_spokes_ohm = r_src_spokes + r_snk_spokes;
+
+    let r_vias_ohm = req
+        .via_barrels
+        .map_or(0.0, |vb| vb.resistance_ohm(req.resistivity_ohm_mm));
+
+    let r_eq_ohm = r_plane_ohm + r_spokes_ohm + r_vias_ohm;
+    let delta_v_v = req.current_a * r_eq_ohm;
+
+    let mut voltage_f32 = vec![0.0_f32; total];
+    let mut j_f32 = vec![0.0_f32; total];
+    let mut v_min = f32::INFINITY;
+    let mut v_max = f32::NEG_INFINITY;
+    let mut j_max_f64 = 0.0_f64;
+    let mut best_pt = [
+        0.5 * (system.bounds_mm[0][0] + system.bounds_mm[1][0]),
+        0.5 * (system.bounds_mm[0][1] + system.bounds_mm[1][1]),
+    ];
+
+    for iy in 0..ny {
+        for ix in 0..nx {
+            let cell = iy * nx + ix;
+            if system.mask[cell] == 0 {
+                continue;
+            }
+            let vu = solution.voltage_v[cell];
+            let vf = if vu.is_finite() { vu as f32 } else { 0.0 };
+            voltage_f32[cell] = vf;
+            v_min = v_min.min(vf);
+            v_max = v_max.max(vf);
+
+            let mut jx_sum = 0.0_f64;
+            let mut jx_cnt = 0usize;
+            if ix > 0 && system.mask[cell - 1] != 0 {
+                let i_edge = system.gx_s * (vu - solution.voltage_v[cell - 1]);
+                jx_sum += i_edge / (system.dy_mm * system.foil_thickness_mm);
+                jx_cnt += 1;
+            }
+            if ix + 1 < nx && system.mask[cell + 1] != 0 {
+                let i_edge = system.gx_s * (solution.voltage_v[cell + 1] - vu);
+                jx_sum += i_edge / (system.dy_mm * system.foil_thickness_mm);
+                jx_cnt += 1;
+            }
+            let mut jy_sum = 0.0_f64;
+            let mut jy_cnt = 0usize;
+            if iy > 0 && system.mask[cell - nx] != 0 {
+                let i_edge = system.gy_s * (vu - solution.voltage_v[cell - nx]);
+                jy_sum += i_edge / (system.dx_mm * system.foil_thickness_mm);
+                jy_cnt += 1;
+            }
+            if iy + 1 < ny && system.mask[cell + nx] != 0 {
+                let i_edge = system.gy_s * (solution.voltage_v[cell + nx] - vu);
+                jy_sum += i_edge / (system.dx_mm * system.foil_thickness_mm);
+                jy_cnt += 1;
+            }
+            let jx = if jx_cnt > 0 {
+                jx_sum / (jx_cnt as f64)
+            } else {
+                0.0
+            };
+            let jy = if jy_cnt > 0 {
+                jy_sum / (jy_cnt as f64)
+            } else {
+                0.0
+            };
+            let j_mag = jx.hypot(jy);
+            let jf = if j_mag.is_finite() { j_mag as f32 } else { 0.0 };
+            j_f32[cell] = jf;
+            if j_mag > j_max_f64 {
+                j_max_f64 = j_mag;
+                best_pt = [
+                    system.bounds_mm[0][0] + (ix as f64 + 0.5) * system.dx_mm,
+                    system.bounds_mm[0][1] + (iy as f64 + 0.5) * system.dy_mm,
+                ];
+            }
+        }
+    }
+
+    if !v_min.is_finite() {
+        v_min = 0.0;
+    }
+    if !v_max.is_finite() {
+        v_max = 0.0;
+    }
+
+    let hotspot = PointNm::new(
+        Nm::from_mm_f64_rounded(best_pt[0]).unwrap_or(Nm::ZERO),
+        Nm::from_mm_f64_rounded(best_pt[1]).unwrap_or(Nm::ZERO),
+    );
+
+    let result = DcDropResult {
+        r_eq_ohm,
+        r_plane_ohm,
+        r_spokes_ohm,
+        r_vias_ohm,
+        delta_v_v,
+        hotspot,
+        j_max_a_per_mm2: j_max_f64,
+        grid_nx: nx,
+        grid_ny: ny,
+        active_cells: system.total_copper_cells,
+        iterations: solution.iterations,
+        converged: solution.converged,
+    };
+    let field = DcDropField {
+        bounds_nm: system.bounds_nm,
+        nx,
+        ny,
+        voltage_v: voltage_f32,
+        current_density_a_per_mm2: j_f32,
+        mask: system.mask.clone(),
+        v_min,
+        v_max,
+        j_max: j_max_f64 as f32,
+    };
+    Some((result, field))
 }
 
 /// Solve DC resistance, voltage drop, and current-density hotspot over masked
@@ -748,6 +1294,98 @@ mod tests {
                 .abs()
                 < 1e-12
         );
+        Ok(())
+    }
+
+    #[test]
+    fn solve_dc_drop_field_matches_analytical_bar_and_emits_valid_field_arrays()
+    -> crate::Result<()> {
+        let length_mm = 40.0;
+        let width_mm = 10.0;
+        let foil_mm = 0.035;
+        let current_a = 2.0;
+
+        let rect = vec![
+            [0.0, 0.0],
+            [length_mm, 0.0],
+            [length_mm, width_mm],
+            [0.0, width_mm],
+        ];
+        let mut sources = Vec::new();
+        let mut sinks = Vec::new();
+        let n_pts = 20;
+        for i in 0..n_pts {
+            let y = (i as f64 + 0.5) * width_mm / n_pts as f64;
+            sources.push(DcContact {
+                position: [0.2, y],
+                radius_mm: 0.3,
+                thermal_spokes: None,
+            });
+            sinks.push(DcContact {
+                position: [length_mm - 0.2, y],
+                radius_mm: 0.3,
+                thermal_spokes: None,
+            });
+        }
+
+        let req = DcDropRequest {
+            regions: vec![vec![rect]],
+            foil_thickness_mm: foil_mm,
+            resistivity_ohm_mm: COPPER_RESISTIVITY_OHM_MM,
+            sources,
+            sinks,
+            current_a,
+            via_barrels: None,
+            max_grid_axis: 80,
+        };
+        let legacy = solve_dc_drop(&req)
+            .ok_or_else(|| crate::Error::Invalid("legacy solve_dc_drop failed".into()))?;
+        let (res, field) = solve_dc_drop_field(&req)
+            .ok_or_else(|| crate::Error::Invalid("solve_dc_drop_field failed".into()))?;
+
+        assert!(res.converged);
+        let dx = length_mm / res.grid_nx as f64;
+        let analytic_r = COPPER_RESISTIVITY_OHM_MM * (length_mm - dx) / (width_mm * foil_mm);
+        let rel_err = (res.r_eq_ohm - analytic_r).abs() / analytic_r;
+        assert!(
+            rel_err < 0.02,
+            "field DC-drop resistance {:.6} Ω vs analytical {:.6} Ω (rel err {:.4} >= 2%)",
+            res.r_eq_ohm,
+            analytic_r,
+            rel_err
+        );
+
+        // Matches legacy solve_dc_drop closely.
+        assert!((res.r_eq_ohm - legacy.r_eq_ohm).abs() < 1e-10);
+        assert_eq!(field.nx, res.grid_nx);
+        assert_eq!(field.ny, res.grid_ny);
+        let expected_len = field.nx * field.ny;
+        assert_eq!(field.voltage_v.len(), expected_len);
+        assert_eq!(field.current_density_a_per_mm2.len(), expected_len);
+        assert_eq!(field.mask.len(), expected_len);
+        assert!(field.mask.iter().all(|&m| m == 1));
+        assert!(field.v_min.is_finite() && field.v_max.is_finite() && field.j_max.is_finite());
+        assert!(field.v_min <= field.v_max);
+        assert!((f64::from(field.j_max) - res.j_max_a_per_mm2).abs() < 1e-4);
+        assert!(field.bounds_nm[1].x_nm > field.bounds_nm[0].x_nm);
+        assert!(field.bounds_nm[1].y_nm > field.bounds_nm[0].y_nm);
+
+        // Verify custom PdnGridBackend plug-in path and fine-grid system builder (> 160 cells).
+        let mut fine_req = req.clone();
+        fine_req.max_grid_axis = 256;
+        let fine_sys = build_dc_grid_system(&fine_req)
+            .ok_or_else(|| crate::Error::Invalid("fine grid system build failed".into()))?;
+        assert_eq!(fine_sys.nx, 256);
+        assert_eq!(fine_sys.mask.len(), fine_sys.nx * fine_sys.ny);
+        assert_eq!(fine_sys.diag_g.len(), fine_sys.nx * fine_sys.ny);
+        assert_eq!(fine_sys.rhs_a.len(), fine_sys.nx * fine_sys.ny);
+        assert_eq!(fine_sys.is_dirichlet.len(), fine_sys.nx * fine_sys.ny);
+
+        let backend = CpuPdnGridBackend;
+        let (res2, field2) = solve_dc_drop_field_with_backend(&req, &backend)
+            .ok_or_else(|| crate::Error::Invalid("with_backend failed".into()))?;
+        assert_eq!(res, res2);
+        assert_eq!(field, field2);
         Ok(())
     }
 }

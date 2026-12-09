@@ -94,7 +94,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "view",
-        (3, 0),
+        (3, 1),
         "View",
         "What the window shows: workspace, sheet, Layout, Floorplan or 3D, and the selection.",
     ),
@@ -106,7 +106,7 @@ pub const MODULES: &[ModuleDecl] = &[
     ),
     module_at(
         "plan",
-        (1, 2),
+        (1, 3),
         "Plan",
         "Floorplan areas, shared edges, corridors, power rails, placement intents, notes, placement and proposals.",
     ),

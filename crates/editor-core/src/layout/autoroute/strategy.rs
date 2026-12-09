@@ -50,6 +50,7 @@ use std::path::Path;
 pub const L3A_NUM_FEATURES: usize = 12;
 pub const L3B_NUM_FEATURES: usize = 10;
 pub const L4_NUM_FEATURES: usize = 10;
+pub const L5_NUM_FEATURES: usize = 10;
 pub const L6_NUM_FEATURES: usize = 8;
 
 /// Maximum JSON model file size accepted from disk (16 MiB).
@@ -81,6 +82,8 @@ pub struct ModelManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l4_floorplan_gnn: Option<ModelManifestEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l5_flow_placer: Option<ModelManifestEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub l6_cost_policy: Option<ModelManifestEntry>,
 }
 
@@ -90,13 +93,23 @@ pub struct RoutingStrategy {
     pub l3a: Option<L3aModel>,
     pub l3b: Option<PortalGnnModel>,
     pub l4: Option<FloorplanGnnEnsemble>,
+    pub l5: Option<L5FlowModel>,
     pub l6: Option<CostSchedulePolicy>,
 }
 
 impl RoutingStrategy {
     /// True when no sub-model is loaded (falls back bit-identically to classical).
     pub fn is_empty(&self) -> bool {
-        self.l3a.is_none() && self.l3b.is_none() && self.l4.is_none() && self.l6.is_none()
+        self.l3a.is_none()
+            && self.l3b.is_none()
+            && self.l4.is_none()
+            && self.l5.is_none()
+            && self.l6.is_none()
+    }
+
+    /// True when at least one autorouting sub-model (`L3a`/`L3b`/`L4`/`L6`) is loaded.
+    pub fn has_routing_models(&self) -> bool {
+        self.l3a.is_some() || self.l3b.is_some() || self.l4.is_some() || self.l6.is_some()
     }
 
     /// Load optional external JSON models from `dir/manifest.json`, verifying
@@ -130,12 +143,22 @@ impl RoutingStrategy {
             Some(ref entry) => Some(load_verified_json::<FloorplanGnnEnsemble>(dir, entry)?),
             None => None,
         };
+        let l5 = match manifest.l5_flow_placer {
+            Some(ref entry) => Some(load_verified_json::<L5FlowModel>(dir, entry)?),
+            None => None,
+        };
         let l6 = match manifest.l6_cost_policy {
             Some(ref entry) => Some(load_verified_json::<CostSchedulePolicy>(dir, entry)?),
             None => None,
         };
 
-        let strategy = Self { l3a, l3b, l4, l6 };
+        let strategy = Self {
+            l3a,
+            l3b,
+            l4,
+            l5,
+            l6,
+        };
         strategy.validate()?;
         if strategy.is_empty() {
             Ok(None)
@@ -153,6 +176,9 @@ impl RoutingStrategy {
             m.validate()?;
         }
         if let Some(ref m) = self.l4 {
+            m.validate()?;
+        }
+        if let Some(ref m) = self.l5 {
             m.validate()?;
         }
         if let Some(ref m) = self.l6 {
@@ -1176,6 +1202,137 @@ pub fn build_l4_floorplan_graph(project: &Project) -> FloorplanGraphFeatures {
 }
 
 // ---------------------------------------------------------------------------
+// L5: Compact Flow-Matching Placement Velocity-Field MLP
+// ---------------------------------------------------------------------------
+
+/// Flattened `f32` view of [`L5FlowModel`] weights ready for GPU storage buffers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct L5FlowWeightsF32 {
+    pub input_dim: u32,
+    pub hidden_dim: u32,
+    /// Row-major `[hidden_dim * input_dim]`.
+    pub w1: Vec<f32>,
+    /// Length `hidden_dim`.
+    pub b1: Vec<f32>,
+    /// Row-major `[2 * hidden_dim]`.
+    pub w2: Vec<f32>,
+    /// Length `2`.
+    pub b2: [f32; 2],
+}
+
+/// Compact 2-layer velocity-field MLP (`10 -> hidden -> 2`) for `L5`
+/// flow-matching placement sampling (`plan.sample_placements`).
+///
+/// Loaded optionally from `library/models/` via [`ModelManifest::l5_flow_placer`]
+/// with SHA-256 verification. When absent, the placement sampler uses its
+/// deterministic classical force-directed velocity field.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct L5FlowModel {
+    pub version: u32,
+    pub input_dim: usize,
+    pub hidden_dim: usize,
+    /// Shape `[hidden_dim][input_dim]`.
+    pub w1: Vec<Vec<f64>>,
+    /// Shape `[hidden_dim]`.
+    pub b1: Vec<f64>,
+    /// Shape `[2][hidden_dim]`.
+    pub w2: Vec<Vec<f64>>,
+    /// Shape `[2]`.
+    pub b2: Vec<f64>,
+    /// Blend weight `[0.0, 1.0]` combining learned velocity with the classical
+    /// force field (default `0.65` so boundary/overlap stability is preserved).
+    #[serde(default = "default_l5_blend")]
+    pub velocity_blend: f64,
+}
+
+fn default_l5_blend() -> f64 {
+    0.65
+}
+
+impl L5FlowModel {
+    pub fn validate(&self) -> Result<()> {
+        if self.input_dim != L5_NUM_FEATURES || self.hidden_dim == 0 {
+            return Err(Error::Invalid("L5FlowModel dimensions invalid".into()));
+        }
+        if self.w1.len() != self.hidden_dim
+            || self.b1.len() != self.hidden_dim
+            || self.w2.len() != 2
+            || self.b2.len() != 2
+        {
+            return Err(Error::Invalid("L5FlowModel shape mismatch".into()));
+        }
+        if self.w1.iter().any(|r| r.len() != self.input_dim)
+            || self.w2.iter().any(|r| r.len() != self.hidden_dim)
+        {
+            return Err(Error::Invalid("L5FlowModel inner shape mismatch".into()));
+        }
+        if self
+            .w1
+            .iter()
+            .flatten()
+            .chain(self.b1.iter())
+            .chain(self.w2.iter().flatten())
+            .chain(self.b2.iter())
+            .any(|v| !v.is_finite())
+            || !self.velocity_blend.is_finite()
+        {
+            return Err(Error::Invalid("L5FlowModel contains non-finite weights".into()));
+        }
+        Ok(())
+    }
+
+    /// Evaluate normalized velocity `[vx, vy]` clamped safely to `[-2.0, 2.0]`.
+    pub fn predict_velocity(&self, features: &[f64; L5_NUM_FEATURES]) -> [f64; 2] {
+        let mut hidden = vec![0.0_f64; self.hidden_dim];
+        for i in 0..self.hidden_dim {
+            let mut acc = self.b1[i];
+            for (k, &x) in features.iter().enumerate() {
+                acc += self.w1[i][k] * x;
+            }
+            hidden[i] = if acc > 0.0 { acc } else { 0.0 };
+        }
+        let mut out = [0.0_f64; 2];
+        for o in 0..2 {
+            let mut acc = self.b2[o];
+            for (k, &h) in hidden.iter().enumerate() {
+                acc += self.w2[o][k] * h;
+            }
+            out[o] = sanitize_finite(acc).clamp(-2.0, 2.0);
+        }
+        out
+    }
+
+    /// Export flattened `f32` weights for `wgpu` compute shaders.
+    pub fn flattened_f32(&self) -> L5FlowWeightsF32 {
+        let mut w1 = Vec::with_capacity(self.hidden_dim * self.input_dim);
+        for row in &self.w1 {
+            for &v in row {
+                w1.push(v as f32);
+            }
+        }
+        let b1: Vec<f32> = self.b1.iter().map(|&v| v as f32).collect();
+        let mut w2 = Vec::with_capacity(2 * self.hidden_dim);
+        for row in &self.w2 {
+            for &v in row {
+                w2.push(v as f32);
+            }
+        }
+        let b2 = [
+            self.b2.first().copied().unwrap_or(0.0) as f32,
+            self.b2.get(1).copied().unwrap_or(0.0) as f32,
+        ];
+        L5FlowWeightsF32 {
+            input_dim: self.input_dim as u32,
+            hidden_dim: self.hidden_dim as u32,
+            w1,
+            b1,
+            w2,
+            b2,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // L6: 2-Layer MLP Offline-RL PathFinder Cost Schedule Policy
 // ---------------------------------------------------------------------------
 
@@ -1337,7 +1494,7 @@ pub fn plan_autoroute_with_strategy(
     profile: &RoutingProfile,
     strategy: Option<&RoutingStrategy>,
 ) -> Result<AutoroutePlan> {
-    let Some(strat) = strategy.filter(|s| !s.is_empty()) else {
+    let Some(strat) = strategy.filter(|s| s.has_routing_models()) else {
         return board::plan_autoroute(project, brief, profile);
     };
 
@@ -2358,11 +2515,31 @@ mod tests {
         let hash = sha256_hex(&policy_bytes);
         assert!(std::fs::write(tmp.join("l6_cost_policy.json"), &policy_bytes).is_ok());
 
+        let l5 = L5FlowModel {
+            version: 1,
+            input_dim: L5_NUM_FEATURES,
+            hidden_dim: 2,
+            w1: vec![vec![0.0; L5_NUM_FEATURES]; 2],
+            b1: vec![0.0; 2],
+            w2: vec![vec![0.0; 2]; 2],
+            b2: vec![0.0; 2],
+            velocity_blend: 0.65,
+        };
+        let Ok(l5_bytes) = serde_json::to_vec_pretty(&l5) else {
+            panic!("l5 serialization failed");
+        };
+        let l5_hash = sha256_hex(&l5_bytes);
+        assert!(std::fs::write(tmp.join("l5_flow_placer.json"), &l5_bytes).is_ok());
+
         let manifest = ModelManifest {
             version: 1,
             l3a_order: None,
             l3b_portal_gnn: None,
             l4_floorplan_gnn: None,
+            l5_flow_placer: Some(ModelManifestEntry {
+                file: "l5_flow_placer.json".into(),
+                sha256: l5_hash,
+            }),
             l6_cost_policy: Some(ModelManifestEntry {
                 file: "l6_cost_policy.json".into(),
                 sha256: hash,
@@ -2375,7 +2552,7 @@ mod tests {
 
         let loaded = RoutingStrategy::load_from_dir(&tmp);
         assert!(loaded.is_ok());
-        assert!(matches!(loaded, Ok(Some(ref s)) if s.l6.is_some()));
+        assert!(matches!(loaded, Ok(Some(ref s)) if s.l6.is_some() && s.l5.is_some()));
 
         // Tamper with model file -> SHA-256 verification must reject it.
         let mut tampered = policy_bytes;

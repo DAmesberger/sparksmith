@@ -18,6 +18,15 @@ use sparksmith_core::{DefinitionId, Engine, Id, ObjectRef, Project, SheetId};
 /// The most objects one `view.select` names.
 pub const MAX_SELECT: usize = 1024;
 
+/// Minimum offscreen snapshot dimension (`view.render_snapshot`), pixels.
+pub const MIN_SNAPSHOT_PX: u32 = 64;
+/// Maximum offscreen snapshot dimension (`view.render_snapshot`), pixels.
+pub const MAX_SNAPSHOT_PX: u32 = 1280;
+/// Default offscreen snapshot width when omitted, pixels.
+pub const DEFAULT_SNAPSHOT_WIDTH_PX: u32 = 800;
+/// Default offscreen snapshot height when omitted, pixels.
+pub const DEFAULT_SNAPSHOT_HEIGHT_PX: u32 = 600;
+
 /// `view.context` takes nothing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +137,93 @@ pub enum PcbView {
     Floorplan,
     #[serde(rename = "3d")]
     ThreeD,
+}
+
+/// Workspace targeted by `view.render_snapshot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotWorkspace {
+    Pcb,
+    Schematic,
+}
+
+/// PCB display mode targeted by `view.render_snapshot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum SnapshotMode {
+    #[serde(rename = "layout")]
+    Layout,
+    #[serde(rename = "floorplan")]
+    Floorplan,
+    #[serde(rename = "3d")]
+    ThreeD,
+}
+
+/// Camera viewpoint for `view.render_snapshot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotCamera {
+    Top,
+    Bottom,
+    Iso,
+    Current,
+}
+
+/// Parameters for `view.render_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotParams {
+    pub workspace: SnapshotWorkspace,
+    /// Optional PCB view mode (`layout`, `floorplan`, or `3d`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SnapshotMode>,
+    /// Requested output width in pixels (clamped safely to `64..=1280`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_px: Option<u32>,
+    /// Requested output height in pixels (clamped safely to `64..=1280`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_px: Option<u32>,
+    /// Optional camera preset (`top`, `bottom`, `iso`, or `current`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<SnapshotCamera>,
+}
+
+impl SnapshotParams {
+    /// Return resolved `(width_px, height_px)` safely clamped to `64..=1280`.
+    pub fn clamped_dimensions(&self) -> (u32, u32) {
+        (
+            self.width_px
+                .unwrap_or(DEFAULT_SNAPSHOT_WIDTH_PX)
+                .clamp(MIN_SNAPSHOT_PX, MAX_SNAPSHOT_PX),
+            self.height_px
+                .unwrap_or(DEFAULT_SNAPSHOT_HEIGHT_PX)
+                .clamp(MIN_SNAPSHOT_PX, MAX_SNAPSHOT_PX),
+        )
+    }
+
+    /// Return a copy whose `width_px` and `height_px` are populated and clamped
+    /// safely to `64..=1280` pixels.
+    pub fn clamped(&self) -> Self {
+        let (w, h) = self.clamped_dimensions();
+        Self {
+            workspace: self.workspace,
+            mode: self.mode,
+            width_px: Some(w),
+            height_px: Some(h),
+            camera: self.camera,
+        }
+    }
+}
+
+/// Reply returned by `view.render_snapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotReply {
+    /// Base64-encoded PNG image payload.
+    pub png_base64: String,
+    pub width_px: u32,
+    pub height_px: u32,
+    /// Human-readable view descriptor (e.g. `"pcb:layout"`, `"pcb:3d"`, `"schematic"`).
+    pub view: String,
 }
 
 /// What the window shows: `view.context`'s answer, and `view.open`'s.
@@ -244,6 +340,12 @@ pub trait WindowHost {
         let _ = ask;
         Err(unavailable("assist.ask"))
     }
+    /// Render an offscreen PNG snapshot of the requested workspace/view
+    /// (`view.render_snapshot`). A host without offscreen snapshot support
+    /// (including headless CLI/CI hosts) answers `host.unavailable`.
+    fn render_snapshot(&mut self, _params: &SnapshotParams) -> Result<SnapshotReply, Box<Error>> {
+        Err(unavailable("view.render_snapshot"))
+    }
 }
 
 /// A `view` request, as the front door runs it.
@@ -252,6 +354,7 @@ pub enum Request {
     Context,
     Select(SelectParams),
     Open(OpenParams),
+    RenderSnapshot(SnapshotParams),
     Offer(crate::workflow::entries::OfferParams),
     Ask(crate::workflow::ask::AskParams),
 }
@@ -263,6 +366,7 @@ impl Request {
             crate::Request::ViewContext(_) => Some(Self::Context),
             crate::Request::ViewSelect(params) => Some(Self::Select(params.clone())),
             crate::Request::ViewOpen(params) => Some(Self::Open(params.clone())),
+            crate::Request::ViewRenderSnapshot(params) => Some(Self::RenderSnapshot(params.clone())),
             crate::Request::Offer(params) => Some(Self::Offer(params.clone())),
             crate::Request::AskPerson(params) => Some(Self::Ask(params.clone())),
             _ => None,
@@ -303,6 +407,10 @@ pub fn run(
         Request::Open(params) => {
             check_open(engine, &params)?;
             serde_json::to_value(window.open(engine, &params)?)
+        }
+        Request::RenderSnapshot(params) => {
+            let clamped = params.clamped();
+            serde_json::to_value(window.render_snapshot(&clamped)?)
         }
         Request::Offer(params) => {
             let offer = check_offer(workflows, &params)?;
@@ -638,3 +746,222 @@ impl WindowHost for Fake {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+    use crate::front::{Call, CallCx, NoOne, Surface};
+    use crate::gate::{Grant, Mode, Principal};
+    use crate::session::Session;
+    use serde_json::json;
+
+    struct SnapshotWindow {
+        inner: Fake,
+        last_params: Option<SnapshotParams>,
+    }
+
+    impl WindowHost for SnapshotWindow {
+        fn busy(&self) -> Option<String> {
+            self.inner.busy()
+        }
+        fn context(&self, engine: &Engine) -> Context {
+            self.inner.context(engine)
+        }
+        fn select(&mut self, engine: &Engine, objects: &[ObjectRef]) -> Result<(), Box<Error>> {
+            self.inner.select(engine, objects)
+        }
+        fn open(&mut self, engine: &Engine, params: &OpenParams) -> Result<Context, Box<Error>> {
+            self.inner.open(engine, params)
+        }
+        fn render_snapshot(&mut self, params: &SnapshotParams) -> Result<SnapshotReply, Box<Error>> {
+            self.last_params = Some(params.clone());
+            let (width_px, height_px) = params.clamped_dimensions();
+            let view = match (params.workspace, params.mode) {
+                (SnapshotWorkspace::Schematic, _) => "schematic".to_owned(),
+                (SnapshotWorkspace::Pcb, Some(SnapshotMode::Floorplan)) => {
+                    "pcb:floorplan".to_owned()
+                }
+                (SnapshotWorkspace::Pcb, Some(SnapshotMode::ThreeD)) => "pcb:3d".to_owned(),
+                (SnapshotWorkspace::Pcb, _) => "pcb:layout".to_owned(),
+            };
+            Ok(SnapshotReply {
+                png_base64: "iVBORw0KGgo=".to_owned(),
+                width_px,
+                height_px,
+                view,
+            })
+        }
+    }
+
+    fn make_call(params: serde_json::Value) -> Call {
+        Call {
+            entry: "view.render_snapshot".to_owned(),
+            params,
+            project: None,
+            expected_revision: None,
+            dry_run: false,
+            confirm: None,
+            turn: None,
+            job: false,
+        }
+    }
+
+    #[test]
+    fn snapshot_params_clamp_dimensions_safely_to_64_through_1280() {
+        let too_small = SnapshotParams {
+            workspace: SnapshotWorkspace::Pcb,
+            mode: Some(SnapshotMode::Layout),
+            width_px: Some(0),
+            height_px: Some(32),
+            camera: Some(SnapshotCamera::Top),
+        };
+        assert_eq!(too_small.clamped_dimensions(), (64, 64));
+
+        let too_large = SnapshotParams {
+            workspace: SnapshotWorkspace::Pcb,
+            mode: Some(SnapshotMode::ThreeD),
+            width_px: Some(4096),
+            height_px: Some(2048),
+            camera: Some(SnapshotCamera::Iso),
+        };
+        assert_eq!(too_large.clamped_dimensions(), (1280, 1280));
+
+        let defaults = SnapshotParams {
+            workspace: SnapshotWorkspace::Schematic,
+            mode: None,
+            width_px: None,
+            height_px: None,
+            camera: None,
+        };
+        assert_eq!(
+            defaults.clamped_dimensions(),
+            (DEFAULT_SNAPSHOT_WIDTH_PX, DEFAULT_SNAPSHOT_HEIGHT_PX)
+        );
+    }
+
+    #[test]
+    fn render_snapshot_returns_host_unavailable_headless_and_on_default_window_host()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::new(Engine::demo()?);
+        let grant = Grant::new(Mode::AskEveryTime, []);
+        let rev_before = session.engine().revision();
+
+        // 1. Headless (window: None) -> clean host.unavailable refusal.
+        let Err(err) = session.call(
+            CallCx {
+                who: Principal::RemoteAgent {
+                    grant: &grant,
+                    client: "test",
+                },
+                asker: &mut NoOne,
+                verbose: false,
+                window: None,
+            },
+            make_call(json!({"workspace": "pcb", "mode": "layout"})),
+        ) else {
+            return Err("expected host.unavailable headless".into());
+        };
+        assert_eq!(err.code, "host.unavailable");
+
+        // 2. WindowHost without render_snapshot override -> default impl returns host.unavailable.
+        let mut fake = Fake::idle();
+        let Err(err) = session.call(
+            CallCx {
+                who: Principal::RemoteAgent {
+                    grant: &grant,
+                    client: "test",
+                },
+                asker: &mut NoOne,
+                verbose: false,
+                window: Some(&mut fake),
+            },
+            make_call(json!({"workspace": "pcb", "mode": "3d", "camera": "iso"})),
+        ) else {
+            return Err("expected host.unavailable on default WindowHost".into());
+        };
+        assert_eq!(err.code, "host.unavailable");
+
+        // 3. WindowHost with render_snapshot override receives clamped dimensions and succeeds.
+        let mut host = SnapshotWindow {
+            inner: Fake::idle(),
+            last_params: None,
+        };
+        let reply = session
+            .call(
+                CallCx {
+                    who: Principal::RemoteAgent {
+                        grant: &grant,
+                        client: "test",
+                    },
+                    asker: &mut NoOne,
+                    verbose: false,
+                    window: Some(&mut host),
+                },
+                make_call(json!({
+                    "workspace": "pcb",
+                    "mode": "floorplan",
+                    "width_px": 16,
+                    "height_px": 9999,
+                    "camera": "top"
+                })),
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(reply["width_px"], 64);
+        assert_eq!(reply["height_px"], 1280);
+        assert_eq!(reply["view"], "pcb:floorplan");
+        assert_eq!(reply["png_base64"], "iVBORw0KGgo=");
+        assert_eq!(
+            host.last_params.as_ref().and_then(|p| p.width_px),
+            Some(64)
+        );
+        assert_eq!(
+            host.last_params.as_ref().and_then(|p| p.height_px),
+            Some(1280)
+        );
+        assert_eq!(session.engine().revision(), rev_before);
+        Ok(())
+    }
+
+    #[test]
+    fn plan_sample_placements_runs_read_only_through_front_door()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut session = Session::new(Engine::demo()?);
+        let grant = Grant::new(Mode::AskEveryTime, []);
+        let rev_before = session.engine().revision();
+
+        let reply = session
+            .call(
+                CallCx {
+                    who: Principal::RemoteAgent {
+                        grant: &grant,
+                        client: "test",
+                    },
+                    asker: &mut NoOne,
+                    verbose: false,
+                    window: None,
+                },
+                Call {
+                    entry: "plan.sample_placements".to_owned(),
+                    params: json!({"batch_size": 32, "num_steps": 8, "seed": 3}),
+                    project: None,
+                    expected_revision: None,
+                    dry_run: false,
+                    confirm: None,
+                    turn: None,
+                    job: false,
+                },
+            )
+            .map_err(|e| format!("{e:?}"))?;
+
+        assert_eq!(reply["revision"], rev_before);
+        assert_eq!(reply["batch_evaluated"], 32);
+        assert_eq!(reply["flow_steps"], 8);
+        assert_eq!(reply["used_l5_model"], false);
+        let options = reply["options"]
+            .as_array()
+            .ok_or("expected options array")?;
+        assert_eq!(options.len(), 3);
+        assert_eq!(session.engine().revision(), rev_before);
+        Ok(())
+    }
+}
