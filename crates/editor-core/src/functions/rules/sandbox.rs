@@ -71,9 +71,11 @@ pub(super) fn engine() -> Engine {
         .set_max_string_size(MAX_RULE_STRING)
         .set_max_array_size(MAX_RULE_ARRAY)
         .set_max_map_size(MAX_RULE_MAP)
+        .set_max_modules(0)
         .set_strict_variables(true)
         .set_allow_anonymous_fn(false)
         .disable_symbol("eval")
+        .disable_symbol("import")
         .disable_symbol("print")
         .disable_symbol("debug");
     engine

@@ -27,10 +27,12 @@ fn engine() -> Engine {
         .set_max_string_size(64)
         .set_max_array_size(0)
         .set_max_map_size(0)
+        .set_max_modules(0)
         .set_allow_anonymous_fn(false)
         .set_allow_looping(false)
         .set_allow_shadowing(false)
         .disable_symbol("eval")
+        .disable_symbol("import")
         .disable_symbol("print")
         .disable_symbol("debug");
     engine

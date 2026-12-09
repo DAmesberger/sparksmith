@@ -43,9 +43,11 @@ fn engine() -> Engine {
         .set_max_string_size(MAX_OUTPUT_BYTES)
         .set_max_array_size(MAX_TEMPLATE_ARRAY)
         .set_max_map_size(MAX_TEMPLATE_MAP)
+        .set_max_modules(0)
         .set_strict_variables(true);
     engine
         .disable_symbol("eval")
+        .disable_symbol("import")
         .disable_symbol("print")
         .disable_symbol("debug");
     engine.register_fn("c_string", |s: ImmutableString| text::c_string(&s));
