@@ -58,6 +58,31 @@ const ALLOWED: &[(&str, &str, Reason)] = &[
         "sparksmith-icon.png",
         Reason::UiAsset,
     ),
+    (
+        "apps/sparksmith/src/pcb_renderer/renderer.rs",
+        "shaders/bsdf.wgsl",
+        Reason::UiAsset,
+    ),
+    (
+        "apps/sparksmith/src/pcb_renderer/renderer.rs",
+        "shaders/noise.wgsl",
+        Reason::UiAsset,
+    ),
+    (
+        "apps/sparksmith/src/pcb_renderer/renderer.rs",
+        "shaders/patterns.wgsl",
+        Reason::UiAsset,
+    ),
+    (
+        "apps/sparksmith/src/pcb_renderer/renderer.rs",
+        "shaders/projection.wgsl",
+        Reason::UiAsset,
+    ),
+    (
+        "apps/sparksmith/src/pcb_renderer/renderer.rs",
+        "shaders/pcb.wgsl",
+        Reason::UiAsset,
+    ),
 ];
 
 /// The folders scanned: the program and its shipped plugins. Generator crates
