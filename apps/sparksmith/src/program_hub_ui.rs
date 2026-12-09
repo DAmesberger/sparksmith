@@ -65,6 +65,7 @@ impl ProgramHubState {
     }
 
     /// Effective AI privacy mode respecting a project's `locked_sovereign` lock.
+    #[allow(dead_code)]
     pub fn effective_ai_mode(&self) -> AiPrivacyMode {
         if let Some(proj) = self.project_ai_prefs {
             if proj.locked_sovereign {
@@ -86,6 +87,7 @@ impl ProgramHubState {
 
 /// Format a [`RolledUpBom`] into RFC 4180 CSV text suitable for local export
 /// when the server CSV endpoint is not called directly.
+#[allow(dead_code)]
 pub fn format_rolled_up_bom_csv(bom: &RolledUpBom) -> String {
     let mut out = String::from("key,part,summary,fitted,total_quantity,boards\n");
     for line in &bom.lines {
@@ -108,6 +110,7 @@ pub fn format_rolled_up_bom_csv(bom: &RolledUpBom) -> String {
     out
 }
 
+#[allow(dead_code)]
 fn csv_escape(field: &str) -> String {
     if field.contains([',', '"', '\n', '\r']) {
         format!("\"{}\"", field.replace('"', "\"\""))
@@ -336,10 +339,10 @@ pub fn rolled_up_bom_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Program
                     .striped(true)
                     .num_columns(4)
                     .show(ui, |ui| {
-                        ui.strong("Part / Summary");
-                        ui.strong("Qty");
-                        ui.strong("Fit");
-                        ui.strong("Boards & Designators");
+                        ui.label("Part / Summary");
+                        ui.label("Qty");
+                        ui.label("Fit");
+                        ui.label("Boards & Designators");
                         ui.end_row();
                         for line in filtered {
                             let label = match &line.part {
@@ -425,8 +428,8 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
             }
 
             if let Some(detail) = state.org_detail.clone() {
-                ui.separator();
-                ui.strong(format!("Programs in {}", detail.org.name));
+                ui.add_space(6.0);
+                ui_kit::section_heading(ui, &format!("Programs in {}", detail.org.name));
                 if detail.programs.is_empty() {
                     kit::note(ui, "No multi-PCB programs in this organization yet.");
                 } else {
@@ -452,13 +455,16 @@ pub fn program_hub_panel_ui(ui: &mut Ui, state: &mut ProgramHubState) -> Vec<Pro
             }
 
             if let Some(program) = state.program_detail.clone() {
-                ui.separator();
-                ui.strong(format!(
-                    "{} / {} — Boards ({})",
-                    program.org.name,
-                    program.program.name,
-                    program.boards.len()
-                ));
+                ui.add_space(6.0);
+                ui_kit::section_heading(
+                    ui,
+                    &format!(
+                        "{} / {} — Boards ({})",
+                        program.org.name,
+                        program.program.name,
+                        program.boards.len()
+                    ),
+                );
                 if !program.program.description.is_empty() {
                     kit::note(ui, &program.program.description);
                 }

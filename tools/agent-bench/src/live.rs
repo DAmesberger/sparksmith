@@ -350,6 +350,9 @@ mod tests {
             max_output_tokens: 3,
             timeout: None,
             reasoning: None,
+            phase: None,
+            ai_mode: None,
+            hub_project: None,
         };
         assert!(paid.send(&request).is_err());
         observe.join().map_err(|_| "loopback peer failed")??;

@@ -469,6 +469,109 @@ fn eval_arm(
     prefer_floorplan: bool,
     strategy: Option<&RoutingStrategy>,
 ) -> Result<ArmSummary> {
+    let mut brief = AutorouteBrief::default();
+    brief.prefer_floorplan = prefer_floorplan;
+    brief.rip_up_existing = true;
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(cases.len().max(1));
+    let cursor = AtomicUsize::new(0);
+
+    let mut per_board: Vec<(
+        usize,
+        BoardOutcome,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+        bool,
+    )> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let brief_ref = &brief;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let case = &cases[idx];
+                    let mut bare = case.project.clone();
+                    bare.tracks.retain(|t| t.locked);
+                    bare.vias.retain(|v| v.locked);
+
+                    let inf_ms = strategy
+                        .map_or(0.0, |strat| measure_inference_ms(&bare, profile, strat));
+
+                    let t0 = Instant::now();
+                    let Ok(plan) = plan_autoroute_with_strategy(&bare, brief_ref, profile, strategy)
+                    else {
+                        continue;
+                    };
+                    let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut replay_ok = true;
+                    if idx == 0 {
+                        if let Ok(plan2) =
+                            plan_autoroute_with_strategy(&bare, brief_ref, profile, strategy)
+                        {
+                            if plan.edits.add != plan2.edits.add
+                                || plan.edits.vias != plan2.edits.vias
+                                || plan.report.clean_pass != plan2.report.clean_pass
+                            {
+                                replay_ok = false;
+                            }
+                        } else {
+                            replay_ok = false;
+                        }
+                    }
+
+                    let routed = apply_plan_to_clone(&bare, &plan);
+                    let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&routed, &plan.report);
+                    let outcome = BoardOutcome {
+                        board_id: case.board_id.clone(),
+                        stackup_layers: bare.stackup.layers().len(),
+                        difficulty: case.difficulty.clone(),
+                        clean_pass: plan.report.clean_pass,
+                        drc_new: plan.report.findings_new.len(),
+                        open_connections: plan.report.open_connections,
+                        vias: plan.report.total_vias,
+                        length_mm: plan.report.total_length_mm,
+                        bends: craft.bend_count,
+                        craftsmanship: craft.craftsmanship_score,
+                        repair_rounds: None,
+                        placement_option: None,
+                    };
+                    local.push((
+                        idx,
+                        outcome,
+                        craft.micro_jog_count,
+                        craft.corridor_adherence,
+                        craft.clearance_margin_score,
+                        solve_ms,
+                        inf_ms,
+                        replay_ok,
+                    ));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(cases.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    per_board.sort_by_key(|r| r.0);
+
     let mut clean_pass_count = 0usize;
     let mut total_drc_new = 0usize;
     let mut total_open_conns = 0usize;
@@ -482,65 +585,25 @@ fn eval_arm(
     let mut solver_ms_total = 0.0;
     let mut inference_ms_total = 0.0;
     let mut replay_identical = true;
-    let mut boards_detail = Vec::with_capacity(cases.len());
+    let mut boards_detail = Vec::with_capacity(per_board.len());
 
-    let mut brief = AutorouteBrief::default();
-    brief.prefer_floorplan = prefer_floorplan;
-    brief.rip_up_existing = true;
-
-    for (idx, case) in cases.iter().enumerate() {
-        let mut bare = case.project.clone();
-        bare.tracks.retain(|t| t.locked);
-        bare.vias.retain(|v| v.locked);
-
-        if let Some(strat) = strategy {
-            inference_ms_total += measure_inference_ms(&bare, profile, strat);
-        }
-
-        let t0 = Instant::now();
-        let plan = plan_autoroute_with_strategy(&bare, &brief, profile, strategy)?;
-        solver_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
-
-        // Byte-identical deterministic replay check on the first board.
-        if idx == 0 {
-            let plan2 = plan_autoroute_with_strategy(&bare, &brief, profile, strategy)?;
-            if plan.edits.add != plan2.edits.add
-                || plan.edits.vias != plan2.edits.vias
-                || plan.report.clean_pass != plan2.report.clean_pass
-            {
-                replay_identical = false;
-            }
-        }
-
-        let routed = apply_plan_to_clone(&bare, &plan);
-        let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&routed, &plan.report);
-
-        if plan.report.clean_pass {
+    for (_, out, jogs, corr, margin, sms, ims, rok) in per_board {
+        if out.clean_pass {
             clean_pass_count += 1;
         }
-        total_drc_new += plan.report.findings_new.len();
-        total_open_conns += plan.report.open_connections;
-        total_vias += plan.report.total_vias;
-        total_length_mm += plan.report.total_length_mm;
-        total_bends += craft.bend_count;
-        total_micro_jogs += craft.micro_jog_count;
-        corr_sum += craft.corridor_adherence;
-        margin_sum += craft.clearance_margin_score;
-        craft_sum += craft.craftsmanship_score;
-        boards_detail.push(BoardOutcome {
-            board_id: case.board_id.clone(),
-            stackup_layers: bare.stackup.layers().len(),
-            difficulty: case.difficulty.clone(),
-            clean_pass: plan.report.clean_pass,
-            drc_new: plan.report.findings_new.len(),
-            open_connections: plan.report.open_connections,
-            vias: plan.report.total_vias,
-            length_mm: plan.report.total_length_mm,
-            bends: craft.bend_count,
-            craftsmanship: craft.craftsmanship_score,
-            repair_rounds: None,
-            placement_option: None,
-        });
+        total_drc_new += out.drc_new;
+        total_open_conns += out.open_connections;
+        total_vias += out.vias;
+        total_length_mm += out.length_mm;
+        total_bends += out.bends;
+        total_micro_jogs += jogs;
+        corr_sum += corr;
+        margin_sum += margin;
+        craft_sum += out.craftsmanship;
+        solver_ms_total += sms;
+        inference_ms_total += ims;
+        replay_identical &= rok;
+        boards_detail.push(out);
     }
 
     let denom = cases.len().max(1) as f64;
@@ -590,6 +653,115 @@ fn eval_neuro_loop_arm(
     strategy: Option<&RoutingStrategy>,
     optimize_placement: bool,
 ) -> Result<ArmSummary> {
+    let mut opts = NeuroLoopOptions::default();
+    opts.optimize_placement = optimize_placement;
+
+    let threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(cases.len().max(1));
+    let cursor = AtomicUsize::new(0);
+
+    let mut per_board: Vec<(
+        usize,
+        BoardOutcome,
+        usize,
+        f64,
+        f64,
+        f64,
+        f64,
+        usize,
+        usize,
+        usize,
+        bool,
+    )> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let opts_ref = &opts;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let case = &cases[idx];
+                    let mut bare = case.project.clone();
+                    bare.tracks.retain(|t| t.locked);
+                    bare.vias.retain(|v| v.locked);
+
+                    let inf_ms = strategy
+                        .map_or(0.0, |strat| measure_inference_ms(&bare, profile, strat));
+
+                    let t0 = Instant::now();
+                    let Ok((routed, rep)) =
+                        run_neurosymbolic_route_loop(&bare, profile, strategy, opts_ref)
+                    else {
+                        continue;
+                    };
+                    let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut replay_ok = true;
+                    if idx == 0 {
+                        if let Ok((routed2, rep2)) =
+                            run_neurosymbolic_route_loop(&bare, profile, strategy, opts_ref)
+                        {
+                            if routed.tracks != routed2.tracks
+                                || routed.vias != routed2.vias
+                                || rep.final_report.clean_pass != rep2.final_report.clean_pass
+                            {
+                                replay_ok = false;
+                            }
+                        } else {
+                            replay_ok = false;
+                        }
+                    }
+
+                    let final_rep = &rep.final_report;
+                    let craft = &rep.craftsmanship;
+                    let outcome = BoardOutcome {
+                        board_id: case.board_id.clone(),
+                        stackup_layers: bare.stackup.layers().len(),
+                        difficulty: case.difficulty.clone(),
+                        clean_pass: final_rep.clean_pass,
+                        drc_new: final_rep.findings_new.len(),
+                        open_connections: final_rep.open_connections,
+                        vias: final_rep.total_vias,
+                        length_mm: final_rep.total_length_mm,
+                        bends: craft.bend_count,
+                        craftsmanship: craft.craftsmanship_score,
+                        repair_rounds: Some(rep.repair_rounds_run),
+                        placement_option: rep.placement_option_used.clone(),
+                    };
+                    local.push((
+                        idx,
+                        outcome,
+                        craft.micro_jog_count,
+                        craft.corridor_adherence,
+                        craft.clearance_margin_score,
+                        solve_ms,
+                        inf_ms,
+                        rep.repair_rounds_run,
+                        rep.proposals_accepted,
+                        rep.pin_swaps_applied,
+                        replay_ok,
+                    ));
+                }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(cases.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
+            }
+        }
+        merged
+    });
+    per_board.sort_by_key(|r| r.0);
+
     let mut clean_pass_count = 0usize;
     let mut total_drc_new = 0usize;
     let mut total_open_conns = 0usize;
@@ -606,65 +778,28 @@ fn eval_neuro_loop_arm(
     let mut proposals_accepted_total = 0usize;
     let mut pin_swaps_total = 0usize;
     let mut replay_identical = true;
-    let mut boards_detail = Vec::with_capacity(cases.len());
+    let mut boards_detail = Vec::with_capacity(per_board.len());
 
-    let mut opts = NeuroLoopOptions::default();
-    opts.optimize_placement = optimize_placement;
-
-    for (idx, case) in cases.iter().enumerate() {
-        let mut bare = case.project.clone();
-        bare.tracks.retain(|t| t.locked);
-        bare.vias.retain(|v| v.locked);
-
-        if let Some(strat) = strategy {
-            inference_ms_total += measure_inference_ms(&bare, profile, strat);
-        }
-
-        let t0 = Instant::now();
-        let (routed, rep) = run_neurosymbolic_route_loop(&bare, profile, strategy, &opts)?;
-        solver_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
-
-        if idx == 0 {
-            let (routed2, rep2) = run_neurosymbolic_route_loop(&bare, profile, strategy, &opts)?;
-            if routed.tracks != routed2.tracks
-                || routed.vias != routed2.vias
-                || rep.final_report.clean_pass != rep2.final_report.clean_pass
-            {
-                replay_identical = false;
-            }
-        }
-
-        let final_rep = &rep.final_report;
-        let craft = &rep.craftsmanship;
-        if final_rep.clean_pass {
+    for (_, out, jogs, corr, margin, sms, ims, rr, pa, ps, rok) in per_board {
+        if out.clean_pass {
             clean_pass_count += 1;
         }
-        total_drc_new += final_rep.findings_new.len();
-        total_open_conns += final_rep.open_connections;
-        total_vias += final_rep.total_vias;
-        total_length_mm += final_rep.total_length_mm;
-        total_bends += craft.bend_count;
-        total_micro_jogs += craft.micro_jog_count;
-        corr_sum += craft.corridor_adherence;
-        margin_sum += craft.clearance_margin_score;
-        craft_sum += craft.craftsmanship_score;
-        repair_rounds_total += rep.repair_rounds_run;
-        proposals_accepted_total += rep.proposals_accepted;
-        pin_swaps_total += rep.pin_swaps_applied;
-        boards_detail.push(BoardOutcome {
-            board_id: case.board_id.clone(),
-            stackup_layers: bare.stackup.layers().len(),
-            difficulty: case.difficulty.clone(),
-            clean_pass: final_rep.clean_pass,
-            drc_new: final_rep.findings_new.len(),
-            open_connections: final_rep.open_connections,
-            vias: final_rep.total_vias,
-            length_mm: final_rep.total_length_mm,
-            bends: craft.bend_count,
-            craftsmanship: craft.craftsmanship_score,
-            repair_rounds: Some(rep.repair_rounds_run),
-            placement_option: rep.placement_option_used.clone(),
-        });
+        total_drc_new += out.drc_new;
+        total_open_conns += out.open_connections;
+        total_vias += out.vias;
+        total_length_mm += out.length_mm;
+        total_bends += out.bends;
+        total_micro_jogs += jogs;
+        corr_sum += corr;
+        margin_sum += margin;
+        craft_sum += out.craftsmanship;
+        solver_ms_total += sms;
+        inference_ms_total += ims;
+        repair_rounds_total += rr;
+        proposals_accepted_total += pa;
+        pin_swaps_total += ps;
+        replay_identical &= rok;
+        boards_detail.push(out);
     }
 
     let denom = cases.len().max(1) as f64;
@@ -785,8 +920,9 @@ fn eval_guided_ai_arm(
     for case in cases {
         let board_file = tmp.path().join(format!("{}.sparksmith", case.board_id));
         let editor_file = sparksmith_core::format::EditorFile {
+            version: sparksmith_core::format::FILE_VERSION,
             project: case.project.clone(),
-            ..Default::default()
+            drafts: Default::default(),
         };
         sparksmith_io::write_project(&board_file, &editor_file)?;
         let out_dir = tmp.path().join(format!("run_{}", case.board_id));

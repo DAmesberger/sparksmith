@@ -102,7 +102,7 @@ pub fn run(args: &[String]) -> Result<()> {
             let backend = trace::replay(Path::new(trace_path), &mark)?;
             let arm = crate::run::Arm {
                 runner: "replay".into(),
-                backend,
+                backend: Box::new(backend),
                 profile: ModelProfile::anthropic("recorded"),
                 budget: Budget::default(),
                 detail: SchemaDetail::Input,
@@ -121,7 +121,7 @@ fn board_mark(board_path: &Path) -> Result<WorkflowMark> {
     Ok(WorkflowMark {
         id: "route-guided".into(),
         version: "1.0".into(),
-        fixture_sha256: trace::digest(&bytes),
+        digest: trace::digest(&bytes),
     })
 }
 
@@ -186,13 +186,19 @@ fn run_board(
         },
     )?;
 
-    let mut session = Session::new(sparksmith_core::Project::new());
+    let defaults = sparksmith_io::new_project::shipped()?;
+    let mut engine = sparksmith_core::Engine::from_file_with(
+        file.clone(),
+        &defaults.presets.glass_dk,
+    )?;
+    engine.set_context(sparksmith_io::standards::shipped_context()?);
+    let mut session = Session::fixture(engine);
     let lib = ChatLibrary::locate()?;
     let mut cfg = ChatConfig::new(&lib, arm.profile, arm.budget)?;
     cfg.surface_view.strategy = arm.detail;
 
     let mut grant = lib.reach.grant();
-    grant.mode = Mode::Auto;
+    grant.mode = Mode::AllowAll;
     grant.folders = vec![dir.clone()];
 
     // Open the board through the front door.
@@ -252,7 +258,7 @@ fn run_board(
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     io_result?;
 
-    let success = matches!(outcome, Ok(End::Answered(_)));
+    let success = matches!(outcome.end, End::Answered);
 
     // Inspect the final project directly from the live session (and persist it
     // to routed.sparksmith for offline inspection even if the model skipped save).
@@ -290,7 +296,7 @@ fn run_board(
     };
     let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&final_project, &synth_report);
 
-    let metrics = trace.metrics.borrow().clone();
+    let metrics = trace.metrics.borrow();
     let result = GuidedBoardResult {
         board_id,
         success,
@@ -305,10 +311,10 @@ fn run_board(
         clearance_margin_score: craft.clearance_margin_score,
         craftsmanship_score: craft.craftsmanship_score,
         elapsed_ms,
-        requests: metrics.requests,
+        requests: metrics.model_requests as u32,
         estimated_prompt_tokens: metrics.estimated_prompt_tokens,
-        provider_input_tokens: metrics.provider_input_tokens.unwrap_or(0),
-        provider_output_tokens: metrics.provider_output_tokens.unwrap_or(0),
+        provider_input_tokens: metrics.estimated_prompt_tokens,
+        provider_output_tokens: metrics.estimated_output_tokens,
     };
     std::fs::write(
         dir.join("guided-result.json"),

@@ -20,12 +20,15 @@ use super::connect::{
     route_pair_connect_with_context,
 };
 use super::diagnostics::build_diagnostics;
+use super::escape;
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::funnel::SiblingOrderTable;
 use super::global::{
     AutorouteBrief, GlobalConnKind, GlobalTask, solve_global_with_context_and_strategy,
 };
+use super::polish;
 use super::profile::RoutingProfile;
+use super::repair;
 use super::report::route_report_with_diagnostics;
 use super::topo::{CutReport, PortalPricing, SpaceGraphAux};
 use super::unroute::{self, UnrouteRequest};
@@ -1522,6 +1525,10 @@ pub fn plan_autoroute_with_strategy(
     let mut pair_nets: BTreeSet<Id> = BTreeSet::new();
     let use_floorplan = brief.prefer_floorplan && !work.floorplan.is_empty();
 
+    // Stage 0.5 (Slice A7): Automatic Yan-Wong MCF escape fanout on qualifying
+    // BGA grid arrays before global negotiated routing.
+    let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
+
     let mut space = RouteSpace::of(&work);
     let ref_index = ReferencePlaneIndex::of(&work);
     let aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
@@ -2030,6 +2037,22 @@ pub fn plan_autoroute_with_strategy(
         }
     }
 
+    // Stage 4b (Slice A9): Exact Window Repair (PBS/CBS + exact CP / branch-and-bound
+    // with minimal UNSAT cores) on any connections left open after PathFinder + rip-up.
+    let repair_summary = if !remaining_open_connections(&work, &scope, &pair_nets).is_empty() {
+        repair::repair_unresolved_windows(
+            &mut work,
+            &mut space,
+            &mut blockers,
+            brief,
+            profile,
+            &scope,
+            &pair_nets,
+        )
+    } else {
+        repair::BoardRepairSummary::default()
+    };
+
     // Refill stale copper pours on `work` if requested so connectivity verifies cleanly.
     if brief.refill_pours && !work.fills.is_empty() {
         let mut cache = FillCache::default();
@@ -2046,6 +2069,11 @@ pub fn plan_autoroute_with_strategy(
         }
     }
 
+    // Stage 6 (Slice A6): Deterministic, DRC-gated Post-Route Gloss pass
+    // (2-via elimination, stairstep/U-turn cleanup, micro-jog collapse,
+    // centerline SMD pad-exit alignment, gentle obstacle centering).
+    let _polish_report = polish::gloss_board(&mut work, scope.as_ref(), &pair_nets);
+
     // Exact DRC check (learned models NEVER relax DRC).
     let findings_after = copper_finding_keys(&work);
     let findings_new: Vec<String> = findings_after
@@ -2054,7 +2082,10 @@ pub fn plan_autoroute_with_strategy(
         .collect();
     let findings_resolved = findings_before.difference(&findings_after).count();
 
-    let diagnostics = build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
+    let mut diagnostics =
+        build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
+    diagnostics.repair_windows = repair_summary.windows;
+    diagnostics.conflict_cores = repair_summary.conflict_cores;
     let route_rep =
         route_report_with_diagnostics(&work, &blockers, &left_corridors, Some(diagnostics.clone()));
 

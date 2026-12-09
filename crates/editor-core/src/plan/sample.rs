@@ -31,7 +31,6 @@ use crate::ids::Id;
 use crate::instances;
 use crate::layout::autoroute::strategy::RoutingStrategy;
 use crate::layout::{self, LayoutCommand, board_placeable, placed_keepouts};
-use crate::model::board::SolvedBoard;
 use crate::model::floorplan::{AreaUse, CorridorNetGroup, PlacementIntent, RoughPosition};
 use crate::model::{CopperLayer, Layer, Placement, Project};
 use crate::units::{Angle, PointNm};
@@ -897,7 +896,7 @@ fn build_flow_problem(
     // Respect surface-layer floorplan KeepClear / Isolation / Reserve / Quiet
     // areas (without `Parts` use) and surface-layer bus / fast-lane corridors
     // as repulsion keepout boxes on both CPU and GPU flow rollouts.
-    collect_floorplan_flow_keepouts(project, &board, &mut keepouts);
+    collect_floorplan_flow_keepouts(project, &mut keepouts);
 
     // Build undirected weighted netlist attraction edges (clique-normalized per net).
     let mut edge_weights: BTreeMap<(u32, u32), f32> = BTreeMap::new();
@@ -1467,11 +1466,7 @@ fn score_candidate_project(
 /// spine ribbons as repulsion boxes so `L5` flow rollouts (both CPU and `wgpu`
 /// GPU) actively keep unrelated parts clear of routing highways and keep-clear
 /// zones.
-fn collect_floorplan_flow_keepouts(
-    project: &Project,
-    board: &SolvedBoard,
-    out: &mut Vec<FlowKeepoutBox>,
-) {
+fn collect_floorplan_flow_keepouts(project: &Project, out: &mut Vec<FlowKeepoutBox>) {
     let mut layers: Vec<&crate::model::floorplan::LayerMap> =
         project.floorplan.layers.iter().collect();
     layers.sort_by_key(|m| m.layer);
@@ -1494,8 +1489,8 @@ fn collect_floorplan_flow_keepouts(
             {
                 continue;
             }
-            if let Some(poly) = area_polygon(board, lm, area)
-                && let Some(b) = Bounds::of(poly.iter().copied())
+            if let Some(poly) = area_polygon(project, lm, area)
+                && let Some(b) = Bounds::of(poly.iter().map(|p| p.to_mm_f64()))
             {
                 out.push(FlowKeepoutBox {
                     min_mm: [b.min[0] as f32, b.min[1] as f32],
@@ -1534,7 +1529,6 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
     if project.floorplan.layers.is_empty() {
         return 0;
     }
-    let board = project.board();
     // Map each instance -> set of net IDs connected to its terminals.
     let mut nets_by_inst: BTreeMap<Id, BTreeSet<Id>> = BTreeMap::new();
     for net in &project.nets {
@@ -1559,12 +1553,13 @@ fn count_surface_floorplan_encroachments(project: &Project) -> usize {
             if !restricted || area.uses.contains(&AreaUse::Parts) {
                 continue;
             }
-            let Some(poly) = area_polygon(&board, lm, area) else {
+            let Some(poly_nm) = area_polygon(project, lm, area) else {
                 continue;
             };
-            if poly.len() < 3 {
+            if poly_nm.len() < 3 {
                 continue;
             }
+            let poly: Vec<Point> = poly_nm.iter().map(|p| p.to_mm_f64()).collect();
             for pl in &project.placements {
                 if pl.locked || pl.layer != side || area.members.parts.contains(&pl.instance) {
                     continue;

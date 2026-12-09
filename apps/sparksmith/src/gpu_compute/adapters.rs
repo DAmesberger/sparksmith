@@ -58,7 +58,7 @@ impl PdnGridBackend for GpuPdnGridAdapter {
             iterations: 400,
             omega: 1.75,
         };
-        let solver = WgpuPdnSolver::new(ctx.as_ref());
+        let solver = WgpuPdnSolver::new(ctx.as_ref().clone());
         match solver.solve(&input) {
             Ok(out) => PdnGridSolution {
                 voltage_v: out.voltage_v.into_iter().map(f64::from).collect(),
@@ -106,11 +106,11 @@ impl WavefrontBackend for GpuWavefrontAdapter {
             .nets
             .iter()
             .map(|n| WavefrontNet {
-                src_x: to_gx(n.start_mm[0]),
-                src_y: to_gy(n.start_mm[1]),
+                src_x: to_gx(n.start[0]),
+                src_y: to_gy(n.start[1]),
                 src_layer: 0,
-                dst_x: to_gx(n.end_mm[0]),
-                dst_y: to_gy(n.end_mm[1]),
+                dst_x: to_gx(n.end[0]),
+                dst_y: to_gy(n.end[1]),
                 dst_layer: 0,
                 corridor_half_width: 1,
                 weight: n.weight.max(0.1),
@@ -123,45 +123,65 @@ impl WavefrontBackend for GpuWavefrontAdapter {
             cell_capacity: vec![4.0_f32; (nx * ny) as usize],
             nets,
         };
-        let engine = WgpuWavefrontEngine::new(ctx.as_ref());
+        let engine = WgpuWavefrontEngine::new(ctx.as_ref().clone());
         let Ok(out) = engine.run(&input) else {
             return CpuWavefrontBackend.compute_wavefront_congestion(problem);
         };
 
-        let mut portal_congestion = Vec::with_capacity(problem.portals.len());
-        let mut portal_penalties = Vec::with_capacity(problem.portals.len());
+        let mut portal_scores: Vec<Vec<f64>> = problem
+            .portal_counts
+            .iter()
+            .map(|&n| vec![0.0_f64; n])
+            .collect();
         let mut hotspots = Vec::new();
         for p in &problem.portals {
-            let gx = to_gx(p.midpoint_mm[0]) as usize;
-            let gy = to_gy(p.midpoint_mm[1]) as usize;
+            if p.is_constraint {
+                continue;
+            }
+            let mid_x = 0.5 * (p.a[0] + p.b[0]);
+            let mid_y = 0.5 * (p.a[1] + p.b[1]);
+            let gx = to_gx(mid_x) as usize;
+            let gy = to_gy(mid_y) as usize;
             let idx = gy * (nx as usize) + gx;
-            let cong = out.congestion.get(idx).copied().unwrap_or(0.0);
-            let cost = out.routing_cost.get(idx).copied().unwrap_or(0.0);
-            portal_congestion.push(cong);
-            portal_penalties.push((cost * 0.25).clamp(0.0, 6.0));
+            let cong = f64::from(out.congestion.get(idx).copied().unwrap_or(0.0));
+            let prior = (f64::from(out.routing_cost.get(idx).copied().unwrap_or(0.0)) * 0.25)
+                .clamp(0.0, 8.0);
+            let li = p.layer_idx as usize;
+            if let Some(slot) = portal_scores
+                .get_mut(li)
+                .and_then(|v| v.get_mut(p.portal_id as usize))
+            {
+                *slot = prior;
+            }
             if cong >= 0.75 {
                 hotspots.push(WavefrontHotspot {
-                    layer_idx: p.layer_idx,
+                    layer_idx: li,
                     portal_id: p.portal_id,
-                    congestion: cong,
-                    midpoint_mm: p.midpoint_mm,
+                    midpoint: [f64::from(mid_x), f64::from(mid_y)],
+                    congestion_ratio: cong,
+                    prior_penalty: prior,
                 });
             }
         }
         hotspots.sort_by(|a, b| {
-            b.congestion
-                .total_cmp(&a.congestion)
+            b.congestion_ratio
+                .total_cmp(&a.congestion_ratio)
                 .then(a.layer_idx.cmp(&b.layer_idx))
                 .then(a.portal_id.cmp(&b.portal_id))
         });
-        hotspots.truncate(16);
+        hotspots.truncate(64);
+        let max_cell_demand = out
+            .demand
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
 
         WavefrontCongestionMap {
             grid_nx: nx as usize,
             grid_ny: ny as usize,
             cell_demand: out.demand,
-            portal_congestion,
-            portal_penalties,
+            portal_scores,
+            max_cell_demand,
             hotspots,
         }
     }

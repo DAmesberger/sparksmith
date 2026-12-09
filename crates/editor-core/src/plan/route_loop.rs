@@ -229,7 +229,10 @@ pub fn run_neurosymbolic_route_loop(
             .clone()
             .unwrap_or_else(|| diagnose_board(&best_project, profile).2);
         let suggestions = suggest_proposals_with_diagnostics(&best_project, Some(&diag));
-        for prop in suggestions.iter().take(4) {
+        for prop in suggestions.iter().take(2) {
+            if round_best.as_ref().is_some_and(|(bs, ..)| bs.clean == 1) {
+                break;
+            }
             let mut cand = best_project.clone();
             let Ok(outcome) = apply_proposal_ops(&mut cand, &prop.operations) else {
                 continue;
@@ -285,7 +288,10 @@ pub fn run_neurosymbolic_route_loop(
         // (c) Floorplan-respecting `L5` placement optimization (runs once when
         // unlocked parts exist and routing is not yet 100% clean, preserving all
         // locked mechanical anchors at 0 nm).
-        if options.optimize_placement && !tried_l5 {
+        if options.optimize_placement
+            && !tried_l5
+            && !round_best.as_ref().is_some_and(|(bs, ..)| bs.clean == 1)
+        {
             tried_l5 = true;
             let req = SamplePlacementsRequest {
                 instances: Vec::new(),
@@ -296,6 +302,9 @@ pub fn run_neurosymbolic_route_loop(
             };
             if let Ok(sampled) = sample_placements(&base, &req, strategy) {
                 for opt in sampled.options.iter().take(2) {
+                    if round_best.as_ref().is_some_and(|(bs, ..)| bs.clean == 1) {
+                        break;
+                    }
                     if opt.metrics.unplaceable > 0 {
                         continue;
                     }
@@ -446,7 +455,7 @@ fn affected_nets_from_ops(
     }
     for op in ops {
         match op {
-            ProposalOp::MovePart { instance, .. } | ProposalOp::RotatePart { instance, .. } => {
+            ProposalOp::MovePart { instance, .. } => {
                 for net in &project.nets {
                     if net.terminals.iter().any(|ep| ep.instance == *instance) {
                         nets.insert(net.id);
@@ -454,10 +463,7 @@ fn affected_nets_from_ops(
                 }
             }
             ProposalOp::ReshapeCorridor { corridor, .. }
-            | ProposalOp::ChangeLayer {
-                corridor: Some(corridor),
-                ..
-            } => {
+            | ProposalOp::ChangeCorridorLayer { corridor, .. } => {
                 for lm in &project.floorplan.layers {
                     if let Some(c) = lm.corridors.iter().find(|c| c.id == *corridor) {
                         for grp in &c.net_groups {

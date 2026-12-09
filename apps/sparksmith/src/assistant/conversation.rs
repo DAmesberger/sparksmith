@@ -161,6 +161,7 @@ pub struct LimitStop {
 }
 
 /// Status of a Mission-Control workflow step in the chat header bar.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MissionStepState {
     Pending,
@@ -178,6 +179,7 @@ pub struct MissionStep {
 }
 
 /// Kind of mechanical anchor shown on an [`AnchorLockCard`].
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorKind {
     Connector,
@@ -262,6 +264,7 @@ pub struct AutorouteRepairCard {
 }
 
 /// Status of one visual self-critique item.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CritiqueState {
     Pass,
@@ -292,6 +295,7 @@ pub struct VisualCritiqueFabCard {
 }
 
 /// One item of the transcript.
+#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     /// The person's message, the window's context when it was sent, and its

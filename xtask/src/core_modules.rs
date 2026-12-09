@@ -263,6 +263,22 @@ const MAP: &[(&str, &[&str])] = &[
         "format",
         &["product", "diagnostics", "model", "library", "validate"],
     ),
+    (
+        "collab",
+        &[
+            ROOT,
+            "permission",
+            "ids",
+            "diagnostics",
+            "library",
+            "model",
+            "instances",
+            "schematic",
+            "layout",
+            "commands",
+            "format",
+        ],
+    ),
 ];
 
 const BELOW_UPDATES: &[&str] = &[

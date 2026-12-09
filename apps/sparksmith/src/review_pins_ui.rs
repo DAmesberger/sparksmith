@@ -439,7 +439,7 @@ fn paint_pins_and_popover(
                                 NoteStatus::Open => "Open",
                                 NoteStatus::Resolved => "Resolved",
                             };
-                            ui.strong(format!("Note #{} · {status_text}", note.id));
+                            ui_kit::section_heading(ui, &format!("Note #{} · {status_text}", note.id));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -454,13 +454,13 @@ fn paint_pins_and_popover(
                         }
                         ui.label(format!("{}: {}", note.author_email, note.body));
                         if !note.replies.is_empty() {
-                            ui.separator();
+                            ui.add_space(6.0);
                             for reply in &note.replies {
                                 ui.small(format!("{}: {}", reply.author_email, reply.body));
                             }
                         }
                         if role.can_review() {
-                            ui.separator();
+                            ui.add_space(6.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut reply_draft)
                                     .hint_text("Write a reply…")
@@ -556,10 +556,13 @@ pub fn sign_off_strip_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) -> Vec<R
         Some(state.reviews.len()),
         |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.strong(format!(
-                    "{} approved · {} changes requested",
-                    state.approved_count, state.changes_requested_count
-                ));
+                ui_kit::section_heading(
+                    ui,
+                    &format!(
+                        "{} approved · {} changes requested",
+                        state.approved_count, state.changes_requested_count
+                    ),
+                );
                 for discipline in ReviewDiscipline::ALL {
                     let latest = state
                         .reviews
@@ -620,7 +623,7 @@ pub fn sign_off_strip_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) -> Vec<R
             }
 
             if role.can_review() {
-                ui.separator();
+                ui.add_space(6.0);
                 let discipline_opts: Vec<(ReviewDiscipline, String)> = ReviewDiscipline::ALL
                     .into_iter()
                     .map(|d| (d, d.display_label().to_owned()))
@@ -701,9 +704,9 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
             }
 
             if let Some(active) = state.active_doc.clone() {
-                ui.separator();
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    ui.strong(&active.title);
+                    ui_kit::section_heading(ui, &active.title);
                     kit::note(ui, &format!("/{} · {}", active.slug, active.author_email));
                 });
 
@@ -762,13 +765,13 @@ pub fn research_docs_drawer_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) ->
 
                 if !active.assets.is_empty() {
                     ui.add_space(4.0);
-                    ui.strong("CAS Attachments");
+                    ui_kit::section_heading(ui, "CAS Attachments");
                     for asset in &active.assets {
                         render_asset_row(ui, &active.slug, asset, state.busy, &mut actions);
                     }
                 }
             } else if role.can_edit() {
-                ui.separator();
+                ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut state.doc_slug_draft)
                         .hint_text("New doc slug (e.g. power-tree)"),
@@ -828,9 +831,9 @@ fn render_markdown_preview(ui: &mut Ui, markdown: &str) {
     for raw_line in markdown.lines() {
         let line = raw_line.trim_end();
         if let Some(heading) = line.strip_prefix("# ") {
-            ui.strong(heading.trim());
+            ui_kit::section_heading(ui, heading.trim());
         } else if let Some(subheading) = line.strip_prefix("## ") {
-            ui.strong(subheading.trim());
+            ui_kit::section_heading(ui, subheading.trim());
         } else if let Some(bullet) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.label(format!("• {}", bullet.trim()));
         } else if !line.trim().is_empty() {
@@ -874,7 +877,7 @@ pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) 
         if ui_kit::button(ui, "Refresh review", Button::Enabled(!state.busy)).clicked() {
             actions.push(ReviewAction::RefreshWorkspace);
         }
-        ui.checkbox(&mut state.show_resolved, "Show resolved");
+        ui_kit::checkbox(ui, "Show resolved", &mut state.show_resolved);
     });
 
     let role = state.role();
@@ -957,7 +960,7 @@ pub fn review_workspace_panel_ui(ui: &mut Ui, state: &mut ReviewWorkspaceState) 
             }
 
             if role.can_review() {
-                ui.separator();
+                ui.add_space(6.0);
                 let view_opts = [
                     (NoteView::Layout, "PCB Layout".to_owned()),
                     (NoteView::Schematic, "Schematic".to_owned()),

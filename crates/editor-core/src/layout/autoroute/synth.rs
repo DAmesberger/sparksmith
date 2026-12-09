@@ -750,7 +750,7 @@ pub fn generate_synth_board(config: SynthBoardConfig) -> Result<Project> {
 
 /// Deterministic routing quality metrics capturing visual cleanliness and
 /// senior-engineer craftsmanship beyond raw 0-DRC completion.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct CraftsmanshipMetrics {
     /// Total non-collinear track corners across all routed nets and layers.
     pub bend_count: usize,

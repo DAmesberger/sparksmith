@@ -1207,7 +1207,7 @@ fn invalid<T>(message: &str) -> Result<T> {
     Err(Error::Invalid(message.into()))
 }
 
-fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result<()> {
+pub(crate) fn apply_routes(project: &mut Project, edits: RouteEditSet) -> Result<()> {
     // Tracks and vias by identity, so an edit costs its own size plus one
     // pass over the board, never edits × board.
     let track_at: HashMap<Id, usize> = project

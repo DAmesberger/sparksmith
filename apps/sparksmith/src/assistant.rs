@@ -26,10 +26,8 @@ pub mod questions;
 pub mod worker;
 
 pub use conversation::{
-    Allow, AnchorItem, AnchorKind, AnchorLockCard, AskCard, AutorouteRepairCard, ConflictCoreItem,
-    Conversation, CritiqueItem, CritiqueState, Item, MissionStep, MissionStepState,
-    PlacementOption, PlacementPickerCard, RowState, State, TurnSummary, VisualCritiqueFabCard,
-    context_line,
+    Allow, AnchorKind, AskCard, Conversation, CritiqueState, Item, MissionStepState, RowState,
+    State, TurnSummary, context_line,
 };
 
 use crate::kit;
