@@ -39,8 +39,10 @@ use solidcraft_viewport_gpu::view::{
     BlockBuilder, GpuScene, InstanceLook, InstancedMesh, LOD_PX, PaletteIndex, SceneBlock,
     SharedTris, TRI_SIZE, TriClass,
 };
+use sparksmith_core::geometry::Bounds;
+use sparksmith_core::layout::grid::BoundsGrid;
 use sparksmith_solidcraft::{
-    geom::{Aabb3, Vec3, prelude::*, srgb},
+    geom::{Aabb3, Mesh, Vec3, prelude::*, srgb},
     look_graph::{self, LookKey, LoweredLook},
     material::BodyKind,
     scene::{Geometry, Place},
@@ -48,8 +50,9 @@ use sparksmith_solidcraft::{
     viewport::surface::{OpaqueSurface, unit_direction},
 };
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Upper bound on opaque vertex bytes per model: about 1 000 000 triangles,
@@ -105,6 +108,327 @@ pub struct Shadows {
     pub bottom: Vec<ShadowVertex>,
 }
 
+/// Deterministic 12 mm spatial chunk coordinate for incremental stream patching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChunkKey(pub i32, pub i32);
+
+impl ChunkKey {
+    pub const SIZE_MM: f64 = 12.0;
+
+    /// The spatial chunk containing `g`'s centre.
+    pub fn of_geometry(g: &Geometry) -> Self {
+        let cx = ((g.min[0] + g.max[0]) * 0.5 / Self::SIZE_MM).floor();
+        let cy = ((g.min[1] + g.max[1]) * 0.5 / Self::SIZE_MM).floor();
+        let clamp = |v: f64| {
+            if !v.is_finite() {
+                0
+            } else {
+                v.clamp(f64::from(i32::MIN / 2), f64::from(i32::MAX / 2)) as i32
+            }
+        };
+        Self(clamp(cx), clamp(cy))
+    }
+}
+
+/// Statistics from an incremental [`build_with`] pass (for diagnostics and tests).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BuildStats {
+    pub meshes_reused: usize,
+    pub meshes_indexed: usize,
+    pub chunks_reused: usize,
+    pub chunks_packed: usize,
+    pub instances_reused: usize,
+    pub instances_patched: usize,
+}
+
+#[derive(Clone)]
+struct CachedIndexed {
+    tris: Arc<SharedTris>,
+    levels: Levels,
+    levels_computed: bool,
+}
+
+type VertexPair = ([f32; 3], [f32; 3]);
+type GraphBatch = (LookKey, Arc<LoweredLook>, Vec<VertexPair>);
+type InstanceEntry = (Option<u64>, [[f32; 4]; 3], u32);
+type InstanceSlot = (Option<u64>, [[u32; 4]; 3], u32);
+
+#[derive(Clone)]
+struct CachedChunk {
+    content_hash: u64,
+    tris_bytes: Vec<u8>,
+    /// Shaded material-stream vertices grouped by lowered look key.
+    graph_batches: Vec<GraphBatch>,
+}
+
+#[derive(Clone)]
+struct CachedPlacedGraph {
+    look: Arc<LoweredLook>,
+    verts: Vec<VertexPair>,
+}
+
+#[derive(Clone, Default)]
+struct CachedInstances {
+    bytes: Vec<u8>,
+    /// Per-slot record `(item_id, rows_f32_bits, palette_idx)` in buffer order.
+    slots: Vec<InstanceSlot>,
+    /// Index of each `item_id` (e.g. via pick id) into `slots` for O(1) lookup.
+    by_item: HashMap<u64, usize>,
+}
+
+/// Persistent GPU-ready mesh, chunk, and instance cache kept on the model
+/// worker across edits (`scene::Kept`).
+#[derive(Default)]
+pub struct PackedMeshCache {
+    /// Fast-path `(Arc::as_ptr, film_tag) -> (Weak<Mesh>, content_key)` so
+    /// unchanged `Arc<Mesh>`es avoid re-hashing their triangles.
+    mesh_keys: HashMap<(usize, u64), (Weak<Mesh>, u64)>,
+    /// Cached indexed `SharedTris` and quadric LOD levels by `content_key`.
+    indexed: HashMap<u64, CachedIndexed>,
+    /// Lowered material looks kept across builds.
+    looks: HashMap<LookKey, Arc<LoweredLook>>,
+    /// Incremental streamed-body chunks by `(ViewLayer, ChunkKey)`.
+    chunks: HashMap<(ViewLayer, ChunkKey), CachedChunk>,
+    /// Cached uncovered material-stream vertices for `stream_shaded` instanced
+    /// bodies (e.g. tiled laminate/mask slabs) by `(content_key, place_bits, cover_bits)`.
+    placed_graphs: HashMap<u64, CachedPlacedGraph>,
+    /// Item-indexed instance buffers by stable `InstancedMesh::key` for
+    /// in-place dirty-diffing.
+    instanced_buffers: HashMap<u64, CachedInstances>,
+    /// Cached flat highlight blocks by `(item, ViewLayer)` and content hash.
+    highlights: HashMap<(u64, ViewLayer), (u64, SceneBlock)>,
+}
+
+impl PackedMeshCache {
+    /// Stable content-derived key for `mesh` (and `film_tag`), using the
+    /// pointer fast-path when the same `Arc<Mesh>` is still alive.
+    pub fn mesh_content_key(&mut self, mesh: &Arc<Mesh>, film_tag: u64) -> u64 {
+        let ptr = Arc::as_ptr(mesh) as usize;
+        if let Some((weak, key)) = self.mesh_keys.get(&(ptr, film_tag))
+            && weak.as_ptr() == Arc::as_ptr(mesh)
+            && weak.strong_count() > 0
+        {
+            return *key;
+        }
+        let key = hash_mesh_content(mesh, film_tag);
+        self.mesh_keys.insert((ptr, film_tag), (Arc::downgrade(mesh), key));
+        key
+    }
+
+    fn lower_look(&mut self, g: &Geometry) -> Result<Arc<LoweredLook>, String> {
+        let key = look_graph::look_key(g.surface, g.detail);
+        if let Some(look) = self.looks.get(&key) {
+            return Ok(Arc::clone(look));
+        }
+        let look =
+            Arc::new(look_graph::lower_look(g.surface, g.detail).map_err(|e| e.to_string())?);
+        self.looks.insert(key, Arc::clone(&look));
+        Ok(look)
+    }
+
+    /// Drop stale pointer entries whose `Arc<Mesh>` was freed.
+    fn sweep_dead_pointers(&mut self) {
+        self.mesh_keys.retain(|_, (weak, _)| weak.strong_count() > 0);
+    }
+}
+
+/// Deterministic content hash of a [`Mesh`]'s geometry and `film_tag` (nonzero).
+pub fn hash_mesh_content(mesh: &Mesh, film_tag: u64) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    film_tag.hash(&mut h);
+    (mesh.positions.len() as u64).hash(&mut h);
+    (mesh.normals.len() as u64).hash(&mut h);
+    (mesh.triangles.len() as u64).hash(&mut h);
+    for p in &mesh.positions {
+        (p.x + 0.0).to_bits().hash(&mut h);
+        (p.y + 0.0).to_bits().hash(&mut h);
+        (p.z + 0.0).to_bits().hash(&mut h);
+    }
+    for n in &mesh.normals {
+        (n.x + 0.0).to_bits().hash(&mut h);
+        (n.y + 0.0).to_bits().hash(&mut h);
+        (n.z + 0.0).to_bits().hash(&mut h);
+    }
+    for t in &mesh.triangles {
+        t[0].hash(&mut h);
+        t[1].hash(&mut h);
+        t[2].hash(&mut h);
+    }
+    let k = h.finish();
+    if k == 0 { 1 } else { k }
+}
+
+fn group_mesh_key(content_key: u64, look_key: LookKey, layer: ViewLayer, dup_index: u32) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    content_key.hash(&mut h);
+    look_key.hash(&mut h);
+    layer.hash(&mut h);
+    dup_index.hash(&mut h);
+    let k = h.finish();
+    if k == 0 { 1 } else { k }
+}
+
+fn rows_bits(rows: [[f32; 4]; 3]) -> [[u32; 4]; 3] {
+    rows.map(|r| r.map(|x| (x + 0.0).to_bits()))
+}
+
+fn write_instance_record(dst: &mut [u8], rows: [[f32; 4]; 3], color: u32) {
+    let mut at = 0usize;
+    for row in rows {
+        for x in row {
+            if let Some(slice) = dst.get_mut(at..at + 4) {
+                slice.copy_from_slice(&x.to_le_bytes());
+            }
+            at += 4;
+        }
+    }
+    if let Some(slice) = dst.get_mut(48..52) {
+        slice.copy_from_slice(&color.to_le_bytes());
+    }
+}
+
+/// Patch `cached` in place from `new_entries` (`(item_id, rows_f32, color)`),
+/// returning `(reused_count, patched_count)`.
+fn patch_instance_buffer(
+    cached: &mut CachedInstances,
+    new_entries: &[InstanceEntry],
+) -> (usize, usize) {
+    const STRIDE: usize = solidcraft_viewport_gpu::view::INSTANCE_SIZE;
+    let new_len = new_entries.len();
+    let old_len = cached.slots.len();
+    let new_slots: Vec<InstanceSlot> = new_entries
+        .iter()
+        .map(|&(item, rows, color)| (item, rows_bits(rows), color))
+        .collect();
+
+    // Fast path 1: identical count — overwrite only dirty 52-byte slots in place.
+    if new_len == old_len && cached.bytes.len() == old_len * STRIDE {
+        let mut reused = 0usize;
+        let mut patched = 0usize;
+        let mut items_changed = false;
+        for k in 0..new_len {
+            if cached.slots[k] == new_slots[k] {
+                reused += 1;
+            } else {
+                if cached.slots[k].0 != new_slots[k].0 {
+                    items_changed = true;
+                }
+                let at = k * STRIDE;
+                if let Some(dst) = cached.bytes.get_mut(at..at + STRIDE) {
+                    write_instance_record(dst, new_entries[k].1, new_entries[k].2);
+                }
+                cached.slots[k] = new_slots[k];
+                patched += 1;
+            }
+        }
+        if items_changed {
+            cached.by_item.clear();
+            for (k, &(item, _, _)) in cached.slots.iter().enumerate() {
+                if let Some(id) = item {
+                    cached.by_item.insert(id, k);
+                }
+            }
+        }
+        return (reused, patched);
+    }
+
+    // Fast path 2/3: single localized insertion or deletion (e.g. toggling via tenting).
+    if old_len > 0 && cached.bytes.len() == old_len * STRIDE {
+        let prefix = cached
+            .slots
+            .iter()
+            .zip(&new_slots)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let max_suffix = old_len.min(new_len).saturating_sub(prefix);
+        let suffix = cached
+            .slots
+            .iter()
+            .rev()
+            .zip(new_slots.iter().rev())
+            .take(max_suffix)
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        if prefix + suffix == new_len && old_len > new_len {
+            // Pure deletion of `old_len - new_len` contiguous slots.
+            let removed = old_len - new_len;
+            let src_start = (prefix + removed) * STRIDE;
+            let dst_start = prefix * STRIDE;
+            cached.bytes.copy_within(src_start..old_len * STRIDE, dst_start);
+            cached.bytes.truncate(new_len * STRIDE);
+            cached.slots = new_slots;
+            cached.by_item.clear();
+            for (k, &(item, _, _)) in cached.slots.iter().enumerate() {
+                if let Some(id) = item {
+                    cached.by_item.insert(id, k);
+                }
+            }
+            return (new_len, removed);
+        }
+
+        if prefix + suffix == old_len && new_len > old_len {
+            // Pure insertion of `new_len - old_len` contiguous slots.
+            let added = new_len - old_len;
+            cached.bytes.resize(new_len * STRIDE, 0);
+            let old_tail_start = prefix * STRIDE;
+            let new_tail_start = (prefix + added) * STRIDE;
+            cached
+                .bytes
+                .copy_within(old_tail_start..old_len * STRIDE, new_tail_start);
+            for (k, entry) in new_entries.iter().enumerate().skip(prefix).take(added) {
+                let at = k * STRIDE;
+                if let Some(dst) = cached.bytes.get_mut(at..at + STRIDE) {
+                    write_instance_record(dst, entry.1, entry.2);
+                }
+            }
+            cached.slots = new_slots;
+            cached.by_item.clear();
+            for (k, &(item, _, _)) in cached.slots.iter().enumerate() {
+                if let Some(id) = item {
+                    cached.by_item.insert(id, k);
+                }
+            }
+            return (old_len, added);
+        }
+    }
+
+    // General path: reuse already-packed 52-byte records via `by_item` index.
+    let mut next_bytes = vec![0u8; new_len * STRIDE];
+    let mut next_by_item = HashMap::with_capacity(new_len);
+    let mut reused = 0usize;
+    let mut patched = 0usize;
+    for (k, (&(item, rows, color), &slot)) in new_entries.iter().zip(&new_slots).enumerate() {
+        let dst_at = k * STRIDE;
+        let copied = if let Some(id) = item
+            && let Some(&old_k) = cached.by_item.get(&id)
+            && cached.slots.get(old_k) == Some(&slot)
+            && let Some(src) = cached.bytes.get(old_k * STRIDE..(old_k + 1) * STRIDE)
+            && let Some(dst) = next_bytes.get_mut(dst_at..dst_at + STRIDE)
+        {
+            dst.copy_from_slice(src);
+            true
+        } else {
+            false
+        };
+        if copied {
+            reused += 1;
+        } else {
+            if let Some(dst) = next_bytes.get_mut(dst_at..dst_at + STRIDE) {
+                write_instance_record(dst, rows, color);
+            }
+            patched += 1;
+        }
+        if let Some(id) = item {
+            next_by_item.insert(id, k);
+        }
+    }
+    cached.bytes = next_bytes;
+    cached.slots = new_slots;
+    cached.by_item = next_by_item;
+    (reused, patched)
+}
+
 pub struct ModelScene {
     pub geometry: Vec<sparksmith_solidcraft::scene::Geometry>,
     /// Every body's opaque vertices (`tris`, grouped by view layer in
@@ -122,6 +446,11 @@ pub struct ModelScene {
     pub bounds: Aabb3,
     /// The board's layer stack ([`Stack::none`] for a package preview).
     pub stack: Stack,
+    /// 2D spatial index over `geometry` XY bounding boxes for sub-millisecond picking.
+    pub(crate) pick_grid: BoundsGrid,
+    /// Build reuse statistics from the last [`build_with`] pass.
+    #[allow(dead_code)]
+    pub(crate) stats: BuildStats,
 }
 
 /// One definition mesh drawn at each of its placements: its shared
@@ -284,6 +613,37 @@ pub fn streamed(g: &Geometry) -> bool {
     g.place.is_none() && g.mesh.triangles.len() < LARGE_BODY && !g.kind.slot(g.layer).overlays()
 }
 
+/// When a dense board's tiled board slabs would push the vertex stream past
+/// [`MAX_PBR_BYTES`], promote unplaced board-level slab tiles (`Substrate`,
+/// `MaskTop`, `MaskBottom`, `OpenLaminate`) into indexed [`Instanced`] meshes
+/// so each 12 mm tile gets its own stable content-derived GPU buffer key.
+fn promote_slabs_to_instanced(geometry: &[Geometry]) -> bool {
+    let mut bytes = 0usize;
+    let mut distinct_slabs: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    for g in geometry.iter().filter(|g| streamed(g)) {
+        bytes = bytes.saturating_add(g.mesh.triangles.len().saturating_mul(3 * TRI_SIZE));
+        if is_board_slab(g) {
+            distinct_slabs.insert(Arc::as_ptr(&g.mesh) as usize);
+        }
+    }
+    bytes > MAX_PBR_BYTES && distinct_slabs.len() >= 16
+}
+
+fn is_board_slab(g: &Geometry) -> bool {
+    g.item.is_none()
+        && matches!(
+            g.kind,
+            BodyKind::Substrate
+                | BodyKind::MaskTop
+                | BodyKind::MaskBottom
+                | BodyKind::OpenLaminate
+        )
+}
+
+fn streamed_body(g: &Geometry, slabs_instanced: bool) -> bool {
+    streamed(g) && !(slabs_instanced && is_board_slab(g))
+}
+
 /// Whether the material stream shades a body drawn instanced: a body a film
 /// lies on ([`Stack::buried`]), whose covered faces the stream leaves out.
 /// Other instanced bodies are shaded from their shared triangles, after
@@ -297,18 +657,29 @@ fn stream_shaded(g: &Geometry, stack: &Stack) -> bool {
 /// more than once.
 /// [`instance`] for bodies drawn beside a model (Component 3D decals).
 pub fn instance_bodies(geometry: &[Geometry]) -> Result<Vec<Instanced>, String> {
-    instance(geometry, &Stack::none().map_err(|e| e.to_string())?)
+    let mut cache = PackedMeshCache::default();
+    let mut stats = BuildStats::default();
+    instance_with(
+        geometry,
+        &Stack::none().map_err(|e| e.to_string())?,
+        &mut cache,
+        &mut stats,
+    )
 }
 
 /// Grouped as [`instance_bodies`] says, in the stack's draw order
-/// ([`Slot::rank`]; model order within a rank).
-fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, String> {
-    let mut out: Vec<Instanced> = Vec::new();
+/// ([`Slot::rank`]; model order within a rank), reusing stable content-derived
+/// mesh keys, indexed GPU buffers, quadric LODs, and in-place dirty-diffed
+/// instance buffers from `cache`.
+fn instance_with(
+    geometry: &[Geometry],
+    stack: &Stack,
+    cache: &mut PackedMeshCache,
+    stats: &mut BuildStats,
+) -> Result<Vec<Instanced>, String> {
+    let slabs_instanced = promote_slabs_to_instanced(geometry);
     let mut palette = palette_of(geometry);
     let mut by: HashMap<(usize, LookKey, ViewLayer), usize> = HashMap::new();
-    let mut looks = Looks::default();
-    static NEXT_MESH_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let mut tris: HashMap<usize, (u64, Arc<SharedTris>, Levels)> = HashMap::new();
     let uses = {
         let mut uses: HashMap<usize, usize> = HashMap::new();
         for g in geometry.iter().filter(|g| g.place.is_some()) {
@@ -316,9 +687,23 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
         }
         uses
     };
+    struct PendingGroup {
+        layer: ViewLayer,
+        colour: [u8; 4],
+        mesh_key: u64,
+        tris: Arc<SharedTris>,
+        levels: Levels,
+        look: Option<Arc<LoweredLook>>,
+        bodies: Vec<usize>,
+        entries: Vec<(Option<u64>, [[f32; 4]; 3], u32)>,
+    }
+    let mut pending: Vec<PendingGroup> = Vec::new();
+    let mut seen_group_keys: HashMap<(u64, LookKey, ViewLayer), u32> = HashMap::new();
+    let mut used_indexed: HashMap<u64, CachedIndexed> = HashMap::new();
     let mut bytes = 0usize;
+
     for (index, g) in geometry.iter().enumerate() {
-        if streamed(g) {
+        if streamed_body(g, slabs_instanced) {
             continue;
         }
         let place = g.place.unwrap_or(Place::IDENTITY);
@@ -329,54 +714,89 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
         let look = if stream_shaded(g, stack) {
             None
         } else {
-            Some(looks.get(g)?)
+            Some(cache.lower_look(g)?)
         };
-        let at = *by.entry((address, look_key, layer)).or_insert_with(|| {
-            let (mesh_key, shared, levels) = tris
-                .entry(address)
-                .or_insert_with(|| {
-                    let mesh_key = NEXT_MESH_KEY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let several = uses.get(&address).is_some_and(|n| *n > 1);
-                    // A film drawn on another body, unplaced, leaves out its
-                    // faces that lie on that body (a legend's underside in the
-                    // mask): drawn, they shade over the film's own top.
-                    let film = g.place.is_none() && g.kind.slot(g.layer).overlays();
-                    let view = LayerView::default();
-                    let shared =
-                        Arc::new(indexed(&g.mesh, |n| !(film && covered(g, n, stack, &view))));
-                    (
-                        mesh_key,
-                        shared,
-                        if several { levels(&g.mesh) } else { Vec::new() },
-                    )
-                })
-                .clone();
+        let at = if let Some(&at) = by.get(&(address, look_key, layer)) {
+            at
+        } else {
+            let film = g.place.is_none() && g.kind.slot(g.layer).overlays();
+            let film_tag = if film {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                1u8.hash(&mut h);
+                std::mem::discriminant(&g.kind).hash(&mut h);
+                g.layer.hash(&mut h);
+                stack.mask(sparksmith_core::Layer::Top).hash(&mut h);
+                stack.mask(sparksmith_core::Layer::Bottom).hash(&mut h);
+                stack.has(Slot::Substrate).hash(&mut h);
+                h.finish()
+            } else {
+                0
+            };
+            let content_key = cache.mesh_content_key(&g.mesh, film_tag);
+            let several = uses.get(&address).is_some_and(|n| *n > 1);
+            let cached_entry = if let Some(entry) = used_indexed.get_mut(&content_key) {
+                if several && !entry.levels_computed {
+                    entry.levels = levels(&g.mesh);
+                    entry.levels_computed = true;
+                }
+                entry.clone()
+            } else if let Some(mut entry) = cache.indexed.get(&content_key).cloned() {
+                if several && !entry.levels_computed {
+                    entry.levels = levels(&g.mesh);
+                    entry.levels_computed = true;
+                    stats.meshes_indexed += 1;
+                } else {
+                    stats.meshes_reused += 1;
+                }
+                used_indexed.insert(content_key, entry.clone());
+                entry
+            } else {
+                let view = LayerView::default();
+                let shared = Arc::new(indexed(&g.mesh, |n| !(film && covered(g, n, stack, &view))));
+                let lods = if several { levels(&g.mesh) } else { Vec::new() };
+                let entry = CachedIndexed {
+                    tris: shared,
+                    levels: lods,
+                    levels_computed: several,
+                };
+                stats.meshes_indexed += 1;
+                used_indexed.insert(content_key, entry.clone());
+                entry
+            };
+            let dup = seen_group_keys
+                .entry((content_key, look_key, layer))
+                .or_insert(0);
+            let dup_index = *dup;
+            *dup = dup.saturating_add(1);
+            let mesh_key = group_mesh_key(content_key, look_key, layer, dup_index);
+            let lods = if several {
+                cached_entry.levels
+            } else {
+                Vec::new()
+            };
             bytes = bytes.saturating_add(
-                std::iter::once(&shared)
-                    .chain(levels.iter().map(|(t, _)| t))
+                std::iter::once(&cached_entry.tris)
+                    .chain(lods.iter().map(|(t, _)| t))
                     .map(|t| gpu_bytes(t))
                     .sum(),
             );
-            out.push(Instanced {
+            let idx = pending.len();
+            pending.push(PendingGroup {
                 layer,
                 colour,
-                mesh: InstancedMesh {
-                    key: mesh_key,
-                    tris: shared,
-                    instances: Vec::new(),
-                    look: InstanceLook::Opaque,
-                    levels,
-                    closed: false,
-                    graph: None,
-                    edges: None,
-                },
+                mesh_key,
+                tris: cached_entry.tris,
+                levels: lods,
                 look,
                 bodies: Vec::new(),
+                entries: Vec::new(),
             });
-            out.len() - 1
-        });
-        if let Some(group) = out.get_mut(at) {
-            group.mesh.place(place.rows_f32(), palette.color(colour));
+            by.insert((address, look_key, layer), idx);
+            idx
+        };
+        if let Some(group) = pending.get_mut(at) {
+            let color_idx = palette.color(colour).0;
+            group.entries.push((g.item, place.rows_f32(), color_idx));
             group.bodies.push(index);
             bytes = bytes.saturating_add(solidcraft_viewport_gpu::view::INSTANCE_SIZE);
         }
@@ -384,6 +804,39 @@ fn instance(geometry: &[Geometry], stack: &Stack) -> Result<Vec<Instanced>, Stri
             return Err("model too large for the 3D view".into());
         }
     }
+
+    cache.indexed = used_indexed;
+    let mut next_buffers: HashMap<u64, CachedInstances> = HashMap::with_capacity(pending.len());
+    let mut out: Vec<Instanced> = Vec::with_capacity(pending.len());
+    for group in pending {
+        let mut cached_buf = cache
+            .instanced_buffers
+            .remove(&group.mesh_key)
+            .unwrap_or_default();
+        let (reused, patched) = patch_instance_buffer(&mut cached_buf, &group.entries);
+        stats.instances_reused += reused;
+        stats.instances_patched += patched;
+        let instances = cached_buf.bytes.clone();
+        next_buffers.insert(group.mesh_key, cached_buf);
+        out.push(Instanced {
+            layer: group.layer,
+            colour: group.colour,
+            mesh: InstancedMesh {
+                key: group.mesh_key,
+                tris: group.tris,
+                instances,
+                look: InstanceLook::Opaque,
+                levels: group.levels,
+                closed: false,
+                graph: None,
+                edges: None,
+            },
+            look: group.look,
+            bodies: group.bodies,
+        });
+    }
+    cache.instanced_buffers = next_buffers;
+
     out.sort_by_key(|i| {
         i.bodies
             .first()
@@ -558,18 +1011,45 @@ fn smooth(level: &sparksmith_solidcraft::geom::simplify::Level) -> SharedTris {
 /// Each view layer's run of bytes in a PBR buffer, in buffer order.
 pub type Runs = Vec<(ViewLayer, Range<usize>)>;
 
-/// The bodies of `geometry` in buffer order: grouped by view layer, in
-/// model order within a layer. Placed and large bodies are drawn instanced
-/// instead ([`streamed`]).
+/// The bodies of `geometry` in buffer order: grouped by `(ViewLayer, ChunkKey)`
+/// so each view layer stays one contiguous run and copper/streamed bodies can be
+/// incrementally patched by `(ViewLayer, ChunkKey)`. Placed and large bodies
+/// are drawn instanced instead ([`streamed`]).
+#[cfg(test)]
 fn ordered(geometry: &[Geometry]) -> Vec<(ViewLayer, &Geometry)> {
+    ordered_with_mode(geometry, promote_slabs_to_instanced(geometry))
+}
+
+fn ordered_with_mode(geometry: &[Geometry], slabs_instanced: bool) -> Vec<(ViewLayer, &Geometry)> {
     let mut out: Vec<(ViewLayer, &Geometry)> = geometry
         .iter()
-        .filter(|g| streamed(g))
+        .filter(|g| streamed_body(g, slabs_instanced))
         .map(|g| (ViewLayer::of_body(g), g))
         .collect();
-    // A stable sort keeps model order inside each layer.
-    out.sort_by_key(|(layer, _)| *layer);
+    // A stable sort keeps model order inside each (ViewLayer, ChunkKey).
+    out.sort_by_key(|(layer, g)| (*layer, ChunkKey::of_geometry(g)));
     out
+}
+
+/// Binary hash of the cover-layer visibility state of `view` and `stack`.
+fn cover_state_key(view: &LayerView, stack: &Stack) -> u64 {
+    use sparksmith_core::Layer;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for side in [Layer::Top, Layer::Bottom] {
+        stack.mask(side).hash(&mut h);
+        view.draws(ViewLayer::Mask(side)).hash(&mut h);
+        view.draws(ViewLayer::from(Slot::Finish(side)))
+            .hash(&mut h);
+        view.draws(ViewLayer::Silkscreen(side)).hash(&mut h);
+    }
+    stack.has(Slot::Substrate).hash(&mut h);
+    view.draws(ViewLayer::Substrate).hash(&mut h);
+    view.draws(ViewLayer::Bodies).hash(&mut h);
+    view.draws(ViewLayer::Vias).hash(&mut h);
+    for idx in 0..stack.dielectrics().len() {
+        view.draws(ViewLayer::Dielectric(idx)).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// The looks of a scene, lowered once each (a board has a few dozen).
@@ -627,6 +1107,7 @@ fn covered_in(g: &Geometry, n: Vec3, stack: &Stack, view: &LayerView, fade: Opti
 /// ([`streamed`]), grouped by view layer, with each layer's run of bytes, and
 /// the material stream of those and of the large copper and laminate, `decals`
 /// too. See [`MAX_GRAPH_BYTES`] for bodies past the bound.
+#[cfg(test)]
 pub fn pack(
     geometry: &[Geometry],
     decals: &[Geometry],
@@ -714,7 +1195,23 @@ pub fn pack_faded(
     stack: &Stack,
     fade: Option<&Fade>,
 ) -> Result<(GpuScene, Runs), String> {
-    let bodies: Vec<(ViewLayer, &Geometry)> = ordered(geometry)
+    let mut stats = BuildStats::default();
+    pack_faded_with(geometry, decals, view, stack, fade, None, &mut stats)
+}
+
+/// [`pack_faded`], incrementally patching unchanged `(ViewLayer, ChunkKey)`
+/// copper/stream chunks and cached `stream_shaded` placed meshes via `cache`.
+fn pack_faded_with(
+    geometry: &[Geometry],
+    decals: &[Geometry],
+    view: &LayerView,
+    stack: &Stack,
+    fade: Option<&Fade>,
+    mut cache: Option<&mut PackedMeshCache>,
+    stats: &mut BuildStats,
+) -> Result<(GpuScene, Runs), String> {
+    let slabs_instanced = promote_slabs_to_instanced(geometry);
+    let bodies: Vec<(ViewLayer, &Geometry)> = ordered_with_mode(geometry, slabs_instanced)
         .into_iter()
         .filter(|(layer, _)| view.draws(*layer))
         .collect();
@@ -737,48 +1234,173 @@ pub fn pack_faded(
         .tris
         .try_reserve_exact(total)
         .map_err(|e| e.to_string())?;
-    let mut looks = Looks::default();
     let mut runs: Runs = Vec::new();
-    for (layer, g) in bodies {
-        if let Some(fade) = fade.filter(|f| !f.keeps(g)) {
-            let colour = scene.color(fade.faded(plain_colour(g.surface)));
-            faded_tris(&mut scene, g, colour)?;
-            continue;
-        }
-        let start = scene.tris.len();
-        let colour = scene.color(plain_colour(g.surface));
-        let look = looks.get(g)?;
-        let material = scene
-            .graphs
-            .material(&look.ir, &look.words, &look.base)
-            .map_err(|e| e.to_string())?;
-        for indices in &g.mesh.triangles {
-            let Some(p) = g.mesh.tri(indices) else {
-                continue;
-            };
-            let face = (p[1] - p[0]).cross(p[2] - p[0]);
-            let face = unit_direction(face).unwrap_or(Vec3::Z);
-            let shaded = !covered_in(g, face, stack, view, fade);
-            for (corner, index) in p.iter().zip(indices) {
-                let normal = usize::try_from(*index)
-                    .ok()
-                    .and_then(|i| g.mesh.normals.get(i))
-                    .and_then(|n| unit_direction(*n).ok())
-                    .unwrap_or(face);
-                let (p, n) = (corner.to_f32(), normal.to_f32());
-                scene.tri(p, n, colour);
-                if shaded {
-                    scene.graphs.vertex(material, p, n, p);
+    let cover_key = cover_state_key(view, stack);
+
+    if fade.is_none()
+        && let Some(cache) = cache.as_deref_mut()
+    {
+        let mut next_chunks: HashMap<(ViewLayer, ChunkKey), CachedChunk> = HashMap::new();
+        let mut i = 0usize;
+        while i < bodies.len() {
+            let layer = bodies[i].0;
+            let chunk_key = ChunkKey::of_geometry(bodies[i].1);
+            let start_i = i;
+            i += 1;
+            while i < bodies.len()
+                && bodies[i].0 == layer
+                && ChunkKey::of_geometry(bodies[i].1) == chunk_key
+            {
+                i += 1;
+            }
+            let slice = &bodies[start_i..i];
+            let mut ch = std::collections::hash_map::DefaultHasher::new();
+            layer.hash(&mut ch);
+            chunk_key.hash(&mut ch);
+            cover_key.hash(&mut ch);
+            (slice.len() as u64).hash(&mut ch);
+            for (_, g) in slice {
+                let mesh_key = cache.mesh_content_key(&g.mesh, 0);
+                mesh_key.hash(&mut ch);
+                let colour = scene.color(plain_colour(g.surface));
+                colour.0.hash(&mut ch);
+                look_graph::look_key(g.surface, g.detail).hash(&mut ch);
+                std::mem::discriminant(&g.kind).hash(&mut ch);
+                g.layer.hash(&mut ch);
+                g.dielectric.hash(&mut ch);
+            }
+            let content_hash = ch.finish();
+            let run_start = scene.tris.len();
+            if let Some(cached) = cache
+                .chunks
+                .get(&(layer, chunk_key))
+                .filter(|c| c.content_hash == content_hash)
+            {
+                scene.tris.extend_from_slice(&cached.tris_bytes);
+                for (_, look, verts) in &cached.graph_batches {
+                    let material = scene
+                        .graphs
+                        .material(&look.ir, &look.words, &look.base)
+                        .map_err(|e| e.to_string())?;
+                    for &(p, n) in verts {
+                        scene.graphs.vertex(material, p, n, p);
+                    }
                 }
+                next_chunks.insert((layer, chunk_key), cached.clone());
+                stats.chunks_reused += 1;
+            } else {
+                let mut graph_batches: Vec<GraphBatch> = Vec::new();
+                for (_, g) in slice {
+                    let colour = scene.color(plain_colour(g.surface));
+                    let look_key = look_graph::look_key(g.surface, g.detail);
+                    let look = cache.lower_look(g)?;
+                    let material = scene
+                        .graphs
+                        .material(&look.ir, &look.words, &look.base)
+                        .map_err(|e| e.to_string())?;
+                    let batch = match graph_batches.last_mut() {
+                        Some((last_key, _, verts)) if *last_key == look_key => verts,
+                        _ => {
+                            graph_batches.push((look_key, Arc::clone(&look), Vec::new()));
+                            // Newly pushed element exists immediately.
+                            let last = graph_batches.len() - 1;
+                            &mut graph_batches[last].2
+                        }
+                    };
+                    for indices in &g.mesh.triangles {
+                        let Some(p) = g.mesh.tri(indices) else {
+                            continue;
+                        };
+                        let face = (p[1] - p[0]).cross(p[2] - p[0]);
+                        let face = unit_direction(face).unwrap_or(Vec3::Z);
+                        let shaded = !covered_in(g, face, stack, view, None);
+                        for (corner, index) in p.iter().zip(indices) {
+                            let normal = usize::try_from(*index)
+                                .ok()
+                                .and_then(|i| g.mesh.normals.get(i))
+                                .and_then(|n| unit_direction(*n).ok())
+                                .unwrap_or(face);
+                            let (p, n) = (corner.to_f32(), normal.to_f32());
+                            scene.tri(p, n, colour);
+                            if shaded {
+                                scene.graphs.vertex(material, p, n, p);
+                                batch.push((p, n));
+                            }
+                        }
+                    }
+                }
+                graph_batches.retain(|(_, _, v)| !v.is_empty());
+                let tris_bytes = scene.tris[run_start..].to_vec();
+                next_chunks.insert(
+                    (layer, chunk_key),
+                    CachedChunk {
+                        content_hash,
+                        tris_bytes,
+                        graph_batches,
+                    },
+                );
+                stats.chunks_packed += 1;
+            }
+            let run_end = scene.tris.len();
+            match runs.last_mut() {
+                Some((last, run)) if *last == layer => run.end = run_end,
+                _ => runs.push((layer, run_start..run_end)),
             }
         }
-        let end = scene.tris.len();
-        match runs.last_mut() {
-            Some((last, run)) if *last == layer => run.end = end,
-            _ => runs.push((layer, start..end)),
+        cache.chunks = next_chunks;
+    } else {
+        let mut looks = Looks::default();
+        for (layer, g) in bodies {
+            if let Some(fade) = fade.filter(|f| !f.keeps(g)) {
+                let colour = scene.color(fade.faded(plain_colour(g.surface)));
+                faded_tris(&mut scene, g, colour)?;
+                continue;
+            }
+            let start = scene.tris.len();
+            let colour = scene.color(plain_colour(g.surface));
+            let look = looks.get(g)?;
+            let material = scene
+                .graphs
+                .material(&look.ir, &look.words, &look.base)
+                .map_err(|e| e.to_string())?;
+            for indices in &g.mesh.triangles {
+                let Some(p) = g.mesh.tri(indices) else {
+                    continue;
+                };
+                let face = (p[1] - p[0]).cross(p[2] - p[0]);
+                let face = unit_direction(face).unwrap_or(Vec3::Z);
+                let shaded = !covered_in(g, face, stack, view, fade);
+                for (corner, index) in p.iter().zip(indices) {
+                    let normal = usize::try_from(*index)
+                        .ok()
+                        .and_then(|i| g.mesh.normals.get(i))
+                        .and_then(|n| unit_direction(*n).ok())
+                        .unwrap_or(face);
+                    let (p, n) = (corner.to_f32(), normal.to_f32());
+                    scene.tri(p, n, colour);
+                    if shaded {
+                        scene.graphs.vertex(material, p, n, p);
+                    }
+                }
+            }
+            let end = scene.tris.len();
+            match runs.last_mut() {
+                Some((last, run)) if *last == layer => run.end = end,
+                _ => runs.push((layer, start..end)),
+            }
         }
     }
-    pack_placed(&mut scene, &mut looks, geometry, decals, view, stack, fade)?;
+    pack_placed_with(
+        &mut scene,
+        geometry,
+        decals,
+        view,
+        stack,
+        fade,
+        slabs_instanced,
+        cover_key,
+        cache,
+    )?;
     Ok((scene, runs))
 }
 
@@ -818,14 +1440,17 @@ fn stream_bytes(scene: &GpuScene) -> usize {
 /// The instanced bodies the stream shades ([`stream_shaded`]) that `view`
 /// shows, fewest placements of a definition first; past [`MAX_GRAPH_BYTES`]
 /// the rest keep their plain colour.
-fn pack_placed(
+#[allow(clippy::too_many_arguments)]
+fn pack_placed_with(
     scene: &mut GpuScene,
-    looks: &mut Looks,
     geometry: &[Geometry],
     decals: &[Geometry],
     view: &LayerView,
     stack: &Stack,
     fade: Option<&Fade>,
+    slabs_instanced: bool,
+    cover_key: u64,
+    cache: Option<&mut PackedMeshCache>,
 ) -> Result<(), String> {
     let mut uses: HashMap<usize, usize> = HashMap::new();
     // A faded body is drawn see-through, which no material shades.
@@ -833,7 +1458,7 @@ fn pack_placed(
         .iter()
         .chain(decals)
         .filter(|g| {
-            !streamed(g)
+            !streamed_body(g, slabs_instanced)
                 && stream_shaded(g, stack)
                 && view.draws(ViewLayer::of_body(g))
                 && fade.is_none_or(|f| f.keeps(g))
@@ -846,6 +1471,88 @@ fn pack_placed(
             .copied()
             .unwrap_or(0)
     });
+    if fade.is_none()
+        && let Some(cache) = cache
+    {
+        let mut next_placed: HashMap<u64, CachedPlacedGraph> = HashMap::new();
+        for g in order {
+            if stream_bytes(scene) > MAX_GRAPH_BYTES {
+                break;
+            }
+            let place = g.place.unwrap_or(Place::IDENTITY);
+            let look_key = look_graph::look_key(g.surface, g.detail);
+            let mesh_key = cache.mesh_content_key(&g.mesh, 0);
+            let key = {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                mesh_key.hash(&mut h);
+                look_key.hash(&mut h);
+                cover_key.hash(&mut h);
+                std::mem::discriminant(&g.kind).hash(&mut h);
+                g.layer.hash(&mut h);
+                for row in place.0 {
+                    for x in row {
+                        (x + 0.0).to_bits().hash(&mut h);
+                    }
+                }
+                h.finish()
+            };
+            if let Some(cached) = cache
+                .placed_graphs
+                .get(&key)
+                .or_else(|| next_placed.get(&key))
+                .cloned()
+            {
+                let material = scene
+                    .graphs
+                    .material(&cached.look.ir, &cached.look.words, &cached.look.base)
+                    .map_err(|e| e.to_string())?;
+                for &(at, n) in &cached.verts {
+                    scene.graphs.vertex(material, at, n, at);
+                }
+                next_placed.insert(key, cached);
+                continue;
+            }
+            let look = cache.lower_look(g)?;
+            let material = scene
+                .graphs
+                .material(&look.ir, &look.words, &look.base)
+                .map_err(|e| e.to_string())?;
+            let mut verts = Vec::new();
+            for indices in &g.mesh.triangles {
+                let Some(p) = g.mesh.tri(indices) else {
+                    continue;
+                };
+                let face = (p[1] - p[0]).cross(p[2] - p[0]);
+                let face = unit_direction(face).unwrap_or(Vec3::Z);
+                if covered_in(
+                    g,
+                    unit_direction(place.vector(face)).unwrap_or(face),
+                    stack,
+                    view,
+                    None,
+                ) {
+                    continue;
+                }
+                for (corner, index) in p.iter().zip(indices) {
+                    let normal = usize::try_from(*index)
+                        .ok()
+                        .and_then(|i| g.mesh.normals.get(i))
+                        .and_then(|n| unit_direction(*n).ok())
+                        .unwrap_or(face);
+                    let at = place.point(*corner).to_f32();
+                    let n = unit_direction(place.vector(normal))
+                        .unwrap_or(normal)
+                        .to_f32();
+                    scene.graphs.vertex(material, at, n, at);
+                    verts.push((at, n));
+                }
+            }
+            next_placed.insert(key, CachedPlacedGraph { look, verts });
+        }
+        cache.placed_graphs = next_placed;
+        return Ok(());
+    }
+    let mut looks = Looks::default();
     for g in order {
         if stream_bytes(scene) > MAX_GRAPH_BYTES {
             break;
@@ -909,11 +1616,31 @@ pub fn keep_visible(bytes: &mut Vec<u8>, runs: &[(ViewLayer, Range<usize>)], vie
 /// The scene of a model's `geometry` on a board of `stack`
 /// ([`Stack::none`] for a package preview).
 pub fn build(geometry: Vec<Geometry>, stack: &Stack) -> Result<ModelScene, String> {
-    let (stream, runs) = pack(&geometry, &[], &LayerView::default(), stack)?;
+    build_with(geometry, stack, &mut PackedMeshCache::default())
+}
+
+/// [`build`], reusing stable content-derived GPU mesh keys, cached quadric
+/// LODs, incremental `(ViewLayer, ChunkKey)` copper chunks, dirty-diffed
+/// instance buffers, and cached highlight blocks from `cache`.
+pub fn build_with(
+    geometry: Vec<Geometry>,
+    stack: &Stack,
+    cache: &mut PackedMeshCache,
+) -> Result<ModelScene, String> {
+    let mut stats = BuildStats::default();
+    let (stream, runs) = pack_faded_with(
+        &geometry,
+        &[],
+        &LayerView::default(),
+        stack,
+        None,
+        Some(cache),
+        &mut stats,
+    )?;
     let mut bounds = Aabb3::EMPTY;
-    let mut flat: Vec<(u64, ViewLayer, BlockBuilder)> = Vec::new();
+    let mut flat_groups: Vec<(u64, ViewLayer, Vec<usize>)> = Vec::new();
     let mut index: HashMap<(u64, ViewLayer), usize> = HashMap::new();
-    for g in &geometry {
+    for (bi, g) in geometry.iter().enumerate() {
         bounds.add(Vec3::new(g.min[0], g.min[1], g.min[2]));
         bounds.add(Vec3::new(g.max[0], g.max[1], g.max[2]));
         // A placed body highlights from its instanced mesh.
@@ -922,48 +1649,81 @@ pub fn build(geometry: Vec<Geometry>, stack: &Stack) -> Result<ModelScene, Strin
         };
         let segment = ViewLayer::of_body(g);
         let at = *index.entry((item, segment)).or_insert_with(|| {
-            flat.push((item, segment, BlockBuilder::default()));
-            flat.len() - 1
+            flat_groups.push((item, segment, Vec::new()));
+            flat_groups.len() - 1
         });
-        let Some((_, _, builder)) = flat.get_mut(at) else {
-            continue;
-        };
-        builder.begin_body();
-        for indices in &g.mesh.triangles {
-            if let Some(p) = g.mesh.tri(indices) {
-                builder.triangle(
-                    p.map(|p| p.to_f32()),
-                    [[0.0; 3]; 3],
-                    PaletteIndex(0),
-                    TriClass::Opaque,
-                );
+        if let Some((_, _, bodies)) = flat_groups.get_mut(at) {
+            bodies.push(bi);
+        }
+    }
+    let mut next_highlights: HashMap<(u64, ViewLayer), (u64, SceneBlock)> =
+        HashMap::with_capacity(flat_groups.len());
+    let mut highlight = Vec::with_capacity(flat_groups.len());
+    for (item, segment, body_indices) in flat_groups {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (body_indices.len() as u64).hash(&mut h);
+        for &bi in &body_indices {
+            if let Some(g) = geometry.get(bi) {
+                cache.mesh_content_key(&g.mesh, 0).hash(&mut h);
             }
         }
-        builder.end_body();
+        let block_hash = h.finish();
+        let block = if let Some((prev_hash, prev_block)) = cache.highlights.get(&(item, segment))
+            && *prev_hash == block_hash
+        {
+            prev_block.clone()
+        } else {
+            let mut builder = BlockBuilder::default();
+            for &bi in &body_indices {
+                let Some(g) = geometry.get(bi) else {
+                    continue;
+                };
+                builder.begin_body();
+                for indices in &g.mesh.triangles {
+                    if let Some(p) = g.mesh.tri(indices) {
+                        builder.triangle(
+                            p.map(|p| p.to_f32()),
+                            [[0.0; 3]; 3],
+                            PaletteIndex(0),
+                            TriClass::Opaque,
+                        );
+                    }
+                }
+                builder.end_body();
+            }
+            SceneBlock {
+                key: next_key(),
+                bytes: builder.freeze(),
+            }
+        };
+        next_highlights.insert((item, segment), (block_hash, block.clone()));
+        highlight.push((item, segment, block));
     }
+    cache.highlights = next_highlights;
+
     let shadows = shadows(&geometry, &bounds, stack);
-    let instanced = instance(&geometry, stack)?;
+    let instanced = instance_with(&geometry, stack, cache, &mut stats)?;
+    let pick_grid = BoundsGrid::new(
+        geometry.iter().map(|g| {
+            Some(Bounds {
+                min: [g.min[0], g.min[1]],
+                max: [g.max[0], g.max[1]],
+            })
+        }),
+        0.0,
+    );
+    cache.sweep_dead_pointers();
     Ok(ModelScene {
         instanced,
         geometry,
         stream,
         runs,
         shadows,
-        highlight: flat
-            .into_iter()
-            .map(|(item, segment, builder)| {
-                (
-                    item,
-                    segment,
-                    SceneBlock {
-                        key: next_key(),
-                        bytes: builder.freeze(),
-                    },
-                )
-            })
-            .collect(),
+        highlight,
         bounds,
         stack: stack.clone(),
+        pick_grid,
+        stats,
     })
 }
 
@@ -2172,8 +2932,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn instanced_mesh_keys_are_monotonic_across_rebuilds() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn instanced_mesh_keys_are_stable_and_content_derived_across_rebuilds()
+    -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
         let model = sparksmith_solidcraft::project::build(&demo_project()?)?;
         let first = instance_bodies(&model.geometry)?;
@@ -2183,9 +2943,156 @@ pub(crate) mod tests {
             first.iter().map(|i| i.mesh.key).collect();
         let second_keys: std::collections::BTreeSet<u64> =
             second.iter().map(|i| i.mesh.key).collect();
+        assert_eq!(
+            first_keys, second_keys,
+            "identical geometry must keep stable content-derived InstancedMesh keys for GPU reuse"
+        );
+        // Changing a body's vertices must change its content-derived key.
+        let mut modified = model.geometry.clone();
+        let target = modified
+            .iter_mut()
+            .find(|g| !streamed(g) && !g.mesh.positions.is_empty())
+            .ok_or("no instanced body")?;
+        let mut mesh = (*target.mesh).clone();
+        mesh.positions[0].x += 0.25;
+        target.mesh = Arc::new(mesh);
+        let third = instance_bodies(&modified)?;
+        let third_keys: std::collections::BTreeSet<u64> =
+            third.iter().map(|i| i.mesh.key).collect();
+        assert_ne!(
+            first_keys, third_keys,
+            "modified mesh geometry must get a distinct content-derived key"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_build_reuses_unchanged_keys_chunks_and_dirty_diffs_instances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut project = via_project(40)?;
+        let sources = sparksmith_solidcraft::models::imported::SourceCache::default();
+        let model_a = sparksmith_solidcraft::project::build_flat(
+            &project,
+            &sources,
+            None,
+            sparksmith_solidcraft::project::Flat::Meshed,
+        )?;
+        let mut cache = PackedMeshCache::default();
+        let scene_a = build_with(model_a.geometry.clone(), &model_a.stack, &mut cache)?;
+        assert!(scene_a.stats.meshes_indexed > 0);
+        assert!(scene_a.stats.chunks_packed > 0);
+        let keys_a: std::collections::BTreeSet<u64> =
+            scene_a.instanced.iter().map(|i| i.mesh.key).collect();
+
+        // Move one via slightly: all shared via meshes keep their exact keys,
+        // unchanged copper chunks are reused, and only that via's instance
+        // slots are dirty-patched in place.
+        project.vias[10].position[0] += 0.15;
+        let (model_b, how) =
+            sparksmith_solidcraft::project::update(model_a, &project, &sources, None)?;
+        assert_eq!(how, sparksmith_solidcraft::project::Rebuilt::InPlace);
+        let scene_b = build_with(model_b.geometry, &model_b.stack, &mut cache)?;
+        let keys_b: std::collections::BTreeSet<u64> =
+            scene_b.instanced.iter().map(|i| i.mesh.key).collect();
+        assert_eq!(
+            keys_a, keys_b,
+            "moving one via must preserve all shared definition InstancedMesh keys"
+        );
         assert!(
-            first_keys.is_disjoint(&second_keys),
-            "rebuilt InstancedMesh keys must be strictly monotonic, not raw Arc addresses"
+            scene_b.stats.meshes_reused > 0,
+            "expected reused indexed meshes: {:?}",
+            scene_b.stats
+        );
+        assert!(
+            scene_b.stats.chunks_reused > 0,
+            "expected reused (ViewLayer, ChunkKey) chunks: {:?}",
+            scene_b.stats
+        );
+        assert!(
+            scene_b.stats.instances_reused > scene_b.stats.instances_patched * 10,
+            "expected >90% instance slots reused via dirty-diffing: {:?}",
+            scene_b.stats
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ten_thousand_via_incremental_edit_patches_only_dirty_via_instances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let model = sparksmith_solidcraft::project::build(&via_project(2)?)?;
+        let mut geometry = model.geometry;
+        let via = geometry
+            .iter()
+            .find(|g| is_via(g.kind))
+            .and_then(|g| g.item)
+            .ok_or("no via")?;
+        let bodies: Vec<Geometry> = geometry
+            .iter()
+            .filter(|g| g.item == Some(via) && g.place.is_some())
+            .cloned()
+            .collect();
+        geometry.retain(|g| g.item != Some(via) || g.place.is_none());
+        geometry.retain(|g| !is_via(g.kind));
+        let vias = 10_000usize;
+        let first_via_geom = geometry.len();
+        for k in 0..vias {
+            let shift = Place([
+                [1.0, 0.0, 0.0, (k % 100) as f64 * 1.27],
+                [0.0, 1.0, 0.0, (k / 100) as f64 * 1.27],
+                [0.0, 0.0, 1.0, 0.0],
+            ]);
+            for b in &bodies {
+                let place = b.place.ok_or("unplaced")?;
+                let moved = |p: [f64; 3]| [p[0] + shift.0[0][3], p[1] + shift.0[1][3], p[2]];
+                geometry.push(Geometry {
+                    item: Some(1_000_000 + k as u64),
+                    place: Some(shift.then(&place)),
+                    min: moved(b.min),
+                    max: moved(b.max),
+                    ..b.clone()
+                });
+            }
+        }
+        let stack = crate::test_stack()?;
+        let mut cache = PackedMeshCache::default();
+        let t0 = std::time::Instant::now();
+        let scene_a = build_with(geometry.clone(), &stack, &mut cache)?;
+        let cold_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // Move a single via (#5000) in place.
+        let moved_start = first_via_geom + 5000 * bodies.len();
+        for g in &mut geometry[moved_start..moved_start + bodies.len()] {
+            if let Some(mut place) = g.place {
+                place.0[0][3] += 0.2;
+                g.place = Some(place);
+            }
+            g.min[0] += 0.2;
+            g.max[0] += 0.2;
+        }
+        let t1 = std::time::Instant::now();
+        let scene_b = build_with(geometry, &stack, &mut cache)?;
+        let edit_ms = t1.elapsed().as_secs_f64() * 1e3;
+
+        let keys_a: Vec<u64> = scene_a.instanced.iter().map(|i| i.mesh.key).collect();
+        let keys_b: Vec<u64> = scene_b.instanced.iter().map(|i| i.mesh.key).collect();
+        assert_eq!(keys_a, keys_b, "all 10k-via mesh keys preserved on 1-via edit");
+        assert_eq!(scene_b.stats.meshes_indexed, 0, "zero meshes re-indexed");
+        assert_eq!(scene_b.stats.chunks_packed, 0, "zero chunks repacked");
+        assert_eq!(
+            scene_b.stats.instances_patched,
+            bodies.len(),
+            "only the 1 moved via's {} instance slots should be patched",
+            bodies.len()
+        );
+        assert!(
+            scene_b.stats.instances_reused >= (vias - 1) * bodies.len(),
+            "all 9,999 untouched vias reused"
+        );
+        eprintln!(
+            "10k-via ModelScene: cold {cold_ms:.2} ms | 1-via edit {edit_ms:.2} ms (reused {} instances, patched {})",
+            scene_b.stats.instances_reused, scene_b.stats.instances_patched
         );
         Ok(())
     }

@@ -868,11 +868,45 @@ impl Viewport {
     }
 
     /// The nearest shown body under a pixel of a `width` × `height` view
-    /// and the distance along the pointer ray.
+    /// and the distance along the pointer ray, accelerated by the model's
+    /// 2D [`sparksmith_core::layout::grid::BoundsGrid`] spatial index.
     /// In the follow-the-net look the solid net is what lies under the
     /// pointer where the ray meets it: the faded bodies in front of it are
     /// seen through, and passed through.
     fn hit(&self, x: f64, y: f64, width: f64, height: f64) -> Option<(f64, &Geometry)> {
+        let model = self.model.as_ref()?;
+        let (origin, direction) = self.camera.ray(x, y, width, height);
+        let (origin, direction) = self.model_ray(origin, direction);
+        let candidates = ray_candidates(model, origin, direction);
+        let mut best: Option<(f64, &Geometry)> = None;
+        let mut best_solid: Option<(f64, &Geometry)> = None;
+        let fade = self.fade.as_deref();
+        for idx in candidates {
+            let Some(g) = model.geometry.get(idx) else {
+                continue;
+            };
+            if !self.layers.shows(g) || !box_hit(g, origin, direction) {
+                continue;
+            }
+            let Some((d, _)) = g.raycast(origin, direction) else {
+                continue;
+            };
+            if let Some(fade) = fade
+                && fade.keeps(g)
+                && best_solid.is_none_or(|(bd, _)| d.total_cmp(&bd).is_lt())
+            {
+                best_solid = Some((d, g));
+            }
+            if best.is_none_or(|(bd, _)| d.total_cmp(&bd).is_lt()) {
+                best = Some((d, g));
+            }
+        }
+        best_solid.or(best)
+    }
+
+    /// Reference O(N) linear scan pick for exact parity verification in tests.
+    #[cfg(test)]
+    fn hit_linear(&self, x: f64, y: f64, width: f64, height: f64) -> Option<(f64, &Geometry)> {
         let model = self.model.as_ref()?;
         let (origin, direction) = self.camera.ray(x, y, width, height);
         let (origin, direction) = self.model_ray(origin, direction);
@@ -934,9 +968,10 @@ impl Viewport {
         };
         let (origin, direction) = self.camera.ray(x, y, width, height);
         let (origin, direction) = self.model_ray(origin, direction);
-        let mut hits: Vec<(f64, u64)> = model
-            .geometry
-            .iter()
+        let candidates = ray_candidates(model, origin, direction);
+        let mut hits: Vec<(f64, u64)> = candidates
+            .into_iter()
+            .filter_map(|i| model.geometry.get(i))
             .filter(|g| self.layers.shows(g))
             .filter(|g| box_hit(g, origin, direction))
             .filter_map(|g| Some((g.raycast(origin, direction)?.0, g.item?)))
@@ -1625,6 +1660,84 @@ impl Viewport {
             .on_hover_text_at_pointer(nav_cube::tooltip(target));
         }
     }
+}
+
+/// Ray parameter interval `[t_enter, t_leave]` (`>= 0`) where the ray passes
+/// through the 3D AABB `[min, max]`, with a small safety pad so boundary hits
+/// never fall through.
+fn ray_aabb_interval(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<(f64, f64)> {
+    const PAD: f64 = 1e-5;
+    let (o, d) = (
+        [origin.x, origin.y, origin.z],
+        [direction.x, direction.y, direction.z],
+    );
+    let (mut enter, mut leave) = (0.0_f64, f64::INFINITY);
+    for k in 0..3 {
+        if d[k].abs() < 1e-15 {
+            if o[k] < min[k] - PAD || o[k] > max[k] + PAD {
+                return None;
+            }
+            continue;
+        }
+        let a = (min[k] - PAD - o[k]) / d[k];
+        let b = (max[k] + PAD - o[k]) / d[k];
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+    }
+    if !(enter.is_finite() && leave.is_finite()) || enter > leave + 1e-6 {
+        return None;
+    }
+    Some((enter.max(0.0), leave.max(0.0)))
+}
+
+/// Candidate `model.geometry` indices along `(origin, direction)` in ascending
+/// index order, queried from `model.pick_grid`. Guarantees a superset of every
+/// body whose 3D AABB the ray hits, preserving exact linear-scan tie-breaking.
+fn ray_candidates(model: &ModelScene, origin: Vec3, direction: Vec3) -> Vec<usize> {
+    use sparksmith_core::geometry::Bounds;
+    const PICK_REACH_MM: f64 = 1e-3;
+    const STEP_MM: f64 = 12.0;
+    const MAX_STEPS: usize = 64;
+
+    if model.bounds.is_empty() || model.geometry.is_empty() {
+        return Vec::new();
+    }
+    let min = [model.bounds.min.x, model.bounds.min.y, model.bounds.min.z];
+    let max = [model.bounds.max.x, model.bounds.max.y, model.bounds.max.z];
+    let Some((t0, t1)) = ray_aabb_interval(min, max, origin, direction) else {
+        return Vec::new();
+    };
+    let at_xy = |t: f64| [origin.x + direction.x * t, origin.y + direction.y * t];
+    let p0 = at_xy(t0);
+    let p1 = at_xy(t1);
+    let dx = (p1[0] - p0[0]).abs();
+    let dy = (p1[1] - p0[1]).abs();
+    let seg_len = dx.hypot(dy);
+    let mut out = Vec::new();
+    if dx.min(dy) <= 8.0 || seg_len <= 16.0 {
+        let query = Bounds::point(p0).including(p1);
+        model.pick_grid.near(&query, PICK_REACH_MM, &mut out);
+        return out;
+    }
+    // Shallow diagonal ray: march along the 2D segment in tight boxes so we
+    // never query the empty off-diagonal corners of the segment's AABB.
+    let steps = (seg_len / STEP_MM).ceil().clamp(2.0, MAX_STEPS as f64) as usize;
+    let mut chunk = Vec::new();
+    for s in 0..steps {
+        let ta = t0 + (t1 - t0) * (s as f64 / steps as f64);
+        let tb = t0 + (t1 - t0) * ((s + 1) as f64 / steps as f64);
+        let query = Bounds::point(at_xy(ta)).including(at_xy(tb));
+        model.pick_grid.near(&query, PICK_REACH_MM, &mut chunk);
+        out.extend_from_slice(&chunk);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// Whether the ray meets a body's bounding box ahead of its origin: a cheap
@@ -2373,6 +2486,126 @@ mod tests {
         assert!(
             viewport.hit(x, y, w, h).is_none(),
             "hidden board is not hit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_grid_picking_matches_linear_scan_exactly() -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let mut viewport = vias(40)?;
+        let (w, h) = (800.0, 600.0);
+        // Test across multiple camera poses: isometric, top-down, oblique grazing, bottom.
+        let poses = [
+            (0.785, 0.615, 60.0),
+            (0.0, 1.55, 45.0),
+            (1.1, 0.12, 80.0),
+            (2.4, -0.5, 65.0),
+        ];
+        for (yaw, pitch, dist) in poses {
+            viewport.camera.yaw = yaw;
+            viewport.camera.pitch = pitch;
+            viewport.camera.distance = dist;
+            for gx in 0..8 {
+                for gy in 0..6 {
+                    let x = (gx as f64 + 0.5) * w / 8.0;
+                    let y = (gy as f64 + 0.5) * h / 6.0;
+                    let grid = viewport.hit(x, y, w, h);
+                    let linear = viewport.hit_linear(x, y, w, h);
+                    assert_eq!(
+                        grid.map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                        linear.map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                        "mismatch at pose ({yaw}, {pitch}) pixel ({x}, {y})"
+                    );
+                }
+            }
+        }
+        // Also verify with a layer hidden and with follow-the-net fade active.
+        viewport.set_layer(ViewLayer::Mask(Layer::Top), false);
+        for gx in 0..6 {
+            let x = (gx as f64 + 0.5) * w / 6.0;
+            let y = h * 0.5;
+            assert_eq!(
+                viewport.hit(x, y, w, h).map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                viewport
+                    .hit_linear(x, y, w, h)
+                    .map(|(d, g)| (d.to_bits(), g.item, g.kind))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ten_thousand_via_bounds_grid_pick_parity_and_speed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
+        let model = sparksmith_solidcraft::project::build(&crate::model_scene::tests::via_project(2)?)?;
+        let mut geometry = model.geometry;
+        let via = geometry
+            .iter()
+            .find(|g| matches!(g.kind, BodyKind::ViaCopper | BodyKind::ViaBore))
+            .and_then(|g| g.item)
+            .ok_or("no via")?;
+        let bodies: Vec<Geometry> = geometry
+            .iter()
+            .filter(|g| g.item == Some(via) && g.place.is_some())
+            .cloned()
+            .collect();
+        geometry.retain(|g| g.item != Some(via) || g.place.is_none());
+        geometry.retain(|g| !matches!(g.kind, BodyKind::ViaCopper | BodyKind::ViaBore));
+        for k in 0..10_000usize {
+            let shift = Place([
+                [1.0, 0.0, 0.0, (k % 100) as f64 * 1.27],
+                [0.0, 1.0, 0.0, (k / 100) as f64 * 1.27],
+                [0.0, 0.0, 1.0, 0.0],
+            ]);
+            for b in &bodies {
+                let place = b.place.ok_or("unplaced")?;
+                let moved = |p: [f64; 3]| [p[0] + shift.0[0][3], p[1] + shift.0[1][3], p[2]];
+                geometry.push(Geometry {
+                    item: Some(1_000_000 + k as u64),
+                    place: Some(shift.then(&place)),
+                    min: moved(b.min),
+                    max: moved(b.max),
+                    ..b.clone()
+                });
+            }
+        }
+        let scene = crate::model_scene::build(geometry, &crate::test_stack()?)?;
+        let mut viewport = Viewport::detached();
+        viewport.set_model(scene);
+        viewport.fit();
+        let (w, h) = (800.0, 600.0);
+
+        // Verify exact parity on sampled vias across the 10k grid.
+        for idx in [0usize, 137, 5050, 9999] {
+            let (item, x, y) = above_via(&mut viewport, idx)?;
+            let grid_hit = viewport.hit(x, y, w, h);
+            let linear_hit = viewport.hit_linear(x, y, w, h);
+            assert_eq!(
+                grid_hit.map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                linear_hit.map(|(d, g)| (d.to_bits(), g.item, g.kind)),
+                "10k-via pick parity at via {idx}"
+            );
+            assert_eq!(grid_hit.and_then(|(_, g)| g.item), Some(item));
+        }
+
+        // Benchmark 100 picks via BoundsGrid vs linear scan.
+        let (_, x, y) = above_via(&mut viewport, 5050)?;
+        let t_grid = std::time::Instant::now();
+        for _ in 0..100 {
+            let _ = viewport.pick(x, y, w, h);
+        }
+        let grid_us = t_grid.elapsed().as_secs_f64() * 1e6 / 100.0;
+        let t_lin = std::time::Instant::now();
+        for _ in 0..10 {
+            let _ = viewport.hit_linear(x, y, w, h);
+        }
+        let lin_us = t_lin.elapsed().as_secs_f64() * 1e6 / 10.0;
+        eprintln!(
+            "10k-via ray pick: BoundsGrid {grid_us:.1} us ({:.3} ms) vs linear {lin_us:.1} us ({:.3} ms)",
+            grid_us / 1e3,
+            lin_us / 1e3
         );
         Ok(())
     }

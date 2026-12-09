@@ -116,8 +116,45 @@ pub fn films(project: &Project, legend: &Legend<'_>, memo: &Memo) -> Result<(Vec
         let flat = Region { fills: loops, cuts };
         let (c0, c1) = board.span(side, crown - sink, crown + ink);
         let covers = near.covers(&reach);
-        let inputs = (board, item, layer, [z0, z1, c0, c1], &flat, &covers);
-        memo.unit(&mut next, &mut films, &inputs, |films| {
+        let key = {
+            let mut h = appearance::ContentHash::new();
+            h.write_u8(4); // silkscreen film tag
+            appearance::hash_board(&mut h, board);
+            match item {
+                Some(id) => {
+                    h.write_u8(1);
+                    h.write_u64(id);
+                }
+                None => h.write_u8(0),
+            }
+            match layer {
+                Some(cl) => {
+                    h.write_u8(1);
+                    appearance::hash_copper_layer(&mut h, cl);
+                }
+                None => h.write_u8(0),
+            }
+            for z in [z0, z1, c0, c1] {
+                h.write_f64(z);
+            }
+            h.write_usize(flat.fills.len());
+            for f in &flat.fills {
+                h.write_loop_nm(f);
+            }
+            h.write_usize(flat.cuts.len());
+            for c in &flat.cuts {
+                h.write_loop_nm(c);
+            }
+            h.write_usize(covers.len());
+            for cover in &covers {
+                h.write_usize(cover.len());
+                for ring in cover {
+                    h.write_loop_nm(ring);
+                }
+            }
+            h.finish()
+        };
+        memo.unit_keyed(&mut next, &mut films, key, |films| {
             display_only(appearance::push(
                 films,
                 Some(board),

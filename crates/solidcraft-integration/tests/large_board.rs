@@ -297,3 +297,71 @@ fn large_board_timings() -> Fallible {
     );
     Ok(())
 }
+
+/// Synthetic 10,000-via 3D build & local-edit benchmark (fast: skips DRC/save
+/// and measures cold 3D build, single-via tent toggle, and single-via move).
+///
+/// `cargo test --profile ci -p sparksmith-solidcraft --test large_board ten_thousand_via_3d_speed -- --ignored --nocapture`
+#[test]
+#[ignore = "10k-via 3D speed benchmark; run with --ignored --nocapture"]
+fn ten_thousand_via_3d_speed() -> Fallible {
+    let materials =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library/materials");
+    let library = sparksmith_core::materials::MaterialLibrary::load(|name| {
+        std::fs::read_to_string(materials.join(name))
+            .map_err(|error| sparksmith_core::Error::Invalid(error.to_string()))
+    })?;
+    let standards = sparksmith_core::library::standards::Context::fixture()?;
+    let context = std::sync::Arc::new(
+        sparksmith_core::library::standards::Context::new((**standards.standards()).clone())
+            .with_materials(Ok(library)),
+    );
+    let _context = context.enter();
+
+    let mut project = large_board()?;
+    assert!(project.vias.len() >= 10_000);
+    let sources = SourceCache::default();
+
+    let t0 = Instant::now();
+    let model = project::build_flat(&project, &sources, None, Flat::Meshed)?;
+    let cold_ms = ms(t0);
+    let cold_sub_ptrs: std::collections::HashSet<usize> = model
+        .geometry
+        .iter()
+        .filter(|g| g.kind == sparksmith_solidcraft::material::BodyKind::Substrate)
+        .map(|g| std::sync::Arc::as_ptr(&g.mesh) as usize)
+        .collect();
+    let total_bodies = model.geometry.len();
+
+    // Edit 1: toggle tenting on one via in the middle of the 10k-via field.
+    let mid = project.vias.len() / 2;
+    project.vias[mid].tented = !project.vias[mid].tented;
+    let t1 = Instant::now();
+    let (model, how_tent) = project::update(model, &project, &sources, None)?;
+    let tent_edit_ms = ms(t1);
+    assert_eq!(how_tent, project::Rebuilt::InPlace);
+
+    // Edit 2: move one via locally by 0.1 mm (touches only 1-4 laminate/mask tiles).
+    project.vias[mid].position[0] += 0.1;
+    let t2 = Instant::now();
+    let (model, how_move) = project::update(model, &project, &sources, None)?;
+    let move_edit_ms = ms(t2);
+    assert_eq!(how_move, project::Rebuilt::InPlace);
+
+    let after_sub_ptrs: std::collections::HashSet<usize> = model
+        .geometry
+        .iter()
+        .filter(|g| g.kind == sparksmith_solidcraft::material::BodyKind::Substrate)
+        .map(|g| std::sync::Arc::as_ptr(&g.mesh) as usize)
+        .collect();
+    let reused_tiles = cold_sub_ptrs.intersection(&after_sub_ptrs).count();
+    let total_tiles = cold_sub_ptrs.len();
+    eprintln!(
+        "10k-via 3D speed: {total_bodies} bodies, {total_tiles} substrate tiles | cold: {cold_ms:.1} ms | via-tent edit: {tent_edit_ms:.1} ms | via-move edit: {move_edit_ms:.1} ms | substrate tiles reused on move: {reused_tiles}/{total_tiles}"
+    );
+    assert!(
+        reused_tiles * 100 >= total_tiles * 95,
+        "expected >=95% substrate tile reuse on local via move, got {reused_tiles}/{total_tiles}"
+    );
+    Ok(())
+}

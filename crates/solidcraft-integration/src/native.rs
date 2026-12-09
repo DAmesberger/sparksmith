@@ -20,6 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Body names per `appearance.assign` call.
 pub(crate) const APPEARANCE_CHUNK: usize = 1024;
+/// Minimum hole count in a laminate slab before native export automatically
+/// partitions the slab onto a 12 mm tile grid to avoid single-face
+/// multi-thousand-hole kernel boolean stalls.
+pub const NATIVE_TILE_MIN_HOLES: usize = 2_000;
+/// Tile side length (mm) for tiled native laminate export.
+pub const NATIVE_TILE_MM: f64 = 12.0;
 
 /// A Solidcraft expression: a number (millimetres where a length is expected)
 /// or an expression string such as `"board_thickness"` or `"2 mm + x"`.
@@ -500,6 +506,203 @@ impl Native {
                 "name": body.name, "body_name": body.name}),
         )?;
         Ok(created_bodies(&reply, body.name))
+    }
+
+    /// A board slab partitioned onto a deterministic `tile_mm` (12 mm) spatial
+    /// grid so high-via-count native exports never build a single B-rep face
+    /// with thousands of holes. Interior holes stay exact contours; holes
+    /// straddling a tile border notch the tile boundary cleanly via exact
+    /// nanometre integer overlay (`i_overlay`).
+    pub fn tiled_slab(
+        &mut self,
+        body: ProfileBody<'_>,
+        outline: &Contour,
+        tile_mm: f64,
+    ) -> Result<Vec<String>> {
+        use i_overlay::core::fill_rule::FillRule;
+        use i_overlay::core::overlay::Overlay;
+        use i_overlay::core::overlay_rule::OverlayRule;
+        use i_overlay::i_float::int::point::IntPoint;
+        use sparksmith_core::library::{Outline as CoreOutline, Segment};
+
+        const UNITS: f64 = 1e6;
+        const MAX_UNITS: i64 = 1_000_000_000;
+        const MARGIN_MM: f64 = 1e-4;
+
+        let side_f = (tile_mm * UNITS).round();
+        if !(side_f >= 1e3 && side_f <= MAX_UNITS as f64) {
+            return self.outlined_slab(body, outline);
+        }
+        let side = side_f as i64;
+        let to_grid = |p: [f64; 2]| -> Option<IntPoint<i64>> {
+            let x = (p[0] * UNITS).round();
+            let y = (p[1] * UNITS).round();
+            (x.is_finite() && y.is_finite() && x.abs() <= MAX_UNITS as f64 && y.abs() <= MAX_UNITS as f64)
+                .then_some(IntPoint::new(x as i64, y as i64))
+        };
+        let from_grid = |p: IntPoint<i64>| [p.x as f64 / UNITS, p.y as f64 / UNITS];
+        let to_contour = |ring: &[IntPoint<i64>]| -> Option<Contour> {
+            let points: Vec<[f64; 2]> = ring.iter().map(|p| from_grid(*p)).collect();
+            let (first, rest) = points.split_first()?;
+            if points.len() < 3 {
+                return None;
+            }
+            let mut segments: Vec<Segment> = rest.iter().map(|&to| Segment::Line { to }).collect();
+            segments.push(Segment::Line { to: *first });
+            Some(Contour::Outline(CoreOutline {
+                start: *first,
+                segments,
+            }))
+        };
+        let rect_ring = |x0: i64, y0: i64, x1: i64, y1: i64| {
+            vec![
+                IntPoint::new(x0, y0),
+                IntPoint::new(x1, y0),
+                IntPoint::new(x1, y1),
+                IntPoint::new(x0, y1),
+            ]
+        };
+
+        let tol = crate::pad_outline::FLATTEN_TOLERANCE_MM;
+        let flat_outline = outline.flatten(tol)?;
+        let Some(outline_ring) = flat_outline
+            .iter()
+            .map(|p| to_grid(*p))
+            .collect::<Option<Vec<IntPoint<i64>>>>()
+        else {
+            return self.outlined_slab(body, outline);
+        };
+        if outline_ring.len() < 3 {
+            return self.outlined_slab(body, outline);
+        }
+        let mut lo = outline_ring[0];
+        let mut hi = outline_ring[0];
+        for p in &outline_ring {
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            hi.x = hi.x.max(p.x);
+            hi.y = hi.y.max(p.y);
+        }
+
+        // Bin holes by their tile spans so each tile only sees its local holes.
+        let mut hole_boxes: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(body.contours.len());
+        let mut tile_holes: std::collections::BTreeMap<(i64, i64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for (idx, hole) in body.contours.iter().enumerate() {
+            let (hlo, hhi) = hole.bounds(tol)?;
+            hole_boxes.push((hlo, hhi));
+            let c0 = ((hlo[0] - MARGIN_MM) * UNITS).floor() as i64;
+            let c1 = ((hhi[0] + MARGIN_MM) * UNITS).ceil() as i64;
+            let r0 = ((hlo[1] - MARGIN_MM) * UNITS).floor() as i64;
+            let r1 = ((hhi[1] + MARGIN_MM) * UNITS).ceil() as i64;
+            for col in c0.div_euclid(side)..=c1.div_euclid(side) {
+                for row in r0.div_euclid(side)..=r1.div_euclid(side) {
+                    tile_holes.entry((col, row)).or_default().push(idx);
+                }
+            }
+        }
+
+        let outline_shapes = vec![vec![outline_ring]];
+        let mut created = Vec::new();
+        let col_start = lo.x.div_euclid(side);
+        let col_end = (hi.x - 1).max(lo.x).div_euclid(side);
+        let row_start = lo.y.div_euclid(side);
+        let row_end = (hi.y - 1).max(lo.y).div_euclid(side);
+
+        for col in col_start..=col_end {
+            let (x0, x1) = (col * side, (col + 1) * side);
+            let strip = Overlay::<i64>::from_subj_and_clip(
+                &outline_shapes,
+                &rect_ring(x0, lo.y - 1, x1, hi.y + 1),
+            )
+            .overlay(OverlayRule::Intersect, FillRule::EvenOdd);
+            if strip.is_empty() {
+                continue;
+            }
+            for row in row_start..=row_end {
+                let (y0, y1) = (row * side, (row + 1) * side);
+                let mut cell_shapes =
+                    Overlay::<i64>::from_subj_and_clip(&strip, &rect_ring(x0, y0, x1, y1))
+                        .overlay(OverlayRule::Intersect, FillRule::EvenOdd);
+                if cell_shapes.is_empty() {
+                    continue;
+                }
+                let (wx0, wy0) = (x0 as f64 / UNITS, y0 as f64 / UNITS);
+                let (wx1, wy1) = (x1 as f64 / UNITS, y1 as f64 / UNITS);
+                let mut interior: Vec<usize> = Vec::new();
+                let mut border_clips: Vec<Vec<IntPoint<i64>>> = Vec::new();
+                if let Some(indices) = tile_holes.get(&(col, row)) {
+                    for &hi_idx in indices {
+                        let (hlo, hhi) = hole_boxes[hi_idx];
+                        if hlo[0] > wx0 + MARGIN_MM
+                            && hhi[0] < wx1 - MARGIN_MM
+                            && hlo[1] > wy0 + MARGIN_MM
+                            && hhi[1] < wy1 - MARGIN_MM
+                        {
+                            interior.push(hi_idx);
+                        } else {
+                            let flat = body.contours[hi_idx].flatten(tol / 10.0)?;
+                            if let Some(ring) = flat
+                                .iter()
+                                .map(|p| to_grid(*p))
+                                .collect::<Option<Vec<IntPoint<i64>>>>()
+                                && ring.len() >= 3
+                            {
+                                border_clips.push(ring);
+                            }
+                        }
+                    }
+                }
+                if !border_clips.is_empty() {
+                    cell_shapes = Overlay::<i64>::from_subj_and_clip(&cell_shapes, &border_clips)
+                        .overlay(OverlayRule::Difference, FillRule::NonZero);
+                }
+                for (piece_idx, shape) in cell_shapes.into_iter().enumerate() {
+                    let Some(outer_ring) = shape.first() else {
+                        continue;
+                    };
+                    let mut slo = [f64::INFINITY; 2];
+                    let mut shi = [f64::NEG_INFINITY; 2];
+                    for p in outer_ring {
+                        let pt = from_grid(*p);
+                        slo[0] = slo[0].min(pt[0]);
+                        slo[1] = slo[1].min(pt[1]);
+                        shi[0] = shi[0].max(pt[0]);
+                        shi[1] = shi[1].max(pt[1]);
+                    }
+                    let mut contours: Vec<Contour> = shape
+                        .iter()
+                        .filter_map(|r| to_contour(r))
+                        .collect();
+                    if contours.is_empty() {
+                        continue;
+                    }
+                    for &hi_idx in &interior {
+                        let (hlo, hhi) = hole_boxes[hi_idx];
+                        if hlo[0] >= slo[0] - MARGIN_MM
+                            && hhi[0] <= shi[0] + MARGIN_MM
+                            && hlo[1] >= slo[1] - MARGIN_MM
+                            && hhi[1] <= shi[1] + MARGIN_MM
+                        {
+                            contours.push(body.contours[hi_idx].clone());
+                        }
+                    }
+                    let tile_name = if piece_idx == 0 {
+                        format!("{}_tile_{col}_{row}", body.name)
+                    } else {
+                        format!("{}_tile_{col}_{row}_{piece_idx}", body.name)
+                    };
+                    let made = self.batched_body(ProfileBody {
+                        name: &tile_name,
+                        offset: body.offset.clone(),
+                        contours: &contours,
+                        height: body.height.clone(),
+                    })?;
+                    created.extend(made);
+                }
+            }
+        }
+        Ok(created)
     }
 
     /// Extrude closed contours drawn on an origin `plane` of the active

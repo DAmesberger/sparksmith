@@ -143,6 +143,9 @@ struct Kept {
     board: Option<(Arc<Project>, BoardModel)>,
     markings: BoardMarkings,
     sources: SourceCache,
+    /// Persistent GPU-ready mesh, chunk, and instance buffer cache reused
+    /// across edits so unchanged bodies keep stable `InstancedMesh::key`s.
+    packed: model_scene::PackedMeshCache,
 }
 
 /// How the worker made a board model, for `SPARKSMITH_TIMINGS`.
@@ -296,7 +299,12 @@ impl Worker {
                     }
                     let started = std::time::Instant::now();
                     let result = result.and_then(|(geometry, sources, stack)| {
-                        model_scene::build(geometry, &stack).map(|scene| (scene, sources))
+                        let scene = if board {
+                            model_scene::build_with(geometry, &stack, &mut kept.packed)
+                        } else {
+                            model_scene::build(geometry, &stack)
+                        };
+                        scene.map(|scene| (scene, sources))
                     });
                     Some((result, started))
                 }));

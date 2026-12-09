@@ -127,7 +127,17 @@ pub(super) fn prepare(
     library: &SourceCache,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<(Memo, Vec<Arc<Design>>)> {
-    let keys: Vec<u64> = parts.iter().map(key).collect();
+    // Many placements share the same package revision pointer: compute each
+    // distinct revision's digest once instead of per placement.
+    let mut cached_keys: HashMap<(&str, usize), u64> = HashMap::new();
+    let keys: Vec<u64> = parts
+        .iter()
+        .map(|part| {
+            *cached_keys
+                .entry((part.stem.as_str(), std::ptr::from_ref(part.package) as usize))
+                .or_insert_with(|| key(part))
+        })
+        .collect();
     let mut wanted: Vec<(u64, &PlacedPart<'_>)> = Vec::new();
     let mut seen = HashSet::new();
     for (part, key) in parts.iter().zip(&keys) {

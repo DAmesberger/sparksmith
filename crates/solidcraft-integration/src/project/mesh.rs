@@ -19,7 +19,10 @@
 //! against the plan.
 use super::Source;
 use super::plan::{BoardPlan, Level, Origin, PlanBody};
-use crate::appearance::{Region, SMOOTH_TURN, prism, prism_points, slab};
+use crate::appearance::{
+    Region, SMOOTH_TURN, SPATIAL_TILE_MM, TILED_BODY_MIN_CUTS, TileCache, prism, prism_points,
+    slab, tiled_slab_merged, tiled_slab_parts,
+};
 use crate::geom::prelude::*;
 use crate::geom::{Mesh, Vec3};
 use crate::pad_outline::{Contour, FLATTEN_TOLERANCE_MM};
@@ -49,21 +52,25 @@ struct Made {
 }
 
 /// Meshes made before, by a digest of what each was made from: its kind,
-/// heights and loops in its own frame. [`bodies`] takes each from here
-/// instead of meshing it again and leaves here the meshes it used.
+/// heights and loops in its own frame, plus persistent 12 mm spatial tiles
+/// for laminate slabs so a local via/trace edit re-meshes only the 1–4
+/// touched tiles. [`bodies`] takes each from here instead of meshing it
+/// again and leaves here the meshes it used.
 #[derive(Clone, Default)]
 pub struct Memo {
     made: HashMap<u64, Made>,
+    laminate_tiles: TileCache,
+    laminate_slabs: HashMap<u64, (Vec<Meshed>, Vec<u64>)>,
 }
 
 impl Memo {
-    /// Distinct meshes held.
+    /// Distinct non-tiled meshes held.
     pub fn len(&self) -> usize {
         self.made.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.made.is_empty()
+        self.made.is_empty() && self.laminate_slabs.is_empty()
     }
 }
 
@@ -211,11 +218,11 @@ fn hash_point(h: &mut impl Hasher, p: Point) {
 }
 
 /// What a body's mesh is made from, digested: kind, heights and loops in
-/// its own frame (every number exactly).
+/// its own frame (every number exactly, binary hashed).
 fn key(body: &PlanBody) -> u64 {
     use sparksmith_core::library::Segment;
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", body.kind).hash(&mut h);
+    std::mem::discriminant(&body.kind).hash(&mut h);
     body.z[0].to_bits().hash(&mut h);
     body.z[1].to_bits().hash(&mut h);
     body.frame.flipped.hash(&mut h);
@@ -423,10 +430,123 @@ fn add_edges(mesh: &mut Mesh, points: &[Point], walls: &[u32], z: [f64; 2]) {
     }
 }
 
-/// The board's flat bodies of `plan`, meshed: one per plan body, the
+/// Mesh a laminate slab via the deterministic 12 mm spatial tile grid:
+/// dense slabs (`>= TILED_BODY_MIN_CUTS` holes) emit one watertight closed
+/// [`Meshed`] body per non-empty tile; moderate slabs stitch cached tiles
+/// seamlessly into a single [`Made`] body with outline edges.
+fn mesh_laminate_tiled(
+    body: &PlanBody,
+    level: Level,
+    tile_cache: &TileCache,
+    next_tiles: &mut TileCache,
+) -> Result<(Vec<Meshed>, Vec<u64>, crate::appearance::TileStats)> {
+    let loops: Vec<Vec<Point>> = local_loops(body)
+        .iter()
+        .map(|c| c.flatten(FLATTEN_TOLERANCE_MM))
+        .collect::<Result<_>>()?;
+    let (outer, holes) = loops
+        .split_first()
+        .ok_or_else(|| Error::Verification(format!("plan body {} has no loop", body.name)))?;
+    let (z0, z1) = (body.z[0], body.z[1]);
+    let region = Region {
+        fills: vec![outer.clone()],
+        cuts: holes.to_vec(),
+    };
+    let (pieces, tile_stats) = tiled_slab_parts(
+        &region,
+        z0,
+        z1,
+        SPATIAL_TILE_MM,
+        TILE_MM,
+        tile_cache,
+        next_tiles,
+    );
+    let surface = body.look.surface()?;
+    let detail = body.look.detail;
+    let dielectric = Some(level.dielectric());
+    let total_area =
+        (twice_area(outer).abs() - holes.iter().map(|h| twice_area(h).abs()).sum::<f64>()) / 2.0;
+    let total_perimeter: f64 = loops.iter().map(|l| length(l)).sum();
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut hashes = Vec::with_capacity(pieces.len());
+    for (idx, piece) in pieces.into_iter().enumerate() {
+        hashes.push(piece.hash);
+        out.push(Meshed {
+            source: Origin::Laminate(level),
+            area: if idx == 0 { total_area } else { 0.0 },
+            perimeter: if idx == 0 { total_perimeter } else { 0.0 },
+            geometry: Geometry {
+                item: None,
+                kind: body.kind,
+                layer: body.layer,
+                dielectric,
+                surface,
+                detail,
+                mesh: piece.mesh,
+                place: None,
+                volume: Volume::known(piece.volume),
+                min: piece.min,
+                max: piece.max,
+            },
+        });
+    }
+    Ok((out, hashes, tile_stats))
+}
+
+fn make_laminate_merged(
+    body: &PlanBody,
+    name: &str,
+    tile_cache: &TileCache,
+    next_tiles: &mut TileCache,
+) -> Result<Made> {
+    let loops: Vec<Vec<Point>> = local_loops(body)
+        .iter()
+        .map(|c| c.flatten(FLATTEN_TOLERANCE_MM))
+        .collect::<Result<_>>()?;
+    let (outer, holes) = loops
+        .split_first()
+        .ok_or_else(|| Error::Verification(format!("plan body {name} has no loop")))?;
+    let (z0, z1) = (body.z[0], body.z[1]);
+    let region = Region {
+        fills: vec![outer.clone()],
+        cuts: holes.to_vec(),
+    };
+    let (mut mesh, _) = tiled_slab_merged(
+        &region,
+        z0,
+        z1,
+        SPATIAL_TILE_MM,
+        TILE_MM,
+        tile_cache,
+        next_tiles,
+    );
+    for points in &loops {
+        let corners = prism_points(points);
+        add_edges(&mut mesh, &corners, &vec![2; corners.len()], [z0, z1]);
+    }
+    let volume = mesh.measure().volume;
+    if mesh.triangles.is_empty() || !(volume > 0.0 && volume.is_finite()) {
+        return Err(Error::Verification(format!(
+            "plan body {name} meshes to no closed volume"
+        )));
+    }
+    let b = mesh.bounds();
+    Ok(Made {
+        mesh: Arc::new(mesh),
+        min: [b.min.x, b.min.y, b.min.z],
+        max: [b.max.x, b.max.y, b.max.z],
+        volume,
+        area: (twice_area(outer).abs() - holes.iter().map(|h| twice_area(h).abs()).sum::<f64>())
+            / 2.0,
+        perimeter: loops.iter().map(|l| length(l)).sum(),
+    })
+}
+
+/// The board's flat bodies of `plan`, meshed: one per plan body (or one
+/// closed 12 mm tile per non-empty cell for dense laminate slabs), the
 /// laminate's slabs included. Each body's geometry is picked as its
-/// object's source in `sources`; a slab's names its dielectric. Unchanged meshes come from
-/// `memo`, which keeps this call's.
+/// object's source in `sources`; a slab's names its dielectric. Unchanged
+/// meshes and tiles come from `memo`, which keeps this call's.
 pub fn bodies(
     plan: &BoardPlan,
     sources: &[Source],
@@ -435,10 +555,21 @@ pub fn bodies(
     let picks = picks(sources);
     let planned: Vec<(&PlanBody, Origin)> = plan.bodies().map(|b| (b, b.source)).collect();
     let keys: Vec<u64> = planned.iter().map(|(b, _)| key(b)).collect();
-    // Each mesh not held, once, made on every core.
+    let is_tiled_laminate = |body: &PlanBody, source: Origin| {
+        matches!(source, Origin::Laminate(_))
+            && body.loops.len().saturating_sub(1) >= TILED_BODY_MIN_CUTS
+    };
+    let is_merged_laminate = |body: &PlanBody, source: Origin| {
+        matches!(source, Origin::Laminate(_))
+            && body.loops.len().saturating_sub(1) < TILED_BODY_MIN_CUTS
+    };
+    // Each non-laminate mesh not held, once, made on every core.
     let mut wanted: Vec<(u64, &PlanBody)> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for ((body, _), key) in planned.iter().zip(&keys) {
+    for ((body, source), key) in planned.iter().zip(&keys) {
+        if matches!(source, Origin::Laminate(_)) {
+            continue;
+        }
         if !memo.made.contains_key(key) && seen.insert(*key) {
             wanted.push((*key, body));
         }
@@ -453,7 +584,7 @@ pub fn bodies(
     });
     let mut next = Memo::default();
     let mut stats = Stats {
-        bodies: planned.len(),
+        bodies: 0,
         meshed: wanted.len(),
         reused: 0,
     };
@@ -465,15 +596,67 @@ pub fn bodies(
     }
     let mut out = Vec::with_capacity(planned.len());
     for ((body, source), key) in planned.into_iter().zip(keys) {
-        let made = match next.made.get(&key) {
-            Some(made) => made.clone(),
-            None => {
-                let made = memo.made.get(&key).cloned().ok_or_else(|| {
-                    Error::Verification(format!("plan body {} has no mesh", body.name))
-                })?;
+        if let Origin::Laminate(level) = source
+            && is_tiled_laminate(body, source)
+        {
+            let (pieces, hashes) = if let Some((cached, hashes)) = memo
+                .laminate_slabs
+                .get(&key)
+                .or_else(|| next.laminate_slabs.get(&key))
+            {
+                stats.reused += 1;
+                for &h in hashes {
+                    next.laminate_tiles.carry_from(&memo.laminate_tiles, h);
+                }
+                (cached.clone(), hashes.clone())
+            } else {
+                let (pieces, hashes, tile_stats) = mesh_laminate_tiled(
+                    body,
+                    level,
+                    &memo.laminate_tiles,
+                    &mut next.laminate_tiles,
+                )?;
+                if tile_stats.meshed > 0 {
+                    stats.meshed += 1;
+                } else {
+                    stats.reused += 1;
+                }
+                (pieces, hashes)
+            };
+            next.laminate_slabs.insert(key, (pieces.clone(), hashes));
+            stats.bodies += pieces.len();
+            out.extend(pieces);
+            continue;
+        }
+        let made = if is_merged_laminate(body, source) {
+            if let Some(made) = next.made.get(&key) {
+                made.clone()
+            } else if let Some(made) = memo.made.get(&key) {
                 stats.reused += 1;
                 next.made.insert(key, made.clone());
+                made.clone()
+            } else {
+                let made = make_laminate_merged(
+                    body,
+                    &body.name,
+                    &memo.laminate_tiles,
+                    &mut next.laminate_tiles,
+                )?;
+                stats.meshed += 1;
+                next.made.insert(key, made.clone());
                 made
+            }
+        } else {
+            match next.made.get(&key) {
+                Some(made) => made.clone(),
+                None => {
+                    let made = memo.made.get(&key).cloned().ok_or_else(|| {
+                        Error::Verification(format!("plan body {} has no mesh", body.name))
+                    })?;
+                    stats.reused += 1;
+                    next.made.insert(key, made.clone());
+                    made
+                }
             }
         };
         let item = match object(&source) {
@@ -496,6 +679,7 @@ pub fn bodies(
             ),
             Some(place) => placed_bounds(&made.mesh, &place),
         };
+        stats.bodies += 1;
         out.push(Meshed {
             source,
             area: made.area,
@@ -517,6 +701,10 @@ pub fn bodies(
                 max,
             },
         });
+    }
+    // Keep any unchanged tiles when all slabs were full-slab cache hits.
+    if next.laminate_tiles.is_empty() && !memo.laminate_tiles.is_empty() {
+        next.laminate_tiles = std::mem::take(&mut memo.laminate_tiles);
     }
     *memo = next;
     Ok((out, stats))
@@ -556,49 +744,65 @@ pub const EXACT_VOLUME: f64 = 1e-9;
 /// where those are disjoint. Empty when they agree.
 pub fn parity(plan: &BoardPlan, meshed: &[Meshed]) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    let mut by_source: HashMap<String, &Meshed> = HashMap::new();
+    let mut by_source: HashMap<String, Vec<&Meshed>> = HashMap::new();
     for m in meshed {
         let key = format!("{:?}", m.source);
-        if by_source.insert(key.clone(), m).is_some() {
+        let group = by_source.entry(key.clone()).or_default();
+        if !group.is_empty() && !matches!(m.source, Origin::Laminate(_)) {
             out.push(format!("meshed twice: {key}"));
+            continue;
         }
+        group.push(m);
     }
     for body in plan.bodies() {
         let key = format!("{:?}", body.source);
-        let Some(m) = by_source.remove(&key) else {
+        let Some(pieces) = by_source.remove(&key) else {
             out.push(format!(
                 "planned, not meshed: {} {:?}",
                 body.name, body.source
             ));
             continue;
         };
-        let g = &m.geometry;
         let dielectric = match body.source {
             Origin::Laminate(level) => Some(level.dielectric()),
             _ => None,
         };
-        if g.kind != body.kind || g.layer != body.layer || g.dielectric != dielectric {
-            out.push(format!(
-                "{}: meshed as {:?} on {:?} in dielectric {:?}, planned {:?} on {:?} in {dielectric:?}",
-                body.name, g.kind, g.layer, g.dielectric, body.kind, body.layer
-            ));
+        let mut g_min = [f64::INFINITY; 3];
+        let mut g_max = [f64::NEG_INFINITY; 3];
+        let mut volume = 0.0_f64;
+        let mut area = 0.0_f64;
+        let mut perimeter = 0.0_f64;
+        for m in &pieces {
+            let g = &m.geometry;
+            if g.kind != body.kind || g.layer != body.layer || g.dielectric != dielectric {
+                out.push(format!(
+                    "{}: meshed as {:?} on {:?} in dielectric {:?}, planned {:?} on {:?} in {dielectric:?}",
+                    body.name, g.kind, g.layer, g.dielectric, body.kind, body.layer
+                ));
+            }
+            for k in 0..3 {
+                g_min[k] = g_min[k].min(g.min[k]);
+                g_max[k] = g_max[k].max(g.max[k]);
+            }
+            volume += g.volume();
+            area += m.area;
+            perimeter += m.perimeter;
         }
         let (min, max) = body.bounds()?;
         let off = min
             .iter()
             .chain(&max)
-            .zip(g.min.iter().chain(&g.max))
+            .zip(g_min.iter().chain(&g_max))
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
         if off > PARITY_MM {
             out.push(format!(
                 "{}: box {:?}–{:?}, planned {min:?}–{max:?} ({off} mm off)",
-                body.name, g.min, g.max
+                body.name, g_min, g_max
             ));
         }
         let thickness = body.z[1] - body.z[0];
-        let volume = g.volume();
-        let flat = m.area * thickness;
+        let flat = area * thickness;
         // A foil level's holes are that layer's copper outlines, which
         // overlap (a ring on a track): the outer less each hole is no area
         // of it, so only its exact volume is checked, where the holes lie
@@ -612,7 +816,7 @@ pub fn parity(plan: &BoardPlan, meshed: &[Meshed]) -> Result<Vec<String>> {
         }
         let exact = body.volume().or_else(|| disjoint_volume(body));
         if let Some(exact) = exact {
-            let allowed = m.perimeter * FLATTEN_TOLERANCE_MM * thickness + 1e-9;
+            let allowed = perimeter * FLATTEN_TOLERANCE_MM * thickness + 1e-9;
             if (volume - exact).abs() > allowed {
                 out.push(format!(
                     "{}: mesh volume {volume}, planned {exact} (flattening allows {allowed})",

@@ -525,28 +525,31 @@ fn board_thickness(project: &Project) -> f64 {
 /// What a fill's plan is made from, digested: the fill, its stored
 /// copper (every number exactly) and its layer's heights.
 fn fill_key(fill: &Fill, z: (f64, f64)) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    format!(
-        "{:?} {:?} {:?} {:?}",
-        fill.id, fill.layer, fill.net, fill.name
-    )
-    .hash(&mut h);
-    z.0.to_bits().hash(&mut h);
-    z.1.to_bits().hash(&mut h);
+    let mut h = crate::appearance::ContentHash::new();
+    h.write_u64(fill.id);
+    crate::appearance::hash_copper_layer(&mut h, fill.layer);
+    match fill.net {
+        Some(net) => {
+            h.write_u8(1);
+            h.write_u64(net);
+        }
+        None => h.write_u8(0),
+    }
+    h.write_str(&fill.name);
+    h.write_f64(z.0);
+    h.write_f64(z.1);
     let regions = fill
         .computed
         .as_ref()
         .map(|c| c.regions.as_slice())
         .unwrap_or_default();
-    regions.len().hash(&mut h);
+    h.write_usize(regions.len());
     for region in regions {
-        region.holes.len().hash(&mut h);
+        h.write_usize(region.holes.len());
         for points in std::iter::once(&region.outer).chain(&region.holes) {
-            points.len().hash(&mut h);
+            h.write_usize(points.len());
             for p in points {
-                p[0].to_bits().hash(&mut h);
-                p[1].to_bits().hash(&mut h);
+                h.write_point_exact(*p);
             }
         }
     }

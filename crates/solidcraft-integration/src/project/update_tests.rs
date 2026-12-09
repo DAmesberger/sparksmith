@@ -99,3 +99,91 @@ fn the_saved_laminate_follows_the_board_size_parameters() -> Result<()> {
     }
     Ok(())
 }
+
+/// Optional 12 mm tiled native laminate export produces exact volume and
+/// bounding-box parity with an untiled native board slab, even with holes
+/// straddling tile boundaries.
+#[test]
+fn tiled_native_slab_matches_untiled_volume_and_bounds() -> Result<()> {
+    let _context = crate::looks::test_context().map(|c| c.enter());
+    let outline = super::polygon(&[[0.0, 0.0], [24.0, 0.0], [24.0, 24.0], [0.0, 24.0]])
+        .ok_or_else(|| Error::Verification("board outline".into()))?;
+    let holes = vec![
+        Contour::Circle {
+            center: [5.0, 5.0],
+            radius: 0.4,
+        },
+        // Straddles x = 12.0
+        Contour::Circle {
+            center: [12.0, 6.0],
+            radius: 0.5,
+        },
+        // Straddles (12.0, 12.0) corner
+        Contour::Circle {
+            center: [12.0, 12.0],
+            radius: 0.45,
+        },
+        Contour::Circle {
+            center: [19.0, 18.0],
+            radius: 0.35,
+        },
+    ];
+    let thickness = 1.6_f64;
+
+    let mut untiled = Native::new("untiled")?;
+    untiled.outlined_slab(
+        ProfileBody {
+            name: "Substrate",
+            offset: 0.into(),
+            contours: &holes,
+            height: thickness.into(),
+        },
+        &outline,
+    )?;
+    let untiled_world = untiled.world_state()?;
+    let untiled_vol: f64 = untiled_world
+        .bodies
+        .iter()
+        .map(|b| b.measure().map_or(0.0, |m| m.volume))
+        .sum();
+
+    let mut tiled = Native::new("tiled")?;
+    let names = tiled.tiled_slab(
+        ProfileBody {
+            name: "Substrate",
+            offset: 0.into(),
+            contours: &holes,
+            height: thickness.into(),
+        },
+        &outline,
+        crate::native::NATIVE_TILE_MM,
+    )?;
+    assert_eq!(names.len(), 4, "24x24 mm on 12 mm grid yields 4 tile bodies");
+    let tiled_world = tiled.world_state()?;
+    let mut tiled_vol = 0.0_f64;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for b in &tiled_world.bodies {
+        let m = b
+            .measure()
+            .map_err(|e| Error::Verification(e.to_string()))?;
+        tiled_vol += m.volume;
+        lo[0] = lo[0].min(m.bbox.min.x);
+        lo[1] = lo[1].min(m.bbox.min.y);
+        lo[2] = lo[2].min(m.bbox.min.z);
+        hi[0] = hi[0].max(m.bbox.max.x);
+        hi[1] = hi[1].max(m.bbox.max.y);
+        hi[2] = hi[2].max(m.bbox.max.z);
+    }
+    assert!(
+        (tiled_vol - untiled_vol).abs() <= 1e-2,
+        "tiled {tiled_vol} vs untiled {untiled_vol}"
+    );
+    assert!(lo[0].abs() < 1e-5 && lo[1].abs() < 1e-5 && lo[2].abs() < 1e-5);
+    assert!(
+        (hi[0] - 24.0).abs() < 1e-5
+            && (hi[1] - 24.0).abs() < 1e-5
+            && (hi[2] - thickness).abs() < 1e-5
+    );
+    Ok(())
+}

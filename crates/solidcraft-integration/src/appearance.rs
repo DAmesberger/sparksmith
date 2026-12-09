@@ -26,7 +26,10 @@ mod outline;
 mod region;
 mod via;
 pub use outline::union;
-pub use region::{Region, slab};
+pub use region::{
+    ContentHash, Region, SPATIAL_TILE_MM, TILED_BODY_MIN_CUTS, TileCache, TileKey, TilePiece,
+    TileStats, slab, tiled_slab_merged, tiled_slab_parts,
+};
 use via::via_layers;
 
 /// Soldermask tiles: the slab's faces are triangulated per square of this
@@ -341,14 +344,23 @@ pub fn board(
     board_with(board, lands, paths, vias, parts, &mut Memo::default())
 }
 
-/// Display layers made before, by a digest of what each was made from: a
-/// side's mask (the board and that side's openings), a land's finish (the
-/// board and the land) and a via's dome and bore (the board and the via).
-/// [`board_with`] takes each unchanged one from the last call instead of
-/// making it again, so an edit remakes only what it changed.
+/// Display layers made before, by deterministic binary content hashes:
+/// 12 mm spatial tiles for soldermask, bare laminate, and fill mask caps,
+/// binary-hashed per-land finishes, shared per-spec via dome/bore/ring unit
+/// meshes, and silkscreen films. [`board_with`] takes each unchanged one from
+/// the last call instead of making it again, so a local edit remakes only
+/// what it changed.
 #[derive(Clone, Default)]
 pub struct Memo {
     made: std::collections::HashMap<u64, Vec<Geometry>>,
+    /// Persistent 12 mm tile cache for soldermask slabs (`MaskTop`, `MaskBottom`).
+    mask_tiles: TileCache,
+    /// Persistent shared per-spec via dome, bore and finished-ring unit meshes.
+    shared_vias: std::collections::HashMap<u64, Vec<Geometry>>,
+    /// Persistent 12 mm tile cache for bare laminate films (`open_laminate`).
+    open_laminate_tiles: TileCache,
+    /// Persistent 12 mm tile cache for fill mask caps (`fill::films`).
+    fill_film_tiles: TileCache,
     /// The legend's films ([`crate::silkscreen::films`]), drawn beside
     /// [`board_with`] and kept apart from its layers.
     legend: Option<Box<Memo>>,
@@ -365,19 +377,35 @@ impl Memo {
         self.legend = Some(Box::new(legend));
     }
 
-    /// The layers `inputs` (debug-printed: every number exactly) make: the
-    /// last call's if it made them, else `make`'s, kept in `next`.
-    pub(crate) fn unit(
+    /// Take the bare-laminate tile cache out for a parallel thread.
+    pub(crate) fn take_open_laminate(&mut self) -> TileCache {
+        std::mem::take(&mut self.open_laminate_tiles)
+    }
+
+    /// Keep the bare-laminate tile cache from this call.
+    pub(crate) fn set_open_laminate(&mut self, cache: TileCache) {
+        self.open_laminate_tiles = cache;
+    }
+
+    /// Take the fill-cap tile cache out for a parallel thread.
+    pub(crate) fn take_fill_films(&mut self) -> TileCache {
+        std::mem::take(&mut self.fill_film_tiles)
+    }
+
+    /// Keep the fill-cap tile cache from this call.
+    pub(crate) fn set_fill_films(&mut self, cache: TileCache) {
+        self.fill_film_tiles = cache;
+    }
+
+    /// The layers keyed by binary content hash `key`: the last call's if it
+    /// made them, else `make`'s, kept in `next`.
+    pub(crate) fn unit_keyed(
         &self,
         next: &mut Self,
         out: &mut Vec<Geometry>,
-        inputs: &dyn std::fmt::Debug,
+        key: u64,
         make: impl FnOnce(&mut Vec<Geometry>) -> Result<()>,
     ) -> Result<()> {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{inputs:?}").hash(&mut h);
-        let key = h.finish();
         let made = match self.made.get(&key).or_else(|| next.made.get(&key)) {
             Some(made) => made.clone(),
             None => {
@@ -392,6 +420,110 @@ impl Memo {
     }
 }
 
+/// Binary hash of a [`Board`]'s appearance-relevant stack, fabrication, and
+/// outline parameters (deterministic, zero string formatting).
+pub(crate) fn hash_board(h: &mut ContentHash, board: &Board) {
+    h.write_f64(board.width);
+    h.write_f64(board.depth);
+    h.write_f64(board.stack.laminate());
+    h.write_f64(board.stack.copper(Layer::Top));
+    h.write_f64(board.stack.copper(Layer::Bottom));
+    h.write_bool(board.stack.mask(Layer::Top));
+    h.write_bool(board.stack.mask(Layer::Bottom));
+    h.write_f64(board.stack.mask_mm());
+    h.write_f64(board.stack.mask_laminate_mm());
+    h.write_f64(board.stack.finish_mm());
+    h.write_f64(board.stack.ink_mm());
+    hash_fabrication(h, &board.fabrication);
+    match &board.shape {
+        None => h.write_u8(0),
+        Some(shape) => {
+            h.write_u8(1);
+            h.write_loop_nm(&shape.outer);
+            h.write_usize(shape.cutouts.len());
+            for c in &shape.cutouts {
+                h.write_loop_nm(c);
+            }
+            h.write_usize(shape.holes.len());
+            for hole in &shape.holes {
+                h.write_loop_nm(hole);
+            }
+        }
+    }
+}
+
+/// Binary hash of a [`Board`]'s stack & fabrication (without outline geometry),
+/// used for per-spec via and pad unit meshes that do not depend on board shape.
+pub(crate) fn hash_board_spec(h: &mut ContentHash, board: &Board) {
+    h.write_f64(board.stack.laminate());
+    h.write_f64(board.stack.copper(Layer::Top));
+    h.write_f64(board.stack.copper(Layer::Bottom));
+    h.write_bool(board.stack.mask(Layer::Top));
+    h.write_bool(board.stack.mask(Layer::Bottom));
+    h.write_f64(board.stack.mask_mm());
+    h.write_f64(board.stack.mask_laminate_mm());
+    h.write_f64(board.stack.finish_mm());
+    h.write_f64(board.stack.ink_mm());
+    hash_fabrication(h, &board.fabrication);
+}
+
+fn hash_fabrication(h: &mut ContentHash, fab: &Fabrication) {
+    use std::hash::{Hash, Hasher};
+    let mut sub = std::collections::hash_map::DefaultHasher::new();
+    std::mem::discriminant(&fab.mask_colour).hash(&mut sub);
+    std::mem::discriminant(&fab.mask_finish).hash(&mut sub);
+    std::mem::discriminant(&fab.pad_finish).hash(&mut sub);
+    std::mem::discriminant(&fab.silkscreen_colour).hash(&mut sub);
+    h.write_u64(sub.finish());
+}
+
+pub(crate) fn hash_layer(h: &mut ContentHash, layer: Layer) {
+    h.write_u8(match layer {
+        Layer::Top => 0,
+        Layer::Bottom => 1,
+    });
+}
+
+pub(crate) fn hash_copper_layer(h: &mut ContentHash, layer: CopperLayer) {
+    match layer {
+        CopperLayer::Top => h.write_u8(0),
+        CopperLayer::Bottom => h.write_u8(1),
+        CopperLayer::Inner(n) => {
+            h.write_u8(2);
+            h.write_u8(n);
+        }
+    }
+}
+
+fn hash_land_finish(board_spec_hash: u64, land: &Land) -> u64 {
+    let mut h = ContentHash::new();
+    h.write_u8(1); // land finish tag
+    h.write_u64(board_spec_hash);
+    match land.pick {
+        Some(pick) => {
+            h.write_u8(1);
+            h.write_u64(pick);
+        }
+        None => h.write_u8(0),
+    }
+    hash_layer(&mut h, land.layer);
+    match &land.copper {
+        Some(c) => {
+            h.write_u8(1);
+            h.write_loop_nm(c);
+        }
+        None => h.write_u8(0),
+    }
+    match &land.bore {
+        Some(b) => {
+            h.write_u8(1);
+            h.write_loop_nm(b);
+        }
+        None => h.write_u8(0),
+    }
+    h.finish()
+}
+
 /// [`board`], taking unchanged layers from `memo` and leaving there this
 /// call's.
 pub fn board_with(
@@ -404,7 +536,12 @@ pub fn board_with(
 ) -> Result<Vec<Geometry>> {
     let mut next = Memo::default();
     let mut out = Vec::new();
-    let mut shared = Shared::default();
+    let mut shared = Shared::with_previous(&memo.shared_vias);
+    let board_spec_hash = {
+        let mut h = ContentHash::new();
+        hash_board_spec(&mut h, board);
+        h.finish()
+    };
     let (fills, edge_cuts) = mask_outline(board);
     for (kind, layer) in [
         (BodyKind::MaskTop, Layer::Top),
@@ -423,19 +560,40 @@ pub fn board_with(
                 .chain(edge_cuts.iter().cloned())
                 .collect(),
         };
-        memo.unit(&mut next, &mut out, &(kind, board, &region), |out| {
-            push(
-                out,
+        if region.cuts.len() >= TILED_BODY_MIN_CUTS {
+            let (pieces, _) = tiled_slab_parts(
+                &region,
+                z0,
+                z1,
+                SPATIAL_TILE_MM,
+                MASK_TILE_MM,
+                &memo.mask_tiles,
+                &mut next.mask_tiles,
+            );
+            push_tile_pieces(
+                &mut out,
                 Some(board),
                 kind,
                 None,
                 Some(layer.into()),
-                slab(&region, z0, z1, MASK_TILE_MM),
-            )
-        })?;
+                None,
+                pieces,
+            )?;
+        } else {
+            let (mesh, _) = tiled_slab_merged(
+                &region,
+                z0,
+                z1,
+                SPATIAL_TILE_MM,
+                MASK_TILE_MM,
+                &memo.mask_tiles,
+                &mut next.mask_tiles,
+            );
+            push(&mut out, Some(board), kind, None, Some(layer.into()), mesh)?;
+        }
     }
     // Via picks, looked up per land (a board has thousands of each).
-    let via_picks: std::collections::BTreeMap<u64, &ViaMark> =
+    let via_picks: std::collections::HashMap<u64, &ViaMark> =
         vias.iter().map(|v| (v.pick, v)).collect();
     for land in lands {
         let Some(copper) = &land.copper else {
@@ -459,12 +617,20 @@ pub fn board_with(
         // copper: no layer, as its barrel has none.
         let via = land.pick.and_then(|pick| via_picks.get(&pick).copied());
         match via {
-            // Made once at the origin per ring shape, placed at each via.
+            // Made once at the origin per ring shape (memoized across edits),
+            // placed at each via.
             Some(via) => {
-                let local = region.shifted([-via.at[0], -via.at[1]]);
-                let mut key = local.key();
-                key.extend([z0.to_bits(), z1.to_bits()]);
+                let mut h = ContentHash::new();
+                h.write_u8(2); // via ring finish tag
+                h.write_u64(board_spec_hash);
+                h.write_nm(via.diameter);
+                h.write_nm(via.drill);
+                h.write_bool(via.capped);
+                h.write_f64(z0);
+                h.write_f64(z1);
+                let key = h.finish();
                 shared.place(&mut out, key, Some(via.pick), via.at, |made| {
+                    let local = region.shifted([-via.at[0], -via.at[1]]);
                     push(
                         made,
                         Some(board),
@@ -475,16 +641,19 @@ pub fn board_with(
                     )
                 })?;
             }
-            None => memo.unit(&mut next, &mut out, &(board, land), |out| {
-                push(
-                    out,
-                    Some(board),
-                    BodyKind::PadFinish,
-                    land.pick,
-                    Some(land.layer.into()),
-                    slab(&region, z0, z1, f64::MAX),
-                )
-            })?,
+            None => {
+                let key = hash_land_finish(board_spec_hash, land);
+                memo.unit_keyed(&mut next, &mut out, key, |out| {
+                    push(
+                        out,
+                        Some(board),
+                        BodyKind::PadFinish,
+                        land.pick,
+                        Some(land.layer.into()),
+                        slab(&region, z0, z1, f64::MAX),
+                    )
+                })?;
+            }
         }
     }
     // Each track meets only the openings and domes near it, through
@@ -519,16 +688,17 @@ pub fn board_with(
         track(&mut out, board, &near_lands, &near_vias, path)?;
     }
     // Vias of one drill, ring and tenting show the same dome and bore: made
-    // once at the origin and placed at each.
+    // once at the origin (memoized across edits) and placed at each.
     for via in vias {
-        let key = vec![
-            0,
-            via.drill.to_bits(),
-            via.diameter.to_bits(),
-            u64::from(via.tented),
-            u64::from(via.capped),
-            via.mask_opening.to_bits(),
-        ];
+        let mut h = ContentHash::new();
+        h.write_u8(3); // via dome/bore tag
+        h.write_u64(board_spec_hash);
+        h.write_nm(via.drill);
+        h.write_nm(via.diameter);
+        h.write_bool(via.tented);
+        h.write_bool(via.capped);
+        h.write_nm(via.mask_opening);
+        let key = h.finish();
         let local = ViaMark {
             at: [0.0, 0.0],
             ..*via
@@ -540,6 +710,11 @@ pub fn board_with(
     for part in parts {
         package(&mut out, Some(board), part)?;
     }
+    next.shared_vias = shared.into_used();
+    // Preserve sub-memos that live outside `board_with` (legend, open_laminate, fill_films).
+    next.open_laminate_tiles = std::mem::take(&mut memo.open_laminate_tiles);
+    next.fill_film_tiles = std::mem::take(&mut memo.fill_film_tiles);
+    next.legend = memo.legend.take();
     *memo = next;
     Ok(out)
 }
@@ -556,6 +731,27 @@ pub fn open_laminate(
     lands: &[Land],
     paths: &[Path],
     fills: &[(Layer, Vec<Point>)],
+) -> Result<Vec<Geometry>> {
+    open_laminate_with(
+        board,
+        lands,
+        paths,
+        fills,
+        &TileCache::default(),
+        &mut TileCache::default(),
+    )
+}
+
+/// [`open_laminate`], partitioned onto the deterministic 12 mm spatial tile
+/// grid, meshing cache-miss tiles in parallel and taking unchanged tiles from
+/// `cache` into `next`.
+pub fn open_laminate_with(
+    board: &Board,
+    lands: &[Land],
+    paths: &[Path],
+    fills: &[(Layer, Vec<Point>)],
+    cache: &TileCache,
+    next: &mut TileCache,
 ) -> Result<Vec<Geometry>> {
     let mut out = Vec::new();
     let (_, edge_cuts) = mask_outline(board);
@@ -590,6 +786,7 @@ pub fn open_laminate(
             .collect();
         let (z0, z1) = board.span(side, 0.0, PROUD_MM);
         let layer = Some(CopperLayer::from(side));
+        let dielectric = board.stack.outer_dielectric(side);
         let region = Region {
             fills: on.flat_map(|land| land.openings.iter().cloned()).collect(),
             cuts: copper,
@@ -597,18 +794,48 @@ pub fn open_laminate(
         if region.fills.is_empty() {
             continue;
         }
-        let before = out.len();
-        push(
-            &mut out,
-            Some(board),
-            BodyKind::OpenLaminate,
-            None,
-            layer,
-            slab(&region, z0, z1, MASK_TILE_MM),
-        )?;
-        // The laminate in an opening is the outer dielectric's face.
-        if let Some(open) = out.get_mut(before) {
-            open.dielectric = board.stack.outer_dielectric(side);
+        if region.fills.len().saturating_add(region.cuts.len()) >= TILED_BODY_MIN_CUTS {
+            let (pieces, _) = tiled_slab_parts(
+                &region,
+                z0,
+                z1,
+                SPATIAL_TILE_MM,
+                MASK_TILE_MM,
+                cache,
+                next,
+            );
+            push_tile_pieces(
+                &mut out,
+                Some(board),
+                BodyKind::OpenLaminate,
+                None,
+                layer,
+                dielectric,
+                pieces,
+            )?;
+        } else {
+            let (mesh, _) = tiled_slab_merged(
+                &region,
+                z0,
+                z1,
+                SPATIAL_TILE_MM,
+                MASK_TILE_MM,
+                cache,
+                next,
+            );
+            let before = out.len();
+            push(
+                &mut out,
+                Some(board),
+                BodyKind::OpenLaminate,
+                None,
+                layer,
+                mesh,
+            )?;
+            // The laminate in an opening is the outer dielectric's face.
+            if let Some(open) = out.get_mut(before) {
+                open.dielectric = dielectric;
+            }
         }
     }
     Ok(out)
@@ -1528,28 +1755,45 @@ pub fn prism(outline: &[Point], z0: f64, z1: f64) -> Mesh {
 }
 
 /// Display bodies alike at every via (its dome, bore and finished rings):
-/// made once at the origin per key and placed at each via, sharing one
-/// mesh, instead of a copy per via.
-#[derive(Default)]
-struct Shared(std::collections::HashMap<Vec<u64>, Vec<Geometry>>);
+/// made once at the origin per binary content key and placed at each via,
+/// sharing one mesh, memoized across edits via [`Memo`].
+struct Shared<'a> {
+    previous: &'a std::collections::HashMap<u64, Vec<Geometry>>,
+    used: std::collections::HashMap<u64, Vec<Geometry>>,
+}
 
-impl Shared {
-    /// The bodies `make` builds at the origin (made on the key's first use)
-    /// placed at `at` with pick identity `item`.
+impl<'a> Shared<'a> {
+    fn with_previous(previous: &'a std::collections::HashMap<u64, Vec<Geometry>>) -> Self {
+        Self {
+            previous,
+            used: std::collections::HashMap::new(),
+        }
+    }
+
+    fn into_used(self) -> std::collections::HashMap<u64, Vec<Geometry>> {
+        self.used
+    }
+
+    /// The bodies `make` builds at the origin (reused from the previous build
+    /// or made on first use) placed at `at` with pick identity `item`.
     fn place(
         &mut self,
         out: &mut Vec<Geometry>,
-        key: Vec<u64>,
+        key: u64,
         item: Option<u64>,
         at: Point,
         make: impl FnOnce(&mut Vec<Geometry>) -> Result<()>,
     ) -> Result<()> {
-        let bodies = match self.0.entry(key) {
+        let bodies = match self.used.entry(key) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let mut made = Vec::new();
-                make(&mut made)?;
-                e.insert(made)
+                if let Some(prev) = self.previous.get(&key) {
+                    e.insert(prev.clone())
+                } else {
+                    let mut made = Vec::new();
+                    make(&mut made)?;
+                    e.insert(made)
+                }
             }
         };
         let shift = |p: [f64; 3]| [p[0] + at[0], p[1] + at[1], p[2]];
@@ -1564,6 +1808,48 @@ impl Shared {
         }
         Ok(())
     }
+}
+
+/// Push pre-meshed watertight [`TilePiece`]s as appearance bodies of `kind`,
+/// sharing the resolved material look across all tiles.
+pub(crate) fn push_tile_pieces(
+    out: &mut Vec<Geometry>,
+    board: Option<&Board>,
+    kind: BodyKind,
+    item: Option<u64>,
+    layer: Option<CopperLayer>,
+    dielectric: Option<usize>,
+    pieces: Vec<TilePiece>,
+) -> Result<()> {
+    if pieces.is_empty() {
+        return Ok(());
+    }
+    let (looks, stack) = match board {
+        Some(board) => (board.fabrication, std::borrow::Cow::Borrowed(&board.stack)),
+        None => (
+            Fabrication::default(),
+            std::borrow::Cow::Owned(Stack::none()?),
+        ),
+    };
+    let surface = material::material(kind, &looks, &stack).surface()?;
+    let detail = material::detail(kind, &looks, stack.looks());
+    out.reserve(pieces.len());
+    for piece in pieces {
+        out.push(Geometry {
+            item,
+            kind,
+            layer,
+            dielectric,
+            surface,
+            detail,
+            mesh: piece.mesh,
+            place: None,
+            volume: crate::scene::Volume::known(piece.volume),
+            min: piece.min,
+            max: piece.max,
+        });
+    }
+    Ok(())
 }
 
 /// Finite and above zero.

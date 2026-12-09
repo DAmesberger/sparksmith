@@ -6,7 +6,179 @@
 //! every vertex and crossing height and pairs the edges in each slab into
 //! trapezoids. Walls stand wherever the region's inside meets its outside.
 use crate::geom::{Mesh, Vec3};
+use crate::geom::prelude::*;
 use sparksmith_core::Point;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+/// Side length of the deterministic world-anchored spatial tile grid (mm).
+pub const SPATIAL_TILE_MM: f64 = 12.0;
+/// Minimum cuts on a slab before emitting separate closed per-tile bodies
+/// instead of a single merged body.
+pub const TILED_BODY_MIN_CUTS: usize = 256;
+
+/// A deterministic 2D cell coordinate on the world-anchored spatial tile grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TileKey(pub i32, pub i32);
+
+impl TileKey {
+    /// The tile containing `point` on a grid of `tile_mm` squares anchored at the origin.
+    pub fn of(point: Point, tile_mm: f64) -> Self {
+        Self(tile_coord(point[0], tile_mm), tile_coord(point[1], tile_mm))
+    }
+
+    /// World-space `[x0, y0, x1, y1]` bounds of this tile.
+    pub fn window(self, tile_mm: f64) -> [f64; 4] {
+        let x0 = f64::from(self.0) * tile_mm;
+        let y0 = f64::from(self.1) * tile_mm;
+        [x0, y0, x0 + tile_mm, y0 + tile_mm]
+    }
+}
+
+fn tile_coord(v: f64, tile_mm: f64) -> i32 {
+    let step = tile_mm.max(EPS);
+    let c = (v / step).floor();
+    if !c.is_finite() {
+        return 0;
+    }
+    c.clamp(f64::from(i32::MIN / 2), f64::from(i32::MAX / 2)) as i32
+}
+
+/// Fast deterministic binary content hasher over quantized coordinates and specs
+/// (replaces `format!("{:?}")` string hashing).
+#[derive(Clone, Default)]
+pub struct ContentHash(std::collections::hash_map::DefaultHasher);
+
+impl ContentHash {
+    pub fn new() -> Self {
+        Self(std::collections::hash_map::DefaultHasher::new())
+    }
+
+    pub fn write_u8(&mut self, v: u8) {
+        v.hash(&mut self.0);
+    }
+
+    pub fn write_bool(&mut self, v: bool) {
+        self.write_u8(u8::from(v));
+    }
+
+    pub fn write_u32(&mut self, v: u32) {
+        v.hash(&mut self.0);
+    }
+
+    pub fn write_i32(&mut self, v: i32) {
+        v.hash(&mut self.0);
+    }
+
+    pub fn write_u64(&mut self, v: u64) {
+        v.hash(&mut self.0);
+    }
+
+    pub fn write_i64(&mut self, v: i64) {
+        v.hash(&mut self.0);
+    }
+
+    pub fn write_usize(&mut self, v: usize) {
+        (v as u64).hash(&mut self.0);
+    }
+
+    /// Hash an `f64` canonically (normalizing `-0.0` to `+0.0`).
+    pub fn write_f64(&mut self, v: f64) {
+        let canonical = if v == 0.0 { 0.0_f64 } else { v };
+        self.write_u64(canonical.to_bits());
+    }
+
+    /// Hash a millimetre value quantized to whole nanometres (1e-6 mm).
+    pub fn write_nm(&mut self, mm: f64) {
+        let q = (mm * 1e6).round();
+        let v = if q.is_finite() { q as i64 } else { 0 };
+        self.write_i64(v);
+    }
+
+    pub fn write_point_nm(&mut self, p: Point) {
+        self.write_nm(p[0]);
+        self.write_nm(p[1]);
+    }
+
+    pub fn write_point_exact(&mut self, p: Point) {
+        self.write_f64(p[0]);
+        self.write_f64(p[1]);
+    }
+
+    pub fn write_loop_nm(&mut self, points: &[Point]) {
+        self.write_usize(points.len());
+        for p in points {
+            self.write_point_nm(*p);
+        }
+    }
+
+    pub fn write_str(&mut self, s: &str) {
+        self.write_usize(s.len());
+        self.0.write(s.as_bytes());
+    }
+
+    pub fn finish(&self) -> u64 {
+        self.0.finish()
+    }
+}
+
+/// Cached output of meshing one spatial tile (`None` when the clipped tile is empty).
+#[derive(Clone)]
+struct CachedTile {
+    mesh: Arc<Mesh>,
+    volume: f64,
+    min: [f64; 3],
+    max: [f64; 3],
+}
+
+/// Persistent memo of per-tile meshes keyed by deterministic binary content hash.
+#[derive(Clone, Default)]
+pub struct TileCache {
+    entries: HashMap<u64, Option<CachedTile>>,
+}
+
+impl TileCache {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Carry an existing tile entry from `from` into `self` when a higher-level
+    /// slab cache hit bypassed per-tile lookup.
+    pub fn carry_from(&mut self, from: &Self, hash: u64) {
+        if !self.entries.contains_key(&hash)
+            && let Some(entry) = from.entries.get(&hash)
+        {
+            self.entries.insert(hash, entry.clone());
+        }
+    }
+}
+
+/// One non-empty closed tile mesh produced by [`tiled_slab_parts`].
+#[derive(Clone)]
+pub struct TilePiece {
+    pub tile: TileKey,
+    pub hash: u64,
+    pub mesh: Arc<Mesh>,
+    pub volume: f64,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+/// Statistics for one tiled slab meshing pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TileStats {
+    /// Total occupied tiles considered.
+    pub total: usize,
+    /// Tiles meshed anew on this call.
+    pub meshed: usize,
+    /// Tiles reused from [`TileCache`].
+    pub reused: usize,
+}
 
 /// Most tiles of one region; larger regions get larger tiles.
 const MAX_TILES: usize = 16_384;
@@ -242,6 +414,535 @@ pub fn slab(region: &Region, z0: f64, z1: f64, tile: f64) -> Mesh {
                 // outside on the other: classify each part on its own.
                 for (a, b) in split(p, q, &around) {
                     if stood.insert(key(a, b)) {
+                        wall(&mut mesh, &edges, a, b, z0, z1);
+                    }
+                }
+            }
+        }
+    }
+    mesh
+}
+
+fn hash_loop_nm(points: &[Point]) -> u64 {
+    let mut h = ContentHash::new();
+    h.write_loop_nm(points);
+    h.finish()
+}
+
+fn loop_bounds(points: &[Point]) -> Option<[f64; 4]> {
+    let first = *points.first()?;
+    let mut b = [first[0], first[1], first[0], first[1]];
+    for p in points.iter().skip(1) {
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    Some(b)
+}
+
+fn wall_dedup_key(p: Point, q: Point) -> [i64; 4] {
+    let k = |v: f64| (v * 1e7).round() as i64;
+    [k(p[0]), k(p[1]), k(q[0]), k(q[1])]
+}
+
+/// Partition `region` onto a deterministic `tile_mm` world-anchored spatial
+/// grid (`TileKey(i32, i32)`), mesh cache-miss tiles in parallel across cores,
+/// and return one watertight closed [`TilePiece`] per non-empty tile.
+///
+/// Unchanged tiles are taken from `cache` and preserved in `next`.
+pub fn tiled_slab_parts(
+    region: &Region,
+    z0: f64,
+    z1: f64,
+    tile_mm: f64,
+    sub_tile_mm: f64,
+    cache: &TileCache,
+    next: &mut TileCache,
+) -> (Vec<TilePiece>, TileStats) {
+    let fills: Vec<Vec<Point>> = region.fills.iter().filter_map(|l| clean(l)).collect();
+    let cuts: Vec<Vec<Point>> = region.cuts.iter().filter_map(|l| clean(l)).collect();
+    if fills.is_empty() || z1 - z0 <= EPS {
+        return (Vec::new(), TileStats::default());
+    }
+    let step = tile_mm.max(EPS);
+    let fill_hashes: Vec<u64> = fills.iter().map(|l| hash_loop_nm(l)).collect();
+    let cut_hashes: Vec<u64> = cuts.iter().map(|l| hash_loop_nm(l)).collect();
+
+    let mut tile_fills: BTreeMap<TileKey, Vec<usize>> = BTreeMap::new();
+    for (fi, points) in fills.iter().enumerate() {
+        let Some(b) = loop_bounds(points) else {
+            continue;
+        };
+        let tx0 = tile_coord(b[0], step);
+        let ty0 = tile_coord(b[1], step);
+        let tx1 = tile_coord(b[2] - EPS, step).max(tx0);
+        let ty1 = tile_coord(b[3] - EPS, step).max(ty0);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                tile_fills.entry(TileKey(tx, ty)).or_default().push(fi);
+            }
+        }
+    }
+    if tile_fills.is_empty() {
+        return (Vec::new(), TileStats::default());
+    }
+
+    let mut tile_cuts: HashMap<TileKey, Vec<usize>> = HashMap::new();
+    for (ci, points) in cuts.iter().enumerate() {
+        let Some(b) = loop_bounds(points) else {
+            continue;
+        };
+        let tx0 = tile_coord(b[0], step);
+        let ty0 = tile_coord(b[1], step);
+        let tx1 = tile_coord(b[2] - EPS, step).max(tx0);
+        let ty1 = tile_coord(b[3] - EPS, step).max(ty0);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let key = TileKey(tx, ty);
+                if tile_fills.contains_key(&key) {
+                    tile_cuts.entry(key).or_default().push(ci);
+                }
+            }
+        }
+    }
+
+    let mut jobs: Vec<(TileKey, u64, Vec<usize>, Vec<usize>)> = Vec::with_capacity(tile_fills.len());
+    let mut missing: Vec<usize> = Vec::new();
+    let mut stats = TileStats {
+        total: tile_fills.len(),
+        meshed: 0,
+        reused: 0,
+    };
+
+    for (tile_key, f_idx) in tile_fills {
+        let c_idx = tile_cuts.remove(&tile_key).unwrap_or_default();
+        let mut h = ContentHash::new();
+        h.write_u8(1); // close_seams = true
+        h.write_i32(tile_key.0);
+        h.write_i32(tile_key.1);
+        h.write_f64(z0);
+        h.write_f64(z1);
+        h.write_f64(step);
+        h.write_f64(sub_tile_mm);
+        h.write_usize(f_idx.len());
+        for &fi in &f_idx {
+            h.write_u64(fill_hashes[fi]);
+        }
+        h.write_usize(c_idx.len());
+        for &ci in &c_idx {
+            h.write_u64(cut_hashes[ci]);
+        }
+        let hash = h.finish();
+        if let Some(entry) = cache.entries.get(&hash).or_else(|| next.entries.get(&hash)) {
+            next.entries.insert(hash, entry.clone());
+            stats.reused += 1;
+        } else {
+            missing.push(jobs.len());
+            stats.meshed += 1;
+        }
+        jobs.push((tile_key, hash, f_idx, c_idx));
+    }
+
+    let slots: Vec<std::sync::OnceLock<Option<CachedTile>>> =
+        missing.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let missing_indices: Vec<usize> = (0..missing.len()).collect();
+    crate::project::on_threads(&missing_indices, |&slot_i| {
+        if let (Some(&job_i), Some(slot)) = (missing.get(slot_i), slots.get(slot_i))
+            && let Some((tile_key, _, f_idx, c_idx)) = jobs.get(job_i)
+        {
+            let window = tile_key.window(step);
+            let clipped_fills: Vec<Vec<Point>> = f_idx
+                .iter()
+                .filter_map(|&fi| {
+                    let c = clip(&fills[fi], window);
+                    (c.len() >= 3 && signed_area(&c).abs() > EPS * EPS).then_some(c)
+                })
+                .collect();
+            let built = if clipped_fills.is_empty() {
+                None
+            } else {
+                let clipped_cuts: Vec<Vec<Point>> = c_idx
+                    .iter()
+                    .filter_map(|&ci| {
+                        let c = clip(&cuts[ci], window);
+                        (c.len() >= 3 && signed_area(&c).abs() > EPS * EPS).then_some(c)
+                    })
+                    .collect();
+                let mesh = slab(
+                    &Region {
+                        fills: clipped_fills,
+                        cuts: clipped_cuts,
+                    },
+                    z0,
+                    z1,
+                    sub_tile_mm,
+                );
+                let volume = mesh.measure().volume;
+                if mesh.triangles.is_empty() || !(volume > EPS && volume.is_finite()) {
+                    None
+                } else {
+                    let b = mesh.bounds();
+                    Some(CachedTile {
+                        mesh: Arc::new(mesh),
+                        volume,
+                        min: [b.min.x, b.min.y, b.min.z],
+                        max: [b.max.x, b.max.y, b.max.z],
+                    })
+                }
+            };
+            let _ = slot.set(built);
+        }
+    });
+
+    for (job_i, slot) in missing.into_iter().zip(slots) {
+        let hash = jobs[job_i].1;
+        let built = slot.into_inner().flatten();
+        next.entries.insert(hash, built);
+    }
+
+    let mut out = Vec::with_capacity(jobs.len());
+    for (tile, hash, _, _) in jobs {
+        if let Some(Some(cached)) = next.entries.get(&hash) {
+            out.push(TilePiece {
+                tile,
+                hash,
+                mesh: Arc::clone(&cached.mesh),
+                volume: cached.volume,
+                min: cached.min,
+                max: cached.max,
+            });
+        }
+    }
+    (out, stats)
+}
+
+/// Partition `region` onto a deterministic `tile_mm` world-anchored spatial
+/// grid (`TileKey(i32, i32)`), mesh cache-miss tiles in parallel across cores,
+/// and stitch them seamlessly (with no internal seam walls) into a single
+/// closed [`Mesh`].
+pub fn tiled_slab_merged(
+    region: &Region,
+    z0: f64,
+    z1: f64,
+    tile_mm: f64,
+    sub_tile_mm: f64,
+    cache: &TileCache,
+    next: &mut TileCache,
+) -> (Mesh, TileStats) {
+    let fills: Vec<Vec<Point>> = region.fills.iter().filter_map(|l| clean(l)).collect();
+    let cuts: Vec<Vec<Point>> = region.cuts.iter().filter_map(|l| clean(l)).collect();
+    if fills.is_empty() || z1 - z0 <= EPS {
+        return (Mesh::default(), TileStats::default());
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in fills.iter().flatten() {
+        for k in 0..2 {
+            lo[k] = lo[k].min(p[k]);
+            hi[k] = hi[k].max(p[k]);
+        }
+    }
+    let size = [hi[0] - lo[0], hi[1] - lo[1]];
+    if !(size[0] > EPS && size[1] > EPS && size[0].is_finite() && size[1].is_finite()) {
+        return (Mesh::default(), TileStats::default());
+    }
+
+    let step = tile_mm.max(EPS);
+    let loops: Vec<(&Vec<Point>, bool)> = fills
+        .iter()
+        .map(|l| (l, true))
+        .chain(cuts.iter().map(|l| (l, false)))
+        .collect();
+    let loop_hashes: Vec<u64> = loops.iter().map(|(l, _)| hash_loop_nm(l)).collect();
+
+    let min_tx = tile_coord(lo[0] - WALL_MARGIN_MM, step);
+    let max_tx = tile_coord(hi[0] + WALL_MARGIN_MM, step);
+    let min_ty = tile_coord(lo[1] - WALL_MARGIN_MM, step);
+    let max_ty = tile_coord(hi[1] + WALL_MARGIN_MM, step);
+
+    let mut tile_buckets: BTreeMap<TileKey, Vec<usize>> = BTreeMap::new();
+    let mut fill_tiles: HashSet<TileKey> = HashSet::new();
+    for (index, (points, is_fill)) in loops.iter().enumerate() {
+        let Some(b) = loop_bounds(points) else {
+            continue;
+        };
+        if b[2] < lo[0] - WALL_MARGIN_MM
+            || b[3] < lo[1] - WALL_MARGIN_MM
+            || b[0] > hi[0] + WALL_MARGIN_MM
+            || b[1] > hi[1] + WALL_MARGIN_MM
+        {
+            continue;
+        }
+        let tx0 = tile_coord(b[0] - WALL_MARGIN_MM, step).max(min_tx);
+        let ty0 = tile_coord(b[1] - WALL_MARGIN_MM, step).max(min_ty);
+        let tx1 = tile_coord(b[2] + WALL_MARGIN_MM, step).min(max_tx);
+        let ty1 = tile_coord(b[3] + WALL_MARGIN_MM, step).min(max_ty);
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let key = TileKey(tx, ty);
+                if *is_fill {
+                    fill_tiles.insert(key);
+                }
+                tile_buckets.entry(key).or_default().push(index);
+            }
+        }
+    }
+    tile_buckets.retain(|k, _| fill_tiles.contains(k));
+    if tile_buckets.is_empty() {
+        return (Mesh::default(), TileStats::default());
+    }
+
+    let mut jobs: Vec<(TileKey, u64, Vec<usize>)> = Vec::with_capacity(tile_buckets.len());
+    let mut missing: Vec<usize> = Vec::new();
+    let mut stats = TileStats {
+        total: tile_buckets.len(),
+        meshed: 0,
+        reused: 0,
+    };
+    for (tile_key, indices) in tile_buckets {
+        let mut h = ContentHash::new();
+        h.write_u8(0); // close_seams = false (seamless merged tile)
+        h.write_i32(tile_key.0);
+        h.write_i32(tile_key.1);
+        h.write_f64(z0);
+        h.write_f64(z1);
+        h.write_f64(step);
+        h.write_f64(sub_tile_mm);
+        h.write_usize(indices.len());
+        for &idx in &indices {
+            h.write_bool(loops[idx].1);
+            h.write_u64(loop_hashes[idx]);
+        }
+        let hash = h.finish();
+        if let Some(entry) = cache.entries.get(&hash).or_else(|| next.entries.get(&hash)) {
+            next.entries.insert(hash, entry.clone());
+            stats.reused += 1;
+        } else {
+            missing.push(jobs.len());
+            stats.meshed += 1;
+        }
+        jobs.push((tile_key, hash, indices));
+    }
+
+    let slots: Vec<std::sync::OnceLock<Option<CachedTile>>> =
+        missing.iter().map(|_| std::sync::OnceLock::new()).collect();
+    let missing_indices: Vec<usize> = (0..missing.len()).collect();
+    crate::project::on_threads(&missing_indices, |&slot_i| {
+        if let (Some(&job_i), Some(slot)) = (missing.get(slot_i), slots.get(slot_i))
+            && let Some((tile_key, _, indices)) = jobs.get(job_i)
+        {
+            let mesh = mesh_open_tile(*tile_key, step, sub_tile_mm, z0, z1, &loops, indices);
+            let built = if mesh.triangles.is_empty() {
+                None
+            } else {
+                let b = mesh.bounds();
+                Some(CachedTile {
+                    mesh: Arc::new(mesh),
+                    volume: 0.0,
+                    min: [b.min.x, b.min.y, b.min.z],
+                    max: [b.max.x, b.max.y, b.max.z],
+                })
+            };
+            let _ = slot.set(built);
+        }
+    });
+
+    for (job_i, slot) in missing.into_iter().zip(slots) {
+        let hash = jobs[job_i].1;
+        let built = slot.into_inner().flatten();
+        next.entries.insert(hash, built);
+    }
+
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut pieces: Vec<&Mesh> = Vec::with_capacity(jobs.len());
+    for (_, hash, _) in &jobs {
+        if let Some(Some(cached)) = next.entries.get(hash) {
+            total_verts += cached.mesh.positions.len();
+            total_tris += cached.mesh.triangles.len();
+            pieces.push(&cached.mesh);
+        }
+    }
+    let mut merged = Mesh::default();
+    merged.positions.reserve(total_verts);
+    merged.normals.reserve(total_verts);
+    merged.triangles.reserve(total_tris);
+    merged.tri_face.reserve(total_tris);
+    for piece in pieces {
+        let base = u32::try_from(merged.positions.len()).unwrap_or(u32::MAX);
+        merged.positions.extend_from_slice(&piece.positions);
+        merged.normals.extend_from_slice(&piece.normals);
+        merged
+            .triangles
+            .extend(piece.triangles.iter().map(|t| [t[0] + base, t[1] + base, t[2] + base]));
+        merged.tri_face.extend_from_slice(&piece.tri_face);
+    }
+    (merged, stats)
+}
+
+/// Mesh one 12 mm tile seamlessly (no internal walls along the tile borders),
+/// subdividing internally at `sub_tile_mm` for fast scanline triangulation.
+fn mesh_open_tile(
+    tile_key: TileKey,
+    tile_mm: f64,
+    sub_tile_mm: f64,
+    z0: f64,
+    z1: f64,
+    all_loops: &[(&Vec<Point>, bool)],
+    indices: &[usize],
+) -> Mesh {
+    let mut mesh = Mesh::default();
+    let window = tile_key.window(tile_mm);
+    let sub_step = sub_tile_mm.max(EPS).min(tile_mm);
+    let nx = ((tile_mm / sub_step).ceil() as usize).max(1);
+    let ny = nx;
+    let sub_of = |v: f64, origin: f64, n: usize| -> usize {
+        (((v - origin) / sub_step).floor().max(0.0) as usize).min(n - 1)
+    };
+
+    // Sub-tile buckets for the loops touching this 12 mm tile.
+    let mut sub_buckets: Vec<Vec<usize>> = vec![Vec::new(); nx * ny];
+    for &idx in indices {
+        let (points, _) = all_loops[idx];
+        let Some(b) = loop_bounds(points) else {
+            continue;
+        };
+        let m = WALL_MARGIN_MM;
+        if b[2] < window[0] - m
+            || b[3] < window[1] - m
+            || b[0] > window[2] + m
+            || b[1] > window[3] + m
+        {
+            continue;
+        }
+        let sx0 = sub_of(b[0] - m, window[0], nx);
+        let sy0 = sub_of(b[1] - m, window[1], ny);
+        let sx1 = sub_of(b[2] + m, window[0], nx);
+        let sy1 = sub_of(b[3] + m, window[1], ny);
+        for sy in sy0..=sy1 {
+            for sx in sx0..=sx1 {
+                sub_buckets[sy * nx + sx].push(idx);
+            }
+        }
+    }
+
+    // Cut original edges at world-anchored sub-tile lines and assign pieces
+    // whose quantized midpoint belongs to this 12 mm tile.
+    let mut sub_walls: Vec<Vec<(Point, Point)>> = vec![Vec::new(); nx * ny];
+    for &idx in indices {
+        let (points, _) = all_loops[idx];
+        let n = points.len();
+        for i in 0..n {
+            let (a, b) = (points[i], points[(i + 1) % n]);
+            let seg_lo_x = a[0].min(b[0]);
+            let seg_hi_x = a[0].max(b[0]);
+            let seg_lo_y = a[1].min(b[1]);
+            let seg_hi_y = a[1].max(b[1]);
+            if seg_hi_x < window[0] - WALL_MARGIN_MM
+                || seg_lo_x > window[2] + WALL_MARGIN_MM
+                || seg_hi_y < window[1] - WALL_MARGIN_MM
+                || seg_lo_y > window[3] + WALL_MARGIN_MM
+            {
+                continue;
+            }
+            let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+            let sliver = if length > 0.0 {
+                SLIVER_MM / length
+            } else {
+                0.0
+            };
+            let mut ts = vec![0.0, 1.0];
+            for k in 0..2 {
+                let d = b[k] - a[k];
+                if d.abs() < EPS {
+                    continue;
+                }
+                let (from, to) = (a[k].min(b[k]), a[k].max(b[k]));
+                let origin = window[k];
+                let end_c = origin + tile_mm;
+                // Cut at this tile's own borders and its internal sub-tile lines.
+                for line in [origin, end_c] {
+                    if line > from && line < to {
+                        let t = (line - a[k]) / d;
+                        if t > sliver && t < 1.0 - sliver {
+                            ts.push(t);
+                        }
+                    }
+                }
+                let lo_c = from.max(origin);
+                let hi_c = to.min(end_c);
+                if hi_c > lo_c {
+                    let first_sub = ((lo_c - origin) / sub_step).ceil() as i64;
+                    let last_sub = ((hi_c - origin) / sub_step).floor() as i64;
+                    for line in first_sub.max(1)..=last_sub.min((nx as i64).saturating_sub(1)) {
+                        let t = (origin + line as f64 * sub_step - a[k]) / d;
+                        if t > sliver && t < 1.0 - sliver {
+                            ts.push(t);
+                        }
+                    }
+                }
+            }
+            ts.sort_by(f64::total_cmp);
+            ts.dedup_by(|x, y| (*x - *y).abs() < EPS);
+            for w in ts.windows(2) {
+                let (t0, t1) = (w[0], w[1]);
+                let p = [a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0];
+                let q = [a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1];
+                let m = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
+                // Quantize midpoint before assigning to a 12 mm tile so
+                // coincident edges always land in the exact same tile.
+                let qm = [
+                    (m[0] * 1e7).round() / 1e7,
+                    (m[1] * 1e7).round() / 1e7,
+                ];
+                if TileKey::of(qm, tile_mm) != tile_key {
+                    continue;
+                }
+                let sx = sub_of(m[0], window[0], nx);
+                let sy = sub_of(m[1], window[1], ny);
+                sub_walls[sy * nx + sx].push((p, q));
+            }
+        }
+    }
+
+    let mut stood: HashSet<[i64; 4]> = HashSet::new();
+    for sy in 0..ny {
+        for sx in 0..nx {
+            let sub_i = sy * nx + sx;
+            let sx0 = window[0] + sx as f64 * sub_step;
+            let sy0 = window[1] + sy as f64 * sub_step;
+            let sub_win = [
+                sx0,
+                sy0,
+                (sx0 + sub_step).min(window[2]),
+                (sy0 + sub_step).min(window[3]),
+            ];
+            let clipped: Vec<(Vec<Point>, bool)> = sub_buckets[sub_i]
+                .iter()
+                .filter_map(|&idx| {
+                    let (points, fill) = all_loops[idx];
+                    let c = clip(points, sub_win);
+                    (c.len() >= 3).then_some((c, fill))
+                })
+                .collect();
+            faces(&mut mesh, &edges_of(&clipped), sub_win, z0, z1);
+            if sub_walls[sub_i].is_empty() {
+                continue;
+            }
+            let m = WALL_MARGIN_MM;
+            let grown = [sub_win[0] - m, sub_win[1] - m, sub_win[2] + m, sub_win[3] + m];
+            let around: Vec<(Vec<Point>, bool)> = sub_buckets[sub_i]
+                .iter()
+                .filter_map(|&idx| {
+                    let (points, fill) = all_loops[idx];
+                    let c = clip(points, grown);
+                    (c.len() >= 3).then_some((c, fill))
+                })
+                .collect();
+            let edges = edges_of(&around);
+            for &(p, q) in &sub_walls[sub_i] {
+                for (a, b) in split(p, q, &around) {
+                    if stood.insert(wall_dedup_key(a, b)) {
                         wall(&mut mesh, &edges, a, b, z0, z1);
                     }
                 }
@@ -553,7 +1254,6 @@ fn wall(mesh: &mut Mesh, edges: &[Edge], p: Point, q: Point, z0: f64, z1: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::prelude::*;
 
     fn square(c: Point, h: f64) -> Vec<Point> {
         vec![
@@ -846,5 +1546,123 @@ mod tests {
         near(mesh.measure().volume, expected);
         assert!(!mesh.contains(Vec3::new(0.0, 0.0, 0.5)));
         assert!(mesh.contains(Vec3::new(0.6, 0.1, 0.5)));
+    }
+
+    #[test]
+    fn tiled_slab_matches_untiled_across_12mm_tile_boundaries() {
+        let board = vec![[0.0, 0.0], [36.0, 0.0], [36.0, 24.0], [0.0, 24.0]];
+        // Holes strictly inside tiles, straddling x=12, straddling y=12, and
+        // straddling the (12, 12) 4-tile corner.
+        let cuts = vec![
+            square([5.0, 5.0], 0.5),
+            square([12.0, 6.0], 0.7),
+            square([18.0, 12.0], 0.6),
+            square([12.0, 12.0], 0.8),
+            square([24.0, 18.0], 0.5),
+            square([30.0, 10.0], 0.4),
+        ];
+        let region = Region {
+            fills: vec![board],
+            cuts,
+        };
+        let untiled = slab(&region, 0.0, 1.6, 100.0);
+        let untiled_vol = untiled.measure().volume;
+        let untiled_top = face_area(&untiled, 0);
+        let untiled_bot = face_area(&untiled, 1);
+
+        let mut merged_cache = TileCache::default();
+        let (merged, merged_stats) = tiled_slab_merged(
+            &region,
+            0.0,
+            1.6,
+            SPATIAL_TILE_MM,
+            4.0,
+            &TileCache::default(),
+            &mut merged_cache,
+        );
+        assert!(merged_stats.total >= 6);
+        assert_eq!(merged_stats.meshed, merged_stats.total);
+        near(merged.measure().volume, untiled_vol);
+        near(face_area(&merged, 0), untiled_top);
+        near(face_area(&merged, 1), untiled_bot);
+
+        let mut parts_cache = TileCache::default();
+        let (parts, parts_stats) = tiled_slab_parts(
+            &region,
+            0.0,
+            1.6,
+            SPATIAL_TILE_MM,
+            4.0,
+            &TileCache::default(),
+            &mut parts_cache,
+        );
+        assert_eq!(parts.len(), 6, "36x24 mm on 12 mm grid is 3x2 tiles");
+        assert_eq!(parts_stats.meshed, 6);
+        let parts_vol: f64 = parts.iter().map(|p| p.volume).sum();
+        let parts_top: f64 = parts.iter().map(|p| face_area(&p.mesh, 0)).sum();
+        let parts_bot: f64 = parts.iter().map(|p| face_area(&p.mesh, 1)).sum();
+        near(parts_vol, untiled_vol);
+        near(parts_top, untiled_top);
+        near(parts_bot, untiled_bot);
+        for p in &parts {
+            assert!(p.volume > 0.0, "every closed tile has positive volume");
+        }
+    }
+
+    #[test]
+    fn local_edit_invalidates_only_touched_12mm_tiles() {
+        let board = vec![[0.0, 0.0], [48.0, 0.0], [48.0, 48.0], [0.0, 48.0]];
+        let mut cuts = Vec::new();
+        for ix in 0..10 {
+            for iy in 0..10 {
+                cuts.push(square([3.0 + ix as f64 * 4.5, 3.0 + iy as f64 * 4.5], 0.3));
+            }
+        }
+        let region_a = Region {
+            fills: vec![board.clone()],
+            cuts: cuts.clone(),
+        };
+        let mut cache_a = TileCache::default();
+        let (parts_a, cold) = tiled_slab_parts(
+            &region_a,
+            0.0,
+            1.6,
+            SPATIAL_TILE_MM,
+            4.0,
+            &TileCache::default(),
+            &mut cache_a,
+        );
+        assert_eq!(parts_a.len(), 16, "48x48 mm is 4x4 tiles");
+        assert_eq!(cold.meshed, 16);
+        assert_eq!(cold.reused, 0);
+
+        // Move a single hole strictly inside tile (1, 1) ([12..24] x [12..24]).
+        cuts[33] = square([16.8, 16.8], 0.3);
+        let region_b = Region {
+            fills: vec![board],
+            cuts,
+        };
+        let mut cache_b = TileCache::default();
+        let (parts_b, edited) = tiled_slab_parts(
+            &region_b,
+            0.0,
+            1.6,
+            SPATIAL_TILE_MM,
+            4.0,
+            &cache_a,
+            &mut cache_b,
+        );
+        assert_eq!(parts_b.len(), 16);
+        assert!(
+            (1..=4).contains(&edited.meshed),
+            "only 1-4 touched tiles should be re-meshed, got {edited:?}"
+        );
+        assert_eq!(edited.reused, 16 - edited.meshed);
+        let shared_ptrs = parts_a
+            .iter()
+            .zip(&parts_b)
+            .filter(|(a, b)| Arc::ptr_eq(&a.mesh, &b.mesh))
+            .count();
+        assert_eq!(shared_ptrs, edited.reused);
     }
 }

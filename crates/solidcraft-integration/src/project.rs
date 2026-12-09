@@ -843,7 +843,7 @@ fn finish_with(
 }
 
 /// `work` on each item, on every core (one by one on the web).
-fn on_threads<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
+pub(crate) fn on_threads<T: Sync>(items: &[T], work: impl Fn(&T) + Sync) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
@@ -2297,9 +2297,31 @@ impl Drawn<'_> {
     /// laminate, legend and edge bands), each kind on a core of its own.
     fn layers(&self, memo: &mut appearance::Memo) -> Result<Vec<Geometry>> {
         let display = self.display;
-        let films = || fill::films(display, self.lands, self.marks, self.fills);
+        let films_cache = memo.take_fill_films();
+        let open_cache = memo.take_open_laminate();
+        let films = || {
+            let mut next = appearance::TileCache::default();
+            let out = fill::films_with(
+                display,
+                self.lands,
+                self.marks,
+                self.fills,
+                &films_cache,
+                &mut next,
+            )?;
+            Ok((out, next))
+        };
         let open = || {
-            appearance::open_laminate(display, self.lands, self.paths, &fill::outlines(self.fills))
+            let mut next = appearance::TileCache::default();
+            let out = appearance::open_laminate_with(
+                display,
+                self.lands,
+                self.paths,
+                &fill::outlines(self.fills),
+                &open_cache,
+                &mut next,
+            )?;
+            Ok((out, next))
         };
         let pours = fill::regions(self.fills);
         let legend_memo = memo.take_legend();
@@ -2347,10 +2369,14 @@ impl Drawn<'_> {
             legend(),
         );
         let mut layers = layers?;
+        let (films, films_next) = films?;
+        let (open, open_next) = open?;
         let (legend, legend_memo) = legend?;
+        memo.set_fill_films(films_next);
+        memo.set_open_laminate(open_next);
         memo.set_legend(legend_memo);
-        layers.extend(films?);
-        layers.extend(open?);
+        layers.extend(films);
+        layers.extend(open);
         layers.extend(legend);
         layers.extend(crate::stackup_edge::bands(&self.project.stackup, display)?);
         Ok(layers)
@@ -2817,14 +2843,17 @@ fn laminate(b: &mut Builder, project: &Project, slabs: &[plan::PlanBody]) -> Res
             contours: holes,
             height: height.as_str().into(),
         };
-        // A slab in pieces (laminate left in a fill's clearance) is one
-        // body per piece.
-        let made = if shaped {
+        // A slab in pieces (laminate left in a fill's clearance, or high-via-count
+        // tiled export) is one body per piece.
+        let tiled = holes.len() >= native::NATIVE_TILE_MIN_HOLES;
+        let made = if tiled {
+            b.native.tiled_slab(body, outer, native::NATIVE_TILE_MM)?
+        } else if shaped {
             b.native.outlined_slab(body, outer)?
         } else {
             b.native.board_slab(body, BOARD_SIZE)?
         };
-        if !made.contains(&slab.name) {
+        if made.is_empty() || (!tiled && !made.contains(&slab.name)) {
             return Err(Error::Verification(format!(
                 "slab {} made no body",
                 slab.name

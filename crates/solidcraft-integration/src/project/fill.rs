@@ -541,11 +541,15 @@ fn spine_distance(a: Point, b: Point, c: Point, d: Point) -> f64 {
 /// The display-only mask cap over each outer-layer fill region: from the
 /// laminate to the stackup's mask over the copper, opened where the pads' and
 /// open vias' mask openings are and where a tented via's dome is the mask.
-pub(super) fn films(
+/// Partitioned onto the deterministic 12 mm spatial tile grid and memoized via
+/// `cache` → `next`.
+pub(super) fn films_with(
     board: &Board,
     lands: &[Land],
     vias: &[ViaMark],
     fills: &[FillMark],
+    cache: &appearance::TileCache,
+    next: &mut appearance::TileCache,
 ) -> Result<Vec<Geometry>> {
     let mut out = Vec::new();
     for mark in fills {
@@ -582,14 +586,44 @@ pub(super) fn films(
                     )
                     .collect(),
             };
-            appearance::push(
-                &mut out,
-                Some(board),
-                BodyKind::MaskCap,
-                Some(mark.pick),
-                Some(side.into()),
-                appearance::slab(&region, z0, z1, CAP_TILE_MM),
-            )?;
+            if region.cuts.len() >= appearance::TILED_BODY_MIN_CUTS {
+                let (pieces, _) = appearance::tiled_slab_parts(
+                    &region,
+                    z0,
+                    z1,
+                    appearance::SPATIAL_TILE_MM,
+                    CAP_TILE_MM,
+                    cache,
+                    next,
+                );
+                appearance::push_tile_pieces(
+                    &mut out,
+                    Some(board),
+                    BodyKind::MaskCap,
+                    Some(mark.pick),
+                    Some(side.into()),
+                    None,
+                    pieces,
+                )?;
+            } else {
+                let (mesh, _) = appearance::tiled_slab_merged(
+                    &region,
+                    z0,
+                    z1,
+                    appearance::SPATIAL_TILE_MM,
+                    CAP_TILE_MM,
+                    cache,
+                    next,
+                );
+                appearance::push(
+                    &mut out,
+                    Some(board),
+                    BodyKind::MaskCap,
+                    Some(mark.pick),
+                    Some(side.into()),
+                    mesh,
+                )?;
+            }
         }
     }
     Ok(out)
