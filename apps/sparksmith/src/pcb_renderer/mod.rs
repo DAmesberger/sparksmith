@@ -6,10 +6,13 @@
 //! sharing vanilla upstream `solidcraft_viewport_gpu::view` geometry types
 //! (`GpuScene`, `InstancedMesh`, `SharedTris`, `SceneBlock`).
 
+pub mod heatmap;
 pub mod ibl;
 mod renderer;
 pub mod scene;
 
+#[allow(unused_imports)]
+pub use heatmap::{PdnHeatmapMode, PdnHeatmapOverlay, encode_pdn_heatmap_rgba};
 pub use ibl::{ProductLook, StudioEnvironment, StudioPreset};
 pub use renderer::{PcbFrame, PcbRenderer, PcbViewportCallback};
-pub use scene::{PcbScene, PcbSlot};
+pub use scene::{PcbScene, PcbSlot, PdnHeatmapSlot};

@@ -48,6 +48,15 @@ struct MatPage {
 };
 @group(2) @binding(3) var<uniform> mat_page: MatPage;
 
+// Persistent PDN heatmap overlay (voltage drop / current density) on group 3.
+struct PdnHeatmapUniform {
+    bounds_mm: vec4<f32>,     // min_x, min_y, max_x, max_y (mm)
+    z_and_opacity: vec4<f32>, // x = layer_z_min, y = layer_z_max, z = opacity, w = mode
+};
+@group(3) @binding(0) var pdn_heatmap_tex: texture_2d<f32>;
+@group(3) @binding(1) var pdn_heatmap_smp: sampler;
+@group(3) @binding(2) var<uniform> pdn_heatmap: PdnHeatmapUniform;
+
 override FACE_PUSH: f32 = 0.0;
 
 fn reversed() -> bool {
@@ -804,7 +813,27 @@ fn fs_pcb(i: PcbOut) -> @location(0) vec4<f32> {
         n = sc_normal_from_height(n_geom, (fine.grad + coarse.grad) * strength, 0.0005);
     }
 
-    return pbr_shade_pcb(base, parameters, coat, n, coat_n, f);
+    let shaded = pbr_shade_pcb(base, parameters, coat, n, coat_n, f);
+    let hm_opacity = pdn_heatmap.z_and_opacity.z;
+    if (hm_opacity <= 0.0) {
+        return shaded;
+    }
+    let wp_mm = i.wp * mm;
+    let z_min = pdn_heatmap.z_and_opacity.x;
+    let z_max = pdn_heatmap.z_and_opacity.y;
+    let span = pdn_heatmap.bounds_mm.zw - pdn_heatmap.bounds_mm.xy;
+    if (wp_mm.z >= z_min && wp_mm.z <= z_max && span.x > 1e-6 && span.y > 1e-6) {
+        let uv = (wp_mm.xy - pdn_heatmap.bounds_mm.xy) / span;
+        if (all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0))) {
+            let sample = textureSampleLevel(pdn_heatmap_tex, pdn_heatmap_smp, uv, 0.0);
+            let blend_alpha = clamp(hm_opacity * sample.a, 0.0, 1.0);
+            if (blend_alpha > 0.0) {
+                let hm_col = select(sample.rgb, srgb_decode(sample.rgb), u.back.w > 0.5);
+                return vec4<f32>(mix(shaded.rgb, hm_col, blend_alpha), shaded.a);
+            }
+        }
+    }
+    return shaded;
 }
 
 // --- Screen-space wide lines (for hover outlines in hl_slot) ---

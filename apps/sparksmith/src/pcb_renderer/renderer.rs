@@ -7,8 +7,9 @@
 //! `solidcraft_viewport_gpu::view` data types (`GpuScene`, `InstancedMesh`,
 //! `SharedTris`, `SceneBlock`).
 
+use super::heatmap::PdnHeatmapOverlay;
 use super::ibl::{self, MATERIAL_BUF_BYTES, ProductLook, StudioEnvironment, StudioPreset, Studios};
-use super::scene::{PCB_VERTEX_SIZE, PcbScene, PcbSlot};
+use super::scene::{PCB_VERTEX_SIZE, PcbScene, PcbSlot, PdnHeatmapSlot};
 use egui_wgpu::wgpu;
 use solidcraft_viewport_gpu::view::{
     FACE_SLOPE, FACE_STEPS, Frame, GpuScene, INSTANCE_SIZE, InstanceLook, InstancedMesh, LINE_SIZE,
@@ -81,6 +82,8 @@ pub struct PcbFrame {
     pub frame: Frame,
     pub pcb_key: u64,
     pub pcb_slot: PcbSlot,
+    pub pdn_heatmap_key: u64,
+    pub pdn_heatmap_slot: PdnHeatmapSlot,
     pub product_look: ProductLook,
     pub units_per_mm: f32,
 }
@@ -185,6 +188,14 @@ struct PcbGpu {
     instanced_materials: HashMap<u64, u32>,
 }
 
+struct HeatmapGpu {
+    key: u64,
+    size: [u32; 2],
+    texture: wgpu::Texture,
+    uniform: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
 struct AoMaps {
     size: [u32; 2],
     depth: wgpu::TextureView,
@@ -211,6 +222,8 @@ pub struct PcbRenderer {
     max_texture: u32,
     group0_layout: wgpu::BindGroupLayout,
     ao_layout: wgpu::BindGroupLayout,
+    heatmap_layout: wgpu::BindGroupLayout,
+    heatmap_sampler: wgpu::Sampler,
     blit_layout: wgpu::BindGroupLayout,
     blit_sampler: wgpu::Sampler,
     studios: Studios,
@@ -238,6 +251,7 @@ pub struct PcbRenderer {
     highlight: SceneGpu,
     preview: SceneGpu,
     pcb: PcbGpu,
+    heatmap: HeatmapGpu,
 }
 
 fn is_srgb_format(format: wgpu::TextureFormat) -> bool {
@@ -405,6 +419,95 @@ fn make_ao_maps(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, size: [u3
         normals,
         raw,
         smooth,
+    }
+}
+
+fn make_heatmap_texture(device: &wgpu::Device, size: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("pcb_pdn_heatmap"),
+        size: wgpu::Extent3d {
+            width: size[0].max(1),
+            height: size[1].max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
+}
+
+fn make_heatmap_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+    uniform: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("pcb_pdn_heatmap_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: uniform.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn make_heatmap_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+) -> HeatmapGpu {
+    let disabled = PdnHeatmapOverlay::disabled();
+    let uniform = ibl::buffer_init(
+        device,
+        "pcb_pdn_heatmap_uniform",
+        &disabled.uniform_bytes(),
+        wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+    );
+    let (texture, view) = make_heatmap_texture(device, [1, 1]);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &[0u8, 0, 0, 0],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    let bind_group = make_heatmap_bind(device, layout, &view, sampler, &uniform);
+    HeatmapGpu {
+        key: 0,
+        size: [1, 1],
+        texture,
+        uniform,
+        bind_group,
     }
 }
 
@@ -670,12 +773,53 @@ impl PcbRenderer {
 
         let studios = Studios::new(device);
 
+        let heatmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pcb_pdn_heatmap_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(32),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let heatmap_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pcb_pdn_heatmap_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let main_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("pcb_main"),
             bind_group_layouts: &[
                 Some(&group0_layout),
                 Some(&ao_layout),
                 Some(&studios.layout),
+                Some(&heatmap_layout),
             ],
             immediate_size: 0,
         });
@@ -1044,6 +1188,7 @@ impl PcbRenderer {
             stream: None,
             instanced_materials: HashMap::new(),
         };
+        let heatmap = make_heatmap_gpu(device, queue, &heatmap_layout, &heatmap_sampler);
 
         Self {
             format,
@@ -1051,6 +1196,8 @@ impl PcbRenderer {
             max_texture,
             group0_layout,
             ao_layout,
+            heatmap_layout,
+            heatmap_sampler,
             blit_layout,
             blit_sampler,
             studios,
@@ -1076,6 +1223,7 @@ impl PcbRenderer {
             highlight,
             preview,
             pcb,
+            heatmap,
         }
     }
 
@@ -1211,6 +1359,73 @@ impl PcbRenderer {
         }
     }
 
+    fn upload_heatmap(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        key: u64,
+        slot: &PdnHeatmapSlot,
+    ) {
+        if key == 0 {
+            if self.heatmap.key != 0 {
+                let disabled = PdnHeatmapOverlay::disabled();
+                queue.write_buffer(&self.heatmap.uniform, 0, &disabled.uniform_bytes());
+                self.heatmap.key = 0;
+            }
+            return;
+        }
+        if self.heatmap.key == key {
+            return;
+        }
+        let taken: Option<PdnHeatmapOverlay> = slot.lock().ok().and_then(|mut s| s.take());
+        let Some(overlay) = taken else {
+            return;
+        };
+        if !overlay.has_valid_pixels()
+            || overlay.nx > self.max_texture
+            || overlay.ny > self.max_texture
+        {
+            let disabled = PdnHeatmapOverlay::disabled();
+            queue.write_buffer(&self.heatmap.uniform, 0, &disabled.uniform_bytes());
+            self.heatmap.key = key;
+            return;
+        }
+        let size = [overlay.nx, overlay.ny];
+        if self.heatmap.size != size {
+            let (texture, view) = make_heatmap_texture(device, size);
+            self.heatmap.bind_group = make_heatmap_bind(
+                device,
+                &self.heatmap_layout,
+                &view,
+                &self.heatmap_sampler,
+                &self.heatmap.uniform,
+            );
+            self.heatmap.texture = texture;
+            self.heatmap.size = size;
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.heatmap.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &overlay.rgba_lut_pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(overlay.nx * 4),
+                rows_per_image: Some(overlay.ny),
+            },
+            wgpu::Extent3d {
+                width: overlay.nx,
+                height: overlay.ny,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.write_buffer(&self.heatmap.uniform, 0, &overlay.uniform_bytes());
+        self.heatmap.key = key;
+    }
+
     fn ensure_studio_bind(&mut self, device: &wgpu::Device, preset: StudioPreset) {
         let generation = self.studios.generation();
         let pcb_key = self.pcb.key;
@@ -1232,9 +1447,22 @@ impl PcbRenderer {
         pf: &PcbFrame,
     ) {
         let cb = &pf.frame;
-        let Some(ss_size) = supersampled_size(cb.size_px, cb.ssaa, self.max_texture, 1) else {
+        if !(cb.size_px[0].is_finite()
+            && cb.size_px[1].is_finite()
+            && cb.size_px[0] >= 1.0
+            && cb.size_px[1] >= 1.0)
+        {
             return;
-        };
+        }
+        let max_dim = self.max_texture.max(1);
+        let ss_size = supersampled_size(cb.size_px, cb.ssaa, self.max_texture, 1).unwrap_or_else(
+            || {
+                [
+                    (cb.size_px[0].round() as u32).clamp(1, max_dim),
+                    (cb.size_px[1].round() as u32).clamp(1, max_dim),
+                ]
+            },
+        );
         if self.offscreen.as_ref().is_none_or(|o| o.size != ss_size) {
             self.offscreen = Some(make_offscreen(
                 device,
@@ -1278,6 +1506,7 @@ impl PcbRenderer {
             &cb.pv_slot,
         );
         self.upload_pcb(device, queue, pf.pcb_key, &pf.pcb_slot);
+        self.upload_heatmap(device, queue, pf.pdn_heatmap_key, &pf.pdn_heatmap_slot);
 
         // Sort translucent triangles back-to-front when camera direction changes.
         update_trans_sorted(device, &mut self.model, cb.back);
@@ -1454,6 +1683,7 @@ impl PcbRenderer {
 
         pass.set_bind_group(1, &self.ao.lit_bind, &[]);
         pass.set_bind_group(2, studio_bind, &[]);
+        pass.set_bind_group(3, &self.heatmap.bind_group, &[]);
 
         // 1. Opaque plain base triangles & instanced meshes (writes depth).
         pass.set_bind_group(0, &self.model.palette_bind, &[]);
