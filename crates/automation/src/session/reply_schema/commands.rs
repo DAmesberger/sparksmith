@@ -401,6 +401,8 @@ pub(super) fn command(cx: &mut Builder, key: super::super::RequestId) -> Value {
         PlanNotes => cx.typed::<super::super::plan::PlanNotesReply>(),
         PlanPlace => cx.typed::<super::super::plan::PlanPlaceReply>(),
         PlanSuggest => cx.typed::<super::super::plan::PlanSuggestReply>(),
+        BomSupplyStatus => cx.typed::<sparksmith_core::bom::supply::BomSupplyReport>(),
+        BomSuggestAlternates => cx.typed::<sparksmith_core::bom::supply::AlternatesReport>(),
         Generators => generators::generators(cx),
         BodyFit => generators::body_fit(cx),
         MakeBody => generators::make_body(cx),
