@@ -4,6 +4,7 @@ mod external;
 mod ledger;
 mod lines;
 mod live;
+mod route_guided;
 mod run;
 mod spend;
 mod trace;
@@ -435,6 +436,9 @@ fn measure(dir: &Path) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [command, rest @ ..] if command == "route-guided" => {
+            return route_guided::run(rest);
+        }
         [command, out] if command == "compare-drc" => return compare_repair(Path::new(out)),
         [command, operator] if command == "plan" => return batch::plan(Path::new(operator)),
         [command, operator, out, binary] if command == "batch" => {

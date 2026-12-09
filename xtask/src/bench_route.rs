@@ -16,9 +16,11 @@ use sparksmith_core::layout::autoroute::synth::{
 };
 use sparksmith_core::layout::route_space::RouteSpace;
 use sparksmith_core::model::Project;
+use sparksmith_core::plan::route_loop::{NeuroLoopOptions, run_neurosymbolic_route_loop};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -185,7 +187,27 @@ pub fn run_dataset(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Aggregated metrics for one A5 benchmark arm (`no-plan`, `no-model`, `full`).
+/// Per-board outcome stored in `BenchReport` JSON for stackup/difficulty analysis.
+#[derive(Clone, Debug, Serialize)]
+struct BoardOutcome {
+    board_id: String,
+    stackup_layers: usize,
+    difficulty: String,
+    clean_pass: bool,
+    drc_new: usize,
+    open_connections: usize,
+    vias: usize,
+    length_mm: f64,
+    bends: usize,
+    craftsmanship: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    repair_rounds: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    placement_option: Option<String>,
+}
+
+/// Aggregated metrics for one A5 benchmark arm
+/// (`no-plan`, `no-model`, `single-shot-ml`, `neuro-loop`, `guided-ai`).
 #[derive(Clone, Debug, Serialize)]
 struct ArmSummary {
     arm: String,
@@ -203,8 +225,29 @@ struct ArmSummary {
     mean_craftsmanship: f64,
     solver_ms_total: f64,
     inference_ms_total: f64,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    repair_rounds_total: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    proposals_accepted_total: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pin_swaps_total: usize,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    ai_requests_total: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    ai_tokens_total: u64,
     lex_score: [f64; 6],
     replay_identical: bool,
+    boards_detail: Vec<BoardOutcome>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -212,6 +255,17 @@ struct BenchReport {
     boards: usize,
     models_loaded: bool,
     arms: Vec<ArmSummary>,
+}
+
+enum GuidedMode {
+    Live {
+        base_url: String,
+        model: String,
+        key_var: String,
+    },
+    Replay {
+        trace_dir: PathBuf,
+    },
 }
 
 /// Entry point for `cargo xtask route-bench`.
@@ -222,6 +276,9 @@ pub fn run_bench(args: &[String]) -> Result<()> {
     let mut real_boards: Vec<PathBuf> = Vec::new();
     let mut include_examples = true;
     let mut out_json: Option<PathBuf> = None;
+    let mut keep_placement = false;
+    let mut guided: Option<GuidedMode> = None;
+    let mut guided_limit: usize = 6;
 
     let mut i = 0;
     while i < args.len() {
@@ -253,6 +310,45 @@ pub fn run_bench(args: &[String]) -> Result<()> {
             "--no-examples" => {
                 include_examples = false;
             }
+            "--keep-placement" => {
+                keep_placement = true;
+            }
+            "--guided-limit" => {
+                i += 1;
+                guided_limit = args
+                    .get(i)
+                    .ok_or("--guided-limit requires a count")?
+                    .parse::<usize>()?
+                    .max(1);
+            }
+            "--guided-ai" => {
+                let base_url = args
+                    .get(i + 1)
+                    .ok_or("--guided-ai requires BASE_URL MODEL KEY_ENV")?
+                    .clone();
+                let model = args
+                    .get(i + 2)
+                    .ok_or("--guided-ai requires BASE_URL MODEL KEY_ENV")?
+                    .clone();
+                let key_var = args
+                    .get(i + 3)
+                    .ok_or("--guided-ai requires BASE_URL MODEL KEY_ENV")?
+                    .clone();
+                i += 3;
+                guided = Some(GuidedMode::Live {
+                    base_url,
+                    model,
+                    key_var,
+                });
+            }
+            "--guided-replay" => {
+                i += 1;
+                let trace_dir = PathBuf::from(
+                    args.get(i)
+                        .ok_or("--guided-replay requires a directory of traces")?,
+                );
+                guided = Some(GuidedMode::Replay { trace_dir });
+            }
             "--out" => {
                 i += 1;
                 out_json = Some(PathBuf::from(args.get(i).ok_or("--out requires a path")?));
@@ -260,7 +356,8 @@ pub fn run_bench(args: &[String]) -> Result<()> {
             other => {
                 return Err(format!(
                     "unknown route-bench flag '{other}'; usage: cargo xtask route-bench \
-                     [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... [--no-examples] [--out FILE]"
+                     [--boards N] [--models-dir DIR] [--seed S] [--real-board PATH]... [--no-examples] \
+                     [--keep-placement] [--guided-ai BASE_URL MODEL KEY_ENV | --guided-replay DIR] [--guided-limit N] [--out FILE]"
                 )
                 .into());
             }
@@ -273,23 +370,35 @@ pub fn run_bench(args: &[String]) -> Result<()> {
     let cases = collect_cases(boards, seed, include_examples, &real_boards)?;
     let profile = load_routing_profile()?;
 
-    let arms = vec![
+    let mut arms = vec![
         eval_arm("no-plan", &cases, &profile, false, None)?,
         eval_arm("no-model", &cases, &profile, true, None)?,
-        eval_arm("full", &cases, &profile, true, strategy.as_ref())?,
+        eval_arm("single-shot-ml", &cases, &profile, true, strategy.as_ref())?,
+        eval_neuro_loop_arm(
+            "neuro-loop",
+            &cases,
+            &profile,
+            strategy.as_ref(),
+            !keep_placement,
+        )?,
     ];
+    if let Some(ref gmode) = guided {
+        let subset = select_guided_subset(&cases, guided_limit);
+        arms.push(eval_guided_ai_arm("guided-ai", &subset, gmode)?);
+    }
 
     println!(
-        "A5 Route Benchmark ({} boards, models={})",
+        "A5 Neurosymbolic Route Benchmark ({} boards, models={}, L5_place={})",
         cases.len(),
         if models_loaded {
             "loaded"
         } else {
             "none (classical fallback)"
-        }
+        },
+        if keep_placement { "locked" } else { "enabled" }
     );
     println!(
-        "{:<10} {:>8} {:>5} {:>5} {:>6} {:>9} {:>7} {:>6} {:>7} {:>7} {:>7} {:>9} {:>8} {:>7}",
+        "{:<15} {:>8} {:>5} {:>5} {:>6} {:>9} {:>7} {:>6} {:>7} {:>7} {:>7} {:>9} {:>8} {:>7}",
         "arm",
         "clean%",
         "drc",
@@ -307,7 +416,7 @@ pub fn run_bench(args: &[String]) -> Result<()> {
     );
     for a in &arms {
         println!(
-            "{:<10} {:>7.1}% {:>5} {:>5} {:>6} {:>9.1} {:>7} {:>6} {:>6.1}% {:>7.3} {:>7.3} {:>9.1} {:>8.2} {:>7}",
+            "{:<15} {:>7.1}% {:>5} {:>5} {:>6} {:>9.1} {:>7} {:>6} {:>6.1}% {:>7.3} {:>7.3} {:>9.1} {:>8.2} {:>7}",
             a.arm,
             a.clean_pass_pct,
             a.total_drc_new,
@@ -323,6 +432,17 @@ pub fn run_bench(args: &[String]) -> Result<()> {
             a.inference_ms_total,
             if a.replay_identical { "ok" } else { "DIFF" }
         );
+        if a.repair_rounds_total > 0 || a.ai_requests_total > 0 {
+            println!(
+                "   -> boards={} repair_rounds={} proposals={} pin_swaps={} ai_reqs={} ai_tokens={}",
+                a.boards,
+                a.repair_rounds_total,
+                a.proposals_accepted_total,
+                a.pin_swaps_total,
+                a.ai_requests_total,
+                a.ai_tokens_total
+            );
+        }
     }
 
     if let Some(path) = out_json {
@@ -362,6 +482,7 @@ fn eval_arm(
     let mut solver_ms_total = 0.0;
     let mut inference_ms_total = 0.0;
     let mut replay_identical = true;
+    let mut boards_detail = Vec::with_capacity(cases.len());
 
     let mut brief = AutorouteBrief::default();
     brief.prefer_floorplan = prefer_floorplan;
@@ -406,6 +527,20 @@ fn eval_arm(
         corr_sum += craft.corridor_adherence;
         margin_sum += craft.clearance_margin_score;
         craft_sum += craft.craftsmanship_score;
+        boards_detail.push(BoardOutcome {
+            board_id: case.board_id.clone(),
+            stackup_layers: bare.stackup.layers().len(),
+            difficulty: case.difficulty.clone(),
+            clean_pass: plan.report.clean_pass,
+            drc_new: plan.report.findings_new.len(),
+            open_connections: plan.report.open_connections,
+            vias: plan.report.total_vias,
+            length_mm: plan.report.total_length_mm,
+            bends: craft.bend_count,
+            craftsmanship: craft.craftsmanship_score,
+            repair_rounds: None,
+            placement_option: None,
+        });
     }
 
     let denom = cases.len().max(1) as f64;
@@ -437,8 +572,334 @@ fn eval_arm(
         mean_craftsmanship,
         solver_ms_total,
         inference_ms_total,
+        repair_rounds_total: 0,
+        proposals_accepted_total: 0,
+        pin_swaps_total: 0,
+        ai_requests_total: 0,
+        ai_tokens_total: 0,
         lex_score,
         replay_identical,
+        boards_detail,
+    })
+}
+
+fn eval_neuro_loop_arm(
+    arm_name: &str,
+    cases: &[BoardCase],
+    profile: &RoutingProfile,
+    strategy: Option<&RoutingStrategy>,
+    optimize_placement: bool,
+) -> Result<ArmSummary> {
+    let mut clean_pass_count = 0usize;
+    let mut total_drc_new = 0usize;
+    let mut total_open_conns = 0usize;
+    let mut total_vias = 0usize;
+    let mut total_length_mm = 0.0;
+    let mut total_bends = 0usize;
+    let mut total_micro_jogs = 0usize;
+    let mut corr_sum = 0.0;
+    let mut margin_sum = 0.0;
+    let mut craft_sum = 0.0;
+    let mut solver_ms_total = 0.0;
+    let mut inference_ms_total = 0.0;
+    let mut repair_rounds_total = 0usize;
+    let mut proposals_accepted_total = 0usize;
+    let mut pin_swaps_total = 0usize;
+    let mut replay_identical = true;
+    let mut boards_detail = Vec::with_capacity(cases.len());
+
+    let mut opts = NeuroLoopOptions::default();
+    opts.optimize_placement = optimize_placement;
+
+    for (idx, case) in cases.iter().enumerate() {
+        let mut bare = case.project.clone();
+        bare.tracks.retain(|t| t.locked);
+        bare.vias.retain(|v| v.locked);
+
+        if let Some(strat) = strategy {
+            inference_ms_total += measure_inference_ms(&bare, profile, strat);
+        }
+
+        let t0 = Instant::now();
+        let (routed, rep) = run_neurosymbolic_route_loop(&bare, profile, strategy, &opts)?;
+        solver_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+
+        if idx == 0 {
+            let (routed2, rep2) = run_neurosymbolic_route_loop(&bare, profile, strategy, &opts)?;
+            if routed.tracks != routed2.tracks
+                || routed.vias != routed2.vias
+                || rep.final_report.clean_pass != rep2.final_report.clean_pass
+            {
+                replay_identical = false;
+            }
+        }
+
+        let final_rep = &rep.final_report;
+        let craft = &rep.craftsmanship;
+        if final_rep.clean_pass {
+            clean_pass_count += 1;
+        }
+        total_drc_new += final_rep.findings_new.len();
+        total_open_conns += final_rep.open_connections;
+        total_vias += final_rep.total_vias;
+        total_length_mm += final_rep.total_length_mm;
+        total_bends += craft.bend_count;
+        total_micro_jogs += craft.micro_jog_count;
+        corr_sum += craft.corridor_adherence;
+        margin_sum += craft.clearance_margin_score;
+        craft_sum += craft.craftsmanship_score;
+        repair_rounds_total += rep.repair_rounds_run;
+        proposals_accepted_total += rep.proposals_accepted;
+        pin_swaps_total += rep.pin_swaps_applied;
+        boards_detail.push(BoardOutcome {
+            board_id: case.board_id.clone(),
+            stackup_layers: bare.stackup.layers().len(),
+            difficulty: case.difficulty.clone(),
+            clean_pass: final_rep.clean_pass,
+            drc_new: final_rep.findings_new.len(),
+            open_connections: final_rep.open_connections,
+            vias: final_rep.total_vias,
+            length_mm: final_rep.total_length_mm,
+            bends: craft.bend_count,
+            craftsmanship: craft.craftsmanship_score,
+            repair_rounds: Some(rep.repair_rounds_run),
+            placement_option: rep.placement_option_used.clone(),
+        });
+    }
+
+    let denom = cases.len().max(1) as f64;
+    let mean_corridor_adherence = corr_sum / denom;
+    let mean_clearance_margin = margin_sum / denom;
+    let mean_craftsmanship = craft_sum / denom;
+    let lex_score = [
+        clean_pass_count as f64,
+        -(total_drc_new as f64),
+        -(total_open_conns as f64),
+        (mean_craftsmanship * 1000.0).round() / 1000.0,
+        -(total_vias as f64),
+        -(total_length_mm * 10.0).round() / 10.0,
+    ];
+
+    Ok(ArmSummary {
+        arm: arm_name.into(),
+        boards: cases.len(),
+        clean_pass_count,
+        clean_pass_pct: 100.0 * clean_pass_count as f64 / denom,
+        total_drc_new,
+        total_open_conns,
+        total_vias,
+        total_length_mm,
+        total_bends,
+        total_micro_jogs,
+        mean_corridor_adherence,
+        mean_clearance_margin,
+        mean_craftsmanship,
+        solver_ms_total,
+        inference_ms_total,
+        repair_rounds_total,
+        proposals_accepted_total,
+        pin_swaps_total,
+        ai_requests_total: 0,
+        ai_tokens_total: 0,
+        lex_score,
+        replay_identical,
+        boards_detail,
+    })
+}
+
+fn select_guided_subset<'a>(cases: &'a [BoardCase], limit: usize) -> Vec<&'a BoardCase> {
+    let mut picked: Vec<&BoardCase> = Vec::new();
+    // Always prioritize real example boards first.
+    for c in cases {
+        if c.difficulty == "real" && picked.len() < limit {
+            picked.push(c);
+        }
+    }
+    // Then pick stratified representatives across 8L, 6L, 4L, 2L.
+    for target_layers in [8usize, 6, 4, 2] {
+        for c in cases {
+            if picked.len() >= limit {
+                break;
+            }
+            if c.difficulty != "real"
+                && c.project.stackup.layers().len() == target_layers
+                && !picked.iter().any(|p| p.board_id == c.board_id)
+            {
+                picked.push(c);
+                break;
+            }
+        }
+    }
+    for c in cases {
+        if picked.len() >= limit {
+            break;
+        }
+        if !picked.iter().any(|p| p.board_id == c.board_id) {
+            picked.push(c);
+        }
+    }
+    picked
+}
+
+fn eval_guided_ai_arm(
+    arm_name: &str,
+    cases: &[&BoardCase],
+    mode: &GuidedMode,
+) -> Result<ArmSummary> {
+    #[derive(serde::Deserialize)]
+    struct GuidedRes {
+        clean_pass: bool,
+        drc_new: usize,
+        open_connections: usize,
+        total_vias: usize,
+        total_length_mm: f64,
+        bend_count: usize,
+        micro_jog_count: usize,
+        corridor_adherence: f64,
+        clearance_margin_score: f64,
+        craftsmanship_score: f64,
+        elapsed_ms: f64,
+        requests: u32,
+        estimated_prompt_tokens: u64,
+        provider_input_tokens: u64,
+        provider_output_tokens: u64,
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let mut clean_pass_count = 0usize;
+    let mut total_drc_new = 0usize;
+    let mut total_open_conns = 0usize;
+    let mut total_vias = 0usize;
+    let mut total_length_mm = 0.0;
+    let mut total_bends = 0usize;
+    let mut total_micro_jogs = 0usize;
+    let mut corr_sum = 0.0;
+    let mut margin_sum = 0.0;
+    let mut craft_sum = 0.0;
+    let mut solver_ms_total = 0.0;
+    let mut ai_requests_total = 0u32;
+    let mut ai_tokens_total = 0u64;
+    let mut boards_detail = Vec::with_capacity(cases.len());
+
+    let repo_root = root()?;
+    for case in cases {
+        let board_file = tmp.path().join(format!("{}.sparksmith", case.board_id));
+        let editor_file = sparksmith_core::format::EditorFile {
+            project: case.project.clone(),
+            ..Default::default()
+        };
+        sparksmith_io::write_project(&board_file, &editor_file)?;
+        let out_dir = tmp.path().join(format!("run_{}", case.board_id));
+
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(&repo_root)
+            .args(["run", "--quiet", "-p", "sparksmith-agent-bench", "--", "route-guided"]);
+        match mode {
+            GuidedMode::Live {
+                base_url,
+                model,
+                key_var,
+            } => {
+                cmd.arg("live")
+                    .arg(&board_file)
+                    .arg(&out_dir)
+                    .arg(base_url)
+                    .arg(model)
+                    .arg(key_var);
+            }
+            GuidedMode::Replay { trace_dir } => {
+                let trace_file = trace_dir.join(format!("{}.jsonl", case.board_id));
+                cmd.arg("replay")
+                    .arg(&board_file)
+                    .arg(&out_dir)
+                    .arg(&trace_file);
+            }
+        }
+        let output = cmd.output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("guided-ai failed on {}: {stderr}", case.board_id).into());
+        }
+        let stdout = String::from_utf8(output.stdout)?;
+        let line = stdout
+            .lines()
+            .rev()
+            .find(|l| l.trim().starts_with('{'))
+            .ok_or("guided-ai produced no JSON summary line")?;
+        let res: GuidedRes = serde_json::from_str(line)?;
+        if res.clean_pass {
+            clean_pass_count += 1;
+        }
+        total_drc_new += res.drc_new;
+        total_open_conns += res.open_connections;
+        total_vias += res.total_vias;
+        total_length_mm += res.total_length_mm;
+        total_bends += res.bend_count;
+        total_micro_jogs += res.micro_jog_count;
+        corr_sum += res.corridor_adherence;
+        margin_sum += res.clearance_margin_score;
+        craft_sum += res.craftsmanship_score;
+        solver_ms_total += res.elapsed_ms;
+        ai_requests_total = ai_requests_total.saturating_add(res.requests);
+        let tok = if res.provider_input_tokens + res.provider_output_tokens > 0 {
+            res.provider_input_tokens + res.provider_output_tokens
+        } else {
+            res.estimated_prompt_tokens
+        };
+        ai_tokens_total = ai_tokens_total.saturating_add(tok);
+        boards_detail.push(BoardOutcome {
+            board_id: case.board_id.clone(),
+            stackup_layers: case.project.stackup.layers().len(),
+            difficulty: case.difficulty.clone(),
+            clean_pass: res.clean_pass,
+            drc_new: res.drc_new,
+            open_connections: res.open_connections,
+            vias: res.total_vias,
+            length_mm: res.total_length_mm,
+            bends: res.bend_count,
+            craftsmanship: res.craftsmanship_score,
+            repair_rounds: None,
+            placement_option: None,
+        });
+    }
+
+    let denom = cases.len().max(1) as f64;
+    let mean_corridor_adherence = corr_sum / denom;
+    let mean_clearance_margin = margin_sum / denom;
+    let mean_craftsmanship = craft_sum / denom;
+    let lex_score = [
+        clean_pass_count as f64,
+        -(total_drc_new as f64),
+        -(total_open_conns as f64),
+        (mean_craftsmanship * 1000.0).round() / 1000.0,
+        -(total_vias as f64),
+        -(total_length_mm * 10.0).round() / 10.0,
+    ];
+
+    Ok(ArmSummary {
+        arm: arm_name.into(),
+        boards: cases.len(),
+        clean_pass_count,
+        clean_pass_pct: 100.0 * clean_pass_count as f64 / denom,
+        total_drc_new,
+        total_open_conns,
+        total_vias,
+        total_length_mm,
+        total_bends,
+        total_micro_jogs,
+        mean_corridor_adherence,
+        mean_clearance_margin,
+        mean_craftsmanship,
+        solver_ms_total,
+        inference_ms_total: 0.0,
+        repair_rounds_total: 0,
+        proposals_accepted_total: 0,
+        pin_swaps_total: 0,
+        ai_requests_total,
+        ai_tokens_total,
+        lex_score,
+        replay_identical: matches!(mode, GuidedMode::Replay { .. }),
+        boards_detail,
     })
 }
 
