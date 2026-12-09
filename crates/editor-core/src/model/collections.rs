@@ -50,6 +50,9 @@ macro_rules! collections {
             (sheets.uses; 3; _; {crate::format::order::by_path}),
             (sheets.locals; 3; [|r| [r.id]]; [|r| r.id]),
             (drawings; 2; [|r| [r.id]]; [|r| r.id]),
+            (buses; 2; [|r| [r.id.0]]; [|r| r.id]),
+            (bus_entries; 2; [|r| [r.id.0]]; [|r| r.id]),
+            (harnesses; 2; _; [|r| r.name.to_lowercase()]),
             // The interface's slot table is append-only; validation keeps
             // its order.
             (interface; 2; _; _),

@@ -296,7 +296,7 @@ fn the_declared_orders_are_pinned() {
             &records::SHEET,
             Some("label"),
             &[
-                "id", "type", "name", "kind", "position", "rotation", "manual",
+                "id", "type", "name", "kind", "position", "rotation", "manual", "bus",
             ],
         ),
     ];

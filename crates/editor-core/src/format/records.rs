@@ -146,7 +146,7 @@ pub const SHEET: Collection = Collection {
         RecordOrder {
             kind: Some("label"),
             fields: &[
-                "id", "type", "name", "kind", "position", "rotation", "manual",
+                "id", "type", "name", "kind", "position", "rotation", "manual", "bus",
             ],
         },
         RecordOrder {

@@ -354,6 +354,185 @@ pub struct Label {
     /// (`schematic::labels::attached_pin`, `schematic::scene::sheet_labels`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub manual: bool,
+    /// Bus or harness kind when this label names a vector bus or harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<BusKind>,
+}
+
+/// A schematic bus identity (shares the project's global object ID allocator).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    Hash,
+)]
+#[serde(transparent)]
+pub struct BusId(pub Id);
+
+impl std::fmt::Display for BusId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// A schematic bus-entry identity (shares the project's global object ID allocator).
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+    Hash,
+)]
+#[serde(transparent)]
+pub struct BusEntryId(pub Id);
+
+impl std::fmt::Display for BusEntryId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+/// What signals a schematic bus spine, bus label or bus sheet pin carries.
+#[derive(
+    Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BusKind {
+    /// An indexed vector bus such as `DATA[0..7]` or `DATA[7..0]`.
+    Vector {
+        base: String,
+        start: u16,
+        end: u16,
+    },
+    /// A named harness referencing a project [`HarnessDefinition`].
+    Harness { name: String },
+}
+
+impl BusKind {
+    /// Canonical display string (`DATA[0..7]` or `SPI1`).
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Vector { base, start, end } => format!("{base}[{start}..{end}]"),
+            Self::Harness { name } => name.clone(),
+        }
+    }
+
+    /// Lowercased matching key (base name for a vector bus, harness name for a harness).
+    pub fn match_key(&self) -> String {
+        match self {
+            Self::Vector { base, .. } => base.to_lowercase(),
+            Self::Harness { name } => name.to_lowercase(),
+        }
+    }
+
+    /// Width of a vector bus (`|end - start| + 1`); `None` for a harness.
+    pub fn vector_width(&self) -> Option<usize> {
+        match self {
+            Self::Vector { start, end, .. } => {
+                Some(usize::from(start.abs_diff(*end)).saturating_add(1))
+            }
+            Self::Harness { .. } => None,
+        }
+    }
+}
+
+/// A schematic bus spine: a polyline in whole nanometres carrying a vector of
+/// signals or a named harness.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Bus {
+    pub id: BusId,
+    #[serde(default, skip_serializing_if = "SheetId::is_first")]
+    pub sheet: SheetId,
+    pub points: Vec<PointNm>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub kind: BusKind,
+}
+
+/// A 45-degree bus entry connecting a wire or label onto a bus spine.
+/// `at` is the entry origin and `at + delta` is its opposite end.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BusEntry {
+    pub id: BusEntryId,
+    #[serde(default, skip_serializing_if = "SheetId::is_first")]
+    pub sheet: SheetId,
+    pub at: PointNm,
+    pub delta: PointNm,
+    pub bus: BusId,
+    pub member: String,
+}
+
+impl BusEntry {
+    /// The opposite end `at + delta` in whole nanometres, if within sheet range.
+    pub fn end_nm(&self) -> Option<[i64; 2]> {
+        let x = self.at.x_nm.get().checked_add(self.delta.x_nm.get())?;
+        let y = self.at.y_nm.get().checked_add(self.delta.y_nm.get())?;
+        Some([x, y])
+    }
+
+    /// The origin `at` in whole nanometres.
+    pub fn at_nm(&self) -> [i64; 2] {
+        [self.at.x_nm.get(), self.at.y_nm.get()]
+    }
+}
+
+/// The kind of one member inside a [`HarnessDefinition`].
+#[derive(
+    Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum HarnessMemberKind {
+    /// A single scalar signal (e.g. `SCK`, `MOSI`).
+    #[default]
+    Signal,
+    /// A vector sub-bus (e.g. `DATA[0..7]`).
+    Vector { start: u16, end: u16 },
+    /// A nested harness referencing another [`HarnessDefinition`] by name.
+    Harness { harness: String },
+}
+
+/// One named member of a [`HarnessDefinition`].
+#[derive(
+    Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessMember {
+    pub name: String,
+    #[serde(default)]
+    pub kind: HarnessMemberKind,
+}
+
+impl HarnessMember {
+    /// A simple scalar signal member.
+    pub fn signal(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: HarnessMemberKind::Signal,
+        }
+    }
+
+    /// A vector sub-bus member.
+    pub fn vector(name: impl Into<String>, start: u16, end: u16) -> Self {
+        Self {
+            name: name.into(),
+            kind: HarnessMemberKind::Vector { start, end },
+        }
+    }
+
+    /// A nested harness member.
+    pub fn nested(name: impl Into<String>, harness: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            kind: HarnessMemberKind::Harness {
+                harness: harness.into(),
+            },
+        }
+    }
+}
+
+/// A project-level named harness definition (e.g. `SPI1{SCK,MOSI,MISO,CS}`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HarnessDefinition {
+    pub name: String,
+    pub members: Vec<HarnessMember>,
 }
 
 /// Which edge of a sheet symbol a sheet pin sits on.
@@ -381,6 +560,9 @@ pub struct SheetPin {
     /// Distance along the side from the symbol's top-left corner (left and
     /// right sides: downward; top and bottom: rightward).
     pub offset_nm: Nm,
+    /// Bus or harness kind when this sheet pin carries a vector bus or harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bus: Option<BusKind>,
 }
 
 impl SheetPin {
@@ -418,20 +600,24 @@ impl SheetSymbol {
     pub fn size_mm(&self) -> Point {
         self.size.to_mm_f64()
     }
+    /// Where a pin's connection point sits on the sheet, in whole nanometres.
+    pub fn pin_position_nm(&self, pin: &SheetPin) -> [i64; 2] {
+        let (x, y) = (self.position.x_nm.get(), self.position.y_nm.get());
+        let (w, h) = (self.size.x_nm.get(), self.size.y_nm.get());
+        let offset = pin.offset_nm.get();
+        match pin.side {
+            SheetSide::Left => [x, y - offset],
+            SheetSide::Right => [x + w, y - offset],
+            SheetSide::Top => [x + offset, y],
+            SheetSide::Bottom => [x + offset, y - h],
+        }
+    }
     /// Where a pin's connection point sits on the sheet, mm.
     pub fn pin_position(&self, pin: &SheetPin) -> Point {
         // Each term is within ±2e9 nm: the i64 sums cannot overflow, and
         // the conversion of the exact sum is exact to the nearest f64.
         let mm = |nm: i64| nm as f64 / crate::units::NM_PER_MM as f64;
-        let (x, y) = (self.position.x_nm.get(), self.position.y_nm.get());
-        let (w, h) = (self.size.x_nm.get(), self.size.y_nm.get());
-        let offset = pin.offset_nm.get();
-        let [px, py] = match pin.side {
-            SheetSide::Left => [x, y - offset],
-            SheetSide::Right => [x + w, y - offset],
-            SheetSide::Top => [x + offset, y],
-            SheetSide::Bottom => [x + offset, y - h],
-        };
+        let [px, py] = self.pin_position_nm(pin);
         [mm(px), mm(py)]
     }
 }

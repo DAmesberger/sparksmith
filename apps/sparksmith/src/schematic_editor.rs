@@ -188,6 +188,10 @@ enum Subject {
     SheetTool,
     /// The No connect tool.
     NoConnectTool,
+    /// The Bus tool.
+    BusTool,
+    /// The 45-degree Bus entry tool.
+    BusEntryTool,
     /// A note, line or rectangle tool.
     DrawTool(DrawTool),
     /// Nothing selected: the sheet.
@@ -200,6 +204,10 @@ enum Tool {
     Select,
     Place,
     Wire,
+    /// Draw a schematic bus spine carrying a vector or named harness.
+    Bus,
+    /// Place a 45-degree bus entry tapping a member signal from a bus spine.
+    BusEntry,
     /// Put junction points on wires and crossings, or remove them.
     Junction,
     /// Mark pins intentionally unused (no-connect), or clear the mark.
@@ -1223,6 +1231,14 @@ impl SchematicEditor {
                             .enabled(!reviewing)
                             .selected(self.tool == Tool::Wire)
                             .tip("Connect two terminals"),
+                        Button::new("bus", "line", "Bus")
+                            .enabled(!reviewing)
+                            .selected(self.tool == Tool::Bus)
+                            .tip("Draw a vector bus (DATA[0..7]) or named harness"),
+                        Button::new("bus-entry", "line", "Bus entry")
+                            .enabled(!reviewing)
+                            .selected(self.tool == Tool::BusEntry)
+                            .tip("Tap a 45-degree member entry from a bus spine"),
                         Button::new("junction", "point", "Junction")
                             .enabled(!reviewing)
                             .selected(self.tool == Tool::Junction)
@@ -1330,6 +1346,8 @@ impl SchematicEditor {
             "select" => Tool::Select,
             "place" => Tool::Place,
             "wire" => Tool::Wire,
+            "bus" => Tool::Bus,
+            "bus-entry" => Tool::BusEntry,
             "junction" => Tool::Junction,
             "no-connect" => Tool::NoConnect,
             "label" => Tool::Label(LabelTool::Local),
@@ -1431,6 +1449,8 @@ impl SchematicEditor {
         match self.tool {
             Tool::Place => Subject::Place,
             Tool::Wire | Tool::Junction => Subject::Wiring,
+            Tool::Bus => Subject::BusTool,
+            Tool::BusEntry => Subject::BusEntryTool,
             Tool::NoConnect => Subject::NoConnectTool,
             Tool::Label(tool) => Subject::LabelTool(tool),
             Tool::SheetSymbol => Subject::SheetTool,
@@ -1476,6 +1496,8 @@ impl SchematicEditor {
                 Header::new("point", "Junction point", "Tool")
             }
             Subject::Wiring => Header::new("line", "Wire", "Tool"),
+            Subject::BusTool => Header::new("line", "Bus", "Tool"),
+            Subject::BusEntryTool => Header::new("line", "Bus entry", "Tool"),
             Subject::Item(item) => items_card::header(project, item),
             Subject::LabelTool(tool) => Header::new("point", tool.title(), "Tool"),
             Subject::SheetTool => Header::new("folder", "Sheet symbol", "Tool"),
@@ -1814,6 +1836,14 @@ impl SchematicEditor {
             }
             Subject::Wiring => {
                 self.wiring_section(ui, project);
+                None
+            }
+            Subject::BusTool => {
+                self.bus_tool_section(ui, project);
+                None
+            }
+            Subject::BusEntryTool => {
+                self.bus_entry_tool_section(ui, project);
                 None
             }
             Subject::Item(item) => self.item_section(ui, engine, item),
@@ -2561,6 +2591,23 @@ impl SchematicEditor {
                 let stroke = Stroke::new(1.5, if extra_pins > 0 { t.error } else { t.accent });
                 painter.add(egui::Shape::line(path.drawn, stroke));
             }
+            if self.tool == Tool::Bus
+                && let Some(from) = self.draw_from
+            {
+                let end = world(pointer);
+                let width = (schematic::scene::BUS_MM as f32 * scale).max(3.0);
+                painter.line_segment([screen(from), screen(end)], Stroke::new(width, t.accent));
+            }
+            if self.tool == Tool::BusEntry {
+                let spine = world(pointer);
+                let d = self.drafts.bus_entry_delta_mm;
+                let entry_at = [spine[0] - d[0], spine[1] - d[1]];
+                let width = (schematic::scene::BUS_ENTRY_MM as f32 * scale).max(1.5);
+                painter.line_segment(
+                    [screen(entry_at), screen(spine)],
+                    Stroke::new(width, t.accent),
+                );
+            }
         }
         // Hovering a path highlights it, in the order a click picks: a pin
         // or symbol goes first.
@@ -2692,6 +2739,12 @@ impl SchematicEditor {
                             ..request
                         })));
                     }
+                }
+                Tool::Bus => {
+                    output = self.bus_tool_click(project, world(pointer));
+                }
+                Tool::BusEntry => {
+                    output = self.bus_entry_click(project, world(pointer));
                 }
                 Tool::Label(_) => {
                     let landing = target_at(pointer)
@@ -3208,6 +3261,14 @@ fn canvas_hint(editor: &SchematicEditor, project: &Project) -> Option<String> {
             "Click adds a corner · a pin or wire ends · double-click or Esc ends here".to_owned()
         }
         Tool::Wire => "Click a pin, wire or empty space to start".to_owned(),
+        Tool::Bus if editor.draw_from.is_some() => {
+            "Click the other end of the bus · Esc cancels".to_owned()
+        }
+        Tool::Bus => "Click to start a bus spine · Esc ends".to_owned(),
+        Tool::BusEntry => format!(
+            "Click a bus spine to tap {} · Esc ends",
+            editor.drafts.bus_entry_member
+        ),
         Tool::Junction => {
             "Click a wire or a crossing to join there · click a junction point to remove it · Esc ends"
                 .to_owned()
@@ -3399,6 +3460,50 @@ impl SchematicEditor {
         let [x, y] = b.center();
         // Sheet y is up, screen y down.
         self.pan = -Vec2::new(x as f32, -(y as f32)) * self.scale;
+    }
+
+    /// The Bus tool's card: vector or harness specification.
+    fn bus_tool_section(&mut self, ui: &mut egui::Ui, project: &Project) {
+        kit::section(ui, "bus-tool", "Bus", true, None, |ui| {
+            let response = kit::text_row(ui, "Bus", &mut self.drafts.bus_spec);
+            if self.drafts.bus_kind(project).is_none() {
+                kit::field_error(
+                    ui,
+                    &response,
+                    "Use vector syntax (DATA[0..7]) or a harness name (SPI1).",
+                    true,
+                );
+            }
+            kit::hint(
+                ui,
+                "Vector or harness spine",
+                "Click two points to draw a bus spine. Supports DATA[0..7], DATA[7..0], or a named harness.",
+            );
+        });
+    }
+
+    /// The Bus entry tool's card: next member tap with automatic stepping.
+    fn bus_entry_tool_section(&mut self, ui: &mut egui::Ui, project: &Project) {
+        kit::section(ui, "bus-entry-tool", "Bus entry", true, None, |ui| {
+            let _ = kit::text_row(ui, "Next member", &mut self.drafts.bus_entry_member);
+            if let Some(bus) = self
+                .drafts
+                .bus_entry_bus
+                .and_then(|id| project.bus(id))
+                .filter(|b| b.sheet == self.sheet)
+            {
+                let name = bus
+                    .label
+                    .as_deref()
+                    .map_or_else(|| bus.kind.display_name(), str::to_owned);
+                kit::value_row(ui, "Bus", &name);
+            }
+            kit::hint(
+                ui,
+                "45-degree tap with auto-increment",
+                "Placing DATA[0] primes DATA[1] next; on a harness it steps through each defined member.",
+            );
+        });
     }
 
     /// The Wire tool's card: where the wire starts, and one hint line.
@@ -5583,6 +5688,113 @@ mod tests {
             circles < 25_000,
             "zoomed-out schematic grid painted {circles} circles in one frame"
         );
+        Ok(())
+    }
+
+    /// Bus tool draws a thick bus spine + label badge, and BusEntry tool
+    /// places 45-degree stubs while auto-incrementing vector and harness members.
+    #[test]
+    fn bus_tool_and_auto_incrementing_bus_entry_tool() -> Result<(), Box<dyn std::error::Error>> {
+        let mut engine = Engine::default();
+        let mut editor = SchematicEditor::default();
+
+        // 1. Arm Tool::Bus and place DATA[0..7] with two clicks.
+        assert!(editor.on_tool("bus", &engine).is_none());
+        assert_eq!(editor.tool, Tool::Bus);
+        assert_eq!(editor.drafts.bus_spec, "DATA[0..7]");
+        assert!(editor.bus_tool_click(engine.project(), [0.0, 0.0]).is_none());
+        let add_bus = editor
+            .bus_tool_click(engine.project(), [30.0, 0.0])
+            .ok_or("expected AddBus operation")?;
+        engine.apply(engine.revision(), add_bus)?;
+        assert_eq!(engine.project().buses.len(), 1);
+        let bus = &engine.project().buses[0];
+        let drawing = sparksmith_core::schematic::scene::bus(bus);
+        assert!(
+            drawing
+                .strokes
+                .iter()
+                .any(|s| s.width >= sparksmith_core::schematic::scene::BUS_MM),
+            "expected distinct thicker bus stroke"
+        );
+        assert!(
+            drawing.texts.iter().any(|t| t.text == "DATA[0..7]"),
+            "expected bus label badge"
+        );
+
+        // 2. Arm Tool::BusEntry and verify DATA[0] -> DATA[1] -> DATA[2] auto-increment.
+        assert!(editor.on_tool("bus-entry", &engine).is_none());
+        assert_eq!(editor.tool, Tool::BusEntry);
+        assert_eq!(editor.drafts.bus_entry_member, "DATA[0]");
+
+        let op0 = editor
+            .bus_entry_click(engine.project(), [5.0, 0.0])
+            .ok_or("expected first BusEntry")?;
+        assert_eq!(editor.drafts.bus_entry_member, "DATA[1]");
+        engine.apply(engine.revision(), op0)?;
+
+        let op1 = editor
+            .bus_entry_click(engine.project(), [10.0, 0.0])
+            .ok_or("expected second BusEntry")?;
+        assert_eq!(editor.drafts.bus_entry_member, "DATA[2]");
+        engine.apply(engine.revision(), op1)?;
+
+        let members: Vec<&str> = engine
+            .project()
+            .bus_entries
+            .iter()
+            .map(|e| e.member.as_str())
+            .collect();
+        assert_eq!(members, vec!["DATA[0]", "DATA[1]"]);
+
+        // 3. Define harness SPI1{SCK,MOSI,MISO,CS}, place a harness bus, and step all 4 members.
+        engine.apply(
+            engine.revision(),
+            Operation::Schematic(SchematicCommand::DefineHarness {
+                name: "SPI1".into(),
+                members: vec![
+                    sparksmith_core::HarnessMember::signal("SCK"),
+                    sparksmith_core::HarnessMember::signal("MOSI"),
+                    sparksmith_core::HarnessMember::signal("MISO"),
+                    sparksmith_core::HarnessMember::signal("CS"),
+                ],
+            }),
+        )?;
+        assert!(editor.on_tool("bus", &engine).is_none());
+        editor.drafts.bus_spec = "SPI1".into();
+        assert!(
+            editor
+                .bus_tool_click(engine.project(), [0.0, 20.0])
+                .is_none()
+        );
+        let add_spi = editor
+            .bus_tool_click(engine.project(), [30.0, 20.0])
+            .ok_or("expected AddBus for SPI1")?;
+        engine.apply(engine.revision(), add_spi)?;
+        assert_eq!(editor.drafts.bus_entry_member, "SPI1.SCK");
+
+        assert!(editor.on_tool("bus-entry", &engine).is_none());
+        let expected_spi = ["SPI1.SCK", "SPI1.MOSI", "SPI1.MISO", "SPI1.CS"];
+        for (i, want) in expected_spi.iter().enumerate() {
+            assert_eq!(editor.drafts.bus_entry_member, *want);
+            let op = editor
+                .bus_entry_click(engine.project(), [5.0 + i as f64 * 5.0, 20.0])
+                .ok_or("expected harness BusEntry")?;
+            engine.apply(engine.revision(), op)?;
+        }
+        assert_eq!(editor.drafts.bus_entry_member, "SPI1.SCK");
+        let spi_placed: Vec<&str> = engine
+            .project()
+            .bus_entries
+            .iter()
+            .skip(2)
+            .map(|e| e.member.as_str())
+            .collect();
+        assert_eq!(spi_placed, expected_spi);
+
+        // Render one headless frame to verify painting buses and bus entries does not panic.
+        let ctx = egui::Context::default();
+        let _ = workspace_frame(&mut editor, &engine, &ctx, Vec::new());
         Ok(())
     }
 }

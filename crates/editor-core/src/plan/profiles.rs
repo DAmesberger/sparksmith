@@ -1956,6 +1956,7 @@ mod tests {
             position: PointNm::default(),
             rotation: Rotation::R0,
             manual: false,
+            bus: None,
         });
         project.wires.push(Wire {
             id: wire_id,

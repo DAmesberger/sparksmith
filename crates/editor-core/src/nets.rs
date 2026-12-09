@@ -14,10 +14,12 @@
 use crate::diagnostics::{Error, ObjectRef, Result};
 use crate::ids::{Endpoint, Id, SheetId};
 use crate::model::sheet::SheetPath;
-use crate::model::{LabelKind, Net, Project, WireEnd};
+use crate::model::{BusId, LabelKind, Net, Project, WireEnd};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub mod bus;
 
 /// What a reconciliation did to net identities.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -77,8 +79,42 @@ pub fn accounted_for(project: &Project, terminal: Endpoint) -> bool {
 /// labels and power ports of one name everywhere, and a sheet pin with the
 /// hierarchical labels of its name on the child sheet. Names compare
 /// ASCII-case-insensitively, as net names do.
+/// Virtual per-member connectivity node for buses, bus labels and bus sheet pins.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BusNodeKey {
+    Bus {
+        scope: usize,
+        bus: BusId,
+        member: String,
+    },
+    Label {
+        scope: usize,
+        label: Id,
+        member: String,
+    },
+    SheetPin {
+        scope: usize,
+        pin: Id,
+        member: String,
+    },
+}
+
+type BusLabelGroupKey = (Option<(usize, SheetId)>, String, String);
+
+/// Canonical bus-member naming hint attached to a virtual bus node.
+#[derive(Clone, Debug)]
+struct BusMemberHint {
+    node: usize,
+    name: String,
+    sheet: SheetId,
+    path: SheetPath,
+    is_global: bool,
+}
+
 struct Nodes {
     index: BTreeMap<(usize, WireEnd), usize>,
+    bus_index: BTreeMap<BusNodeKey, usize>,
+    bus_hints: Vec<BusMemberHint>,
     parent: Vec<usize>,
 }
 
@@ -122,9 +158,19 @@ impl Nodes {
         })
     }
 
+    fn insert_bus(&mut self, key: BusNodeKey) -> usize {
+        *self.bus_index.entry(key).or_insert_with(|| {
+            let at = self.parent.len();
+            self.parent.push(at);
+            at
+        })
+    }
+
     fn new(project: &Project, terminals: &BTreeSet<Endpoint>) -> Self {
         let mut nodes = Self {
             index: BTreeMap::new(),
+            bus_index: BTreeMap::new(),
+            bus_hints: Vec::new(),
             parent: Vec::new(),
         };
         for pin in terminals {
@@ -132,6 +178,12 @@ impl Nodes {
         }
         let scopes = scopes(project);
         let on = |sheet: SheetId| scopes.get(&sheet).into_iter().flatten().copied();
+        let scope_path = |scope: usize, sheet: SheetId| {
+            scope
+                .checked_sub(1)
+                .and_then(|i| project.sheets.uses.get(i))
+                .map_or_else(|| SheetPath::root(sheet), |u| u.path.clone())
+        };
         for j in &project.junctions {
             for scope in on(j.sheet) {
                 nodes.insert((scope, WireEnd::junction(j.id)));
@@ -140,6 +192,9 @@ impl Nodes {
         let mut names = BTreeMap::new();
         let mut ports = BTreeMap::new();
         for label in &project.labels {
+            if label.bus.is_some() {
+                continue;
+            }
             for scope in on(label.sheet) {
                 let name = label.name.to_lowercase();
                 let at = nodes.insert((scope, WireEnd::label(label.id)));
@@ -162,12 +217,12 @@ impl Nodes {
             .collect();
         for symbol in &project.sheet_symbols {
             for scope in on(symbol.sheet) {
-                let parent = scope
-                    .checked_sub(1)
-                    .and_then(|i| project.sheets.uses.get(i))
-                    .map_or_else(|| SheetPath::root(symbol.sheet), |u| u.path.clone());
+                let parent = scope_path(scope, symbol.sheet);
                 let child = child_scopes.get(&parent.child(symbol.id));
                 for pin in &symbol.pins {
+                    if pin.bus.is_some() {
+                        continue;
+                    }
                     let at = nodes.insert((scope, WireEnd::sheet_pin(pin.id)));
                     if let Some(port) =
                         child.and_then(|c| ports.get(&(*c, pin.name.to_lowercase())))
@@ -177,6 +232,282 @@ impl Nodes {
                 }
             }
         }
+
+        // Virtual per-member connectivity nodes for buses, bus entries, global bus
+        // labels, and hierarchical bus ports/sheet pins.
+        let has_bus_features = !project.buses.is_empty()
+            || !project.bus_entries.is_empty()
+            || project.labels.iter().any(|l| l.bus.is_some())
+            || project
+                .sheet_symbols
+                .iter()
+                .any(|s| s.pins.iter().any(|p| p.bus.is_some()));
+        if has_bus_features {
+            // 1. Expand each bus spine into virtual per-member nodes.
+            let mut bus_members: BTreeMap<BusId, Vec<String>> = BTreeMap::new();
+            for b in &project.buses {
+                if let Some(members) =
+                    bus::expand_bus_kind(&b.kind, b.label.as_deref(), &project.harnesses)
+                {
+                    for scope in on(b.sheet) {
+                        for m in &members {
+                            nodes.insert_bus(BusNodeKey::Bus {
+                                scope,
+                                bus: b.id,
+                                member: m.to_lowercase(),
+                            });
+                        }
+                    }
+                    bus_members.insert(b.id, members);
+                }
+            }
+
+            // 2. Connect touching buses or same-sheet identically labeled buses per member.
+            for (i, a) in project.buses.iter().enumerate() {
+                let Some(members_a) = bus_members.get(&a.id) else {
+                    continue;
+                };
+                for b in project.buses.iter().skip(i + 1) {
+                    if a.sheet != b.sheet {
+                        continue;
+                    }
+                    let same_label = a
+                        .label
+                        .as_deref()
+                        .zip(b.label.as_deref())
+                        .is_some_and(|(la, lb)| la.eq_ignore_ascii_case(lb));
+                    if !same_label && !bus::buses_touch_nm(a, b) {
+                        continue;
+                    }
+                    let Some(members_b) = bus_members.get(&b.id) else {
+                        continue;
+                    };
+                    let set_b: BTreeSet<String> =
+                        members_b.iter().map(|m| m.to_lowercase()).collect();
+                    for scope in on(a.sheet) {
+                        for m in members_a {
+                            let lower = m.to_lowercase();
+                            if set_b.contains(&lower)
+                                && let (Some(&na), Some(&nb)) = (
+                                    nodes.bus_index.get(&BusNodeKey::Bus {
+                                        scope,
+                                        bus: a.id,
+                                        member: lower.clone(),
+                                    }),
+                                    nodes.bus_index.get(&BusNodeKey::Bus {
+                                        scope,
+                                        bus: b.id,
+                                        member: lower,
+                                    }),
+                                )
+                            {
+                                nodes.union(na, nb);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Bus-typed labels (local, global, hierarchical).
+            let mut bus_label_groups: BTreeMap<BusLabelGroupKey, usize> = BTreeMap::new();
+            let mut bus_ports: BTreeMap<(usize, String, String), usize> = BTreeMap::new();
+            for label in &project.labels {
+                let Some(kind) = &label.bus else {
+                    continue;
+                };
+                let Some(members) =
+                    bus::expand_bus_kind(kind, Some(&label.name), &project.harnesses)
+                else {
+                    continue;
+                };
+                let pos = [label.position.x_nm.get(), label.position.y_nm.get()];
+                let match_key = kind.match_key();
+                let is_global = label.kind.is_global();
+                for scope in on(label.sheet) {
+                    let path = scope_path(scope, label.sheet);
+                    for m in &members {
+                        let lower = m.to_lowercase();
+                        let at = nodes.insert_bus(BusNodeKey::Label {
+                            scope,
+                            label: label.id,
+                            member: lower.clone(),
+                        });
+                        nodes.bus_hints.push(BusMemberHint {
+                            node: at,
+                            name: m.clone(),
+                            sheet: label.sheet,
+                            path: path.clone(),
+                            is_global,
+                        });
+                        // Connect to any bus spine on this sheet that passes through the label.
+                        for b in project.buses.iter().filter(|b| b.sheet == label.sheet) {
+                            if bus::point_on_bus_nm(pos, b)
+                                && let Some(&bn) = nodes.bus_index.get(&BusNodeKey::Bus {
+                                    scope,
+                                    bus: b.id,
+                                    member: lower.clone(),
+                                })
+                            {
+                                nodes.union(at, bn);
+                            }
+                        }
+                        // Join same-named bus labels by scope.
+                        let group_key = (
+                            (!is_global).then_some((scope, label.sheet)),
+                            match_key.clone(),
+                            lower.clone(),
+                        );
+                        let first = *bus_label_groups.entry(group_key).or_insert(at);
+                        nodes.union(at, first);
+                        if matches!(label.kind, LabelKind::Hierarchical { .. }) {
+                            bus_ports.insert((scope, match_key.clone(), lower), at);
+                        }
+                    }
+                }
+            }
+
+            // 4. Bus-typed hierarchical sheet pins.
+            for symbol in &project.sheet_symbols {
+                for scope in on(symbol.sheet) {
+                    let parent = scope_path(scope, symbol.sheet);
+                    let child = child_scopes.get(&parent.child(symbol.id));
+                    for pin in &symbol.pins {
+                        let Some(kind) = &pin.bus else {
+                            continue;
+                        };
+                        let Some(members) =
+                            bus::expand_bus_kind(kind, Some(&pin.name), &project.harnesses)
+                        else {
+                            continue;
+                        };
+                        let pin_pos = symbol.pin_position_nm(pin);
+                        let match_key = kind.match_key();
+                        for m in &members {
+                            let lower = m.to_lowercase();
+                            let at = nodes.insert_bus(BusNodeKey::SheetPin {
+                                scope,
+                                pin: pin.id,
+                                member: lower.clone(),
+                            });
+                            nodes.bus_hints.push(BusMemberHint {
+                                node: at,
+                                name: m.clone(),
+                                sheet: symbol.sheet,
+                                path: parent.clone(),
+                                is_global: false,
+                            });
+                            // Connect to any bus spine on the parent sheet touching this pin.
+                            for b in project.buses.iter().filter(|b| b.sheet == symbol.sheet) {
+                                if bus::point_on_bus_nm(pin_pos, b)
+                                    && let Some(&bn) =
+                                        nodes.bus_index.get(&BusNodeKey::Bus {
+                                            scope,
+                                            bus: b.id,
+                                            member: lower.clone(),
+                                        })
+                                {
+                                    nodes.union(at, bn);
+                                }
+                            }
+                            // Connect across hierarchy to matching child hierarchical bus label.
+                            if let Some(&port) = child.and_then(|c| {
+                                bus_ports.get(&(*c, match_key.clone(), lower.clone()))
+                            }) {
+                                nodes.union(at, port);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. 45-degree bus entries connecting wires, labels, junctions and sheet pins onto buses.
+            for entry in &project.bus_entries {
+                let Some(b) = project.bus(entry.bus) else {
+                    continue;
+                };
+                let Some(canonical) = bus::resolve_bus_member(
+                    &b.kind,
+                    b.label.as_deref(),
+                    &entry.member,
+                    &project.harnesses,
+                ) else {
+                    continue;
+                };
+                let lower = canonical.to_lowercase();
+                let taps = bus::entry_tap_points_nm(entry, b);
+                let near_tap = |p: [i64; 2]| {
+                    taps.iter()
+                        .any(|&tap| bus::point_near_point_nm(p, tap, bus::BUS_SNAP_TOL_NM))
+                };
+                for scope in on(entry.sheet) {
+                    let Some(&bus_node) = nodes.bus_index.get(&BusNodeKey::Bus {
+                        scope,
+                        bus: entry.bus,
+                        member: lower.clone(),
+                    }) else {
+                        continue;
+                    };
+                    nodes.bus_hints.push(BusMemberHint {
+                        node: bus_node,
+                        name: canonical.clone(),
+                        sheet: entry.sheet,
+                        path: scope_path(scope, entry.sheet),
+                        is_global: false,
+                    });
+                    // Scalar labels sitting on the entry tap point.
+                    for label in project
+                        .labels
+                        .iter()
+                        .filter(|l| l.sheet == entry.sheet && l.bus.is_none())
+                    {
+                        let p = [label.position.x_nm.get(), label.position.y_nm.get()];
+                        if near_tap(p)
+                            && let Some(&ln) =
+                                nodes.index.get(&(scope, WireEnd::label(label.id)))
+                        {
+                            nodes.union(bus_node, ln);
+                        }
+                    }
+                    // Junctions sitting on the entry tap point.
+                    for j in project.junctions.iter().filter(|j| j.sheet == entry.sheet) {
+                        let p = [j.position.x_nm.get(), j.position.y_nm.get()];
+                        if near_tap(p)
+                            && let Some(&jn) = nodes.index.get(&(scope, WireEnd::junction(j.id)))
+                        {
+                            nodes.union(bus_node, jn);
+                        }
+                    }
+                    // Scalar sheet pins sitting on the entry tap point.
+                    for symbol in project
+                        .sheet_symbols
+                        .iter()
+                        .filter(|s| s.sheet == entry.sheet)
+                    {
+                        for pin in symbol.pins.iter().filter(|p| p.bus.is_none()) {
+                            if near_tap(symbol.pin_position_nm(pin))
+                                && let Some(&pn) =
+                                    nodes.index.get(&(scope, WireEnd::sheet_pin(pin.id)))
+                            {
+                                nodes.union(bus_node, pn);
+                            }
+                        }
+                    }
+                    // Free wire ends landing on the entry tap point.
+                    for wire in project.wires.iter().filter(|w| w.sheet == entry.sheet) {
+                        for end in [wire.from, wire.to] {
+                            if let WireEnd::Free(free) = end {
+                                let p = [free.free.x_nm.get(), free.free.y_nm.get()];
+                                if near_tap(p) {
+                                    let wn = nodes.insert((scope, end));
+                                    nodes.union(bus_node, wn);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         for wire in &project.wires {
             for scope in on(wire.sheet) {
                 if let (Some(&a), Some(&b)) = (
@@ -386,6 +717,9 @@ pub fn name_sources(project: &Project) -> BTreeMap<Id, Vec<NameSource>> {
         }
     };
     for label in &project.labels {
+        if label.bus.is_some() {
+            continue;
+        }
         let kind = match label.kind {
             LabelKind::Power { .. } => NameKind::Power,
             LabelKind::Global { .. } => NameKind::Global,
@@ -396,6 +730,9 @@ pub fn name_sources(project: &Project) -> BTreeMap<Id, Vec<NameSource>> {
     }
     for symbol in &project.sheet_symbols {
         for pin in &symbol.pins {
+            if pin.bus.is_some() {
+                continue;
+            }
             push(
                 symbol.sheet,
                 WireEnd::sheet_pin(pin.id),
@@ -510,6 +847,68 @@ pub fn names(project: &Project) -> BTreeMap<Id, String> {
             source.name.clone()
         };
         out.insert(*net, claim(&wanted, *net, &mut taken));
+    }
+    // Nets without scalar labels that connect through a bus entry, global bus label
+    // or hierarchical bus sheet pin take their canonical bus member name (`DATA[0]`, `SPI1.SCK`).
+    if !project.buses.is_empty() || !project.bus_entries.is_empty() {
+        let terminals = terminals(project);
+        let mut nodes = Nodes::new(project, &terminals);
+        let root_net = nodes.root_nets(project);
+        let order = |s: SheetId| project.sheets.number(s).unwrap_or(usize::MAX);
+        let mut bus_chosen: BTreeMap<Id, BusMemberHint> = BTreeMap::new();
+        let hints = std::mem::take(&mut nodes.bus_hints);
+        for hint in hints {
+            let root = nodes.find(hint.node);
+            let Some(&net) = root_net.get(&root) else {
+                continue;
+            };
+            if out.contains_key(&net) {
+                continue;
+            }
+            let replace = match bus_chosen.get(&net) {
+                None => true,
+                Some(prev) => (
+                    !hint.is_global,
+                    hint.path.symbols.len(),
+                    order(hint.sheet),
+                    &hint.name,
+                ) < (
+                    !prev.is_global,
+                    prev.path.symbols.len(),
+                    order(prev.sheet),
+                    &prev.name,
+                ),
+            };
+            if replace {
+                bus_chosen.insert(net, hint);
+            }
+        }
+        let mut bus_local_count: BTreeMap<String, usize> = BTreeMap::new();
+        for hint in bus_chosen.values() {
+            if !hint.is_global {
+                *bus_local_count.entry(hint.name.to_lowercase()).or_default() += 1;
+            }
+        }
+        for (net, hint) in &bus_chosen {
+            if hint.is_global {
+                out.insert(*net, claim(&hint.name, *net, &mut taken));
+            }
+        }
+        for (net, hint) in &bus_chosen {
+            if hint.is_global {
+                continue;
+            }
+            let lower = hint.name.to_lowercase();
+            let shared =
+                bus_local_count.get(&lower).copied().unwrap_or(0) > 1 || taken.contains(&lower);
+            let wanted = if shared {
+                let sheet = qualifier(&hint.path.display(project));
+                format!("{sheet}/{}", hint.name)
+            } else {
+                hint.name.clone()
+            };
+            out.insert(*net, claim(&wanted, *net, &mut taken));
+        }
     }
     for net in &project.nets {
         if out.contains_key(&net.id) {

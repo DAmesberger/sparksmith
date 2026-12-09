@@ -59,6 +59,25 @@ pub mod corners {
     }
 }
 
+/// `Vec<PointNm>` as `Vec<[Length; 2]>`.
+pub mod points {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(points: &[PointNm], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(points.iter().map(|p| [Length(p.x_nm), Length(p.y_nm)]))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<PointNm>, D::Error> {
+        Ok(Vec::<[Length; 2]>::deserialize(d)?
+            .into_iter()
+            .map(|[x, y]| PointNm {
+                x_nm: x.0,
+                y_nm: y.0,
+            })
+            .collect())
+    }
+}
+
 /// A free wire end: `{"free": [x, y]}`.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

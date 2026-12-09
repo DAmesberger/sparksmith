@@ -14,8 +14,8 @@ use sparksmith_core::schematic::scene::{self, Drawing};
 use sparksmith_core::schematic::{self, SchematicCommand, WireTarget};
 use sparksmith_core::units::{Nm, PointNm};
 use sparksmith_core::{
-    Engine, Id, LabelKind, Operation, Point, PortShape, PowerStyle, Project, SheetId, SheetItem,
-    WireEnd,
+    BusId, BusKind, Engine, Id, LabelKind, Operation, Point, PortShape, PowerStyle, Project,
+    SheetId, SheetItem, WireEnd,
 };
 use sparksmith_ui::theme::Tokens;
 
@@ -73,6 +73,14 @@ pub(super) struct Drafts {
     pub child: Option<SheetId>,
     pub note: String,
     pub note_height: f64,
+    /// Bus specification for `Tool::Bus` (e.g. `DATA[0..7]` or `SPI1`).
+    pub bus_spec: String,
+    /// Next member tapped by `Tool::BusEntry` (auto-increments after each placement).
+    pub bus_entry_member: String,
+    /// Last bus targeted by `Tool::BusEntry`.
+    pub bus_entry_bus: Option<BusId>,
+    /// 45-degree stub offset for `Tool::BusEntry`, mm.
+    pub bus_entry_delta_mm: Point,
 }
 
 impl Default for Drafts {
@@ -90,11 +98,35 @@ impl Default for Drafts {
             child: None,
             note: "Note".into(),
             note_height: 2.5,
+            bus_spec: "DATA[0..7]".into(),
+            bus_entry_member: "DATA[0]".into(),
+            bus_entry_bus: None,
+            bus_entry_delta_mm: [2.54, 2.54],
         }
     }
 }
 
 impl Drafts {
+    /// Parse `bus_spec` into a [`BusKind`] and optional display label.
+    pub(super) fn bus_kind(&self, project: &Project) -> Option<(BusKind, Option<String>)> {
+        let trimmed = self.bus_spec.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(kind) = sparksmith_core::nets::bus::infer_bus_kind(trimmed, &project.harnesses)
+        {
+            return Some((kind, Some(trimmed.to_owned())));
+        }
+        if sparksmith_core::nets::bus::valid_ident(trimmed) {
+            return Some((
+                BusKind::Harness {
+                    name: trimmed.to_owned(),
+                },
+                Some(trimmed.to_owned()),
+            ));
+        }
+        None
+    }
     /// The label a label tool puts down: name and kind.
     pub(super) fn label(&self, tool: LabelTool) -> (String, LabelKind) {
         match tool {
@@ -553,6 +585,32 @@ impl SchematicEditor {
             };
             paint_drawing(painter, view, drawing, ink);
         }
+        // Buses (distinct thicker stroke + label badge) and 45-degree bus entries.
+        let bus_ink = t.accent;
+        for bus in project.buses.iter().filter(|b| b.sheet == self.sheet) {
+            let drawing = scene::bus(bus);
+            for stroke in &drawing.strokes {
+                let min_px = if stroke.width >= scene::BUS_MM * 0.9 {
+                    3.0
+                } else {
+                    1.25
+                };
+                let width = (stroke.width as f32 * view.scale).max(min_px);
+                symbol_view::paint_shape(
+                    painter,
+                    view,
+                    &stroke.shape,
+                    stroke.filled.then_some(bus_ink),
+                    Some(Stroke::new(width, bus_ink)),
+                );
+            }
+            for text in &drawing.texts {
+                symbol_view::paint_text(painter, view, text, bus_ink);
+            }
+        }
+        for entry in project.bus_entries.iter().filter(|e| e.sheet == self.sheet) {
+            paint_drawing(painter, view, &scene::bus_entry(entry), bus_ink);
+        }
     }
 
     /// The net the canvas highlights: the one being wired from, the
@@ -565,6 +623,111 @@ impl SchematicEditor {
                 .selected_wire
                 .and_then(|id| self.wire_nets.get(&id).copied()),
         }
+    }
+
+    /// Find the nearest bus on the active sheet within `tol_mm` of `at`, or
+    /// fall back to the last targeted bus on this sheet.
+    pub(super) fn bus_at<'a>(
+        &self,
+        project: &'a Project,
+        at: Point,
+        tol_mm: f64,
+    ) -> Option<&'a sparksmith_core::Bus> {
+        let at_nm = sheet_nm(at)?;
+        let p = [at_nm.x_nm.get(), at_nm.y_nm.get()];
+        let tol_nm = Nm::from_mm_f64_rounded(tol_mm).ok()?.get().max(1);
+        project
+            .buses
+            .iter()
+            .filter(|b| b.sheet == self.sheet)
+            .find(|b| {
+                b.points.windows(2).any(|w| {
+                    sparksmith_core::nets::bus::point_near_segment_nm(
+                        p,
+                        [w[0].x_nm.get(), w[0].y_nm.get()],
+                        [w[1].x_nm.get(), w[1].y_nm.get()],
+                        tol_nm,
+                    )
+                })
+            })
+            .or_else(|| {
+                self.drafts
+                    .bus_entry_bus
+                    .and_then(|id| project.bus(id))
+                    .filter(|b| b.sheet == self.sheet)
+            })
+    }
+
+    /// Click handler for `Tool::Bus`: two clicks place a bus spine from start to end.
+    pub(super) fn bus_tool_click(&mut self, project: &Project, at: Point) -> Option<Operation> {
+        match self.draw_from.take() {
+            None => {
+                self.draw_from = Some(at);
+                None
+            }
+            Some(from) if from == at => {
+                self.draw_from = Some(from);
+                None
+            }
+            Some(from) => {
+                let (kind, label) = self.drafts.bus_kind(project)?;
+                let p0 = sheet_nm(from)?;
+                let p1 = sheet_nm(at)?;
+                if let Some(members) = sparksmith_core::nets::bus::expand_bus_kind(
+                    &kind,
+                    label.as_deref(),
+                    &project.harnesses,
+                ) && let Some(first) = members.first()
+                {
+                    self.drafts.bus_entry_member = first.clone();
+                }
+                Some(Operation::Schematic(SchematicCommand::AddBus {
+                    sheet: Some(self.sheet),
+                    points: vec![p0, p1],
+                    label,
+                    kind,
+                }))
+            }
+        }
+    }
+
+    /// Click handler for `Tool::BusEntry`: places a 45-degree entry tapping the
+    /// current member on the clicked bus spine and auto-increments the next primed member.
+    pub(super) fn bus_entry_click(&mut self, project: &Project, at: Point) -> Option<Operation> {
+        let bus = self.bus_at(project, at, 5.0)?;
+        let spine = sheet_nm(at)?;
+        let delta = sheet_nm(self.drafts.bus_entry_delta_mm)?;
+        let entry_at = PointNm {
+            x_nm: Nm::new(spine.x_nm.get() - delta.x_nm.get()).ok()?,
+            y_nm: Nm::new(spine.y_nm.get() - delta.y_nm.get()).ok()?,
+        };
+        let member = sparksmith_core::nets::bus::resolve_bus_member(
+            &bus.kind,
+            bus.label.as_deref(),
+            &self.drafts.bus_entry_member,
+            &project.harnesses,
+        )
+        .or_else(|| {
+            sparksmith_core::nets::bus::expand_bus_kind(
+                &bus.kind,
+                bus.label.as_deref(),
+                &project.harnesses,
+            )
+            .and_then(|mut m| (!m.is_empty()).then(|| m.remove(0)))
+        })
+        .unwrap_or_else(|| self.drafts.bus_entry_member.trim().to_owned());
+        if member.is_empty() {
+            return None;
+        }
+        self.drafts.bus_entry_bus = Some(bus.id);
+        self.drafts.bus_entry_member =
+            sparksmith_core::nets::bus::next_member_name(&member, bus, &project.harnesses);
+        Some(Operation::Schematic(SchematicCommand::AddBusEntry {
+            bus: bus.id,
+            at: entry_at,
+            delta,
+            member,
+        }))
     }
 
     /// A click of a placing tool at sheet point `at` (snapped), landing on
