@@ -1324,6 +1324,7 @@ pub fn stage(
                         mappings,
                         footprints: Vec::new(),
                         unavailable: Vec::new(),
+                        swap_groups: Vec::new(),
                     }),
                 });
             }

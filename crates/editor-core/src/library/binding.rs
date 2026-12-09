@@ -26,6 +26,32 @@ pub enum PinDelay {
     DelayFs { delay_fs: u64 },
 }
 
+/// Provenance of a pin-swap group: strictly library-declared, never inferred
+/// from pin names or heuristics.
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, PartialOrd, Ord,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SwapGroupSource {
+    #[default]
+    Declared,
+}
+
+/// An explicitly library-declared group of interchangeable electrical terminals
+/// on a binding (e.g. equivalent resistor ends, MCU GPIO bank pins, or FPGA I/O
+/// bank pins). Swappability is never guessed from pin names.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SwapGroup {
+    pub name: String,
+    #[serde(default)]
+    pub source: SwapGroupSource,
+    pub terminals: Vec<TerminalId>,
+}
+
+/// Maximum number of explicit swap groups declared on a single binding.
+pub const MAX_SWAP_GROUPS_PER_BINDING: usize = 64;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BindingDefinition {
@@ -38,6 +64,9 @@ pub struct BindingDefinition {
     /// Functions this implementation cannot provide. Whether each names a
     /// real function is checked by the owning component's publication.
     pub unavailable: Vec<FunctionKey>,
+    /// Explicitly library-declared swappable terminal groups (never inferred).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swap_groups: Vec<SwapGroup>,
 }
 
 /// One package terminal carries one electrical terminal. Several package
@@ -73,10 +102,29 @@ impl BindingDefinition {
         self.footprints.iter().copied().find(|f| f.id == lineage)
     }
 
+    /// The declared swap group containing both `a` and `b` (`a != b`), if any.
+    /// Strictly honours `SwapGroupSource::Declared` entries only.
+    pub fn swap_group_for(&self, a: TerminalId, b: TerminalId) -> Option<&SwapGroup> {
+        if a == b {
+            return None;
+        }
+        self.swap_groups.iter().find(|g| {
+            g.source == SwapGroupSource::Declared
+                && g.terminals.contains(&a)
+                && g.terminals.contains(&b)
+        })
+    }
+
+    /// Whether `a` and `b` are explicitly declared swappable on this binding.
+    pub fn can_swap(&self, a: TerminalId, b: TerminalId) -> bool {
+        self.swap_group_for(a, b).is_some()
+    }
+
     pub(super) fn within_bounds(&self) -> bool {
         self.mappings.len() <= MAX_PACKAGE_TERMINALS
             && self.footprints.len() <= MAX_FOOTPRINTS_PER_BINDING
             && self.unavailable.len() <= MAX_UNAVAILABLE
+            && self.swap_groups.len() <= MAX_SWAP_GROUPS_PER_BINDING
     }
 
     pub(super) fn findings(&self, id: DefinitionId, library: &Library, out: &mut Vec<Finding>) {

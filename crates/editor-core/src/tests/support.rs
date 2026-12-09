@@ -459,6 +459,7 @@ pub fn bodies(spec: &Spec<'_>, f: &Fixture) -> Vec<DraftEdit> {
             .collect(),
         footprints: vec![FootprintRef::new(f.footprint, first)],
         unavailable: vec![],
+        swap_groups: vec![],
     };
     vec![
         DraftEdit {

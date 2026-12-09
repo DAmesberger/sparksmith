@@ -12,10 +12,13 @@ use super::connect::{
     own_plane_layers, route_pair_connect_with_context,
 };
 use super::diagnostics::{RouteDiagnostics, build_diagnostics};
+use super::escape;
 use super::floorplan::{FloorplanGuidance, merge_net_prefs};
 use super::funnel::SiblingOrderTable;
 use super::global::{AutorouteBrief, GlobalConnKind, solve_global_with_context};
+use super::polish;
 use super::profile::RoutingProfile;
+use super::repair;
 use super::report::{NetRouteRow, RouteReport, route_report_with_diagnostics};
 use super::topo::{CutReport, PortalPricing, SpaceGraphAux};
 use super::unroute::{self, UnrouteRequest};
@@ -106,6 +109,10 @@ pub fn plan_autoroute(
     let mut pair_nets: BTreeSet<Id> = BTreeSet::new();
 
     let use_floorplan = brief.prefer_floorplan && !work.floorplan.is_empty();
+
+    // Stage 0.5 (Slice A7): Automatic Yan-Wong MCF escape fanout on qualifying
+    // BGA grid arrays before global negotiated routing.
+    let _fanout_report = escape::apply_stage_fanout(&mut work, scope.as_ref(), brief.mode);
 
     // Build RouteSpace + ReferencePlaneIndex + FloorplanGuidance ONCE and
     // maintain incrementally with `RouteSpace::patch_local` across realizations.
@@ -684,6 +691,23 @@ pub fn plan_autoroute(
         }
     }
 
+    // Stage 4b (Slice A9): Exact Window Repair (PBS/CBS + Pure-Rust Exact CP &
+    // Conflict-Directed Branch-and-Bound with Minimal Checked UNSAT Cores) —
+    // triggered ONLY on cuts left unresolved after PathFinder v2 + shove + rip-up.
+    let repair_summary = if !remaining_open_connections(&work, &scope, &pair_nets).is_empty() {
+        repair::repair_unresolved_windows(
+            &mut work,
+            &mut space,
+            &mut blockers,
+            brief,
+            profile,
+            &scope,
+            &pair_nets,
+        )
+    } else {
+        repair::BoardRepairSummary::default()
+    };
+
     // Stage 5: Optional pour refill on the candidate so connectivity and
     // findings reflect fresh power/ground planes, followed by stitching any
     // plane-net SMD pads that were stranded in isolated outer pour islands!
@@ -797,6 +821,11 @@ pub fn plan_autoroute(
         }
     }
 
+    // Stage 6 (Slice A6): Deterministic, DRC-gated Post-Route Gloss pass
+    // (redundant 2-via elimination, stairstep/U-turn cleanup, micro-jog
+    // collapse, centerline SMD pad-exit alignment, gentle obstacle centering).
+    let _polish_report = polish::gloss_board(&mut work, scope.as_ref(), &pair_nets);
+
     // Compute exact edits relative to the starting `project`:
     // - Vias deleted from `project` go into `removed_vias` (applied first via
     //   `layout.delete_objects` in the same `apply_all` undo step).
@@ -823,8 +852,12 @@ pub fn plan_autoroute(
         .filter(|k| !findings_after.contains_key(*k))
         .count();
 
-    // Build structured RouteDiagnostics and RouteReport.
-    let diag = build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
+    // Build structured RouteDiagnostics and RouteReport (attaching any exact
+    // minimal UNSAT conflict cores from Stage 4b directly into `repair_options`).
+    let mut diag = build_diagnostics(&work, &space, Some(&global), &blockers, &left_corridors);
+    if !repair_summary.unsat_cores.is_empty() {
+        diag.attach_unsat_cores(repair_summary.unsat_cores);
+    }
     let rep: RouteReport =
         route_report_with_diagnostics(&work, &blockers, &left_corridors, Some(diag.clone()));
     let all_cuts: Vec<CutReport> = rep

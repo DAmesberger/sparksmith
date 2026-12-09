@@ -476,6 +476,7 @@ pub fn rewrite_refs(definition: &mut Definition, map: &mut dyn RefMap) -> Result
                 mappings: _,
                 footprints,
                 unavailable: _,
+                swap_groups: _,
             } = binding;
             *component = map.lineage(DefinitionKind::Component, *component)?;
             let (id, revision) = exact(map, DefinitionKind::Package, package.id, package.revision)?;

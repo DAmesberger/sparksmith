@@ -8,10 +8,11 @@
 use super::floorplan::{FloorplanGuidance, nets_leaving_floorplan_corridors};
 use super::global::{AutorouteBrief, GlobalPlan, solve_global_with_context};
 use super::profile::RoutingProfile;
+use super::repair::UnsatCore;
 use super::topo::{CutObstacle, CutReport, SpaceGraphAux};
 use crate::diagnostics::ObjectRef;
 use crate::geometry::{Point, distance};
-use crate::ids::Id;
+use crate::ids::{Id, TerminalId};
 use crate::layout::connectivity::CopperGraph;
 use crate::layout::return_path::{ReferencePlaneIndex, ReturnPathStatus, net_reference_requirement};
 use crate::layout::route_space::RouteSpace;
@@ -150,6 +151,30 @@ pub enum RepairOption {
         hpwl_delta_mm: f64,
         reason: String,
     },
+    /// Declarative pin swap strictly within a library-declared `SwapGroup`.
+    PinSwap {
+        instance: Id,
+        designator: String,
+        group: String,
+        swaps: Vec<(TerminalId, TerminalId)>,
+        crossing_reduction: usize,
+        hpwl_delta_mm: f64,
+        reason: String,
+    },
+    /// Minimal checked UNSAT conflict core from exact window repair (Slice A9).
+    WindowConflict {
+        conflicting_nets: Vec<Id>,
+        conflicting_net_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        portal: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<CopperLayer>,
+        clear_width_mm: f64,
+        required_mm: f64,
+        missing_mm: f64,
+        verified_minimal: bool,
+        reason: String,
+    },
 }
 
 /// Complete closed-loop routing diagnostics attached to `AutorouteReport` and
@@ -167,6 +192,8 @@ pub struct RouteDiagnostics {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub return_path_breaks: Vec<ReturnPathBreak>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsat_cores: Vec<UnsatCore>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repair_options: Vec<RepairOption>,
 }
 
@@ -177,7 +204,29 @@ impl RouteDiagnostics {
             && self.layer_saturation.is_empty()
             && self.bottleneck_parts.is_empty()
             && self.return_path_breaks.is_empty()
+            && self.unsat_cores.is_empty()
             && self.repair_options.is_empty()
+    }
+
+    /// Attach minimal checked UNSAT conflict cores from exact window repair
+    /// (`A9`) and synthesize corresponding [`RepairOption::WindowConflict`]
+    /// entries into `self.repair_options`.
+    pub fn attach_unsat_cores(&mut self, cores: Vec<UnsatCore>) {
+        for core in cores {
+            let top_b = core.bottleneck_portals.first();
+            self.repair_options.push(RepairOption::WindowConflict {
+                conflicting_nets: core.conflicting_nets.clone(),
+                conflicting_net_names: core.conflicting_net_names.clone(),
+                portal: top_b.map(|b| b.portal.clone()),
+                layer: top_b.map(|b| b.layer),
+                clear_width_mm: top_b.map_or(0.0, |b| b.clear_width_mm),
+                required_mm: top_b.map_or(0.0, |b| b.required_mm),
+                missing_mm: core.total_missing_mm,
+                verified_minimal: core.verified_minimal,
+                reason: core.summary.clone(),
+            });
+            self.unsat_cores.push(core);
+        }
     }
 }
 
@@ -425,6 +474,7 @@ pub fn build_diagnostics(
         layer_saturation,
         bottleneck_parts,
         return_path_breaks,
+        unsat_cores: Vec::new(),
         repair_options,
     }
 }
@@ -862,7 +912,144 @@ fn synthesize_repair_options(
         }
     }
 
+    // 4. Declarative `SwapGroup` pin-swap opportunities (STRICTLY declared on
+    //    `BindingDefinition::swap_groups`, never inferred from pin names).
+    synthesize_declared_pin_swap_options(project, &mut options);
+
     options
+}
+
+fn synthesize_declared_pin_swap_options(project: &Project, out: &mut Vec<RepairOption>) {
+    let all_pads = crate::layout::pads(project);
+    let mut placements: Vec<&crate::model::Placement> = project.placements.iter().collect();
+    placements.sort_by_key(|p| p.instance);
+
+    for pl in placements {
+        let Some(inst) = project.instance(pl.instance) else {
+            continue;
+        };
+        let Ok(resolved) = crate::instances::resolve(&project.library, inst) else {
+            continue;
+        };
+        let Some(physical) = resolved.physical else {
+            continue;
+        };
+        let binding = &physical.binding.definition;
+        if binding.swap_groups.is_empty() {
+            continue;
+        }
+        for group in &binding.swap_groups {
+            if group.source != crate::library::SwapGroupSource::Declared
+                || group.terminals.len() < 2
+            {
+                continue;
+            }
+            // Collect connected pads of `pl.instance` belonging to this declared group.
+            let mut group_pads: Vec<&crate::layout::WorldPad> = all_pads
+                .iter()
+                .filter(|p| {
+                    p.instance == pl.instance && group.terminals.contains(&p.terminal.terminal)
+                })
+                .collect();
+            group_pads.sort_by_key(|p| p.terminal.terminal);
+            if group_pads.len() < 2 {
+                continue;
+            }
+            let (cur_cr, cur_hpwl) = eval_swap_group_metrics(&all_pads, pl.instance, &group_pads, None);
+            let mut best: Option<(TerminalId, TerminalId, usize, f64)> = None;
+            for i in 0..group_pads.len() {
+                for j in (i + 1)..group_pads.len() {
+                    let ta = group_pads[i].terminal.terminal;
+                    let tb = group_pads[j].terminal.terminal;
+                    if ta == tb || group_pads[i].net == group_pads[j].net {
+                        continue;
+                    }
+                    let (cr, hpwl) = eval_swap_group_metrics(
+                        &all_pads,
+                        pl.instance,
+                        &group_pads,
+                        Some((ta, tb)),
+                    );
+                    let red = cur_cr.saturating_sub(cr);
+                    let delta = hpwl - cur_hpwl;
+                    let better = cr < cur_cr || (cr == cur_cr && delta < -1.0);
+                    if better
+                        && best.is_none_or(|(_, _, br, bd)| {
+                            red > br || (red == br && delta < bd)
+                        })
+                    {
+                        best = Some((ta, tb, red, delta));
+                    }
+                }
+            }
+            if let Some((ta, tb, red, delta)) = best {
+                out.push(RepairOption::PinSwap {
+                    instance: pl.instance,
+                    designator: inst.designator.clone(),
+                    group: group.name.clone(),
+                    swaps: vec![(ta, tb)],
+                    crossing_reduction: red,
+                    hpwl_delta_mm: round3(delta),
+                    reason: format!(
+                        "Swap declared pins {} <-> {} in {} group {} (-{} crossings, {:+.1} mm HPWL)",
+                        ta.0, tb.0, inst.designator, group.name, red, delta
+                    ),
+                });
+            }
+        }
+    }
+}
+
+fn eval_swap_group_metrics(
+    all_pads: &[crate::layout::WorldPad],
+    instance: Id,
+    group_pads: &[&crate::layout::WorldPad],
+    swap: Option<(TerminalId, TerminalId)>,
+) -> (usize, f64) {
+    let mut segs: Vec<(Id, Point, Point)> = Vec::new();
+    let mut hpwl = 0.0_f64;
+    for pad in group_pads {
+        let eff_pos = if let Some((ta, tb)) = swap {
+            if pad.terminal.terminal == ta {
+                group_pads
+                    .iter()
+                    .find(|o| o.terminal.terminal == tb)
+                    .map_or(pad.position, |o| o.position)
+            } else if pad.terminal.terminal == tb {
+                group_pads
+                    .iter()
+                    .find(|o| o.terminal.terminal == ta)
+                    .map_or(pad.position, |o| o.position)
+            } else {
+                pad.position
+            }
+        } else {
+            pad.position
+        };
+        let nearest = all_pads
+            .iter()
+            .filter(|o| o.net == pad.net && o.instance != instance)
+            .min_by(|a, b| {
+                distance(eff_pos, a.position)
+                    .total_cmp(&distance(eff_pos, b.position))
+                    .then(a.instance.cmp(&b.instance))
+            });
+        if let Some(other) = nearest {
+            hpwl += (eff_pos[0] - other.position[0]).abs() + (eff_pos[1] - other.position[1]).abs();
+            segs.push((pad.net, eff_pos, other.position));
+        }
+    }
+    let mut crossings = 0usize;
+    for i in 0..segs.len() {
+        for j in (i + 1)..segs.len() {
+            if segs[i].0 != segs[j].0
+                && segments_strictly_cross(segs[i].1, segs[i].2, segs[j].1, segs[j].2)
+            {
+                crossings += 1;
+            }
+        }
+    }
+    (crossings, hpwl)
 }
 
 fn corridor_member_nets(project: &Project, corridor: &PlanCorridor) -> Vec<Id> {
