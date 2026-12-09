@@ -1,0 +1,1538 @@
+//! Pure, deterministic ODB++ v8.1 generator reading directly from the
+//! resolved production project ([`ProductionSnapshot`]).
+//!
+//! Written independently from the public ODB++ v8.1 format specification
+//! (`UNITS=MM`, 6-decimal nanometre coordinates). Every copper, mask, paste,
+//! silkscreen, profile, drill, component and EDA net feature is derived from
+//! the exact same design inventory as the Gerber X2 and Excellon writers so
+//! both outputs share one single source of truth.
+//!
+//! When `Project::production.panel` is set, the generated archive emits both
+//! the unit `pcb` step and a `panel` step whose `stephdr` contains native
+//! ODB++ `STEP-REPEAT` references to `pcb`, together with panel profile,
+//! rail fiducials, tooling / mouse-bite NPTH drills and V-score lines.
+use super::artwork;
+use super::assembly::{self, PlacementConvention};
+use super::drill::{self, DrillHole, DrillTable, HoleFeature};
+use super::gerber::Seg;
+use super::job;
+use super::panel::{self, ResolvedPanel};
+use super::snapshot::Identity;
+use super::{FabFile, FabricationOptions, FileGroup};
+use crate::completeness;
+use crate::diagnostics::{Error, Result};
+use crate::geometry::{Point, Shape, Transform2};
+use crate::ids::Id;
+use crate::layout::physical::LandOwner;
+use crate::layout::{self, BoardDrawing, PlacedItem, PlacedPad};
+use crate::library::{CHECK_CHORD_MM, OffsetPiece, Outline, PadKind, PadShape, PasteRule};
+use crate::model::board::CutoutKind;
+use crate::model::fill::FilledRegion;
+use crate::model::panel::PanelLayout;
+use crate::model::{CopperLayer, Layer, Project};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+/// A complete, deterministic ODB++ v8.1 directory tree (`archive path -> bytes`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OdbTree {
+    pub root: String,
+    pub files: BTreeMap<String, Vec<u8>>,
+}
+
+impl OdbTree {
+    /// Pack this tree into a deterministic `.tgz` (`.tar.gz`) archive.
+    pub fn to_tgz(&self) -> Result<Vec<u8>> {
+        pack_tgz(&self.files)
+    }
+}
+
+/// Pack a deterministic ODB++ `.tgz` archive from sorted `(path, bytes)` entries.
+pub fn pack_tgz(files: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
+    sparksmith_fabcheck::odb::pack_tgz(files)
+        .map_err(|e| Error::Invalid(format!("fabrication.odb: {e}")))
+}
+
+/// Unpack a `.tgz` archive into sorted `(path, bytes)` entries.
+pub fn unpack_tgz(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    sparksmith_fabcheck::odb::unpack_tgz(bytes)
+        .map_err(|e| Error::Invalid(format!("fabrication.odb: {e}")))
+}
+
+/// Canonical ODB++ copper layer name matching stackup order.
+pub fn copper_layer_name(project: &Project, layer: CopperLayer) -> String {
+    let n = project.stackup.index(layer).map_or(1, |i| i + 1);
+    match layer {
+        CopperLayer::Top => format!("l{n}_top"),
+        CopperLayer::Bottom => format!("l{n}_bottom"),
+        CopperLayer::Inner(k) => format!("l{n}_inner{k}"),
+    }
+}
+
+/// Build the `{stem}-odb.tgz` [`FabFile`] for `project`.
+pub fn archive_file(
+    project: &Project,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<FabFile> {
+    let tree = build_tree(project, identity, options, stem)?;
+    let bytes = tree.to_tgz()?;
+    Ok(FabFile {
+        name: format!("{stem}-odb.tgz"),
+        group: FileGroup::Odb,
+        description: "ODB++ v8.1 manufacturing archive".into(),
+        bytes,
+    })
+}
+
+/// Build the complete ODB++ v8.1 file tree for `project`.
+pub fn build_tree(
+    project: &Project,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<OdbTree> {
+    super::representable(project)?;
+    let root = stem.to_owned();
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut put = |rel: &str, content: String| {
+        files.insert(format!("{root}/{rel}"), content.into_bytes());
+    };
+
+    let board = OdbBoard::of(project);
+    let unit_holes = drill::holes(project);
+    let unit_drill_table = drill::table(&unit_holes);
+    let panel_resolved = project
+        .production
+        .panel
+        .as_ref()
+        .map(|spec| ResolvedPanel::resolve(project, spec))
+        .transpose()?;
+
+    // 1. misc/info & misc/attrlist
+    put("misc/info", render_info(identity, options));
+    put("misc/attrlist", render_misc_attrlist(project, identity));
+
+    // 2. Unit step (`steps/pcb`) layers & matrix descriptors
+    let mut matrix_layers: Vec<MatrixLayerSpec> = Vec::new();
+    let copper_layers = project.stackup.layers();
+    let first_copper = copper_layers
+        .first()
+        .map(|l| copper_layer_name(project, *l))
+        .unwrap_or_else(|| "l1_top".into());
+    let last_copper = copper_layers
+        .last()
+        .map(|l| copper_layer_name(project, *l))
+        .unwrap_or_else(|| "l2_bottom".into());
+
+    // Top silkscreen
+    let sst = if project.stackup.silkscreen_top {
+        render_legend_layer(&board, Layer::Top)?
+    } else {
+        None
+    };
+    if let Some(layer_text) = sst {
+        matrix_layers.push(MatrixLayerSpec::board("SILK_SCREEN", "sst", "POSITIVE"));
+        put("steps/pcb/layers/sst/features", layer_text);
+        put("steps/pcb/layers/sst/attrlist", layer_attrlist("Legend,Top"));
+    }
+
+    // Top paste
+    if let Some(layer_text) = render_paste_layer(&board, Layer::Top)? {
+        matrix_layers.push(MatrixLayerSpec::board("SOLDER_PASTE", "spt", "POSITIVE"));
+        put("steps/pcb/layers/spt/features", layer_text);
+        put("steps/pcb/layers/spt/attrlist", layer_attrlist("Paste,Top"));
+    }
+
+    // Top mask
+    if project.stackup.mask_top {
+        matrix_layers.push(MatrixLayerSpec::board("SOLDER_MASK", "smt", "POSITIVE"));
+        put(
+            "steps/pcb/layers/smt/features",
+            render_mask_layer(&board, Layer::Top)?,
+        );
+        put(
+            "steps/pcb/layers/smt/attrlist",
+            layer_attrlist("Soldermask,Top"),
+        );
+    }
+
+    // Copper layers (top to bottom) + feature indices for EDA data
+    let mut eda_layer_names = Vec::new();
+    let mut net_feature_refs: BTreeMap<String, Vec<(usize, usize)>> = BTreeMap::new();
+    for (layer_idx, layer) in copper_layers.iter().enumerate() {
+        let name = copper_layer_name(project, *layer);
+        eda_layer_names.push(name.clone());
+        let ltype = match layer {
+            CopperLayer::Top | CopperLayer::Bottom => "SIGNAL",
+            CopperLayer::Inner(_) => "SIGNAL",
+        };
+        matrix_layers.push(MatrixLayerSpec::board(ltype, &name, "POSITIVE"));
+        let (feat_text, net_fids) = render_copper_layer(&board, *layer)?;
+        for (net_name, fid) in net_fids {
+            net_feature_refs
+                .entry(net_name)
+                .or_default()
+                .push((layer_idx, fid));
+        }
+        put(&format!("steps/pcb/layers/{name}/features"), feat_text);
+        put(
+            &format!("steps/pcb/layers/{name}/attrlist"),
+            layer_attrlist(&artwork::copper_function(project, *layer)),
+        );
+    }
+
+    // Bottom mask
+    if project.stackup.mask_bottom {
+        matrix_layers.push(MatrixLayerSpec::board("SOLDER_MASK", "smb", "POSITIVE"));
+        put(
+            "steps/pcb/layers/smb/features",
+            render_mask_layer(&board, Layer::Bottom)?,
+        );
+        put(
+            "steps/pcb/layers/smb/attrlist",
+            layer_attrlist("Soldermask,Bot"),
+        );
+    }
+
+    // Bottom paste
+    if let Some(layer_text) = render_paste_layer(&board, Layer::Bottom)? {
+        matrix_layers.push(MatrixLayerSpec::board("SOLDER_PASTE", "spb", "POSITIVE"));
+        put("steps/pcb/layers/spb/features", layer_text);
+        put("steps/pcb/layers/spb/attrlist", layer_attrlist("Paste,Bot"));
+    }
+
+    // Bottom silkscreen
+    if project.stackup.silkscreen_bottom
+        && let Some(layer_text) = render_legend_layer(&board, Layer::Bottom)?
+    {
+        matrix_layers.push(MatrixLayerSpec::board("SILK_SCREEN", "ssb", "POSITIVE"));
+        put("steps/pcb/layers/ssb/features", layer_text);
+        put("steps/pcb/layers/ssb/attrlist", layer_attrlist("Legend,Bot"));
+    }
+
+    // Plated drills
+    let has_pth = unit_holes.iter().any(|h| h.plated);
+    if has_pth {
+        matrix_layers.push(MatrixLayerSpec::drill(
+            "drill_pth",
+            &first_copper,
+            &last_copper,
+        ));
+        put(
+            "steps/pcb/layers/drill_pth/features",
+            render_drill_layer(project, &unit_holes, true)?,
+        );
+        put(
+            "steps/pcb/layers/drill_pth/tools",
+            render_drill_tools(project, &unit_drill_table, true),
+        );
+        put(
+            "steps/pcb/layers/drill_pth/attrlist",
+            layer_attrlist("Plated,PTH"),
+        );
+    }
+
+    // Non-plated drills (unit or panel tooling/mouse-bite)
+    let panel_has_npth = panel_resolved
+        .as_ref()
+        .is_some_and(|p| !p.tooling_holes.is_empty() || !p.mouse_bite_holes.is_empty());
+    let unit_has_npth = unit_holes.iter().any(|h| !h.plated);
+    if unit_has_npth || panel_has_npth {
+        matrix_layers.push(MatrixLayerSpec::drill(
+            "drill_npth",
+            &first_copper,
+            &last_copper,
+        ));
+        if unit_has_npth {
+            put(
+                "steps/pcb/layers/drill_npth/features",
+                render_drill_layer(project, &unit_holes, false)?,
+            );
+            put(
+                "steps/pcb/layers/drill_npth/tools",
+                render_drill_tools(project, &unit_drill_table, false),
+            );
+        } else {
+            put("steps/pcb/layers/drill_npth/features", "UNITS=MM\n".into());
+        }
+        put(
+            "steps/pcb/layers/drill_npth/attrlist",
+            layer_attrlist("NonPlated,NPTH"),
+        );
+    }
+
+    // V-score layer (panel only when V-scores exist)
+    let has_vscore = panel_resolved
+        .as_ref()
+        .is_some_and(|p| !p.vscores.is_empty());
+    if has_vscore {
+        matrix_layers.push(MatrixLayerSpec::board("ROUT", "vscore", "POSITIVE"));
+        put("steps/pcb/layers/vscore/features", "UNITS=MM\n".into());
+        put("steps/pcb/layers/vscore/attrlist", layer_attrlist("VScore"));
+    }
+
+    // Components (top & bottom) + EDA data
+    let comp_data = render_components_and_eda(project, &board, &eda_layer_names, &net_feature_refs)?;
+    if !comp_data.top_components.is_empty() {
+        matrix_layers.push(MatrixLayerSpec::board(
+            "COMPONENT",
+            "comp_+_top",
+            "POSITIVE",
+        ));
+        put(
+            "steps/pcb/layers/comp_+_top/components",
+            comp_data.top_components,
+        );
+    }
+    if !comp_data.bot_components.is_empty() {
+        matrix_layers.push(MatrixLayerSpec::board(
+            "COMPONENT",
+            "comp_+_bot",
+            "POSITIVE",
+        ));
+        put(
+            "steps/pcb/layers/comp_+_bot/components",
+            comp_data.bot_components,
+        );
+    }
+
+    put("steps/pcb/stephdr", render_unit_stephdr());
+    put("steps/pcb/profile", render_unit_profile(project)?);
+    put("steps/pcb/eda/data", comp_data.eda_data);
+
+    // 3. Optional panel step (`steps/panel`) with native Step-and-Repeat!
+    let mut step_names = vec!["pcb"];
+    if let (Some(spec), Some(resolved)) = (&project.production.panel, &panel_resolved) {
+        step_names.push("panel");
+        put(
+            "steps/panel/stephdr",
+            render_panel_stephdr(spec, resolved),
+        );
+        put("steps/panel/profile", render_panel_profile(resolved));
+
+        // Panel NPTH drills (tooling holes + mouse-bite perforations)
+        if panel_has_npth {
+            let mut panel_npth = Vec::new();
+            panel_npth.extend(resolved.tooling_holes.iter().cloned());
+            panel_npth.extend(resolved.mouse_bite_holes.iter().cloned());
+            let tbl = drill::table(&panel_npth);
+            put(
+                "steps/panel/layers/drill_npth/features",
+                render_drill_layer(project, &panel_npth, false)?,
+            );
+            put(
+                "steps/panel/layers/drill_npth/tools",
+                render_drill_tools(project, &tbl, false),
+            );
+            put(
+                "steps/panel/layers/drill_npth/attrlist",
+                layer_attrlist("NonPlated,NPTH,Panel"),
+            );
+        }
+
+        // Panel V-score lines
+        if has_vscore {
+            put(
+                "steps/panel/layers/vscore/features",
+                render_vscore_layer(resolved),
+            );
+            put(
+                "steps/panel/layers/vscore/attrlist",
+                layer_attrlist("VScore"),
+            );
+        }
+
+        // Panel rail fiducials on outer copper and solder mask layers
+        let top_fids: Vec<_> = resolved
+            .fiducials
+            .iter()
+            .filter(|f| f.side == Layer::Top)
+            .copied()
+            .collect();
+        let bot_fids: Vec<_> = resolved
+            .fiducials
+            .iter()
+            .filter(|f| f.side == Layer::Bottom)
+            .copied()
+            .collect();
+        if !top_fids.is_empty() {
+            put(
+                &format!("steps/panel/layers/{first_copper}/features"),
+                render_fiducial_copper(&top_fids),
+            );
+            if project.stackup.mask_top {
+                put(
+                    "steps/panel/layers/smt/features",
+                    render_fiducial_mask(&top_fids),
+                );
+            }
+        }
+        if !bot_fids.is_empty() {
+            put(
+                &format!("steps/panel/layers/{last_copper}/features"),
+                render_fiducial_copper(&bot_fids),
+            );
+            if project.stackup.mask_bottom {
+                put(
+                    "steps/panel/layers/smb/features",
+                    render_fiducial_mask(&bot_fids),
+                );
+            }
+        }
+    }
+
+    // 4. matrix/matrix
+    put("matrix/matrix", render_matrix(&step_names, &matrix_layers));
+
+    Ok(OdbTree { root, files })
+}
+
+// ---------------------------------------------------------------------------
+// Formatting & metadata helpers
+// ---------------------------------------------------------------------------
+
+fn fmt_mm(v: f64) -> String {
+    let s = format!("{v:.6}");
+    if s == "-0.000000" {
+        "0.000000".into()
+    } else {
+        s
+    }
+}
+
+/// Format a dimension in micrometres for ODB++ standard symbol names (`UNITS=MM`).
+fn fmt_um(mm: f64) -> String {
+    let um = (mm * 1000.0 * 1000.0).round() / 1000.0;
+    let s = format!("{um:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" {
+        "0".into()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_token(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "UNNAMED".into()
+    } else {
+        cleaned
+    }
+}
+
+fn odb_timestamp(creation_date: Option<&str>) -> String {
+    let Some(iso) = creation_date else {
+        return "19700101.000000".into();
+    };
+    // Convert YYYY-MM-DDThh:mm:ssZ -> YYYYMMDD.HHMMSS deterministically.
+    let digits: String = iso.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() >= 14 {
+        format!("{}.{}", &digits[0..8], &digits[8..14])
+    } else {
+        "19700101.000000".into()
+    }
+}
+
+fn render_info(identity: &Identity, options: &FabricationOptions) -> String {
+    let ts = odb_timestamp(options.creation_date.as_deref());
+    let mut s = String::new();
+    let _ = writeln!(s, "UNITS=MM");
+    let _ = writeln!(s, "ODB_VERSION_MAJOR=8");
+    let _ = writeln!(s, "ODB_VERSION_MINOR=1");
+    let _ = writeln!(
+        s,
+        "ODB_SOURCE={} {}",
+        crate::product_name!(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(s, "CREATION_DATE={ts}");
+    let _ = writeln!(s, "SAVE_DATE={ts}");
+    let _ = writeln!(s, "SAVE_APP={}", crate::product_name!());
+    let _ = writeln!(s, "SAVE_USER=sparksmith");
+    let _ = writeln!(s, "PROJECT_NAME={}", identity.name);
+    let _ = writeln!(s, "PROJECT_GUID={}", identity.guid);
+    let _ = writeln!(s, "PROJECT_REVISION={}", identity.revision);
+    s
+}
+
+fn render_misc_attrlist(project: &Project, identity: &Identity) -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "UNITS=MM");
+    let _ = writeln!(s, ".project_name = {}", identity.name);
+    let _ = writeln!(s, ".project_guid = {}", identity.guid);
+    let _ = writeln!(s, ".project_revision = {}", identity.revision);
+    let _ = writeln!(
+        s,
+        ".board_thickness = {}",
+        fmt_mm(project.stackup.thickness_mm())
+    );
+    let _ = writeln!(
+        s,
+        ".pad_finish = {}",
+        job::finish(project.fabrication.pad_finish)
+    );
+    s
+}
+
+fn layer_attrlist(function: &str) -> String {
+    format!("UNITS=MM\n.layer_function = {function}\n")
+}
+
+struct MatrixLayerSpec {
+    context: &'static str,
+    layer_type: &'static str,
+    name: String,
+    polarity: &'static str,
+    start_name: String,
+    end_name: String,
+}
+
+impl MatrixLayerSpec {
+    fn board(layer_type: &'static str, name: &str, polarity: &'static str) -> Self {
+        Self {
+            context: "BOARD",
+            layer_type,
+            name: name.to_owned(),
+            polarity,
+            start_name: String::new(),
+            end_name: String::new(),
+        }
+    }
+
+    fn drill(name: &str, start: &str, end: &str) -> Self {
+        Self {
+            context: "BOARD",
+            layer_type: "DRILL",
+            name: name.to_owned(),
+            polarity: "POSITIVE",
+            start_name: start.to_owned(),
+            end_name: end.to_owned(),
+        }
+    }
+}
+
+fn render_matrix(steps: &[&str], layers: &[MatrixLayerSpec]) -> String {
+    let mut s = String::new();
+    for (idx, step) in steps.iter().enumerate() {
+        let _ = writeln!(s, "STEP {{");
+        let _ = writeln!(s, "    COL={}", idx + 1);
+        let _ = writeln!(s, "    NAME={step}");
+        let _ = writeln!(s, "}}\n");
+    }
+    for (idx, l) in layers.iter().enumerate() {
+        let _ = writeln!(s, "LAYER {{");
+        let _ = writeln!(s, "    ROW={}", idx + 1);
+        let _ = writeln!(s, "    CONTEXT={}", l.context);
+        let _ = writeln!(s, "    TYPE={}", l.layer_type);
+        let _ = writeln!(s, "    NAME={}", l.name);
+        let _ = writeln!(s, "    POLARITY={}", l.polarity);
+        let _ = writeln!(s, "    START_NAME={}", l.start_name);
+        let _ = writeln!(s, "    END_NAME={}", l.end_name);
+        let _ = writeln!(s, "    OLD_NAME=");
+        let _ = writeln!(s, "}}\n");
+    }
+    s
+}
+
+fn render_unit_stephdr() -> String {
+    let mut s = String::new();
+    let _ = writeln!(s, "UNITS=MM");
+    let _ = writeln!(s, "X_DATUM=0.000000");
+    let _ = writeln!(s, "Y_DATUM=0.000000");
+    let _ = writeln!(s, "X_ORIGIN=0.000000");
+    let _ = writeln!(s, "Y_ORIGIN=0.000000");
+    let _ = writeln!(s, "TOP_ACTIVE=0.000000");
+    let _ = writeln!(s, "BOTTOM_ACTIVE=0.000000");
+    let _ = writeln!(s, "RIGHT_ACTIVE=0.000000");
+    let _ = writeln!(s, "LEFT_ACTIVE=0.000000");
+    let _ = writeln!(s, "AFFECTING_BOM=");
+    let _ = writeln!(s, "AFFECTING_BOM_CHANGED=0");
+    s
+}
+
+fn render_panel_stephdr(spec: &crate::model::panel::PanelSpec, resolved: &ResolvedPanel) -> String {
+    let mut s = render_unit_stephdr();
+    // Use compact single STEP-REPEAT for uniform non-alternating grid, else
+    // explicit STEP-REPEAT per slot preserving exact rotation & origin.
+    match &spec.layout {
+        PanelLayout::Grid {
+            cols,
+            rows,
+            pitch_x_nm,
+            pitch_y_nm,
+            alternate_rows_180: false,
+            alternate_cols_180: false,
+        } => {
+            if let Some(first) = resolved.slots.first() {
+                let _ = writeln!(s, "\nSTEP-REPEAT {{");
+                let _ = writeln!(s, "    NAME=pcb");
+                let _ = writeln!(s, "    X={}", fmt_mm(first.transform.translate[0]));
+                let _ = writeln!(s, "    Y={}", fmt_mm(first.transform.translate[1]));
+                let _ = writeln!(s, "    DX={}", fmt_mm(pitch_x_nm.to_mm_f64()));
+                let _ = writeln!(s, "    DY={}", fmt_mm(pitch_y_nm.to_mm_f64()));
+                let _ = writeln!(s, "    NX={cols}");
+                let _ = writeln!(s, "    NY={rows}");
+                let _ = writeln!(s, "    ANGLE=0.000000");
+                let _ = writeln!(s, "    MIRROR=NO");
+                let _ = writeln!(s, "}}");
+            }
+        }
+        _ => {
+            for slot in &resolved.slots {
+                // ODB++ STEP-REPEAT ANGLE is clockwise degrees.
+                let cw_angle = (360 - (slot.rotation_deg % 360)) % 360;
+                let _ = writeln!(s, "\nSTEP-REPEAT {{");
+                let _ = writeln!(s, "    NAME=pcb");
+                let _ = writeln!(s, "    X={}", fmt_mm(slot.transform.translate[0]));
+                let _ = writeln!(s, "    Y={}", fmt_mm(slot.transform.translate[1]));
+                let _ = writeln!(s, "    DX=0.000000");
+                let _ = writeln!(s, "    DY=0.000000");
+                let _ = writeln!(s, "    NX=1");
+                let _ = writeln!(s, "    NY=1");
+                let _ = writeln!(s, "    ANGLE={}", fmt_mm(f64::from(cw_angle)));
+                let _ = writeln!(s, "    MIRROR=NO");
+                let _ = writeln!(s, "}}");
+            }
+        }
+    }
+    s
+}
+
+fn render_unit_profile(project: &Project) -> Result<String> {
+    let board = project.board();
+    let mut s = String::from("UNITS=MM\nS P 0\n");
+    let (start, segs) = artwork::outline_path(&board.outer, &Transform2::default());
+    write_odb_contour(&mut s, true, start, &segs);
+    for cutout in &board.cutouts {
+        if matches!(cutout.kind, CutoutKind::Slot { plated: true }) {
+            super::representable(project)?;
+            continue;
+        }
+        let (start, segs) = artwork::outline_path(&cutout.outline, &Transform2::default());
+        write_odb_contour(&mut s, false, start, &segs);
+    }
+    s.push_str("SE\n");
+    Ok(s)
+}
+
+fn render_panel_profile(resolved: &ResolvedPanel) -> String {
+    let b = resolved.panel_bounds;
+    let mut s = String::from("UNITS=MM\nS P 0\n");
+    let _ = writeln!(s, "OB {} {} I", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.min[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.max[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.max[1]));
+    let _ = writeln!(s, "OS {} {}", fmt_mm(b.min[0]), fmt_mm(b.min[1]));
+    s.push_str("OE\nSE\n");
+    s
+}
+
+fn write_odb_contour(out: &mut String, island: bool, start: Point, segs: &[Seg]) {
+    let kind = if island { "I" } else { "H" };
+    let _ = writeln!(out, "OB {} {} {kind}", fmt_mm(start[0]), fmt_mm(start[1]));
+    for seg in segs {
+        match *seg {
+            Seg::Line(to) => {
+                let _ = writeln!(out, "OS {} {}", fmt_mm(to[0]), fmt_mm(to[1]));
+            }
+            Seg::Arc {
+                to,
+                center,
+                ccw,
+                full: _,
+            } => {
+                let cw = if ccw { "N" } else { "Y" };
+                let _ = writeln!(
+                    out,
+                    "OC {} {} {} {} {cw}",
+                    fmt_mm(to[0]),
+                    fmt_mm(to[1]),
+                    fmt_mm(center[0]),
+                    fmt_mm(center[1])
+                );
+            }
+        }
+    }
+    out.push_str("OE\n");
+}
+
+fn write_polygon_contour(out: &mut String, island: bool, ring: &[Point]) {
+    let Some((first, rest)) = ring.split_first() else {
+        return;
+    };
+    if rest.len() < 2 {
+        return;
+    }
+    let kind = if island { "I" } else { "H" };
+    let _ = writeln!(out, "OB {} {} {kind}", fmt_mm(first[0]), fmt_mm(first[1]));
+    for p in rest {
+        let _ = writeln!(out, "OS {} {}", fmt_mm(p[0]), fmt_mm(p[1]));
+    }
+    let _ = writeln!(out, "OS {} {}", fmt_mm(first[0]), fmt_mm(first[1]));
+    out.push_str("OE\n");
+}
+
+// ---------------------------------------------------------------------------
+// Feature file builder (symbol table + attribute table + feature records)
+// ---------------------------------------------------------------------------
+
+struct FeatureWriter {
+    symbols: Vec<String>,
+    symbol_index: BTreeMap<String, u32>,
+    attr_names: Vec<String>,
+    attr_name_index: BTreeMap<String, u32>,
+    attr_texts: Vec<String>,
+    attr_text_index: BTreeMap<String, u32>,
+    body: String,
+    feature_count: usize,
+}
+
+impl FeatureWriter {
+    fn new() -> Self {
+        Self {
+            symbols: Vec::new(),
+            symbol_index: BTreeMap::new(),
+            attr_names: Vec::new(),
+            attr_name_index: BTreeMap::new(),
+            attr_texts: Vec::new(),
+            attr_text_index: BTreeMap::new(),
+            body: String::new(),
+            feature_count: 0,
+        }
+    }
+
+    fn sym(&mut self, name: String) -> u32 {
+        if let Some(&id) = self.symbol_index.get(&name) {
+            return id;
+        }
+        let id = self.symbols.len() as u32;
+        self.symbols.push(name.clone());
+        self.symbol_index.insert(name, id);
+        id
+    }
+
+    fn round_sym(&mut self, dia_mm: f64) -> u32 {
+        self.sym(format!("r{}", fmt_um(dia_mm)))
+    }
+
+    fn attr_suffix(&mut self, attrs: &[(&str, &str)]) -> String {
+        let mut parts = Vec::new();
+        for &(k, v) in attrs {
+            if k.is_empty() {
+                continue;
+            }
+            let ki = if let Some(&id) = self.attr_name_index.get(k) {
+                id
+            } else {
+                let id = self.attr_names.len() as u32;
+                self.attr_names.push(k.to_owned());
+                self.attr_name_index.insert(k.to_owned(), id);
+                id
+            };
+            if v.is_empty() {
+                parts.push(format!("{ki}"));
+            } else {
+                let vi = if let Some(&id) = self.attr_text_index.get(v) {
+                    id
+                } else {
+                    let id = self.attr_texts.len() as u32;
+                    self.attr_texts.push(v.to_owned());
+                    self.attr_text_index.insert(v.to_owned(), id);
+                    id
+                };
+                parts.push(format!("{ki}={vi}"));
+            }
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(";{}", parts.join(","))
+        }
+    }
+
+    fn line(&mut self, from: Point, to: Point, sym: u32, attrs: &[(&str, &str)]) -> usize {
+        let suffix = self.attr_suffix(attrs);
+        let _ = writeln!(
+            self.body,
+            "L {} {} {} {} {sym} P 0{suffix}",
+            fmt_mm(from[0]),
+            fmt_mm(from[1]),
+            fmt_mm(to[0]),
+            fmt_mm(to[1]),
+        );
+        let id = self.feature_count;
+        self.feature_count += 1;
+        id
+    }
+
+    fn arc(
+        &mut self,
+        from: Point,
+        to: Point,
+        center: Point,
+        sym: u32,
+        ccw: bool,
+        attrs: &[(&str, &str)],
+    ) -> usize {
+        let cw = if ccw { "N" } else { "Y" };
+        let suffix = self.attr_suffix(attrs);
+        let _ = writeln!(
+            self.body,
+            "A {} {} {} {} {} {} {sym} P 0 {cw}{suffix}",
+            fmt_mm(from[0]),
+            fmt_mm(from[1]),
+            fmt_mm(to[0]),
+            fmt_mm(to[1]),
+            fmt_mm(center[0]),
+            fmt_mm(center[1]),
+        );
+        let id = self.feature_count;
+        self.feature_count += 1;
+        id
+    }
+
+    fn pad(&mut self, at: Point, sym: u32, orient: u8, attrs: &[(&str, &str)]) -> usize {
+        let suffix = self.attr_suffix(attrs);
+        let _ = writeln!(
+            self.body,
+            "P {} {} {sym} P 0 {orient}{suffix}",
+            fmt_mm(at[0]),
+            fmt_mm(at[1]),
+        );
+        let id = self.feature_count;
+        self.feature_count += 1;
+        id
+    }
+
+    fn surface_begin(&mut self, attrs: &[(&str, &str)]) -> usize {
+        let suffix = self.attr_suffix(attrs);
+        let _ = writeln!(self.body, "S P 0{suffix}");
+        let id = self.feature_count;
+        self.feature_count += 1;
+        id
+    }
+
+    fn surface_end(&mut self) {
+        self.body.push_str("SE\n");
+    }
+
+    fn is_empty(&self) -> bool {
+        self.feature_count == 0
+    }
+
+    fn finish(self) -> String {
+        let mut out = String::from("UNITS=MM\n");
+        for (i, sym) in self.symbols.iter().enumerate() {
+            let _ = writeln!(out, "${i} {sym}");
+        }
+        for (i, name) in self.attr_names.iter().enumerate() {
+            let _ = writeln!(out, "@{i} {name}");
+        }
+        for (i, text) in self.attr_texts.iter().enumerate() {
+            let _ = writeln!(out, "&{i} {text}");
+        }
+        out.push_str(&self.body);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared board inventory (matching `artwork.rs`)
+// ---------------------------------------------------------------------------
+
+struct OdbBoard<'a> {
+    project: &'a Project,
+    pads: Vec<PlacedPad>,
+    bridges: Vec<layout::PlacedBridge>,
+    labels: BTreeMap<(Id, crate::ids::PadId), String>,
+    designators: BTreeMap<Id, String>,
+    mask_expansion: f64,
+    paste_reduction: f64,
+}
+
+impl<'a> OdbBoard<'a> {
+    fn of(project: &'a Project) -> Self {
+        let rules = project.rules.effective();
+        Self {
+            project,
+            pads: layout::placed_pads(project),
+            bridges: layout::placed_bridges(project),
+            labels: layout::pad_labels(project),
+            designators: project
+                .instances
+                .iter()
+                .map(|i| (i.id, i.designator.clone()))
+                .collect(),
+            mask_expansion: rules.mask.expansion,
+            paste_reduction: rules.paste.reduction,
+        }
+    }
+
+    fn net(&self, net: Option<Id>) -> String {
+        net.map(|n| sanitize_token(self.project.net_name(n)))
+            .unwrap_or_default()
+    }
+
+    fn designator(&self, instance: Id) -> &str {
+        self.designators
+            .get(&instance)
+            .map_or("", String::as_str)
+    }
+}
+
+fn render_copper_layer(
+    board: &OdbBoard<'_>,
+    layer: CopperLayer,
+) -> Result<(String, Vec<(String, usize)>)> {
+    let project = board.project;
+    let mut w = FeatureWriter::new();
+    let mut net_fids: Vec<(String, usize)> = Vec::new();
+
+    // 1. Filled regions unioned per net (native ODB++ surfaces with islands + holes).
+    let mut by_net: BTreeMap<Option<Id>, Vec<&[FilledRegion]>> = BTreeMap::new();
+    for fill in project.fills.iter().filter(|f| f.layer == layer) {
+        if let Some(copper) = &fill.computed
+            && !copper.regions.is_empty()
+        {
+            by_net.entry(fill.net).or_default().push(&copper.regions);
+        }
+    }
+    for (net, pours) in by_net {
+        let regions = match pours.as_slice() {
+            pours if pours.iter().any(|p| !layout::fill::sound(p)) => {
+                Cow::Owned(layout::fill::united(pours.iter().flat_map(|p| p.iter())))
+            }
+            [only] => Cow::Borrowed(*only),
+            many => Cow::Owned(layout::fill::copper_union(
+                many.iter().flat_map(|pour| pour.iter()),
+                &[],
+            )),
+        };
+        let net_name = board.net(net);
+        for region in regions.iter() {
+            let attrs: Vec<(&str, &str)> = if net_name.is_empty() {
+                Vec::new()
+            } else {
+                vec![(".net_name", net_name.as_str())]
+            };
+            let fid = w.surface_begin(&attrs);
+            write_polygon_contour(&mut w.body, true, &region.outer);
+            for hole in &region.holes {
+                write_polygon_contour(&mut w.body, false, hole);
+            }
+            w.surface_end();
+            if !net_name.is_empty() {
+                net_fids.push((net_name.clone(), fid));
+            }
+        }
+    }
+
+    // 2. Etched bridges
+    for bridge in board.bridges.iter().filter(|b| b.layer == layer) {
+        let des = board.designator(bridge.instance);
+        let (start, segs) = artwork::outline_path(&bridge.outline, &Transform2::IDENTITY);
+        w.surface_begin(&[(".comp_name", des)]);
+        write_odb_contour(&mut w.body, true, start, &segs);
+        w.surface_end();
+    }
+
+    // 3. Tracks
+    for track in project.tracks.iter().filter(|t| t.layer == layer) {
+        let sym = w.round_sym(track.width);
+        let net_name = board.net(Some(track.net));
+        let fid = w.line(
+            track.start,
+            track.end,
+            sym,
+            &[(".net_name", net_name.as_str())],
+        );
+        if !net_name.is_empty() {
+            net_fids.push((net_name, fid));
+        }
+    }
+
+    // 4. Vias
+    for via in &project.vias {
+        let sym = w.round_sym(via.diameter);
+        let net_name = board.net(Some(via.net));
+        let fid = w.pad(
+            via.position,
+            sym,
+            0,
+            &[(".net_name", net_name.as_str()), (".via", "")],
+        );
+        if !net_name.is_empty() {
+            net_fids.push((net_name, fid));
+        }
+    }
+
+    // 5. Mounting hole washers & pads
+    let lands = layout::physical::lands_of(project, &board.pads);
+    for land in lands.iter().filter(|l| l.on(layer)) {
+        if let (LandOwner::Washer { .. }, Shape::Circle { center, radius }) =
+            (land.owner, &land.outline)
+        {
+            let sym = w.round_sym(2.0 * radius);
+            w.pad(*center, sym, 0, &[]);
+        }
+    }
+    let placed: BTreeMap<(Id, crate::ids::PadId), &PlacedPad> = board
+        .pads
+        .iter()
+        .map(|p| ((p.instance, p.pad.id), p))
+        .collect();
+    for copper in lands.iter().filter(|l| l.on(layer)) {
+        let LandOwner::Pad { instance, pad } = copper.owner else {
+            continue;
+        };
+        let Some(pad) = placed.get(&(instance, pad)) else {
+            continue;
+        };
+        let Some(shape) = pad.pad.shape.grown(0.0, CHECK_CHORD_MM) else {
+            continue;
+        };
+        let exact = match &pad.pad.shape {
+            PadShape::Custom { outline } => Some(outline),
+            _ => None,
+        };
+        let net_name = board.net(pad.net);
+        let des = board.designator(pad.instance);
+        let label = board
+            .labels
+            .get(&(pad.instance, pad.pad.id))
+            .map(String::as_str)
+            .unwrap_or("");
+        let mut attrs: Vec<(&str, &str)> = Vec::new();
+        if !net_name.is_empty() {
+            attrs.push((".net_name", net_name.as_str()));
+        }
+        if !des.is_empty() {
+            attrs.push((".comp_name", des));
+        }
+        if !label.is_empty() {
+            attrs.push((".pad_name", label));
+        }
+        if pad.pad.kind == PadKind::Smd {
+            attrs.push((".smd", ""));
+        }
+        let fid = emit_odb_land(&mut w, &shape, exact, &pad.pad_transform(), &attrs);
+        if !net_name.is_empty() {
+            net_fids.push((net_name, fid));
+        }
+    }
+
+    Ok((w.finish(), net_fids))
+}
+
+fn render_mask_layer(board: &OdbBoard<'_>, side: Layer) -> Result<String> {
+    let project = board.project;
+    let mut w = FeatureWriter::new();
+    let e = board.mask_expansion;
+
+    for via in project.vias.iter().filter(|v| !v.tented) {
+        let sym = w.round_sym(via.mask_opening(e));
+        w.pad(via.position, sym, 0, &[]);
+    }
+    for hole in &project.board().holes {
+        let size = if hole.plated {
+            hole.pad_diameter.unwrap_or(hole.drill)
+        } else {
+            hole.drill
+        };
+        let sym = w.round_sym(size + 2.0 * e);
+        w.pad(hole.at, sym, 0, &[]);
+    }
+    for pad in &board.pads {
+        let on = match pad.pad.kind {
+            PadKind::PlatedThrough | PadKind::NonPlatedHole => true,
+            _ => pad.layer == side,
+        };
+        if !on {
+            continue;
+        }
+        let Some(by) = pad.mask_expansion(e) else {
+            continue;
+        };
+        let exact = match &pad.pad.shape {
+            PadShape::Custom { outline } if by == 0.0 => Some(outline),
+            _ => None,
+        };
+        for piece in pad.pad.shape.offset_pieces(by, CHECK_CHORD_MM) {
+            emit_odb_opening(&mut w, &piece, exact, &pad.pad_transform());
+        }
+    }
+    Ok(w.finish())
+}
+
+fn render_paste_layer(board: &OdbBoard<'_>, side: Layer) -> Result<Option<String>> {
+    let mut w = FeatureWriter::new();
+    for pad in board.pads.iter().filter(|p| {
+        p.layer == side
+            && crate::instances::ties::prints_paste(board.project, p.instance, p.terminal)
+    }) {
+        let t = pad.pad_transform();
+        let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
+        let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
+            PasteRule::Inherit => match pad.pad.kind {
+                PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                    shrink(board.paste_reduction)
+                }
+                _ => Vec::new(),
+            },
+            PasteRule::None => Vec::new(),
+            PasteRule::Reduction(r) => shrink(r.to_mm_f64()),
+            PasteRule::Windows(windows) => windows
+                .iter()
+                .map(|win| OffsetPiece {
+                    outer: win.shape.to_mm(),
+                    holes: Vec::new(),
+                })
+                .collect(),
+        };
+        for piece in &pieces {
+            let exact = match (&pad.pad.shape, &pad.pad.paste) {
+                (PadShape::Custom { outline }, PasteRule::Reduction(r)) if r.get() == 0 => {
+                    Some(outline)
+                }
+                (PadShape::Custom { outline }, PasteRule::Inherit)
+                    if board.paste_reduction == 0.0 =>
+                {
+                    Some(outline)
+                }
+                _ => None,
+            };
+            emit_odb_opening(&mut w, piece, exact, &t);
+        }
+    }
+    Ok((!w.is_empty()).then(|| w.finish()))
+}
+
+fn render_legend_layer(board: &OdbBoard<'_>, side: Layer) -> Result<Option<String>> {
+    let mut w = FeatureWriter::new();
+    let silk = board.project.rules.effective().silkscreen;
+    for graphic in layout::placed_graphics(board.project) {
+        if graphic.layer != BoardDrawing::Silkscreen(side) {
+            continue;
+        }
+        let des = graphic.instance().map(|id| board.designator(id));
+        let attrs: Vec<(&str, &str)> = des
+            .filter(|d| !d.is_empty())
+            .map(|d| vec![(".comp_name", d)])
+            .unwrap_or_default();
+        match &graphic.item {
+            PlacedItem::Shape {
+                shape,
+                width,
+                filled,
+            } => {
+                for (start, segs, closed) in artwork::shape_paths(shape) {
+                    if *filled && closed {
+                        w.surface_begin(&attrs);
+                        write_odb_contour(&mut w.body, true, start, &segs);
+                        w.surface_end();
+                    }
+                    if *width > 0.0 {
+                        let sym = w.round_sym(*width);
+                        emit_odb_stroke(&mut w, sym, start, &segs, &attrs);
+                    }
+                }
+            }
+            PlacedItem::Text(text) => {
+                let strokes = layout::legend::text_strokes(text, &silk);
+                if strokes.strokes.is_empty() {
+                    continue;
+                }
+                let sym = w.round_sym(strokes.width);
+                for stroke in &strokes.strokes {
+                    let Some((first, rest)) = stroke.split_first() else {
+                        continue;
+                    };
+                    if rest.is_empty() {
+                        w.pad(*first, sym, 0, &attrs);
+                    } else {
+                        let mut cur = *first;
+                        for p in rest {
+                            w.line(cur, *p, sym, &attrs);
+                            cur = *p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((!w.is_empty()).then(|| w.finish()))
+}
+
+fn emit_odb_stroke(
+    w: &mut FeatureWriter,
+    sym: u32,
+    start: Point,
+    segs: &[Seg],
+    attrs: &[(&str, &str)],
+) {
+    let mut cur = start;
+    for seg in segs {
+        match *seg {
+            Seg::Line(to) => {
+                w.line(cur, to, sym, attrs);
+                cur = to;
+            }
+            Seg::Arc {
+                to,
+                center,
+                ccw,
+                full: _,
+            } => {
+                w.arc(cur, to, center, sym, ccw, attrs);
+                cur = to;
+            }
+        }
+    }
+}
+
+fn emit_odb_opening(
+    w: &mut FeatureWriter,
+    piece: &OffsetPiece,
+    exact: Option<&Outline>,
+    t: &Transform2,
+) {
+    if piece.holes.is_empty() {
+        emit_odb_land(w, &piece.outer, exact, t, &[]);
+        return;
+    }
+    let outer = piece.outer.transformed(t).flatten(CHECK_CHORD_MM);
+    w.surface_begin(&[]);
+    write_polygon_contour(&mut w.body, true, &outer);
+    for hole in &piece.holes {
+        let pts: Vec<Point> = hole.iter().map(|p| t.apply(*p)).collect();
+        write_polygon_contour(&mut w.body, false, &pts);
+    }
+    w.surface_end();
+}
+
+fn emit_odb_land(
+    w: &mut FeatureWriter,
+    shape: &Shape,
+    exact: Option<&Outline>,
+    t: &Transform2,
+    attrs: &[(&str, &str)],
+) -> usize {
+    if let Some(outline) = exact {
+        let (start, segs) = artwork::outline_path(outline, t);
+        let fid = w.surface_begin(attrs);
+        write_odb_contour(&mut w.body, true, start, &segs);
+        w.surface_end();
+        return fid;
+    }
+    if let Shape::Circle { center, radius } = shape {
+        let sym = w.round_sym(2.0 * radius);
+        return w.pad(t.apply(*center), sym, 0, attrs);
+    }
+    if let Shape::Polygon { points, radii } = shape
+        && let Some([bw, bh]) = centered_box_size(points)
+    {
+        let rot = t.rotation_deg.rem_euclid(360.0);
+        let quarter = {
+            let q = rot / 90.0;
+            ((q - q.round()).abs() < 1e-9).then(|| (q.round() as i64).rem_euclid(4))
+        };
+        let mut corners = [0.0; 4];
+        for (c, v) in corners.iter_mut().zip(radii) {
+            *c = *v;
+        }
+        let max_r = corners.iter().copied().fold(0.0, f64::max);
+        let tol = 1e-9;
+        if let Some(q) = quarter {
+            let (a, b) = if q % 2 == 1 { (bh, bw) } else { (bw, bh) };
+            if max_r <= tol {
+                let sym = w.sym(format!("rect{}x{}", fmt_um(a), fmt_um(b)));
+                return w.pad(t.translate, sym, 0, attrs);
+            }
+            let half_short = a.min(b) * 0.5;
+            if corners.iter().all(|v| (*v - half_short).abs() <= tol) {
+                let sym = if (a - b).abs() <= tol {
+                    w.round_sym(a)
+                } else {
+                    w.sym(format!("oval{}x{}", fmt_um(a), fmt_um(b)))
+                };
+                return w.pad(t.translate, sym, 0, attrs);
+            }
+            if corners.iter().all(|v| (*v - max_r).abs() <= tol) && max_r < half_short {
+                let sym = w.sym(format!("rect{}x{}xr{}", fmt_um(a), fmt_um(b), fmt_um(max_r)));
+                return w.pad(t.translate, sym, 0, attrs);
+            }
+        }
+    }
+    // General rotated / custom / asymmetric rounded pad: exact ODB++ surface!
+    let mut last_fid = 0;
+    for (start, segs, _) in artwork::shape_paths(&shape.transformed(t)) {
+        last_fid = w.surface_begin(attrs);
+        write_odb_contour(&mut w.body, true, start, &segs);
+        w.surface_end();
+    }
+    last_fid
+}
+
+fn centered_box_size(points: &[Point]) -> Option<Point> {
+    let [a, b, c, d] = points else {
+        return None;
+    };
+    let (x, y) = (c[0], c[1]);
+    let close = |p: &Point, q: [f64; 2]| (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9;
+    (x > 0.0 && y > 0.0 && close(a, [-x, -y]) && close(b, [x, -y]) && close(d, [-x, y]))
+        .then_some([2.0 * x, 2.0 * y])
+}
+
+// ---------------------------------------------------------------------------
+// Drill, V-score & panel fiducial layers
+// ---------------------------------------------------------------------------
+
+fn render_drill_layer(project: &Project, holes: &[DrillHole], plated: bool) -> Result<String> {
+    let drill_files = project.rules.profile.as_ref().map(|p| &p.drill_files);
+    let file_size = |d: f64| drill_files.map_or(d, |f| f.file_size(d, plated));
+    let mut w = FeatureWriter::new();
+    for hole in holes.iter().filter(|h| h.plated == plated) {
+        let dia = file_size(hole.feature.diameter());
+        let sym = w.round_sym(dia);
+        let drill_kind = if hole.plated {
+            match hole.function {
+                drill::HoleFunction::Via => "via",
+                _ => "plated",
+            }
+        } else {
+            "non_plated"
+        };
+        let attrs = [(".drill", drill_kind)];
+        match hole.feature {
+            HoleFeature::Round { at, .. } => {
+                w.pad(at, sym, 0, &attrs);
+            }
+            HoleFeature::Slot { from, to, .. } => {
+                w.line(from, to, sym, &attrs);
+            }
+        }
+    }
+    Ok(w.finish())
+}
+
+fn render_drill_tools(project: &Project, table: &DrillTable, plated: bool) -> String {
+    let drill_files = project.rules.profile.as_ref().map(|p| &p.drill_files);
+    let file_size = |d: f64| drill_files.map_or(d, |f| f.file_size(d, plated));
+    let mut s = String::from("UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n");
+    for tool in table.tools.iter().filter(|t| t.plated == plated) {
+        let finish_um = tool.diameter * 1000.0;
+        let drill_um = file_size(tool.diameter) * 1000.0;
+        let ttype = if tool.plated {
+            match tool.function {
+                drill::HoleFunction::Via => "VIA",
+                _ => "PLATED",
+            }
+        } else {
+            "NON_PLATED"
+        };
+        let _ = writeln!(s, "\nTOOLS {{");
+        let _ = writeln!(s, "    NUM={}", tool.number);
+        let _ = writeln!(s, "    TYPE={ttype}");
+        let _ = writeln!(s, "    TYPE2=STANDARD");
+        let _ = writeln!(s, "    MIN_TOL=0");
+        let _ = writeln!(s, "    MAX_TOL=0");
+        let _ = writeln!(s, "    BIT=");
+        let _ = writeln!(s, "    FINISH_SIZE={finish_um:.3}");
+        let _ = writeln!(s, "    DRILL_SIZE={drill_um:.3}");
+        let _ = writeln!(s, "}}");
+    }
+    s
+}
+
+fn render_vscore_layer(resolved: &ResolvedPanel) -> String {
+    let mut w = FeatureWriter::new();
+    let sym = w.round_sym(panel::VSCORE_PEN_MM);
+    for line in &resolved.vscores {
+        w.line(line.from, line.to, sym, &[]);
+    }
+    w.finish()
+}
+
+fn render_fiducial_copper(fids: &[panel::ResolvedFiducial]) -> String {
+    let mut w = FeatureWriter::new();
+    for f in fids {
+        let sym = w.round_sym(f.pad_dia_mm);
+        w.pad(f.at, sym, 0, &[(".fiducial_name", "panel_fiducial")]);
+    }
+    w.finish()
+}
+
+fn render_fiducial_mask(fids: &[panel::ResolvedFiducial]) -> String {
+    let mut w = FeatureWriter::new();
+    for f in fids {
+        let sym = w.round_sym(f.mask_dia_mm);
+        w.pad(f.at, sym, 0, &[]);
+    }
+    w.finish()
+}
+
+// ---------------------------------------------------------------------------
+// Components (`comp_+_top` / `comp_+_bot`) & EDA data (`eda/data`)
+// ---------------------------------------------------------------------------
+
+struct CompEdaOutput {
+    top_components: String,
+    bot_components: String,
+    eda_data: String,
+}
+
+fn render_components_and_eda(
+    project: &Project,
+    board: &OdbBoard<'_>,
+    eda_layer_names: &[String],
+    net_feature_refs: &BTreeMap<String, Vec<(usize, usize)>>,
+) -> Result<CompEdaOutput> {
+    let rows = assembly::rows(project, &PlacementConvention::default())?;
+
+    // Collect distinct packages (by sanitized package name) for EDA `PKG` table.
+    let mut pkg_index: BTreeMap<String, u32> = BTreeMap::new();
+    let mut pkg_pins: Vec<(String, BTreeSet<String>)> = Vec::new();
+    for row in &rows {
+        let pkg = sanitize_token(&row.package);
+        let idx = if let Some(&id) = pkg_index.get(&pkg) {
+            id as usize
+        } else {
+            let id = pkg_pins.len() as u32;
+            pkg_index.insert(pkg.clone(), id);
+            pkg_pins.push((pkg, BTreeSet::new()));
+            id as usize
+        };
+        for pad in board.pads.iter().filter(|p| p.instance == row.instance) {
+            if let Some(lbl) = board.labels.get(&(pad.instance, pad.pad.id)) {
+                pkg_pins[idx].1.insert(sanitize_token(lbl));
+            }
+        }
+    }
+
+    // Net index table (1-based for ODB++ EDA NET records; 0 = unconnected).
+    let mut net_num_by_name: BTreeMap<String, u32> = BTreeMap::new();
+    let mut ordered_nets: Vec<String> = Vec::new();
+    for net in &project.nets {
+        let name = sanitize_token(&net.name);
+        if !net_num_by_name.contains_key(&name) {
+            let num = ordered_nets.len() as u32;
+            net_num_by_name.insert(name.clone(), num);
+            ordered_nets.push(name);
+        }
+    }
+    for name in net_feature_refs.keys() {
+        if !net_num_by_name.contains_key(name) {
+            let num = ordered_nets.len() as u32;
+            net_num_by_name.insert(name.clone(), num);
+            ordered_nets.push(name.clone());
+        }
+    }
+
+    let mut top = String::new();
+    let mut bot = String::new();
+    for row in &rows {
+        let target = match row.side {
+            Layer::Top => &mut top,
+            Layer::Bottom => &mut bot,
+        };
+        if target.is_empty() {
+            target.push_str("UNITS=MM\n");
+        }
+        let pkg_token = sanitize_token(&row.package);
+        let pkg_ref = pkg_index.get(&pkg_token).copied().unwrap_or(0);
+        let mirror = if row.side == Layer::Bottom { "M" } else { "N" };
+        let comp_name = sanitize_token(&row.designator);
+        let mpn = project
+            .instance(row.instance)
+            .and_then(|inst| completeness::assembly(project, inst).purchase.mpn)
+            .unwrap_or_default();
+        let part_name = if mpn.is_empty() {
+            pkg_token.clone()
+        } else {
+            sanitize_token(&mpn)
+        };
+        let _ = writeln!(
+            target,
+            "CMP {pkg_ref} {} {} {:.3} {mirror} {comp_name} {part_name}",
+            fmt_mm(row.x),
+            fmt_mm(row.y),
+            row.rotation_deg
+        );
+        let _ = writeln!(target, "PRP VALUE '{}'", row.value.replace('\'', ""));
+        let _ = writeln!(target, "PRP PACKAGE '{}'", row.package.replace('\'', ""));
+        if !mpn.is_empty() {
+            let _ = writeln!(target, "PRP MPN '{}'", mpn.replace('\'', ""));
+        }
+        for (pin_idx, pad) in board
+            .pads
+            .iter()
+            .filter(|p| p.instance == row.instance)
+            .enumerate()
+        {
+            let pos = pad.pad_transform().translate;
+            let lbl = board
+                .labels
+                .get(&(pad.instance, pad.pad.id))
+                .map(|s| sanitize_token(s))
+                .unwrap_or_else(|| format!("{}", pin_idx + 1));
+            let net_idx = pad
+                .net
+                .map(|id| sanitize_token(project.net_name(id)))
+                .and_then(|n| net_num_by_name.get(&n).copied())
+                .unwrap_or(0);
+            let _ = writeln!(
+                target,
+                "TOP {pin_idx} {} {} 0.000 {mirror} {net_idx} 0 {lbl}",
+                fmt_mm(pos[0]),
+                fmt_mm(pos[1])
+            );
+        }
+    }
+
+    // Build `eda/data`
+    let mut eda = String::new();
+    let _ = writeln!(
+        eda,
+        "HDR {} {}",
+        crate::product_name!(),
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(eda, "UNITS=MM");
+    if !eda_layer_names.is_empty() {
+        let _ = writeln!(eda, "LYR {}", eda_layer_names.join(" "));
+    }
+    for net_name in &ordered_nets {
+        let _ = writeln!(eda, "NET {net_name}");
+        if let Some(fids) = net_feature_refs.get(net_name) {
+            let _ = writeln!(eda, "SNT TOP");
+            for &(lyr_idx, fid) in fids {
+                let _ = writeln!(eda, "FID C {lyr_idx} {fid}");
+            }
+        }
+    }
+    for (pkg_name, pins) in &pkg_pins {
+        let _ = writeln!(eda, "PKG {pkg_name} 0.000000 0.000000 0.000000 0.000000 0.000000");
+        for pin in pins {
+            let _ = writeln!(eda, "PIN {pin} S 0.000000 0.000000 0.000000 U S");
+        }
+    }
+
+    Ok(CompEdaOutput {
+        top_components: top,
+        bot_components: bot,
+        eda_data: eda,
+    })
+}

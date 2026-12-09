@@ -96,6 +96,7 @@ fn drawings_only() -> Outputs {
         drill: false,
         assembly: false,
         drawings: true,
+        odb: false,
     }
 }
 

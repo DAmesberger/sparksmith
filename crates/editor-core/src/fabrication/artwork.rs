@@ -252,6 +252,417 @@ pub fn layers(
     Ok(files)
 }
 
+/// Panelized Gerber X2 layers for `project` under `resolved`, replicating
+/// every unit layer through each slot transform, adding panel rail fiducials,
+/// panel perimeter profile and `{stem}-vscore.gbr` when V-scores exist.
+pub fn layers_panel(
+    project: &Project,
+    resolved: &super::panel::ResolvedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<Vec<FabFile>> {
+    let board = Board::of(project);
+    let common = common_attributes(identity, options);
+    let mut files = Vec::new();
+    for layer in project.stackup.layers() {
+        let mut attributes = common.clone();
+        attributes.push(("FileFunction", copper_function(project, layer)));
+        attributes.push(("FilePolarity", "Positive".into()));
+        let bytes = copper_panel(&board, resolved, layer, &attributes)?;
+        files.push(FabFile {
+            name: format!("{stem}-{}.gbr", copper_name(project, layer)),
+            group: FileGroup::Gerber,
+            description: format!("{} copper (panel)", layer.name()),
+            bytes,
+        });
+    }
+    for side in [Layer::Top, Layer::Bottom] {
+        let masked = match side {
+            Layer::Top => project.stackup.mask_top,
+            Layer::Bottom => project.stackup.mask_bottom,
+        };
+        if !masked {
+            continue;
+        }
+        let mut attributes = common.clone();
+        attributes.push(("FileFunction", format!("Soldermask,{}", side_code(side))));
+        attributes.push(("FilePolarity", "Negative".into()));
+        files.push(FabFile {
+            name: format!("{stem}-mask-{}.gbr", side_word(side)),
+            group: FileGroup::Gerber,
+            description: format!("Solder mask {} (panel openings)", side_word(side)),
+            bytes: mask_panel(&board, resolved, side, &attributes)?,
+        });
+    }
+    for side in [Layer::Top, Layer::Bottom] {
+        let mut attributes = common.clone();
+        attributes.push(("FileFunction", format!("Paste,{}", side_code(side))));
+        attributes.push(("FilePolarity", "Positive".into()));
+        if let Some(bytes) = paste_panel(&board, resolved, side, &attributes)? {
+            files.push(FabFile {
+                name: format!("{stem}-paste-{}.gbr", side_word(side)),
+                group: FileGroup::Gerber,
+                description: format!("Solder paste {} (panel)", side_word(side)),
+                bytes,
+            });
+        }
+    }
+    for side in [Layer::Top, Layer::Bottom] {
+        let printed = match side {
+            Layer::Top => project.stackup.silkscreen_top,
+            Layer::Bottom => project.stackup.silkscreen_bottom,
+        };
+        if !printed {
+            continue;
+        }
+        let mut attributes = common.clone();
+        attributes.push(("FileFunction", format!("Legend,{}", side_code(side))));
+        attributes.push(("FilePolarity", "Positive".into()));
+        if let Some(bytes) = legend_panel(&board, resolved, side, &attributes)? {
+            files.push(FabFile {
+                name: format!("{stem}-legend-{}.gbr", side_word(side)),
+                group: FileGroup::Gerber,
+                description: format!("Legend (silkscreen) {} (panel)", side_word(side)),
+                bytes,
+            });
+        }
+    }
+    let mut attributes = common;
+    attributes.push(("FileFunction", "Profile,NP".into()));
+    attributes.push(("FilePolarity", "Positive".into()));
+    files.push(FabFile {
+        name: format!("{stem}-profile.gbr"),
+        group: FileGroup::Gerber,
+        description: "Panel profile (outer perimeter, unit outlines and cutouts)".into(),
+        bytes: profile_panel(project, resolved, &attributes)?,
+    });
+    if let Some(vscore) = super::panel::vscore_gerber(resolved, identity, options, stem)? {
+        files.push(vscore);
+    }
+    Ok(files)
+}
+
+fn copper_panel(
+    board: &Board<'_>,
+    resolved: &super::panel::ResolvedPanel,
+    layer: CopperLayer,
+    attributes: &[(&str, String)],
+) -> Result<Vec<u8>> {
+    let project = board.project;
+    let mut w = Writer::new(attributes);
+    let lands = layout::physical::lands_of(project, &board.pads);
+    let placed: BTreeMap<(Id, crate::ids::PadId), &PlacedPad> = board
+        .pads
+        .iter()
+        .map(|p| ((p.instance, p.pad.id), p))
+        .collect();
+    for slot in &resolved.slots {
+        let st = &slot.transform;
+        for fill in project.fills.iter().filter(|f| f.layer == layer) {
+            if let Some(computed) = &fill.computed {
+                for region in &computed.regions {
+                    let outer: Vec<Point> = region.outer.iter().map(|p| st.apply(*p)).collect();
+                    let holes: Vec<Vec<Point>> = region
+                        .holes
+                        .iter()
+                        .map(|h| h.iter().map(|p| st.apply(*p)).collect())
+                        .collect();
+                    w.object(&[("N", board.net(fill.net))]);
+                    w.polarity(true);
+                    if holes.is_empty() {
+                        polygon_region(&mut w, Some("Conductor"), &outer)?;
+                    } else {
+                        polygon_region(&mut w, Some("Conductor"), &cut_in(outer, holes)?)?;
+                    }
+                }
+            }
+        }
+        w.polarity(true);
+        for bridge in board.bridges.iter().filter(|b| b.layer == layer) {
+            let (start, segs) = outline_path(&bridge.outline, st);
+            w.object(&[("C", format!("{}_{}", board.designator(bridge.instance), slot.label))]);
+            w.region(Some("EtchedComponent"), start, &segs)?;
+        }
+        for track in project.tracks.iter().filter(|t| t.layer == layer) {
+            let d = w.aperture(Aperture::circle(track.width)?, Some("Conductor"));
+            w.object(&[("N", board.net(Some(track.net)))]);
+            w.stroke(d, st.apply(track.start), &[Seg::Line(st.apply(track.end))])?;
+        }
+        for via in &project.vias {
+            let d = w.aperture(Aperture::circle(via.diameter)?, Some("ViaPad"));
+            w.object(&[("N", board.net(Some(via.net)))]);
+            w.flash(d, st.apply(via.position))?;
+        }
+        for l in lands.iter().filter(|l| l.on(layer)) {
+            if let (LandOwner::Washer { .. }, Shape::Circle { center, radius }) =
+                (l.owner, &l.outline)
+            {
+                let d = w.aperture(Aperture::circle(2.0 * radius)?, Some("WasherPad"));
+                w.object(&[]);
+                w.flash(d, st.apply(*center))?;
+            }
+        }
+        for l in lands.iter().filter(|l| l.on(layer)) {
+            let LandOwner::Pad { instance, pad } = l.owner else {
+                continue;
+            };
+            let Some(pad) = placed.get(&(instance, pad)) else {
+                continue;
+            };
+            let Some(shape) = pad.pad.shape.grown(0.0, CHECK_CHORD_MM) else {
+                continue;
+            };
+            let mut attrs = board.pad_attributes(pad);
+            for (k, v) in &mut attrs {
+                if *k == "C" && !v.is_empty() {
+                    *v = format!("{v}_{}", slot.label);
+                }
+            }
+            w.object(&attrs);
+            let exact = match &pad.pad.shape {
+                PadShape::Custom { outline } => Some(outline),
+                _ => None,
+            };
+            land(
+                &mut w,
+                &shape,
+                exact,
+                &pad.pad_transform().then(st),
+                Some(pad_function(pad)),
+            )?;
+        }
+    }
+    // Panel rail fiducials on outer copper layers.
+    let fid_side = match layer {
+        CopperLayer::Top => Some(Layer::Top),
+        CopperLayer::Bottom => Some(Layer::Bottom),
+        CopperLayer::Inner(_) => None,
+    };
+    if let Some(side) = fid_side {
+        w.object(&[]);
+        for fid in resolved.fiducials.iter().filter(|f| f.side == side) {
+            let d = w.aperture(Aperture::circle(fid.pad_dia_mm)?, Some("FiducialPad,Global"));
+            w.flash(d, fid.at)?;
+        }
+    }
+    w.object(&[]);
+    w.finish()
+}
+
+fn mask_panel(
+    board: &Board<'_>,
+    resolved: &super::panel::ResolvedPanel,
+    side: Layer,
+    attributes: &[(&str, String)],
+) -> Result<Vec<u8>> {
+    let project = board.project;
+    let mut w = Writer::new(attributes);
+    let e = board.mask_expansion;
+    for slot in &resolved.slots {
+        let st = &slot.transform;
+        for via in project.vias.iter().filter(|v| !v.tented) {
+            let d = w.aperture(Aperture::circle(via.mask_opening(e))?, None);
+            w.flash(d, st.apply(via.position))?;
+        }
+        for hole in &project.board().holes {
+            let size = if hole.plated {
+                hole.pad_diameter.unwrap_or(hole.drill)
+            } else {
+                hole.drill
+            };
+            let d = w.aperture(Aperture::circle(size + 2.0 * e)?, None);
+            w.flash(d, st.apply(hole.at))?;
+        }
+        for pad in &board.pads {
+            let on = match pad.pad.kind {
+                PadKind::PlatedThrough | PadKind::NonPlatedHole => true,
+                _ => pad.layer == side,
+            };
+            if !on {
+                continue;
+            }
+            let Some(by) = pad.mask_expansion(e) else {
+                continue;
+            };
+            let exact = match &pad.pad.shape {
+                PadShape::Custom { outline } if by == 0.0 => Some(outline),
+                _ => None,
+            };
+            for piece in pad.pad.shape.offset_pieces(by, CHECK_CHORD_MM) {
+                opening(&mut w, &piece, exact, &pad.pad_transform().then(st))?;
+            }
+        }
+    }
+    for fid in resolved.fiducials.iter().filter(|f| f.side == side) {
+        let d = w.aperture(Aperture::circle(fid.mask_dia_mm)?, None);
+        w.flash(d, fid.at)?;
+    }
+    w.finish()
+}
+
+fn paste_panel(
+    board: &Board<'_>,
+    resolved: &super::panel::ResolvedPanel,
+    side: Layer,
+    attributes: &[(&str, String)],
+) -> Result<Option<Vec<u8>>> {
+    let mut w = Writer::new(attributes);
+    let mut any = false;
+    for slot in &resolved.slots {
+        let st = &slot.transform;
+        for pad in board.pads.iter().filter(|p| {
+            p.layer == side
+                && crate::instances::ties::prints_paste(board.project, p.instance, p.terminal)
+        }) {
+            let t = pad.pad_transform().then(st);
+            let shrink = |by: f64| pad.pad.shape.offset_pieces(-by, CHECK_CHORD_MM);
+            let pieces: Vec<OffsetPiece> = match &pad.pad.paste {
+                PasteRule::Inherit => match pad.pad.kind {
+                    PadKind::Smd | PadKind::Mechanical if pad.pad.hole.is_none() => {
+                        shrink(board.paste_reduction)
+                    }
+                    _ => Vec::new(),
+                },
+                PasteRule::None => Vec::new(),
+                PasteRule::Reduction(r) => shrink(r.to_mm_f64()),
+                PasteRule::Windows(windows) => windows
+                    .iter()
+                    .map(|win| OffsetPiece {
+                        outer: win.shape.to_mm(),
+                        holes: Vec::new(),
+                    })
+                    .collect(),
+            };
+            for piece in &pieces {
+                let exact = match (&pad.pad.shape, &pad.pad.paste) {
+                    (PadShape::Custom { outline }, PasteRule::Reduction(r)) if r.get() == 0 => {
+                        Some(outline)
+                    }
+                    (PadShape::Custom { outline }, PasteRule::Inherit)
+                        if board.paste_reduction == 0.0 =>
+                    {
+                        Some(outline)
+                    }
+                    _ => None,
+                };
+                opening(&mut w, piece, exact, &t)?;
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    w.finish().map(Some)
+}
+
+fn legend_panel(
+    board: &Board<'_>,
+    resolved: &super::panel::ResolvedPanel,
+    side: Layer,
+    attributes: &[(&str, String)],
+) -> Result<Option<Vec<u8>>> {
+    let mut w = Writer::new(attributes);
+    let mut any = false;
+    let silk = board.project.rules.effective().silkscreen;
+    let graphics = layout::placed_graphics(board.project);
+    for slot in &resolved.slots {
+        let st = &slot.transform;
+        for graphic in &graphics {
+            if graphic.layer != BoardDrawing::Silkscreen(side) {
+                continue;
+            }
+            match graphic.instance() {
+                Some(instance) => {
+                    w.object(&[("C", format!("{}_{}", board.designator(instance), slot.label))])
+                }
+                None => w.object(&[]),
+            }
+            match &graphic.item {
+                PlacedItem::Shape {
+                    shape,
+                    width,
+                    filled,
+                } => {
+                    for (start, segs, closed) in shape_paths(&shape.transformed(st)) {
+                        if *filled && closed {
+                            w.region(None, start, &segs)?;
+                            any = true;
+                        }
+                        if *width > 0.0 {
+                            let d = w.aperture(Aperture::circle(*width)?, None);
+                            w.stroke(d, start, &segs)?;
+                            any = true;
+                        }
+                    }
+                }
+                PlacedItem::Text(text) => {
+                    let strokes = layout::legend::text_strokes(text, &silk);
+                    if strokes.strokes.is_empty() {
+                        continue;
+                    }
+                    let d = w.aperture(Aperture::circle(strokes.width)?, None);
+                    for stroke in &strokes.strokes {
+                        let pts: Vec<Point> = stroke.iter().map(|p| st.apply(*p)).collect();
+                        let Some((first, rest)) = pts.split_first() else {
+                            continue;
+                        };
+                        if rest.is_empty() {
+                            w.flash(d, *first)?;
+                        } else {
+                            let segs: Vec<Seg> = rest.iter().map(|p| Seg::Line(*p)).collect();
+                            w.stroke(d, *first, &segs)?;
+                        }
+                        any = true;
+                    }
+                }
+            }
+        }
+    }
+    w.object(&[]);
+    if !any {
+        return Ok(None);
+    }
+    w.finish().map(Some)
+}
+
+fn profile_panel(
+    project: &Project,
+    resolved: &super::panel::ResolvedPanel,
+    attributes: &[(&str, String)],
+) -> Result<Vec<u8>> {
+    let board = project.board();
+    let mut w = Writer::new(attributes);
+    let d = w.aperture(Aperture::circle(PROFILE_PEN_MM)?, Some("Profile"));
+    // Outer panel perimeter
+    let pb = resolved.panel_bounds;
+    w.stroke(
+        d,
+        [pb.min[0], pb.min[1]],
+        &[
+            Seg::Line([pb.max[0], pb.min[1]]),
+            Seg::Line([pb.max[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.min[1]]),
+        ],
+    )?;
+    // Unit outlines & non-plated cutouts in every slot
+    for slot in &resolved.slots {
+        let (start, segs) = outline_path(&board.outer, &slot.transform);
+        w.stroke(d, start, &segs)?;
+        for cutout in &board.cutouts {
+            if matches!(cutout.kind, CutoutKind::Slot { plated: true }) {
+                super::representable(project)?;
+                continue;
+            }
+            let (start, segs) = outline_path(&cutout.outline, &slot.transform);
+            w.stroke(d, start, &segs)?;
+        }
+    }
+    w.finish()
+}
+
 /// The X2 aperture function of a pad's copper.
 fn pad_function(pad: &PlacedPad) -> &'static str {
     match pad.pad.kind {

@@ -29,6 +29,7 @@ mod drawings;
 mod drills;
 mod image;
 mod layers;
+mod odb;
 mod tables;
 
 use super::{DrawingData, FabricationOptions, Identity, ProductionSnapshot};
@@ -171,6 +172,9 @@ fn read(set: &Set<'_>, reading: &mut Reading<'_, '_>) -> Fallible<()> {
     }
     if outputs.assembly {
         tables::assembly(reading)?;
+    }
+    if outputs.odb {
+        odb::check(reading)?;
     }
     if let Some(drawing) = set.drawing {
         drawings::check(reading, drawing)?;

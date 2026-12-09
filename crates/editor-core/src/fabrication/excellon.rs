@@ -103,6 +103,105 @@ pub fn files(
     Ok(out)
 }
 
+/// Unified panel drill files (all slot holes plus tooling and mouse-bite NPTH
+/// perforations), drill map and drill table.
+pub fn files_panel(
+    project: &Project,
+    resolved: &super::panel::ResolvedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    stem: &str,
+) -> Result<Vec<FabFile>> {
+    super::representable(project)?;
+    let holes = super::panel::panel_holes(project, resolved);
+    let table = drill::table(&holes);
+    let layers = project.stackup.copper.len();
+    let mut out = Vec::new();
+    for plated in [true, false] {
+        if !holes.iter().any(|h| h.plated == plated) {
+            continue;
+        }
+        let (name, description) = if plated {
+            ("plated", "Panel plated drill (PTH, vias, plated slots)")
+        } else {
+            (
+                "non-plated",
+                "Panel non-plated drill (NPTH, tooling, mouse-bite)",
+            )
+        };
+        out.push(FabFile {
+            name: format!("{stem}-{name}.drl"),
+            group: FileGroup::Drill,
+            description: description.into(),
+            bytes: excellon(project, identity, options, &holes, &table, plated, layers)?,
+        });
+    }
+    if !holes.is_empty() {
+        out.push(FabFile {
+            name: format!("{stem}-drill-map.gbr"),
+            group: FileGroup::Drill,
+            description: "Panel drill map (one symbol per tool)".into(),
+            bytes: drill_map_panel(project, resolved, identity, options, &holes, &table)?,
+        });
+    }
+    out.push(FabFile {
+        name: format!("{stem}-drill-table.txt"),
+        group: FileGroup::Drill,
+        description: "Panel drill table".into(),
+        bytes: drill_table_text(project, &table).into_bytes(),
+    });
+    Ok(out)
+}
+
+fn drill_map_panel(
+    project: &Project,
+    resolved: &super::panel::ResolvedPanel,
+    identity: &Identity,
+    options: &FabricationOptions,
+    holes: &[DrillHole],
+    table: &DrillTable,
+) -> Result<Vec<u8>> {
+    let mut attributes = artwork::common_attributes(identity, options);
+    attributes.push(("FileFunction", "Drillmap".into()));
+    attributes.push(("FilePolarity", "Positive".into()));
+    let mut w = Writer::new(&attributes);
+    let pen = w.aperture(Aperture::circle(PEN_MM)?, None);
+    let pb = resolved.panel_bounds;
+    w.stroke(
+        pen,
+        [pb.min[0], pb.min[1]],
+        &[
+            Seg::Line([pb.max[0], pb.min[1]]),
+            Seg::Line([pb.max[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.max[1]]),
+            Seg::Line([pb.min[0], pb.min[1]]),
+        ],
+    )?;
+    let board = project.board();
+    for slot in &resolved.slots {
+        let (start, segs) = artwork::outline_path(&board.outer, &slot.transform);
+        w.stroke(pen, start, &segs)?;
+    }
+    for hole in holes {
+        let Some(index) = table
+            .tool_of(hole)
+            .and_then(|t| table.tools.iter().position(|u| std::ptr::eq(t, u)))
+        else {
+            continue;
+        };
+        let symbol = SYMBOLS[index % SYMBOLS.len()];
+        match hole.feature {
+            HoleFeature::Round { at, .. } => mark(&mut w, pen, symbol, at)?,
+            HoleFeature::Slot { from, to, .. } => {
+                mark(&mut w, pen, symbol, from)?;
+                mark(&mut w, pen, symbol, to)?;
+                w.stroke(pen, from, &[Seg::Line(to)])?;
+            }
+        }
+    }
+    w.finish()
+}
+
 /// One Excellon file of the plated or non-plated holes.
 pub fn excellon(
     project: &Project,

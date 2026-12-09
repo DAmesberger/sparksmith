@@ -16,6 +16,7 @@ mod expected;
 mod identity;
 mod inventory;
 mod layers;
+mod odb_panel;
 mod off_board;
 mod preflight;
 mod proof;

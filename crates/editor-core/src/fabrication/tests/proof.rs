@@ -1352,6 +1352,7 @@ fn unroutable(outline: Outline) -> Fallible<()> {
                 drill,
                 drawings,
                 assembly: false,
+                odb: false,
             },
             ..FabricationOptions::default()
         };

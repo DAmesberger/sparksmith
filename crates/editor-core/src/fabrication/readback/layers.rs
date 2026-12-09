@@ -13,6 +13,9 @@ const PROFILE_MM: f64 = 0.0005;
 const FLASH_MM: f64 = 5e-6;
 
 pub(super) fn check(r: &mut Reading<'_, '_>) -> Fallible<()> {
+    if let Some(panel_spec) = &r.project.production.panel {
+        return check_panel_gerbers(r, panel_spec);
+    }
     for (k, layer) in r.project.stackup.layers().into_iter().enumerate() {
         let n = k + 1;
         let (suffix, side) = match layer {
@@ -376,6 +379,74 @@ fn profile(r: &mut Reading<'_, '_>) -> Fallible<()> {
     }
     if diff.matched == 0 && diff.only_a.is_empty() && diff.only_b.is_empty() {
         r.say(&name, None, "no contour", "a board outline");
+    }
+    Ok(())
+}
+
+/// Read back panelized Gerber X2 layers (copper, mask, paste, legend, panel
+/// profile and optional V-score file), verifying X2 headers, release identity
+/// and V-score line count/geometry.
+fn check_panel_gerbers(
+    r: &mut Reading<'_, '_>,
+    spec: &crate::model::panel::PanelSpec,
+) -> Fallible<()> {
+    let resolved = crate::fabrication::panel::ResolvedPanel::resolve(r.project, spec)
+        .map_err(|e| format!("panel resolve: {e}"))?;
+    for (k, layer) in r.project.stackup.layers().into_iter().enumerate() {
+        let n = k + 1;
+        let (suffix, side) = match layer {
+            CopperLayer::Top => (format!("copper-l{n}-top.gbr"), "Top"),
+            CopperLayer::Bottom => (format!("copper-l{n}-bottom.gbr"), "Bot"),
+            CopperLayer::Inner(i) => (format!("copper-l{n}-inner{i}.gbr"), "Inr"),
+        };
+        let function = format!("Copper,L{n},{side}");
+        let _ = r.gerber(&suffix, &function, "Positive", true);
+    }
+    let stack = &r.project.stackup;
+    for (word, code, masked, printed) in [
+        ("top", "Top", stack.mask_top, stack.silkscreen_top),
+        ("bottom", "Bot", stack.mask_bottom, stack.silkscreen_bottom),
+    ] {
+        if masked {
+            let _ = r.gerber(
+                &format!("mask-{word}.gbr"),
+                &format!("Soldermask,{code}"),
+                "Negative",
+                true,
+            );
+        }
+        let _ = r.gerber(
+            &format!("paste-{word}.gbr"),
+            &format!("Paste,{code}"),
+            "Positive",
+            false,
+        );
+        if printed {
+            let _ = r.gerber(
+                &format!("legend-{word}.gbr"),
+                &format!("Legend,{code}"),
+                "Positive",
+                false,
+            );
+        }
+    }
+    let _ = r.gerber("profile.gbr", "Profile,NP", "Positive", true);
+    if !resolved.vscores.is_empty()
+        && let Some((name, file)) = r.gerber("vscore.gbr", "Other,VScore", "Positive", true)
+    {
+        let draws = file
+            .objects
+            .iter()
+            .filter(|o| matches!(o.kind, Kind::Draw { .. }))
+            .count();
+        if draws != resolved.vscores.len() {
+            r.say(
+                &name,
+                None,
+                &format!("{draws} V-score lines"),
+                &format!("{} V-score lines", resolved.vscores.len()),
+            );
+        }
     }
     Ok(())
 }

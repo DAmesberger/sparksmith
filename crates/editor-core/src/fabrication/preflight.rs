@@ -50,12 +50,22 @@ pub enum FabricationCommand {
     /// Remove the waiver of a key.
     #[serde(rename = "fabrication.unwaive")]
     Unwaive { key: String },
+    /// Persist a manufacturing panelization specification on the project.
+    #[serde(rename = "fab.panel_set")]
+    PanelSet {
+        panel: crate::model::panel::PanelSpec,
+    },
+    /// Clear the project's persisted panelization specification.
+    #[serde(rename = "fab.panel_clear")]
+    PanelClear {},
 }
 
 // A new command chooses its permission class here.
 declare_entries!(FabricationCommand in checks {
     Waive "fabrication.waive" Ask "Waive a production finding",
     Unwaive "fabrication.unwaive" Edit "Withdraw a waiver",
+    PanelSet "fab.panel_set" Edit "Set panelization spec" [in fab],
+    PanelClear "fab.panel_clear" Edit "Clear panelization spec" [in fab],
 });
 
 /// Apply one waiver command; `reason_required` refuses a waiver without a
@@ -155,6 +165,13 @@ pub fn apply(
                 ));
             };
             waivers.remove(i);
+        }
+        FabricationCommand::PanelSet { panel } => {
+            panel.validate()?;
+            production.panel = Some(panel);
+        }
+        FabricationCommand::PanelClear {} => {
+            production.panel = None;
         }
     }
     Ok(())
@@ -551,6 +568,30 @@ fn item(
 /// changes of definitions in use, plated slots the drill file cannot route,
 /// legend ink over pad openings and legend ink off the board.
 fn production_findings(project: &Project, drafts: &Drafts, items: &mut Vec<PreflightItem>) {
+    if let Some(panel_spec) = &project.production.panel {
+        match super::panel::check(project, panel_spec) {
+            Ok(report) => {
+                for f in report.findings {
+                    items.push(item(
+                        f.code,
+                        Severity::Error,
+                        f.message,
+                        Some("Adjust the panel spec or run fab.panel_suggest".into()),
+                        Vec::new(),
+                    ));
+                }
+            }
+            Err(e) => {
+                items.push(item(
+                    "panel.invalid",
+                    Severity::Error,
+                    e.to_string(),
+                    Some("Fix or clear the panel spec with fab.panel_set or fab.panel_clear".into()),
+                    Vec::new(),
+                ));
+            }
+        }
+    }
     // Drafts whose content differs from the revision they edit (an open
     // draft identical to its base is no pending change).
     let drafted: BTreeSet<DefinitionId> = drafts

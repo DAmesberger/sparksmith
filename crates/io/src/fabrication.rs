@@ -869,6 +869,7 @@ mod tests {
             drill,
             assembly,
             drawings,
+            odb: false,
         };
         for (k, outputs) in [
             outputs(true, true, true, true),

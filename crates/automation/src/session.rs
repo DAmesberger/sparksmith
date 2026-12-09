@@ -1907,6 +1907,14 @@ impl Session {
                             fabricators,
                         }
                     }
+                    Query::PanelSuggest(mut request) => {
+                        if let Some(ProfileChoice::Id(id)) = request.profile {
+                            request.profile = Some(ProfileChoice::Profile(Box::new(
+                                sparksmith_io::fabrication::resolve_profile(&id)?,
+                            )));
+                        }
+                        Query::PanelSuggest(request)
+                    }
                     other => other,
                 };
                 let searched = match &query {
