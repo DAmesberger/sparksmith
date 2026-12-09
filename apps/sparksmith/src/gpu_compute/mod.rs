@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+pub mod adapters;
 pub mod flow_place;
 pub mod pdn_pcg;
 pub mod wavefront;
