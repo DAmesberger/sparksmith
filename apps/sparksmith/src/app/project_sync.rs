@@ -1,21 +1,315 @@
-//! Desktop P6 Project Sync window (`project.sync`, `docs/parts-contract.md`,
-//! "Projects"): first-sync explicit visibility/licence choice, background
-//! preview generation & content-addressed revision upload, 409 divergence
-//! handling (downloads account's latest as a separate file, never merges),
-//! revision history, verified restore-as-new-file, and visibility switching.
+//! Desktop Project Sync, native Sparksmith Hub browser, 1-click Remix,
+//! subtle top-bar account/sync chip, and `sparksmith://` deep-link handler
+//! (`docs/parts-contract.md`, "Projects", contract 1.6 & 1.7).
+//!
+//! Offline-first & zero-account invariant:
+//! - Local editing, saving, and offline library search work with no account.
+//! - Community Boards browsing and 1-click Remix work without signing in.
+//! - The top-bar account/sync chip stays silent when offline or signed out.
 use super::App;
 use crate::kit;
+use crate::kit::severity::Level;
+use crate::online_library::{AccountAction, AccountView, open_in_browser};
+use egui::vec2;
 use sparksmith_assist::project_sync::{
-    LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName, SyncError, SyncHash,
-    SyncOwnerRevision, SyncPage, SyncProjectRef, SyncVisibility, UploadInput, build_contract_bom,
-    build_upload, format_bytes, suggest_project_slug,
+    DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
+    SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
+    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncPublisherSlug, SyncRemixOf,
+    SyncVisibility, UploadInput, build_contract_bom, build_upload_with_remix,
+    default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
+    fetch_share_top_preview, format_bytes, suggest_project_slug,
 };
 use sparksmith_core::format::EditorFile;
+use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
-/// Result of a background project sync worker job.
+/// Standardized `sparksmith://` deep-link parser and arrival queue.
+pub(crate) mod deep_link {
+    use sparksmith_assist::project_sync::{
+        SyncEntryName, SyncHash, SyncProjectRef, SyncPublisherSlug,
+    };
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    /// Maximum accepted URI length (bytes) to keep parsing bounded.
+    pub const MAX_DEEP_LINK_LEN: usize = 2048;
+    const MAX_SEGMENT_LEN: usize = 128;
+    const MAX_VERSION_LEN: usize = 64;
+    const MAX_AUTH_PARAM_LEN: usize = 512;
+
+    static PENDING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static UI: OnceLock<egui::Context> = OnceLock::new();
+
+    /// Standardized `sparksmith://` deep-link actions agreed with `sparksmith-hub`.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum DeepLink {
+        /// `sparksmith://open/project/{publisher}/{project}[?rev={sha256}]`
+        OpenProject {
+            project: SyncProjectRef,
+            revision: Option<SyncHash>,
+        },
+        /// `sparksmith://remix/project/{publisher}/{project}?rev={sha256}`
+        RemixProject {
+            project: SyncProjectRef,
+            revision: SyncHash,
+        },
+        /// `sparksmith://open/part/{folder}/{name}[?version={ver}]`
+        OpenPart {
+            folder: String,
+            name: String,
+            version: Option<String>,
+        },
+        /// `sparksmith://auth/callback?code=...&state=...`
+        AuthCallback { code: String, state: String },
+    }
+
+    /// Wake `ctx` whenever a deep link arrives while the app is running.
+    pub fn set_ui(ctx: &egui::Context) {
+        let _ = UI.set(ctx.clone());
+    }
+
+    /// Whether `arg` uses the `sparksmith://` URI scheme.
+    pub fn is_deep_link(arg: &str) -> bool {
+        arg.len() >= "sparksmith://".len()
+            && arg
+                .get(..13)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sparksmith://"))
+    }
+
+    /// Queue a raw `sparksmith://` URI for dispatch on the UI loop.
+    pub fn enqueue(raw: String) {
+        PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(raw);
+        if let Some(ctx) = UI.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Queue any `sparksmith://` URI arguments passed on the command line.
+    pub fn enqueue_args(args: impl IntoIterator<Item = String>) {
+        for arg in args {
+            if is_deep_link(&arg) {
+                enqueue(arg);
+            }
+        }
+    }
+
+    /// Whether any deep links are waiting to be dispatched.
+    pub fn has_pending() -> bool {
+        !PENDING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Drain all queued raw deep-link URIs in arrival order.
+    pub fn take() -> Vec<String> {
+        std::mem::take(&mut *PENDING.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Parse and validate a `sparksmith://` URI into a typed [`DeepLink`].
+    pub fn parse(raw: &str) -> Result<DeepLink, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty link".into());
+        }
+        if trimmed.len() > MAX_DEEP_LINK_LEN {
+            return Err("link exceeds maximum length".into());
+        }
+        if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err("link contains control characters".into());
+        }
+        if !is_deep_link(trimmed) {
+            return Err("link must start with sparksmith://".into());
+        }
+        let after_scheme = trimmed
+            .get(13..)
+            .ok_or_else(|| "link must start with sparksmith://".to_owned())?;
+        let without_fragment = after_scheme.split('#').next().unwrap_or(after_scheme);
+        let (path_part, query_part) = match without_fragment.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (without_fragment, None),
+        };
+        let path_part = path_part.trim_end_matches('/');
+        if path_part.is_empty() {
+            return Err("link has no action".into());
+        }
+        let segments: Vec<&str> = path_part.split('/').collect();
+        if segments.iter().any(|s| {
+            s.is_empty()
+                || *s == "."
+                || *s == ".."
+                || s.contains('\\')
+                || s.contains('@')
+                || s.contains(':')
+        }) {
+            return Err("link path contains invalid segments".into());
+        }
+
+        let query = match query_part {
+            Some(q) => parse_query(q)?,
+            None => Vec::new(),
+        };
+
+        match segments.as_slice() {
+            ["open", "project", publisher, project] => {
+                let project = parse_project_ref(publisher, project)?;
+                let revision = match query_value(&query, "rev") {
+                    Some(rev_raw) => Some(parse_hash(rev_raw)?),
+                    None => None,
+                };
+                Ok(DeepLink::OpenProject { project, revision })
+            }
+            ["remix", "project", publisher, project] => {
+                let project = parse_project_ref(publisher, project)?;
+                let rev_raw = query_value(&query, "rev")
+                    .ok_or_else(|| "remix link requires a rev=<sha256> parameter".to_owned())?;
+                let revision = parse_hash(rev_raw)?;
+                Ok(DeepLink::RemixProject { project, revision })
+            }
+            ["open", "part", folder, name] => {
+                let folder = decode_safe_segment(folder, "folder")?;
+                let name = decode_safe_segment(name, "part name")?;
+                let version = match query_value(&query, "version") {
+                    Some(v) => Some(validate_version(v)?),
+                    None => None,
+                };
+                Ok(DeepLink::OpenPart {
+                    folder,
+                    name,
+                    version,
+                })
+            }
+            ["auth", "callback"] => {
+                let code = query_value(&query, "code")
+                    .ok_or_else(|| "auth callback link requires a code parameter".to_owned())?;
+                let state = query_value(&query, "state")
+                    .ok_or_else(|| "auth callback link requires a state parameter".to_owned())?;
+                let code = validate_auth_param(code, "code")?;
+                let state = validate_auth_param(state, "state")?;
+                Ok(DeepLink::AuthCallback { code, state })
+            }
+            _ => Err("unsupported sparksmith:// link".into()),
+        }
+    }
+
+    fn parse_project_ref(publisher: &str, project: &str) -> Result<SyncProjectRef, String> {
+        let publisher = SyncPublisherSlug::parse(publisher)
+            .ok_or_else(|| format!("invalid publisher '{publisher}'"))?;
+        let project = SyncEntryName::parse(project)
+            .ok_or_else(|| format!("invalid project name '{project}'"))?;
+        Ok(SyncProjectRef { publisher, project })
+    }
+
+    fn parse_hash(raw: &str) -> Result<SyncHash, String> {
+        SyncHash::parse(raw)
+            .ok_or_else(|| "revision parameter must be a 64-character SHA-256 hex digest".into())
+    }
+
+    fn decode_safe_segment(raw: &str, label: &str) -> Result<String, String> {
+        let decoded =
+            percent_decode(raw).ok_or_else(|| format!("invalid percent-encoding in {label}"))?;
+        let trimmed = decoded.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_SEGMENT_LEN
+            || trimmed == "."
+            || trimmed == ".."
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed.contains("..")
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(format!("invalid {label} in link"));
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    fn validate_version(raw: &str) -> Result<String, String> {
+        if raw.is_empty()
+            || raw.len() > MAX_VERSION_LEN
+            || !raw.chars().all(|c| c.is_ascii_graphic())
+        {
+            return Err("invalid version parameter in part link".into());
+        }
+        Ok(raw.to_owned())
+    }
+
+    fn validate_auth_param(raw: &str, label: &str) -> Result<String, String> {
+        if raw.is_empty()
+            || raw.len() > MAX_AUTH_PARAM_LEN
+            || !raw.chars().all(|c| c.is_ascii_graphic())
+        {
+            return Err(format!("invalid {label} parameter in auth callback link"));
+        }
+        Ok(raw.to_owned())
+    }
+
+    fn parse_query(query: &str) -> Result<Vec<(String, String)>, String> {
+        let mut pairs = Vec::new();
+        if query.is_empty() {
+            return Ok(pairs);
+        }
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| "malformed query parameter in link".to_owned())?;
+            let key = percent_decode(k)
+                .ok_or_else(|| "invalid percent-encoding in query key".to_owned())?;
+            let val = percent_decode(v)
+                .ok_or_else(|| "invalid percent-encoding in query value".to_owned())?;
+            if key.bytes().any(|b| b < 0x20 || b == 0x7f)
+                || val.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err("query parameter contains control characters".into());
+            }
+            pairs.push((key, val));
+        }
+        Ok(pairs)
+    }
+
+    fn query_value<'a>(pairs: &'a [(String, String)], key: &str) -> Option<&'a str> {
+        pairs
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn percent_decode(input: &str) -> Option<String> {
+        let mut out = Vec::with_capacity(input.len());
+        let mut bytes = input.bytes();
+        while let Some(b) = bytes.next() {
+            match b {
+                b'%' => {
+                    let hi = char::from(bytes.next()?).to_digit(16)?;
+                    let lo = char::from(bytes.next()?).to_digit(16)?;
+                    let byte = u8::try_from(hi * 16 + lo).ok()?;
+                    out.push(byte);
+                }
+                b'+' => out.push(b' '),
+                other => out.push(other),
+            }
+        }
+        String::from_utf8(out).ok()
+    }
+}
+
+/// Active tab of the Project Sync / Sparksmith Hub window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SyncTab {
+    #[default]
+    CurrentProject,
+    BrowseHub,
+}
+
+/// Result of a background current-project sync worker job.
 enum JobDone {
     Refreshed {
         record: Option<LocalSyncRecord>,
@@ -41,6 +335,21 @@ enum JobDone {
         visibility: SyncVisibility,
         share_url: Option<String>,
     },
+    Failed(String),
+}
+
+/// Result of a background Hub browsing / open / remix job.
+enum HubJobDone {
+    Loaded {
+        my_projects: Vec<SyncProjectRow>,
+        community_projects: Vec<SyncPublicProjectRow>,
+        error: Option<String>,
+    },
+    OpenedProject {
+        label: String,
+        path: PathBuf,
+    },
+    Remixed(DownloadedRemix),
     Failed(String),
 }
 
@@ -71,15 +380,20 @@ impl VisibilityChoice {
     }
 }
 
-/// State of the Project Sync window (`File › Sync project…` / `project.sync`).
+const MAX_PREVIEW_TEXTURES: usize = 48;
+
+/// State of the Project Sync & Sparksmith Hub window (`project.sync`).
 #[derive(Default)]
 pub(super) struct ProjectSyncWindow {
     open: bool,
+    tab: SyncTab,
     /// Path of the open file this window was opened for (resets state if the
     /// user opens a different project).
     for_path: Option<PathBuf>,
     /// Local sync state for the open file, if already synced once.
     record: Option<LocalSyncRecord>,
+    /// Pending `remix_of` attribution for an unsynced remixed project.
+    pending_remix: Option<SyncRemixOf>,
     /// Project slug input (first sync).
     project_slug: String,
     /// Explicit visibility choice (starts `Unset` on first sync so nothing
@@ -95,14 +409,32 @@ pub(super) struct ProjectSyncWindow {
     share_url: Option<String>,
     /// Separate file downloaded on divergence or restore, ready to open.
     separate_copy: Option<(String, PathBuf)>,
-    /// Active background job receiver and status line.
+    /// Active background current-project sync job receiver and status line.
     job: Option<(String, Receiver<JobDone>)>,
     /// Last user-visible error/refusal message.
     error: Option<String>,
     /// Last success confirmation note.
     status: Option<String>,
+    /// Sort order for Community Boards (`GET /v1/projects?sort=...`).
+    hub_sort: SyncProjectSort,
+    /// Signed-in user's synced projects (`Route::MyProjects`).
+    my_projects: Vec<SyncProjectRow>,
+    /// Public community showcase projects (`Route::PublicProjects`).
+    community_projects: Vec<SyncPublicProjectRow>,
+    /// Whether Hub lists have been requested at least once.
+    hub_loaded: bool,
+    /// Last Hub browsing error (offline/network degradation note).
+    hub_error: Option<String>,
+    /// Active background Hub list/open/remix job.
+    hub_job: Option<(String, Receiver<HubJobDone>)>,
+    /// Cached `top.png` thumbnails for Community Boards, keyed by `"publisher/project"`.
+    preview_textures: BTreeMap<String, egui::TextureHandle>,
+    /// Background thumbnail bytes stream for Community Boards.
+    preview_rx: Option<Receiver<(String, Vec<u8>)>>,
     #[cfg(test)]
     signed_in_override: Option<bool>,
+    #[cfg(test)]
+    handle_override: Option<Option<String>>,
 }
 
 impl ProjectSyncWindow {
@@ -114,6 +446,22 @@ impl ProjectSyncWindow {
         self.open = false;
     }
 
+    #[cfg(test)]
+    pub(super) fn is_browsing_hub(&self) -> bool {
+        self.tab == SyncTab::BrowseHub
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_signed_in_handle(&mut self, handle: Option<String>) {
+        self.signed_in_override = Some(handle.is_some());
+        self.handle_override = Some(handle);
+    }
+
+    #[cfg(test)]
+    fn is_test_offline_override(&self) -> bool {
+        self.signed_in_override.is_some() || self.handle_override.is_some()
+    }
+
     fn visibility_choice(&mut self) -> &mut VisibilityChoice {
         self.visibility.get_or_insert(VisibilityChoice::Unset)
     }
@@ -121,6 +469,7 @@ impl ProjectSyncWindow {
     fn reset_for(&mut self, path: Option<PathBuf>) {
         self.for_path = path.clone();
         self.record = None;
+        self.pending_remix = None;
         self.revisions.clear();
         self.share_url = None;
         self.separate_copy = None;
@@ -140,18 +489,75 @@ impl ProjectSyncWindow {
         if let Some(p) = &path
             && let Ok(store_path) = ProjectSyncStore::default_path()
             && let Ok(store) = ProjectSyncStore::load_from(&store_path)
-            && let Some(rec) = store.get(p).cloned()
         {
-            self.project_slug = rec.project.project.as_str().to_owned();
-            self.visibility = Some(VisibilityChoice::from_sync(rec.visibility));
-            self.licence = rec.licence.clone().unwrap_or_else(|| "MIT".into());
-            self.download = rec.download;
-            self.record = Some(rec);
+            if let Some(rec) = store.get(p).cloned() {
+                self.project_slug = rec.project.project.as_str().to_owned();
+                self.visibility = Some(VisibilityChoice::from_sync(rec.visibility));
+                self.licence = rec.licence.clone().unwrap_or_else(|| "MIT".into());
+                self.download = rec.download;
+                self.record = Some(rec);
+            }
+            self.pending_remix = store.pending_remix(p).cloned();
         }
     }
 }
 
 impl App {
+    /// Connected signed-in handle (`@publisher` or label) when online and
+    /// signed in, or `None` when offline or signed out.
+    pub(super) fn signed_in_handle(&self) -> Option<String> {
+        #[cfg(test)]
+        if let Some(override_handle) = &self.project_sync.handle_override {
+            return override_handle.clone();
+        }
+        self.sources
+            .online()
+            .filter(|o| o.is_connected())
+            .and_then(|o| o.signed_in_handle())
+    }
+
+    /// Subtle application-bar account/sync chip: shows `@handle` and sync
+    /// state only when connected and signed in; completely silent when offline
+    /// or signed out.
+    pub(super) fn hub_status_chip(&mut self, ui: &mut egui::Ui) {
+        let Some(handle) = self.signed_in_handle() else {
+            return;
+        };
+        let current_path = self.files.path().map(PathBuf::from);
+        let label = if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some() {
+            format!("{handle} · Syncing…")
+        } else if self.project_sync.record.is_some() && self.project_sync.for_path == current_path {
+            if self.files.dirty() {
+                format!("{handle} · Unsynced")
+            } else {
+                format!("{handle} · Synced")
+            }
+        } else {
+            handle
+        };
+        let t = Tokens::get();
+        let galley = ui.painter().layout_no_wrap(
+            label.clone(),
+            egui::FontId::proportional(t.font_small),
+            t.app_bar_text,
+        );
+        let size = vec2(galley.size().x + t.space_16, t.control_height);
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect, t.radius_sm, t.app_bar_hover);
+        }
+        ui.painter()
+            .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+        if response
+            .on_hover_text("Sparksmith Hub & Project Sync")
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.open_project_sync(&ctx);
+        }
+    }
+
     /// Open the Project Sync window for the active project and refresh its
     /// online revision history if it has already been synced once.
     pub(super) fn open_project_sync(&mut self, ctx: &egui::Context) {
@@ -159,15 +565,114 @@ impl App {
         if !self.project_sync.open || self.project_sync.for_path != current_path {
             self.project_sync.reset_for(current_path);
         }
+        self.project_sync.tab = SyncTab::CurrentProject;
         self.project_sync.open = true;
         if let Some(rec) = self.project_sync.record.clone() {
             self.start_sync_refresh(ctx, rec);
         }
     }
 
-    /// Poll background project sync jobs and draw the Project Sync window.
+    /// Open the Sparksmith Hub browser tab (`My Projects` + `Community Boards`).
+    pub(super) fn open_hub_browser(&mut self, ctx: &egui::Context) {
+        let current_path = self.files.path().map(PathBuf::from);
+        if !self.project_sync.open || self.project_sync.for_path != current_path {
+            self.project_sync.reset_for(current_path);
+        }
+        self.project_sync.tab = SyncTab::BrowseHub;
+        self.project_sync.open = true;
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        self.start_hub_refresh(ctx);
+    }
+
+    /// Directly open the optional Sparksmith account sign-in flow (callable
+    /// from the Welcome card or Project Sync without hunting through Settings).
+    pub(super) fn open_sign_in_flow(&mut self) {
+        let current_path = self.files.path().map(PathBuf::from);
+        if !self.project_sync.open || self.project_sync.for_path != current_path {
+            self.project_sync.reset_for(current_path);
+        }
+        self.project_sync.tab = SyncTab::CurrentProject;
+        self.project_sync.open = true;
+        #[cfg(test)]
+        if self.project_sync.is_test_offline_override() {
+            return;
+        }
+        if let Err(err) = self.sources.ensure_online_enabled() {
+            self.project_sync.error = Some(err);
+            return;
+        }
+        let should_start = self.sources.online().is_some_and(|o| {
+            matches!(o.account(), AccountView::SignedOut | AccountView::Reading) && o.may_sign_in()
+        });
+        if should_start {
+            self.sources.account_action(&AccountAction::SignIn);
+        }
+    }
+
+    /// Dispatch any queued `sparksmith://` deep links from CLI arguments or OS events.
+    pub(super) fn dispatch_deep_links(&mut self, ctx: &egui::Context) {
+        if self.closing || self.files.busy() || self.files.prompting() {
+            return;
+        }
+        let incoming = deep_link::take();
+        for raw in incoming {
+            match deep_link::parse(&raw) {
+                Ok(link) => self.dispatch_deep_link(ctx, link),
+                Err(why) => {
+                    self.say(Level::Warning, format!("Ignored sparksmith:// link: {why}"));
+                }
+            }
+        }
+    }
+
+    fn dispatch_deep_link(&mut self, ctx: &egui::Context, link: deep_link::DeepLink) {
+        self.welcome = None;
+        match link {
+            deep_link::DeepLink::OpenProject { project, revision } => {
+                self.project_sync.tab = SyncTab::BrowseHub;
+                self.project_sync.open = true;
+                self.start_deep_link_open_project(ctx, project, revision);
+            }
+            deep_link::DeepLink::RemixProject { project, revision } => {
+                self.project_sync.tab = SyncTab::BrowseHub;
+                self.project_sync.open = true;
+                self.start_hub_remix(ctx, project, Some(revision));
+            }
+            deep_link::DeepLink::OpenPart {
+                folder,
+                name,
+                version,
+            } => {
+                self.window()
+                    .show_workspace(crate::shell::Workspace::Schematic);
+                self.schematic.palette_mut().open();
+                let ver_suffix = version
+                    .as_deref()
+                    .map(|v| format!(" v{v}"))
+                    .unwrap_or_default();
+                self.say(
+                    Level::Info,
+                    format!("Opened part palette for {folder}/{name}{ver_suffix}"),
+                );
+            }
+            deep_link::DeepLink::AuthCallback { .. } => {
+                // Never log or expose auth callback parameters; refresh account state.
+                self.sources.refresh_online_account();
+                self.project_sync.tab = SyncTab::CurrentProject;
+                self.project_sync.open = true;
+                self.project_sync.status =
+                    Some("Sign-in callback received. Refreshing account status…".into());
+                self.say(Level::Info, "Sparksmith account callback received");
+            }
+        }
+    }
+
+    /// Poll background project sync & Hub jobs and draw the Project Sync / Hub window.
     pub(super) fn project_sync_window(&mut self, ctx: &egui::Context) {
-        self.poll_project_sync();
+        self.poll_project_sync(ctx);
         if !self.project_sync.open {
             return;
         }
@@ -177,31 +682,66 @@ impl App {
         }
 
         let registry_url = self.sources.registry_setting().url;
-        #[cfg(test)]
-        let signed_in = self
-            .project_sync
-            .signed_in_override
-            .unwrap_or_else(|| sparksmith_assist::model::keys::account_token_has(&registry_url));
-        #[cfg(not(test))]
-        let signed_in = sparksmith_assist::model::keys::account_token_has(&registry_url);
+        let signed_in = self.is_project_sync_signed_in(&registry_url);
+        let account_view = self.sources.online().map(|o| o.account());
+        let account_note = self
+            .sources
+            .online()
+            .and_then(|o| o.account_note().cloned());
         let dirty = self.files.dirty();
         let busy = self.project_sync.job.is_some();
+        let hub_busy = self.project_sync.hub_job.is_some();
 
         let mut want_upload = false;
         let mut want_refresh = false;
         let mut want_save = false;
         let mut want_settings = false;
+        let mut want_sign_in = false;
+        let mut want_account_action: Option<AccountAction> = None;
         let mut want_open_copy: Option<PathBuf> = None;
         let mut want_restore: Option<SyncHash> = None;
         let mut want_visibility: Option<SyncVisibility> = None;
+        let mut want_hub_refresh = false;
+        let mut want_open_my_project: Option<(SyncProjectRef, SyncHash)> = None;
+        let mut want_remix: Option<(SyncProjectRef, Option<SyncHash>)> = None;
+        let mut want_open_browser: Option<String> = None;
+        let mut switch_to_hub = false;
+
+        let window_title = match self.project_sync.tab {
+            SyncTab::CurrentProject => "Sync project",
+            SyncTab::BrowseHub => "Sparksmith Hub",
+        };
 
         let closed = ui_kit::Window::new(
             egui::Id::unique("app-project-sync"),
             "export",
-            "Sync project",
+            window_title,
         )
         .show_body(ctx, |ui| {
+            kit::actions(ui, |ui| {
+                let current_btn = if self.project_sync.tab == SyncTab::CurrentProject {
+                    Button::Primary
+                } else {
+                    Button::Normal
+                };
+                if ui_kit::button(ui, "This project", current_btn).clicked() {
+                    self.project_sync.tab = SyncTab::CurrentProject;
+                }
+                let hub_btn = if self.project_sync.tab == SyncTab::BrowseHub {
+                    Button::Primary
+                } else {
+                    Button::Normal
+                };
+                if ui_kit::button(ui, "Browse Hub", hub_btn).clicked() {
+                    self.project_sync.tab = SyncTab::BrowseHub;
+                    switch_to_hub = true;
+                }
+            });
+
             if let Some((label, _)) = &self.project_sync.job {
+                kit::note(ui, label);
+            }
+            if let Some((label, _)) = &self.project_sync.hub_job {
                 kit::note(ui, label);
             }
             if let Some(err) = &self.project_sync.error {
@@ -211,17 +751,217 @@ impl App {
                 kit::note(ui, ok);
             }
 
-            if !signed_in {
-                kit::section(ui, "sync-account", "Account", true, None, |ui| {
-                    kit::note(
-                        ui,
-                        "Sign in to your Sparksmith account under Settings › Libraries to sync projects and view revision history.",
-                    );
-                    kit::actions(ui, |ui| {
-                        if ui_kit::button(ui, "Open Settings…", Button::Primary).clicked() {
-                            want_settings = true;
+            if self.project_sync.tab == SyncTab::BrowseHub {
+                if let Some(err) = &self.project_sync.hub_error {
+                    kit::refusal_wrapped(ui, err);
+                }
+
+                if signed_in {
+                    let count = self.project_sync.my_projects.len();
+                    kit::section(ui, "hub-my-projects", "My Projects", true, Some(count), |ui| {
+                        if self.project_sync.my_projects.is_empty() {
+                            kit::note(ui, "No synced projects in your account yet.");
+                        } else {
+                            for row in &self.project_sync.my_projects {
+                                let slug = format!(
+                                    "{}/{}",
+                                    row.project.publisher.as_str(),
+                                    row.project.project.as_str()
+                                );
+                                let short = &row.latest.revision.sha256.to_string()[..8];
+                                let vis = visibility_label(row.visibility);
+                                let summary = format!(
+                                    "{slug} · {vis} · {} rev · {short}",
+                                    row.revisions
+                                );
+                                ui.push_id(&slug, |ui| {
+                                    if kit::summary_row(
+                                        ui,
+                                        &summary,
+                                        (!hub_busy).then_some("Open"),
+                                    ) {
+                                        want_open_my_project = Some((
+                                            row.project.clone(),
+                                            row.latest.revision.sha256,
+                                        ));
+                                    }
+                                });
+                            }
                         }
                     });
+                }
+
+                let comm_count = self.project_sync.community_projects.len();
+                kit::section(
+                    ui,
+                    "hub-community-boards",
+                    "Community Boards",
+                    true,
+                    Some(comm_count),
+                    |ui| {
+                        let sort_options = [
+                            (SyncProjectSort::Updated, "Recently updated".to_owned()),
+                            (SyncProjectSort::Remixes, "Most remixed".to_owned()),
+                        ];
+                        if kit::choice_row(ui, "Sort by", &mut self.project_sync.hub_sort, &sort_options) {
+                            want_hub_refresh = true;
+                        }
+                        kit::actions(ui, |ui| {
+                            if ui_kit::button(ui, "Refresh Hub", Button::Enabled(!hub_busy)).clicked() {
+                                want_hub_refresh = true;
+                            }
+                        });
+                        if self.project_sync.community_projects.is_empty() {
+                            kit::note(
+                                ui,
+                                "No community boards loaded yet. Community browsing works offline-safely and requires no account.",
+                            );
+                        } else {
+                            for row in &self.project_sync.community_projects {
+                                let slug = format!(
+                                    "{}/{}",
+                                    row.project.publisher.as_str(),
+                                    row.project.project.as_str()
+                                );
+                                ui.push_id(&slug, |ui| {
+                                    ui.horizontal(|ui| {
+                                        if let Some(tex) = self.project_sync.preview_textures.get(&slug) {
+                                            ui.add(
+                                                egui::Image::new((tex.id(), vec2(72.0, 48.0)))
+                                                    .alt_text(format!(
+                                                        "{} board preview",
+                                                        row.title.as_str()
+                                                    )),
+                                            );
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.label(row.title.as_str());
+                                            let mut meta = slug.clone();
+                                            if let Some(lic) = &row.licence {
+                                                meta.push_str(" · ");
+                                                meta.push_str(lic.as_str());
+                                            }
+                                            if row.remix_count > 0 {
+                                                let word = if row.remix_count == 1 {
+                                                    "remix"
+                                                } else {
+                                                    "remixes"
+                                                };
+                                                meta.push_str(&format!(
+                                                    " · {} {word}",
+                                                    row.remix_count
+                                                ));
+                                            }
+                                            if let Some(orig) = &row.remix_of {
+                                                meta.push_str(&format!(
+                                                    " · remix of {}/{}",
+                                                    orig.project.publisher.as_str(),
+                                                    orig.project.project.as_str()
+                                                ));
+                                            }
+                                            kit::note(ui, &meta);
+                                            kit::actions(ui, |ui| {
+                                                if row.download {
+                                                    if ui_kit::button(
+                                                        ui,
+                                                        "1-Click Remix",
+                                                        Button::Enabled(!hub_busy),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        want_remix = Some((
+                                                            row.project.clone(),
+                                                            Some(row.revision.sha256),
+                                                        ));
+                                                    }
+                                                } else if ui_kit::button(
+                                                    ui,
+                                                    "View on Hub",
+                                                    Button::Normal,
+                                                )
+                                                .clicked()
+                                                {
+                                                    want_open_browser = Some(format!(
+                                                        "{}/b/{}/{}",
+                                                        registry_url.trim_end_matches('/'),
+                                                        row.project.publisher.as_str(),
+                                                        row.project.project.as_str()
+                                                    ));
+                                                }
+                                            });
+                                        });
+                                    });
+                                });
+                            }
+                        }
+                    },
+                );
+                return;
+            }
+
+            if !signed_in {
+                kit::section(ui, "sync-account", "Account", true, None, |ui| {
+                    if let Some((note, is_problem)) = &account_note {
+                        if *is_problem {
+                            kit::refusal_wrapped(ui, note);
+                        } else {
+                            kit::note(ui, note);
+                        }
+                    }
+                    match &account_view {
+                        Some(AccountView::Requesting) => {
+                            kit::note(ui, "Asking Sparksmith Hub for a sign-in code…");
+                            kit::actions(ui, |ui| {
+                                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                                    want_account_action = Some(AccountAction::Cancel);
+                                }
+                            });
+                        }
+                        Some(AccountView::Code(code)) => {
+                            kit::value_row(ui, "Sign-in code", &code.user_code);
+                            kit::note(
+                                ui,
+                                &format!(
+                                    "Confirm this code at {} to sign in. Waiting for the browser…",
+                                    code.pages.manual()
+                                ),
+                            );
+                            kit::actions(ui, |ui| {
+                                if ui_kit::button(
+                                    ui,
+                                    code.pages.button_label(),
+                                    Button::Primary,
+                                )
+                                .clicked()
+                                {
+                                    want_account_action = Some(AccountAction::OpenBrowser(
+                                        code.pages.browser().to_string(),
+                                    ));
+                                }
+                                if ui_kit::button(ui, "Copy code", Button::Normal).clicked() {
+                                    want_account_action =
+                                        Some(AccountAction::Copy(code.user_code.clone()));
+                                }
+                                if ui_kit::button(ui, "Cancel", Button::Normal).clicked() {
+                                    want_account_action = Some(AccountAction::Cancel);
+                                }
+                            });
+                        }
+                        _ => {
+                            kit::note(
+                                ui,
+                                "Sign in to your Sparksmith account to sync projects and view revision history, or open Browse Hub to remix community boards without an account.",
+                            );
+                            kit::actions(ui, |ui| {
+                                if ui_kit::button(ui, "Sign in…", Button::Primary).clicked() {
+                                    want_sign_in = true;
+                                }
+                                if ui_kit::button(ui, "Open Settings…", Button::Normal).clicked() {
+                                    want_settings = true;
+                                }
+                            });
+                        }
+                    }
                 });
                 return;
             }
@@ -268,6 +1008,18 @@ impl App {
                             ui,
                             "Choose a project name and visibility before your first sync. Public and link-shared projects require a licence.",
                         );
+                        if let Some(remix) = &self.project_sync.pending_remix {
+                            let short = &remix.revision.to_string()[..8];
+                            kit::value_row(
+                                ui,
+                                "Remix of",
+                                &format!(
+                                    "{}/{} ({short})",
+                                    remix.project.publisher.as_str(),
+                                    remix.project.project.as_str()
+                                ),
+                            );
+                        }
                         kit::text_row(ui, "Project name", &mut self.project_sync.project_slug);
                         let vis_options = [
                             (VisibilityChoice::Unset, "Choose visibility…".to_owned()),
@@ -415,6 +1167,23 @@ impl App {
         if closed {
             self.project_sync.close();
         }
+        if want_sign_in {
+            self.open_sign_in_flow();
+            return;
+        }
+        if let Some(action) = want_account_action {
+            match action {
+                AccountAction::Copy(code) => ctx.copy_text(code),
+                AccountAction::OpenBrowser(url) => {
+                    if !open_in_browser(&url) {
+                        self.project_sync.status =
+                            Some(format!("Open {url} in your browser to sign in."));
+                    }
+                }
+                other => self.sources.account_action(&other),
+            }
+            return;
+        }
         if want_settings {
             self.project_sync.close();
             if !self.settings_window.is_open() {
@@ -432,6 +1201,28 @@ impl App {
                 .request(crate::file_ui::Action::OpenPath(copy_path));
             return;
         }
+        if let Some(url) = want_open_browser {
+            if !open_in_browser(&url) {
+                self.project_sync.status = Some(format!("Open {url} in your browser."));
+            }
+            return;
+        }
+        if let Some((project, sha256)) = want_open_my_project {
+            self.start_open_account_project(ctx, project, sha256);
+            return;
+        }
+        if let Some((project, sha256)) = want_remix {
+            self.start_hub_remix(ctx, project, sha256);
+            return;
+        }
+        if want_hub_refresh || (switch_to_hub && !self.project_sync.hub_loaded && !hub_busy) {
+            #[cfg(test)]
+            if self.project_sync.is_test_offline_override() {
+                return;
+            }
+            self.start_hub_refresh(ctx);
+            return;
+        }
         if want_upload && let Some(path) = current_path.clone() {
             self.start_sync_upload(ctx, path);
         } else if want_refresh && let Some(rec) = self.project_sync.record.clone() {
@@ -445,6 +1236,233 @@ impl App {
         {
             self.start_sync_visibility(ctx, rec, new_vis);
         }
+    }
+
+    fn is_project_sync_signed_in(&self, registry_url: &str) -> bool {
+        #[cfg(test)]
+        if let Some(v) = self.project_sync.signed_in_override {
+            return v;
+        }
+        if self
+            .sources
+            .online()
+            .is_some_and(|o| matches!(o.account(), AccountView::SignedIn(_)))
+        {
+            return true;
+        }
+        sparksmith_assist::model::keys::account_token_has(registry_url)
+    }
+
+    fn start_hub_refresh(&mut self, ctx: &egui::Context) {
+        let registry_url = self.sources.registry_setting().url;
+        let signed_in = self.is_project_sync_signed_in(&registry_url);
+        let sort = self.project_sync.hub_sort;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.hub_loaded = true;
+        self.project_sync.hub_error = None;
+        self.project_sync.hub_job = Some(("Loading Sparksmith Hub projects…".into(), rx));
+        std::thread::spawn(move || {
+            let mut my_projects = Vec::new();
+            let mut errors = Vec::new();
+            if signed_in {
+                match ProjectSyncClient::from_keychain(&registry_url) {
+                    Ok(client) => match client.list_projects(SyncPage::default()) {
+                        Ok(list) => my_projects = list.rows,
+                        Err(e) => errors.push(e.to_string()),
+                    },
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            let community_projects = match fetch_public_projects(
+                &registry_url,
+                SyncPublicProjectsQuery {
+                    page: SyncPage::default(),
+                    sort,
+                },
+            ) {
+                Ok(reply) => reply.rows,
+                Err(e) => {
+                    errors.push(e.to_string());
+                    Vec::new()
+                }
+            };
+            let error = (!errors.is_empty()).then(|| errors.join(" · "));
+            let _ = tx.send(HubJobDone::Loaded {
+                my_projects,
+                community_projects,
+                error,
+            });
+            wake.request_repaint();
+        });
+    }
+
+    fn start_hub_previews(&mut self, ctx: &egui::Context, rows: Vec<SyncPublicProjectRow>) {
+        let registry_url = self.sources.registry_setting().url;
+        let missing: Vec<SyncPublicProjectRow> = rows
+            .into_iter()
+            .filter(|row| {
+                let key = format!(
+                    "{}/{}",
+                    row.project.publisher.as_str(),
+                    row.project.project.as_str()
+                );
+                !self.project_sync.preview_textures.contains_key(&key)
+            })
+            .take(16)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        self.project_sync.preview_rx = Some(rx);
+        std::thread::spawn(move || {
+            for row in missing {
+                let key = format!(
+                    "{}/{}",
+                    row.project.publisher.as_str(),
+                    row.project.project.as_str()
+                );
+                if let Ok(png_bytes) = fetch_share_top_preview(&registry_url, &row) {
+                    if tx.send((key, png_bytes)).is_err() {
+                        break;
+                    }
+                    wake.request_repaint();
+                }
+            }
+        });
+    }
+
+    fn start_open_account_project(
+        &mut self,
+        ctx: &egui::Context,
+        project: SyncProjectRef,
+        sha256: SyncHash,
+    ) {
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let label = format!(
+            "{}/{}",
+            project.publisher.as_str(),
+            project.project.as_str()
+        );
+        self.project_sync.hub_error = None;
+        self.project_sync.hub_job = Some((format!("Downloading {label}…"), rx));
+        std::thread::spawn(move || {
+            let outcome = match default_hub_downloads_dir() {
+                Ok(dir) => match ProjectSyncClient::from_keychain(&registry_url) {
+                    Ok(client) => {
+                        match client.download_project_to_dir(&project, sha256, &dir, "hub") {
+                            Ok(path) => HubJobDone::OpenedProject { label, path },
+                            Err(e) => HubJobDone::Failed(e.to_string()),
+                        }
+                    }
+                    Err(e) => HubJobDone::Failed(e.to_string()),
+                },
+                Err(e) => HubJobDone::Failed(e.to_string()),
+            };
+            let _ = tx.send(outcome);
+            wake.request_repaint();
+        });
+    }
+
+    fn start_deep_link_open_project(
+        &mut self,
+        ctx: &egui::Context,
+        project: SyncProjectRef,
+        revision: Option<SyncHash>,
+    ) {
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let label = format!(
+            "{}/{}",
+            project.publisher.as_str(),
+            project.project.as_str()
+        );
+        self.project_sync.hub_error = None;
+        self.project_sync.hub_job = Some((format!("Opening {label} from Sparksmith Hub…"), rx));
+        std::thread::spawn(move || {
+            let outcome = match default_hub_downloads_dir() {
+                Ok(dir) => {
+                    // Try authenticated owner download first when signed in; fall back to
+                    // public share download so public Hub links work with zero account.
+                    let owner_try = ProjectSyncClient::from_keychain(&registry_url).and_then(|c| {
+                        let sha = match revision {
+                            Some(sha) => sha,
+                            None => c
+                                .list_revisions(&project, SyncPage::default())?
+                                .revisions
+                                .first()
+                                .map(|r| r.revision.sha256)
+                                .ok_or_else(|| {
+                                    SyncError::Config("Project has no synced revisions yet.".into())
+                                })?,
+                        };
+                        c.download_project_to_dir(&project, sha, &dir, "hub")
+                    });
+                    match owner_try {
+                        Ok(path) => HubJobDone::OpenedProject { label, path },
+                        Err(_) => {
+                            match download_public_project(&registry_url, &project, revision, &dir) {
+                                Ok(dl) => HubJobDone::OpenedProject {
+                                    label,
+                                    path: dl.path,
+                                },
+                                Err(e) => HubJobDone::Failed(e.to_string()),
+                            }
+                        }
+                    }
+                }
+                Err(e) => HubJobDone::Failed(e.to_string()),
+            };
+            let _ = tx.send(outcome);
+            wake.request_repaint();
+        });
+    }
+
+    fn start_hub_remix(
+        &mut self,
+        ctx: &egui::Context,
+        project: SyncProjectRef,
+        expected_sha256: Option<SyncHash>,
+    ) {
+        let registry_url = self.sources.registry_setting().url;
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let label = format!(
+            "{}/{}",
+            project.publisher.as_str(),
+            project.project.as_str()
+        );
+        self.project_sync.hub_error = None;
+        self.project_sync.hub_job = Some((format!("Downloading {label} to remix…"), rx));
+        std::thread::spawn(move || {
+            let outcome = match default_remix_dir() {
+                Ok(dir) => {
+                    match download_public_project(&registry_url, &project, expected_sha256, &dir) {
+                        Ok(downloaded) => {
+                            if let Ok(sp) = ProjectSyncStore::default_path()
+                                && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
+                            {
+                                store.set_pending_remix(
+                                    &downloaded.path,
+                                    downloaded.remix_of.clone(),
+                                );
+                                let _ = store.save_to(&sp);
+                            }
+                            HubJobDone::Remixed(downloaded)
+                        }
+                        Err(e) => HubJobDone::Failed(e.to_string()),
+                    }
+                }
+                Err(e) => HubJobDone::Failed(e.to_string()),
+            };
+            let _ = tx.send(outcome);
+            wake.request_repaint();
+        });
     }
 
     fn start_sync_refresh(&mut self, ctx: &egui::Context, rec: LocalSyncRecord) {
@@ -483,6 +1501,7 @@ impl App {
     fn start_sync_upload(&mut self, ctx: &egui::Context, path: PathBuf) {
         let registry_url = self.sources.registry_setting().url;
         let existing = self.project_sync.record.clone();
+        let pending_remix = self.project_sync.pending_remix.clone();
         let slug_raw = self.project_sync.project_slug.trim().to_owned();
         let vis = self
             .project_sync
@@ -517,6 +1536,7 @@ impl App {
                 &path,
                 &editor_file,
                 existing,
+                pending_remix,
                 &slug_raw,
                 visibility,
                 licence,
@@ -596,84 +1616,172 @@ impl App {
         });
     }
 
-    fn poll_project_sync(&mut self) {
-        let Some((_, rx)) = &self.project_sync.job else {
-            return;
-        };
-        let Ok(done) = rx.try_recv() else {
-            return;
-        };
-        self.project_sync.job = None;
-        match done {
-            JobDone::Refreshed {
-                record,
-                revisions,
-                share_url,
-                error,
-            } => {
-                if let Some(rec) = record {
-                    self.project_sync.record = Some(rec);
+    fn poll_project_sync(&mut self, ctx: &egui::Context) {
+        if let Some((_, rx)) = &self.project_sync.job
+            && let Ok(done) = rx.try_recv()
+        {
+            self.project_sync.job = None;
+            match done {
+                JobDone::Refreshed {
+                    record,
+                    revisions,
+                    share_url,
+                    error,
+                } => {
+                    if let Some(rec) = record {
+                        self.project_sync.record = Some(rec);
+                    }
+                    self.project_sync.revisions = revisions;
+                    self.project_sync.share_url = share_url;
+                    self.project_sync.error = error;
                 }
-                self.project_sync.revisions = revisions;
-                self.project_sync.share_url = share_url;
-                self.project_sync.error = error;
-            }
-            JobDone::Uploaded {
-                record,
-                revisions,
-                share_url,
-            } => {
-                let short = &record.last_sha256.to_string()[..8];
-                self.project_sync.status = Some(format!("Synced revision {short}."));
-                self.project_sync.visibility = Some(VisibilityChoice::from_sync(record.visibility));
-                self.project_sync.record = Some(record);
-                self.project_sync.revisions = revisions;
-                self.project_sync.share_url = share_url;
-            }
-            JobDone::Diverged {
-                message,
-                revisions,
-                account_copy,
-            } => {
-                self.project_sync.error = Some(message);
-                self.project_sync.revisions = revisions;
-                if let Some(copy_path) = account_copy {
+                JobDone::Uploaded {
+                    record,
+                    revisions,
+                    share_url,
+                } => {
+                    let short = &record.last_sha256.to_string()[..8];
+                    self.project_sync.status = Some(format!("Synced revision {short}."));
+                    self.project_sync.visibility =
+                        Some(VisibilityChoice::from_sync(record.visibility));
+                    self.project_sync.record = Some(record);
+                    self.project_sync.pending_remix = None;
+                    self.project_sync.revisions = revisions;
+                    self.project_sync.share_url = share_url;
+                }
+                JobDone::Diverged {
+                    message,
+                    revisions,
+                    account_copy,
+                } => {
+                    self.project_sync.error = Some(message);
+                    self.project_sync.revisions = revisions;
+                    if let Some(copy_path) = account_copy {
+                        self.project_sync.separate_copy = Some((
+                            "The account's latest revision was downloaded as a separate file so nothing was overwritten or merged."
+                                .into(),
+                            copy_path,
+                        ));
+                    }
+                }
+                JobDone::Restored { path, sha256 } => {
+                    let short = &sha256.to_string()[..8];
+                    self.project_sync.status =
+                        Some(format!("Restored revision {short} to a new file."));
                     self.project_sync.separate_copy = Some((
-                        "The account's latest revision was downloaded as a separate file so nothing was overwritten or merged."
+                        "Your current open project was left untouched. Open the restored copy to inspect or continue from it."
                             .into(),
-                        copy_path,
+                        path,
                     ));
                 }
-            }
-            JobDone::Restored { path, sha256 } => {
-                let short = &sha256.to_string()[..8];
-                self.project_sync.status =
-                    Some(format!("Restored revision {short} to a new file."));
-                self.project_sync.separate_copy = Some((
-                    "Your current open project was left untouched. Open the restored copy to inspect or continue from it."
-                        .into(),
-                    path,
-                ));
-            }
-            JobDone::VisibilityChanged {
-                visibility,
-                share_url,
-            } => {
-                if let Some(rec) = self.project_sync.record.as_mut() {
-                    rec.visibility = visibility;
+                JobDone::VisibilityChanged {
+                    visibility,
+                    share_url,
+                } => {
+                    if let Some(rec) = self.project_sync.record.as_mut() {
+                        rec.visibility = visibility;
+                    }
+                    self.project_sync.visibility = Some(VisibilityChoice::from_sync(visibility));
+                    self.project_sync.share_url = share_url;
+                    self.project_sync.status = Some("Visibility updated.".into());
                 }
-                self.project_sync.visibility = Some(VisibilityChoice::from_sync(visibility));
-                self.project_sync.share_url = share_url;
-                self.project_sync.status = Some("Visibility updated.".into());
-            }
-            JobDone::Failed(why) => {
-                if let Some(rec) = &self.project_sync.record {
-                    self.project_sync.visibility =
-                        Some(VisibilityChoice::from_sync(rec.visibility));
+                JobDone::Failed(why) => {
+                    if let Some(rec) = &self.project_sync.record {
+                        self.project_sync.visibility =
+                            Some(VisibilityChoice::from_sync(rec.visibility));
+                    }
+                    self.project_sync.error = Some(why);
                 }
-                self.project_sync.error = Some(why);
             }
         }
+
+        if let Some((_, rx)) = &self.project_sync.hub_job
+            && let Ok(done) = rx.try_recv()
+        {
+            self.project_sync.hub_job = None;
+            match done {
+                HubJobDone::Loaded {
+                    my_projects,
+                    community_projects,
+                    error,
+                } => {
+                    self.project_sync.my_projects = my_projects;
+                    let for_previews = community_projects.clone();
+                    self.project_sync.community_projects = community_projects;
+                    self.project_sync.hub_error = error;
+                    self.start_hub_previews(ctx, for_previews);
+                }
+                HubJobDone::OpenedProject { label, path } => {
+                    self.project_sync.close();
+                    self.files.request(crate::file_ui::Action::OpenPath(path));
+                    self.say(Level::Ok, format!("Opened {label} from Sparksmith Hub"));
+                }
+                HubJobDone::Remixed(downloaded) => {
+                    let slug = format!(
+                        "{}/{}",
+                        downloaded.remix_of.project.publisher.as_str(),
+                        downloaded.remix_of.project.project.as_str()
+                    );
+                    self.project_sync.close();
+                    self.files
+                        .request(crate::file_ui::Action::OpenPath(downloaded.path));
+                    self.say(
+                        Level::Ok,
+                        format!("Remixed {slug}. Your first sync will credit the original board."),
+                    );
+                }
+                HubJobDone::Failed(why) => {
+                    self.project_sync.hub_error = Some(why);
+                }
+            }
+        }
+
+        let mut received_previews = Vec::new();
+        let mut disconnect = false;
+        if let Some(rx) = &self.project_sync.preview_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(item) => received_previews.push(item),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnect = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnect {
+            self.project_sync.preview_rx = None;
+        }
+        for (key, png_bytes) in received_previews {
+            if self.project_sync.preview_textures.len() >= MAX_PREVIEW_TEXTURES {
+                continue;
+            }
+            if let Ok(decoded) =
+                image::load_from_memory_with_format(&png_bytes, image::ImageFormat::Png)
+            {
+                let rgba = decoded.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    rgba.as_raw(),
+                );
+                let handle = ctx.load_texture(
+                    format!("hub-preview-{key}"),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.project_sync.preview_textures.insert(key, handle);
+            }
+        }
+    }
+}
+
+fn visibility_label(v: SyncVisibility) -> &'static str {
+    match v {
+        SyncVisibility::Private => "Private",
+        SyncVisibility::Link => "Unlisted link",
+        SyncVisibility::Public => "Public",
     }
 }
 
@@ -683,6 +1791,7 @@ fn run_upload_job(
     path: &std::path::Path,
     editor_file: &EditorFile,
     existing: Option<LocalSyncRecord>,
+    pending_remix: Option<SyncRemixOf>,
     slug_raw: &str,
     visibility: SyncVisibility,
     licence: Option<String>,
@@ -707,7 +1816,7 @@ fn run_upload_job(
             };
             let Some(project) = SyncEntryName::parse(slug_raw) else {
                 return JobDone::Failed(format!(
-                    "Invalid project name {slug_raw:?} (use lowercase letters, digits, and hyphens)."
+                    "Invalid project name '{slug_raw}' (use lowercase letters, digits, and hyphens)."
                 ));
             };
             (SyncProjectRef { publisher, project }, None)
@@ -728,17 +1837,30 @@ fn run_upload_job(
         Ok(b) => b,
         Err(e) => return JobDone::Failed(e.to_string()),
     };
-    let upload = match build_upload(UploadInput {
-        parent,
-        visibility,
-        licence: licence.as_deref(),
-        download,
-        file_bytes: &file_bytes,
-        model_glb: &previews.model_glb,
-        top_png: &previews.top_png,
-        bottom_png: &previews.bottom_png,
-        bom,
-    }) {
+    let remix_of = if parent.is_none() {
+        pending_remix.or_else(|| {
+            ProjectSyncStore::default_path()
+                .ok()
+                .and_then(|sp| ProjectSyncStore::load_from(&sp).ok())
+                .and_then(|store| store.pending_remix(path).cloned())
+        })
+    } else {
+        None
+    };
+    let upload = match build_upload_with_remix(
+        UploadInput {
+            parent,
+            visibility,
+            licence: licence.as_deref(),
+            download,
+            file_bytes: &file_bytes,
+            model_glb: &previews.model_glb,
+            top_png: &previews.top_png,
+            bottom_png: &previews.bottom_png,
+            bom,
+        },
+        remix_of,
+    ) {
         Ok(u) => u,
         Err(e) => return JobDone::Failed(e.to_string()),
     };
@@ -757,6 +1879,7 @@ fn run_upload_job(
                 && let Ok(mut store) = ProjectSyncStore::load_from(&sp)
             {
                 store.set(path, record.clone());
+                store.clear_pending_remix(path);
                 let _ = store.save_to(&sp);
             }
             let revisions = client
@@ -798,6 +1921,8 @@ mod tests {
     use crate::app::ax_harness::{Ax, Fallible};
     use egui::{Key, Role};
 
+    const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
     #[test]
     fn project_sync_signed_out_prompts_settings_and_closes_on_escape() -> Fallible {
         let mut ax = Ax::new(Workspace::Pcb)?;
@@ -807,6 +1932,7 @@ mod tests {
 
         assert!(ax.app.project_sync.is_open());
         ax.find(Role::Button, "Open Settings…")?;
+        ax.find(Role::Button, "Sign in…")?;
         assert!(ax.find(Role::Button, "Sync project").is_err());
 
         ax.key(Key::Escape);
@@ -849,5 +1975,138 @@ mod tests {
             "Public sync with project name and SPDX licence should be enabled"
         );
         Ok(())
+    }
+
+    #[test]
+    fn top_bar_hub_chip_shows_only_when_connected_and_signed_in() -> Fallible {
+        let mut ax = Ax::new(Workspace::Pcb)?;
+        ax.app.project_sync.set_test_signed_in_handle(None);
+        ax.settle();
+        assert!(
+            ax.find(Role::Button, "@alice").is_err(),
+            "top-bar chip must be silent when signed out"
+        );
+
+        ax.app
+            .project_sync
+            .set_test_signed_in_handle(Some("@alice".into()));
+        ax.settle();
+        ax.find(Role::Button, "@alice")?;
+        ax.click(Role::Button, "@alice")?;
+        assert!(ax.app.project_sync.is_open());
+        Ok(())
+    }
+
+    #[test]
+    fn deep_link_parses_all_four_standardized_schemes() -> Result<(), Box<dyn std::error::Error>> {
+        let expected_sha = SyncHash::parse(SAMPLE_SHA).ok_or("valid sample sha")?;
+
+        // 1. Open project (with and without rev)
+        let open_latest = deep_link::parse("sparksmith://open/project/alice/esp32-node")?;
+        assert_eq!(
+            open_latest,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+                    project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
+                },
+                revision: None,
+            }
+        );
+
+        let open_rev = deep_link::parse(&format!(
+            "SPARKSMITH://open/project/alice/esp32-node?rev={SAMPLE_SHA}"
+        ))?;
+        assert_eq!(
+            open_rev,
+            deep_link::DeepLink::OpenProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+                    project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
+                },
+                revision: Some(expected_sha),
+            }
+        );
+
+        // 2. Remix project (requires rev)
+        let remix = deep_link::parse(&format!(
+            "sparksmith://remix/project/alice/esp32-node?rev={SAMPLE_SHA}"
+        ))?;
+        assert_eq!(
+            remix,
+            deep_link::DeepLink::RemixProject {
+                project: SyncProjectRef {
+                    publisher: SyncPublisherSlug::parse("alice").ok_or("pub")?,
+                    project: SyncEntryName::parse("esp32-node").ok_or("proj")?,
+                },
+                revision: expected_sha,
+            }
+        );
+
+        // 3. Open part (with and without version)
+        let part_plain = deep_link::parse("sparksmith://open/part/sparksmith/stm32f405")?;
+        assert_eq!(
+            part_plain,
+            deep_link::DeepLink::OpenPart {
+                folder: "sparksmith".into(),
+                name: "stm32f405".into(),
+                version: None,
+            }
+        );
+
+        let part_ver = deep_link::parse("sparksmith://open/part/ti/tps63020?version=1.2.0")?;
+        assert_eq!(
+            part_ver,
+            deep_link::DeepLink::OpenPart {
+                folder: "ti".into(),
+                name: "tps63020".into(),
+                version: Some("1.2.0".into()),
+            }
+        );
+
+        // 4. Auth callback
+        let auth = deep_link::parse("sparksmith://auth/callback?code=abc-123&state=xyz_987")?;
+        assert_eq!(
+            auth,
+            deep_link::DeepLink::AuthCallback {
+                code: "abc-123".into(),
+                state: "xyz_987".into(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn deep_link_rejects_malformed_and_unsafe_uris() {
+        let cases = [
+            "",
+            "https://hub.sparksmith.io/b/alice/esp32",
+            "sparksmith://",
+            "sparksmith://unknown/action",
+            // Remix requires rev=<sha256>
+            "sparksmith://remix/project/alice/esp32-node",
+            "sparksmith://remix/project/alice/esp32-node?rev=not-a-sha",
+            // Invalid rev on open/project
+            "sparksmith://open/project/alice/esp32-node?rev=deadbeef",
+            // Invalid publisher slug (uppercase / traversal)
+            "sparksmith://open/project/Alice/esp32-node",
+            "sparksmith://open/project/../etc/passwd",
+            // Part traversal / empty version
+            "sparksmith://open/part/..%2Fsecret/part",
+            "sparksmith://open/part/ti/tps63020?version=",
+            // Auth callback missing code or state
+            "sparksmith://auth/callback?code=only",
+            "sparksmith://auth/callback?state=only",
+            "sparksmith://auth/callback?code=&state=abc",
+            // Control chars / userinfo
+            "sparksmith://user@open/project/alice/esp32",
+            "sparksmith://open/part/ti/tps\n63020",
+        ];
+        for bad in cases {
+            assert!(
+                deep_link::parse(bad).is_err(),
+                "expected deep link '{bad}' to be rejected"
+            );
+        }
     }
 }

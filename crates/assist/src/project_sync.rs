@@ -20,7 +20,8 @@ use sparksmith_parts_contract::limits::{
 };
 use sparksmith_parts_contract::project::{
     BOM_FORMAT, Bom, BomLine, BomValue, OwnerRevision, Previews, ProjectList, ProjectRef,
-    ProjectUpload, RevisionList,
+    ProjectUpload, PublicProjectRow, PublicProjectsQuery, PublicProjectsReply, RemixOf,
+    RevisionList, ShareFile, SharePage,
 };
 use sparksmith_parts_contract::publish::{
     EntryName, Page, PublisherSlug, Spdx, Text, Visibility, VisibilityRequest,
@@ -35,7 +36,10 @@ pub use sparksmith_parts_contract::account::{Account as SyncAccount, PlanLimits}
 pub use sparksmith_parts_contract::ids::ContentHash as SyncHash;
 pub use sparksmith_parts_contract::project::{
     OwnerRevision as SyncOwnerRevision, ProjectList as SyncProjectList,
-    ProjectRef as SyncProjectRef, ProjectRow as SyncProjectRow, RevisionList as SyncRevisionList,
+    ProjectRef as SyncProjectRef, ProjectRow as SyncProjectRow, ProjectSort as SyncProjectSort,
+    PublicProjectRow as SyncPublicProjectRow, PublicProjectsQuery as SyncPublicProjectsQuery,
+    PublicProjectsReply as SyncPublicProjectsReply, RemixOf as SyncRemixOf,
+    RevisionList as SyncRevisionList, ShareFile as SyncShareFile, SharePage as SyncSharePage,
 };
 pub use sparksmith_parts_contract::publish::{
     EntryName as SyncEntryName, Page as SyncPage, PublisherSlug as SyncPublisherSlug,
@@ -107,6 +111,11 @@ pub struct ProjectSyncStore {
     pub format: u32,
     #[serde(default)]
     pub files: BTreeMap<String, LocalSyncRecord>,
+    /// Pending remix attribution per local `.sparksmith` file (contract 1.6):
+    /// recorded when a public Hub project is remixed locally, attached to its
+    /// first upload (`ProjectUpload.remix_of`), and cleared once synced.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_remixes: BTreeMap<String, RemixOf>,
 }
 
 impl ProjectSyncStore {
@@ -123,6 +132,7 @@ impl ProjectSyncStore {
             return Ok(Self {
                 format: 1,
                 files: BTreeMap::new(),
+                pending_remixes: BTreeMap::new(),
             });
         }
         let bytes = std::fs::read(path)
@@ -168,6 +178,29 @@ impl ProjectSyncStore {
     pub fn remove(&mut self, local_file: &Path) -> Option<LocalSyncRecord> {
         let key = canonical_key(local_file);
         self.files.remove(&key)
+    }
+
+    pub fn pending_remix(&self, local_file: &Path) -> Option<&RemixOf> {
+        let key = canonical_key(local_file);
+        self.pending_remixes.get(&key).or_else(|| {
+            self.pending_remixes
+                .get(&local_file.to_string_lossy().into_owned())
+        })
+    }
+
+    pub fn set_pending_remix(&mut self, local_file: &Path, remix: RemixOf) {
+        let key = canonical_key(local_file);
+        self.pending_remixes.insert(key, remix);
+    }
+
+    pub fn clear_pending_remix(&mut self, local_file: &Path) -> Option<RemixOf> {
+        let key = canonical_key(local_file);
+        let removed = self.pending_remixes.remove(&key);
+        let raw = local_file.to_string_lossy().into_owned();
+        if raw != key {
+            return removed.or_else(|| self.pending_remixes.remove(&raw));
+        }
+        removed
     }
 }
 
@@ -297,6 +330,17 @@ pub struct UploadInput<'a> {
 
 /// Assemble and locally validate a [`ProjectUpload`] before transmitting.
 pub fn build_upload(input: UploadInput<'_>) -> Result<ProjectUpload, SyncError> {
+    build_upload_with_remix(input, None)
+}
+
+/// Assemble and locally validate a [`ProjectUpload`] with optional `remix_of`
+/// attribution (contract 1.6). Per the contract, `remix_of` is included only on
+/// a project's first upload (`input.parent.is_none()`); subsequent revisions
+/// omit it.
+pub fn build_upload_with_remix(
+    input: UploadInput<'_>,
+    remix_of: Option<RemixOf>,
+) -> Result<ProjectUpload, SyncError> {
     if input.file_bytes.len() > MAX_PROJECT_BYTES {
         return Err(SyncError::Config(format!(
             "project file is {} bytes; the maximum upload is {MAX_PROJECT_BYTES} bytes",
@@ -312,7 +356,7 @@ pub fn build_upload(input: UploadInput<'_>) -> Result<ProjectUpload, SyncError> 
         }
         (_, Some(s)) if !s.is_empty() => Some(Spdx::parse(s).ok_or_else(|| {
             SyncError::Config(format!(
-                "invalid licence {s:?} (use an SPDX identifier like MIT or CERN-OHL-S-2.0)"
+                "invalid licence '{s}' (use an SPDX identifier like MIT or CERN-OHL-S-2.0)"
             ))
         })?),
         _ => None,
@@ -330,8 +374,11 @@ pub fn build_upload(input: UploadInput<'_>) -> Result<ProjectUpload, SyncError> 
             bottom: base64_encode(input.bottom_png),
             bom: input.bom,
         },
-        // The app's remix action (atlas-dev) will set this on a first sync.
-        remix_of: None,
+        remix_of: if input.parent.is_none() {
+            remix_of
+        } else {
+            None
+        },
     };
     upload
         .decode()
@@ -390,7 +437,7 @@ impl ProjectSyncClient {
 
     /// `GET /v1/account/projects?limit=&offset=` — list the account's projects.
     pub fn list_projects(&self, page: Page) -> Result<ProjectList, SyncError> {
-        self.get_json(&Route::MyProjects(page).path())
+        self.get_json(&Route::MyProjects(page).target())
     }
 
     /// `GET /v1/projects/{publisher}/{project}/revisions?limit=&offset=` — list revisions.
@@ -399,7 +446,7 @@ impl ProjectSyncClient {
         project: &ProjectRef,
         page: Page,
     ) -> Result<RevisionList, SyncError> {
-        self.get_json(&Route::Revisions(project.clone(), page).path())
+        self.get_json(&Route::Revisions(project.clone(), page).target())
     }
 
     /// `POST /v1/projects/{publisher}/{project}/revisions` — upload a revision.
@@ -461,6 +508,19 @@ impl ProjectSyncClient {
         std::fs::write(&target, &bytes)
             .map_err(|e| SyncError::Io(format!("cannot write {}: {e}", target.display())))?;
         Ok(target)
+    }
+
+    /// Download one of the account's project revisions into `target_dir` as a
+    /// brand-new local `.sparksmith` file (never overwriting existing files).
+    pub fn download_project_to_dir(
+        &self,
+        project: &ProjectRef,
+        sha256: ContentHash,
+        target_dir: &Path,
+        tag: &str,
+    ) -> Result<PathBuf, SyncError> {
+        let bytes = self.download_revision(project, sha256)?;
+        write_unique_project_file(target_dir, project.project.as_str(), tag, sha256, &bytes)
     }
 
     /// `POST /v1/projects/{publisher}/{project}/visibility` (contract 1.5, 204).
@@ -647,6 +707,257 @@ fn send_once(
         });
     }
     Ok(raw)
+}
+
+/// A public Hub project downloaded locally for 1-click Remix (contract 1.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadedRemix {
+    pub path: PathBuf,
+    pub remix_of: RemixOf,
+    pub title: String,
+}
+
+/// Default directory where remixed Hub projects are saved locally.
+pub fn default_remix_dir() -> Result<PathBuf, SyncError> {
+    let dir = sparksmith_io::settings::UserDirs::data_from_env()
+        .map_err(|e| SyncError::Io(format!("cannot locate app data directory: {e}")))?;
+    Ok(dir.join("remixes"))
+}
+
+/// Default directory where Hub projects opened via Browse Hub or deep links are saved.
+pub fn default_hub_downloads_dir() -> Result<PathBuf, SyncError> {
+    let dir = sparksmith_io::settings::UserDirs::data_from_env()
+        .map_err(|e| SyncError::Io(format!("cannot locate app data directory: {e}")))?;
+    Ok(dir.join("hub-projects"))
+}
+
+/// Public Hub showcase (`GET /v1/projects?limit=&offset=&sort=`, contract 1.7).
+/// Needs no user account.
+pub fn fetch_public_projects(
+    registry_url: &str,
+    query: PublicProjectsQuery,
+) -> Result<PublicProjectsReply, SyncError> {
+    let route = Route::PublicProjects(query);
+    let raw = public_get(
+        registry_url,
+        &route.target(),
+        route.max_reply(),
+        DEFAULT_SYNC_TIMEOUT,
+    )?;
+    let reply: PublicProjectsReply = sparksmith_parts_contract::decode_reply(&route, &raw)
+        .map_err(|e| SyncError::Http(format!("invalid public projects reply: {e}")))?;
+    reply
+        .check()
+        .map_err(|e| SyncError::Http(format!("invalid public projects reply: {e}")))?;
+    Ok(reply)
+}
+
+/// Public share metadata (`GET /v1/share/{publisher}/{project}`). Needs no user account.
+pub fn fetch_share_page(registry_url: &str, project: &ProjectRef) -> Result<SharePage, SyncError> {
+    let route = Route::Share(project.clone());
+    let raw = public_get(
+        registry_url,
+        &route.target(),
+        route.max_reply(),
+        DEFAULT_SYNC_TIMEOUT,
+    )?;
+    sparksmith_parts_contract::decode_reply(&route, &raw)
+        .map_err(|e| SyncError::Http(format!("invalid share page reply: {e}")))
+}
+
+/// Public top-side board render (`top.png`) derived from [`PublicProjectRow::top_preview_route`].
+/// Needs no user account.
+pub fn fetch_share_top_preview(
+    registry_url: &str,
+    row: &PublicProjectRow,
+) -> Result<Vec<u8>, SyncError> {
+    let route = row.top_preview_route();
+    public_get(
+        registry_url,
+        &route.target(),
+        route.max_reply(),
+        Duration::from_secs(20),
+    )
+}
+
+/// Download a public Hub board for 1-click Remix: verifies the `.sparksmith`
+/// file's SHA-256 against `expected_sha256` (or the share page's latest
+/// revision), saves it as a brand-new local file inside `target_dir`, and
+/// returns the [`RemixOf`] metadata to persist in [`ProjectSyncStore`].
+/// Needs no user account.
+pub fn download_public_project(
+    registry_url: &str,
+    project: &ProjectRef,
+    expected_sha256: Option<ContentHash>,
+    target_dir: &Path,
+) -> Result<DownloadedRemix, SyncError> {
+    let share = fetch_share_page(registry_url, project)?;
+    if !share.download {
+        return Err(SyncError::Api {
+            status: 403,
+            code: None,
+            message: format!(
+                "{}/{} does not offer its .sparksmith file for download.",
+                project.publisher, project.project
+            ),
+        });
+    }
+    let route = Route::ShareFile(project.clone(), ShareFile::Project);
+    let bytes = public_get(
+        registry_url,
+        &route.target(),
+        route.max_reply(),
+        DEFAULT_SYNC_TIMEOUT,
+    )?;
+    let actual = bytes_hash(&bytes);
+    let wanted = expected_sha256.unwrap_or(share.revision.sha256);
+    if actual != wanted {
+        return Err(SyncError::Integrity(format!(
+            "downloaded public project failed SHA-256 check (expected {wanted}, got {actual})"
+        )));
+    }
+    let path = write_unique_project_file(
+        target_dir,
+        project.project.as_str(),
+        "remix",
+        actual,
+        &bytes,
+    )?;
+    Ok(DownloadedRemix {
+        path,
+        remix_of: RemixOf {
+            project: project.clone(),
+            revision: actual,
+        },
+        title: share.title.as_str().to_owned(),
+    })
+}
+
+fn public_get(
+    registry_url: &str,
+    target: &str,
+    limit: u64,
+    timeout: Duration,
+) -> Result<Vec<u8>, SyncError> {
+    let endpoint = Endpoint::parse(registry_url).map_err(|e| SyncError::Config(e.to_string()))?;
+    let url = format!("{}{target}", endpoint.base());
+    let agents = Agents::new(endpoint.is_loopback());
+    let silence = Silence {
+        after: Some(timeout),
+        set_in: "Sparksmith Hub",
+    };
+    let running = agents
+        .start(move |agent, said| {
+            let res = send_public_get(agent, &url, limit, silence);
+            let _ = said.send(res);
+        })
+        .map_err(SyncError::Http)?;
+    match running.next() {
+        Next::Step(res) => {
+            running.done();
+            res
+        }
+        Next::Cancelled => Err(SyncError::Http("Hub request was stopped".into())),
+        Next::Gone => Err(SyncError::Http(
+            "Hub request ended without an answer".into(),
+        )),
+    }
+}
+
+fn send_public_get(
+    agent: &ureq::Agent,
+    url: &str,
+    limit: u64,
+    silence: Silence,
+) -> Result<Vec<u8>, SyncError> {
+    let after = silence.after;
+    let map_err = |e: ureq::Error| {
+        if crate::http::silent(&e) {
+            SyncError::Http(silence.why("Sparksmith Hub"))
+        } else {
+            SyncError::Http(e.to_string())
+        }
+    };
+    let mut response = agent
+        .get(url)
+        .config()
+        .timeout_per_read(after)
+        .timeout_connect(after)
+        .timeout_resolve(after)
+        .build()
+        .call()
+        .map_err(map_err)?;
+    let status = response.status().as_u16();
+    if (300..400).contains(&status) {
+        return Err(SyncError::Api {
+            status,
+            code: None,
+            message: "the online library redirected the Hub request".into(),
+        });
+    }
+    let raw = response
+        .body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| SyncError::Http(e.to_string()))?;
+    if status >= 400 {
+        let text = String::from_utf8_lossy(&raw);
+        let parsed = ErrorBody::read(text.as_bytes());
+        let code = (!parsed.error.code.is_empty()).then(|| parsed.error.code.clone());
+        let message = parsed
+            .error
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if text.trim().is_empty() {
+                    format!("Sparksmith Hub answered HTTP {status}")
+                } else {
+                    text.trim().to_owned()
+                }
+            });
+        return Err(SyncError::Api {
+            status,
+            code,
+            message,
+        });
+    }
+    Ok(raw)
+}
+
+fn write_unique_project_file(
+    target_dir: &Path,
+    stem: &str,
+    tag: &str,
+    sha256: ContentHash,
+    bytes: &[u8],
+) -> Result<PathBuf, SyncError> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| SyncError::Io(format!("cannot create {}: {e}", target_dir.display())))?;
+    let safe_stem = suggest_project_slug(stem);
+    let short = &sha256.to_string()[..8];
+    let first = target_dir.join(format!("{safe_stem}-{tag}-{short}.sparksmith"));
+    let target = if !first.exists() {
+        first
+    } else {
+        let mut found = None;
+        for n in 2..=999u32 {
+            let cand = target_dir.join(format!("{safe_stem}-{tag}-{short}-{n}.sparksmith"));
+            if !cand.exists() {
+                found = Some(cand);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            SyncError::Io("could not find an unused filename for the downloaded project".into())
+        })?
+    };
+    std::fs::write(&target, bytes)
+        .map_err(|e| SyncError::Io(format!("cannot write {}: {e}", target.display())))?;
+    Ok(target)
 }
 
 fn unique_sibling_path(
@@ -950,6 +1261,179 @@ mod tests {
         assert_eq!(reqs.len(), 5);
         assert!(reqs[0].starts_with("POST /v1/projects/alice/greenhouse-sensor/revisions "));
         assert!(reqs[4].starts_with("POST /v1/projects/alice/greenhouse-sensor/visibility "));
+        Ok(())
+    }
+
+    #[test]
+    fn remix_of_propagates_on_first_sync_and_clears_for_subsequent_uploads() -> TestResult {
+        let _standards = sparksmith_core::library::standards::Context::fixture()?.enter();
+        let dir = tempfile::tempdir()?;
+        let original_bytes = b"PK\x03\x04public-community-board";
+        let original_hash = bytes_hash(original_bytes);
+        let remix_bytes = b"PK\x03\x04remixed-board-v1";
+        let remix_hash = bytes_hash(remix_bytes);
+
+        let share_reply = serde_json::to_vec(&json!({
+            "project": { "publisher": "alice", "project": "esp-node" },
+            "title": "ESP32 Sensor Node",
+            "revision": {
+                "sha256": original_hash.to_string(),
+                "bytes": original_bytes.len(),
+                "uploaded_at": 1_765_000_000u64
+            },
+            "licence": "MIT",
+            "download": true,
+            "bom": { "format": 1, "lines": [] }
+        }))?;
+        let upload_reply = serde_json::to_vec(&json!({
+            "revision": {
+                "sha256": remix_hash.to_string(),
+                "bytes": remix_bytes.len(),
+                "uploaded_at": 1_765_000_200u64
+            },
+            "machine": "Sparksmith on workstation"
+        }))?;
+
+        let (url, seen, handle) = spawn_fixture(vec![
+            (200, "application/json", share_reply),
+            (200, "application/octet-stream", original_bytes.to_vec()),
+            (200, "application/json", upload_reply),
+        ])?;
+
+        let orig_ref = parse_project_ref("alice/esp-node")?;
+        let downloaded = download_public_project(&url, &orig_ref, Some(original_hash), dir.path())?;
+        assert_eq!(downloaded.title, "ESP32 Sensor Node");
+        assert_eq!(downloaded.remix_of.project, orig_ref);
+        assert_eq!(downloaded.remix_of.revision, original_hash);
+        assert_eq!(std::fs::read(&downloaded.path)?, original_bytes);
+
+        // Persist pending remix in sidecar store and reload.
+        let store_path = dir.path().join("project-sync.json");
+        let mut store = ProjectSyncStore::load_from(&store_path)?;
+        store.set_pending_remix(&downloaded.path, downloaded.remix_of.clone());
+        store.save_to(&store_path)?;
+        let reloaded = ProjectSyncStore::load_from(&store_path)?;
+        let pending = reloaded
+            .pending_remix(&downloaded.path)
+            .cloned()
+            .ok_or("pending remix should survive store reload")?;
+        assert_eq!(pending, downloaded.remix_of);
+
+        // First upload carries `remix_of`; subsequent uploads omit it.
+        let engine = sparksmith_core::Engine::demo()?;
+        let bom = build_contract_bom(engine.project())?;
+        let glb = b"glTF\x02\x00\x00\x00\x14\x00\x00\x00\x00\x00\x00\x00JSON";
+        let png = b"\x89PNG\r\n\x1a\n";
+
+        let upload1 = build_upload_with_remix(
+            UploadInput {
+                parent: None,
+                visibility: Visibility::Public,
+                licence: Some("MIT"),
+                download: true,
+                file_bytes: remix_bytes,
+                model_glb: glb,
+                top_png: png,
+                bottom_png: png,
+                bom: bom.clone(),
+            },
+            Some(pending.clone()),
+        )?;
+        assert_eq!(upload1.remix_of, Some(pending.clone()));
+
+        let upload2 = build_upload_with_remix(
+            UploadInput {
+                parent: Some(remix_hash),
+                visibility: Visibility::Public,
+                licence: Some("MIT"),
+                download: true,
+                file_bytes: b"PK\x03\x04remixed-board-v2",
+                model_glb: glb,
+                top_png: png,
+                bottom_png: png,
+                bom,
+            },
+            Some(pending),
+        )?;
+        assert!(
+            upload2.remix_of.is_none(),
+            "subsequent revisions must omit remix_of"
+        );
+
+        let token = Secret::new("tok_remix_test").ok_or("test token")?;
+        let client = ProjectSyncClient::new(&url, token)?;
+        let my_ref = parse_project_ref("bob/my-esp-remix")?;
+        let rev = client.upload_revision(&my_ref, &upload1)?;
+        assert_eq!(rev.revision.sha256, remix_hash);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].starts_with("GET /v1/share/alice/esp-node "));
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("authorization:"),
+            "public share fetch must not send an Authorization header"
+        );
+        assert!(reqs[1].starts_with("GET /v1/share/alice/esp-node/project.sparksmith "));
+        assert!(reqs[2].contains("\"remix_of\""));
+        assert!(reqs[2].contains("\"esp-node\""));
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_public_projects_and_top_preview_work_without_account() -> TestResult {
+        let board_hash = bytes_hash(b"PK\x03\x04board");
+        let list_reply = serde_json::to_vec(&json!({
+            "total": 1,
+            "rows": [{
+                "project": { "publisher": "alice", "project": "esp-node" },
+                "title": "ESP32 Sensor Node",
+                "revision": {
+                    "sha256": board_hash.to_string(),
+                    "bytes": 4096,
+                    "uploaded_at": 1_765_000_000u64
+                },
+                "licence": "MIT",
+                "download": true,
+                "remix_count": 4,
+                "updated_at": 1_765_000_100u64
+            }]
+        }))?;
+        let top_png = b"\x89PNG\r\n\x1a\npreview".to_vec();
+
+        let (url, seen, handle) = spawn_fixture(vec![
+            (200, "application/json", list_reply),
+            (200, "image/png", top_png.clone()),
+        ])?;
+
+        let reply = fetch_public_projects(
+            &url,
+            PublicProjectsQuery {
+                page: Page::default(),
+                sort: SyncProjectSort::Remixes,
+            },
+        )?;
+        assert_eq!(reply.total, 1);
+        assert_eq!(reply.rows.len(), 1);
+        let row = &reply.rows[0];
+        assert_eq!(row.remix_count, 4);
+        assert_eq!(
+            row.top_preview_route().target(),
+            "/v1/share/alice/esp-node/top.png"
+        );
+
+        let fetched_png = fetch_share_top_preview(&url, row)?;
+        assert_eq!(fetched_png, top_png);
+
+        let _ = handle.join();
+        let reqs = seen.lock().map_err(|_| "lock")?;
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0].starts_with("GET /v1/projects?limit=50&offset=0&sort=remixes "));
+        assert!(reqs[1].starts_with("GET /v1/share/alice/esp-node/top.png "));
+        assert!(
+            !reqs[0].to_ascii_lowercase().contains("authorization:"),
+            "public Hub listing must not require or send auth"
+        );
         Ok(())
     }
 }

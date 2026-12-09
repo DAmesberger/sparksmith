@@ -249,6 +249,7 @@ impl App {
                     }
                     self.live_indicator(ui);
                     self.update_pill(ui);
+                    self.hub_status_chip(ui);
                     let (_, drag) = ui.allocate_exact_size(
                         vec2(ui.available_width().max(0.0), APP_BAR_HEIGHT - t.space_8),
                         egui::Sense::drag(),
@@ -419,7 +420,12 @@ impl App {
                     && !self.project_sync.is_open()
                 {
                     let has_example = super::welcome::example_board_path().is_some();
-                    if let Some(choice) = super::welcome::show(&ctx, layout.canvas, has_example) {
+                    let account = super::welcome::AccountState {
+                        signed_in_handle: self.signed_in_handle(),
+                    };
+                    if let Some(choice) =
+                        super::welcome::show(&ctx, layout.canvas, has_example, &account)
+                    {
                         self.welcome = None;
                         match choice {
                             super::welcome::Choice::OpenExample => self.open_example_board(),
@@ -429,6 +435,12 @@ impl App {
                             }
                             super::welcome::Choice::OpenProject => {
                                 self.files.request(crate::file_ui::Action::Open);
+                            }
+                            super::welcome::Choice::SignInAccount => {
+                                self.open_sign_in_flow();
+                            }
+                            super::welcome::Choice::BrowseHub => {
+                                self.open_hub_browser(&ctx);
                             }
                             super::welcome::Choice::ConnectAi => {
                                 self.settings_window.ai.focus_connection();
