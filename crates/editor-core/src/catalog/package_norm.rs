@@ -143,7 +143,7 @@ pub fn body_mm_of(query_pkg: &str) -> Option<[f64; 2]> {
     let query_compact = compact(&folded);
     let standards = standards::get().ok()?;
     for group in &standards.search_ontology.package_aliases {
-        let Some(body) = group.body_mm else {
+        let Some([l_um, w_um]) = group.body_um else {
             continue;
         };
         let canonical = fold(&group.canonical);
@@ -154,7 +154,7 @@ pub fn body_mm_of(query_pkg: &str) -> Option<[f64; 2]> {
                 af == folded || compact(&af) == query_compact
             });
         if matched {
-            return Some(body);
+            return Some([f64::from(l_um) / 1000.0, f64::from(w_um) / 1000.0]);
         }
     }
     None

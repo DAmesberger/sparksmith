@@ -130,6 +130,8 @@ impl Session {
                 query: search_text,
                 limit: Some(200),
                 include_drafts: false,
+                filters: Vec::new(),
+                natural_language: false,
             },
             &self.sources.context(),
             Some(&sparksmith_solidcraft::footprint::SketchEvaluator),

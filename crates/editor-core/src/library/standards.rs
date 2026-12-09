@@ -547,15 +547,15 @@ pub struct Synonym {
 }
 
 /// One package alias group: a canonical package name, its equivalent JEDEC,
-/// imperial/metric or vendor aliases, and optional nominal body size in mm.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
+/// imperial/metric or vendor aliases, and optional nominal body size in µm.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageAliasGroup {
     pub canonical: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_mm: Option<[f64; 2]>,
+    pub body_um: Option<[u32; 2]>,
 }
 
 /// Curated electronics search ontology (`catalog/search-ontology.json`).
@@ -650,12 +650,11 @@ impl SearchOntology {
                     "each package alias group needs a canonical name and non-empty aliases".into(),
                 ));
             }
-            if let Some([l, w]) = pkg.body_mm
-                && (!l.is_finite() || !w.is_finite() || l <= 0.0 || w <= 0.0)
+            if let Some([l, w]) = pkg.body_um
+                && (l == 0 || w == 0)
             {
                 return Err(Error::Invalid(
-                    "a package alias group's body_mm dimensions must be positive finite numbers"
-                        .into(),
+                    "a package alias group's body_um dimensions must be positive".into(),
                 ));
             }
         }
