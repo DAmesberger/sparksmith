@@ -14,6 +14,7 @@ use super::floorplan_colors::{
     function_spec, hatch_angle_deg, layer_accent,
 };
 use egui::{Align2, Color32, FontId, Mesh, Pos2, Rect, Shape, Stroke, epaint::Vertex, pos2, vec2};
+use sparksmith_core::model::assembly_link::ClearanceEnvelope;
 use sparksmith_core::model::board::SolvedBoard;
 use sparksmith_core::model::floorplan::{
     CorridorNetGroup, Floorplan, LayerMap, PlanArea, PlanCorridor, PlanEdge, PlanProposal,
@@ -513,6 +514,265 @@ pub fn paint_floorplan_layer(project: &Project, layer: CopperLayer, ctx: &Floorp
     // 9. Active drag preview rubber-band.
     if let Some(drag) = ctx.drag_preview {
         paint_drag_preview(project, ctx, &board, layer, drag, &t);
+    }
+
+    // 10. 3D Floorplan translucent clearance hulls from the linked design
+    // (zero geometry rebuild; toggles automatically with the Floorplan overlay).
+    if ctx.peel_hatch
+        && let Some(side) = layer.side()
+        && let Some(clearance) = project
+            .assembly_link
+            .as_deref()
+            .and_then(|link| link.clearance.as_ref())
+    {
+        paint_clearance_hulls(ctx, side, clearance, &t, dark);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3D Linked-design translucent clearance hulls (zero geometry rebuild)
+// ---------------------------------------------------------------------------
+
+/// Maximum merged clearance hulls painted per layer to keep dense grids instant.
+const MAX_CLEARANCE_HULLS: usize = 256;
+/// Quantization bucket (nm) for merging adjacent clearance cells (0.1 mm).
+const CLEARANCE_BUCKET_NM: i64 = 100_000;
+/// Threshold (mm) below which a clearance ceiling renders in warm warning tint.
+const LOW_CLEARANCE_WARN_MM: f64 = 3.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClearanceHullRect {
+    min_mm: [f64; 2],
+    max_mm: [f64; 2],
+    clearance_mm: f64,
+}
+
+/// Merge adjacent cells on `side` sharing the same quantized clearance height
+/// into maximal axis-aligned rectangles for crisp, low-overdraw 3D hull prisms.
+fn merge_clearance_hulls(
+    clearance: &ClearanceEnvelope,
+    side: Layer,
+) -> Vec<ClearanceHullRect> {
+    let grid = &clearance.grid;
+    if !grid.is_valid() {
+        return Vec::new();
+    }
+    let cols = grid.cols as usize;
+    let rows = grid.rows as usize;
+    let slice = grid.side_slice(side);
+    let ox = grid.origin.x_nm.to_mm_f64();
+    let oy = grid.origin.y_nm.to_mm_f64();
+    let step = grid.step_nm.to_mm_f64();
+
+    let mut visited = vec![false; cols.saturating_mul(rows)];
+    let mut hulls = Vec::new();
+
+    for row in 0..rows {
+        for col in 0..cols {
+            let idx = row * cols + col;
+            if visited[idx] {
+                continue;
+            }
+            let Some(val_nm) = slice.get(idx).copied().flatten() else {
+                continue;
+            };
+            let bucket = val_nm.get() / CLEARANCE_BUCKET_NM;
+            let mut min_nm = val_nm.get();
+
+            // Grow right across matching cells in this row.
+            let mut end_col = col + 1;
+            while end_col < cols {
+                let nidx = row * cols + end_col;
+                if visited[nidx] {
+                    break;
+                }
+                let Some(next_nm) = slice.get(nidx).copied().flatten() else {
+                    break;
+                };
+                if next_nm.get() / CLEARANCE_BUCKET_NM != bucket {
+                    break;
+                }
+                min_nm = min_nm.min(next_nm.get());
+                end_col += 1;
+            }
+
+            // Grow upward across rows where the entire `[col..end_col)` span matches.
+            let mut end_row = row + 1;
+            while end_row < rows {
+                let mut row_matches = true;
+                let mut row_min = min_nm;
+                for c in col..end_col {
+                    let nidx = end_row * cols + c;
+                    if visited[nidx] {
+                        row_matches = false;
+                        break;
+                    }
+                    let Some(next_nm) = slice.get(nidx).copied().flatten() else {
+                        row_matches = false;
+                        break;
+                    };
+                    if next_nm.get() / CLEARANCE_BUCKET_NM != bucket {
+                        row_matches = false;
+                        break;
+                    }
+                    row_min = row_min.min(next_nm.get());
+                }
+                if !row_matches {
+                    break;
+                }
+                min_nm = row_min;
+                end_row += 1;
+            }
+
+            for r in row..end_row {
+                for c in col..end_col {
+                    visited[r * cols + c] = true;
+                }
+            }
+
+            hulls.push(ClearanceHullRect {
+                min_mm: [ox + col as f64 * step, oy + row as f64 * step],
+                max_mm: [ox + end_col as f64 * step, oy + end_row as f64 * step],
+                clearance_mm: min_nm as f64 / 1_000_000.0,
+            });
+            if hulls.len() >= MAX_CLEARANCE_HULLS {
+                return hulls;
+            }
+        }
+    }
+
+    hulls
+}
+
+/// Paint translucent extruded 3D clearance hulls for constrained regions of
+/// `clearance` on `side` directly via screen projection (zero mesh rebuild).
+pub fn paint_clearance_hulls(
+    ctx: &FloorplanPaintCtx<'_>,
+    side: Layer,
+    clearance: &ClearanceEnvelope,
+    t: &Tokens,
+    dark: bool,
+) {
+    let hulls = merge_clearance_hulls(clearance, side);
+    if hulls.is_empty() {
+        return;
+    }
+
+    for hull in hulls {
+        let z_base = ctx.z_mm;
+        let z_cap = match side {
+            Layer::Top => z_base + hull.clearance_mm,
+            Layer::Bottom => z_base - hull.clearance_mm,
+        };
+        let corners_xy = [
+            [hull.min_mm[0], hull.min_mm[1]],
+            [hull.max_mm[0], hull.min_mm[1]],
+            [hull.max_mm[0], hull.max_mm[1]],
+            [hull.min_mm[0], hull.max_mm[1]],
+        ];
+
+        let mut base_s = [Pos2::ZERO; 4];
+        let mut cap_s = [Pos2::ZERO; 4];
+        let mut all_visible = true;
+        for i in 0..4 {
+            let (Some(b), Some(c)) = (
+                ctx.surface
+                    .to_screen([corners_xy[i][0], corners_xy[i][1], z_base]),
+                ctx.surface
+                    .to_screen([corners_xy[i][0], corners_xy[i][1], z_cap]),
+            ) else {
+                all_visible = false;
+                break;
+            };
+            base_s[i] = b;
+            cap_s[i] = c;
+        }
+        if !all_visible {
+            continue;
+        }
+
+        let (r, g, b) = if hull.clearance_mm <= LOW_CLEARANCE_WARN_MM {
+            if dark {
+                (224u8, 112u8, 64u8)
+            } else {
+                (198u8, 78u8, 36u8)
+            }
+        } else if dark {
+            (110u8, 178u8, 214u8)
+        } else {
+            (56u8, 126u8, 168u8)
+        };
+        let cap_fill = Color32::from_rgba_unmultiplied(r, g, b, 44);
+        let wall_fill = Color32::from_rgba_unmultiplied(r, g, b, 24);
+        let cap_stroke = Stroke::new(1.3, Color32::from_rgba_unmultiplied(r, g, b, 165));
+        let post_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, 95));
+
+        let mut mesh = Mesh::default();
+        let push_quad = |mesh: &mut Mesh, q: [Pos2; 4], color: Color32| {
+            let base = mesh.vertices.len() as u32;
+            for pos in q {
+                mesh.vertices.push(Vertex {
+                    pos,
+                    uv: egui::epaint::WHITE_UV,
+                    color,
+                });
+            }
+            mesh.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+
+        // Extruded translucent side walls when ceiling is above the board face.
+        if hull.clearance_mm > 1e-3 {
+            for i in 0..4 {
+                let next = (i + 1) % 4;
+                push_quad(
+                    &mut mesh,
+                    [base_s[i], base_s[next], cap_s[next], cap_s[i]],
+                    wall_fill,
+                );
+            }
+        }
+        // Translucent ceiling cap.
+        push_quad(&mut mesh, cap_s, cap_fill);
+        ctx.painter.add(Shape::mesh(mesh));
+
+        // Crisp ceiling contour + vertical posts.
+        let cap_loop = vec![cap_s[0], cap_s[1], cap_s[2], cap_s[3], cap_s[0]];
+        ctx.painter.add(Shape::line(cap_loop, cap_stroke));
+        if hull.clearance_mm > 1e-3 {
+            for i in 0..4 {
+                ctx.painter.line_segment([base_s[i], cap_s[i]], post_stroke);
+            }
+        }
+
+        // Subtle ceiling height label when projected cap is large enough.
+        let bbox = Rect::from_points(&cap_s);
+        if bbox.width() >= 44.0 && bbox.height() >= 20.0 {
+            let center_xy = [
+                0.5 * (hull.min_mm[0] + hull.max_mm[0]),
+                0.5 * (hull.min_mm[1] + hull.max_mm[1]),
+            ];
+            if let Some(anchor) = ctx.surface.to_screen([center_xy[0], center_xy[1], z_cap]) {
+                let text = if hull.clearance_mm <= 1e-3 {
+                    "blocked 0.0 mm".to_owned()
+                } else {
+                    format!("max {:.1} mm", hull.clearance_mm)
+                };
+                let ink = Color32::from_rgba_unmultiplied(r, g, b, 230);
+                let galley =
+                    ctx.painter
+                        .layout_no_wrap(text, type_face::semibold(t.font_small - 0.5), ink);
+                let pad = vec2(4.0, 2.0);
+                let pill = Rect::from_center_size(anchor, galley.size() + pad * 2.0);
+                let backing = if dark {
+                    Color32::from_rgba_unmultiplied(24, 28, 36, 165)
+                } else {
+                    Color32::from_rgba_unmultiplied(250, 251, 252, 180)
+                };
+                ctx.painter.rect_filled(pill, t.radius_sm, backing);
+                ctx.painter.galley(pill.min + pad, galley, ink);
+            }
+        }
     }
 }
 
@@ -2802,5 +3062,94 @@ mod tests {
                 "expected rich floorplan overlay shapes (peel_hatch={peel_hatch}), got {shapes_drawn}"
             );
         }
+    }
+
+    #[test]
+    fn clearance_hulls_merge_and_paint_only_in_3d_floorplan_mode() {
+        use sparksmith_core::ids::ContentHash;
+        use sparksmith_core::model::assembly_link::{
+            AssemblyLink, ClearanceEnvelope, ClearanceGrid,
+        };
+        use sparksmith_core::units::{Nm, PointNm};
+
+        let nm = |mm: i64| Nm::new(mm * 1_000_000).expect("nm");
+        let mut top_nm = vec![None; 10 * 6];
+        for r in 0..6 {
+            for c in 0..5 {
+                top_nm[r * 10 + c] = Some(nm(2));
+            }
+        }
+        let env = ClearanceEnvelope {
+            source_sha256: Some(ContentHash([5; 32])),
+            grid: ClearanceGrid {
+                origin: PointNm::ORIGIN,
+                step_nm: nm(2),
+                cols: 10,
+                rows: 6,
+                top_nm,
+                bottom_nm: vec![None; 10 * 6],
+            },
+        };
+
+        let merged = merge_clearance_hulls(&env, Layer::Top);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].min_mm, [0.0, 0.0]);
+        assert_eq!(merged[0].max_mm, [10.0, 12.0]);
+        assert!((merged[0].clearance_mm - 2.0).abs() < 1e-6);
+
+        let mut project = sample_floorplan_project();
+        let egui_ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&egui_ctx);
+        let peel = Peel3d;
+        let run_count = |proj: &Project, peel_hatch: bool| -> usize {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            };
+            let mut count = 0usize;
+            let _ = crate::test_frame::run(&egui_ctx, input, |ui| {
+                let painter = ui.painter();
+                let mut ctx = FloorplanPaintCtx::new(&peel, painter, 1.6);
+                ctx.peel_hatch = peel_hatch;
+                paint_floorplan_layer(proj, CopperLayer::Top, &ctx);
+                count = ui.ctx().graphics(|g| {
+                    g.get(ui.layer_id())
+                        .map_or(0, |list| list.all_entries().count())
+                });
+            });
+            count
+        };
+
+        let without_clearance_3d = run_count(&project, true);
+        let without_clearance_2d = run_count(&project, false);
+
+        project.assembly_link = Some(Box::new(AssemblyLink {
+            assembly_hint: "shroud.solidcraft".into(),
+            design_hint: "board.solidcraft".into(),
+            component: "Board".into(),
+            file_sha256: ContentHash([5; 32]),
+            board_revision: None,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            board_sha256: None,
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: Some(env),
+            next_ref: 1,
+        }));
+
+        let with_clearance_3d = run_count(&project, true);
+        let with_clearance_2d = run_count(&project, false);
+
+        assert!(
+            with_clearance_3d > without_clearance_3d,
+            "3D floorplan mode should paint translucent clearance hulls"
+        );
+        assert_eq!(
+            with_clearance_2d, without_clearance_2d,
+            "2D mode should not extrude 3D clearance hulls"
+        );
     }
 }

@@ -348,6 +348,7 @@ fn the_status_reads_published_then_stale_then_broken() -> TestResult {
                 }],
                 board_sha256: None,
                 unexported: Vec::new(),
+                clearance: None,
             },
         }),
     )?;
@@ -701,6 +702,7 @@ fn the_linked_design_preview_lists_what_moves_or_why_it_is_refused() -> TestResu
                 consumers: Vec::new(),
                 board_sha256: None,
                 unexported: Vec::new(),
+                clearance: None,
             },
         }),
     )?;

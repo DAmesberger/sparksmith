@@ -37,6 +37,7 @@ fn read(references: Vec<ReferenceRead>) -> AssemblyRead {
         consumers: Vec::new(),
         board_sha256: None,
         unexported: Vec::new(),
+        clearance: None,
     }
 }
 
