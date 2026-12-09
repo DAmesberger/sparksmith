@@ -263,9 +263,9 @@ pub fn solve_pdn_cpu(input: &PdnGridInput) -> Result<PdnFieldOutput, String> {
     let inv_r_t = 1.0 / (input.sheet_resistance_ohm_per_sq * input.copper_thickness_mm);
 
     let mut voltage = vec![0.0_f32; count];
-    for idx in 0..count {
+    for (idx, dst) in voltage.iter_mut().enumerate().take(count) {
         if input.copper_mask[idx] != 0 {
-            voltage[idx] = input.dirichlet_voltage_v[idx];
+            *dst = input.dirichlet_voltage_v[idx];
         }
     }
 
@@ -666,14 +666,14 @@ mod tests {
                     copper_mask[idx] = 0;
                     continue;
                 }
-                if x >= 28 && x <= 34 && y >= 6 && y <= 25 {
+                if (28..=34).contains(&x) && (6..=25).contains(&y) {
                     copper_mask[idx] = 0;
                     continue;
                 }
                 if x <= 1 && y >= 4 && y <= ny - 5 {
                     dirichlet_mask[idx] = 1;
                 }
-                if x >= nx - 4 && x <= nx - 2 && y >= 12 && y <= 19 {
+                if x >= nx - 4 && x <= nx - 2 && (12..=19).contains(&y) {
                     sink_current_a[idx] = 2.0 / 24.0;
                 }
             }

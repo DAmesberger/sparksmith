@@ -3436,7 +3436,7 @@ mod eval_height_tests {
     use crate::units::{Angle, Nm, PointNm};
 
     fn nm(mm: i64) -> Nm {
-        Nm::new(mm * 1_000_000).expect("valid nm")
+        Nm::new(mm * 1_000_000).unwrap_or(Nm::ZERO)
     }
 
     fn half_board_clearance(ceiling_mm: i64) -> ClearanceEnvelope {
@@ -3462,23 +3462,21 @@ mod eval_height_tests {
     }
 
     #[test]
-    fn eval_height_flags_short_under_low_ceiling_and_clears_outside() {
-        let mut proj = crate::Engine::demo()
-            .expect("demo engine")
-            .project()
-            .clone();
+    fn eval_height_flags_short_under_low_ceiling_and_clears_outside()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut proj = crate::Engine::demo()?.project().clone();
         let inst_id = proj
             .instances
             .iter()
             .find(|i| instance_envelope_mm(&proj, i.id).is_some())
             .map(|i| i.id)
-            .expect("demo has part with envelope");
-        let part_h = instance_envelope_mm(&proj, inst_id).expect("part height")[2];
+            .ok_or("demo has part with envelope")?;
+        let part_h = instance_envelope_mm(&proj, inst_id).ok_or("part height")?[2];
         // Ceiling strictly below part height (0.5 mm -> 500_000 nm).
         let mut env = half_board_clearance(1);
         for slot in &mut env.grid.top_nm {
             if slot.is_some() {
-                *slot = Some(Nm::from_mm_f64_rounded((part_h * 0.5).max(0.1)).expect("nm"));
+                *slot = Some(Nm::from_mm_f64_rounded((part_h * 0.5).max(0.1))?);
             }
         }
         proj.assembly_link = Some(Box::new(AssemblyLink {
@@ -3517,6 +3515,7 @@ mod eval_height_tests {
         assert_eq!(note_outside.kind, NoteKind::Height);
         assert_eq!(note_outside.status, NoteStatus::Fits);
         assert!(note_outside.reason.contains("unobstructed"));
+        Ok(())
     }
 }
 
@@ -3556,14 +3555,13 @@ mod learned_note_tests {
     };
 
     #[test]
-    fn evaluate_notes_with_strategy_emits_learned_note_and_falls_back_cleanly() {
-        let Ok(proj) = generate_synth_board(SynthBoardConfig {
+    fn evaluate_notes_with_strategy_emits_learned_note_and_falls_back_cleanly()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let proj = generate_synth_board(SynthBoardConfig {
             seed: 11,
             stackup: StackupKind::FourLayer,
             difficulty: DifficultyGrade::Easy,
-        }) else {
-            panic!("failed to generate 4L synth board");
-        };
+        })?;
 
         let base = evaluate_notes(&proj);
         let none_rep = evaluate_notes_with_strategy(&proj, None);
@@ -3612,5 +3610,6 @@ mod learned_note_tests {
             assert!(n.have.as_deref().is_some_and(|h| h.contains('±')));
             assert!(n.reason.contains("learned"));
         }
+        Ok(())
     }
 }

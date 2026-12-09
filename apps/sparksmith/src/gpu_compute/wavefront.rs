@@ -196,17 +196,13 @@ pub fn run_wavefront_cpu(input: &WavefrontGridInput) -> Result<WavefrontOutput, 
 
             let dist_x = if x < min_x {
                 min_x - x
-            } else if x > max_x {
-                x - max_x
             } else {
-                0
+                x.saturating_sub(max_x)
             };
             let dist_y = if y < min_y {
                 min_y - y
-            } else if y > max_y {
-                y - max_y
             } else {
-                0
+                y.saturating_sub(max_y)
             };
             let d_box = dist_x.max(dist_y);
             if d_box > net.corridor_half_width {

@@ -469,9 +469,11 @@ fn eval_arm(
     prefer_floorplan: bool,
     strategy: Option<&RoutingStrategy>,
 ) -> Result<ArmSummary> {
-    let mut brief = AutorouteBrief::default();
-    brief.prefer_floorplan = prefer_floorplan;
-    brief.rip_up_existing = true;
+    let brief = AutorouteBrief {
+        prefer_floorplan,
+        rip_up_existing: true,
+        ..Default::default()
+    };
 
     let threads = std::thread::available_parallelism()
         .map(usize::from)
@@ -480,90 +482,89 @@ fn eval_arm(
         .min(cases.len().max(1));
     let cursor = AtomicUsize::new(0);
 
-    let mut per_board: Vec<(usize, BoardOutcome, usize, f64, f64, f64, f64, bool)> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(threads);
-            for _ in 0..threads {
-                let cursor_ref = &cursor;
-                let brief_ref = &brief;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= cases.len() {
-                            break;
-                        }
-                        let case = &cases[idx];
-                        let mut bare = case.project.clone();
-                        bare.tracks.retain(|t| t.locked);
-                        bare.vias.retain(|v| v.locked);
+    type SingleArmRow = (usize, BoardOutcome, usize, f64, f64, f64, f64, bool);
+    let mut per_board: Vec<SingleArmRow> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let cursor_ref = &cursor;
+            let brief_ref = &brief;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= cases.len() {
+                        break;
+                    }
+                    let case = &cases[idx];
+                    let mut bare = case.project.clone();
+                    bare.tracks.retain(|t| t.locked);
+                    bare.vias.retain(|v| v.locked);
 
-                        let inf_ms = strategy
-                            .map_or(0.0, |strat| measure_inference_ms(&bare, profile, strat));
+                    let inf_ms =
+                        strategy.map_or(0.0, |strat| measure_inference_ms(&bare, profile, strat));
 
-                        let t0 = Instant::now();
-                        let Ok(plan) =
+                    let t0 = Instant::now();
+                    let Ok(plan) =
+                        plan_autoroute_with_strategy(&bare, brief_ref, profile, strategy)
+                    else {
+                        continue;
+                    };
+                    let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let mut replay_ok = true;
+                    if idx == 0 {
+                        if let Ok(plan2) =
                             plan_autoroute_with_strategy(&bare, brief_ref, profile, strategy)
-                        else {
-                            continue;
-                        };
-                        let solve_ms = t0.elapsed().as_secs_f64() * 1000.0;
-
-                        let mut replay_ok = true;
-                        if idx == 0 {
-                            if let Ok(plan2) =
-                                plan_autoroute_with_strategy(&bare, brief_ref, profile, strategy)
+                        {
+                            if plan.edits.add != plan2.edits.add
+                                || plan.edits.vias != plan2.edits.vias
+                                || plan.report.clean_pass != plan2.report.clean_pass
                             {
-                                if plan.edits.add != plan2.edits.add
-                                    || plan.edits.vias != plan2.edits.vias
-                                    || plan.report.clean_pass != plan2.report.clean_pass
-                                {
-                                    replay_ok = false;
-                                }
-                            } else {
                                 replay_ok = false;
                             }
+                        } else {
+                            replay_ok = false;
                         }
-
-                        let routed = apply_plan_to_clone(&bare, &plan);
-                        let craft: CraftsmanshipMetrics =
-                            evaluate_craftsmanship(&routed, &plan.report);
-                        let outcome = BoardOutcome {
-                            board_id: case.board_id.clone(),
-                            stackup_layers: bare.stackup.layers().len(),
-                            difficulty: case.difficulty.clone(),
-                            clean_pass: plan.report.clean_pass,
-                            drc_new: plan.report.findings_new.len(),
-                            open_connections: plan.report.open_connections,
-                            vias: plan.report.total_vias,
-                            length_mm: plan.report.total_length_mm,
-                            bends: craft.bend_count,
-                            craftsmanship: craft.craftsmanship_score,
-                            repair_rounds: None,
-                            placement_option: None,
-                        };
-                        local.push((
-                            idx,
-                            outcome,
-                            craft.micro_jog_count,
-                            craft.corridor_adherence,
-                            craft.clearance_margin_score,
-                            solve_ms,
-                            inf_ms,
-                            replay_ok,
-                        ));
                     }
-                    local
-                }));
-            }
-            let mut merged = Vec::with_capacity(cases.len());
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    merged.extend(part);
+
+                    let routed = apply_plan_to_clone(&bare, &plan);
+                    let craft: CraftsmanshipMetrics = evaluate_craftsmanship(&routed, &plan.report);
+                    let outcome = BoardOutcome {
+                        board_id: case.board_id.clone(),
+                        stackup_layers: bare.stackup.layers().len(),
+                        difficulty: case.difficulty.clone(),
+                        clean_pass: plan.report.clean_pass,
+                        drc_new: plan.report.findings_new.len(),
+                        open_connections: plan.report.open_connections,
+                        vias: plan.report.total_vias,
+                        length_mm: plan.report.total_length_mm,
+                        bends: craft.bend_count,
+                        craftsmanship: craft.craftsmanship_score,
+                        repair_rounds: None,
+                        placement_option: None,
+                    };
+                    local.push((
+                        idx,
+                        outcome,
+                        craft.micro_jog_count,
+                        craft.corridor_adherence,
+                        craft.clearance_margin_score,
+                        solve_ms,
+                        inf_ms,
+                        replay_ok,
+                    ));
                 }
+                local
+            }));
+        }
+        let mut merged = Vec::with_capacity(cases.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                merged.extend(part);
             }
-            merged
-        });
+        }
+        merged
+    });
     per_board.sort_by_key(|r| r.0);
 
     let mut clean_pass_count = 0usize;
@@ -647,8 +648,10 @@ fn eval_neuro_loop_arm(
     strategy: Option<&RoutingStrategy>,
     optimize_placement: bool,
 ) -> Result<ArmSummary> {
-    let mut opts = NeuroLoopOptions::default();
-    opts.optimize_placement = optimize_placement;
+    let opts = NeuroLoopOptions {
+        optimize_placement,
+        ..Default::default()
+    };
 
     let threads = std::thread::available_parallelism()
         .map(usize::from)
@@ -657,7 +660,8 @@ fn eval_neuro_loop_arm(
         .min(cases.len().max(1));
     let cursor = AtomicUsize::new(0);
 
-    let mut per_board: Vec<(
+    #[allow(clippy::type_complexity)]
+    type LoopArmRow = (
         usize,
         BoardOutcome,
         usize,
@@ -669,7 +673,8 @@ fn eval_neuro_loop_arm(
         usize,
         usize,
         bool,
-    )> = std::thread::scope(|scope| {
+    );
+    let mut per_board: Vec<LoopArmRow> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let cursor_ref = &cursor;
@@ -836,7 +841,7 @@ fn eval_neuro_loop_arm(
     })
 }
 
-fn select_guided_subset<'a>(cases: &'a [BoardCase], limit: usize) -> Vec<&'a BoardCase> {
+fn select_guided_subset(cases: &[BoardCase], limit: usize) -> Vec<&BoardCase> {
     let mut picked: Vec<&BoardCase> = Vec::new();
     // Always prioritize real example boards first.
     for c in cases {

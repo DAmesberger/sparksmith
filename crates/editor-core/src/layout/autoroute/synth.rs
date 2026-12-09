@@ -859,7 +859,8 @@ pub fn evaluate_craftsmanship(project: &Project, report: &AutorouteReport) -> Cr
     };
 
     // 2. Count bends and micro-jogs per (net, layer).
-    let mut vertex_dirs: BTreeMap<(Id, CopperLayer, (i64, i64)), Vec<[f64; 2]>> = BTreeMap::new();
+    type VertexKey = (Id, CopperLayer, (i64, i64));
+    let mut vertex_dirs: BTreeMap<VertexKey, Vec<[f64; 2]>> = BTreeMap::new();
     let mut micro_jog_count = 0usize;
     for t in &project.tracks {
         let dx = t.end[0] - t.start[0];
@@ -1090,8 +1091,10 @@ pub fn extract_trace_record(
     project: &Project,
     profile: &RoutingProfile,
 ) -> Result<TraceBundle> {
-    let mut brief = AutorouteBrief::default();
-    brief.rip_up_existing = true;
+    let brief = AutorouteBrief {
+        rip_up_existing: true,
+        ..Default::default()
+    };
 
     // Work on a stripped copy so RouteSpace & global solve match fresh routing.
     let mut bare = project.clone();
@@ -2240,8 +2243,13 @@ mod tests {
                 stackup,
                 difficulty: DifficultyGrade::Easy,
             };
-            let Ok(proj) = generate_synth_board(cfg) else {
-                panic!("failed to generate synth board");
+            let proj_res = generate_synth_board(cfg);
+            assert!(
+                proj_res.is_ok(),
+                "failed to generate synth board: {proj_res:?}"
+            );
+            let Ok(proj) = proj_res else {
+                return;
             };
             let trace = extract_trace_record(
                 cfg.board_id(),

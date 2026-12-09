@@ -204,7 +204,7 @@ fn collect_reserve_zones(project: &Project) -> Vec<ReserveZone> {
 pub fn plan_tune_pairs(project: &Project, request: &TunePairsRequest) -> Result<TunePairsPlan> {
     project.rules.require()?;
     if let Some(skew) = request.max_skew_mm
-        && (!skew.is_finite() || skew < 0.0 || skew > 100.0)
+        && (!skew.is_finite() || !(0.0..=100.0).contains(&skew))
     {
         return Err(Error::Invalid(
             "layout.tune_pairs: max_skew_mm must be between 0 and 100 mm".into(),
@@ -1118,6 +1118,7 @@ mod tests {
 
     type Fallible<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+    #[allow(clippy::too_many_arguments)]
     fn add_reserve_rect(
         project: &mut Project,
         layer: CopperLayer,
@@ -1275,19 +1276,17 @@ mod tests {
             .components
             .iter_mut()
             .find(|c| c.id == base_inst.component.id)
+            && let Some(tpl_t) = comp.definition.terminals.first().cloned()
+            && !comp
+                .definition
+                .terminals
+                .iter()
+                .any(|t| t.id == TerminalId(3))
         {
-            if let Some(tpl_t) = comp.definition.terminals.first().cloned()
-                && !comp
-                    .definition
-                    .terminals
-                    .iter()
-                    .any(|t| t.id == TerminalId(3))
-            {
-                let mut t3 = tpl_t;
-                t3.id = TerminalId(3);
-                t3.name = "3".into();
-                comp.definition.terminals.push(t3);
-            }
+            let mut t3 = tpl_t;
+            t3.id = TerminalId(3);
+            t3.name = "3".into();
+            comp.definition.terminals.push(t3);
         }
         if let Some(pkg) = project.library.packages.iter_mut().find(|p| {
             project
@@ -1295,19 +1294,17 @@ mod tests {
                 .bindings
                 .iter()
                 .any(|b| b.id == base_phys.binding && b.definition.package.id == p.id)
-        }) {
-            if let Some(tpl_pt) = pkg.definition.terminals.first().cloned()
-                && !pkg
-                    .definition
-                    .terminals
-                    .iter()
-                    .any(|t| t.id == PackageTerminalId(3))
-            {
-                let mut pt3 = tpl_pt;
-                pt3.id = PackageTerminalId(3);
-                pt3.designation = "3".into();
-                pkg.definition.terminals.push(pt3);
-            }
+        }) && let Some(tpl_pt) = pkg.definition.terminals.first().cloned()
+            && !pkg
+                .definition
+                .terminals
+                .iter()
+                .any(|t| t.id == PackageTerminalId(3))
+        {
+            let mut pt3 = tpl_pt;
+            pt3.id = PackageTerminalId(3);
+            pt3.designation = "3".into();
+            pkg.definition.terminals.push(pt3);
         }
         if let Some(b) = project
             .library

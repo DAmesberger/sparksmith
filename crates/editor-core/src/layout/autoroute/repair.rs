@@ -574,7 +574,8 @@ fn generate_top_k_corridors(
     });
 
     let mut out: Vec<CandidateCorridor> = Vec::new();
-    let mut seen_sigs: BTreeSet<(Vec<(CopperLayer, u32)>, Vec<u32>)> = BTreeSet::new();
+    type PathSig = (Vec<(CopperLayer, u32)>, Vec<u32>);
+    let mut seen_sigs: BTreeSet<PathSig> = BTreeSet::new();
     let mut pricing = PortalPricing {
         penalties: space
             .layers
@@ -1526,6 +1527,7 @@ fn portal_exact_demand(
     p.demand_mm(&ls.obstacles, rules, nets_w)
 }
 
+#[allow(clippy::type_complexity)]
 fn first_assignment_conflict(
     space: &RouteSpace,
     rules: &BoardRules<'_>,
@@ -1888,7 +1890,9 @@ mod tests {
                 assert!(nets_repaired.contains(&951));
                 assert!(nets_repaired.contains(&952));
             }
-            other => panic!("expected dense 2-slot window solved, got {other:?}"),
+            other => {
+                return Err(format!("expected dense 2-slot window solved, got {other:?}").into());
+            }
         }
         assert!(CopperGraph::of(&project).airwires().is_empty());
         assert!(repair_drc_keys(&project).is_empty());
@@ -1947,7 +1951,9 @@ mod tests {
                     core.summary
                 );
             }
-            other => panic!("expected verified minimal UNSAT core, got {other:?}"),
+            other => {
+                return Err(format!("expected verified minimal UNSAT core, got {other:?}").into());
+            }
         }
         Ok(())
     }

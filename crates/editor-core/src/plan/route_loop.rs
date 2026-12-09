@@ -59,9 +59,11 @@ pub struct NeuroLoopOptions {
 
 impl Default for NeuroLoopOptions {
     fn default() -> Self {
-        let mut brief = AutorouteBrief::default();
-        brief.prefer_floorplan = true;
-        brief.rip_up_existing = true;
+        let brief = AutorouteBrief {
+            prefer_floorplan: true,
+            rip_up_existing: true,
+            ..Default::default()
+        };
         Self {
             max_repair_rounds: 3,
             optimize_placement: true,
@@ -173,6 +175,7 @@ pub fn run_neurosymbolic_route_loop(
         let open_before = best_report.open_connections;
 
         // Track best candidate discovered in this round under strict monotone A5 guard.
+        #[allow(clippy::type_complexity)]
         let mut round_best: Option<(
             BoardScore,
             Project,
@@ -282,7 +285,7 @@ pub fn run_neurosymbolic_route_loop(
         // locked mechanical anchors at 0 nm).
         if options.optimize_placement
             && !tried_l5
-            && !round_best.as_ref().is_some_and(|(bs, ..)| bs.clean == 1)
+            && round_best.as_ref().is_none_or(|(bs, ..)| bs.clean != 1)
         {
             tried_l5 = true;
             let req = SamplePlacementsRequest {

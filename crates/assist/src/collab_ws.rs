@@ -152,9 +152,11 @@ fn apply_tls_timeouts(
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
 ) {
-    let mut next = NextTimeout::default();
-    next.per_read = read_timeout.map(UreqDuration::from);
-    next.per_write = write_timeout.map(UreqDuration::from);
+    let next = NextTimeout {
+        per_read: read_timeout.map(UreqDuration::from),
+        per_write: write_timeout.map(UreqDuration::from),
+        ..Default::default()
+    };
     adapter.set_timeout(next);
 }
 

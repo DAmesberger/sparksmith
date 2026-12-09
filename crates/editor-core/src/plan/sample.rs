@@ -959,7 +959,7 @@ fn footprint_half_extents(project: &Project, instance: Id) -> (f32, f32) {
     let fp = &physical.footprint.definition;
     let env = fp.envelope_outline(&physical.package.definition);
     let corners = env.corners();
-    if let Some(b) = Bounds::of(corners.into_iter()) {
+    if let Some(b) = Bounds::of(corners) {
         let size = b.size();
         let hw = (0.5 * size[0] as f32).max(0.5);
         let hh = (0.5 * size[1] as f32).max(0.5);
@@ -978,7 +978,7 @@ fn outline_bounds(outline: &crate::library::Outline) -> Option<Bounds> {
             }
         }
     }
-    Bounds::of(pts.into_iter())
+    Bounds::of(pts)
 }
 
 fn floorplan_area_centers(project: &Project) -> BTreeMap<Id, [f32; 2]> {
@@ -1152,11 +1152,10 @@ fn fast_continuous_metrics(
         let pi = positions[i];
         let si = &problem.movable[i];
         let mut nearest = f64::INFINITY;
-        for j in 0..n {
+        for (j, &pj) in positions.iter().enumerate().take(n) {
             if i == j {
                 continue;
             }
-            let pj = positions[j];
             let sj = &problem.movable[j];
             let dx = f64::from((pi[0] - pj[0]).abs());
             let dy = f64::from((pi[1] - pj[1]).abs());

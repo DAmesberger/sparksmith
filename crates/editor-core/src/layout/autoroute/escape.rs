@@ -398,7 +398,7 @@ fn nearest_idx(sorted: &[f64], v: f64) -> usize {
 pub fn plan_fanout(project: &Project, request: &FanoutRequest) -> Result<FanoutPlan> {
     project.rules.require()?;
     if let Some(m) = request.escape_margin_mm
-        && (!m.is_finite() || m < 0.2 || m > 25.0)
+        && (!m.is_finite() || !(0.2..=25.0).contains(&m))
     {
         return Err(Error::Invalid(
             "layout.fanout: escape_margin_mm must be between 0.2 and 25 mm".into(),
@@ -826,8 +826,8 @@ fn fanout_bga_mcf(
             (-1, 0, cap_v.max(1)),
         ];
         if layer != pad_layer {
-            for hr in 0..rows {
-                for hc in 0..cols {
+            for (hr, row_out) in hw_out[li].iter().enumerate().take(rows) {
+                for (hc, &out_node) in row_out.iter().enumerate().take(cols) {
                     let p0 = highway_pos(hr, hc);
                     for (dr, dc, cap) in ortho_dirs {
                         let nr = hr as isize + dr;
@@ -838,20 +838,20 @@ fn fanout_bga_mcf(
                         let (nr, nc) = (nr as usize, nc as usize);
                         let p1 = highway_pos(nr, nc);
                         let cost_nm = mm_to_nm(distance(p0, p1));
-                        mcf.add_edge(hw_out[li][hr][hc], hw_in[li][nr][nc], cap, cost_nm);
+                        mcf.add_edge(out_node, hw_in[li][nr][nc], cap, cost_nm);
                     }
                 }
             }
         }
 
         // Outer boundary highway nodes connect straight outward to Sink `T` (capacity 1 per slot).
-        for hr in 0..rows {
-            for hc in 0..cols {
+        for (hr, row_out) in hw_out[li].iter().enumerate().take(rows) {
+            for (hc, &out_node) in row_out.iter().enumerate().take(cols) {
                 let is_boundary = hr == 0 || hr + 1 == rows || hc == 0 || hc + 1 == cols;
                 if !is_boundary {
                     continue;
                 }
-                mcf.add_edge(hw_out[li][hr][hc], sink, 1, mm_to_nm(margin));
+                mcf.add_edge(out_node, sink, 1, mm_to_nm(margin));
             }
         }
     }
@@ -1002,10 +1002,10 @@ fn fanout_bga_mcf(
             if distance(bpt, out_pt) > 0.05 {
                 waypoints.push(out_pt);
             }
-        } else if via_pos.is_some() {
-            if let Some(&pl) = own_plane_layers(work, pad.net).first() {
-                esc_layer = pl;
-            }
+        } else if via_pos.is_some()
+            && let Some(&pl) = own_plane_layers(work, pad.net).first()
+        {
+            esc_layer = pl;
         }
 
         plans.push(PlannedEscape {
@@ -1395,8 +1395,8 @@ fn realize_single_escape(
     // Step 1: If escaping via a dogbone/via-in-pad, route dogbone stub through
     // `router::plan` on `pad_layer` and drop the via!
     let start_after_via = if let Some(vpos) = plan.via_pos {
-        if distance(pad.position, vpos) > 1e-4 {
-            if !route_waypoint_leg(
+        if distance(pad.position, vpos) > 1e-4
+            && !route_waypoint_leg(
                 &mut trial,
                 pad.net,
                 pad.position,
@@ -1404,19 +1404,19 @@ fn realize_single_escape(
                 fan_w,
                 pad_layer,
                 mode,
-            ) {
-                return FanoutPadResult {
-                    instance: inst_id,
-                    pad: pad.pad,
-                    net: pad.net,
-                    escaped: false,
-                    layer: plan.escape_layer,
-                    via_position: None,
-                    via_kind: None,
-                    escape_point: None,
-                    reason: Some("Dogbone stub blocked by clearance".into()),
-                };
-            }
+            )
+        {
+            return FanoutPadResult {
+                instance: inst_id,
+                pad: pad.pad,
+                net: pad.net,
+                escaped: false,
+                layer: plan.escape_layer,
+                via_position: None,
+                via_kind: None,
+                escape_point: None,
+                reason: Some("Dogbone stub blocked by clearance".into()),
+            };
         }
         let via_req = ViaRequest {
             net: pad.net,

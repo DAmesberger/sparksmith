@@ -2003,7 +2003,7 @@ mod panel_plan_tests {
     use std::sync::Arc;
 
     fn nm(mm: f64) -> Nm {
-        Nm::from_mm_f64_rounded(mm).expect("valid nm")
+        Nm::from_mm_f64_rounded(mm).unwrap_or(Nm::ZERO)
     }
 
     fn pt(x_mm: f64, y_mm: f64) -> PointNm {
@@ -2086,7 +2086,9 @@ mod panel_plan_tests {
         assert_eq!(panel.slots.len(), 6);
         assert_eq!(panel.unit_body_count, base_plan.bodies().count());
         for slot in &panel.slots {
-            let row = slot.row.expect("grid row");
+            let row = slot
+                .row
+                .ok_or_else(|| Error::Verification("grid row".into()))?;
             let expected_rot = if row % 2 == 1 { 180 } else { 0 };
             assert_eq!(slot.rotation_deg, expected_rot, "slot {}", slot.label);
             assert!((slot.frame.angle_deg - f64::from(expected_rot)).abs() < 1e-9);

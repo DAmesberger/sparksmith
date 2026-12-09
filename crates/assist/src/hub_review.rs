@@ -613,6 +613,7 @@ mod tests {
         body: Vec<u8>,
     }
 
+    #[allow(clippy::type_complexity)]
     fn run_mock_server(
         responses: Vec<(u16, &'static str, Vec<u8>)>,
     ) -> Result<(String, std::thread::JoinHandle<Vec<RecordedRequest>>), Box<dyn std::error::Error>>

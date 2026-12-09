@@ -2088,13 +2088,11 @@ fn render_guided_starters(
             "6-stage guided flow: requirements & parts -> schematic & ERC -> floorplan & anchor lock -> 3-option placement -> SparkRoute autorouting -> visual critique & fab",
         )
         .clicked()
-    {
-        if cards
+        && cards
             .offer("build-board", serde_json::Map::new(), "")
             .is_ok()
-        {
-            actions.push(Action::Offered("build-board".to_owned()));
-        }
+    {
+        actions.push(Action::Offered("build-board".to_owned()));
     }
     ui.add_space(t.space_4);
     kit::note(ui, "Quick example briefs:");

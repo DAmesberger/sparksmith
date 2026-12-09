@@ -302,6 +302,7 @@ mod tests {
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
+    #[allow(clippy::type_complexity)]
     fn run_mock_server(
         responses: Vec<(u16, &'static str, Vec<u8>)>,
     ) -> Result<(String, std::thread::JoinHandle<Vec<(String, String)>>), Box<dyn std::error::Error>>

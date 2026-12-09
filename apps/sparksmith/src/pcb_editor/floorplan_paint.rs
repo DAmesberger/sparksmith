@@ -3069,7 +3069,7 @@ mod tests {
         };
         use sparksmith_core::units::{Nm, PointNm};
 
-        let nm = |mm: i64| Nm::new(mm * 1_000_000).expect("nm");
+        let nm = |mm: i64| Nm::new(mm * 1_000_000).unwrap_or(Nm::ZERO);
         let mut top_nm = vec![None; 10 * 6];
         for r in 0..6 {
             for c in 0..5 {

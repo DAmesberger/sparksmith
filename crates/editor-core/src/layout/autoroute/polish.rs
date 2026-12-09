@@ -588,13 +588,12 @@ fn cleanup_polylines(
             let best = simplify_polyline(&chain.points);
             // Step B: U-turn & stairstep shortcutting (tries octilinear 2-leg bridge
             // over 3- or 4-segment detours when strictly shorter and DRC-clean).
-            if best.len() >= 4 {
-                if let Some(shortened) = collapse_uturns_and_stairsteps(&best) {
-                    if try_commit_chain(project, &chain, &shortened, open_before, baseline_drc) {
-                        cleaned += 1;
-                        continue;
-                    }
-                }
+            if best.len() >= 4
+                && let Some(shortened) = collapse_uturns_and_stairsteps(&best)
+                && try_commit_chain(project, &chain, &shortened, open_before, baseline_drc)
+            {
+                cleaned += 1;
+                continue;
             }
             if !points_equal(&chain.points, &best)
                 && try_commit_chain(project, &chain, &best, open_before, baseline_drc)

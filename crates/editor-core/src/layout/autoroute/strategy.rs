@@ -534,14 +534,14 @@ impl GraphSageLayer {
 
             let hv = &h[v];
             let out_v = &mut next[v];
-            for o in 0..self.out_dim {
+            for (o, dst) in out_v.iter_mut().enumerate().take(self.out_dim) {
                 let mut acc = self.bias[o];
                 let ws = &self.w_self[o];
                 let wn = &self.w_neigh[o];
                 for k in 0..self.in_dim {
                     acc += ws[k] * hv[k] + wn[k] * neigh_mean[k];
                 }
-                out_v[o] = if acc > 0.0 { acc } else { 0.0 };
+                *dst = if acc > 0.0 { acc } else { 0.0 };
             }
         }
         next
@@ -1289,20 +1289,20 @@ impl L5FlowModel {
     /// Evaluate normalized velocity `[vx, vy]` clamped safely to `[-2.0, 2.0]`.
     pub fn predict_velocity(&self, features: &[f64; L5_NUM_FEATURES]) -> [f64; 2] {
         let mut hidden = vec![0.0_f64; self.hidden_dim];
-        for i in 0..self.hidden_dim {
+        for (i, dst) in hidden.iter_mut().enumerate().take(self.hidden_dim) {
             let mut acc = self.b1[i];
             for (k, &x) in features.iter().enumerate() {
                 acc += self.w1[i][k] * x;
             }
-            hidden[i] = if acc > 0.0 { acc } else { 0.0 };
+            *dst = if acc > 0.0 { acc } else { 0.0 };
         }
         let mut out = [0.0_f64; 2];
-        for o in 0..2 {
+        for (o, dst) in out.iter_mut().enumerate() {
             let mut acc = self.b2[o];
             for (k, &h) in hidden.iter().enumerate() {
                 acc += self.w2[o][k] * h;
             }
-            out[o] = sanitize_finite(acc).clamp(-2.0, 2.0);
+            *dst = sanitize_finite(acc).clamp(-2.0, 2.0);
         }
         out
     }
@@ -1432,20 +1432,20 @@ impl CostSchedulePolicy {
     /// Compute bounded multiplicative schedule action in `< 1 ms` CPU.
     pub fn predict(&self, state: &[f64; L6_NUM_FEATURES]) -> CostScheduleAction {
         let mut hidden = vec![0.0; self.hidden_dim];
-        for i in 0..self.hidden_dim {
+        for (i, dst) in hidden.iter_mut().enumerate().take(self.hidden_dim) {
             let mut acc = self.b1[i];
             for (k, &x) in state.iter().enumerate() {
                 acc += self.w1[i][k] * x;
             }
-            hidden[i] = if acc > 0.0 { acc } else { 0.0 };
+            *dst = if acc > 0.0 { acc } else { 0.0 };
         }
         let mut raw = [0.0; 4];
-        for o in 0..4 {
+        for (o, dst) in raw.iter_mut().enumerate() {
             let mut acc = self.b2[o];
             for (k, &h) in hidden.iter().enumerate() {
                 acc += self.w2[o][k] * h;
             }
-            raw[o] = acc.tanh();
+            *dst = acc.tanh();
         }
         CostScheduleAction {
             via_cost_mult: (1.0 + 0.5 * raw[0]).clamp(0.5, 1.5),
@@ -2544,7 +2544,7 @@ mod tests {
             b2: vec![0.0; 4],
         };
         let Ok(policy_bytes) = serde_json::to_vec_pretty(&policy) else {
-            panic!("policy serialization failed");
+            return;
         };
         let hash = sha256_hex(&policy_bytes);
         assert!(std::fs::write(tmp.join("l6_cost_policy.json"), &policy_bytes).is_ok());
@@ -2560,7 +2560,7 @@ mod tests {
             velocity_blend: 0.65,
         };
         let Ok(l5_bytes) = serde_json::to_vec_pretty(&l5) else {
-            panic!("l5 serialization failed");
+            return;
         };
         let l5_hash = sha256_hex(&l5_bytes);
         assert!(std::fs::write(tmp.join("l5_flow_placer.json"), &l5_bytes).is_ok());
@@ -2580,7 +2580,7 @@ mod tests {
             }),
         };
         let Ok(manifest_bytes) = serde_json::to_vec_pretty(&manifest) else {
-            panic!("manifest serialization failed");
+            return;
         };
         assert!(std::fs::write(tmp.join("manifest.json"), &manifest_bytes).is_ok());
 

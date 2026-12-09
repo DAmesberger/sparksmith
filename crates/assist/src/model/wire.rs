@@ -49,6 +49,7 @@ pub trait Wire {
     /// POST `body` and read the reply as server-sent events, giving each to
     /// `on` until the stream ends or `on` answers false; a server that
     /// answers with one JSON reply instead gives [`Streamed::Whole`].
+    #[allow(clippy::too_many_arguments)]
     fn post_stream(
         &mut self,
         path: &str,
@@ -306,6 +307,7 @@ impl Wire for HttpWire {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn post_stream(
         &mut self,
         path: &str,
@@ -530,6 +532,7 @@ impl Http {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn post_stream(
         &self,
         agent: &ureq::Agent,
@@ -861,6 +864,7 @@ impl Wire for ScriptedWire {
 
     /// A scripted reply that is a string is an event stream; anything else
     /// is a whole reply.
+    #[allow(clippy::too_many_arguments)]
     fn post_stream(
         &mut self,
         path: &str,

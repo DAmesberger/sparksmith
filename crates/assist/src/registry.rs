@@ -718,7 +718,7 @@ impl RegistryClient {
             self.token_refused();
             return Ok(None);
         }
-        if matches!(reply.status, 402 | 403 | 404) {
+        if matches!(reply.status, 402..=404) {
             return Ok(None);
         }
         if reply.status >= 300 {

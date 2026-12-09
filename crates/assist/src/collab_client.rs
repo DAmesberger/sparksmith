@@ -103,6 +103,7 @@ impl CollabError {
 }
 
 /// JSON message frames exchanged over `Route::CollabWs`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CollabWireMessage {

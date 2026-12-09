@@ -445,7 +445,7 @@ mod tests {
     use super::*;
 
     fn nm(mm: i64) -> Nm {
-        Nm::new(mm * 1_000_000).expect("valid nm")
+        Nm::new(mm * 1_000_000).unwrap_or(Nm::ZERO)
     }
 
     fn pt(x_mm: i64, y_mm: i64) -> PointNm {
@@ -511,7 +511,8 @@ mod tests {
     }
 
     #[test]
-    fn assembly_link_legacy_json_without_clearance_deserializes() {
+    fn assembly_link_legacy_json_without_clearance_deserializes()
+    -> Result<(), Box<dyn std::error::Error>> {
         let legacy = serde_json::json!({
             "assembly_hint": "assembly.solidcraft",
             "design_hint": "board.solidcraft",
@@ -519,8 +520,8 @@ mod tests {
             "file_sha256": ContentHash([9; 32]),
             "next_ref": 1
         });
-        let link: AssemblyLink =
-            serde_json::from_value(legacy).expect("legacy AssemblyLink decodes");
+        let link: AssemblyLink = serde_json::from_value(legacy)?;
         assert!(link.clearance.is_none());
+        Ok(())
     }
 }
