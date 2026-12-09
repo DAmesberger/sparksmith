@@ -22,6 +22,7 @@ pub mod fill;
 pub mod floorplan;
 pub mod import_review;
 pub mod interface;
+pub mod panel;
 pub mod production;
 pub mod sheet;
 mod stackup;

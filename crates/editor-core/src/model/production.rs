@@ -278,11 +278,14 @@ pub struct Production {
     /// In key order, keys unique.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waivers: Vec<Waiver>,
+    /// Optional manufacturing panelization specification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<super::panel::PanelSpec>,
 }
 
 impl Production {
     pub fn is_default(&self) -> bool {
-        self.project_id.is_none() && self.waivers.is_empty()
+        self.project_id.is_none() && self.waivers.is_empty() && self.panel.is_none()
     }
 
     /// The waiver of `key`, by binary search: keys are sorted on a valid
@@ -379,6 +382,10 @@ impl Production {
                     })
             })
             && self.waivers.windows(2).all(|p| p[0].key < p[1].key)
+            && self
+                .panel
+                .as_ref()
+                .is_none_or(super::panel::PanelSpec::within_bounds)
     }
 }
 

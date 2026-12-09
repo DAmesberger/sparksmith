@@ -38,7 +38,8 @@ pub use drills::{Charge, DrillRule, ViaFill};
 pub use fabricator::{FABRICATOR_FILE_FORMAT, Fabricator, FabricatorFile};
 pub use profile::{
     BoardSetting, ChoiceRequires, DrillFiles, FabChoice, FabOption, PROFILE_FILE_FORMAT,
-    ProfileBoards, ProfileFile, ProfileSource, RuleCase, RuleEntry, RuleProfile, Setting,
+    PanelProfileLimits, ProfileBoards, ProfileFile, ProfileSource, RuleCase, RuleEntry,
+    RuleProfile, Setting,
 };
 
 pub use netclass::{

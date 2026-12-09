@@ -1,4 +1,4 @@
-//! `fab FILE.sparksmith OUT [--zip] [--profile ID] [--date ISO|none]`: write
+//! `fab FILE.sparksmith OUT [--zip] [--odb] [--profile ID] [--date ISO|none]`: write
 //! the production files through the `project.export_fabrication` request.
 //! A blocked export lists the findings that block it.
 use super::{Result, execute, interrupt, open, print};
@@ -9,10 +9,11 @@ use sparksmith_core::product::SHORT_NAME as CLI;
 
 /// The usage line(s).
 pub const USAGE: &str =
-    "fab FILE.sparksmith OUT_DIR|OUT.zip [--zip] [--profile ID] [--date ISO|none]
+    "fab FILE.sparksmith OUT_DIR|OUT.zip [--zip] [--odb] [--profile ID] [--date ISO|none]
                                    check the design and write Gerber X2, Excellon, job,
-                                   pick-and-place, BOM and PDF drawings; --date defaults
-                                   to SOURCE_DATE_EPOCH or now (none: no date, for
+                                   pick-and-place, BOM, PDF drawings and (with --odb)
+                                   an ODB++ v8.1 .tgz archive; --date defaults to
+                                   SOURCE_DATE_EPOCH or now (none: no date, for
                                    byte-identical output); a blocked export
                                    lists the errors that block it";
 
@@ -34,12 +35,14 @@ fn run(args: &[String]) -> Result<()> {
         return Err(format!("usage: {CLI} {USAGE}").into());
     };
     let mut zip = output.ends_with(".zip");
+    let mut odb = false;
     let mut profile = None;
     let mut date = Some(now()?);
     let mut flags = rest.iter();
     while let Some(flag) = flags.next() {
         match flag.as_str() {
             "--zip" => zip = true,
+            "--odb" => odb = true,
             "--profile" => match flags.next() {
                 Some(id) if !id.starts_with("--") => profile = Some(id.clone()),
                 _ => return Err("--profile needs a profile id or file".into()),
@@ -80,6 +83,9 @@ fn run(args: &[String]) -> Result<()> {
     };
     if let Some(date) = date {
         options["creation_date"] = json!(date);
+    }
+    if odb {
+        options["outputs"] = json!({ "odb": true });
     }
     let reply = session.dispatch(json!({"command": "project.export_fabrication", "params": {
         "output": output,
@@ -404,6 +410,38 @@ mod tests {
                 "{name} is not what fab writes; run examples/esp32-s31-devboard/regenerate.sh"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fab_odb_two_consecutive_runs_produce_byte_identical_tgz() -> super::Result<()> {
+        let shipped = sparksmith_io::standards::shipped_context()?;
+        let _context = shipped.enter();
+        sparksmith_io::new_project::shipped()?;
+        let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/esp32-s31-devboard/esp32-s31-devboard.sparksmith");
+        let dir = tempfile::tempdir()?;
+        let out1 = dir.path().join("fab-odb-1");
+        let out2 = dir.path().join("fab-odb-2");
+        let arg = |p: &std::path::Path| p.display().to_string();
+        for out in [&out1, &out2] {
+            run(&[
+                arg(&example),
+                arg(out),
+                "--odb".into(),
+                "--date".into(),
+                "none".into(),
+            ])?;
+        }
+        let a = std::fs::read(out1.join("esp32-s31-devboard-odb.tgz"))?;
+        let b = std::fs::read(out2.join("esp32-s31-devboard-odb.tgz"))?;
+        assert!(!a.is_empty());
+        assert_eq!(
+            sparksmith_io::odb_archive::sha256_hex(&a),
+            sparksmith_io::odb_archive::sha256_hex(&b),
+            "two consecutive fab --odb runs must have identical SHA-256"
+        );
+        assert_eq!(a, b);
         Ok(())
     }
 }

@@ -31,6 +31,9 @@ fn feature(h: &DesignHole) -> Feature {
 }
 
 pub(super) fn check(r: &mut Reading<'_, '_>) -> Fallible<()> {
+    if let Some(panel_spec) = &r.project.production.panel {
+        return check_panel_drills(r, panel_spec);
+    }
     let project = r.project;
     let holes = oracle::holes(project)?;
     let layers = project.stackup.copper.len();
@@ -526,5 +529,77 @@ fn map(
     if let Some(piece) = drawn.first() {
         r.say(&name, Some(piece.middle()), "a line", "none there");
     }
+    Ok(())
+}
+
+/// Read back panelized Excellon drill files, drill map, drill table and order notes.
+fn check_panel_drills(
+    r: &mut Reading<'_, '_>,
+    spec: &crate::model::panel::PanelSpec,
+) -> Fallible<()> {
+    let project = r.project;
+    let resolved = crate::fabrication::panel::ResolvedPanel::resolve(project, spec)
+        .map_err(|e| format!("panel resolve: {e}"))?;
+    let holes = crate::fabrication::panel::panel_holes(project, &resolved);
+    let layers = project.stackup.copper.len();
+    let allowance = project.rules.profile.as_ref().map(|p| &p.drill_files);
+    for (plated, suffix, function) in [
+        (true, "plated.drl", format!("Plated,1,{layers},PTH")),
+        (
+            false,
+            "non-plated.drl",
+            format!("NonPlated,1,{layers},NPTH"),
+        ),
+    ] {
+        let name = r.name(suffix);
+        let wanted: Vec<DrillHit> = holes
+            .iter()
+            .filter(|h| h.plated == plated)
+            .map(|h| match h.feature {
+                crate::fabrication::HoleFeature::Round { at, diameter } => DrillHit {
+                    feature: Feature::Round { at },
+                    diameter: allowance.map_or(diameter, |a| a.file_size(diameter, plated)),
+                },
+                crate::fabrication::HoleFeature::Slot { from, to, width } => DrillHit {
+                    feature: Feature::Slot { from, to },
+                    diameter: allowance.map_or(width, |a| a.file_size(width, plated)),
+                },
+            })
+            .collect();
+        if wanted.is_empty() && !r.files.contains_key(name.as_str()) {
+            continue;
+        }
+        let Some(text) = r.text(&name, true) else {
+            continue;
+        };
+        let file = match excellon::parse(text) {
+            Ok(file) => file,
+            Err(e) => {
+                r.unreadable(&name, &e.to_string());
+                continue;
+            }
+        };
+        let stated = |k: &str| {
+            file.attribute(k)
+                .map(|v| v.iter().map(|v| unescape(v)).collect::<Vec<String>>())
+        };
+        r.head(&name, stated, &function, "Positive");
+        let written = drills::hits(&file, |_| true)?;
+        let diff = drills::pair(&written, &wanted, HIT_MM);
+        for hit in diff.unmatched_a.iter().take(MOST) {
+            let (at, words) = words(hit, "MechanicalDrill", plated);
+            r.say(&name, Some(at), &words, "no such panel hole");
+        }
+        for hit in diff.unmatched_b.iter().take(MOST) {
+            let (at, words) = words(hit, "MechanicalDrill", plated);
+            r.say(&name, Some(at), "no such panel hole", &words);
+        }
+    }
+    if !holes.is_empty() {
+        let _ = r.gerber("drill-map.gbr", "Drillmap", "Positive", true);
+    }
+    let _ = r.text(&r.name("drill-table.txt"), true);
+    let unit_holes = oracle::holes(project)?;
+    order(r, &unit_holes);
     Ok(())
 }

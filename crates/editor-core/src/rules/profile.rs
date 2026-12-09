@@ -261,6 +261,32 @@ pub struct ProfileBoards {
     pub source: String,
 }
 
+/// Optional source-cited panelization limits published by a fabricator
+/// (lengths in integer nanometres).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PanelProfileLimits {
+    /// Minimum breakaway conveyor rail width (nm).
+    pub min_rail_width_nm: i64,
+    /// Maximum panel X dimension (nm).
+    pub max_panel_x_nm: i64,
+    /// Maximum panel Y dimension (nm).
+    pub max_panel_y_nm: i64,
+    /// Minimum copper clearance to a V-score cut line (nm).
+    pub vscore_copper_clearance_nm: i64,
+    /// Standard internal routing bit diameter for tab-routed panels (nm).
+    pub router_bit_dia_nm: i64,
+    /// Optional minimum panel X dimension (nm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_panel_x_nm: Option<i64>,
+    /// Optional minimum panel Y dimension (nm).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_panel_y_nm: Option<i64>,
+    /// Where these limits come from ("" means the profile's source).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
 /// The most copper layers a profile can name (the stackup's bound).
 pub const MAX_PROFILE_LAYERS: u32 = 64;
 
@@ -338,6 +364,8 @@ pub struct RuleProfile {
     pub drill_files: DrillFiles,
     /// The boards its numbers are for, when it says.
     pub boards: Option<ProfileBoards>,
+    /// Optional panelization capabilities published by the fabricator.
+    pub panel: Option<PanelProfileLimits>,
     /// What the fabricator makes of a board's drills; none is a through
     /// drill that stays open.
     pub drill_rules: Vec<DrillRule>,
@@ -386,6 +414,7 @@ impl RuleProfile {
             source,
             drill_files,
             boards: None,
+            panel: None,
             drill_rules: Vec::new(),
             charges: Vec::new(),
             options: Vec::new(),
@@ -919,6 +948,26 @@ impl RuleProfile {
                 )));
             }
         }
+        if let Some(panel) = &self.panel
+            && (panel.min_rail_width_nm <= 0
+                || panel.max_panel_x_nm <= 0
+                || panel.max_panel_y_nm <= 0
+                || panel.vscore_copper_clearance_nm < 0
+                || panel.router_bit_dia_nm <= 0
+                || panel
+                    .min_panel_x_nm
+                    .is_some_and(|v| v <= 0 || v > panel.max_panel_x_nm)
+                || panel
+                    .min_panel_y_nm
+                    .is_some_and(|v| v <= 0 || v > panel.max_panel_y_nm)
+                || panel.source.len() > MAX_PROFILE_NOTES
+                || !printable(&panel.source))
+        {
+            return Err(Error::Invalid(format!(
+                "rules.fab_profile_panel: {} panel limits must be positive, bounded and printable",
+                self.name
+            )));
+        }
         super::drills::check(&self.drill_rules, &self.charges)?;
         self.check_unclear()?;
         self.check_options()?;
@@ -992,6 +1041,9 @@ pub struct ProfileData {
     /// "…"}`. Left out, no board is checked against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boards: Option<ProfileBoards>,
+    /// Optional panelization limits published by the fabricator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel: Option<PanelProfileLimits>,
     /// What the fabricator makes of a board's drills, as rules over layers.
     /// Left out, it makes through drills that stay open.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1139,6 +1191,7 @@ impl From<RuleProfile> for ProfileData {
             source: p.source,
             drill_files: p.drill_files,
             boards: p.boards,
+            panel: p.panel,
             drill_rules: p.drill_rules,
             charges: p.charges,
             options: p.options,
@@ -1218,6 +1271,7 @@ impl TryFrom<ProfileData> for RuleProfile {
         let mut profile = Self::new(&data.id, &data.name, data.source, data.drill_files, entries)?;
         profile.current_table = data.current_table;
         profile.boards = data.boards;
+        profile.panel = data.panel;
         profile.drill_rules = data.drill_rules;
         profile.charges = data.charges;
         profile.fabricator = data.fabricator;

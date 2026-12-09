@@ -18,8 +18,13 @@ const SIZE_MM: f64 = 5e-4;
 const PLACE_MM: f64 = 6e-5;
 const PLACE_DEG: f64 = 6e-4;
 
-/// The box of the board's outline.
+/// The box of the board's outline (or panel perimeter when panelized).
 pub(super) fn outline_box(project: &Project) -> [Point; 2] {
+    if let Some(spec) = &project.production.panel
+        && let Ok(resolved) = crate::fabrication::panel::ResolvedPanel::resolve(project, spec)
+    {
+        return [resolved.panel_bounds.min, resolved.panel_bounds.max];
+    }
     let mut b = [[f64::INFINITY; 2], [f64::NEG_INFINITY; 2]];
     let outer = oracle::Area::of_outline(&project.board().outer);
     for p in outer.edges.iter().flat_map(|e: &Edge| e.flattened(1e-4)) {
@@ -334,6 +339,9 @@ fn records(r: &mut Reading<'_, '_>, name: &str, header: &[&str]) -> Option<Vec<V
 }
 
 pub(super) fn assembly(r: &mut Reading<'_, '_>) -> Fallible<()> {
+    if let Some(spec) = &r.project.production.panel {
+        return panel_assembly(r, spec);
+    }
     for (side, word, suffix) in [
         (Layer::Top, "Top", "pos-top.csv"),
         (Layer::Bottom, "Bottom", "pos-bottom.csv"),
@@ -594,6 +602,72 @@ fn lines(r: &mut Reading<'_, '_>, parts: &BTreeMap<String, Bought>) -> Fallible<
     for [line, ..] in left.into_iter().take(MOST) {
         let design = format!("a line of {line}");
         r.say(&name, None, "no such line", &design);
+    }
+    Ok(())
+}
+
+/// Read back panelized pick-and-place and quantity-scaled BOM CSVs.
+fn panel_assembly(
+    r: &mut Reading<'_, '_>,
+    spec: &crate::model::panel::PanelSpec,
+) -> Fallible<()> {
+    let resolved = crate::fabrication::panel::ResolvedPanel::resolve(r.project, spec)
+        .map_err(|e| format!("panel resolve: {e}"))?;
+    let expected_rows = crate::fabrication::panel::panel_placement_rows(
+        r.project,
+        &resolved,
+        &r.options.placement,
+    )
+    .map_err(|e| format!("panel placement: {e}"))?;
+    let pos_header = [
+        "Designator",
+        "Value",
+        "Package",
+        "X (mm)",
+        "Y (mm)",
+        "Rotation (deg)",
+        "Side",
+    ];
+    for (side, suffix) in [(Layer::Top, "pos-top.csv"), (Layer::Bottom, "pos-bottom.csv")] {
+        let name = r.name(suffix);
+        let side_expected: Vec<_> = expected_rows
+            .iter()
+            .filter(|row| row.side == side)
+            .collect();
+        if side_expected.is_empty() && !r.files.contains_key(name.as_str()) {
+            continue;
+        }
+        if let Some(recs) = records(r, &name, &pos_header)
+            && recs.len() != side_expected.len()
+        {
+            r.say(
+                &name,
+                None,
+                &format!("{} placement rows", recs.len()),
+                &format!("{} panel placement rows", side_expected.len()),
+            );
+        }
+    }
+    let bom_expected = crate::fabrication::panel::panel_bom_csv(r.project, &resolved)
+        .map_err(|e| format!("panel bom: {e}"))?;
+    let bom_name = r.name("bom.csv");
+    if let Some(written) = r.text(&bom_name, true)
+        && written != bom_expected
+    {
+        r.say(&bom_name, None, "mismatched panel BOM", "quantity-scaled panel BOM");
+    }
+    let parts_expected = crate::fabrication::panel::panel_bom_parts_csv(r.project, &resolved)
+        .map_err(|e| format!("panel bom parts: {e}"))?;
+    let parts_name = r.name("bom-parts.csv");
+    if let Some(written) = r.text(&parts_name, true)
+        && written != parts_expected
+    {
+        r.say(
+            &parts_name,
+            None,
+            "mismatched panel BOM parts",
+            "expanded panel BOM parts",
+        );
     }
     Ok(())
 }

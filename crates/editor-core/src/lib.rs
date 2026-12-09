@@ -633,6 +633,10 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         fabricators: Vec<rules::Fabricator>,
     },
+    /// Suggest a manufacturable panelization specification based on board
+    /// geometry, overhanging 3D bodies, keepouts and fabricator panel limits.
+    #[serde(rename = "fab.panel_suggest")]
+    PanelSuggest(fabrication::panel_suggest::PanelSuggestRequest),
     /// The board interface's exported datums, rules and retired slots.
     /// Each datum has its id, slot, token, display name, role, kind,
     /// source, geometry (board millimetres), status and whether it changed
@@ -697,6 +701,7 @@ declare_entries!(Query in project {
     RouteSpace "layout.route_space" Read "Inspect the routing space model" [in layout, link, since(5, 2), returns(route_space)],
     Preflight "fabrication.preflight" Read "Production check" [in checks, long, link, returns(preflight)],
     ProfileSuggestions "fabrication.profile_suggestions" Read "Suggest fab profiles" [in checks, long, link, since(1, 6), returns(profile_suggestions)],
+    PanelSuggest "fab.panel_suggest" Read "Suggest board panelization" [in fab, link, returns(panel_suggestion)],
     InterfaceList "interface.list" Read "List the board interface" [in model3d, returns(interface_list)],
     AssemblyStatus "assembly.status" Read "Check the assembly link" [in model3d, returns(assembly_status)],
 });
@@ -754,6 +759,7 @@ pub enum QueryResult {
     RouteSpace(Box<layout::route_space::RouteSpaceReport>),
     Preflight(Box<fabrication::PreflightReport>),
     ProfileSuggestions(Box<fabrication::ProfileSuggestions>),
+    PanelSuggestion(Box<fabrication::panel_suggest::PanelSuggestion>),
     InterfaceList(Box<interface::InterfaceList>),
     AssemblyStatus(Box<interface::assembly_link::AssemblyStatus>),
 }
@@ -2417,6 +2423,9 @@ impl Engine {
                         keys,
                     )?;
                 }
+                if let fabrication::FabricationCommand::PanelSet { panel } = &command {
+                    fabrication::panel::ResolvedPanel::resolve(&candidate.project, panel)?;
+                }
                 let mut next = candidate.project.production.clone();
                 fabrication::preflight::apply(
                     &mut next,
@@ -2814,6 +2823,20 @@ impl Engine {
                         &candidates,
                         &fabricators,
                     )?,
+                )))
+            }
+            Query::PanelSuggest(request) => {
+                let profile = request
+                    .profile
+                    .clone()
+                    .map(fabrication::ProfileChoice::into_profile)
+                    .transpose()?;
+                let snapshot = fabrication::ProductionSnapshot::resolve(
+                    &self.document.project,
+                    profile.as_ref(),
+                )?;
+                Ok(QueryResult::PanelSuggestion(Box::new(
+                    fabrication::panel_suggest::suggest(snapshot.project(), &request)?,
                 )))
             }
             Query::InterfaceList {} => Ok(QueryResult::InterfaceList(Box::new(

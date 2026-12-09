@@ -22,7 +22,10 @@ pub mod drill;
 pub mod excellon;
 pub mod gerber;
 pub mod job;
+pub mod odb;
 pub mod order;
+pub mod panel;
+pub mod panel_suggest;
 pub mod preflight;
 pub mod readback;
 pub mod snapshot;
@@ -88,6 +91,10 @@ pub struct Outputs {
     /// covers the PDFs' bytes).
     #[serde(default = "yes")]
     pub drawings: bool,
+    /// ODB++ v8.1 deterministic `.tgz` manufacturing archive (off by default
+    /// so legacy fabrication sets remain byte-identical).
+    #[serde(default)]
+    pub odb: bool,
 }
 
 fn yes() -> bool {
@@ -101,6 +108,7 @@ impl Default for Outputs {
             drill: true,
             assembly: true,
             drawings: true,
+            odb: false,
         }
     }
 }
@@ -115,6 +123,7 @@ pub enum FileGroup {
     Assembly,
     Drawing,
     Order,
+    Odb,
 }
 
 /// One generated file: its name inside the output folder (or ZIP), its
@@ -262,8 +271,17 @@ pub fn generate_printed<E: From<Error>>(
         name: project.name.clone(),
         ..Identity::default()
     };
+    let resolved_panel = project
+        .production
+        .panel
+        .as_ref()
+        .map(|spec| panel::ResolvedPanel::resolve(project, spec))
+        .transpose()?;
     let assembly = if options.outputs.assembly {
-        assembly::files(project, options, &stem)?
+        match &resolved_panel {
+            Some(resolved) => panel::panel_assembly_files(project, resolved, options, &stem)?,
+            None => assembly::files(project, options, &stem)?,
+        }
     } else {
         Vec::new()
     };
@@ -279,7 +297,7 @@ pub fn generate_printed<E: From<Error>>(
         None => Vec::new(),
     };
     let digest = release_digest(
-        fabrication_files(project, &unnamed, &undated, &stem)?
+        fabrication_files(project, resolved_panel.as_ref(), &unnamed, &undated, &stem)?
             .iter()
             .chain(&assembly)
             .chain(&printed),
@@ -302,13 +320,17 @@ pub fn generate_printed<E: From<Error>>(
         Some(drawing) => print(drawing, &stem)?,
         None => Vec::new(),
     };
+    let drills = match &resolved_panel {
+        Some(resolved) => drill::table(&panel::panel_holes(project, resolved)),
+        None => drill::table(&drill::holes(project)),
+    };
     let mut set = FabricationSet {
-        drills: drill::table(&drill::holes(project)),
+        drills,
         identity: identity.clone(),
         drawing,
         ..Default::default()
     };
-    for file in fabrication_files(project, &identity, options, &stem)?
+    for file in fabrication_files(project, resolved_panel.as_ref(), &identity, options, &stem)?
         .into_iter()
         .chain(assembly)
         .chain(printed)
@@ -368,20 +390,35 @@ pub fn representable(project: &Project) -> Result<()> {
     Ok(())
 }
 
-/// The Gerber, drill and job files of `options`' outputs, stating
-/// `identity`.
+/// The Gerber, drill, job, order and optional ODB++ archive files of
+/// `options`' outputs, stating `identity`.
 fn fabrication_files(
     project: &Project,
+    resolved_panel: Option<&panel::ResolvedPanel>,
     identity: &Identity,
     options: &FabricationOptions,
     stem: &str,
 ) -> Result<Vec<FabFile>> {
     let mut files = Vec::new();
     if options.outputs.gerber {
-        files.extend(artwork::layers(project, identity, options, stem)?);
+        match resolved_panel {
+            Some(resolved) => {
+                files.extend(artwork::layers_panel(
+                    project, resolved, identity, options, stem,
+                )?);
+            }
+            None => files.extend(artwork::layers(project, identity, options, stem)?),
+        }
     }
     if options.outputs.drill {
-        files.extend(excellon::files(project, identity, options, stem)?);
+        match resolved_panel {
+            Some(resolved) => {
+                files.extend(excellon::files_panel(
+                    project, resolved, identity, options, stem,
+                )?);
+            }
+            None => files.extend(excellon::files(project, identity, options, stem)?),
+        }
     }
     if options.outputs.gerber {
         let job = job::file(project, identity, options, stem, &files)?;
@@ -389,6 +426,9 @@ fn fabrication_files(
     }
     if options.outputs.drill {
         files.extend(order::file(project, identity, stem));
+    }
+    if options.outputs.odb {
+        files.push(odb::archive_file(project, identity, options, stem)?);
     }
     Ok(files)
 }

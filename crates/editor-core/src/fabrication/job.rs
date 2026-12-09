@@ -77,7 +77,13 @@ pub fn file(
     stem: &str,
     files: &[FabFile],
 ) -> Result<FabFile> {
-    let board = project.board().bounds();
+    let size = match &project.production.panel {
+        Some(spec) => {
+            let resolved = super::panel::ResolvedPanel::resolve(project, spec)?;
+            [resolved.panel_bounds.width(), resolved.panel_bounds.height()]
+        }
+        None => project.board().bounds().size(),
+    };
     let stackup = &project.stackup;
     let rules = project.rules.effective();
     let c = &rules.copper.clearance;
@@ -151,7 +157,7 @@ pub fn file(
                 "GUID": identity.guid,
                 "Revision": identity.revision,
             },
-            "Size": {"X": mm(board.size()[0]), "Y": mm(board.size()[1])},
+            "Size": {"X": mm(size[0]), "Y": mm(size[1])},
             "LayerNumber": layers.len(),
             "BoardThickness": mm(stackup.thickness_mm()),
             "Finish": finish(fab.pad_finish),
