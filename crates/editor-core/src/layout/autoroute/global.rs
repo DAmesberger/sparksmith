@@ -20,6 +20,9 @@ use super::topo::{
     self, CutObstacle, CutReport, PortalPricing, SpaceGraphAux, TopoOutcome, TopoParams, TopoPath,
     ViaSitePricing,
 };
+use super::wavefront::{
+    CpuWavefrontBackend, LARGE_BOARD_NET_THRESHOLD, WavefrontBackend, build_wavefront_problem,
+};
 use crate::diagnostics::ObjectRef;
 use crate::geometry::Point;
 use crate::ids::Id;
@@ -238,6 +241,20 @@ pub fn solve_global_with_strategy(
     profile: &RoutingProfile,
     strategy: Option<&RoutingStrategy>,
 ) -> GlobalPlan {
+    solve_global_with_wavefront(project, brief, profile, strategy, None, false)
+}
+
+/// Run PathFinder v2 with an optional learned [`RoutingStrategy`] and optional
+/// pluggable [`WavefrontBackend`] congestion pre-pass (`force_wavefront` forces
+/// the pre-pass even below [`LARGE_BOARD_NET_THRESHOLD`]).
+pub fn solve_global_with_wavefront(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    strategy: Option<&RoutingStrategy>,
+    wavefront_backend: Option<&dyn WavefrontBackend>,
+    force_wavefront: bool,
+) -> GlobalPlan {
     let space = RouteSpace::of(project);
     let ref_index = ReferencePlaneIndex::of(project);
     let aux = SpaceGraphAux::with_reference_planes(&space, &ref_index);
@@ -246,7 +263,7 @@ pub fn solve_global_with_strategy(
     } else {
         FloorplanGuidance::default()
     };
-    solve_global_with_context_and_strategy(
+    solve_global_with_context_strategy_and_wavefront(
         project,
         brief,
         profile,
@@ -257,6 +274,8 @@ pub fn solve_global_with_strategy(
         &BTreeMap::new(),
         strategy,
         None,
+        wavefront_backend,
+        force_wavefront,
     )
 }
 
@@ -302,7 +321,40 @@ pub fn solve_global_with_context_and_strategy(
     extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
     extra_via_history: &BTreeMap<u32, f64>,
     strategy: Option<&RoutingStrategy>,
+    round_log: Option<&mut Vec<RoundTelemetry>>,
+) -> GlobalPlan {
+    solve_global_with_context_strategy_and_wavefront(
+        project,
+        brief,
+        profile,
+        space,
+        aux,
+        guidance,
+        extra_portal_history,
+        extra_via_history,
+        strategy,
+        round_log,
+        None,
+        false,
+    )
+}
+
+/// Run PathFinder v2 with full caller context, optional learned strategy, and
+/// optional pluggable [`WavefrontBackend`] congestion pre-pass.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_global_with_context_strategy_and_wavefront(
+    project: &Project,
+    brief: &AutorouteBrief,
+    profile: &RoutingProfile,
+    space: &RouteSpace,
+    aux: &SpaceGraphAux,
+    guidance: &FloorplanGuidance,
+    extra_portal_history: &BTreeMap<(CopperLayer, u32), f64>,
+    extra_via_history: &BTreeMap<u32, f64>,
+    strategy: Option<&RoutingStrategy>,
     mut round_log: Option<&mut Vec<RoundTelemetry>>,
+    wavefront_backend: Option<&dyn WavefrontBackend>,
+    force_wavefront: bool,
 ) -> GlobalPlan {
     let rules = BoardRules::of(project);
     let graph = CopperGraph::of(project);
@@ -581,6 +633,32 @@ pub fn solve_global_with_context_and_strategy(
     for (&vid, &pen) in extra_via_history {
         if let Some(&vi) = via_id_to_idx.get(&vid) {
             base_via_history[vi] += pen;
+        }
+    }
+
+    // Large-board wavefront congestion pre-pass warm-starting `PortalPricing`
+    // automatically when `tasks.len() >= LARGE_BOARD_NET_THRESHOLD` or when
+    // explicitly enabled / backed by a caller-supplied `WavefrontBackend`.
+    if force_wavefront
+        || wavefront_backend.is_some()
+        || tasks.len() >= LARGE_BOARD_NET_THRESHOLD
+    {
+        let wf_problem = build_wavefront_problem(space, &tasks, project.board_size);
+        let default_backend = CpuWavefrontBackend;
+        let backend: &dyn WavefrontBackend = wavefront_backend.unwrap_or(&default_backend);
+        let wf_map = backend.compute_wavefront_congestion(&wf_problem);
+        let max_warm = (profile.history_increment * 2.5).max(1.0);
+        for (li, scores) in wf_map.portal_scores.iter().enumerate() {
+            if let Some(dst_row) = base_portal_history.get_mut(li) {
+                for (pid, &score) in scores.iter().enumerate() {
+                    if score > 0.0
+                        && score.is_finite()
+                        && let Some(slot) = dst_row.get_mut(pid)
+                    {
+                        *slot += score.clamp(0.0, max_warm);
+                    }
+                }
+            }
         }
     }
 

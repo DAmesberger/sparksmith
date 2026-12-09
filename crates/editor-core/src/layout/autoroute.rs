@@ -21,6 +21,7 @@ pub mod synth;
 pub mod topo;
 pub mod tune;
 pub mod unroute;
+pub mod wavefront;
 
 pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
 pub use connect::{
@@ -32,7 +33,10 @@ pub use diagnostics::{
 };
 pub use escape::{FanoutPadResult, FanoutPlan, FanoutReport, FanoutRequest, plan_fanout};
 pub use floorplan::{FloorplanGuidance, FloorplanNetHint, nets_leaving_floorplan_corridors};
-pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context};
+pub use global::{
+    AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context,
+    solve_global_with_wavefront,
+};
 pub use polish::{PolishReport, gloss_board};
 pub use profile::RoutingProfile;
 pub use repair::{
@@ -49,6 +53,11 @@ pub use tune::{
     TunedPairResult, plan_tune_pairs,
 };
 pub use unroute::{UnrouteReport, UnrouteRequest};
+pub use wavefront::{
+    CpuWavefrontBackend, LARGE_BOARD_NET_THRESHOLD, WavefrontBackend, WavefrontCongestionMap,
+    WavefrontHotspot, WavefrontNet, WavefrontPortal, WavefrontProblem, build_wavefront_problem,
+    compute_wavefront_congestion, compute_wavefront_congestion_with_backend,
+};
 
 #[cfg(test)]
 mod tests {
