@@ -285,6 +285,62 @@ impl UnitSet {
         None
     }
 
+    /// Case-insensitive unit lookup against symbols, aliases, or a search-mode
+    /// alias table. Never used by strict [`Self::resolve`].
+    fn unit_search(
+        &self,
+        text: &str,
+        unit_aliases: &std::collections::BTreeMap<String, String>,
+    ) -> Option<&UnitOfMeasure> {
+        if let Some(unit) = self.unit(text) {
+            return Some(unit);
+        }
+        let lower = text.to_lowercase();
+        if let Some(unit) = self.units.iter().find(|u| {
+            u.symbol.to_lowercase() == lower || u.aliases.iter().any(|a| a.to_lowercase() == lower)
+        }) {
+            return Some(unit);
+        }
+        unit_aliases
+            .get(&lower)
+            .and_then(|canonical| self.unit(canonical))
+    }
+
+    /// Search-mode unit resolution: tries strict [`Self::resolve`] first, then
+    /// resolves case-insensitive base units and ontology aliases while strictly
+    /// preserving `m` (milli) vs `M` (mega). Never used for strict display or
+    /// property validation.
+    pub fn resolve_search(
+        &self,
+        text: &str,
+        unit_aliases: &std::collections::BTreeMap<String, String>,
+    ) -> Option<ResolvedUnit> {
+        if let Some(resolved) = self.resolve(text) {
+            return Some(resolved);
+        }
+        // Try splitting an SI prefix first (so `mOhm` -> milli + Ohm and
+        // `MOhm` -> mega + Ohm, preserving `m` vs `M` strictly).
+        if let Some((factor, rest)) = split_search_prefix(text)
+            && !rest.is_empty()
+            && let Some(unit) = self.unit_search(rest, unit_aliases).filter(|u| u.si_prefixes)
+        {
+            return Some(ResolvedUnit {
+                factor: factor * unit.scale,
+                exact: prefixed(factor, unit.scale)?,
+                canonical: format!("{}{}", canonical_prefix(factor), unit.symbol),
+            });
+        }
+        // Whole-token base unit without prefix (`v` -> `V`, `hz` -> `Hz`, `ohm` -> `Ω`).
+        if let Some(unit) = self.unit_search(text, unit_aliases) {
+            return Some(ResolvedUnit {
+                factor: unit.scale,
+                exact: Decimal::from_f64(unit.scale).ok()?,
+                canonical: unit.symbol.clone(),
+            });
+        }
+        None
+    }
+
     /// The single scaling rule: `value` in the unit `text` as an SI quantity.
     pub fn to_si(&self, value: f64, text: &str) -> Result<Quantity> {
         if text.len() > MAX_SYMBOL {
@@ -314,6 +370,31 @@ fn canonical_prefix(factor: f64) -> &'static str {
         .iter()
         .find(|(_, f)| *f == factor)
         .map_or("", |(p, _)| p)
+}
+
+/// Split an SI prefix from a search unit suffix, strictly preserving lowercase
+/// `m` (milli, 1e-3) vs uppercase `M` (mega, 1e6), while allowing case-insensitive
+/// unambiguous prefixes (`k`/`K`, `u`/`U`, `n`/`N`, `p`/`P`, `g`/`G`).
+fn split_search_prefix(text: &str) -> Option<(f64, &str)> {
+    if let Some(rest) = text.strip_prefix("da") {
+        return Some((1e1, rest));
+    }
+    let first = text.chars().next()?;
+    let rest = text.get(first.len_utf8()..)?;
+    let factor = match first {
+        'p' | 'P' => 1e-12,
+        'n' | 'N' => 1e-9,
+        'µ' | '\u{3bc}' | 'u' | 'U' => 1e-6,
+        'm' => 1e-3,
+        'M' => 1e6,
+        'c' => 1e-2,
+        'd' => 1e-1,
+        'h' => 1e2,
+        'k' | 'K' => 1e3,
+        'g' | 'G' => 1e9,
+        _ => return None,
+    };
+    Some((factor, rest))
 }
 
 /// A parsed quantity text.
@@ -471,6 +552,87 @@ pub(crate) fn parse_in_unit(
             .ok_or_else(|| Error::Invalid("the plain-number unit is not in the unit set".into()))?;
         (resolved, None)
     } else if let Some(resolved) = units.resolve(suffix) {
+        let canonical = resolved.canonical.clone();
+        (resolved, Some(canonical))
+    } else if let Some(factor) = SI_PREFIXES
+        .iter()
+        .find(|(p, _)| *p == suffix)
+        .filter(|_| default.si_prefixes)
+        .map(|(_, f)| f)
+    {
+        let canonical = format!("{}{}", canonical_prefix(*factor), default.symbol);
+        (
+            ResolvedUnit {
+                factor: factor * default.scale,
+                exact: prefixed(*factor, default.scale)
+                    .ok_or_else(|| failure("unit scale has no decimal form"))?,
+                canonical: canonical.clone(),
+            },
+            Some(canonical),
+        )
+    } else {
+        return Err(Error::Invalid(format!(
+            "‘{suffix}’ is not a unit of this quantity kind (units: {})",
+            units.listing()
+        )));
+    };
+    let si = number.checked_mul(resolved.exact)?;
+    let quantity = Quantity::new(si.to_f64(), units.dimension)?;
+    Ok(Parsed {
+        quantity,
+        si,
+        unit,
+        number,
+        suffix: suffix.to_owned(),
+    })
+}
+
+/// Search-mode counterpart of [`parse_in_unit`]: uses [`UnitSet::resolve_search`]
+/// so queries like `3.3v`, `500ma`, `10uf`, `20mOhm`, `10MOhm`, `100hz` resolve
+/// cleanly while preserving `m` vs `M`. Never used for strict property editing.
+pub(crate) fn parse_search_in_unit(
+    text: &str,
+    units: &UnitSet,
+    default_unit: &str,
+    plain_unit: Option<&str>,
+    unit_aliases: &std::collections::BTreeMap<String, String>,
+) -> Result<Parsed> {
+    if let Ok(strict) = parse_in_unit(text, units, default_unit, plain_unit) {
+        return Ok(strict);
+    }
+    if text.len() > MAX_TEXT {
+        return Err(Error::Limit("quantity text exceeds 128 bytes".into()));
+    }
+    let normalized = text.trim().replacen('\u{2212}', "-", 1);
+    let normalized = rkm(&normalized, units).unwrap_or(normalized);
+    let (number, suffix) = split_number(&normalized).ok_or_else(|| {
+        Error::Invalid(format!(
+            "‘{}’ is not a number with an optional unit",
+            text.trim()
+        ))
+    })?;
+    let kilo;
+    let suffix = if units.resolve_search(suffix, unit_aliases).is_none()
+        && units.unit("K").is_none()
+        && let Some(rest) = suffix.strip_prefix('K')
+    {
+        kilo = format!("k{rest}");
+        kilo.as_str()
+    } else {
+        suffix
+    };
+    let number: Decimal = number.parse()?;
+    let default = units.unit(default_unit).ok_or_else(|| {
+        Error::Invalid(format!(
+            "default unit ‘{default_unit}’ is not in the unit set"
+        ))
+    })?;
+    let (resolved, unit) = if suffix.is_empty() {
+        let resolved = units
+            .resolve_search(plain_unit.unwrap_or(default_unit), unit_aliases)
+            .ok_or_else(|| Error::Invalid("the plain-number unit is not in the unit set".into()))?;
+        (resolved, None)
+    } else if let Some(resolved) = units.resolve_search(suffix, unit_aliases) {
         let canonical = resolved.canonical.clone();
         (resolved, Some(canonical))
     } else if let Some(factor) = SI_PREFIXES

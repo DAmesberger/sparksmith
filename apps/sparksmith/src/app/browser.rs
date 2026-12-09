@@ -250,6 +250,8 @@ fn filtered(ctx: &egui::Context, engine: &Engine, text: &str) -> Result<Option<M
         query: text.into(),
         limit: Some(MAX_RESULTS),
         include_drafts: true,
+        filters: Vec::new(),
+        natural_language: false,
     }) {
         Ok(QueryResult::Search(report)) => Ok(Some(Matches {
             order: report.results.iter().map(|h| h.entry.lineage).collect(),

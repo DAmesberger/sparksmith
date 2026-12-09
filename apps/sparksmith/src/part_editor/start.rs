@@ -494,6 +494,8 @@ fn search(
             // Every row "Show all" lists, so the count is of what is shown.
             limit: Some(limit.max(ALL)),
             include_drafts: true,
+            filters: Vec::new(),
+            natural_language: false,
         },
         context,
     ) {

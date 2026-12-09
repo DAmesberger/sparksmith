@@ -40,6 +40,8 @@ pub const COLOUR_CODE: (Shelf, &str) = (Shelf::Standards, "colour-code.json");
 pub const GENERIC_FAMILIES: (Shelf, &str) = (Shelf::Catalog, "generic-families.json");
 /// The part categories.
 pub const CATEGORIES: (Shelf, &str) = (Shelf::Catalog, "categories.json");
+/// The curated electronics search ontology.
+pub const SEARCH_ONTOLOGY: (Shelf, &str) = (Shelf::Catalog, "search-ontology.json");
 /// The shared sizes of generated symbols.
 pub const SYMBOL_STYLE: (Shelf, &str) = (Shelf::Standards, "symbols/style.json");
 
@@ -119,10 +121,21 @@ pub fn load(shipped: &ShippedLibrary) -> Result<Standards> {
     let symbols = SymbolDrawings::new(style, kinds)?;
     let categories: Categories = read(shipped, CATEGORIES)?;
     checked(shipped, CATEGORIES, categories.check())?;
+    let search_ontology: sparksmith_core::library::standards::SearchOntology =
+        read(shipped, SEARCH_ONTOLOGY)?;
+    checked(shipped, SEARCH_ONTOLOGY, search_ontology.check())?;
     checked(
         shipped,
         GENERIC_FAMILIES,
-        Standards::new(fields, marking, grammar, symbols, categories, pairs),
+        Standards::new(
+            fields,
+            marking,
+            grammar,
+            symbols,
+            categories,
+            pairs,
+            search_ontology,
+        ),
     )
 }
 

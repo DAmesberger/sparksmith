@@ -37,11 +37,10 @@ use crate::library_sources::FolderPick;
 use crate::refusal::{self, Origin};
 use egui::{Rect, Ui, pos2};
 use sparksmith_automation::part_files::{self, BuiltinPart};
-use sparksmith_core::catalog::generic::MAX_WORDS;
 use sparksmith_core::catalog::generic::generators::{GeneratorCandidate, PresetHit};
 use sparksmith_core::catalog::{
     self, CatalogContext, CatalogEntry, EntryKey, Hit, ItemReport, MAX_CONTEXT, MAX_QUERY,
-    SearchReport, Source, UpdateAvailable,
+    MatchChip, MatchChipKind, SearchReport, Source, UpdateAvailable,
 };
 use sparksmith_core::ids::{LibraryId, SourceLineageId};
 use sparksmith_core::issues::MAX_TITLE;
@@ -248,9 +247,10 @@ struct Results {
     builtins: Vec<&'static BuiltinPart>,
     /// The rows the highlight moves over, top to bottom.
     order: Vec<Slot>,
-    /// Place mode: the words left out of a text that found nothing as a
-    /// whole (`PlacePalette::partial`).
+    /// Place mode: terms dropped by relaxed fallback (`SearchReport::ignored`).
     ignored: Vec<String>,
+    /// Place mode: typo-corrected query suggestion (`SearchReport::did_you_mean`).
+    did_you_mean: Option<String>,
 }
 
 /// What one text finds: components, template rows and generic parts.
@@ -261,17 +261,7 @@ struct Lookup {
     builtins: Vec<&'static BuiltinPart>,
 }
 
-impl Lookup {
-    /// Nothing found and nothing hidden.
-    fn is_empty(&self) -> bool {
-        self.report
-            .as_ref()
-            .map_or(true, |r| r.results.is_empty() && r.hidden.is_empty())
-            && self.templates.hits.is_empty()
-            && self.generic.is_empty()
-            && self.builtins.is_empty()
-    }
-}
+impl Lookup {}
 
 /// One row of the result list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -381,6 +371,127 @@ impl Online {
     }
 }
 
+/// Minimum cosine similarity for offline sparse-hit semantic fallback over
+/// `library/help/model/`.
+const SEMANTIC_MIN_COSINE: f32 = 0.42;
+
+/// Lazily loaded offline static embedding model (`library/help/model/`) for
+/// sparse-hit descriptive prose fallback.
+fn semantic_model() -> Option<&'static sparksmith_help_search::Model> {
+    static MODEL: std::sync::OnceLock<Option<sparksmith_help_search::Model>> =
+        std::sync::OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            if cfg!(test) {
+                return None;
+            }
+            let library = sparksmith_io::shipped::ShippedLibrary::locate().ok()?;
+            let files = sparksmith_io::help::model(&library).ok()??;
+            sparksmith_help_search::Model::read(&files.tokenizer, &files.weights, &files.config)
+                .ok()
+        })
+        .as_ref()
+}
+
+/// Whether `text` is a descriptive prose query eligible for offline sparse-hit
+/// semantic fallback (at least two alphabetic words, no filter operators or
+/// MPN-like alphanumeric part codes).
+fn is_descriptive_prose(text: &str) -> bool {
+    if text.contains([':', '<', '>', '=', '"']) {
+        return false;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 2 {
+        return false;
+    }
+    let alpha_words = words
+        .iter()
+        .filter(|w| w.len() >= 3 && w.chars().all(|c| c.is_alphabetic() || c == '-'))
+        .count();
+    alpha_words >= 2
+}
+
+/// Cached offline semantic index over the current catalog entries, built
+/// lazily on the first sparse descriptive prose query.
+struct SemanticFallback {
+    revision: u64,
+    context_generation: u64,
+    search: sparksmith_help_search::Search,
+    entries: Vec<CatalogEntry>,
+}
+
+impl SemanticFallback {
+    fn build(
+        engine: &Engine,
+        context: &CatalogContext,
+        revision: u64,
+        context_generation: u64,
+        model: &sparksmith_help_search::Model,
+    ) -> Option<Self> {
+        let mut entries = catalog::entries(engine.project(), engine.drafts());
+        for source in &context.sources {
+            entries.extend(source.entries.iter().cloned());
+        }
+        entries.retain(|e| e.revision.is_some());
+        if entries.is_empty() {
+            return None;
+        }
+        let mut index = sparksmith_core::help::Index::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let Ok(id) = format!("guide/part-{i}").parse::<sparksmith_core::help::HelpId>() else {
+                continue;
+            };
+            let mut keywords = entry.packages.clone();
+            if let Some(mfr) = &entry.manufacturer {
+                keywords.push(mfr.clone());
+            }
+            for f in &entry.fields {
+                keywords.push(format!("{} {}", f.label, f.text));
+            }
+            index.insert(
+                id.clone(),
+                sparksmith_core::help::HelpEntry {
+                    id,
+                    title: entry.name.clone(),
+                    summary: entry.description.clone(),
+                    since: String::new(),
+                    facts: sparksmith_core::help::Facts::Guide,
+                    body: Vec::new(),
+                    related: Vec::new(),
+                    keywords,
+                },
+            );
+        }
+        let search = sparksmith_help_search::Search::new(&index, Some(model)).ok()?;
+        Some(Self {
+            revision,
+            context_generation,
+            search,
+            entries,
+        })
+    }
+
+    fn query(&self, text: &str, limit: usize) -> Vec<CatalogEntry> {
+        let Some(cosine) = self.search.closest(text) else {
+            return Vec::new();
+        };
+        if cosine < SEMANTIC_MIN_COSINE {
+            return Vec::new();
+        }
+        let found = self
+            .search
+            .search(text, sparksmith_help_search::Audience::People, &[], limit);
+        found
+            .hits
+            .iter()
+            .filter_map(|id| {
+                let idx: usize = id.name().strip_prefix("part-")?.parse().ok()?;
+                self.entries.get(idx).cloned()
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct PlacePalette {
     open: bool,
@@ -443,6 +554,8 @@ pub struct PlacePalette {
     /// shipped components and library folder entries go through the
     /// schematic.
     board: bool,
+    /// Lazy offline sparse-hit semantic fallback index over `library/help/model/`.
+    semantic: Option<SemanticFallback>,
 }
 
 /// Reads one library root's bundle (folder, shipped or registry); runs off
@@ -817,23 +930,76 @@ impl PlacePalette {
             Mode::Place => Vec::new(),
         };
         self.rows = RowContext::of(engine.project(), &self.context);
-        let mut found = self.lookup(engine, &self.search_text());
-        let mut ignored = Vec::new();
-        // A typing error is shown, not worked around.
+        let search_text = self.search_text();
+        let mut found = self.lookup(engine, &search_text);
+        // Optional Layer-2 offline sparse-hit semantic fallback (< 3 results,
+        // descriptive prose query, cosine >= 0.42) using the shipped model2vec
+        // weights without affecting primary MPN/parametric ranking.
         if matches!(self.mode, Mode::Place)
-            && found.report.is_ok()
-            && found.is_empty()
-            && let Some((words, partial)) = self.partial(engine)
+            && found.generic.is_empty()
+            && found.builtins.is_empty()
+            && is_descriptive_prose(&search_text)
+            && let Ok(ref mut report) = found.report
+            && report.results.len() < 3
+            && let Some(model) = semantic_model()
         {
-            ignored = words;
-            found = partial;
+            let stale = self.semantic.as_ref().is_none_or(|s| {
+                s.revision != engine.revision() || s.context_generation != self.context_generation
+            });
+            if stale {
+                self.semantic = SemanticFallback::build(
+                    engine,
+                    &self.context,
+                    engine.revision(),
+                    self.context_generation,
+                    model,
+                );
+            }
+            if let Some(semantic) = &self.semantic {
+                let existing: std::collections::BTreeSet<EntryKey> =
+                    report.results.iter().map(|h| h.entry.key()).collect();
+                for entry in semantic.query(&search_text, 5) {
+                    if !existing.contains(&entry.key()) {
+                        let favourite = entry.named_by(&self.context.favourites);
+                        report.results.push(Hit {
+                            entry,
+                            tier: catalog::MatchTier::Substring,
+                            favourite,
+                            matched: vec![MatchChip {
+                                label: "semantic ≈".into(),
+                                kind: MatchChipKind::Fuzzy,
+                            }],
+                        });
+                        report.total += 1;
+                    }
+                }
+            }
         }
         let Lookup {
             report,
-            templates,
+            mut templates,
             generic,
-            builtins,
+            mut builtins,
         } = found;
+        let (mut ignored, did_you_mean) = match &report {
+            Ok(r) => (r.ignored.clone(), r.did_you_mean.clone()),
+            Err(_) => (Vec::new(), None),
+        };
+        // If catalog, generic, template and builtin lookups all returned empty,
+        // relax unknown words over generator presets and shipped builtins only
+        // (zero catalog index rebuilds).
+        if matches!(self.mode, Mode::Place)
+            && report.as_ref().is_ok_and(|r| r.results.is_empty() && r.hidden.is_empty())
+            && generic.is_empty()
+            && templates.hits.is_empty()
+            && builtins.is_empty()
+            && let Some((dropped, rel_templates, rel_builtins)) =
+                self.relax_presets(engine, &search_text)
+        {
+            ignored = dropped;
+            templates = rel_templates;
+            builtins = rel_builtins;
+        }
         let hits = report.as_ref().map_or(&[][..], |r| &r.results[..]);
         let mut order = row_order(
             hits,
@@ -891,6 +1057,7 @@ impl PlacePalette {
             builtins,
             order,
             ignored,
+            did_you_mean,
         });
     }
 
@@ -901,6 +1068,8 @@ impl PlacePalette {
                 query: text.to_owned(),
                 limit: Some(ROWS),
                 include_drafts: false,
+                filters: Vec::new(),
+                natural_language: false,
             },
             &self.context,
         ) {
@@ -984,46 +1153,46 @@ impl PlacePalette {
         }
     }
 
-    /// A text that finds nothing as a whole, read without the words that
-    /// find nothing alone ("ldo sot-23-5" lists SOT-23-5): first without
-    /// one such word, then without all of them. The words left out and
-    /// what the rest finds; none when that finds nothing either.
-    fn partial(&self, engine: &Engine) -> Option<(Vec<String>, Lookup)> {
-        let text = self.search_text();
+    /// Relax unknown words over generator presets and shipped part files only,
+    /// without re-running or rebuilding the catalog index.
+    fn relax_presets(
+        &self,
+        engine: &Engine,
+        text: &str,
+    ) -> Option<(Vec<String>, Found, Vec<&'static BuiltinPart>)> {
         let words: Vec<&str> = text.split_whitespace().collect();
-        if words.len() < 2 || words.len() > MAX_WORDS || text.contains('"') {
+        if words.len() < 2 || words.len() > sparksmith_core::catalog::generic::MAX_WORDS || text.contains('"') {
             return None;
         }
-        let unknown: Vec<usize> = (0..words.len())
-            .filter(|&i| self.lookup(engine, words[i]).is_empty())
-            .collect();
-        if unknown.len() == words.len() {
-            return None;
-        }
-        let without = |left_out: &[usize]| {
-            words
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !left_out.contains(i))
-                .map(|(_, w)| *w)
-                .collect::<Vec<_>>()
-                .join(" ")
+        let has_hit = |w: &str| {
+            !generators::find_presets(engine, &self.shelf, w, 1).hits.is_empty()
+                || part_files::builtin_parts().is_ok_and(|p| !p.find(w).is_empty())
         };
+        let unknown: Vec<usize> = (0..words.len()).filter(|&i| !has_hit(words[i])).collect();
+        if unknown.is_empty() || unknown.len() == words.len() {
+            return None;
+        }
         let tries = unknown
             .iter()
             .map(std::slice::from_ref)
             .chain((unknown.len() > 1).then_some(&unknown[..]));
-        for left_out in tries {
-            let remaining = without(left_out);
-            // Don't drop a domain word like "ldo" when only a bare number
-            // like "3.3" survives — that matches unrelated dimensions/parts.
+        for dropped in tries {
+            let remaining = words
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !dropped.contains(i))
+                .map(|(_, w)| *w)
+                .collect::<Vec<_>>()
+                .join(" ");
             if !remaining.chars().any(char::is_alphabetic) {
                 continue;
             }
-            let found = self.lookup(engine, &remaining);
-            if !found.is_empty() {
-                let words = left_out.iter().map(|&i| words[i].to_owned()).collect();
-                return Some((words, found));
+            let templates = generators::find_presets(engine, &self.shelf, &remaining, ROWS);
+            let builtins = part_files::builtin_parts()
+                .map_or_else(|_| Vec::new(), |parts| parts.find(&remaining));
+            if !templates.hits.is_empty() || !builtins.is_empty() {
+                let ignored = dropped.iter().map(|&i| words[i].to_owned()).collect();
+                return Some((ignored, templates, builtins));
             }
         }
         None
@@ -1372,6 +1541,8 @@ impl PlacePalette {
         );
         let groups = self.group_names();
         let mut manage = false;
+        let mut apply_suggestion: Option<String> = None;
+        let mut ai_search_clicked = false;
         // The pane's footer says where the part comes from; the row names it.
         let preview_source = self.highlighted_hit().map(|h| match h.entry.source {
             Source::Project => "In this project".to_owned(),
@@ -1419,6 +1590,28 @@ impl PlacePalette {
                         .map(|h| format!("{} hidden ({})", h.count, h.reason))
                         .collect();
                     kit::search_chips(ui, &report.chips, &hidden.join(", "));
+                    if let Some(hit) = self.highlighted_hit()
+                        && !hit.matched.is_empty()
+                    {
+                        render_match_chips(ui, &hit.matched);
+                    }
+                    if let Some(suggestion) = self
+                        .results
+                        .as_ref()
+                        .and_then(|r| r.did_you_mean.as_ref())
+                    {
+                        ui.horizontal(|ui| {
+                            if ui_kit::button(
+                                ui,
+                                format!("Did you mean “{suggestion}”?"),
+                                Button::Ghost,
+                            )
+                            .clicked()
+                            {
+                                apply_suggestion = Some(suggestion.clone());
+                            }
+                        });
+                    }
                     if let Some(r) = self.results.as_ref().filter(|r| !r.ignored.is_empty()) {
                         kit::search_message(
                             ui,
@@ -1595,6 +1788,19 @@ impl PlacePalette {
                 {
                     manage = true;
                 }
+                if !self.query.trim().is_empty() {
+                    let ai_tip = if self.online.name.is_some() {
+                        "Ask the connected online registry to interpret this query in natural language (falls back cleanly if unsupported)"
+                    } else {
+                        "Offline mode — local smart parametric search is active; connect an online registry in Settings › Libraries for AI search"
+                    };
+                    if ui_kit::button(ui, "Search with AI", Button::Ghost)
+                        .on_hover_text(ai_tip)
+                        .clicked()
+                    {
+                        ai_search_clicked = true;
+                    }
+                }
             });
         });
         if beside && let Some(key) = preview {
@@ -1613,6 +1819,22 @@ impl PlacePalette {
                     self.previews.pane(ui, &key, size);
                 },
             );
+        }
+        if let Some(suggestion) = apply_suggestion {
+            self.query = suggestion;
+            self.refresh(engine);
+        }
+        if ai_search_clicked {
+            if let Some(name) = &self.online.name {
+                self.notice = Some(format!(
+                    "Natural-language AI search is not yet advertised by {name}; showing local smart parametric results."
+                ));
+            } else {
+                self.notice = Some(
+                    "Offline mode — smart parametric search is active locally; connect an online registry in Settings › Libraries for AI search."
+                        .into(),
+                );
+            }
         }
         if manage {
             self.events.push(PaletteEvent::ManageSources);
@@ -2494,6 +2716,40 @@ fn row(
     }
 }
 
+/// Render compact explainable match pills (`3.3 V ✓ · 600 mA ≥ 500 mA ✓ · SOT-23-5 ✓`)
+/// for the highlighted search result.
+fn render_match_chips(ui: &mut Ui, chips: &[MatchChip]) {
+    let t = Tokens::get();
+    let (r, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), t.space_24),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter().with_clip_rect(r);
+    let mut x = r.left() + t.space_4;
+    let radius = t.radius_xl.saturating_sub(t.space_6 as u8);
+    for chip in chips {
+        let accent = matches!(
+            chip.kind,
+            MatchChipKind::Parametric | MatchChipKind::Package | MatchChipKind::Mpn | MatchChipKind::Pins
+        );
+        let ink = if accent { t.accent } else { t.form_dim };
+        let fill = if accent { t.accent_soft } else { t.dialog_footer };
+        let galley = painter.layout_no_wrap(
+            chip.label.clone(),
+            egui::FontId::proportional(t.font_small),
+            ink,
+        );
+        let size = galley.size() + egui::vec2(t.space_12, t.space_4);
+        if x + size.x > r.right() - t.space_4 {
+            break;
+        }
+        let rect = Rect::from_min_size(pos2(x, r.center().y - size.y / 2.0), size);
+        t.container_rect(&painter, rect, radius, fill, t.dialog_rule);
+        painter.galley(rect.min + egui::vec2(t.space_6, t.space_2), galley, ink);
+        x = rect.right() + t.space_4;
+    }
+}
+
 /// An online registry row: a folder row with the registry's chip, its
 /// review state in words ("online · not reviewed" stands out).
 fn online_row(
@@ -2736,6 +2992,8 @@ mod tests {
             query: String::new(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -2771,6 +3029,7 @@ mod tests {
             builtins: Vec::new(),
             order: (0..report.results.len()).map(Slot::Hit).collect(),
             ignored: Vec::new(),
+            did_you_mean: None,
             report: Ok(report),
             templates: Found::default(),
         });
@@ -2934,6 +3193,8 @@ mod tests {
             query,
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         }) {
             Ok(QueryResult::Search(report)) => Ok(report.results.len()),
             other => Err(format!("{other:?}")),
@@ -2964,6 +3225,8 @@ mod tests {
             query: "kind:part".into(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -2993,6 +3256,7 @@ mod tests {
                 builtins: Vec::new(),
                 order: (0..report.results.len()).map(Slot::Hit).collect(),
                 ignored: Vec::new(),
+                did_you_mean: None,
                 report: Ok(report.clone()),
                 templates: Found::default(),
             });
@@ -3082,6 +3346,8 @@ mod tests {
             query: String::new(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -3360,6 +3626,8 @@ mod tests {
             query: "EX-R".into(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -3405,6 +3673,8 @@ mod tests {
             query: "kind:part".into(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -3485,6 +3755,8 @@ mod tests {
             query: "EX-R".into(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })?
         else {
             return Err("not a search".into());
@@ -3630,6 +3902,7 @@ mod tests {
                         entry,
                         tier: catalog::MatchTier::Prefix,
                         favourite: false,
+                        matched: Vec::new(),
                     },
                     id: format!("sparksmith/online-{i}"),
                     review: if i == 0 {

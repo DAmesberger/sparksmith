@@ -1910,7 +1910,25 @@ impl Session {
                     other => other,
                 };
                 let searched = match &query {
-                    Query::Search { query, limit, .. } => Some((query.clone(), *limit)),
+                    Query::Search {
+                        query,
+                        limit,
+                        filters,
+                        natural_language,
+                        ..
+                    } => {
+                        let combined = if filters.is_empty() {
+                            query.clone()
+                        } else {
+                            let mut parts = Vec::with_capacity(1 + filters.len());
+                            if !query.trim().is_empty() {
+                                parts.push(query.clone());
+                            }
+                            parts.extend(filters.iter().filter(|f| !f.trim().is_empty()).cloned());
+                            parts.join(" ")
+                        };
+                        Some((combined, *limit, *natural_language))
+                    }
                     _ => None,
                 };
                 let summarised = matches!(query, Query::CheckDrafts { detail: false });
@@ -1922,10 +1940,10 @@ impl Session {
                     &self.sources.context(),
                     Some(&sparksmith_solidcraft::footprint::SketchEvaluator),
                 )?)?;
-                if let Some((text, limit)) = searched {
+                if let Some((text, limit, natural_language)) = searched {
                     self.add_shipped(&text, &mut reply);
                     self.add_generic(&text, &mut reply);
-                    self.add_online(&text, limit, &mut reply);
+                    self.add_online(&text, limit, natural_language, &mut reply);
                 }
                 if summarised {
                     reply::summarise_finding_objects(&mut reply["result"]);

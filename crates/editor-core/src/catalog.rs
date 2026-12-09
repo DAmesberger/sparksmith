@@ -10,8 +10,10 @@
 //! from the field definitions and quantity kinds the data carries.
 pub mod generic;
 pub mod models;
+pub mod package_norm;
 pub mod preview;
 mod query;
+pub mod rank;
 pub mod synthetic;
 
 pub use query::{
@@ -19,6 +21,7 @@ pub use query::{
     PITCH_TOLERANCE_MM, QueryError, RESERVED, SizeSystem, Term, Test, Vocabulary, VocabularyField,
     VocabularyKind, fold, parse, parse_query, term_spans,
 };
+pub use rank::{MatchChip, MatchChipKind};
 mod shape;
 pub mod words;
 pub use shape::PackageShape;
@@ -1044,6 +1047,20 @@ impl Folded {
     }
 
     fn text_tier(&self, text: &str) -> Option<MatchTier> {
+        let is_plain_chip = (4..=5).contains(&text.len()) && text.bytes().all(|b| b.is_ascii_digit());
+        let other_matches = || {
+            if is_plain_chip {
+                let metric_phrase = format!("{text} metric");
+                let metric_short = format!("{text}m");
+                let scrubbed = self
+                    .other
+                    .replace(&metric_phrase, "")
+                    .replace(&metric_short, "");
+                words::starts_word(&scrubbed, text)
+            } else {
+                words::starts_word(&self.other, text)
+            }
+        };
         if self.name == text || self.lineage == text || self.mpn.as_deref() == Some(text) {
             Some(MatchTier::Exact)
         } else if self.name.starts_with(text)
@@ -1052,7 +1069,7 @@ impl Folded {
             Some(MatchTier::Prefix)
         } else if self.words.iter().any(|w| w == text) {
             Some(MatchTier::Word)
-        } else if words::starts_word(&self.name, text) || words::starts_word(&self.other, text) {
+        } else if words::starts_word(&self.name, text) || other_matches() {
             Some(MatchTier::Substring)
         } else if words::starts_word(&self.fields, text) {
             Some(MatchTier::Field)
@@ -1070,6 +1087,15 @@ fn field_hit(entry: &CatalogEntry, test: &FieldTest) -> bool {
             .fields
             .iter()
             .any(|f| f.field == test.field && meets(f, test))
+}
+
+/// The matching [`EntryField`] when `entry` satisfies `test` through a concrete
+/// field value (rather than a generic `takes` placeholder).
+fn field_match<'a>(entry: &'a CatalogEntry, test: &FieldTest) -> Option<&'a EntryField> {
+    entry
+        .fields
+        .iter()
+        .find(|f| f.field == test.field && meets(f, test))
 }
 
 /// A test on one entry value. On a Part's rated value an equality (`:` or a
@@ -1147,91 +1173,289 @@ fn requirement_of(
     })
 }
 
-/// The worst tier over the text terms, or `None` when a term fails.
-/// What each text term of `query` also means ([`words::meanings`]), in term
-/// order; empty for other terms. Read once per search.
-fn meanings_of(query: &CatalogQuery) -> Vec<Vec<String>> {
+/// What each text term of `query` also means ([`words::expanded_meanings`]),
+/// in term order; empty for other terms. Read once per search.
+fn meanings_of(query: &CatalogQuery) -> Vec<Vec<words::Meaning>> {
     query
         .terms
         .iter()
         .map(|term| match term {
-            Term::Text { text } => words::meanings(text),
+            Term::Text { text } => words::expanded_meanings(text),
             _ => Vec::new(),
         })
         .collect()
 }
 
-fn tier(
+/// Fuzzy override for one text term during typo/fuzzy-MPN fallback.
+enum FuzzyOverride {
+    Word {
+        corrected: String,
+        meanings: Vec<words::Meaning>,
+    },
+    CompactMpns(Vec<String>),
+}
+
+/// Result of evaluating one entry against a query.
+struct EvalHit {
+    tier: MatchTier,
+    score: f64,
+    chips: Vec<MatchChip>,
+}
+
+/// Query evaluation context shared across entries in one search pass.
+struct EvalPlan<'a> {
+    query: &'a CatalogQuery,
+    meanings: &'a [Vec<words::Meaning>],
+    overrides: &'a BTreeMap<usize, FuzzyOverride>,
+    skip: &'a [usize],
+}
+
+fn evaluate(
     entry: &CatalogEntry,
     folded: &Folded,
-    query: &CatalogQuery,
-    meanings: &[Vec<String>],
-) -> Option<MatchTier> {
-    let mut worst = None::<MatchTier>;
-    let mut text_seen = false;
+    doc_idx: usize,
+    rank: &rank::RankIndex,
+    plan: &EvalPlan<'_>,
+) -> Option<EvalHit> {
+    let query = plan.query;
+    let meanings = plan.meanings;
+    let overrides = plan.overrides;
+    let skip = plan.skip;
+    let mut text_worst = None::<MatchTier>;
+    let mut value_worst = None::<MatchTier>;
+    let mut score = 0.0f64;
+    let mut chips: Vec<MatchChip> = Vec::new();
+    let active_count = query.terms.len().saturating_sub(skip.len());
+
     for (k, term) in query.terms.iter().enumerate() {
-        let tier = match term {
-            // A word or one it also means, the best of them.
-            Term::Text { text } => Some(
-                meanings
-                    .get(k)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|m| folded.text_tier(m))
-                    .min()
-                    .or_else(|| folded.text_tier(text))?,
-            ),
-            Term::Value { text, readings } => Some(
-                folded
-                    .text_tier(text)
-                    .filter(|t| *t < MatchTier::Field)
-                    .or_else(|| {
-                        readings
+        if skip.contains(&k) {
+            continue;
+        }
+        match term {
+            Term::Text { text } => {
+                let mut matched_tier: Option<MatchTier> = None;
+                let mut term_score = 0.0f64;
+                let mut term_chip: Option<MatchChip> = None;
+
+                // 1. Direct & expanded ontology meanings.
+                let term_meanings = meanings.get(k).map_or(&[][..], Vec::as_slice);
+                for m in term_meanings {
+                    if let Some(t) = folded.text_tier(&m.text) {
+                        let better = matched_tier.is_none_or(|cur| t < cur);
+                        if better {
+                            matched_tier = Some(t);
+                            if m.is_synonym {
+                                term_chip = Some(MatchChip {
+                                    label: format!("{} ✓", m.text),
+                                    kind: MatchChipKind::Synonym,
+                                });
+                            } else {
+                                term_chip = None;
+                            }
+                        }
+                    }
+                }
+                if matched_tier.is_none()
+                    && let Some(t) = folded.text_tier(text)
+                {
+                    matched_tier = Some(t);
+                }
+                if matched_tier.is_some() {
+                    let (bm, via_syn) = rank.bm25f_meanings(doc_idx, term_meanings);
+                    term_score = bm;
+                    if via_syn
+                        && term_chip.is_none()
+                        && let Some(syn) = term_meanings
                             .iter()
-                            .any(|r| field_hit(entry, r))
-                            .then_some(MatchTier::Field)
-                    })
-                    .or_else(|| folded.text_tier(text))?,
-            ),
+                            .find(|m| m.is_synonym && folded.text_tier(&m.text).is_some())
+                    {
+                        term_chip = Some(MatchChip {
+                            label: format!("{} ✓", syn.text),
+                            kind: MatchChipKind::Synonym,
+                        });
+                    }
+                }
+
+                // 2. Package alias / family / PackageShape body normalization (`0603` <-> `1608M`, `SOT-23` -> `SOT-23-5`/`SOT25`).
+                if let Some(pkg) = package_norm::match_entry(&entry.packages, &entry.shapes, text) {
+                    let pkg_tier = if entry.packages.iter().any(|p| fold(p) == *text) {
+                        MatchTier::Word
+                    } else {
+                        MatchTier::Substring
+                    };
+                    if matched_tier.is_none_or(|cur| pkg_tier < cur) {
+                        matched_tier = Some(pkg_tier);
+                    }
+                    term_score = term_score.max(3.0);
+                    term_chip = Some(MatchChip {
+                        label: format!("{pkg} ✓"),
+                        kind: MatchChipKind::Package,
+                    });
+                }
+
+                // 3. Compact MPN match (`AP2112K33` -> `AP2112K-3.3TRG1`).
+                let compact_q = package_norm::compact(text);
+                if rank.compact_mpn_matches(doc_idx, &compact_q) {
+                    let mpn_tier = if rank
+                        .docs
+                        .get(doc_idx)
+                        .and_then(|d| d.compact_mpn.as_deref())
+                        .is_some_and(|m| m == compact_q)
+                    {
+                        MatchTier::Exact
+                    } else {
+                        MatchTier::Prefix
+                    };
+                    if matched_tier.is_none_or(|cur| mpn_tier < cur) {
+                        matched_tier = Some(mpn_tier);
+                    }
+                    term_score = term_score.max(6.0);
+                    let mpn_label = entry.mpn.as_deref().unwrap_or(&entry.name);
+                    term_chip = Some(MatchChip {
+                        label: format!("{mpn_label} ✓"),
+                        kind: MatchChipKind::Mpn,
+                    });
+                }
+
+                // 4. Fuzzy override (only populated during typo / fuzzy-MPN fallback pass).
+                if matched_tier.is_none()
+                    && let Some(ov) = overrides.get(&k)
+                {
+                    match ov {
+                        FuzzyOverride::Word {
+                            corrected,
+                            meanings: ov_meanings,
+                        } => {
+                            let best_t = ov_meanings
+                                .iter()
+                                .filter_map(|m| folded.text_tier(&m.text))
+                                .min()
+                                .or_else(|| folded.text_tier(corrected));
+                            if let Some(t) = best_t {
+                                matched_tier = Some(t.max(MatchTier::Substring));
+                                let (bm, _) = rank.bm25f_meanings(doc_idx, ov_meanings);
+                                term_score = bm * 0.7;
+                                term_chip = Some(MatchChip {
+                                    label: format!("≈ {corrected}"),
+                                    kind: MatchChipKind::Fuzzy,
+                                });
+                            }
+                        }
+                        FuzzyOverride::CompactMpns(mpns) => {
+                            let doc_mpn = rank
+                                .docs
+                                .get(doc_idx)
+                                .and_then(|d| d.compact_mpn.as_deref());
+                            let doc_name = rank.docs.get(doc_idx).map(|d| d.compact_name.as_str());
+                            if mpns
+                                .iter()
+                                .any(|m| doc_mpn == Some(m.as_str()) || doc_name == Some(m.as_str()))
+                            {
+                                matched_tier = Some(MatchTier::Substring);
+                                term_score = 4.2;
+                                let label = entry.mpn.as_deref().unwrap_or(&entry.name);
+                                term_chip = Some(MatchChip {
+                                    label: format!("≈ {label}"),
+                                    kind: MatchChipKind::Fuzzy,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                let t = matched_tier?;
+                text_worst = Some(text_worst.map_or(t, |w| w.max(t)));
+                score += term_score;
+                if let Some(chip) = term_chip {
+                    rank::push_chip(&mut chips, chip);
+                }
+            }
+            Term::Value { text, readings } => {
+                // Check parametric field readings first to capture tightness bonus & match chip.
+                let mut best_param: Option<(f64, MatchChip)> = None;
+                let mut takes_matched = false;
+                for r in readings {
+                    if let Some(f) = field_match(entry, r) {
+                        let (ps, chip) = rank::parametric_score_and_chip(f, r);
+                        if best_param.as_ref().is_none_or(|(b, _)| ps > *b) {
+                            best_param = Some((ps, chip));
+                        }
+                    } else if entry.takes.contains(&r.field) {
+                        takes_matched = true;
+                    }
+                }
+                let text_hit = folded.text_tier(text);
+                let term_tier = match (text_hit, best_param.is_some() || takes_matched) {
+                    (Some(t), _) if t < MatchTier::Field => Some(t),
+                    (_, true) => Some(MatchTier::Field),
+                    (Some(t), false) => Some(t),
+                    (None, false) => None,
+                }?;
+                value_worst = Some(value_worst.map_or(term_tier, |w| w.max(term_tier)));
+                if let Some((ps, chip)) = best_param {
+                    score += ps;
+                    rank::push_chip(&mut chips, chip);
+                } else if takes_matched {
+                    score += 0.5;
+                }
+                if text_hit.is_some() {
+                    let text_meanings = words::expanded_meanings(text);
+                    let (bm, _) = rank.bm25f_meanings(doc_idx, &text_meanings);
+                    score += bm * 0.5;
+                }
+            }
             Term::Field { tests, .. } => {
-                if !tests.iter().any(|t| field_hit(entry, t)) {
+                let mut best_param: Option<(f64, MatchChip)> = None;
+                let mut matched = false;
+                for t in tests {
+                    if let Some(f) = field_match(entry, t) {
+                        matched = true;
+                        let (ps, chip) = rank::parametric_score_and_chip(f, t);
+                        if best_param.as_ref().is_none_or(|(b, _)| ps > *b) {
+                            best_param = Some((ps, chip));
+                        }
+                    } else if entry.takes.contains(&t.field) {
+                        matched = true;
+                    }
+                }
+                if !matched {
                     return None;
                 }
-                None
+                if let Some((ps, chip)) = best_param {
+                    score += ps;
+                    rank::push_chip(&mut chips, chip);
+                }
             }
             Term::Package { text } => {
-                if !entry
-                    .packages
-                    .iter()
-                    .any(|p| fold(p).contains(text.as_str()))
-                {
-                    return None;
-                }
-                None
+                let pkg = package_norm::match_entry(&entry.packages, &entry.shapes, text)?;
+                score += 3.0;
+                rank::push_chip(
+                    &mut chips,
+                    MatchChip {
+                        label: format!("{pkg} ✓"),
+                        kind: MatchChipKind::Package,
+                    },
+                );
             }
             Term::Has { badge, present } => {
                 if entry.badges.get(*badge) != *present {
                     return None;
                 }
-                None
             }
             Term::Project => {
                 if entry.source != Source::Project {
                     return None;
                 }
-                None
             }
             Term::Library => {
                 if !matches!(entry.source, Source::Library(_)) {
                     return None;
                 }
-                None
             }
             Term::Online => {
                 if !matches!(entry.source, Source::Online(_)) {
                     return None;
                 }
-                None
             }
             Term::Components | Term::Parts => {
                 let kind = match term {
@@ -1241,39 +1465,47 @@ fn tier(
                 if entry.kind != kind {
                     return None;
                 }
-                None
             }
             Term::Mpn { text } => {
-                if !folded
+                let compact_q = package_norm::compact(text);
+                let direct = folded
                     .mpn
                     .as_ref()
-                    .is_some_and(|m| m.contains(text.as_str()))
-                {
+                    .is_some_and(|m| m.contains(text.as_str()));
+                let compact_hit = !direct && rank.compact_mpn_matches(doc_idx, &compact_q);
+                if !direct && !compact_hit {
                     return None;
                 }
-                None
+                score += 6.0;
+                if let Some(mpn) = &entry.mpn {
+                    rank::push_chip(
+                        &mut chips,
+                        MatchChip {
+                            label: format!("{mpn} ✓"),
+                            kind: MatchChipKind::Mpn,
+                        },
+                    );
+                }
             }
             Term::Implements {
                 component,
                 revision,
             } => {
-                let meets = |c: &ComponentRef| {
+                let meets_comp = |c: &ComponentRef| {
                     c.id == *component && revision.is_none_or(|r| c.revision == r)
                 };
                 let pinned = match entry.source {
-                    Source::Project => entry.implements.as_ref().is_some_and(meets),
-                    _ => entry.fits.iter().any(meets),
+                    Source::Project => entry.implements.as_ref().is_some_and(meets_comp),
+                    _ => entry.fits.iter().any(meets_comp),
                 };
                 if !pinned {
                     return None;
                 }
-                None
             }
             Term::Pins { .. } | Term::Pitch { .. } | Term::Body { .. } => {
                 if !entry.shapes.iter().any(|s| s.meets(term)) {
                     return None;
                 }
-                None
             }
             Term::Generator { text } => {
                 let made = entry.generated.as_ref().is_some_and(|g| {
@@ -1284,7 +1516,6 @@ fn tier(
                 if !made {
                     return None;
                 }
-                None
             }
             // A component's package carries labels, not size codes: a code
             // in one system matches the label text, as `pkg:` does.
@@ -1296,22 +1527,29 @@ fn tier(
                 {
                     return None;
                 }
-                None
             }
-        };
-        if let Some(tier) = tier {
-            text_seen = true;
-            worst = Some(worst.map_or(tier, |w| w.max(tier)));
+            Term::PinHint { count, .. } => {
+                if let Some((bonus, chip)) = rank::pin_hint_score_and_chip(entry, *count) {
+                    score += bonus;
+                    rank::push_chip(&mut chips, chip);
+                } else if active_count <= 1 {
+                    // Only term in the query: require a pin match.
+                    return None;
+                }
+            }
         }
     }
-    if text_seen {
-        worst
-    } else {
-        Some(MatchTier::Filter)
-    }
+
+    let tier = rank::combine_tiers(text_worst, value_worst);
+    score += rank::completeness_boost(entry);
+    Some(EvalHit { tier, score, chips })
 }
 
 pub use sparksmith_parts_contract::documents::Hidden;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// One ranked result.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -1319,6 +1557,9 @@ pub struct Hit {
     pub entry: CatalogEntry,
     pub tier: MatchTier,
     pub favourite: bool,
+    /// Compact explanations of why this entry matched the query.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<MatchChip>,
 }
 
 /// `library.search`: ranked results and how the query was read.
@@ -1330,6 +1571,16 @@ pub struct SearchReport {
     pub total: usize,
     pub hidden: Vec<Hidden>,
     pub results: Vec<Hit>,
+    /// True when the primary strict query returned zero hits and a typo-corrected
+    /// or relaxed fallback produced these results.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relaxed: bool,
+    /// Suggested corrected query text when typo fallback fired.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did_you_mean: Option<String>,
+    /// Query terms dropped by relaxed fallback when strict matching returned zero hits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored: Vec<String>,
 }
 
 /// Search parameters beyond the query text.
@@ -1356,10 +1607,12 @@ impl Default for SearchOptions {
     }
 }
 
-/// Entries with their folded text and the vocabulary their fields use.
+/// Entries with their folded text, pre-built BM25F/trigram ranking index,
+/// and the vocabulary their fields use.
 pub struct Index {
     entries: Vec<CatalogEntry>,
     folded: Vec<Folded>,
+    rank: rank::RankIndex,
     vocabulary: Vocabulary,
 }
 
@@ -1371,9 +1624,11 @@ impl Index {
             )));
         }
         let folded = entries.iter().map(Folded::of).collect();
+        let rank = rank::RankIndex::build(&entries);
         Ok(Self {
             entries,
             folded,
+            rank,
             vocabulary,
         })
     }
@@ -1476,24 +1731,32 @@ impl Index {
         parse_query(text, &self.vocabulary)
     }
 
-    /// Indices of matching visible entries with their tiers, and the hidden
-    /// counts.
-    fn matching(
+    /// Indices of matching visible entries with their evaluation details, and
+    /// the hidden counts.
+    fn matching_with(
         &self,
         query: &CatalogQuery,
+        meanings: &[Vec<words::Meaning>],
+        overrides: &BTreeMap<usize, FuzzyOverride>,
+        skip: &[usize],
         include_drafts: bool,
-    ) -> (Vec<(usize, MatchTier)>, Vec<Hidden>) {
+    ) -> (Vec<(usize, EvalHit)>, Vec<Hidden>) {
         let mut out = Vec::new();
         let mut drafts = 0usize;
-        let meanings = meanings_of(query);
+        let plan = EvalPlan {
+            query,
+            meanings,
+            overrides,
+            skip,
+        };
         for (i, (entry, folded)) in self.entries.iter().zip(&self.folded).enumerate() {
-            let Some(tier) = tier(entry, folded, query, &meanings) else {
+            let Some(eval) = evaluate(entry, folded, i, &self.rank, &plan) else {
                 continue;
             };
             if entry.revision.is_none() && !include_drafts {
                 drafts += 1;
             } else {
-                out.push((i, tier));
+                out.push((i, eval));
             }
         }
         let hidden = (drafts > 0)
@@ -1506,16 +1769,169 @@ impl Index {
         (out, hidden)
     }
 
-    /// Ranked results: match tier, then used in this project, favourite,
-    /// recently used, then folded name, source and lineage. Equal inputs
-    /// always give the same order.
+    fn matching(
+        &self,
+        query: &CatalogQuery,
+        include_drafts: bool,
+    ) -> (Vec<(usize, EvalHit)>, Vec<Hidden>) {
+        let meanings = meanings_of(query);
+        self.matching_with(query, &meanings, &BTreeMap::new(), &[], include_drafts)
+    }
+
+    /// Whether a single term at `idx` matches at least one entry on its own.
+    fn term_matches_any(
+        &self,
+        query: &CatalogQuery,
+        meanings: &[Vec<words::Meaning>],
+        idx: usize,
+        include_drafts: bool,
+    ) -> bool {
+        let skip: Vec<usize> = (0..query.terms.len()).filter(|&k| k != idx).collect();
+        let (found, _) = self.matching_with(query, meanings, &BTreeMap::new(), &skip, include_drafts);
+        !found.is_empty()
+    }
+
+    /// Ranked results: match tier, field-weighted BM25F, parametric tightness,
+    /// completeness, and project usage/favourite/recency priors, then folded
+    /// name, source and lineage. Equal inputs always give the same order.
     pub fn search(
         &self,
         query: &CatalogQuery,
         context: &CatalogContext,
         options: SearchOptions,
     ) -> SearchReport {
-        let (mut matched, hidden) = self.matching(query, options.include_drafts);
+        let meanings = meanings_of(query);
+        let empty_overrides = BTreeMap::new();
+        let (mut matched, mut hidden) =
+            self.matching_with(query, &meanings, &empty_overrides, &[], options.include_drafts);
+        let mut relaxed = false;
+        let mut did_you_mean: Option<String> = None;
+        let mut ignored: Vec<String> = Vec::new();
+
+        // Fallback 1: typo / fuzzy-MPN recovery when strict query returns 0 hits.
+        if matched.is_empty()
+            && query
+                .terms
+                .iter()
+                .any(|t| matches!(t, Term::Text { .. }))
+        {
+            let mut overrides: BTreeMap<usize, FuzzyOverride> = BTreeMap::new();
+            let mut suggestion_parts: Vec<String> = Vec::new();
+            let mut any_word_suggestion = false;
+            for (k, term) in query.terms.iter().enumerate() {
+                match term {
+                    Term::Text { text } => {
+                        if self.term_matches_any(query, &meanings, k, options.include_drafts) {
+                            suggestion_parts.push(text.clone());
+                        } else if let Some((corrected, _)) = self.rank.suggest_word(text) {
+                            any_word_suggestion = true;
+                            suggestion_parts.push(corrected.clone());
+                            overrides.insert(
+                                k,
+                                FuzzyOverride::Word {
+                                    meanings: words::expanded_meanings(&corrected),
+                                    corrected,
+                                },
+                            );
+                        } else {
+                            let compact_q = package_norm::compact(text);
+                            let fuzzy_mpns = self.rank.fuzzy_mpn_matches(&compact_q);
+                            if !fuzzy_mpns.is_empty() {
+                                overrides.insert(k, FuzzyOverride::CompactMpns(fuzzy_mpns));
+                            }
+                            suggestion_parts.push(text.clone());
+                        }
+                    }
+                    Term::Value { text, .. } | Term::PinHint { text, .. } => {
+                        suggestion_parts.push(text.clone());
+                    }
+                    other => {
+                        suggestion_parts.push(other.chip());
+                    }
+                }
+            }
+            if !overrides.is_empty() {
+                let (fuzzy_matched, fuzzy_hidden) = self.matching_with(
+                    query,
+                    &meanings,
+                    &overrides,
+                    &[],
+                    options.include_drafts,
+                );
+                if !fuzzy_matched.is_empty() {
+                    matched = fuzzy_matched;
+                    hidden = fuzzy_hidden;
+                    relaxed = true;
+                    if any_word_suggestion {
+                        did_you_mean = Some(suggestion_parts.join(" "));
+                    }
+                }
+            }
+        }
+
+        // Fallback 2: relaxed drop of unmatched soft terms (single pass over the
+        // cached index; never drops explicit hard filters).
+        if matched.is_empty() && query.terms.len() >= 2 {
+            let unknown: Vec<usize> = query
+                .terms
+                .iter()
+                .enumerate()
+                .filter(|(k, t)| {
+                    !rank::is_hard_filter(t)
+                        && !self.term_matches_any(query, &meanings, *k, options.include_drafts)
+                })
+                .map(|(k, _)| k)
+                .collect();
+            if !unknown.is_empty() && unknown.len() < query.terms.len() {
+                let mut candidates: Vec<Vec<usize>> =
+                    unknown.iter().map(|&k| vec![k]).collect();
+                if unknown.len() > 1 {
+                    candidates.push(unknown.clone());
+                }
+                for dropped in candidates {
+                    // Require at least one remaining hard filter or alphabetic term so we
+                    // never drop "ldo" and leave only a bare number like "3.3".
+                    let meaningful_rest = query.terms.iter().enumerate().any(|(k, t)| {
+                        !dropped.contains(&k)
+                            && (rank::is_hard_filter(t)
+                                || match t {
+                                    Term::Text { text } | Term::Value { text, .. } => {
+                                        text.chars().any(char::is_alphabetic)
+                                    }
+                                    Term::PinHint { .. } => true,
+                                    _ => false,
+                                })
+                    });
+                    if !meaningful_rest {
+                        continue;
+                    }
+                    let (rel_matched, rel_hidden) = self.matching_with(
+                        query,
+                        &meanings,
+                        &empty_overrides,
+                        &dropped,
+                        options.include_drafts,
+                    );
+                    if !rel_matched.is_empty() {
+                        matched = rel_matched;
+                        hidden = rel_hidden;
+                        relaxed = true;
+                        ignored = dropped
+                            .iter()
+                            .filter_map(|&k| match query.terms.get(k) {
+                                Some(Term::Text { text } | Term::Value { text, .. } | Term::PinHint { text, .. }) => {
+                                    Some(text.clone())
+                                }
+                                Some(other) => Some(other.chip()),
+                                None => None,
+                            })
+                            .collect();
+                        break;
+                    }
+                }
+            }
+        }
+
         let total = matched.len();
         // A bare value's chip lists only the readings that found something,
         // so `10k` shows "Resistance = 10 kΩ or 10k", not every kind it
@@ -1544,19 +1960,29 @@ impl Index {
             .rev()
             .map(|(i, id)| (*id, i))
             .collect();
-        let key = |&(i, tier): &(usize, MatchTier)| {
-            let entry = &self.entries[i];
-            let recency = |k: &EntryKey| recent.get(k).copied().unwrap_or(usize::MAX);
-            (
-                tier,
-                entry.used == 0,
-                !entry.named_by(&context.favourites),
-                recency(&entry.key()).min(entry.user_key().as_ref().map_or(usize::MAX, recency)),
-            )
-        };
-        let compare = |a: &(usize, MatchTier), b: &(usize, MatchTier)| {
-            key(a)
-                .cmp(&key(b))
+
+        let scored: Vec<(usize, MatchTier, i64, bool, Vec<MatchChip>)> = matched
+            .into_iter()
+            .map(|(i, eval)| {
+                let entry = &self.entries[i];
+                let favourite = entry.named_by(&context.favourites);
+                let recency = |k: &EntryKey| recent.get(k).copied();
+                let recent_pos = match (recency(&entry.key()), entry.user_key().as_ref().and_then(recency)) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let total_score = eval.score + rank::prior_boost(entry, favourite, recent_pos);
+                (i, eval.tier, rank::quantize(total_score), favourite, eval.chips)
+            })
+            .collect();
+        let mut ranked = scored;
+
+        let compare = |a: &(usize, MatchTier, i64, bool, Vec<MatchChip>),
+                       b: &(usize, MatchTier, i64, bool, Vec<MatchChip>)| {
+            a.1.cmp(&b.1)
+                .then_with(|| b.2.cmp(&a.2))
                 .then_with(|| self.folded[a.0].name.cmp(&self.folded[b.0].name))
                 .then_with(|| self.entries[a.0].source.cmp(&self.entries[b.0].source))
                 .then_with(|| self.entries[a.0].key().cmp(&self.entries[b.0].key()))
@@ -1565,24 +1991,28 @@ impl Index {
         // The page ends `limit` after its offset; the results ranked before
         // it are ordered too, then skipped.
         let end = options.offset.saturating_add(limit);
-        if matched.len() > end {
-            matched.select_nth_unstable_by(end - 1, compare);
-            matched.truncate(end);
+        if ranked.len() > end {
+            ranked.select_nth_unstable_by(end - 1, compare);
+            ranked.truncate(end);
         }
-        matched.sort_unstable_by(compare);
-        matched.drain(..options.offset.min(matched.len()));
+        ranked.sort_unstable_by(compare);
+        ranked.drain(..options.offset.min(ranked.len()));
         SearchReport {
             chips,
             total,
             hidden,
-            results: matched
+            results: ranked
                 .into_iter()
-                .map(|(i, tier)| Hit {
+                .map(|(i, tier, _, favourite, matched)| Hit {
                     entry: self.entries[i].clone(),
                     tier,
-                    favourite: self.entries[i].named_by(&context.favourites),
+                    favourite,
+                    matched,
                 })
                 .collect(),
+            relaxed,
+            did_you_mean,
+            ignored,
         }
     }
 

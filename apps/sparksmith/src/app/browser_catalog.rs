@@ -224,6 +224,8 @@ fn search(
             query: text.into(),
             limit: Some(MAX_RESULTS),
             include_drafts: true,
+            filters: Vec::new(),
+            natural_language: false,
         },
         &feed.context,
     ) {
@@ -917,6 +919,8 @@ mod tests {
                     query: text.into(),
                     limit: Some(MAX_RESULTS),
                     include_drafts: true,
+                    filters: Vec::new(),
+                    natural_language: false,
                 },
                 &feed.context,
             )?
@@ -973,6 +977,8 @@ mod tests {
                 query: String::new(),
                 limit: Some(MAX_RESULTS),
                 include_drafts: true,
+                filters: Vec::new(),
+                natural_language: false,
             },
             &CatalogContext {
                 sources: vec![Arc::clone(&catalog)],

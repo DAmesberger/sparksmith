@@ -79,6 +79,18 @@ pub struct OnlineReport {
     pub took_us: u64,
 }
 
+/// Result of a Tier-2 natural-language search (`OnlineSource::search_nl`,
+/// `parts-contract 1.7` seam). Separate from [`OnlineReport`] so existing
+/// registry clients compile unchanged.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct OnlineNlReport {
+    pub report: OnlineReport,
+    /// Optional structured parametric query the registry interpreted the NL
+    /// request into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreted_query: Option<String>,
+}
+
 /// Who is signed in to the registry, as far as this computer knows:
 /// searching needs no account, downloading part data needs one.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -221,6 +233,13 @@ pub trait OnlineSource: Send + Sync {
     fn name(&self) -> String;
     /// `library.search` of `text` on the registry.
     fn search(&self, text: &str, limit: usize) -> Result<OnlineReport, String>;
+    /// Tier-2 natural-language search (`parts-contract 1.7` seam).
+    /// Defaults to `Ok(None)` so existing registry clients compile without
+    /// changes and callers degrade gracefully when offline or unsupported.
+    fn search_nl(&self, query: &str, limit: usize) -> Result<Option<OnlineNlReport>, String> {
+        let _ = (query, limit);
+        Ok(None)
+    }
     /// The checked bundle of a registry root; `Ok(None)` when `library` is
     /// not this registry's.
     fn bundle(
@@ -276,9 +295,23 @@ pub fn asks_online(text: &str) -> bool {
     })
 }
 
+/// Whether `text` explicitly restricts search to local sources (`src:project` or
+/// `src:library`), suppressing automatic online fallback.
+pub fn asks_local_only(text: &str) -> bool {
+    term_spans(text).is_ok_and(|spans| {
+        spans.into_iter().filter_map(|r| text.get(r)).any(|t| {
+            t.eq_ignore_ascii_case("src:project") || t.eq_ignore_ascii_case("src:library")
+        })
+    })
+}
+
+/// Minimum local catalog hits before automatic online fallback triggers when an
+/// online source is configured.
+pub const AUTO_ONLINE_THRESHOLD: usize = 5;
+
 impl Session {
     /// Install (or remove) the online registry `library.search` reaches
-    /// with `src:online`.
+    /// with `src:online` or automatic sparse-hit fallback.
     pub fn set_online(&mut self, online: Option<Arc<dyn OnlineSource>>) {
         self.online = online;
     }
@@ -288,22 +321,53 @@ impl Session {
         self.online.clone()
     }
 
-    /// Add the registry's rows to a `library.search` reply when the text
-    /// asks for them: after the local results, counted in `total`, with the
-    /// registry's facts under `online`. A registry that cannot answer is
-    /// reported there, never an error of the search.
-    pub(super) fn add_online(&self, text: &str, limit: Option<usize>, reply: &mut Value) {
-        if !asks_online(text) {
-            return;
-        }
+    /// Add the registry's rows to a `library.search` reply when:
+    /// - `src:online` is explicitly requested, OR
+    /// - `natural_language` is requested and an online source is configured, OR
+    /// - an online source is configured, the query is non-empty and not restricted
+    ///   to local sources (`src:project`/`src:library`), and local hits `< 5`.
+    ///
+    /// When no online source is configured (offline), normal queries return
+    /// untouched without error; only explicit `src:online` reports `NO_REGISTRY`.
+    pub(super) fn add_online(
+        &self,
+        text: &str,
+        limit: Option<usize>,
+        natural_language: bool,
+        reply: &mut Value,
+    ) {
+        let explicit = asks_online(text);
         let Some(online) = &self.online else {
-            reply["online"] = json!({"error": NO_REGISTRY});
+            if explicit {
+                reply["online"] = json!({"error": NO_REGISTRY});
+            }
             return;
         };
+        let local_total = reply["result"]["total"].as_u64().unwrap_or(0) as usize;
+        let auto_fallback = !text.trim().is_empty()
+            && !asks_local_only(text)
+            && local_total < AUTO_ONLINE_THRESHOLD;
+        if !explicit && !natural_language && !auto_fallback {
+            return;
+        }
         let limit = limit
             .unwrap_or(sparksmith_core::catalog::DEFAULT_LIMIT)
             .min(MAX_ONLINE_ROWS);
-        match online.search(text, limit) {
+        let nl_result = if natural_language {
+            match online.search_nl(text, limit) {
+                Ok(Some(nl)) => Some(Ok(nl)),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            }
+        } else {
+            None
+        };
+        let (outcome, interpreted_query) = match nl_result {
+            Some(Ok(nl)) => (Ok(nl.report), nl.interpreted_query),
+            Some(Err(err)) => (Err(err), None),
+            None => (online.search(text, limit), None),
+        };
+        match outcome {
             Ok(report) => {
                 let rows: Vec<Value> = report
                     .results
@@ -315,7 +379,7 @@ impl Session {
                     results.extend(rows);
                 }
                 reply["result"]["total"] = json!(total);
-                reply["online"] = json!({
+                let mut online_meta = json!({
                     "source": report.source,
                     "snapshot": report.snapshot,
                     "total": report.total,
@@ -327,6 +391,10 @@ impl Session {
                     })).collect::<Vec<_>>(),
                     "place": "act library.place_from_folder {library, lineage} (the entry's source library and source_lineage)",
                 });
+                if let Some(iq) = interpreted_query {
+                    online_meta["interpreted_query"] = json!(iq);
+                }
+                reply["online"] = online_meta;
             }
             Err(error) => {
                 reply["online"] = json!({"source": online.name(), "error": error});
@@ -494,6 +562,7 @@ mod tests {
                 entry,
                 tier: MatchTier::Filter,
                 favourite: false,
+                matched: Vec::new(),
             },
             searches: AtomicUsize::new(0),
             signed_in: std::sync::atomic::AtomicBool::new(true),
@@ -520,16 +589,29 @@ mod tests {
         assert!(none["result"]["online"]["error"].is_string(), "{none}");
         let fake = Arc::new(fake()?);
         session.set_online(Some(fake.clone()));
+        // Explicit `src:project` stays strictly local and never queries online.
         let local = call(
             &mut session,
             "project.query",
-            json!({"query": "library.search", "params": {"query": "resistor"}}),
+            json!({"query": "library.search", "params": {"query": "src:project resistor"}}),
         );
         assert_eq!(local["ok"], true, "{local}");
         assert_eq!(
             fake.searches.load(Ordering::SeqCst),
             0,
-            "not asked without src:online"
+            "not asked when restricted to src:project"
+        );
+        // Sparse local hits (< 5) auto-include online fallback when configured.
+        let auto = call(
+            &mut session,
+            "project.query",
+            json!({"query": "library.search", "params": {"query": "resistor"}}),
+        );
+        assert_eq!(auto["ok"], true, "{auto}");
+        assert_eq!(
+            fake.searches.load(Ordering::SeqCst),
+            1,
+            "auto-fallback queries online when local hits < 5"
         );
         let found = call(
             &mut session,
@@ -619,5 +701,88 @@ mod tests {
         assert!(!asks_online("usb"));
         assert!(!asks_online("\"src:online\" usb"));
         assert!(!asks_online("src:library"));
+        assert!(asks_local_only("src:project resistor"));
+        assert!(asks_local_only("src:library 0603"));
+        assert!(!asks_local_only("usb"));
+    }
+
+    #[test]
+    fn search_nl_seam_and_filters_work_and_degrade_offline() -> TestResult {
+        // 1. Offline (no online source): filters work, natural_language degrades cleanly with no error!
+        let mut session = Session::new(Engine::demo()?);
+        let offline = call(
+            &mut session,
+            "library.search",
+            json!({
+                "query": "resistor",
+                "filters": ["src:project"],
+                "natural_language": true
+            }),
+        );
+        assert_eq!(offline["ok"], true, "{offline}");
+        assert!(
+            offline["result"].get("online").is_none(),
+            "offline search must not emit an online error: {offline}"
+        );
+
+        // 2. With an OnlineSource implementing search_nl: natural_language invokes search_nl!
+        struct NlFake {
+            inner: Fake,
+            nl_calls: AtomicUsize,
+        }
+        impl OnlineSource for NlFake {
+            fn name(&self) -> String {
+                self.inner.name()
+            }
+            fn search(&self, text: &str, limit: usize) -> Result<OnlineReport, String> {
+                self.inner.search(text, limit)
+            }
+            fn search_nl(
+                &self,
+                text: &str,
+                limit: usize,
+            ) -> Result<Option<OnlineNlReport>, String> {
+                self.nl_calls.fetch_add(1, Ordering::SeqCst);
+                let report = self.inner.search(text, limit)?;
+                Ok(Some(OnlineNlReport {
+                    report,
+                    interpreted_query: Some("3.3V 500mA LDO SOT-23-5".into()),
+                }))
+            }
+            fn bundle(
+                &self,
+                library: LibraryId,
+                lineage: SourceLineageId,
+                revision: Option<Revision>,
+            ) -> Result<Option<Bundle>, String> {
+                self.inner.bundle(library, lineage, revision)
+            }
+            fn account(&self) -> Result<OnlineAccount, String> {
+                self.inner.account()
+            }
+            fn sign_out(&self) -> Result<SignOut, String> {
+                self.inner.sign_out()
+            }
+        }
+        let nl = Arc::new(NlFake {
+            inner: fake()?,
+            nl_calls: AtomicUsize::new(0),
+        });
+        session.set_online(Some(nl.clone()));
+        let reply = call(
+            &mut session,
+            "library.search",
+            json!({
+                "query": "low noise 3.3V regulator",
+                "natural_language": true
+            }),
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(nl.nl_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            reply["result"]["online"]["interpreted_query"],
+            "3.3V 500mA LDO SOT-23-5"
+        );
+        Ok(())
     }
 }

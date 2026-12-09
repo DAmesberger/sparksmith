@@ -12,7 +12,8 @@
 //! one of the generator's presets, counts and lengths fill parameters, and
 //! the family's own parameters go on top. Nothing here knows a family.
 use super::{
-    Bound, GenericBadge, GenericFamily, GenericValue, MAX_WORDS, badge, parse_pattern, walk,
+    Bound, GenericBadge, GenericFamily, GenericValue, MAX_WORDS, badge, match_bag_of_slots,
+    parse_pattern, walk,
 };
 use crate::catalog::MAX_QUERY;
 use crate::diagnostics::{Error, Result};
@@ -391,6 +392,7 @@ fn candidate(
     description: &v1::Description,
     pattern: &str,
     bounds: &[(String, Bound)],
+    explicit_family: bool,
 ) -> Option<GeneratorCandidate> {
     let presets = family_presets(family, description);
     let asked = asked(&standards.generic, family, &presets, bounds)?;
@@ -414,7 +416,7 @@ fn candidate(
                 && params.iter().all(|(k, v)| wire_eq(v, p.params.get(k)))
         })
         .map(|p| p.key.clone());
-    let literal = pattern.split_whitespace().any(|t| !t.contains('{'));
+    let literal = explicit_family || pattern.split_whitespace().any(|t| !t.contains('{'));
     let standing = match &asked.refused {
         Some(reason) => Standing::Invalid {
             problems: vec![generated::ParamProblem {
@@ -489,6 +491,7 @@ pub fn search(
         let Some(description) = descriptions.iter().find(|d| d.id == family.generator) else {
             continue;
         };
+        let mut matched_ordered = false;
         for pattern in &family.patterns {
             let steps = parse_pattern(&standards.generic, pattern)
                 .map_err(|why| Error::Invalid(format!("the generic-part grammar: {why}")))?;
@@ -496,11 +499,18 @@ pub fn search(
             if !walk(&standards, &steps, &words, &mut bounds) {
                 continue;
             }
-            let Some(found) =
-                candidate(&standards, document, family, description, pattern, &bounds)
-            else {
+            let Some(found) = candidate(
+                &standards,
+                document,
+                family,
+                description,
+                pattern,
+                &bounds,
+                false,
+            ) else {
                 continue;
             };
+            matched_ordered = true;
             if !candidates.iter().any(|c| {
                 c.generator == found.generator
                     && c.params == found.params
@@ -508,6 +518,26 @@ pub fn search(
             }) {
                 candidates.push(found);
             }
+        }
+        if !matched_ordered
+            && let Some((bounds, explicit_family)) = match_bag_of_slots(&standards, family, &words)
+            && let Some(pattern) = family.patterns.first()
+            && let Some(found) = candidate(
+                &standards,
+                document,
+                family,
+                description,
+                pattern,
+                &bounds,
+                explicit_family,
+            )
+            && !candidates.iter().any(|c| {
+                c.generator == found.generator
+                    && c.params == found.params
+                    && c.values == found.values
+            })
+        {
+            candidates.push(found);
         }
     }
     Ok(candidates)
@@ -605,6 +635,10 @@ pub fn find_presets(
                 crate::catalog::words::meanings(w)
                     .iter()
                     .any(|m| crate::catalog::words::starts_word(&hay, m))
+                    || crate::catalog::package_norm::aliases_of(w)
+                        .iter()
+                        .skip(1)
+                        .any(|a| crate::catalog::words::starts_word(&hay, a))
             };
             let names = |k: usize, w: &str| names_in(&text, k, w);
             if words.iter().enumerate().all(|(k, w)| names(k, w)) {

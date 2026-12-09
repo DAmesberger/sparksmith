@@ -21,8 +21,7 @@ use sparksmith_assist::registry::{
     AccountEvent, DEBOUNCE, RegistryClient, RegistryEvent, RegistryWorker,
 };
 use sparksmith_assist::settings::Network;
-use sparksmith_automation::session::online::MyParts;
-use sparksmith_automation::session::online::OnlineReport;
+use sparksmith_automation::session::online::{MyParts, OnlineNlReport, OnlineReport, OnlineSource};
 use sparksmith_core::library::bundle::SourceRevision;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -412,6 +411,13 @@ impl OnlineLibrary {
     /// Search `text` as `generation`; older replies are dropped.
     pub fn search(&self, generation: u64, text: &str) {
         self.worker.search(generation, text, ONLINE_ROWS);
+    }
+
+    /// Tier-2 natural-language search seam (`OnlineSource::search_nl`).
+    /// Returns `Ok(None)` until the connected registry advertises NL search.
+    #[allow(dead_code)]
+    pub fn search_nl(&self, text: &str, limit: usize) -> Result<Option<OnlineNlReport>, String> {
+        self.worker.client().search_nl(text, limit)
     }
 
     /// Drop every search asked up to `generation`.

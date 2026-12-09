@@ -189,6 +189,8 @@ fn a_unit_key_refuses_a_bare_multiplier_with_the_dimension_it_lacks() -> TestRes
             query: "V>=10k".into(),
             limit: None,
             include_drafts: false,
+            filters: Vec::new(),
+            natural_language: false,
         })
         .err()
         .ok_or("engine accepted V>=10k")?;
@@ -547,6 +549,8 @@ fn draft_only_lineages_are_counted_as_hidden_unless_asked_for() -> TestResult {
             query: "ex".into(),
             limit: None,
             include_drafts,
+            filters: Vec::new(),
+            natural_language: false,
         })
     };
     let QueryResult::Search(report) = search(false)? else {
@@ -915,5 +919,601 @@ fn a_bare_multiplier_reads_as_the_kinds_that_take_it() -> TestResult {
         "{:?}",
         names(&found)
     );
+    Ok(())
+}
+
+/// Helper building a rich realistic catalog with standard fields (including the
+/// extended Track 7 fields: Output voltage, On-resistance (RDS(on)), VDS, etc.)
+/// for Track 7 Tier-1 golden regression tests.
+fn golden_catalog() -> Result<Index> {
+    let mut engine = Engine::profiled()?;
+    engine.apply(
+        engine.revision(),
+        crate::Operation::Library(crate::LibraryCommand::ImportStandardFields {}),
+    )?;
+    let vocabulary = Vocabulary::of(&engine.project().library);
+    let fid = |name: &str| -> Result<DefinitionId> {
+        vocabulary
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.field)
+            .ok_or_else(|| Error::NotFound(name.into()))
+    };
+    let field_ref = |name: &str| -> Result<crate::ids::FieldRef> {
+        Ok(crate::ids::FieldRef::new(fid(name)?, Revision::FIRST))
+    };
+    let vtype = |name: &str| -> Result<ValueType> {
+        vocabulary
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.value_type.clone())
+            .ok_or_else(|| Error::NotFound(name.into()))
+    };
+    let rated_qty = |name: &str, si: f64, text: &str, meaning: SpecMeaning| -> Result<EntryField> {
+        let fr = field_ref(name)?;
+        let vt = vtype(name)?;
+        let val = FieldValue::Quantity {
+            si: dec(si),
+            display_unit: None,
+        };
+        Ok(EntryField {
+            field: fr.id,
+            label: name.into(),
+            value: val.clone(),
+            text: text.into(),
+            shown: true,
+            meaning: Some(meaning),
+            rated: Some(RatedReading {
+                spec: crate::fields::RatedSpec {
+                    field: fr,
+                    value: val,
+                    meaning,
+                },
+                value_type: vt,
+                nominal: None,
+            }),
+        })
+    };
+    let rated_tol = |pct: f64, text: &str| -> Result<EntryField> {
+        let fr = field_ref("Tolerance")?;
+        let vt = vtype("Tolerance")?;
+        let val = FieldValue::Tolerance {
+            minus: dec(pct),
+            plus: dec(pct),
+        };
+        Ok(EntryField {
+            field: fr.id,
+            label: "Tolerance".into(),
+            value: val.clone(),
+            text: text.into(),
+            shown: false,
+            meaning: Some(SpecMeaning::MaximumTolerance),
+            rated: Some(RatedReading {
+                spec: crate::fields::RatedSpec {
+                    field: fr,
+                    value: val,
+                    meaning: SpecMeaning::MaximumTolerance,
+                },
+                value_type: vt,
+                nominal: None,
+            }),
+        })
+    };
+    let enum_field = |name: &str, choice_label: &str| -> Result<EntryField> {
+        let fr = field_ref(name)?;
+        let vt = vtype(name)?;
+        let choice_id = match &vt {
+            ValueType::Enum { choices } => choices
+                .iter()
+                .find(|c| c.label.eq_ignore_ascii_case(choice_label))
+                .map(|c| c.id)
+                .ok_or_else(|| Error::NotFound(choice_label.into()))?,
+            _ => return Err(Error::Invalid(format!("{name} is not an enum"))),
+        };
+        let val = FieldValue::Enum(choice_id);
+        Ok(EntryField {
+            field: fr.id,
+            label: name.into(),
+            value: val.clone(),
+            text: choice_label.into(),
+            shown: false,
+            meaning: Some(SpecMeaning::ExactNominal),
+            rated: Some(RatedReading {
+                spec: crate::fields::RatedSpec {
+                    field: fr,
+                    value: val,
+                    meaning: SpecMeaning::ExactNominal,
+                },
+                value_type: vt,
+                nominal: None,
+            }),
+        })
+    };
+
+    let full_badges = Badges {
+        symbol: true,
+        footprint: true,
+        model: true,
+        mpn: true,
+    };
+
+    let mut next_id = 100u64;
+    let mut make_part = |name: &str,
+                         mpn: &str,
+                         mfr: &str,
+                         desc: &str,
+                         packages: &[&str],
+                         shapes: Vec<PackageShape>,
+                         fields: Vec<EntryField>|
+     -> CatalogEntry {
+        next_id += 1;
+        CatalogEntry {
+            source: Source::Project,
+            kind: DefinitionKind::Part,
+            lineage: DefinitionId(next_id),
+            revision: Some(Revision::FIRST),
+            name: name.into(),
+            description: desc.into(),
+            draft: false,
+            fields,
+            packages: packages.iter().map(|s| (*s).to_owned()).collect(),
+            badges: full_badges,
+            used: 0,
+            manufacturer: Some(mfr.into()),
+            mpn: Some(mpn.into()),
+            implements: None,
+            source_lineage: None,
+            update: None,
+            origin: None,
+            shapes,
+            generated: None,
+            takes: Vec::new(),
+            recipe: None,
+            fits: Vec::new(),
+        }
+    };
+
+    let entries = vec![
+        // 1. 3.3V 600mA LDO in SOT-23-5 (tight headroom for "500mA", AP2112K-3.3TRG1)
+        make_part(
+            "AP2112K-3.3 LDO Regulator",
+            "AP2112K-3.3TRG1",
+            "Diodes Incorporated",
+            "3.3 V 600 mA low-dropout linear voltage regulator",
+            &["SOT-23-5"],
+            vec![PackageShape {
+                pins: 5,
+                pitch: Some(0.95),
+                body: Some([2.9, 1.6, 1.1]),
+            }],
+            vec![
+                rated_qty("Output voltage", 3.3, "3.3 V", SpecMeaning::ExactNominal)?,
+                rated_qty("Rated current", 0.6, "600 mA", SpecMeaning::MinimumRating)?,
+            ],
+        ),
+        // 2. 3.3V 5A LDO in SOT-23-5 (oversized rating for "500mA")
+        make_part(
+            "BIGLDO-3.3 LDO Regulator",
+            "BIGLDO-3V3-5A",
+            "ExampleSemi",
+            "3.3 V 5 A high-current linear voltage regulator",
+            &["SOT-23-5"],
+            vec![PackageShape {
+                pins: 5,
+                pitch: Some(0.95),
+                body: Some([2.9, 1.6, 1.1]),
+            }],
+            vec![
+                rated_qty("Output voltage", 3.3, "3.3 V", SpecMeaning::ExactNominal)?,
+                rated_qty("Rated current", 5.0, "5 A", SpecMeaning::MinimumRating)?,
+            ],
+        ),
+        // 3. N-MOSFET 30V 8mOhm (more headroom below < 20mOhm)
+        make_part(
+            "N-Channel Power MOSFET 30V",
+            "SI2302-LOWR",
+            "Vishay",
+            "N-Channel enhancement mode MOSFET 30 V 8 mOhm",
+            &["SOT-23"],
+            vec![PackageShape {
+                pins: 3,
+                pitch: Some(0.95),
+                body: Some([2.9, 1.3, 1.0]),
+            }],
+            vec![
+                rated_qty(
+                    "On-resistance (RDS(on))",
+                    0.008,
+                    "8 mΩ",
+                    SpecMeaning::ExactNominal,
+                )?,
+                rated_qty(
+                    "Drain-source voltage (VDS)",
+                    30.0,
+                    "30 V",
+                    SpecMeaning::MinimumRating,
+                )?,
+            ],
+        ),
+        // 4. N-MOSFET 30V 19mOhm (less headroom below < 20mOhm)
+        make_part(
+            "N-Channel Power MOSFET 30V",
+            "SI2302-HIGHR",
+            "Vishay",
+            "N-Channel enhancement mode MOSFET 30 V 19 mOhm",
+            &["SOT-23"],
+            vec![PackageShape {
+                pins: 3,
+                pitch: Some(0.95),
+                body: Some([2.9, 1.3, 1.0]),
+            }],
+            vec![
+                rated_qty(
+                    "On-resistance (RDS(on))",
+                    0.019,
+                    "19 mΩ",
+                    SpecMeaning::ExactNominal,
+                )?,
+                rated_qty(
+                    "Drain-source voltage (VDS)",
+                    30.0,
+                    "30 V",
+                    SpecMeaning::MinimumRating,
+                )?,
+            ],
+        ),
+        // 5. USB-C 16-pin receptacle
+        make_part(
+            "USB-C Receptacle 16-contact",
+            "USB4105-GF-A",
+            "GCT",
+            "USB Type-C receptacle connector, USB 2.0, 16 contacts",
+            &["USB-C-SMD"],
+            vec![PackageShape {
+                pins: 16,
+                pitch: Some(0.5),
+                body: Some([8.94, 7.35, 3.31]),
+            }],
+            vec![],
+        ),
+        // 6. USB-C 24-pin receptacle (should rank below 16-pin for "USB-C 16-pin receptacle")
+        make_part(
+            "USB-C Receptacle 24-contact",
+            "USB4085-GF-A",
+            "GCT",
+            "USB Type-C receptacle connector, USB 3.2, 24 contacts",
+            &["USB-C-SMD"],
+            vec![PackageShape {
+                pins: 24,
+                pitch: Some(0.5),
+                body: Some([8.94, 7.35, 3.31]),
+            }],
+            vec![],
+        ),
+        // 7. 10uF 0603 X7R 25V capacitor (tight headroom for "16V")
+        make_part(
+            "MLCC Capacitor 10uF 25V X7R",
+            "CL10B106MA8NRNC",
+            "Samsung",
+            "Ceramic chip capacitor 10 uF 25 V X7R 0603",
+            &["0603"],
+            vec![PackageShape {
+                pins: 2,
+                pitch: Some(1.6),
+                body: Some([1.6, 0.8, 0.8]),
+            }],
+            vec![
+                rated_qty("Capacitance", 10e-6, "10 µF", SpecMeaning::ExactNominal)?,
+                rated_qty("Rated voltage", 25.0, "25 V", SpecMeaning::MinimumRating)?,
+                enum_field("Dielectric", "X7R")?,
+            ],
+        ),
+        // 8. 10uF 0603 X7R 250V capacitor (oversized voltage rating for "16V")
+        make_part(
+            "MLCC Capacitor 10uF 250V X7R",
+            "HV10B106M250",
+            "Samsung",
+            "High voltage ceramic chip capacitor 10 uF 250 V X7R 0603",
+            &["0603"],
+            vec![PackageShape {
+                pins: 2,
+                pitch: Some(1.6),
+                body: Some([1.6, 0.8, 0.8]),
+            }],
+            vec![
+                rated_qty("Capacitance", 10e-6, "10 µF", SpecMeaning::ExactNominal)?,
+                rated_qty("Rated voltage", 250.0, "250 V", SpecMeaning::MinimumRating)?,
+                enum_field("Dielectric", "X7R")?,
+            ],
+        ),
+        // 9. 10k 1% 0603 resistor
+        make_part(
+            "Chip Resistor 10k 1%",
+            "RC0603FR-0710KL",
+            "Yageo",
+            "Thick film chip resistor 10 kOhm 1% 0603",
+            &["0603"],
+            vec![PackageShape {
+                pins: 2,
+                pitch: Some(1.6),
+                body: Some([1.6, 0.8, 0.45]),
+            }],
+            vec![
+                rated_qty("Resistance", 10e3, "10 kΩ", SpecMeaning::ExactNominal)?,
+                rated_tol(0.01, "±1 %")?,
+            ],
+        ),
+        // 10. 0201 resistor labeled "0603 metric" (must NOT match imperial "0603"!)
+        make_part(
+            "Chip Resistor 1k 0201",
+            "RC0201FR-071KL",
+            "Yageo",
+            "Miniature chip resistor 1 kOhm 0201",
+            &["0201 (0603 metric)"],
+            vec![PackageShape {
+                pins: 2,
+                pitch: Some(0.6),
+                body: Some([0.6, 0.3, 0.25]),
+            }],
+            vec![rated_qty("Resistance", 1e3, "1 kΩ", SpecMeaning::ExactNominal)?],
+        ),
+        // 11. Step-down DC-DC converter (found via "buck")
+        make_part(
+            "TPS54302 Step-Down Converter",
+            "TPS54302DDCR",
+            "Texas Instruments",
+            "28 V 3 A synchronous step-down DC-DC converter",
+            &["SOT-23-6"],
+            vec![],
+            vec![],
+        ),
+        // 12. Operational amplifier (found via "op-amp")
+        make_part(
+            "OPA333 Operational Amplifier",
+            "OPA333AIDBVR",
+            "Texas Instruments",
+            "Zero-drift precision operational amplifier in DBV",
+            &["SOT-23-5"],
+            vec![],
+            vec![],
+        ),
+        // 13. ESD protection diode (found via "TVS")
+        make_part(
+            "USBLC6-2SC6 ESD Protection",
+            "USBLC6-2SC6",
+            "STMicroelectronics",
+            "Low capacitance ESD protection array for USB lines",
+            &["SOT-23-6"],
+            vec![],
+            vec![],
+        ),
+        // 14. 100nF C0G capacitor in 1608M (found via "0603" and "NP0")
+        make_part(
+            "Ceramic Capacitor 100nF C0G",
+            "GRM1885C1H104J",
+            "Murata",
+            "Precision 100 nF C0G ceramic capacitor",
+            &["1608M"],
+            vec![PackageShape {
+                pins: 2,
+                pitch: Some(1.6),
+                body: Some([1.6, 0.8, 0.8]),
+            }],
+            vec![
+                rated_qty("Capacitance", 100e-9, "100 nF", SpecMeaning::ExactNominal)?,
+                enum_field("Dielectric", "C0G")?,
+            ],
+        ),
+    ];
+
+    Index::new(entries, vocabulary)
+}
+
+#[test]
+fn golden_track7_tier1_smart_parametric_search() -> TestResult {
+    let _context = crate::library::standards::Context::fixture()?.enter();
+    let idx = golden_catalog()?;
+
+    // 1. "3.3V 500mA LDO SOT-23": AP2112K (600 mA) beats BIGLDO (5 A) via tightness,
+    // SOT-23-5 matches SOT-23, and MatchChips explain the match!
+    let ldo = search(&idx, "3.3V 500mA LDO SOT-23")?;
+    assert_eq!(ldo.results.len(), 2, "{:?}", names(&ldo));
+    assert_eq!(ldo.results[0].entry.mpn.as_deref(), Some("AP2112K-3.3TRG1"));
+    assert_eq!(ldo.results[1].entry.mpn.as_deref(), Some("BIGLDO-3V3-5A"));
+    let chip_labels: Vec<&str> = ldo.results[0]
+        .matched
+        .iter()
+        .map(|c| c.label.as_str())
+        .collect();
+    assert!(
+        chip_labels.iter().any(|c| c.contains("3.3 V")),
+        "{chip_labels:?}"
+    );
+    assert!(
+        chip_labels.iter().any(|c| c.contains("600 mA") && c.contains("500 mA")),
+        "{chip_labels:?}"
+    );
+    assert!(
+        chip_labels.iter().any(|c| c.contains("SOT-23-5")),
+        "{chip_labels:?}"
+    );
+
+    // 2. "< 20mOhm N-MOSFET 30V": token re-gluing + mOhm case preservation +
+    // 8 mOhm beats 19 mOhm via upper-bound headroom bonus!
+    let fet = search(&idx, "< 20mOhm N-MOSFET 30V")?;
+    assert_eq!(fet.results.len(), 2, "{:?}", names(&fet));
+    assert_eq!(fet.results[0].entry.mpn.as_deref(), Some("SI2302-LOWR"));
+    assert_eq!(fet.results[1].entry.mpn.as_deref(), Some("SI2302-HIGHR"));
+
+    // Verify m vs M preservation: 20MOhm (20e6 Ω) != 20mOhm (0.02 Ω).
+    let q_milli = idx.parse("<20mOhm")?;
+    let q_mega = idx.parse("<20MOhm")?;
+    let rds_id = field_id(&idx, "On-resistance (RDS(on))")?;
+    assert!(
+        reading(&q_milli.terms[0], rds_id).is_some_and(|v| (v - 0.020).abs() < 1e-9),
+        "{q_milli:?}"
+    );
+    assert!(
+        reading(&q_mega.terms[0], rds_id).is_some_and(|v| (v - 20e6).abs() < 1e-3),
+        "{q_mega:?}"
+    );
+
+    // 3. "USB-C 16-pin receptacle": 16-pin ranks strictly ahead of 24-pin (soft pin hint).
+    let usbc = search(&idx, "USB-C 16-pin receptacle")?;
+    assert!(!usbc.results.is_empty(), "expected USB-C hits");
+    assert_eq!(usbc.results[0].entry.mpn.as_deref(), Some("USB4105-GF-A"));
+    let usbc_spaced = search(&idx, "USB-C 16 pin receptacle")?;
+    assert_eq!(
+        usbc_spaced.results[0].entry.mpn.as_deref(),
+        Some("USB4105-GF-A")
+    );
+
+    // 4. "10uF 0603 X7R 16V": bare Enum (X7R) + 25V beats 250V for 16V!
+    let cap = search(&idx, "10uF 0603 X7R 16V")?;
+    assert_eq!(cap.results.len(), 2, "{:?}", names(&cap));
+    assert_eq!(cap.results[0].entry.mpn.as_deref(), Some("CL10B106MA8NRNC"));
+    assert_eq!(cap.results[1].entry.mpn.as_deref(), Some("HV10B106M250"));
+
+    // 5. "0603" <-> "1608M" bidirectional package normalization, without matching 0201 ("0603 metric")!
+    let pkg_imp = search(&idx, "0603")?;
+    let imp_mpns: Vec<Option<&str>> = pkg_imp.results.iter().map(|h| h.entry.mpn.as_deref()).collect();
+    assert!(imp_mpns.contains(&Some("GRM1885C1H104J")), "0603 finds 1608M: {imp_mpns:?}");
+    assert!(imp_mpns.contains(&Some("RC0603FR-0710KL")), "0603 finds 0603: {imp_mpns:?}");
+    assert!(
+        !imp_mpns.contains(&Some("RC0201FR-071KL")),
+        "imperial 0603 must not match 0201 (0603 metric): {imp_mpns:?}"
+    );
+    let pkg_met = search(&idx, "1608M")?;
+    let met_mpns: Vec<Option<&str>> = pkg_met.results.iter().map(|h| h.entry.mpn.as_deref()).collect();
+    assert!(met_mpns.contains(&Some("RC0603FR-0710KL")), "1608M finds 0603: {met_mpns:?}");
+    assert!(met_mpns.contains(&Some("GRM1885C1H104J")), "1608M finds 1608M: {met_mpns:?}");
+
+    // 6. Ontology synonyms: "buck", "op-amp", "TVS", "decoupling cap", "NP0" -> "C0G".
+    assert_eq!(
+        search(&idx, "buck")?.results[0].entry.mpn.as_deref(),
+        Some("TPS54302DDCR")
+    );
+    assert_eq!(
+        search(&idx, "op-amp")?.results[0].entry.mpn.as_deref(),
+        Some("OPA333AIDBVR")
+    );
+    assert_eq!(
+        search(&idx, "TVS")?.results[0].entry.mpn.as_deref(),
+        Some("USBLC6-2SC6")
+    );
+    let decap = search(&idx, "decoupling cap")?;
+    assert!(
+        decap
+            .results
+            .iter()
+            .any(|h| h.entry.mpn.as_deref() == Some("CL10B106MA8NRNC")),
+        "{:?}",
+        names(&decap)
+    );
+    let np0 = search(&idx, "NP0")?;
+    assert_eq!(
+        np0.results[0].entry.mpn.as_deref(),
+        Some("GRM1885C1H104J")
+    );
+
+    // 7. Typo recovery: "resister 0603" -> finds chip resistor + did_you_mean!
+    let typo = search(&idx, "resister 0603")?;
+    assert!(typo.relaxed, "expected relaxed typo fallback");
+    assert_eq!(typo.did_you_mean.as_deref(), Some("resistor 0603"));
+    assert_eq!(typo.results[0].entry.mpn.as_deref(), Some("RC0603FR-0710KL"));
+
+    // 8. Compact & fuzzy MPN: "AP2112K33" and "AP2112K32" -> "AP2112K-3.3TRG1"!
+    let mpn_compact = search(&idx, "AP2112K33")?;
+    assert_eq!(
+        mpn_compact.results[0].entry.mpn.as_deref(),
+        Some("AP2112K-3.3TRG1")
+    );
+    let mpn_fuzzy = search(&idx, "AP2112K32")?;
+    assert_eq!(
+        mpn_fuzzy.results[0].entry.mpn.as_deref(),
+        Some("AP2112K-3.3TRG1")
+    );
+
+    // 9. Bare tolerance "10k 1% 0603" matches the 10k 1% 0603 resistor!
+    let tol_q = search(&idx, "10k 1% 0603")?;
+    assert_eq!(tol_q.results[0].entry.mpn.as_deref(), Some("RC0603FR-0710KL"));
+
+    Ok(())
+}
+
+#[test]
+fn golden_order_independent_generic_passives() -> TestResult {
+    let _context = crate::library::standards::Context::fixture()?.enter();
+    let standards = crate::library::standards::get()?;
+    let cap_family = standards
+        .generic
+        .families
+        .iter()
+        .find(|f| f.family == generic::GenericFamily::Capacitor)
+        .ok_or("capacitor family")?;
+    let res_family = standards
+        .generic
+        .families
+        .iter()
+        .find(|f| f.family == generic::GenericFamily::Resistor)
+        .ok_or("resistor family")?;
+
+    // "10uF 0603 X7R 16V" -> Capacitance + Dielectric + Rated voltage!
+    let words1: Vec<&str> = "10uF 0603 X7R 16V".split_whitespace().collect();
+    let (bounds1, _) =
+        generic::match_bag_of_slots(&standards, cap_family, &words1).ok_or("10uF 0603 X7R 16V")?;
+    let vals1: Vec<(&str, &str)> = bounds1
+        .iter()
+        .filter_map(|(_, b)| match b {
+            generic::Bound::Value(v) => Some((v.field.as_str(), v.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(vals1.contains(&("Capacitance", "10 µF")), "{vals1:?}");
+    assert!(vals1.contains(&("Dielectric", "X7R")), "{vals1:?}");
+    assert!(vals1.contains(&("Rated voltage", "16 V")), "{vals1:?}");
+
+    // "0603 10uF 16V" -> size before value!
+    let words2: Vec<&str> = "0603 10uF 16V".split_whitespace().collect();
+    let (bounds2, _) =
+        generic::match_bag_of_slots(&standards, cap_family, &words2).ok_or("0603 10uF 16V")?;
+    let vals2: Vec<(&str, &str)> = bounds2
+        .iter()
+        .filter_map(|(_, b)| match b {
+            generic::Bound::Value(v) => Some((v.field.as_str(), v.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(vals2.contains(&("Capacitance", "10 µF")), "{vals2:?}");
+    assert!(vals2.contains(&("Rated voltage", "16 V")), "{vals2:?}");
+
+    // "10k 1% 0603" -> Resistance + Tolerance!
+    let words3: Vec<&str> = "10k 1% 0603".split_whitespace().collect();
+    let (bounds3, _) =
+        generic::match_bag_of_slots(&standards, res_family, &words3).ok_or("10k 1% 0603")?;
+    let vals3: Vec<(&str, &str)> = bounds3
+        .iter()
+        .filter_map(|(_, b)| match b {
+            generic::Bound::Value(v) => Some((v.field.as_str(), v.text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert!(vals3.contains(&("Resistance", "10 kΩ")), "{vals3:?}");
+    assert!(
+        vals3.iter().any(|(f, t)| *f == "Tolerance" && t.contains("1")),
+        "{vals3:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cached_catalog_index_reuses_same_arc_across_queries() -> TestResult {
+    let eng = engine(12)?;
+    let ctx = CatalogContext::default();
+    let a = eng.catalog_index(&ctx.sources)?;
+    let b = eng.catalog_index(&ctx.sources)?;
+    assert!(Arc::ptr_eq(&a, &b), "expected cached Arc<Index> reuse");
     Ok(())
 }
