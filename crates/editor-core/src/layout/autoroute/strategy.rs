@@ -1478,7 +1478,7 @@ pub fn plan_autoroute_with_strategy(
                 blockers.insert(dp.positive, (rep.blocked.clone(), rep.cuts.clone()));
                 blockers.insert(dp.negative, (rep.blocked, rep.cuts));
             } else {
-                space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+                space.patch_since(&work, t_before, v_before);
             }
         }
     }
@@ -1500,7 +1500,7 @@ pub fn plan_autoroute_with_strategy(
         let t_before = work.tracks.len();
         let v_before = work.vias.len();
         let _ = fanout_smd_pads_to_plane(&mut work, *net, width, &own_planes, brief.mode);
-        space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+        space.patch_since(&work, t_before, v_before);
     }
 
     // Stage 3: Detailed realization strictly in negotiated `global.order`.
@@ -1574,7 +1574,7 @@ pub fn plan_autoroute_with_strategy(
                 blockers.remove(net);
                 routed_nets_stage3.insert(*net);
                 if work.tracks.len() > t_before || work.vias.len() > v_before {
-                    space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+                    space.patch_since(&work, t_before, v_before);
                 }
             }
             SingleOutcome::Blocked {
@@ -1674,7 +1674,7 @@ pub fn plan_autoroute_with_strategy(
             if matches!(outcome, SingleOutcome::Routed { .. }) {
                 blockers.remove(net);
                 failed_tasks.retain(|t| t.net != *net);
-                space.patch_local(&work, &work.tracks[t_before..], &work.vias[v_before..]);
+                space.patch_since(&work, t_before, v_before);
             }
         }
         global = reneg;

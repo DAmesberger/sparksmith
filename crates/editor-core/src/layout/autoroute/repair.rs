@@ -1495,8 +1495,12 @@ fn realize_window_assignment(
         if !matches!(outcome, SingleOutcome::Routed { .. }) {
             return None;
         }
-        if trial.tracks.len() > t_before || trial.vias.len() > v_before {
-            space.patch_local(&trial, &trial.tracks[t_before..], &trial.vias[v_before..]);
+        if trial.tracks.len() < t_before || trial.vias.len() < v_before {
+            space = RouteSpace::of(&trial);
+        } else if trial.tracks.len() > t_before || trial.vias.len() > v_before {
+            let new_tracks = trial.tracks.get(t_before..).unwrap_or(&[]);
+            let new_vias = trial.vias.get(v_before..).unwrap_or(&[]);
+            space.patch_local(&trial, new_tracks, new_vias);
         }
     }
 

@@ -14,7 +14,7 @@ use egui::vec2;
 use sparksmith_assist::project_sync::{
     DownloadedRemix, LocalSyncRecord, ProjectSyncClient, ProjectSyncStore, SyncEntryName,
     SyncError, SyncHash, SyncOwnerRevision, SyncPage, SyncProjectRef, SyncProjectRow,
-    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncPublisherSlug, SyncRemixOf,
+    SyncProjectSort, SyncPublicProjectRow, SyncPublicProjectsQuery, SyncRemixOf,
     SyncVisibility, UploadInput, build_contract_bom, build_upload_with_remix,
     default_hub_downloads_dir, default_remix_dir, download_public_project, fetch_public_projects,
     fetch_share_top_preview, format_bytes, suggest_project_slug,

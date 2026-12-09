@@ -638,6 +638,19 @@ impl RouteSpace {
         self.layers.iter().find(|l| l.layer == layer)
     }
 
+    /// Incrementally patch portal capacities and via-site clearance for tracks
+    /// and vias appended after `(t_before, v_before)`. Falls back to a full
+    /// rebuild when cleanup/rip-up shrank either collection below the mark.
+    pub fn patch_since(&mut self, project: &Project, t_before: usize, v_before: usize) {
+        if project.tracks.len() < t_before || project.vias.len() < v_before {
+            *self = Self::of(project);
+            return;
+        }
+        let added_tracks = project.tracks.get(t_before..).unwrap_or(&[]);
+        let added_vias = project.vias.get(v_before..).unwrap_or(&[]);
+        self.patch_local(project, added_tracks, added_vias);
+    }
+
     /// Incrementally patch portal capacities and via-site clearance around newly
     /// committed `added_tracks` and `added_vias` without rebuilding the full
     /// board triangulation. Preserves all region, portal, and via-site indices
