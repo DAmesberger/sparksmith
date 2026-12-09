@@ -664,6 +664,12 @@ pub enum Request {
     /// Generate deterministic, fork-verified floorplan proposals for fixable bottlenecks.
     #[serde(rename = "plan.suggest")]
     PlanSuggest(plan::PlanSuggestParams),
+    /// Join BOM lines with live or cached supply quotes and compute exact 1/10/100/1000 cost rollups.
+    #[serde(rename = "bom.supply_status")]
+    BomSupplyStatus(bom::SupplyStatusParams),
+    /// Suggest fork-verified compatible alternate parts for a BOM line, instance, or Part.
+    #[serde(rename = "bom.suggest_alternates")]
+    BomSuggestAlternates(bom::SuggestAlternatesParams),
 }
 
 // A new request chooses its permission class here. `project.apply` and
@@ -783,6 +789,8 @@ declare_requests! {
     PlanNotes "plan.notes" Read "Evaluate floorplan notes" [in plan, link, since(1, 1)],
     PlanPlace "plan.place" Edit "Place parts from the floorplan" [in plan, since(1, 1)],
     PlanSuggest "plan.suggest" Read "Suggest floorplan proposals" [in plan, link, since(1, 1)],
+    BomSupplyStatus "bom.supply_status" Read "BOM cost, stock and lifecycle status" [link, since(12, 4)],
+    BomSuggestAlternates "bom.suggest_alternates" Read "Suggest verified alternate parts" [link, since(12, 4)],
 }
 
 impl Request {
@@ -1401,6 +1409,16 @@ impl Request {
                 "Generate fork-verified floorplan proposals for narrow corridors and overlapping rough parts.",
                 "Inspect the floorplan deterministically for clear fixable bottlenecks (narrow corridors and rough positions overlapping placed courtyards) and return fork-validated ProposeRequests ready to submit via plan.propose without modifying the document.",
             ),
+            entry!(
+                BomSupplyStatus,
+                "Join BOM lines with live or cached supply quotes and compute exact 1/10/100/1000 cost rollups.",
+                "Join the project BOM with the host's supply source (or run offline when none is configured) to compute exact integer-micro unit and extended costs across build quantities [1, 10, 100, 1000], unpriced counts, stock shortfalls, lifecycle warnings, and cache staleness. Never modifies the document or persists quotes.",
+            ),
+            entry!(
+                BomSuggestAlternates,
+                "Suggest footprint-, pin-, and electrically-verified alternate parts for a BOM line.",
+                "Search the project and local library sources for candidate replacements for a BOM line, instance, or Part, verify every candidate through Engine::fork(), substitute_fit(), and fields::satisfies(), and return only verified compatible alternates enriched with optional supply quotes, ready for instance.assign_part or variant.set_part.",
+            ),
         ]
         .into_iter()
         .flatten()
@@ -1560,6 +1578,8 @@ pub struct Session {
     descriptions: std::sync::OnceLock<Vec<generators::v1::Description>>,
     /// The online registry the host installed (`online::OnlineSource`).
     online: Option<std::sync::Arc<dyn online::OnlineSource>>,
+    /// The supply-chain quote source the host installed (`SupplySource`).
+    supply: Option<std::sync::Arc<dyn sparksmith_core::bom::supply::SupplySource>>,
     /// The document states this session answered at, which a caller's
     /// stale edit can be rebased from (`rebase`).
     seen: rebase::Seen,
@@ -1627,6 +1647,7 @@ impl Session {
             turns: turns::Turns::default(),
             descriptions: std::sync::OnceLock::new(),
             online: None,
+            supply: None,
             seen: rebase::Seen::default(),
             plan_history,
             prepared: None,
@@ -2295,6 +2316,8 @@ impl Session {
             Request::PlanNotes(params) => return self.plan_notes(params),
             Request::PlanPlace(params) => return self.plan_place(params),
             Request::PlanSuggest(_) => return self.plan_suggest(),
+            Request::BomSupplyStatus(params) => return self.bom_supply_status(params),
+            Request::BomSuggestAlternates(params) => return self.bom_suggest_alternates(params),
         }
         Ok(self.document_reply())
     }
@@ -2787,6 +2810,7 @@ pub mod body;
 pub mod discovery;
 mod firmware;
 pub(crate) mod generated_models;
+pub mod bom;
 pub mod generators;
 mod generic_search;
 pub mod help;

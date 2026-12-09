@@ -41,6 +41,7 @@ pub mod units;
 pub mod updates;
 pub mod validate;
 pub use commands::{BoardPlace, InstanceCommand, LibraryCommand, OffGridPin, Outcome};
+pub use completeness::bom;
 use completeness::{CheckTarget, DefinitionReport, InstanceReport};
 pub use diagnostics::{Diagnostic, Error, Finding, ObjectRef, Result, Stage};
 pub use geometry::point_valid;

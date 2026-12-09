@@ -11,6 +11,14 @@
 use crate::kit::severity::{Level, severity_glyph};
 use crate::kit::{self, Tone};
 use egui::{Sense, Ui, vec2};
+use sparksmith_assist::supply::CachedSupplySource;
+use sparksmith_automation::session::bom::verify_on_fork;
+use sparksmith_core::bom::supply::{
+    AlternateCandidate, AlternatesReport, BomSupplyLine, BomSupplyReport, Currency,
+    DEFAULT_BUILD_QUANTITIES, LifecycleStatus, SupplyLookupResult, SupplyQuery, SupplySource,
+    attach_candidate_offers, bom_supply_queries, compute_bom_supply, format_micros,
+    sort_alternate_candidates,
+};
 use sparksmith_core::completeness::{
     BomLine, BomReport, PurchasingState, ResolveGroup, ResolveReport,
 };
@@ -24,6 +32,8 @@ use sparksmith_core::{
 };
 use sparksmith_ui::theme::Tokens;
 use sparksmith_ui::ui_kit::{self, Button};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Designators a group title lists before summarising the rest.
 const TITLE_DESIGNATORS: usize = 6;
@@ -56,6 +66,14 @@ pub enum ResolveAction {
 /// A query result at one document revision; an error keeps its message.
 type Cached<T> = Option<(u64, Result<T, String>)>;
 
+/// Verified alternate candidates shown inside the inline swap popover.
+#[derive(Clone, Debug)]
+struct AlternatesPopover {
+    instances: Vec<Id>,
+    designators: String,
+    report: AlternatesReport,
+}
+
 pub struct ResolveParts {
     open: bool,
     /// Show only unresolved groups (the default), or every BOM line too.
@@ -66,6 +84,16 @@ pub struct ResolveParts {
     bom: Cached<BomReport>,
     /// Core's issues per group, in group order.
     issues: Cached<Vec<GroupIssues>>,
+    /// Selected build quantity for cost rollup (`1`, `10`, `100`, `1000`).
+    build_qty: u32,
+    /// Optional host/BYO supply quote source (offline local-only when `None`).
+    supply_source: Option<Arc<dyn SupplySource>>,
+    /// Supply-chain status report for the current document revision.
+    supply: Cached<BomSupplyReport>,
+    /// Open "Find alternate" verified swap popover, if any.
+    alternates: Option<AlternatesPopover>,
+    /// Pending direct swap operation prepared by clicking Swap in the popover.
+    pending_swap: Option<Operation>,
 }
 
 impl Default for ResolveParts {
@@ -77,6 +105,11 @@ impl Default for ResolveParts {
             groups: None,
             bom: None,
             issues: None,
+            build_qty: 1,
+            supply_source: None,
+            supply: None,
+            alternates: None,
+            pending_swap: None,
         }
     }
 }
@@ -425,26 +458,30 @@ pub fn bom_text(bom: &BomReport) -> String {
 }
 
 /// The table's columns.
-const COLUMNS: [kit::TableColumn<'static>; 6] = [
+const COLUMNS: [kit::TableColumn<'static>; 7] = [
     kit::TableColumn {
         title: "Designators",
-        weight: 1.2,
+        weight: 1.1,
     },
     kit::TableColumn {
         title: "Component",
-        weight: 1.3,
+        weight: 1.2,
     },
     kit::TableColumn {
         title: "Values",
-        weight: 1.4,
+        weight: 1.2,
     },
     kit::TableColumn {
         title: "Footprint",
-        weight: 1.0,
+        weight: 0.9,
     },
     kit::TableColumn {
         title: "Part",
-        weight: 1.5,
+        weight: 1.4,
+    },
+    kit::TableColumn {
+        title: "Supply",
+        weight: 1.1,
     },
     kit::TableColumn {
         title: "",
@@ -480,6 +517,28 @@ impl ResolveParts {
 
     pub fn close(&mut self) {
         self.open = false;
+        self.alternates = None;
+    }
+
+    /// Install a [`SupplySource`] (e.g. `CachedSupplySource` or test mock) and
+    /// invalidate the cached supply rollup so the next frame refreshes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_supply_source(&mut self, source: Option<Arc<dyn SupplySource>>) {
+        self.supply_source = source;
+        self.supply = None;
+    }
+
+    /// Selected build quantity (`1`, `10`, `100`, or `1000`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const fn build_qty(&self) -> u32 {
+        self.build_qty
+    }
+
+    /// Direct `instance.assign_part` operation prepared by the verified swap
+    /// popover, if any.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_swap_operation(&mut self) -> Option<Operation> {
+        self.pending_swap.take()
     }
 
     fn refresh(&mut self, engine: &Engine) {
@@ -494,6 +553,8 @@ impl ResolveParts {
                 Err(error) => Err(crate::refusal::shown_error(&error)),
             };
             self.bom = Some((revision, bom));
+            self.supply = None;
+            self.alternates = None;
         }
         if self.issues.as_ref().is_none_or(|(r, _)| *r != revision) {
             let issues = match self.groups.as_ref().map(|(_, g)| g) {
@@ -508,6 +569,12 @@ impl ResolveParts {
                 _ => Ok(Vec::new()),
             };
             self.issues = Some((revision, issues));
+        }
+        if self.supply.as_ref().is_none_or(|(r, _)| *r != revision)
+            && let Some((_, Ok(bom))) = &self.bom
+        {
+            let report = compute_supply_report(bom, self.supply_source.as_deref());
+            self.supply = Some((revision, Ok(report)));
         }
     }
 
@@ -548,8 +615,15 @@ impl ResolveParts {
         // Owned copies: the table below borrows the window mutably.
         let bom_result = self.bom.as_ref().map(|(_, b)| b.clone());
         let bom = bom_result.as_ref().and_then(|b| b.as_ref().ok());
+        let supply_report = self
+            .supply
+            .as_ref()
+            .and_then(|(_, s)| s.as_ref().ok())
+            .cloned();
         let issues = self.issues.as_ref().map(|(_, i)| i.clone());
         let groups = self.groups.as_ref().map(|(_, g)| g.clone());
+        let mut refresh_live = false;
+        let mut find_alternates_for: Option<(Vec<Id>, String)> = None;
         match &groups {
             Some(Ok(_)) if project.instances.is_empty() => {
                 kit::hint(ui, "Place components on the sheet first", "");
@@ -560,21 +634,54 @@ impl ResolveParts {
                 } else {
                     glyph_line(ui, Level::ToDo, &summary(report, bom), "");
                 }
+                if let Some(supply) = &supply_report {
+                    refresh_live = self.supply_bar(ui, supply);
+                }
                 kit::check_row(ui, "Unresolved only", &mut self.unresolved_only);
                 if let Some(Err(message)) = &issues {
                     kit::refusal(ui, message);
                 }
                 let issues = issues.and_then(Result::ok).unwrap_or_default();
                 let rows = rows(engine, report, bom, &issues, self.unresolved_only);
-                action = self.table(ui, &rows);
+                action = self.table(ui, &rows, supply_report.as_ref());
                 if let Some(row) = self.expanded.and_then(|i| rows.get(i)) {
-                    action = action.or(details(ui, row));
+                    let line_supply = supply_report
+                        .as_ref()
+                        .and_then(|s| supply_line_for(s, &row.instances));
+                    let (detail_action, want_alternates) =
+                        details(ui, row, line_supply, self.build_qty);
+                    action = action.or(detail_action);
+                    if want_alternates {
+                        find_alternates_for =
+                            Some((row.instances.clone(), row.designators.clone()));
+                    }
+                }
+                if let Some(alt_action) = self.alternates_popover(ui) {
+                    action = action.or(Some(alt_action));
                 }
             }
             Some(Err(message)) => {
                 kit::refusal(ui, message);
             }
             None => {}
+        }
+        if refresh_live {
+            if self.supply_source.is_none() {
+                self.supply_source = Some(Arc::new(CachedSupplySource::from_default_environment()));
+            }
+            if let Some(bom) = bom {
+                let updated = compute_supply_report(bom, self.supply_source.as_deref());
+                self.supply = Some((engine.revision(), Ok(updated)));
+            }
+        }
+        if let Some((instances, designators)) = find_alternates_for {
+            let report =
+                find_verified_alternates(engine, &instances, self.supply_source.as_deref());
+            self.alternates = Some(AlternatesPopover {
+                instances,
+                designators,
+                report,
+            });
         }
         kit::rule(ui);
         let mut copy = false;
@@ -601,8 +708,117 @@ impl ResolveParts {
         action
     }
 
+    /// Build-quantity toggle (`1 / 10 / 100 / 1000`), exact integer-micro cost
+    /// rollup summary, and offline / stale status chip.
+    fn supply_bar(&mut self, ui: &mut Ui, supply: &BomSupplyReport) -> bool {
+        let mut refresh = false;
+        let t = Tokens::get();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_4;
+            for qty in DEFAULT_BUILD_QUANTITIES {
+                let label = format!("{qty}×");
+                let kind = if self.build_qty == qty {
+                    Button::Primary
+                } else {
+                    Button::Normal
+                };
+                if ui_kit::button(ui, &label, kind)
+                    .on_hover_text(format!("Roll up BOM cost for {qty} boards"))
+                    .clicked()
+                {
+                    self.build_qty = qty;
+                }
+            }
+            let summary_text = rollup_summary(supply, self.build_qty);
+            kit::summary_row(ui, &summary_text, None);
+            let (chip_level, chip_text) = supply_mode_chip(supply);
+            kit::state_chip(ui, chip_level, &chip_text);
+            if ui_kit::button(ui, "Refresh quotes", Button::Small)
+                .on_hover_text("Check configured BYO supply providers or local cache")
+                .clicked()
+            {
+                refresh = true;
+            }
+        });
+        if supply.rollup.obsolete_lines > 0 || supply.rollup.nrnd_lines > 0 {
+            let mut parts = Vec::new();
+            if supply.rollup.obsolete_lines > 0 {
+                parts.push(format!("{} obsolete", supply.rollup.obsolete_lines));
+            }
+            if supply.rollup.nrnd_lines > 0 {
+                parts.push(format!("{} NRND", supply.rollup.nrnd_lines));
+            }
+            if supply.rollup.low_stock_lines > 0 {
+                parts.push(format!("{} low stock", supply.rollup.low_stock_lines));
+            }
+            kit::warning_row(ui, &format!("Supply risks: {}", parts.join(" · ")));
+        }
+        refresh
+    }
+
+    /// Inline verified swap popover opened by "Find alternate…".
+    fn alternates_popover(&mut self, ui: &mut Ui) -> Option<ResolveAction> {
+        let popover = self.alternates.clone()?;
+        let mut action = None;
+        let mut close_popover = false;
+        let heading = format!("Verified alternates · {}", popover.designators);
+        kit::section(
+            ui,
+            "resolve-alternates",
+            &heading,
+            true,
+            Some(popover.report.candidates.len()),
+            |ui| {
+                if popover.report.candidates.is_empty() {
+                    let msg = if popover.report.rejected_count > 0 {
+                        format!(
+                            "No verified compatible alternates in local library ({} incompatible rejected)",
+                            popover.report.rejected_count
+                        )
+                    } else {
+                        "No alternate parts found in local library".into()
+                    };
+                    kit::hint(ui, &msg, "");
+                } else {
+                    let note = format!(
+                        "{} verified (footprint, pins and specs checked; {} incompatible rejected)",
+                        popover.report.candidates.len(),
+                        popover.report.rejected_count
+                    );
+                    kit::status(ui, &note, Tone::Dim);
+                    for candidate in &popover.report.candidates {
+                        if let Some(chosen) =
+                            alternate_candidate_row(ui, candidate, &popover.instances)
+                        {
+                            self.pending_swap = Some(assign(
+                                popover.instances.clone(),
+                                Some(candidate.part),
+                            ));
+                            action = Some(chosen);
+                            close_popover = true;
+                        }
+                    }
+                }
+                kit::actions(ui, |ui| {
+                    if ui_kit::button(ui, "Close alternates", Button::Small).clicked() {
+                        close_popover = true;
+                    }
+                });
+            },
+        );
+        if close_popover {
+            self.alternates = None;
+        }
+        action
+    }
+
     /// The table of rows; a click on a row's designators opens its details.
-    fn table(&mut self, ui: &mut Ui, rows: &[TableRow]) -> Option<ResolveAction> {
+    fn table(
+        &mut self,
+        ui: &mut Ui,
+        rows: &[TableRow],
+        supply: Option<&BomSupplyReport>,
+    ) -> Option<ResolveAction> {
         if rows.is_empty() {
             return None;
         }
@@ -610,6 +826,7 @@ impl ResolveParts {
         let mut action = None;
         let mut toggle = None;
         let expanded = self.expanded;
+        let build_qty = self.build_qty;
         kit::table(
             ui,
             &COLUMNS,
@@ -649,6 +866,11 @@ impl ResolveParts {
                         kit::summary_row(ui, &row.footprint, None);
                     }
                     4 => glyph_line(ui, row.level, &row.part, &row.why()),
+                    5 => {
+                        let line = supply.and_then(|s| supply_line_for(s, &row.instances));
+                        let (pill_level, pill_text, tip) = supply_cell_pill(line, build_qty);
+                        glyph_line_opt(ui, pill_level, &pill_text, &tip);
+                    }
                     _ => {
                         let label = if row.resolved() {
                             "Change…"
@@ -677,10 +899,251 @@ impl ResolveParts {
     }
 }
 
-/// The open row's details: core's issue titles, then New Part… and Select
-/// on sheet (both secondary).
-fn details(ui: &mut Ui, row: &TableRow) -> Option<ResolveAction> {
+/// Optional-level severity glyph followed by summary text.
+fn glyph_line_opt(ui: &mut Ui, level: Option<Level>, text: &str, why: &str) {
+    match level {
+        Some(lvl) => glyph_line(ui, lvl, text, why),
+        None => {
+            kit::summary_row(ui, text, None);
+        }
+    }
+}
+
+/// Compute a `BomSupplyReport` for `bom` from an optional [`SupplySource`].
+pub fn compute_supply_report(
+    bom: &BomReport,
+    source: Option<&dyn SupplySource>,
+) -> BomSupplyReport {
+    let queries = bom_supply_queries(bom);
+    let (results, configured) = match source {
+        Some(src) => (src.lookup(&queries), src.is_configured()),
+        None => (Vec::new(), false),
+    };
+    compute_bom_supply(bom, &results, configured, Currency::Usd, &[])
+}
+
+/// Run deterministic fork-verified alternate part search for `instances`.
+pub fn find_verified_alternates(
+    engine: &Engine,
+    instances: &[Id],
+    source: Option<&dyn SupplySource>,
+) -> AlternatesReport {
+    let project = engine.project();
+    let designators: Vec<String> = instances
+        .iter()
+        .filter_map(|id| project.instance(*id).map(|i| i.designator.clone()))
+        .collect();
+    let current_part = instances
+        .first()
+        .and_then(|id| project.instance(*id))
+        .and_then(|i| i.part);
+    let current_mpn = current_part
+        .and_then(|r| project.library.part(r))
+        .map(|p| p.definition.mpn.clone());
+
+    let mut seen: BTreeSet<PartRef> = BTreeSet::new();
+    if let Some(cur) = current_part {
+        seen.insert(cur);
+    }
+    let mut candidates = Vec::new();
+    let mut rejected_count = 0usize;
+    for part in project.library.latest_parts() {
+        let candidate_ref = PartRef::new(part.id, part.revision);
+        if !seen.insert(candidate_ref) {
+            continue;
+        }
+        match verify_on_fork(engine, instances, candidate_ref) {
+            Some(candidate) => candidates.push(candidate),
+            None => rejected_count += 1,
+        }
+    }
+
+    let mut notices = Vec::new();
+    let source_configured = if let Some(src) = source {
+        let queries: Vec<SupplyQuery> = candidates
+            .iter()
+            .map(|c| SupplyQuery {
+                mpn: c.mpn.clone(),
+                manufacturer: (!c.manufacturer.trim().is_empty()).then(|| c.manufacturer.clone()),
+                quantity_needed: u32::try_from(instances.len()).ok(),
+            })
+            .collect();
+        let results = if queries.is_empty() {
+            Vec::new()
+        } else {
+            src.lookup(&queries)
+        };
+        let by_mpn: BTreeMap<String, &SupplyLookupResult> = results
+            .iter()
+            .map(|r| (r.query.normalized_mpn(), r))
+            .collect();
+        for res in &results {
+            for note in &res.notices {
+                if !notices.contains(note) {
+                    notices.push(note.clone());
+                }
+            }
+        }
+        for candidate in &mut candidates {
+            let key = candidate.mpn.trim().to_ascii_uppercase();
+            attach_candidate_offers(candidate, by_mpn.get(&key).copied(), Currency::Usd);
+        }
+        src.is_configured()
+    } else {
+        false
+    };
+
+    sort_alternate_candidates(&mut candidates);
+    AlternatesReport {
+        instances: instances.to_vec(),
+        designators,
+        current_part,
+        current_mpn,
+        candidates,
+        rejected_count,
+        source_configured,
+        notices,
+    }
+}
+
+fn supply_line_for<'a>(
+    report: &'a BomSupplyReport,
+    instances: &[Id],
+) -> Option<&'a BomSupplyLine> {
+    let first = *instances.first()?;
+    report
+        .lines
+        .iter()
+        .find(|l| l.line.instances.contains(&first))
+}
+
+/// Format the rollup summary for the selected build quantity.
+pub fn rollup_summary(report: &BomSupplyReport, build_qty: u32) -> String {
+    let Some(qty) = report.rollup.for_quantity(build_qty) else {
+        return "Local BOM only".into();
+    };
+    if qty.priced_lines == 0 {
+        return format!("{build_qty}× build: unpriced ({} lines)", qty.unpriced_lines);
+    }
+    let total = format_micros(qty.total_micros, qty.currency);
+    let per_board = format_micros(qty.per_board_micros, qty.currency);
+    let mut text = format!("{build_qty}× build: {total} ({per_board}/board)");
+    if qty.unpriced_lines > 0 {
+        text.push_str(&format!(" · {} unpriced", qty.unpriced_lines));
+    }
+    if qty.stock_shortfall_lines > 0 {
+        text.push_str(&format!(" · {} short", qty.stock_shortfall_lines));
+    }
+    text
+}
+
+fn supply_mode_chip(report: &BomSupplyReport) -> (Option<Level>, String) {
+    let stale = &report.rollup.staleness;
+    if stale.stale_lines > 0 {
+        return (Some(Level::Warning), "Stale cache".into());
+    }
+    if stale.fresh_lines > 0 {
+        return (Some(Level::Ok), "Live quotes".into());
+    }
+    if stale.offline_only {
+        (None, "Local only (offline)".into())
+    } else {
+        (None, "No quotes".into())
+    }
+}
+
+fn supply_cell_pill(
+    line: Option<&BomSupplyLine>,
+    build_qty: u32,
+) -> (Option<Level>, String, String) {
+    let Some(line) = line else {
+        return (None, "Local only".into(), String::new());
+    };
+    if line.offers.is_empty() {
+        return (None, "Local only".into(), "No cached or live distributor quote".into());
+    }
+    let level = match line.lifecycle {
+        LifecycleStatus::Obsolete => Some(Level::Error),
+        LifecycleStatus::Nrnd => Some(Level::Warning),
+        _ if line.total_stock == 0 => Some(Level::Error),
+        _ if line.stale => Some(Level::Warning),
+        LifecycleStatus::Active => Some(Level::Ok),
+        LifecycleStatus::Unknown => None,
+    };
+    let stock_text = format_stock(line.total_stock);
+    let price_part = line
+        .pricing
+        .iter()
+        .find(|p| p.build_qty == build_qty)
+        .map(|p| format!(" · {}", format_micros(p.unit_price_micros, p.currency)))
+        .unwrap_or_default();
+    let stale_tag = if line.stale { " (stale)" } else { "" };
+    let label = format!("{}{price_part} · {stock_text}{stale_tag}", line.lifecycle.label());
+    let tip = match line.fetched_at_unix {
+        Some(ts) if line.stale => format!("Cached quote (stale, unix {ts})"),
+        Some(ts) => format!("Cached quote (fresh, unix {ts})"),
+        None => String::new(),
+    };
+    (level, label, tip)
+}
+
+fn format_stock(stock: u64) -> String {
+    if stock == 0 {
+        "Out of stock".into()
+    } else if stock >= 1_000_000 {
+        format!("{}M stk", stock / 1_000_000)
+    } else if stock >= 1_000 {
+        format!("{}k stk", stock / 1_000)
+    } else {
+        format!("{stock} stk")
+    }
+}
+
+fn alternate_candidate_row(
+    ui: &mut Ui,
+    candidate: &AlternateCandidate,
+    instances: &[Id],
+) -> Option<ResolveAction> {
     let mut action = None;
+    let value_part = candidate
+        .value
+        .as_deref()
+        .map(|v| format!(" · {v}"))
+        .unwrap_or_default();
+    let price_part = candidate
+        .unit_price_micros_100
+        .or(candidate.unit_price_micros_1)
+        .zip(candidate.currency)
+        .map(|(m, c)| format!(" · {}", format_micros(m, c)))
+        .unwrap_or_default();
+    let stock_part = if !candidate.offers.is_empty() {
+        format!(" · {} {}", candidate.lifecycle.label(), format_stock(candidate.total_stock))
+    } else {
+        " · Local".into()
+    };
+    let summary = format!(
+        "{} {}{value_part} ({}) · Footprint ✓ · Pins ✓ · Specs ✓{price_part}{stock_part}",
+        candidate.manufacturer, candidate.mpn, candidate.fit.package
+    );
+    if kit::summary_row(ui, &summary, Some("Swap…")) {
+        action = Some(ResolveAction::Choose {
+            query: format!("kind:part mpn:\"{}\"", candidate.mpn),
+            instances: instances.to_vec(),
+        });
+    }
+    action
+}
+
+/// The open row's details: core's issue titles, supply pills, then Find
+/// alternate…, New Part… and Select on sheet.
+fn details(
+    ui: &mut Ui,
+    row: &TableRow,
+    line_supply: Option<&BomSupplyLine>,
+    build_qty: u32,
+) -> (Option<ResolveAction>, bool) {
+    let mut action = None;
+    let mut find_alternates = false;
     kit::section(
         ui,
         "resolve-details",
@@ -696,12 +1159,26 @@ fn details(ui: &mut Ui, row: &TableRow) -> Option<ResolveAction> {
                 };
                 kit::status(ui, text, Tone::Dim);
             }
+            if let Some(supply) = line_supply
+                && !supply.offers.is_empty()
+            {
+                let (level, text, _) = supply_cell_pill(Some(supply), build_qty);
+                kit::state_chip(ui, level, &text);
+            }
             kit::list_frame(ui, row.issues.len(), row.issues.len(), |ui, index| {
                 if let Some((level, title)) = row.issues.get(index) {
                     glyph_line(ui, *level, title, "");
                 }
             });
             kit::actions(ui, |ui| {
+                if ui_kit::button(ui, "Find alternate…", Button::Normal)
+                    .on_hover_text(
+                        "Find footprint-, pin- and spec-verified alternate parts from the library",
+                    )
+                    .clicked()
+                {
+                    find_alternates = true;
+                }
                 if let Some((component, values)) = &row.new_part
                     && ui_kit::button(ui, "New Part…", Button::Normal)
                         .on_hover_text("Author a manufacturer part rated at these values")
@@ -722,7 +1199,7 @@ fn details(ui: &mut Ui, row: &TableRow) -> Option<ResolveAction> {
             });
         },
     );
-    action
+    (action, find_alternates)
 }
 
 /// A published `ExampleCo` Part implementing the demo's R1, for tests.
@@ -1106,5 +1583,216 @@ mod tests {
             "R1, R2, R3, R4, R5, R6 +2"
         );
         assert_eq!(designator_summary(&designators[..2]), "R1, R2");
+    }
+
+    struct MockSupplyUi {
+        offers: BTreeMap<String, Vec<sparksmith_core::bom::supply::OfferQuote>>,
+        stale: bool,
+    }
+
+    impl SupplySource for MockSupplyUi {
+        fn lookup(&self, queries: &[SupplyQuery]) -> Vec<SupplyLookupResult> {
+            queries
+                .iter()
+                .map(|q| {
+                    let offers = self
+                        .offers
+                        .get(&q.normalized_mpn())
+                        .cloned()
+                        .unwrap_or_default();
+                    let fetched = offers.first().map(|o| o.fetched_at_unix);
+                    SupplyLookupResult {
+                        query: q.clone(),
+                        offers,
+                        stale: self.stale,
+                        fetched_at_unix: fetched,
+                        notices: Vec::new(),
+                    }
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn supply_bar_toggles_build_quantities_and_shows_offline_live_and_stale_states() -> TestResult {
+        use sparksmith_core::bom::supply::{OfferQuote, PriceBreak};
+
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut engine = Engine::demo()?;
+        let part = demo_part(&mut engine, "EX-R0603-10K0-F")?;
+        let r1 = engine
+            .project()
+            .instance_by_designator("R1")
+            .ok_or("R1")?
+            .id;
+        engine.apply(engine.revision(), assign(vec![r1], Some(part)))?;
+
+        // 1. Offline local-only mode shows graceful indicator without blocking.
+        let mut card = ResolveParts::default();
+        card.open();
+        card.unresolved_only = false;
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("Local only (offline)")),
+            "expected local-only chip: {shown:?}"
+        );
+
+        // 2. Live mock SupplySource renders exact 1×/100× cost rollups and Live quotes chip.
+        let mut offers = BTreeMap::new();
+        offers.insert(
+            "EX-R0603-10K0-F".into(),
+            vec![OfferQuote {
+                distributor: "DigiKey".into(),
+                sku: "DK-10K".into(),
+                mpn: "EX-R0603-10K0-F".into(),
+                stock: 25_000,
+                moq: 1,
+                lifecycle: LifecycleStatus::Active,
+                breaks: vec![
+                    PriceBreak { min_qty: 1, unit_price_micros: 100_000, currency: Currency::Usd },
+                    PriceBreak { min_qty: 10, unit_price_micros: 50_000, currency: Currency::Usd },
+                    PriceBreak { min_qty: 100, unit_price_micros: 12_500, currency: Currency::Usd },
+                    PriceBreak { min_qty: 1000, unit_price_micros: 4_000, currency: Currency::Usd },
+                ],
+                fetched_at_unix: 1_700_000_000,
+                stale: false,
+                manufacturer: Some("ExampleCo".into()),
+                product_url: None,
+            }],
+        );
+        card.set_supply_source(Some(Arc::new(MockSupplyUi {
+            offers: offers.clone(),
+            stale: false,
+        })));
+        for _ in 0..3 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("Live quotes")),
+            "expected Live quotes chip: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("1× build: $0.10")),
+            "expected 1x build rollup: {shown:?}"
+        );
+
+        // Click 100× build-quantity toggle button
+        let q100 = shown
+            .iter()
+            .find(|(t, _)| t == "100×")
+            .map(|(_, p)| *p)
+            .ok_or("100× button")?;
+        let [press, release] = click_at(q100);
+        run(&ctx, &mut card, &engine, press);
+        run(&ctx, &mut card, &engine, release);
+        for _ in 0..2 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        assert_eq!(card.build_qty(), 100);
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("100× build: $1.25")),
+            "expected 100x build rollup ($1.25): {shown:?}"
+        );
+
+        // 3. Stale cache indicator appears explicitly when quotes are stale.
+        card.set_supply_source(Some(Arc::new(MockSupplyUi {
+            offers,
+            stale: true,
+        })));
+        for _ in 0..3 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("Stale cache")),
+            "expected Stale cache chip: {shown:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn find_alternate_popover_verifies_and_prepares_swap_offline() -> TestResult {
+        let ctx = egui::Context::default();
+        sparksmith_ui::fonts::setup_bundled_fonts(&ctx);
+        let mut engine = Engine::demo()?;
+        let primary = demo_part(&mut engine, "EX-R0603-PRIMARY")?;
+        let verified_alt = demo_part(&mut engine, "EX-R0603-ALT-OK")?;
+        let r1 = engine
+            .project()
+            .instance_by_designator("R1")
+            .ok_or("R1")?
+            .id;
+        engine.apply(engine.revision(), assign(vec![r1], Some(primary)))?;
+
+        // Verified alternate discovery works 100% offline.
+        let report = find_verified_alternates(&engine, &[r1], None);
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].part, verified_alt);
+        assert!(report.candidates[0].fit.fork_verified);
+        assert!(report.candidates[0].fit.footprint_compatible);
+        assert!(report.candidates[0].fit.electrical_compatible);
+
+        // Open ResolveParts on all lines, expand the resolved R1 row, click Find alternate…, then Swap…
+        let mut card = ResolveParts::default();
+        card.open();
+        card.unresolved_only = false;
+        // Find the resolved R1 row index
+        card.refresh(&engine);
+        let groups_report = card
+            .groups
+            .as_ref()
+            .and_then(|(_, r)| r.clone().ok())
+            .ok_or("groups")?;
+        let bom_report = card
+            .bom
+            .as_ref()
+            .and_then(|(_, b)| b.clone().ok())
+            .ok_or("bom")?;
+        let all_rows = rows(&engine, &groups_report, Some(&bom_report), &[], false);
+        let r1_idx = all_rows
+            .iter()
+            .position(|r| r.instances.contains(&r1))
+            .ok_or("R1 row")?;
+        card.expanded = Some(r1_idx);
+
+        let mut shown = Vec::new();
+        for _ in 0..3 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        let find_btn = shown
+            .iter()
+            .find(|(t, _)| t == "Find alternate…")
+            .map(|(_, p)| *p)
+            .ok_or("Find alternate… button")?;
+        let [press, release] = click_at(find_btn);
+        run(&ctx, &mut card, &engine, press);
+        run(&ctx, &mut card, &engine, release);
+        for _ in 0..3 {
+            shown = run(&ctx, &mut card, &engine, vec![]).0;
+        }
+        assert!(
+            shown.iter().any(|(t, _)| t.contains("EX-R0603-ALT-OK")),
+            "verified alternate must appear in popover: {shown:?}"
+        );
+        let swap_btn = shown
+            .iter()
+            .find(|(t, _)| t == "Swap…")
+            .map(|(_, p)| *p)
+            .ok_or("Swap… button")?;
+        let [press, release] = click_at(swap_btn);
+        run(&ctx, &mut card, &engine, press);
+        let (_, action) = run(&ctx, &mut card, &engine, release);
+        assert!(
+            matches!(action, Some(ResolveAction::Choose { ref query, ref instances }) if query.contains("EX-R0603-ALT-OK") && instances.contains(&r1)),
+            "Swap… should return Choose action for verified alternate: {action:?}"
+        );
+        assert!(
+            card.take_swap_operation().is_some(),
+            "Swap… should also record direct Operation"
+        );
+        Ok(())
     }
 }

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 mod assembly;
+pub mod bom;
 mod purchasing;
 pub use assembly::{Assembly, assembly};
 pub use purchasing::{

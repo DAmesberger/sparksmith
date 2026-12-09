@@ -47,6 +47,7 @@ pub mod report;
 mod request;
 mod run;
 pub mod settings;
+pub mod supply;
 pub mod usage;
 pub mod verbs;
 pub mod workflow;

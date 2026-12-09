@@ -28,6 +28,7 @@ pub mod schematic_pdf;
 pub mod settings;
 pub mod shipped;
 pub mod standards;
+pub mod supply_cache;
 
 pub use persistence::container::encode_container_bytes;
 pub use persistence::{
