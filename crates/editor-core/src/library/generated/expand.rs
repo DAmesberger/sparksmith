@@ -357,6 +357,7 @@ pub fn definitions(
                     mappings,
                     footprints: vec![refs.footprint],
                     unavailable: Vec::new(),
+                    swap_groups: Vec::new(),
                 }),
             ));
         }

@@ -215,6 +215,7 @@ fn sample(name: &str, kind: Kind<'_>, refs: SampleRefs, layout: Layout) -> Resul
                     .collect(),
                 footprints: vec![refs.footprint],
                 unavailable: vec![],
+                swap_groups: vec![],
             }),
         },
     ])

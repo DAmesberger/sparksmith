@@ -8,14 +8,18 @@
 pub mod board;
 pub mod connect;
 pub mod diagnostics;
+pub mod escape;
 pub mod floorplan;
 pub mod funnel;
 pub mod global;
+pub mod polish;
 pub mod profile;
+pub mod repair;
 pub mod report;
 pub mod strategy;
 pub mod synth;
 pub mod topo;
+pub mod tune;
 pub mod unroute;
 
 pub use board::{AutoroutePlan, AutorouteReport, plan_autoroute};
@@ -26,14 +30,24 @@ pub use diagnostics::{
     BottleneckPart, CorridorTelemetry, LayerSaturation, PortalOverflow, RepairOption,
     ReturnPathBreak, ReturnPathBreakKind, RouteDiagnostics, build_diagnostics, diagnose_board,
 };
+pub use escape::{FanoutPadResult, FanoutPlan, FanoutReport, FanoutRequest, plan_fanout};
 pub use floorplan::{FloorplanGuidance, FloorplanNetHint, nets_leaving_floorplan_corridors};
 pub use global::{AutorouteBrief, GlobalPlan, NetBrief, solve_global, solve_global_with_context};
+pub use polish::{PolishReport, gloss_board};
 pub use profile::RoutingProfile;
+pub use repair::{
+    BoardRepairSummary, BottleneckPortalCore, UnsatCore, WindowRepairOutcome,
+    repair_unresolved_windows, solve_local_window,
+};
 pub use report::{
     NetRouteRow, NetRouteStatus, RouteReport, route_report, route_report_diagnosed,
     route_report_with_diagnostics,
 };
 pub use topo::{CutObstacle, CutReport, ViaSitePricing};
+pub use tune::{
+    TunePairsPlan, TunePairsReport, TunePairsRequest, TunedGroupResult, TunedNetResult,
+    TunedPairResult, plan_tune_pairs,
+};
 pub use unroute::{UnrouteReport, UnrouteRequest};
 
 #[cfg(test)]

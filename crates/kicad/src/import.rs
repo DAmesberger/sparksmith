@@ -2334,6 +2334,7 @@ fn drafts(
                     .collect(),
                 footprints: vec![FootprintRef::new(footprint, Revision::FIRST)],
                 unavailable: vec![],
+                swap_groups: vec![],
             }),
         },
     ])

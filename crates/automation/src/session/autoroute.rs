@@ -14,9 +14,10 @@ use serde_json::Value;
 use sparksmith_core::Operation;
 use sparksmith_core::layout::LayoutCommand;
 use sparksmith_core::layout::autoroute::{
-    AutorouteBrief, AutorouteReport, ConnectReport, RouteConnectRequest, RouteReport,
-    RoutingProfile, UnrouteReport, UnrouteRequest, plan_autoroute, plan_route_connect,
-    route_report_diagnosed, unroute,
+    AutorouteBrief, AutorouteReport, ConnectReport, FanoutReport, FanoutRequest,
+    RouteConnectRequest, RouteReport, RoutingProfile, TunePairsReport, TunePairsRequest,
+    UnrouteReport, UnrouteRequest, plan_autoroute, plan_fanout, plan_route_connect,
+    plan_tune_pairs, route_report_diagnosed, unroute,
 };
 use sparksmith_core::layout::fill::{FillCommand, RefillTarget};
 
@@ -91,6 +92,44 @@ pub struct AutorouteReply {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RouteReportParams {}
+
+/// Parameters for `layout.tune_pairs`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TunePairsParams {
+    #[serde(flatten)]
+    pub request: TunePairsRequest,
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+}
+
+/// Reply for `layout.tune_pairs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TunePairsReply {
+    pub revision: u64,
+    pub report: TunePairsReport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// Parameters for `layout.fanout`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FanoutParams {
+    #[serde(flatten)]
+    pub request: FanoutRequest,
+    /// The document revision this request was prepared against.
+    pub expected_revision: u64,
+}
+
+/// Reply for `layout.fanout`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FanoutReply {
+    pub revision: u64,
+    pub report: FanoutReport,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
 
 impl Session {
     pub(super) fn route_connect(&mut self, params: RouteConnectParams) -> Result<Value> {
@@ -188,6 +227,64 @@ impl Session {
         let profile = load_profile("default").unwrap_or_default();
         let report: RouteReport = route_report_diagnosed(self.engine.project(), &profile);
         Ok(serde_json::to_value(report)?)
+    }
+
+    /// Execute `layout.tune_pairs`: tune differential-pair skew and inter-net
+    /// `LengthGroup` targets (prioritizing `AreaUse::Reserve`), committing as
+    /// one atomic undo step when `!dry_run`.
+    pub fn tune_pairs(&mut self, params: TunePairsParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        self.engine.project().rules.require()?;
+        let plan = plan_tune_pairs(self.engine.project(), &params.request)?;
+        let has_edits = !plan.edits.add.is_empty()
+            || !plan.edits.replace.is_empty()
+            || !plan.edits.remove.is_empty();
+        if !params.request.dry_run && has_edits {
+            self.engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::ApplyRoute { edits: plan.edits }),
+            )?;
+        }
+        Ok(serde_json::to_value(TunePairsReply {
+            revision: self.engine.revision(),
+            report: plan.report,
+            dry_run: params.request.dry_run,
+        })?)
+    }
+
+    /// Execute `layout.fanout`: deterministic Yan-Wong MCF escape fanout for
+    /// fine-pitch perimeter and BGA pad arrays, committing as one atomic undo
+    /// step when `!dry_run`.
+    pub fn fanout(&mut self, params: FanoutParams) -> Result<Value> {
+        let rev = params.expected_revision;
+        if rev != self.engine.revision() {
+            return Err(crate::Error::Document(sparksmith_core::Error::Stale {
+                expected: rev,
+                actual: self.engine.revision(),
+            }));
+        }
+        self.engine.project().rules.require()?;
+        let plan = plan_fanout(self.engine.project(), &params.request)?;
+        let has_edits = !plan.edits.add.is_empty()
+            || !plan.edits.replace.is_empty()
+            || !plan.edits.vias.is_empty();
+        if !params.request.dry_run && has_edits {
+            self.engine.apply(
+                rev,
+                Operation::Layout(LayoutCommand::ApplyRoute { edits: plan.edits }),
+            )?;
+        }
+        Ok(serde_json::to_value(FanoutReply {
+            revision: self.engine.revision(),
+            report: plan.report,
+            dry_run: params.request.dry_run,
+        })?)
     }
 }
 

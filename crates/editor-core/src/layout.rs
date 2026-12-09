@@ -232,6 +232,21 @@ pub enum LayoutCommand {
     /// apart; refused when no meander fits.
     #[serde(rename = "layout.tune_length")]
     TuneLength { request: meander::TuneRequest },
+    /// Automated intra-pair skew matching and inter-net `LengthGroup` tuning,
+    /// prioritizing floorplan `AreaUse::Reserve` polygons and accounting for
+    /// `HalfPath::total()` (including `PinDelay`), as one undo step.
+    #[serde(rename = "layout.tune_pairs")]
+    TunePairs {
+        request: autoroute::tune::TunePairsRequest,
+    },
+    /// Deterministic Yan-Wong capacitated min-cost flow escape fanout for
+    /// fine-pitch perimeter (QFN/QFP/USB-C) and grid-array (BGA) components,
+    /// realized through `router::plan` and verified via exact DRC, as one undo
+    /// step.
+    #[serde(rename = "layout.fanout")]
+    Fanout {
+        request: autoroute::escape::FanoutRequest,
+    },
     /// One interactive route step in a routing mode: ignore, walkaround or
     /// shove (the default). In `layout::router`, `ignore` routes straight
     /// (refused on a clearance violation), `walkaround` goes round other nets'
@@ -374,6 +389,8 @@ declare_entries!(LayoutCommand in layout {
     SetBoardSize "layout.set_board_size" Edit "Set the board size",
     RoutePair "layout.route_pair" Edit "Route a differential pair",
     TuneLength "layout.tune_length" Edit "Tune a track's length",
+    TunePairs "layout.tune_pairs" Edit "Tune differential pairs and length groups" [since(5, 5)],
+    Fanout "layout.fanout" Edit "Escape fine-pitch and BGA pad arrays" [since(5, 5)],
     RouteStep "layout.route_step" Edit "Route one step" [returns(route_stepped)],
     TrackDrag "layout.track_drag" Edit "Drag a track with shove" [returns(track_dragged)],
     PlacePart "layout.place_part" Edit "Place a mechanical part" [returns(part_placed)],
@@ -1081,6 +1098,26 @@ fn apply_inner(project: &mut Project, command: LayoutCommand) -> Result<Option<I
             let graph = CopperGraph::of(project);
             let plan = meander::plan(project, &obstacles, &graph, &request)?;
             apply_routes(project, plan.edits)?;
+        }
+        LayoutCommand::TunePairs { request } => {
+            let plan = autoroute::tune::plan_tune_pairs(project, &request)?;
+            if !request.dry_run
+                && (!plan.edits.add.is_empty()
+                    || !plan.edits.replace.is_empty()
+                    || !plan.edits.remove.is_empty())
+            {
+                apply_routes(project, plan.edits)?;
+            }
+        }
+        LayoutCommand::Fanout { request } => {
+            let plan = autoroute::escape::plan_fanout(project, &request)?;
+            if !request.dry_run
+                && (!plan.edits.add.is_empty()
+                    || !plan.edits.replace.is_empty()
+                    || !plan.edits.vias.is_empty())
+            {
+                apply_routes(project, plan.edits)?;
+            }
         }
         LayoutCommand::SetBoardSize { size } => {
             if !point_valid(size) || !size.iter().all(|v| (5.0..=1000.0).contains(v)) {

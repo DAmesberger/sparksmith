@@ -571,6 +571,7 @@ pub fn make_variant(
                     .collect(),
                 footprints: vec![footprint],
                 unavailable: vec![],
+                swap_groups: vec![],
             }),
         ),
         (

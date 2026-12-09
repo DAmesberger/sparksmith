@@ -403,6 +403,7 @@ fn mcu_bodies(m: &Mcu) -> Vec<DraftEdit> {
             .collect(),
         footprints: vec![FootprintRef::new(m.footprint, first)],
         unavailable,
+        swap_groups: Vec::new(),
     };
     let edit = |id: DefinitionId, name: &str, definition: Definition| DraftEdit {
         id,

@@ -41,7 +41,7 @@ pub mod symbol_blocks;
 pub mod symbol_style;
 pub mod tie;
 
-pub use binding::{BindingDefinition, PinDelay, TerminalMap};
+pub use binding::{BindingDefinition, PinDelay, SwapGroup, SwapGroupSource, TerminalMap};
 pub use bundle::{Bundle, OriginRecord, PackedAsset, RevisionRecord, SourceRevision};
 pub use component::{
     ComponentDefinition, MAX_DESIGNATOR_PREFIX, Terminal, TerminalClass, designator_prefix_valid,

@@ -598,6 +598,687 @@ fn edits(track: &Track, points: &[Point]) -> RouteEditSet {
     set
 }
 
+/// Extended meander shapes used by region-constrained and differential-pair
+/// length tuning (`layout.tune_pairs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstrainedStyle {
+    /// One-sided flat-top trombone bumps with 45° chamfers.
+    #[default]
+    Trombone,
+    /// Compact 45° triangular sawtooth bumps (ideal for tight phase-matching).
+    Sawtooth,
+    /// Two-sided serpentine accordion waves.
+    Accordion,
+}
+
+/// Build local meander coordinates for `ConstrainedStyle` over `length`.
+fn local_constrained(
+    style: ConstrainedStyle,
+    length: f64,
+    bumps: usize,
+    a: f64,
+    s: f64,
+    side: f64,
+) -> Vec<Point> {
+    match style {
+        ConstrainedStyle::Trombone => local(MeanderStyle::Trombone, length, bumps, a, s, side),
+        ConstrainedStyle::Accordion => local(MeanderStyle::Accordion, length, bumps, a, s, side),
+        ConstrainedStyle::Sawtooth => {
+            // Each sawtooth tooth has base `2 * s_base`, height `a`, and 45° flanks
+            // (with small top chamfer if `a < s_base`, or flat top of width `s` when taller).
+            let pitch = 2.0 * s;
+            let along = bumps as f64 * pitch;
+            let u0 = ((length - along) / 2.0).max(0.0);
+            let v = |x: f64| x * side;
+            let mut corners = vec![[0.0, 0.0]];
+            for i in 0..bumps {
+                let x = u0 + i as f64 * pitch;
+                let ramp = a.min(s * 0.85);
+                corners.push([x, 0.0]);
+                corners.push([x + ramp, v(a)]);
+                if pitch - 2.0 * ramp > 1e-6 {
+                    corners.push([x + pitch - ramp, v(a)]);
+                }
+                corners.push([x + pitch, 0.0]);
+            }
+            corners.push([length, 0.0]);
+            chamfer(&corners, (s / 6.0).min(a / 4.0))
+        }
+    }
+}
+
+fn solve_constrained(
+    style: ConstrainedStyle,
+    length: f64,
+    bumps: usize,
+    s: f64,
+    cap: f64,
+    want: f64,
+) -> Option<f64> {
+    let added = |a: f64| polyline_length(&local_constrained(style, length, bumps, a, s, 1.0)) - length;
+    if added(cap) + LENGTH_TOLERANCE_MM < want {
+        return None;
+    }
+    let (mut lo, mut hi) = (0.0, cap);
+    for _ in 0..160 {
+        let mid = 0.5 * (lo + hi);
+        if added(mid) < want {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        if hi - lo < 1e-12 {
+            break;
+        }
+    }
+    Some(hi)
+}
+
+fn fewest_constrained(
+    style: ConstrainedStyle,
+    length: f64,
+    max: usize,
+    s: f64,
+    cap: f64,
+    want: f64,
+) -> Option<(usize, f64)> {
+    let reaches = |n: usize| {
+        polyline_length(&local_constrained(style, length, n, cap, s, 1.0)) - length
+            + LENGTH_TOLERANCE_MM
+            >= want
+    };
+    if max == 0 || !reaches(max) {
+        return None;
+    }
+    let (mut lo, mut hi) = (1usize, max);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if reaches(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    solve_constrained(style, length, lo, s, cap, want).map(|a| (lo, a))
+}
+
+/// Find the longest continuous sub-interval `[u_lo, u_hi]` inside `(from, to)`
+/// along `track` where points lie strictly inside `region`.
+fn clip_span_to_region(track: &Track, from: f64, to: f64, region: &[Point]) -> Option<(f64, f64)> {
+    if region.len() < 3 || to <= from + MIN_SEGMENT_MM {
+        return None;
+    }
+    let total_len = crate::geometry::distance(track.start, track.end).max(1e-12);
+    let ux = (track.end[0] - track.start[0]) / total_len;
+    let uy = (track.end[1] - track.start[1]) / total_len;
+    let point_at = |u: f64| [track.start[0] + ux * u, track.start[1] + uy * u];
+
+    let steps = (((to - from) / 0.1).ceil() as usize).clamp(16, 400);
+    let mut best: Option<(f64, f64)> = None;
+    let mut run_start: Option<f64> = None;
+    for i in 0..=steps {
+        let u = from + (to - from) * (i as f64 / steps as f64);
+        let inside = crate::geometry::polygon_contains(region, point_at(u));
+        match (inside, run_start) {
+            (true, None) => run_start = Some(u),
+            (false, Some(start)) => {
+                let end = from + (to - from) * ((i.saturating_sub(1)) as f64 / steps as f64);
+                if end > start && best.is_none_or(|(b0, b1)| (end - start) > (b1 - b0)) {
+                    best = Some((start, end));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(start) = run_start
+        && to > start
+        && best.is_none_or(|(b0, b1)| (to - start) > (b1 - b0))
+    {
+        best = Some((start, to));
+    }
+    best
+}
+
+/// Verify that every meandered portion of `points` (vertices away from the
+/// original straight segment line `track.start -> track.end`, plus their
+/// segment midpoints) stays inside `region` with half-width margin.
+fn meander_stays_inside_region(track: &Track, points: &[Point], region: &[Point]) -> bool {
+    if region.len() < 3 {
+        return true;
+    }
+    let total_len = crate::geometry::distance(track.start, track.end).max(1e-12);
+    let ux = (track.end[0] - track.start[0]) / total_len;
+    let uy = (track.end[1] - track.start[1]) / total_len;
+    let half_w = track.width * 0.5;
+
+    let off_baseline = |p: Point| -> bool {
+        let dx = p[0] - track.start[0];
+        let dy = p[1] - track.start[1];
+        let perp = (-uy * dx + ux * dy).abs();
+        perp > 1e-4
+    };
+
+    let min_boundary_dist = |pt: Point| -> f64 {
+        let mut best = f64::INFINITY;
+        for i in 0..region.len() {
+            let a = region[i];
+            let b = region[(i + 1) % region.len()];
+            best = best.min(crate::geometry::segment_distance(pt, a, b));
+        }
+        best
+    };
+
+    for w in points.windows(2) {
+        if !off_baseline(w[0]) && !off_baseline(w[1]) {
+            continue;
+        }
+        let mid = [0.5 * (w[0][0] + w[1][0]), 0.5 * (w[0][1] + w[1][1])];
+        for pt in [w[0], mid, w[1]] {
+            if !crate::geometry::polygon_contains(region, pt) {
+                return false;
+            }
+            if half_w > 0.0 && min_boundary_dist(pt) < half_w * 0.5 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Plan a region-constrained meander (`Trombone`, `Sawtooth`, or `Accordion`)
+/// adding `want_mm` to `track_id`, optionally restricted to a polygon `region`
+/// (such as a floorplan `AreaUse::Reserve` polygon).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_in_region(
+    project: &Project,
+    obstacles: &Obstacles,
+    graph: &CopperGraph,
+    track_id: Id,
+    want_mm: f64,
+    style: ConstrainedStyle,
+    amplitude: Option<f64>,
+    spacing: Option<f64>,
+    side: Option<Side>,
+    region: Option<&[Point]>,
+) -> Result<MeanderPlan> {
+    let track = tuned_track(project, track_id)?;
+    if !want_mm.is_finite() || want_mm <= LENGTH_TOLERANCE_MM || want_mm > super::length::MAX_TUNE_MM
+    {
+        return Err(Error::Invalid(
+            "Length to add must be between 0.001 and 1000 mm".into(),
+        ));
+    }
+    let width = track.width;
+    let s_min = min_spacing(project, width);
+    let s = spacing.unwrap_or_else(|| default_spacing(project, width));
+    if !s.is_finite() || s + 1e-9 < s_min || s > 50.0 {
+        return Err(Error::Invalid(format!(
+            "Meander spacing needs at least {} mm",
+            super::limits::mm(s_min)
+        )));
+    }
+    let cap = amplitude.unwrap_or(3.0 * s);
+    if !cap.is_finite() || !(MIN_AMPLITUDE_MM..=50.0).contains(&cap) {
+        return Err(Error::Invalid(
+            "Meander amplitude must be 0.05–50 mm".into(),
+        ));
+    }
+    let length = crate::geometry::distance(track.start, track.end);
+    let index = project
+        .tracks
+        .iter()
+        .position(|t| t.id == track.id)
+        .ok_or_else(|| Error::NotFound("unknown track".into()))?;
+    let ((mut from, mut to), _) = free_stretch(graph, index, length);
+    if let Some(poly) = region {
+        let Some((c0, c1)) = clip_span_to_region(track, from, to, poly) else {
+            return Err(Error::Conflict(
+                "Track segment does not pass through the target tuning region".into(),
+            ));
+        };
+        from = c0;
+        to = c1;
+    }
+    let span = to - from;
+    let margin = (s * 0.75).max(width);
+    let room = span - 2.0 * margin;
+    let max_bumps_f = match style {
+        ConstrainedStyle::Trombone => ((room + s) / (2.0 * s)).floor(),
+        ConstrainedStyle::Sawtooth => (room / (2.0 * s)).floor(),
+        ConstrainedStyle::Accordion => (room / s).floor(),
+    };
+    if max_bumps_f.is_nan() || max_bumps_f < 1.0 {
+        return Err(Error::Conflict(
+            "Not enough straight span inside the tuning stretch for a meander".into(),
+        ));
+    }
+    let max_bumps = (max_bumps_f as usize).min(MAX_BUMPS);
+    let rules = BoardRules::of(project);
+    let sides = match (side, style) {
+        (Some(sd), ConstrainedStyle::Trombone | ConstrainedStyle::Sawtooth) => vec![sd],
+        (None, ConstrainedStyle::Trombone | ConstrainedStyle::Sawtooth) => {
+            vec![Side::Left, Side::Right]
+        }
+        (_, ConstrainedStyle::Accordion) => vec![side.unwrap_or(Side::Left)],
+    };
+    let mut caps = vec![cap];
+    while let Some(last) = caps.last().copied()
+        && last * 0.75 >= MIN_AMPLITUDE_MM
+        && caps.len() < 10
+    {
+        caps.push(last * 0.75);
+    }
+    let mut refusal = None;
+    for cur_cap in caps {
+        let Some((bumps, a)) = fewest_constrained(style, span, max_bumps, s, cur_cap, want_mm)
+        else {
+            continue;
+        };
+        if a < MIN_AMPLITUDE_MM {
+            continue;
+        }
+        for sd in &sides {
+            let mut stretch = local_constrained(style, span, bumps, a, s, sd.sign());
+            for p in &mut stretch {
+                p[0] += from;
+            }
+            let points = placed(track, &stretch);
+            if let Some(poly) = region
+                && !meander_stays_inside_region(track, &points, poly)
+            {
+                refusal.get_or_insert_with(|| {
+                    Error::Conflict("Meander leaves the designated reserve region".into())
+                });
+                continue;
+            }
+            match check(project, obstacles, &rules, track, &points) {
+                Ok(()) => {
+                    let added = polyline_length(&points) - length;
+                    return Ok(MeanderPlan {
+                        edits: edits(track, &points),
+                        added,
+                        amplitude: a,
+                        bumps,
+                        spacing: s,
+                        side: *sd,
+                        points,
+                    });
+                }
+                Err(e) => {
+                    refusal.get_or_insert(e);
+                }
+            }
+        }
+    }
+    Err(refusal.unwrap_or_else(|| {
+        Error::Conflict(format!(
+            "No room to add {} mm on this segment within the tuning region",
+            super::limits::mm(want_mm)
+        ))
+    }))
+}
+
+/// Determine which side of `track` is AWAY from the closest parallel segment
+/// of `partner_net` on the same layer (so a differential-pair phase bump never
+/// narrows the coupling gap).
+pub fn side_away_from_partner(project: &Project, track: &Track, partner_net: Id) -> Option<Side> {
+    let len = crate::geometry::distance(track.start, track.end);
+    if len < 1e-6 {
+        return None;
+    }
+    let ux = (track.end[0] - track.start[0]) / len;
+    let uy = (track.end[1] - track.start[1]) / len;
+    let nx = -uy;
+    let ny = ux;
+    let mid = [
+        0.5 * (track.start[0] + track.end[0]),
+        0.5 * (track.start[1] + track.end[1]),
+    ];
+
+    let mut nearest: Option<(f64, f64)> = None;
+    for pt in &project.tracks {
+        if pt.net != partner_net || pt.layer != track.layer {
+            continue;
+        }
+        let d = crate::geometry::segments_gap(track.start, track.end, pt.start, pt.end);
+        if d > 3.0 {
+            continue;
+        }
+        let pmid = [0.5 * (pt.start[0] + pt.end[0]), 0.5 * (pt.start[1] + pt.end[1])];
+        let signed = (pmid[0] - mid[0]) * nx + (pmid[1] - mid[1]) * ny;
+        if nearest.is_none_or(|(bd, _)| d < bd) {
+            nearest = Some((d, signed));
+        }
+    }
+    nearest.map(|(_, signed)| if signed >= 0.0 { Side::Right } else { Side::Left })
+}
+
+/// Plan a local differential-pair phase-matching bump on `track_id` strictly
+/// away from `partner_net`, prioritizing compact `Sawtooth` then `Trombone`
+/// inside `region` (when supplied).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_pair_phase_bump(
+    project: &Project,
+    obstacles: &Obstacles,
+    graph: &CopperGraph,
+    track_id: Id,
+    partner_net: Id,
+    want_mm: f64,
+    amplitude: Option<f64>,
+    spacing: Option<f64>,
+    region: Option<&[Point]>,
+) -> Result<MeanderPlan> {
+    let track = tuned_track(project, track_id)?;
+    let away = side_away_from_partner(project, track, partner_net);
+    let mut last_err = None;
+    for style in [ConstrainedStyle::Sawtooth, ConstrainedStyle::Trombone] {
+        match plan_in_region(
+            project, obstacles, graph, track_id, want_mm, style, amplitude, spacing, away, region,
+        ) {
+            Ok(plan) => return Ok(plan),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    // If away-side didn't have a partner nearby, also try unconstrained side.
+    if away.is_none() {
+        for style in [ConstrainedStyle::Trombone, ConstrainedStyle::Accordion] {
+            if let Ok(plan) = plan_in_region(
+                project, obstacles, graph, track_id, want_mm, style, amplitude, spacing, None,
+                region,
+            ) {
+                return Ok(plan);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::Conflict("No room for pair phase bump".into())))
+}
+
+/// Offset a polyline `pts` by `signed_offset` along its left normal using exact
+/// miter joins at interior vertices (clamped to keep 45°/90° bends crisp).
+fn offset_polyline(pts: &[Point], signed_offset: f64) -> Vec<Point> {
+    let n = pts.len();
+    if n < 2 {
+        return pts.to_vec();
+    }
+    let normal_of = |a: Point, b: Point| -> Option<Point> {
+        let l = crate::geometry::distance(a, b);
+        (l > 1e-12).then(|| [-(b[1] - a[1]) / l, (b[0] - a[0]) / l])
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        if i == 0 {
+            let n0 = normal_of(pts[0], pts[1]).unwrap_or([0.0, 1.0]);
+            out.push([
+                pts[0][0] + n0[0] * signed_offset,
+                pts[0][1] + n0[1] * signed_offset,
+            ]);
+        } else if i + 1 == n {
+            let nl = normal_of(pts[n - 2], pts[n - 1]).unwrap_or([0.0, 1.0]);
+            out.push([
+                pts[n - 1][0] + nl[0] * signed_offset,
+                pts[n - 1][1] + nl[1] * signed_offset,
+            ]);
+        } else {
+            let n1 = normal_of(pts[i - 1], pts[i]).unwrap_or([0.0, 1.0]);
+            let n2 = normal_of(pts[i], pts[i + 1]).unwrap_or(n1);
+            let bx = n1[0] + n2[0];
+            let by = n1[1] + n2[1];
+            let blen = bx.hypot(by);
+            if blen < 1e-9 {
+                out.push([
+                    pts[i][0] + n1[0] * signed_offset,
+                    pts[i][1] + n1[1] * signed_offset,
+                ]);
+            } else {
+                let ux = bx / blen;
+                let uy = by / blen;
+                let cos_half = (ux * n1[0] + uy * n1[1]).max(0.4);
+                let miter = (signed_offset / cos_half).clamp(-3.0 * signed_offset.abs(), 3.0 * signed_offset.abs());
+                out.push([pts[i][0] + ux * miter, pts[i][1] + uy * miter]);
+            }
+        }
+    }
+    out
+}
+
+/// Plan a coupled tandem meander over two parallel unlocked differential-pair
+/// segments (`pos_track_id`, `neg_track_id`) on the same layer, adding
+/// approximately `want_mm` equally to BOTH halves while preserving their exact
+/// coupling gap (using even-wave symmetric accordion waves when room allows, or
+/// one-sided tandem trombone).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_pair_tandem_meander(
+    project: &Project,
+    obstacles: &Obstacles,
+    graph: &CopperGraph,
+    pos_track_id: Id,
+    neg_track_id: Id,
+    want_mm: f64,
+    amplitude: Option<f64>,
+    spacing: Option<f64>,
+    region: Option<&[Point]>,
+) -> Result<(RouteEditSet, f64)> {
+    let pos_t = tuned_track(project, pos_track_id)?;
+    let neg_t = tuned_track(project, neg_track_id)?;
+    if pos_t.layer != neg_t.layer {
+        return Err(Error::Invalid(
+            "Tandem pair meander requires segments on the same layer".into(),
+        ));
+    }
+    if !want_mm.is_finite() || want_mm <= LENGTH_TOLERANCE_MM {
+        return Err(Error::Invalid("Length to add must be positive".into()));
+    }
+    let pos_len = crate::geometry::distance(pos_t.start, pos_t.end);
+    let neg_len = crate::geometry::distance(neg_t.start, neg_t.end);
+    if pos_len < 1e-3 || neg_len < 1e-3 {
+        return Err(Error::Invalid("Pair segments are too short to tune".into()));
+    }
+    let ux = (pos_t.end[0] - pos_t.start[0]) / pos_len;
+    let uy = (pos_t.end[1] - pos_t.start[1]) / pos_len;
+    let n_ux = (neg_t.end[0] - neg_t.start[0]) / neg_len;
+    let n_uy = (neg_t.end[1] - neg_t.start[1]) / neg_len;
+    let cross = (ux * n_uy - uy * n_ux).abs();
+    if cross > 0.03 {
+        return Err(Error::Invalid(
+            "Pair segments are not parallel for tandem meandering".into(),
+        ));
+    }
+    let neg_same_dir = ux * n_ux + uy * n_uy >= 0.0;
+    let (neg_s, _neg_e) = if neg_same_dir {
+        (neg_t.start, neg_t.end)
+    } else {
+        (neg_t.end, neg_t.start)
+    };
+    let nx = -uy;
+    let ny = ux;
+    // Signed lateral offset from pos line to neg line.
+    let neg_v = (neg_s[0] - pos_t.start[0]) * nx + (neg_s[1] - pos_t.start[1]) * ny;
+    let pitch = neg_v.abs();
+    let half_pitch = 0.5 * pitch;
+    if pitch < pos_t.width * 0.5 || pitch > 4.0 {
+        return Err(Error::Invalid(
+            "Pair segments are not coupled at a valid pitch".into(),
+        ));
+    }
+    let neg_sign = if neg_v >= 0.0 { 1.0 } else { -1.0 };
+    let pos_sign = -neg_sign;
+
+    // Shared longitudinal interval along pos_t's frame, honoring mid-span joints.
+    let pos_idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == pos_t.id)
+        .ok_or_else(|| Error::NotFound("unknown track".into()))?;
+    let neg_idx = project
+        .tracks
+        .iter()
+        .position(|t| t.id == neg_t.id)
+        .ok_or_else(|| Error::NotFound("unknown track".into()))?;
+    let ((pf0, pf1), _) = free_stretch(graph, pos_idx, pos_len);
+    let ((nf0, nf1), _) = free_stretch(graph, neg_idx, neg_len);
+    let proj = |p: Point| (p[0] - pos_t.start[0]) * ux + (p[1] - pos_t.start[1]) * uy;
+    let neg_u0 = proj(neg_s);
+    let (n_lo, n_hi) = if neg_same_dir {
+        (neg_u0 + nf0, neg_u0 + nf1)
+    } else {
+        (neg_u0 + (neg_len - nf1), neg_u0 + (neg_len - nf0))
+    };
+    let mut u_lo = pf0.max(n_lo);
+    let mut u_hi = pf1.min(n_hi);
+
+    // Centerline origin at u = 0, midway between pos and neg.
+    let center_origin = [
+        pos_t.start[0] + nx * (0.5 * neg_v),
+        pos_t.start[1] + ny * (0.5 * neg_v),
+    ];
+    let center_track = Track {
+        start: [center_origin[0] + ux * u_lo, center_origin[1] + uy * u_lo],
+        end: [center_origin[0] + ux * u_hi, center_origin[1] + uy * u_hi],
+        width: pos_t.width + pitch,
+        ..pos_t.clone()
+    };
+    if let Some(poly) = region {
+        let Some((c0, c1)) = clip_span_to_region(&center_track, 0.0, u_hi - u_lo, poly) else {
+            return Err(Error::Conflict(
+                "Coupled pair segments do not pass through the target reserve region".into(),
+            ));
+        };
+        let base = u_lo;
+        u_lo = base + c0;
+        u_hi = base + c1;
+    }
+
+    let span = u_hi - u_lo;
+    let envelope_w = pos_t.width + pitch;
+    let s_min = envelope_w + track_clearance(project).max(pos_t.width);
+    let s = spacing
+        .map(|v| v.max(s_min))
+        .unwrap_or_else(|| (envelope_w + track_clearance(project).max(2.0 * pos_t.width)).max(s_min));
+    let cap = amplitude.unwrap_or(3.0 * s);
+    let margin = s.max(envelope_w);
+    let room = span - 2.0 * margin;
+    if room < 2.0 * s {
+        return Err(Error::Conflict(
+            "Coupled pair stretch is too short for a tandem meander".into(),
+        ));
+    }
+
+    let rules = BoardRules::of(project);
+    let to_board = |p: Point| -> Point {
+        [
+            center_origin[0] + ux * (u_lo + p[0]) + nx * p[1],
+            center_origin[1] + uy * (u_lo + p[0]) + ny * p[1],
+        ]
+    };
+
+    // Prefer even-wave symmetric Accordion (adds IDENTICAL length to both halves!),
+    // then one-sided Trombone (Left / Right) if only one side has space.
+    let candidates: [(ConstrainedStyle, f64, bool); 3] = [
+        (ConstrainedStyle::Accordion, 1.0, true),
+        (ConstrainedStyle::Trombone, 1.0, false),
+        (ConstrainedStyle::Trombone, -1.0, false),
+    ];
+
+    let mut caps = vec![cap];
+    while let Some(last) = caps.last().copied()
+        && last * 0.75 >= (MIN_AMPLITUDE_MM + half_pitch)
+        && caps.len() < 8
+    {
+        caps.push(last * 0.75);
+    }
+
+    for (style, side_sign, force_even) in candidates {
+        let max_b = match style {
+            ConstrainedStyle::Accordion => ((room / s).floor() as usize).min(MAX_BUMPS),
+            ConstrainedStyle::Trombone => (((room + s) / (2.0 * s)).floor() as usize).min(MAX_BUMPS),
+            ConstrainedStyle::Sawtooth => 0,
+        };
+        if max_b < if force_even { 2 } else { 1 } {
+            continue;
+        }
+        for cur_cap in &caps {
+            let max_even = if force_even { max_b - (max_b % 2) } else { max_b };
+            if max_even == 0 {
+                continue;
+            }
+            let Some((mut bumps, mut a)) =
+                fewest_constrained(style, span, max_even, s, *cur_cap, want_mm)
+            else {
+                continue;
+            };
+            if force_even && bumps % 2 == 1 {
+                bumps += 1;
+                if bumps > max_even {
+                    continue;
+                }
+                let Some(a_even) = solve_constrained(style, span, bumps, s, *cur_cap, want_mm)
+                else {
+                    continue;
+                };
+                a = a_even;
+            }
+            if a < MIN_AMPLITUDE_MM + half_pitch * 0.25 {
+                continue;
+            }
+            let center_local = local_constrained(style, span, bumps, a, s, side_sign);
+            let center_board: Vec<Point> = center_local.into_iter().map(to_board).collect();
+            let mut pos_pts = offset_polyline(&center_board, pos_sign * half_pitch);
+            let mut neg_pts = offset_polyline(&center_board, neg_sign * half_pitch);
+            // Anchor exact ends so joints to neighboring tracks/pads remain exact.
+            if pos_pts.first().is_some_and(|&p| crate::geometry::distance(p, pos_t.start) > 1e-6) {
+                pos_pts.insert(0, pos_t.start);
+            } else if let Some(first) = pos_pts.first_mut() {
+                *first = pos_t.start;
+            }
+            if pos_pts.last().is_some_and(|&p| crate::geometry::distance(p, pos_t.end) > 1e-6) {
+                pos_pts.push(pos_t.end);
+            } else if let Some(last) = pos_pts.last_mut() {
+                *last = pos_t.end;
+            }
+            if !neg_same_dir {
+                neg_pts.reverse();
+            }
+            if neg_pts.first().is_some_and(|&p| crate::geometry::distance(p, neg_t.start) > 1e-6) {
+                neg_pts.insert(0, neg_t.start);
+            } else if let Some(first) = neg_pts.first_mut() {
+                *first = neg_t.start;
+            }
+            if neg_pts.last().is_some_and(|&p| crate::geometry::distance(p, neg_t.end) > 1e-6) {
+                neg_pts.push(neg_t.end);
+            } else if let Some(last) = neg_pts.last_mut() {
+                *last = neg_t.end;
+            }
+
+            if let Some(poly) = region
+                && (!meander_stays_inside_region(pos_t, &pos_pts, poly)
+                    || !meander_stays_inside_region(neg_t, &neg_pts, poly))
+            {
+                continue;
+            }
+            if check(project, obstacles, &rules, pos_t, &pos_pts).is_err()
+                || check(project, obstacles, &rules, neg_t, &neg_pts).is_err()
+            {
+                continue;
+            }
+
+            let mut combined = edits(pos_t, &pos_pts);
+            let neg_edits = edits(neg_t, &neg_pts);
+            combined.replace.extend(neg_edits.replace);
+            combined.add.extend(neg_edits.add);
+            let added_pos = polyline_length(&pos_pts) - pos_len;
+            let added_neg = polyline_length(&neg_pts) - neg_len;
+            return Ok((combined, 0.5 * (added_pos + added_neg)));
+        }
+    }
+
+    Err(Error::Conflict(format!(
+        "No room for a coupled tandem meander adding {} mm",
+        super::limits::mm(want_mm)
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
