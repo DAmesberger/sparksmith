@@ -668,20 +668,31 @@ impl App {
     /// state only when connected and signed in; completely silent when offline
     /// or signed out.
     pub(super) fn hub_status_chip(&mut self, ui: &mut egui::Ui) {
-        let Some(handle) = self.signed_in_handle() else {
-            return;
-        };
+        let signed_in = self.signed_in_handle();
         let current_path = self.files.path().map(PathBuf::from);
-        let label = if self.project_sync.job.is_some() || self.project_sync.hub_job.is_some() {
-            format!("{handle} · Syncing…")
-        } else if self.project_sync.record.is_some() && self.project_sync.for_path == current_path {
-            if self.files.dirty() {
-                format!("{handle} · Unsynced")
-            } else {
-                format!("{handle} · Synced")
+        let (label, hover_text) = match signed_in {
+            Some(handle) => {
+                let text = if self.project_sync.job.is_some()
+                    || self.project_sync.hub_job.is_some()
+                {
+                    format!("{handle} · Syncing…")
+                } else if self.project_sync.record.is_some()
+                    && self.project_sync.for_path == current_path
+                {
+                    if self.files.dirty() {
+                        format!("{handle} · Unsynced")
+                    } else {
+                        format!("{handle} · Synced")
+                    }
+                } else {
+                    handle
+                };
+                (text, "Sparksmith Hub & Account")
             }
-        } else {
-            handle
+            None => (
+                "Sign in".to_owned(),
+                "Sign in to Sparksmith Hub (optional — full offline CAD needs no account)",
+            ),
         };
         let t = Tokens::get();
         let galley = ui.painter().layout_no_wrap(
@@ -697,10 +708,7 @@ impl App {
         ui.painter()
             .galley(rect.center() - galley.size() / 2.0, galley, t.app_bar_text);
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-        if response
-            .on_hover_text("Sparksmith Hub & Project Sync")
-            .clicked()
-        {
+        if response.on_hover_text(hover_text).clicked() {
             let ctx = ui.ctx().clone();
             self.open_project_sync(&ctx);
         }

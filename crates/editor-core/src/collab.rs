@@ -1,12 +1,11 @@
-/// Paid-tier cooperative editing engine: optimistic local execution with
-/// deterministic server-ordered rebase via [`crate::Engine::fork`], per-user
-/// compensating undo/redo, disjoint ID leases, local-only boundaries (private
-/// drafts and derived fill copper), and role permission ceiling enforcement.
-///
-/// Offline-first invariant: local-only projects never construct a
-/// [`collab::CollabSession`] and never set [`crate::LocalIdLease`], preserving
-/// sequential local ID allocation and zero network dependencies.
-pub mod collab {
+//! Paid-tier cooperative editing engine: optimistic local execution with
+//! deterministic server-ordered rebase via [`crate::Engine::fork`], per-user
+//! compensating undo/redo, disjoint ID leases, local-only boundaries (private
+//! drafts and derived fill copper), and role permission ceiling enforcement.
+//!
+//! Offline-first invariant: local-only projects never construct a
+//! [`CollabSession`] and never set [`crate::LocalIdLease`], preserving
+//! sequential local ID allocation and zero network dependencies.
     use crate::commands::{InstanceCommand, LibraryCommand, Outcome};
     use crate::diagnostics::{Error, Result};
     use crate::format;
@@ -1582,4 +1581,3 @@ pub mod collab {
             Ok(())
         }
     }
-}

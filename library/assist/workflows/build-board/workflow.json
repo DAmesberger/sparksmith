@@ -14,12 +14,12 @@
     {"module": "project", "major": 13, "minor": 0},
     {"module": "schematic", "major": 3, "minor": 5},
     {"module": "rules", "major": 4, "minor": 4},
-    {"module": "plan", "major": 1, "minor": 2},
+    {"module": "plan", "major": 1, "minor": 3},
     {"module": "layout", "major": 5, "minor": 7},
     {"module": "checks", "major": 3, "minor": 4},
     {"module": "fab", "major": 4, "minor": 0},
     {"module": "assist", "major": 2, "minor": 6},
-    {"module": "view", "major": 3, "minor": 0}
+    {"module": "view", "major": 3, "minor": 1}
   ],
   "reach": {
     "project": "edit",
