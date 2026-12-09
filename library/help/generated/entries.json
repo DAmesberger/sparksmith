@@ -1665,7 +1665,7 @@
   {
     "id": "entry/layout.fanout",
     "title": "Escape fine-pitch and BGA pad arrays",
-    "summary": "Deterministic Yan-Wong capacitated min-cost flow escape fanout for fine-pitch perimeter (QFN/QFP/USB-C) and grid-array (BGA) components, rea…",
+    "summary": "Escape fine-pitch QFN/QFP/USB-C and BGA pads via min-cost flow routing, as one undo step.",
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "entry",
@@ -2197,8 +2197,8 @@
   },
   {
     "id": "entry/layout.tune_pairs",
-    "title": "Tune differential pairs and length groups",
-    "summary": "Automated intra-pair skew matching and inter-net `LengthGroup` tuning, prioritizing floorplan `AreaUse::Reserve` polygons and accounting for…",
+    "title": "Tune pairs and length groups",
+    "summary": "Match intra-pair skew and length groups, favoring floorplan reserve areas, as one undo step.",
     "since": "0.1.0-alpha.2",
     "facts": {
       "kind": "entry",

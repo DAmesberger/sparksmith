@@ -529,7 +529,10 @@ pub(crate) fn generate(
     // Any other component selects the standard part value field, so it
     // holds its value as a design states it ("ESP32-S3", "Conn 2×5").
     let host_fields = if scope == GeneratorScope::Component {
-        super::library::import_bundle(document, &crate::library::standard_fields::bundle()?)?;
+        super::library::import_bundle(
+            document,
+            &crate::library::standard_fields::generator_bundle()?,
+        )?;
         if selects_fields {
             generated::family_fields(&document.project.library, &description.id, &complete)?
         } else {

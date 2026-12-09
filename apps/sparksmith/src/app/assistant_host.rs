@@ -449,6 +449,7 @@ impl App {
                             == Some(card.label.as_str())
                 });
                 if undoable {
+                    self.assistant.conversation.last_turn_undone = true;
                     self.history(false);
                 }
             }
@@ -1406,6 +1407,26 @@ impl App {
         config.initial_phase = Some(inferred_phase);
         config.ai_mode = Some(self.assistant.conversation.ai_privacy_mode);
         config.hub_project = self.assistant.conversation.hub_project.clone();
+        let prev_outcome = if self.assistant.conversation.harness_turn > 0 {
+            let undone = self.assistant.conversation.last_turn_undone
+                || self
+                    .assistant
+                    .conversation
+                    .last_ai_revision
+                    .is_some_and(|rev| !self.engine.still_at(rev));
+            Some(if undone { "undone" } else { "kept" }.to_owned())
+        } else {
+            None
+        };
+        self.assistant.conversation.harness_turn =
+            self.assistant.conversation.harness_turn.saturating_add(1);
+        self.assistant.conversation.last_turn_undone = false;
+        config.harness = sparksmith_assist::model::HarnessHeaders {
+            run_id: Some(self.assistant.conversation.harness_run_id.clone()),
+            turn: Some(self.assistant.conversation.harness_turn),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            outcome: prev_outcome,
+        };
         self.assistant.turn = Some(OpenTurn::new(turn, label, &self.engine));
         // The message's files: attached to the conversation (a workflow's
         // files input is filled from them) and named to the model.
@@ -2002,6 +2023,8 @@ impl App {
         let id = self.assistant.conversation.next_id();
         let mut card = summary_card(id, &turn, &own, &outcome, &self.engine);
         card.others = change_lines(&others, &self.engine).0;
+        self.assistant.conversation.last_ai_revision =
+            (card.after != card.before).then_some(card.after);
         self.assistant.conversation.ended(card, &outcome.end);
     }
 

@@ -206,6 +206,7 @@ impl App {
         };
         let ai_mode = self.assistant.conversation.ai_privacy_mode;
         let hub_project = self.assistant.conversation.hub_project.clone();
+        let run_id = self.assistant.conversation.harness_run_id.clone();
         let started = grant
             .and_then(|(grant, _)| {
                 let mut config = run_config(
@@ -215,6 +216,12 @@ impl App {
                 )?;
                 config.ai_mode = Some(ai_mode);
                 config.hub_project = hub_project.clone();
+                config.harness = sparksmith_assist::model::HarnessHeaders {
+                    run_id: Some(run_id.clone()),
+                    turn: Some(0),
+                    app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    outcome: None,
+                };
                 Ok((grant, config))
             })
             .and_then(|(grant, config)| {

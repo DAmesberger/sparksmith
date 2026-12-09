@@ -1697,7 +1697,7 @@ pub fn diff(
         before.assembly_link.as_deref(),
         after.assembly_link.as_deref(),
     ) {
-        changed = a.file_sha256 != expect_hash || a.clearance != b.clearance;
+        changed = a.file_sha256 != expect_hash || (a.clearance.is_none() && b.clearance.is_some());
         for r in &a.references {
             let Some(s) = b.references.iter().find(|s| s.id == r.id) else {
                 continue;

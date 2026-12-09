@@ -513,7 +513,7 @@ mod tests {
             format!("Name={}", product::NAME),
             format!("Icon={id}"),
             format!("StartupWMClass={id}"),
-            "MimeType=application/x-sparksmith;".to_owned(),
+            "MimeType=application/x-sparksmith;x-scheme-handler/sparksmith;".to_owned(),
         ] {
             assert!(entry.lines().any(|l| l == line), "{line}");
         }

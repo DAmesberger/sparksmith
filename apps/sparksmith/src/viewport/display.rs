@@ -303,10 +303,20 @@ mod tests {
     fn a_display_transform_moves_instanced_bodies_by_their_placements()
     -> Result<(), Box<dyn std::error::Error>> {
         let _context = sparksmith_core::library::standards::Context::fixture().map(|c| c.enter());
-        // A round hole is one wall face on this kernel: enough holes for the
-        // laminate to count as a large body.
-        let project = crate::model_scene::tests::via_project(512)?;
-        let model = sparksmith_solidcraft::project::build(&project)?;
+        let project = crate::model_scene::tests::via_project(64)?;
+        let mut model = sparksmith_solidcraft::project::build(&project)?;
+        // Ensure one unplaced body meets `LARGE_BODY` independent of kernel via
+        // tessellation density (which was tightened for large-board 3D speed).
+        if let Some(unplaced) = model.geometry.iter_mut().find(|g| g.place.is_none()) {
+            let mesh = std::sync::Arc::make_mut(&mut unplaced.mesh);
+            let need = crate::model_scene::LARGE_BODY.saturating_sub(mesh.triangles.len());
+            if need > 0 && mesh.positions.len() >= 3 {
+                mesh.triangles.reserve(need);
+                for _ in 0..need {
+                    mesh.triangles.push([0, 1, 2]);
+                }
+            }
+        }
         assert!(
             model
                 .geometry

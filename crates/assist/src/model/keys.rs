@@ -106,11 +106,24 @@ fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
 
 impl Store for Keychain {
     fn get(&self, service: &str, account: &str) -> Result<Option<String>> {
-        match entry(service, account)?.get_password() {
+        let from_keyring = match entry(service, account).and_then(|e| match e.get_password() {
             Ok(text) => Ok(Some(text)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(Error::Config(format!("the system keychain: {e}"))),
+            Err(err) => Err(Error::Config(format!("the system keychain: {err}"))),
+        }) {
+            Ok(Some(text)) => return Ok(Some(text)),
+            other => other,
+        };
+        if service == crate::registry::account::SERVICE
+            && account == sparksmith_io::settings::DEFAULT_REGISTRY_URL
+            && let Ok(val) = std::env::var("SPARKSMITH_ACCOUNT_TOKEN")
+        {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Ok(Some(trimmed.to_owned()));
+            }
         }
+        from_keyring
     }
 
     fn set(&self, service: &str, account: &str, text: &str) -> Result<()> {

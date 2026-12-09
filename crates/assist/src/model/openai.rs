@@ -37,6 +37,8 @@ pub struct OpenAiBackend<W> {
     completion_field: bool,
     /// Calls seen, for ids the server did not give.
     calls: u64,
+    /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
+    harness: super::HarnessHeaders,
 }
 
 impl std::fmt::Debug for OpenAiBackend<HttpWire> {
@@ -54,6 +56,7 @@ impl<W: Wire> OpenAiBackend<W> {
             wire,
             completion_field: false,
             calls: 0,
+            harness: super::HarnessHeaders::default(),
         }
     }
 
@@ -71,19 +74,48 @@ impl<W: Wire> OpenAiBackend<W> {
     /// Sparksmith AI relay request headers (`X-Sparksmith-*`).
     /// STRICT INVARIANT: sent ONLY when `Provider::SparksmithAccount` — NEVER
     /// leaked to BYO OpenAI/Anthropic/OpenRouter/local endpoints.
-    fn relay_headers<'a>(&self, request: &'a ModelRequest<'a>) -> Vec<(&'static str, &'a str)> {
+    fn relay_headers(&self, request: &ModelRequest<'_>) -> Vec<(&'static str, String)> {
         if self.profile.provider != super::Provider::SparksmithAccount {
             return Vec::new();
         }
-        let mut headers = Vec::with_capacity(3);
+        let mut headers = Vec::with_capacity(7);
         if let Some(phase) = request.phase.map(str::trim).filter(|s| !s.is_empty()) {
-            headers.push(("X-Sparksmith-Phase", phase));
+            headers.push(("X-Sparksmith-Phase", phase.to_owned()));
         }
         if let Some(mode) = request.ai_mode.map(str::trim).filter(|s| !s.is_empty()) {
-            headers.push(("X-Sparksmith-Mode", mode));
+            headers.push(("X-Sparksmith-Mode", mode.to_owned()));
         }
         if let Some(project) = request.hub_project.map(str::trim).filter(|s| !s.is_empty()) {
-            headers.push(("X-Sparksmith-Project", project));
+            headers.push(("X-Sparksmith-Project", project.to_owned()));
+        }
+        if let Some(run_id) = self
+            .harness
+            .run_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Run-Id", run_id.to_owned()));
+        }
+        if let Some(turn) = self.harness.turn.filter(|&t| t > 0) {
+            headers.push(("X-Sparksmith-Turn", turn.to_string()));
+        }
+        let app_version = self
+            .harness
+            .app_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        headers.push(("X-Sparksmith-App-Version", app_version.to_owned()));
+        if let Some(outcome) = self
+            .harness
+            .outcome
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            headers.push(("X-Sparksmith-Outcome", outcome.to_owned()));
         }
         headers
     }
@@ -600,11 +632,19 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
         format!("OpenAI-compatible endpoint {}", self.wire.label())
     }
 
+    fn set_harness_headers(&mut self, headers: super::HarnessHeaders) {
+        self.harness = headers;
+    }
+
     fn send(&mut self, request: &ModelRequest<'_>) -> Result<ModelReply> {
         let started = Instant::now();
         let body = request_body(&self.profile, request, self.completion_field)?;
         let path = "/chat/completions";
-        let headers = self.relay_headers(request);
+        let owned_headers = self.relay_headers(request);
+        let headers: Vec<(&str, &str)> = owned_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
         self.wire.set_silence(self.profile.silence);
         let response = match self.wire.post(
             path,
@@ -646,7 +686,11 @@ impl<W: Wire> ModelBackend for OpenAiBackend<W> {
     ) -> Result<ModelReply> {
         let started = Instant::now();
         let path = "/chat/completions";
-        let headers = self.relay_headers(request);
+        let owned_headers = self.relay_headers(request);
+        let headers: Vec<(&str, &str)> = owned_headers
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
         self.wire.set_silence(self.profile.silence);
         let mut redactor = self.wire.redactor();
         let mut emit = |delta| redactor.push(delta, deltas);

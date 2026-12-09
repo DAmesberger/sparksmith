@@ -13,6 +13,7 @@ use super::connect::{diff_route_edits, own_plane_layers, plane_layers_for};
 use crate::diagnostics::{Error, Result};
 use crate::geometry::{Point, distance};
 use crate::ids::{Id, PadId};
+use crate::layout::connectivity::CopperGraph;
 use crate::layout::limits::BoardRules;
 use crate::layout::posture::Posture;
 use crate::layout::route_space::{RouteSpace, ViaSiteKind};
@@ -309,18 +310,23 @@ fn classify_package_pads(pads: &[WorldPad]) -> PackageTopology {
     let min_y = ys.first().copied().unwrap_or(0.0);
     let max_y = ys.last().copied().unwrap_or(0.0);
 
-    // Count how many pads lie strictly inside the outer boundary (BGA has interior balls).
-    let interior_count = pads
-        .iter()
-        .filter(|p| {
-            p.position[0] > min_x + 0.15
-                && p.position[0] < max_x - 0.15
-                && p.position[1] > min_y + 0.15
-                && p.position[1] < max_y - 0.15
-        })
-        .count();
+    // Count how many pads lie strictly inside the outer boundary (BGA has
+    // interior balls on multiple distinct nets; RF modules / QFNs with a split
+    // central thermal GND pad array only have 1 interior net and are Perimeter).
+    let mut interior_count = 0usize;
+    let mut interior_nets: BTreeSet<Id> = BTreeSet::new();
+    for p in pads {
+        if p.position[0] > min_x + 0.15
+            && p.position[0] < max_x - 0.15
+            && p.position[1] > min_y + 0.15
+            && p.position[1] < max_y - 0.15
+        {
+            interior_count += 1;
+            interior_nets.insert(p.net);
+        }
+    }
 
-    if xs.len() >= 3 && ys.len() >= 3 && interior_count >= 1 {
+    if xs.len() >= 4 && ys.len() >= 4 && interior_count >= 4 && interior_nets.len() >= 4 {
         let pitch_x = median_step(&xs).max(0.4);
         let pitch_y = median_step(&ys).max(0.4);
         let mut pad_rc = BTreeMap::new();
@@ -444,15 +450,33 @@ pub(crate) fn apply_stage_fanout(
     scope: Option<&BTreeSet<Id>>,
     mode: RouteMode,
 ) -> FanoutReport {
+    // Only fan out nets that actually have open connections and are not
+    // differential pairs (which are realized coupled in Stage 2a at exact
+    // impedance-matched width and gap). Single-pin / unconnected pads must
+    // never receive stub tracks that would create `board.track_dangling`.
+    let graph = CopperGraph::of(work);
+    let mut open_nets: BTreeSet<Id> = graph.airwires().into_iter().map(|(a, _)| a.net).collect();
+    for dp in &work.rules.diff_pairs {
+        open_nets.remove(&dp.positive);
+        open_nets.remove(&dp.negative);
+    }
+    if let Some(s) = scope {
+        open_nets.retain(|n| s.contains(n));
+    }
+    if open_nets.is_empty() {
+        return FanoutReport::default();
+    }
+
     let all_pads = layout::pads(work);
     let mut smd_by_inst: BTreeMap<Id, Vec<WorldPad>> = BTreeMap::new();
     for p in all_pads {
-        if !p.through && scope.is_none_or(|s| s.contains(&p.net)) {
+        if !p.through && open_nets.contains(&p.net) {
             smd_by_inst.entry(p.instance).or_default().push(p);
         }
     }
-    // Auto-trigger in Stage 0.5 only on genuine BGA grid arrays (>= 16 SMD pads
-    // with interior balls) so standard boards without BGAs stay untouched.
+    // Auto-trigger in Stage 0.5 only on genuine BGA grid arrays (>= 16 active
+    // SMD pads with >= 4 interior balls) so standard modules/QFNs with a single
+    // central thermal pad stay untouched.
     let mut bga_instances = Vec::new();
     for (inst_id, pads) in &smd_by_inst {
         if pads.len() < 16 {
@@ -471,7 +495,7 @@ pub(crate) fn apply_stage_fanout(
         mode,
         ..Default::default()
     };
-    apply_fanout_inner(work, &req, scope, &baseline_drc)
+    apply_fanout_inner(work, &req, Some(&open_nets), &baseline_drc)
 }
 
 /// Select target component instances when `request.instances` is empty.

@@ -226,6 +226,47 @@ impl RelayTelemetry {
     }
 }
 
+/// Prompt-free harness telemetry headers sent ONLY to `ai.sparksmith.io`
+/// (`Provider::SparksmithAccount`, zero PII or prompt text).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessHeaders {
+    /// Random UUIDv4 per chat thread or workflow run (`X-Sparksmith-Run-Id`).
+    pub run_id: Option<String>,
+    /// 1-based turn index in that run (`X-Sparksmith-Turn`).
+    pub turn: Option<u32>,
+    /// Desktop app version override (`X-Sparksmith-App-Version`; defaults to `CARGO_PKG_VERSION`).
+    pub app_version: Option<String>,
+    /// Outcome of previous AI edit (`"undone"` if rolled back, else `"kept"`).
+    pub outcome: Option<String>,
+}
+
+/// Generate a random RFC 4122 UUIDv4 string for `X-Sparksmith-Run-Id`.
+pub fn new_harness_run_id() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
 /// Active board-design phase sent in `X-Sparksmith-Phase` to `ai.sparksmith.io`
 /// and displayed in the native Mission-Control chat header bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -637,6 +678,10 @@ pub trait ModelBackend {
     }
     /// The prompt tokens a request would take, when the backend can count.
     fn count_prompt_tokens(&mut self, request: &ModelRequest<'_>) -> Result<Option<u64>>;
+    /// Set optional prompt-free harness telemetry headers for the next request
+    /// (sent ONLY by `Provider::SparksmithAccount` backends).
+    fn set_harness_headers(&mut self, _headers: HarnessHeaders) {}
+
     /// Whether the replies call the tools a run offered before the six
     /// verbs (a recording made before ABI S6): the run reads each such call
     /// as its verb call ([`crate::legacy`]). Only a replay says yes.

@@ -1407,7 +1407,7 @@ mod build_board_tests {
             Need {
                 module: "plan".into(),
                 major: 1,
-                minor: 2,
+                minor: 3,
             },
             Need {
                 module: "layout".into(),
@@ -1432,7 +1432,7 @@ mod build_board_tests {
             Need {
                 module: "view".into(),
                 major: 3,
-                minor: 0,
+                minor: 1,
             },
         ] {
             assert!(

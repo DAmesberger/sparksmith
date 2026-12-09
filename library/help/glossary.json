@@ -1408,5 +1408,16 @@
       "route plan"
     ],
     "developer_only": false
+  },
+  {
+    "id": "term/bom",
+    "title": "Bill of materials",
+    "aliases": [
+      "BOM",
+      "bill of materials"
+    ],
+    "definition": "A bill of materials (BOM) is the purchasing list of parts and materials needed to build and assemble the board (`project.bom`), grouped by Part for the active variant.",
+    "avoid": [],
+    "developer_only": false
   }
 ]

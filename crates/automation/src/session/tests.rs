@@ -342,8 +342,9 @@ fn catalog_matches_the_request_type() -> TestResult {
     // library.my_parts, library.set_part_visibility and
     // library.withdraw_part; then layout.route_connect, layout.unroute,
     // layout.autoroute and layout.route_report; then plan.get and plan.diff;
-    // then rules.net_profiles, plan.notes, plan.place and plan.suggest.
-    assert_eq!(catalog.len(), 97);
+    // then rules.net_profiles, plan.notes, plan.place and plan.suggest; then
+    // layout.tune_pairs, layout.fanout, plan.sample_placements and bom.supply_sync.
+    assert_eq!(catalog.len(), 101);
     let schema = serde_json::to_string(&schemas())?;
     for command in &catalog {
         assert!(

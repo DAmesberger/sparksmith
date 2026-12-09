@@ -220,6 +220,33 @@ pub fn bundle() -> Result<Bundle> {
     Ok(standards::get()?.fields.bundle().clone())
 }
 
+/// The subset of [`bundle`] needed by shipped part generators: every SI
+/// quantity kind plus every standard field referenced by `generic-families.json`
+/// or `roles.json`. Importing this on `library.generate_part` keeps generated
+/// projects free of unused semiconductor/regulator search fields while
+/// preserving full standard-field support for `library.import_standard_fields`
+/// and parametric catalog search.
+pub fn generator_bundle() -> Result<Bundle> {
+    let stds = standards::get()?;
+    let mut bundle = stds.fields.bundle().clone();
+    let family_names: std::collections::BTreeSet<&str> = stds
+        .generic
+        .families
+        .iter()
+        .flat_map(|f| f.fields.iter().map(String::as_str))
+        .collect();
+    let roles = &stds.fields.roles;
+    bundle.records.retain(|r| {
+        if r.kind != DefinitionKind::Field {
+            return true;
+        }
+        family_names.contains(r.meta.name.as_str())
+            || roles.value_fields.contains(&r.lineage)
+            || roles.part_value == r.lineage
+    });
+    Ok(bundle)
+}
+
 /// The standard fields' source identity, when the standards are installed.
 pub fn library_id() -> Option<LibraryId> {
     standards::get().ok().map(|s| s.fields.library())

@@ -64,6 +64,8 @@ pub struct RunConfig {
     pub ai_mode: Option<crate::model::AiPrivacyMode>,
     /// Optional `{publisher}/{project}` slug (`X-Sparksmith-Project`).
     pub hub_project: Option<String>,
+    /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
+    pub harness: crate::model::HarnessHeaders,
 }
 
 impl RunConfig {
@@ -93,6 +95,7 @@ impl RunConfig {
             reasoning_by_prompt: BTreeMap::new(),
             ai_mode: None,
             hub_project: None,
+            harness: crate::model::HarnessHeaders::default(),
         })
     }
 
@@ -577,6 +580,9 @@ pub(crate) fn converse(
                 condensed_now = true;
             }
         }
+        let mut step_harness = config.harness.clone();
+        step_harness.turn = Some(step_harness.turn.unwrap_or(0).saturating_add(1));
+        backend.set_harness_headers(step_harness);
         let mut request = ModelRequest {
             system,
             tools: specs,

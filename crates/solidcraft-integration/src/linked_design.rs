@@ -307,6 +307,27 @@ impl LinkedDesign {
 
 // Slice B4: reading a linked design the board is linked to, and the dry run.
 
+/// Parse SolidCraft's `DesignLink::file_sha256` digest string (accepting both
+/// legacy bare 64-hex digests and SolidCraft v77 `content-v1:<64-hex>` content
+/// fingerprints).
+pub fn parse_design_link_digest(digest: &str) -> Option<ContentHash> {
+    let hex = digest.strip_prefix("content-v1:").unwrap_or(digest);
+    ContentHash::parse(hex)
+}
+
+/// Compute the exact link digest SolidCraft records on `DesignLink::file_sha256`
+/// when a linked design embeds the `.solidcraft` file at `path`.
+pub fn design_link_digest(path: &Path) -> Option<ContentHash> {
+    let bytes = std::fs::read(path).ok()?;
+    if let Ok(hex) = solidcraft_engine::io::design_content_sha256(&bytes)
+        && let Some(hash) = ContentHash::parse(&hex)
+    {
+        return Some(hash);
+    }
+    let digest = solidcraft_engine::doc::DesignLink::file_digest(&bytes);
+    parse_design_link_digest(&digest)
+}
+
 /// How far (mm) a face's centroid may move and still count as unmoved.
 const MOVED_MM: f64 = 1e-6;
 /// Default uniform cell pitch (mm) for board-frame clearance sampling.
@@ -623,7 +644,10 @@ impl LinkedDesign {
             feature: link.feature,
             to_board: to_transform(&inverse),
             bodies,
-            file_sha256: link.file_sha256.as_deref().and_then(ContentHash::parse),
+            file_sha256: link
+                .file_sha256
+                .as_deref()
+                .and_then(parse_design_link_digest),
         })
     }
 

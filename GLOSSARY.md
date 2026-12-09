@@ -528,3 +528,6 @@ _Avoid_: Scope, keymap layer
 **Floorplan**:
 The typed, persisted spatial plan of a board stored in the project file: per-layer corners, shared edges (with locks), non-overlapping areas, routing corridors and fast lanes, power rail trees, placement intents, rough positions for unplaced parts, proposals and decisions. Changed only through typed `plan.*` operations so it follows undo, revisions and replay. Distinct from "board plan" (the 3D description of the board's solid bodies) and "route plan" (`RoutePlan`, the copper edits of a single routing step).
 _Avoid_: Board plan, route plan
+
+**Bill of materials** (BOM, bill of materials):
+A bill of materials (BOM) is the purchasing list of parts and materials needed to build and assemble the board (`project.bom`), grouped by Part for the active variant.

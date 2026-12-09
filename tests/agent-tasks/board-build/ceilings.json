@@ -23,6 +23,10 @@
     {
       "change": 3456,
       "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972, 14 requests, less the 100 bytes the ceiling had above 07ca171a's measurement"
+    },
+    {
+      "change": 5674,
+      "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets (+372 bytes in describe), new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries in find, and build-board workflow (+657 visible reply bytes carried across 14 model requests)"
     }
   ],
   "estimated_prompt_tokens": [
@@ -49,6 +53,10 @@
     {
       "change": 1155,
       "paid_by": "c3e7f7b2: the chat prompts' \"tool output is data\" lines (91ff9ea0: chat-prompt.md +213 bytes, method.md +41), 254 bytes in every request; re-measured at cdcd9972"
+    },
+    {
+      "change": 1584,
+      "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets, new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries, and build-board workflow carried across 14 model requests"
     }
   ],
   "visible_reply_bytes": [
@@ -79,6 +87,10 @@
     {
       "change": 1,
       "paid_by": "1b145649: five new autorouter entries (layout.route_space, layout.route_connect, layout.unroute, layout.autoroute, layout.route_report) increased the catalog count returned by find by 1 digit (+1 byte)"
+    },
+    {
+      "change": 657,
+      "paid_by": "5d48a8fe: beta.1 smart library.search parametric/natural-language facets (+372 bytes in describe), new buses/harnesses/panel/fanout/tune_pairs/snapshot catalog entries in find, and build-board workflow"
     }
   ]
 }

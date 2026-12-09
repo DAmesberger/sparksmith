@@ -345,8 +345,14 @@ impl Session {
                     other => other.into(),
                 }
             })?;
-        // The hash SolidCraft keeps on a linked design's link to the file.
-        let written = files::design_hash(temporary.path())?;
+        // The hash SolidCraft keeps on a linked design's link to the file
+        // (SolidCraft v77 stores a `content-v1:` content fingerprint; fall back
+        // to the raw file SHA-256 when unavailable).
+        let written =
+            match sparksmith_solidcraft::linked_design::design_link_digest(temporary.path()) {
+                Some(digest) => digest,
+                None => files::design_hash(temporary.path())?,
+            };
         let mut record = publish::record(&project, &exported.sidecar)?;
         record.design_sha256 = Some(written);
         // Where it was written, kept with the project as the next

@@ -125,6 +125,22 @@
     }
   },
   {
+    "id": "term/bom",
+    "title": "Bill of materials",
+    "summary": "A bill of materials (BOM) is the purchasing list of parts and materials needed to build and assemble the board (`project.bom`), grouped by Part for the active variant.",
+    "since": "0.1.0-alpha.2",
+    "facts": {
+      "kind": "term",
+      "definition": "A bill of materials (BOM) is the purchasing list of parts and materials needed to build and assemble the board (`project.bom`), grouped by Part for the active variant.",
+      "avoid": [],
+      "developer_only": false
+    },
+    "keywords": [
+      "BOM",
+      "bill of materials"
+    ]
+  },
+  {
     "id": "term/catalog-entry",
     "title": "Catalog entry",
     "summary": "One searchable lineage at its latest published revision in one library source, derived from library data and never stored: its name, description, effective field defaults, package names, completeness badges and how many instances use it. A lineage that exists only as a draft has an entry that cannot be placed.",

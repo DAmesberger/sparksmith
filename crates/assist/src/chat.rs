@@ -155,6 +155,8 @@ pub struct ChatConfig {
     pub ai_mode: Option<AiPrivacyMode>,
     /// Optional `{publisher}/{project}` slug (`X-Sparksmith-Project`).
     pub hub_project: Option<String>,
+    /// Optional prompt-free harness telemetry headers (SparksmithAccount only).
+    pub harness: crate::model::HarnessHeaders,
 }
 
 impl ChatConfig {
@@ -188,6 +190,7 @@ impl ChatConfig {
             initial_phase: None,
             ai_mode: None,
             hub_project: None,
+            harness: crate::model::HarnessHeaders::default(),
         })
     }
 
@@ -450,6 +453,7 @@ pub fn turn(
                 record: None,
             }));
         }
+        backend.set_harness_headers(config.harness.clone());
         let prompt = estimate(history);
         let request = ModelRequest {
             system: &config.system,

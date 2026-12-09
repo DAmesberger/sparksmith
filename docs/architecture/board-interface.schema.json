@@ -58,6 +58,17 @@
             ],
             "description": "SHA-256 of the board's published design as the linked design's link to\nit last read it, when the linked design keeps one."
           },
+          "clearance": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ClearanceEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sampled 3D vertical clearance envelope above and below the board from\nnon-board solid bodies in the linked design."
+          },
           "component": {
             "type": "string"
           },
@@ -121,6 +132,88 @@
       "BodyName": {
         "description": "A body of a model design, by its name there.",
         "type": "string"
+      },
+      "ClearanceEnvelope": {
+        "additionalProperties": false,
+        "description": "Sampled 3D vertical clearance envelope above and below the board from\nnon-board solid bodies in the linked design.",
+        "properties": {
+          "grid": {
+            "$ref": "#/$defs/ClearanceGrid",
+            "description": "Sampled clearance grid in board coordinates."
+          },
+          "source_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ContentHash"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "SHA-256 of the linked design file from which this envelope was sampled."
+          }
+        },
+        "required": [
+          "grid"
+        ],
+        "type": "object"
+      },
+      "ClearanceGrid": {
+        "additionalProperties": false,
+        "description": "Uniform 2D clearance height map in the board frame, stored exclusively in\ninteger nanometres.\n\nCell `(col, row)` spans\n`[origin.x_nm + col * step_nm, origin.x_nm + (col + 1) * step_nm]` by\n`[origin.y_nm + row * step_nm, origin.y_nm + (row + 1) * step_nm]` and is\nstored at row-major index `row * cols + col`.\n\nEach entry in `top_nm` is the minimum available vertical height above the\nboard's top seating face (`+Z`); each entry in `bottom_nm` is the minimum\navailable vertical height below the board's bottom seating face (`-Z`) as a\nnon-negative distance. `None` indicates no non-board solid obstructs that\ncell on that side.",
+        "properties": {
+          "bottom_nm": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Nm"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "cols": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "rows": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "top_nm": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Nm"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "origin",
+          "step_nm",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
       },
       "ConflictItem": {
         "description": "An item of the link both the board and the linked design changed since\nthey last agreed.",
@@ -390,6 +483,23 @@
       "ParamName": {
         "description": "A footprint parameter or package-value name: an identifier\n`[A-Za-z_][A-Za-z0-9_]*`. Names starting `pkg_` are reserved for\ninjected package values.",
         "type": "string"
+      },
+      "PointNm": {
+        "additionalProperties": false,
+        "description": "A stored position, y up.",
+        "properties": {
+          "x_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "y_nm": {
+            "$ref": "#/$defs/Nm"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm"
+        ],
+        "type": "object"
       },
       "ReferenceRead": {
         "additionalProperties": false,
@@ -792,6 +902,88 @@
         "description": "A body of a model design, by its name there.",
         "type": "string"
       },
+      "ClearanceEnvelope": {
+        "additionalProperties": false,
+        "description": "Sampled 3D vertical clearance envelope above and below the board from\nnon-board solid bodies in the linked design.",
+        "properties": {
+          "grid": {
+            "$ref": "#/$defs/ClearanceGrid",
+            "description": "Sampled clearance grid in board coordinates."
+          },
+          "source_sha256": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ContentHash"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "SHA-256 of the linked design file from which this envelope was sampled."
+          }
+        },
+        "required": [
+          "grid"
+        ],
+        "type": "object"
+      },
+      "ClearanceGrid": {
+        "additionalProperties": false,
+        "description": "Uniform 2D clearance height map in the board frame, stored exclusively in\ninteger nanometres.\n\nCell `(col, row)` spans\n`[origin.x_nm + col * step_nm, origin.x_nm + (col + 1) * step_nm]` by\n`[origin.y_nm + row * step_nm, origin.y_nm + (row + 1) * step_nm]` and is\nstored at row-major index `row * cols + col`.\n\nEach entry in `top_nm` is the minimum available vertical height above the\nboard's top seating face (`+Z`); each entry in `bottom_nm` is the minimum\navailable vertical height below the board's bottom seating face (`-Z`) as a\nnon-negative distance. `None` indicates no non-board solid obstructs that\ncell on that side.",
+        "properties": {
+          "bottom_nm": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Nm"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "cols": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/$defs/PointNm"
+          },
+          "rows": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "step_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "top_nm": {
+            "default": [],
+            "items": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Nm"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "origin",
+          "step_nm",
+          "cols",
+          "rows"
+        ],
+        "type": "object"
+      },
       "Consumer": {
         "additionalProperties": false,
         "description": "A linked design feature that uses one of the board's published datums\n(a sketch projecting a datum's face, a joint on it), as the board last\nread the linked design. A consumer whose datum no longer resolves is a\nbroken reference (`assembly.reference_lost`), a warning that blocks\npublishing to the linked design until it is resolved.",
@@ -1051,6 +1243,23 @@
         "description": "A footprint parameter or package-value name: an identifier\n`[A-Za-z_][A-Za-z0-9_]*`. Names starting `pkg_` are reserved for\ninjected package values.",
         "type": "string"
       },
+      "PointNm": {
+        "additionalProperties": false,
+        "description": "A stored position, y up.",
+        "properties": {
+          "x_nm": {
+            "$ref": "#/$defs/Nm"
+          },
+          "y_nm": {
+            "$ref": "#/$defs/Nm"
+          }
+        },
+        "required": [
+          "x_nm",
+          "y_nm"
+        ],
+        "type": "object"
+      },
       "PublishedDatum": {
         "additionalProperties": false,
         "description": "One datum as it was last published: its slot and content hash, so a\npreview tells changed datums from unchanged ones without the file.",
@@ -1242,6 +1451,17 @@
           }
         ],
         "description": "SHA-256 of the board's published design file as the linked design's\nlink to it last read it (SolidCraft keeps it on the link), when\nthe linked design keeps one: another hash than the last publish's is\n\"the linked design holds an older board\" (slice B5)."
+      },
+      "clearance": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/ClearanceEnvelope"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Sampled 3D vertical clearance envelope above and below the board from\nnon-board solid bodies in the linked design, stored in integer\nnanometres."
       },
       "component": {
         "description": "The linked design component that links this board's published design\n(matched by its link resolving to that file, never by name); its\nname in the linked design, for messages.",

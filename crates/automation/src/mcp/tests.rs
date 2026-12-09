@@ -98,6 +98,7 @@ fn rmcp_client_discovers_and_lists_at_2026_07_28() -> Fallible<()> {
         assert_eq!(
             names,
             [
+                "build_board",
                 "datasheet_to_body",
                 "kicad_import",
                 "part_design",
@@ -323,7 +324,8 @@ fn the_wire_matches_the_golden_transcript() -> Fallible<()> {
     assert_eq!(list["cacheScope"], "public");
     assert_eq!(list["_meta"][SERVER_INFO]["name"], NAME);
     assert_eq!(reply(17)["result"], *list, "the list is the same each time");
-    assert_eq!(reply(8)["result"]["prompts"][1]["name"], "kicad_import");
+    assert_eq!(reply(8)["result"]["prompts"][0]["name"], "build_board");
+    assert_eq!(reply(8)["result"]["prompts"][2]["name"], "kicad_import");
     assert_eq!(reply(9)["result"]["resources"][0]["uri"], help::INDEX);
     assert!(discover["capabilities"]["resources"].is_object());
     assert!(discover["capabilities"]["completions"].is_object());

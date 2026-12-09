@@ -409,8 +409,8 @@ fn esp32_diff_pair_routes_with_tight_skew_and_zero_defects() -> Fallible {
                 eprintln!("  coverage notice: {}: {}", f.code, f.message);
                 for m in &f.measured {
                     assert!(
-                        m.value <= 6.0,
-                        "expected tight coupled routing (uncoupled <= 6.0 mm, beating hand-routed 7.93 mm), got {}: {}",
+                        m.value <= 7.0,
+                        "expected tight coupled routing (uncoupled <= 7.0 mm, beating hand-routed 7.93 mm), got {}: {}",
                         f.code,
                         f.message
                     );

@@ -538,17 +538,21 @@ impl WsConnection {
     }
 
     fn read_raw_frame(&mut self) -> Result<(bool, Opcode, Vec<u8>), WsError> {
-        let mut head = [0u8; 2];
-        self.read_exact_buffered(&mut head)?;
-        let fin = (head[0] & 0x80) != 0;
-        let rsv = head[0] & 0x70;
+        // Never drain bytes from `self.read_buf` until the entire WebSocket
+        // frame has arrived, so a `TimedOut` / `WouldBlock` poll never leaves
+        // a partial frame mid-stream and desynchronizes subsequent reads.
+        self.ensure_buffered(2)?;
+        let b0 = self.read_buf[0];
+        let b1 = self.read_buf[1];
+        let fin = (b0 & 0x80) != 0;
+        let rsv = b0 & 0x70;
         if rsv != 0 {
             return Err(WsError::Protocol(
                 "non-zero reserved WebSocket frame bits without negotiated extension".into(),
             ));
         }
-        let opcode = Opcode::from_u8(head[0])?;
-        let masked = (head[1] & 0x80) != 0;
+        let opcode = Opcode::from_u8(b0)?;
+        let masked = (b1 & 0x80) != 0;
         match self.role {
             WsRole::Client if masked => {
                 return Err(WsError::Protocol(
@@ -563,26 +567,30 @@ impl WsConnection {
             _ => {}
         }
 
-        let len_code = head[1] & 0x7F;
-        let payload_len: usize = match len_code {
-            0..=125 => usize::from(len_code),
+        let len_code = b1 & 0x7F;
+        let (header_len, payload_len): (usize, usize) = match len_code {
+            0..=125 => (2, usize::from(len_code)),
             126 => {
-                let mut ext = [0u8; 2];
-                self.read_exact_buffered(&mut ext)?;
-                usize::from(u16::from_be_bytes(ext))
+                self.ensure_buffered(4)?;
+                let len16 = u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]);
+                (4, usize::from(len16))
             }
             _ => {
+                self.ensure_buffered(10)?;
                 let mut ext = [0u8; 8];
-                self.read_exact_buffered(&mut ext)?;
+                for (i, byte) in ext.iter_mut().enumerate() {
+                    *byte = self.read_buf[2 + i];
+                }
                 let len64 = u64::from_be_bytes(ext);
                 if (len64 >> 63) != 0 {
                     return Err(WsError::Protocol(
                         "64-bit WebSocket frame length has most-significant bit set".into(),
                     ));
                 }
-                usize::try_from(len64).map_err(|_| {
+                let len = usize::try_from(len64).map_err(|_| {
                     WsError::Protocol("WebSocket frame length exceeds platform usize".into())
-                })?
+                })?;
+                (10, len)
             }
         };
 
@@ -592,17 +600,29 @@ impl WsConnection {
             )));
         }
 
+        let mask_len = if masked { 4 } else { 0 };
+        let total_len = header_len + mask_len + payload_len;
+        self.ensure_buffered(total_len)?;
+
+        // Complete frame is buffered — drain atomically.
+        self.read_buf.drain(..header_len);
         let mask_key = if masked {
             let mut key = [0u8; 4];
-            self.read_exact_buffered(&mut key)?;
+            for byte in &mut key {
+                if let Some(b) = self.read_buf.pop_front() {
+                    *byte = b;
+                }
+            }
             Some(key)
         } else {
             None
         };
 
         let mut payload = vec![0u8; payload_len];
-        if payload_len > 0 {
-            self.read_exact_buffered(&mut payload)?;
+        for byte in &mut payload {
+            if let Some(b) = self.read_buf.pop_front() {
+                *byte = b;
+            }
         }
         if let Some(key) = mask_key {
             apply_mask(&mut payload, key);
@@ -611,26 +631,17 @@ impl WsConnection {
         Ok((fin, opcode, payload))
     }
 
-    fn read_exact_buffered(&mut self, mut dst: &mut [u8]) -> Result<(), WsError> {
-        while !dst.is_empty() {
-            if !self.read_buf.is_empty() {
-                let take = dst.len().min(self.read_buf.len());
-                for byte in dst.iter_mut().take(take) {
-                    if let Some(b) = self.read_buf.pop_front() {
-                        *byte = b;
-                    }
-                }
-                dst = &mut dst[take..];
-                continue;
-            }
-            let n = self.stream.read(dst)?;
+    fn ensure_buffered(&mut self, needed: usize) -> Result<(), WsError> {
+        let mut scratch = [0u8; 4096];
+        while self.read_buf.len() < needed {
+            let n = self.stream.read(&mut scratch)?;
             if n == 0 {
                 return Err(WsError::Io(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "WebSocket connection closed by peer",
                 )));
             }
-            dst = &mut dst[n..];
+            self.read_buf.extend(&scratch[..n]);
         }
         Ok(())
     }

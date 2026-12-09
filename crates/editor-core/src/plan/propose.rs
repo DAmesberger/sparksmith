@@ -1201,7 +1201,10 @@ fn rings_conflict(a_rings: &[LayerRing], b_rings: &[LayerRing], courtyard_cleara
 /// to synthesize `ReshapeCorridor`, `ChangeLayer`, `MovePart`, and
 /// `RotatePart` proposals.
 pub fn suggest_proposals(project: &Project) -> Vec<ProposeRequest> {
-    let diag = if !project.placements.is_empty() && !project.nets.is_empty() {
+    let diag = if (!project.tracks.is_empty() || !project.vias.is_empty())
+        && !project.placements.is_empty()
+        && !project.nets.is_empty()
+    {
         let (_, _, d) = diagnose_board(project, &RoutingProfile::default());
         Some(d)
     } else {

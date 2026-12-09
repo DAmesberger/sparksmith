@@ -57,8 +57,11 @@ fn the_catalog_has_its_293_entries() {
     // plan.corridor_edit, plan.corridor_delete, plan.power_set,
     // plan.intent_set, plan.get and plan.diff; then rules.set_net_profile,
     // rules.net_profiles, plan.rough_place, plan.propose, plan.decide,
-    // plan.notes, plan.place and plan.suggest; then schematic.connect_net_label.
-    assert_eq!(metadata::entries().len(), 358);
+    // plan.notes, plan.place and plan.suggest; then schematic.connect_net_label;
+    // then the beta.1 bus/harness, supply-chain BOM, panelization, ODB++,
+    // SparkRoute fanout/tune_pairs/return_path/dc_drop, plan.sample_placements
+    // and view.render_snapshot entries.
+    assert_eq!(metadata::entries().len(), 374);
 }
 
 /// A title is short, says more than the wire name, and is unique within its

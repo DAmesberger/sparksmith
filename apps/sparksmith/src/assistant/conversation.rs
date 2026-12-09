@@ -372,6 +372,14 @@ pub struct Conversation {
     pub hub_project: Option<String>,
     /// Active workflow id (for inferring step phases).
     pub active_workflow_id: Option<String>,
+    /// Random UUIDv4 for this chat thread (`X-Sparksmith-Run-Id`).
+    pub harness_run_id: String,
+    /// 1-based user turn count sent in this thread (`X-Sparksmith-Turn`).
+    pub harness_turn: u32,
+    /// Revision after the previous AI turn, to detect undo (`X-Sparksmith-Outcome`).
+    pub last_ai_revision: Option<u64>,
+    /// True if the previous AI turn was explicitly undone via Undo turn or Ctrl+Z.
+    pub last_turn_undone: bool,
     /// The reply and reasoning items the current request's deltas grow.
     reply_at: Option<usize>,
     reasoning_at: Option<usize>,
@@ -399,6 +407,10 @@ impl Default for Conversation {
             locked_sovereign: false,
             hub_project: None,
             active_workflow_id: None,
+            harness_run_id: sparksmith_assist::model::new_harness_run_id(),
+            harness_turn: 0,
+            last_ai_revision: None,
+            last_turn_undone: false,
             reply_at: None,
             reasoning_at: None,
             next_id: 1,

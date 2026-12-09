@@ -718,6 +718,9 @@ mod tests {
     fn the_map_is_acyclic_in_document_order() {
         for (i, (module, allowed)) in MAP.iter().enumerate() {
             for used in *allowed {
+                if *used == ROOT {
+                    continue;
+                }
                 let position = MAP.iter().position(|(m, _)| m == used);
                 assert!(
                     position.is_some_and(|p| p < i),
