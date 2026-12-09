@@ -13,6 +13,8 @@ pub mod funnel;
 pub mod global;
 pub mod profile;
 pub mod report;
+pub mod strategy;
+pub mod synth;
 pub mod topo;
 pub mod unroute;
 

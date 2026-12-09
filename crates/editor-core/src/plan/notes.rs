@@ -257,6 +257,83 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
     PlanNotesReport::from_notes(notes)
 }
 
+/// Evaluate all floorplan notes plus an optional `L4` `"learned"` routability
+/// & uncertainty advisory note when a [`crate::layout::autoroute::strategy::RoutingStrategy`]
+/// carrying `l4` weights is loaded.
+///
+/// Falls back bit-identically to [`evaluate_notes`] when `strategy` is `None`
+/// or has no `l4` ensemble loaded.
+pub fn evaluate_notes_with_strategy(
+    project: &Project,
+    strategy: Option<&crate::layout::autoroute::strategy::RoutingStrategy>,
+) -> PlanNotesReport {
+    let mut report = evaluate_notes(project);
+    let Some(strat) = strategy else {
+        return report;
+    };
+    if let Some(note) = eval_learned_routability_note(project, strat) {
+        report.notes.push(note);
+        return PlanNotesReport::from_notes(report.notes);
+    }
+    report
+}
+
+/// Produce an advisory `"learned"` floorplan routability note with uncertainty
+/// band from the 5-model `L4` GNN ensemble when loaded.
+pub fn eval_learned_routability_note(
+    project: &Project,
+    strategy: &crate::layout::autoroute::strategy::RoutingStrategy,
+) -> Option<PlanNote> {
+    if project.floorplan.is_empty() {
+        return None;
+    }
+    let ensemble = strategy.l4.as_ref()?;
+    let graph = crate::layout::autoroute::strategy::build_l4_floorplan_graph(project);
+    if graph.node_features.is_empty() {
+        return None;
+    }
+    let pred = ensemble.predict(&graph);
+    let clean_pct = pred.clean_pass_prob * 100.0;
+    let unc_pct = pred.std_uncertainty * 100.0;
+    let overflow_pct = pred.mean_overflow_prob * 100.0;
+    let status = if pred.std_uncertainty >= 0.20 {
+        NoteStatus::NotEstimated
+    } else if pred.mean_overflow_prob < 0.35 {
+        NoteStatus::Fits
+    } else if pred.mean_overflow_prob >= 0.50 {
+        NoteStatus::Short
+    } else {
+        NoteStatus::NotEstimated
+    };
+    let margin_pct = clean_pct - 65.0;
+    let margin_text = if margin_pct >= 0.0 {
+        format!("+{margin_pct:.1}%")
+    } else {
+        format!("-{:.1}%", margin_pct.abs())
+    };
+    Some(PlanNote {
+        id: "learned:floorplan_routability".into(),
+        kind: NoteKind::CorridorRoom,
+        status,
+        element_id: None,
+        layer: None,
+        title: "Learned floorplan routability estimate".into(),
+        need: Some("clean pass >= 65.0%".into()),
+        have: Some(format!("{clean_pct:.1}% ± {unc_pct:.1}%")),
+        margin: Some(margin_text),
+        need_value: Some(0.65),
+        have_value: Some((pred.clean_pass_prob * 10_000.0).round() / 10_000.0),
+        unit: Some("probability".into()),
+        reason: format!(
+            "Advisory learned estimate ({} floorplan nodes, {} ensemble models): \
+             clean pass probability {clean_pct:.1}% ± {unc_pct:.1}% (overflow risk {overflow_pct:.1}%). \
+             Informational only; routing and DRC remain exact.",
+            graph.node_features.len(),
+            ensemble.models.len(),
+        ),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Formatting helpers (zero Debug formatting in user-facing strings)
 // ---------------------------------------------------------------------------
@@ -2600,15 +2677,7 @@ fn eval_voltage_drop(
             };
             let current_a = f64::from(current_ua) / 1_000_000.0;
             let Some((dc, ep_source)) = solve_planar_branch_dc_drop(
-                project,
-                board,
-                placements,
-                roughs,
-                rail,
-                branch,
-                layer,
-                foil_mm,
-                current_a,
+                project, board, placements, roughs, rail, branch, layer, foil_mm, current_a,
             ) else {
                 return not_estimated_note(
                     id,
@@ -3106,5 +3175,75 @@ fn not_estimated_note(
         have_value: None,
         unit: None,
         reason: reason.into(),
+    }
+}
+
+#[cfg(test)]
+mod learned_note_tests {
+    use super::*;
+    use crate::layout::autoroute::strategy::{
+        FloorplanGnnEnsemble, FloorplanGnnMember, GraphSageLayer, L4_NUM_FEATURES, RoutingStrategy,
+    };
+    use crate::layout::autoroute::synth::{
+        DifficultyGrade, StackupKind, SynthBoardConfig, generate_synth_board,
+    };
+
+    #[test]
+    fn evaluate_notes_with_strategy_emits_learned_note_and_falls_back_cleanly() {
+        let Ok(proj) = generate_synth_board(SynthBoardConfig {
+            seed: 11,
+            stackup: StackupKind::FourLayer,
+            difficulty: DifficultyGrade::Easy,
+        }) else {
+            panic!("failed to generate 4L synth board");
+        };
+
+        let base = evaluate_notes(&proj);
+        let none_rep = evaluate_notes_with_strategy(&proj, None);
+        assert_eq!(base, none_rep);
+
+        let mk_member = |bias: f64| FloorplanGnnMember {
+            layers: vec![
+                GraphSageLayer {
+                    in_dim: L4_NUM_FEATURES,
+                    out_dim: 4,
+                    w_self: vec![vec![0.0; L4_NUM_FEATURES]; 4],
+                    w_neigh: vec![vec![0.0; L4_NUM_FEATURES]; 4],
+                    bias: vec![0.0; 4],
+                },
+                GraphSageLayer {
+                    in_dim: 4,
+                    out_dim: 4,
+                    w_self: vec![vec![0.0; 4]; 4],
+                    w_neigh: vec![vec![0.0; 4]; 4],
+                    bias: vec![0.0; 4],
+                },
+            ],
+            w_out: vec![0.0; 4],
+            b_out: bias,
+        };
+        let strat = RoutingStrategy {
+            l4: Some(FloorplanGnnEnsemble {
+                version: 1,
+                input_dim: L4_NUM_FEATURES,
+                models: vec![
+                    mk_member(-1.8),
+                    mk_member(-1.6),
+                    mk_member(-1.5),
+                    mk_member(-1.4),
+                    mk_member(-1.3),
+                ],
+            }),
+            ..RoutingStrategy::default()
+        };
+        let learned_rep = evaluate_notes_with_strategy(&proj, Some(&strat));
+        assert_eq!(learned_rep.notes.len(), base.notes.len() + 1);
+        let note = learned_rep.by_id("learned:floorplan_routability");
+        assert!(note.is_some());
+        if let Some(n) = note {
+            assert_eq!(n.status, NoteStatus::Fits);
+            assert!(n.have.as_deref().is_some_and(|h| h.contains('±')));
+            assert!(n.reason.contains("learned"));
+        }
     }
 }
