@@ -134,6 +134,31 @@ impl Session {
                 value_mm: opened.linked_design.parameter_mm(&b.assembly_param),
             });
         }
+        let project = self.engine.project();
+        let board_bounds = project.board().bounds();
+        let top_z_mm = project
+            .stackup
+            .copper_span(sparksmith_core::CopperLayer::Top)
+            .map(|(_, hi)| hi)
+            .unwrap_or_else(|| project.stackup.laminate_mm());
+        let bottom_z_mm = project
+            .stackup
+            .copper_span(sparksmith_core::CopperLayer::Bottom)
+            .map(|(lo, _)| lo)
+            .unwrap_or(0.0);
+        let clearance = opened
+            .linked_design
+            .refresh_clearance(
+                &opened.board,
+                board_bounds.min,
+                board_bounds.max,
+                top_z_mm,
+                bottom_z_mm,
+                opened.copy.hash,
+                link.and_then(|l| l.clearance.as_ref()),
+            )
+            .ok()
+            .map(|(env, _)| env);
         AssemblyRead {
             assembly_hint: path.to_owned(),
             design_hint: design.to_owned(),
@@ -145,6 +170,7 @@ impl Session {
             consumers: consumers(opened),
             board_sha256: opened.board.file_sha256,
             unexported: unexported(opened),
+            clearance,
         }
     }
 

@@ -70,6 +70,17 @@ impl Frame {
     pub fn contour(&self, contour: &Contour) -> Contour {
         contour.mapped(|p| self.apply(p), self.flipped)
     }
+
+    /// Rigid 3D placement matrix for an unflipped board-plane frame (z unchanged).
+    pub fn place_3d(&self) -> crate::scene::Place {
+        let (c, s) = sparksmith_core::geometry::cos_sin(self.angle_deg);
+        let sy = if self.flipped { -1.0 } else { 1.0 };
+        crate::scene::Place([
+            [c, -s * sy, 0.0, self.origin[0]],
+            [s, c * sy, 0.0, self.origin[1]],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+    }
 }
 
 /// Which part of a placed pad a body is.
@@ -1497,6 +1508,423 @@ pub fn check(
     })
 }
 
+// ---------------------------------------------------------------------------
+// Zero-rebuild instanced 3D panel preview
+// ---------------------------------------------------------------------------
+
+/// One instanced unit-board slot inside a [`PanelPlan`].
+///
+/// Holds only the rigid transform from single-board coordinates into panel
+/// coordinates; every copper and laminate body of the unit [`BoardPlan`] (and
+/// its already-tessellated `Arc<Mesh>`) is reused without rebuilding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PanelBoardInstance {
+    pub index: usize,
+    pub col: Option<u32>,
+    pub row: Option<u32>,
+    pub label: String,
+    /// Board-to-panel 2D transform (`origin` and `angle_deg`, never flipped).
+    pub frame: Frame,
+    /// Occupied unit bounding box `[min, max]` in panel mm.
+    pub box_mm: ([f64; 2], [f64; 2]),
+    /// Whole-degree counter-clockwise rotation (`0`, `90`, `180`, or `270`).
+    pub rotation_deg: u16,
+}
+
+impl PanelBoardInstance {
+    /// Rigid 3D placement matrix mapping unit-board geometry into this panel slot.
+    pub fn place(&self) -> crate::scene::Place {
+        self.frame.place_3d()
+    }
+}
+
+/// One V-score cut line across the panel for 3D preview rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelVScore {
+    pub from: Point,
+    pub to: Point,
+    pub axis: sparksmith_core::fabrication::panel::VScoreAxis,
+    pub z_top: f64,
+    pub z_bottom: f64,
+    pub groove_depth_mm: f64,
+}
+
+/// One non-plated mechanical hole on the panel (tooling or mouse-bite drill).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelHole {
+    pub at: Point,
+    pub diameter_mm: f64,
+    pub z: [f64; 2],
+}
+
+/// One global SMT fiducial marker on the panel rails.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanelFiducialMark {
+    pub at: Point,
+    pub pad_dia_mm: f64,
+    pub mask_dia_mm: f64,
+    pub layer: CopperLayer,
+}
+
+/// Zero-rebuild instanced 3D panel preview built from a project's
+/// [`PanelSpec`](sparksmith_core::model::panel::PanelSpec) and its single-board
+/// [`BoardPlan`].
+///
+/// The unit board's copper and laminate meshes are never duplicated or rebuilt:
+/// each entry in [`Self::slots`] carries only its rigid transform, while
+/// panel-only features (perimeter rails, breakaway mouse-bite tabs, V-score
+/// lines, tooling holes and rail fiducials) are described once in panel space.
+#[derive(Clone, Debug)]
+pub struct PanelPlan {
+    /// Number of flat bodies in the referenced single-board [`BoardPlan`].
+    pub unit_body_count: usize,
+    pub unit_bounds: ([f64; 2], [f64; 2]),
+    pub panel_bounds: ([f64; 2], [f64; 2]),
+    pub board_thickness_mm: f64,
+    pub slots: Vec<PanelBoardInstance>,
+    /// Disjoint perimeter conveyor rail substrate slabs (with rail tooling holes
+    /// punched out).
+    pub rails: Vec<PlanBody>,
+    /// Breakaway mouse-bite bridge tabs (with perforation drill holes punched out).
+    pub tabs: Vec<PlanBody>,
+    pub vscores: Vec<PanelVScore>,
+    pub tooling_holes: Vec<PanelHole>,
+    pub mouse_bite_holes: Vec<PanelHole>,
+    /// Global rail fiducial copper discs.
+    pub fiducials: Vec<PlanBody>,
+    pub fiducial_marks: Vec<PanelFiducialMark>,
+}
+
+impl PanelPlan {
+    /// Every panel-only flat body (perimeter rails, breakaway tabs, and rail
+    /// fiducial copper discs) in deterministic order.
+    pub fn extra_bodies(&self) -> impl Iterator<Item = &PlanBody> {
+        self.rails
+            .iter()
+            .chain(&self.tabs)
+            .chain(&self.fiducials)
+    }
+
+    /// Instance already-built single-board 3D [`Geometry`](crate::scene::Geometry)
+    /// across every panel slot with zero mesh or copper rebuild: every returned
+    /// entry shares the exact same `Arc<Mesh>` as its unit-board source and
+    /// composes only its [`Place`](crate::scene::Place) and transformed bounds.
+    pub fn instance_geometry(
+        &self,
+        unit_geometry: &[crate::scene::Geometry],
+    ) -> Vec<crate::scene::Geometry> {
+        let mut out = Vec::with_capacity(self.slots.len().saturating_mul(unit_geometry.len()));
+        for slot in &self.slots {
+            let slot_place = slot.place();
+            for geom in unit_geometry {
+                let composed = match &geom.place {
+                    Some(existing) => slot_place.then(existing),
+                    None => slot_place,
+                };
+                let (min, max) = transformed_aabb(&slot_place, geom.min, geom.max);
+                let mut cloned = geom.clone();
+                cloned.place = Some(composed);
+                cloned.min = min;
+                cloned.max = max;
+                out.push(cloned);
+            }
+        }
+        out
+    }
+}
+
+/// Build a zero-rebuild instanced [`PanelPlan`] when `project.production.panel`
+/// is set; returns `Ok(None)` when no panel specification is configured.
+pub fn panel_plan(project: &Project, base_plan: &BoardPlan) -> Result<Option<PanelPlan>> {
+    let Some(spec) = project.production.panel.as_ref() else {
+        return Ok(None);
+    };
+    panel_plan_for(project, spec, base_plan).map(Some)
+}
+
+/// Build a zero-rebuild instanced [`PanelPlan`] for an explicit `spec` reusing
+/// the already-computed single-board `base_plan` without duplicating or
+/// regenerating any unit-board copper.
+pub fn panel_plan_for(
+    project: &Project,
+    spec: &sparksmith_core::model::panel::PanelSpec,
+    base_plan: &BoardPlan,
+) -> Result<PanelPlan> {
+    let resolved = sparksmith_core::fabrication::panel::ResolvedPanel::resolve(project, spec)
+        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let thickness = board_thickness(project);
+    let z_slab = (0.0, thickness);
+
+    let slots: Vec<PanelBoardInstance> = resolved
+        .slots
+        .iter()
+        .map(|s| PanelBoardInstance {
+            index: s.index,
+            col: s.col,
+            row: s.row,
+            label: s.label.clone(),
+            frame: Frame {
+                origin: s.transform.translate,
+                angle_deg: s.transform.rotation_deg,
+                flipped: false,
+            },
+            box_mm: (s.box_mm.min, s.box_mm.max),
+            rotation_deg: s.rotation_deg,
+        })
+        .collect();
+
+    let tooling_holes: Vec<PanelHole> = resolved
+        .tooling_holes
+        .iter()
+        .filter_map(|h| match h.feature {
+            sparksmith_core::fabrication::drill::HoleFeature::Round { at, diameter }
+                if diameter > 0.0 =>
+            {
+                Some(PanelHole {
+                    at,
+                    diameter_mm: diameter,
+                    z: [0.0, thickness],
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
+    let mouse_bite_holes: Vec<PanelHole> = resolved
+        .mouse_bite_holes
+        .iter()
+        .filter_map(|h| match h.feature {
+            sparksmith_core::fabrication::drill::HoleFeature::Round { at, diameter }
+                if diameter > 0.0 =>
+            {
+                Some(PanelHole {
+                    at,
+                    diameter_mm: diameter,
+                    z: [0.0, thickness],
+                })
+            }
+            _ => None,
+        })
+        .collect();
+
+    // Perimeter conveyor rails: 4 disjoint rectangles (full-width top/bottom,
+    // interior-height left/right) with any contained tooling holes punched out.
+    let [rail_t, rail_b, rail_l, rail_r] = resolved.rails_mm;
+    let pmin = resolved.panel_bounds.min;
+    let pmax = resolved.panel_bounds.max;
+    let rail_rects: [(&str, [f64; 2], [f64; 2]); 4] = [
+        (
+            "panel_rail_bottom",
+            [pmin[0], pmin[1]],
+            [pmax[0], pmin[1] + rail_b],
+        ),
+        (
+            "panel_rail_top",
+            [pmin[0], pmax[1] - rail_t],
+            [pmax[0], pmax[1]],
+        ),
+        (
+            "panel_rail_left",
+            [pmin[0], pmin[1] + rail_b],
+            [pmin[0] + rail_l, pmax[1] - rail_t],
+        ),
+        (
+            "panel_rail_right",
+            [pmax[0] - rail_r, pmin[1] + rail_b],
+            [pmax[0], pmax[1] - rail_t],
+        ),
+    ];
+
+    let mut rails = Vec::new();
+    for (name, lo, hi) in rail_rects {
+        if hi[0] - lo[0] <= 1e-4 || hi[1] - lo[1] <= 1e-4 {
+            continue;
+        }
+        let Some(outer) = rect_contour(lo, hi) else {
+            continue;
+        };
+        let mut loops = vec![outer];
+        for hole in &tooling_holes {
+            let r = hole.diameter_mm * 0.5;
+            if hole.at[0] - r > lo[0] + 1e-4
+                && hole.at[0] + r < hi[0] - 1e-4
+                && hole.at[1] - r > lo[1] + 1e-4
+                && hole.at[1] + r < hi[1] - 1e-4
+            {
+                loops.push(Contour::Circle {
+                    center: hole.at,
+                    radius: r,
+                });
+            }
+        }
+        rails.push(PlanBody::new(
+            name.to_owned(),
+            BodyKind::Substrate,
+            Origin::Laminate(Level::Dielectric(0)),
+            None,
+            None,
+            z_slab,
+            Frame::BOARD,
+            loops,
+        )?);
+    }
+
+    // Breakaway mouse-bite bridge tabs grouped by each perforation cluster.
+    let mut tabs = Vec::new();
+    if let Some(mb) = spec.mouse_bite_spec() {
+        let cluster = usize::try_from(mb.hole_count).unwrap_or(0);
+        if cluster >= 2 {
+            let tab_w = mb.tab_width_nm.to_mm_f64();
+            let bridge_span = resolved
+                .inter_board_gap_mm
+                .unwrap_or(2.0)
+                .max(mb.hole_dia_nm.to_mm_f64() * 2.0);
+            for (idx, chunk) in mouse_bite_holes.chunks(cluster).enumerate() {
+                if chunk.is_empty() {
+                    continue;
+                }
+                let mut x0 = f64::INFINITY;
+                let mut x1 = f64::NEG_INFINITY;
+                let mut y0 = f64::INFINITY;
+                let mut y1 = f64::NEG_INFINITY;
+                for h in chunk {
+                    x0 = x0.min(h.at[0]);
+                    x1 = x1.max(h.at[0]);
+                    y0 = y0.min(h.at[1]);
+                    y1 = y1.max(h.at[1]);
+                }
+                let horizontal = (x1 - x0) >= (y1 - y0);
+                let cx = 0.5 * (x0 + x1);
+                let cy = 0.5 * (y0 + y1);
+                let (lo, hi) = if horizontal {
+                    (
+                        [cx - tab_w * 0.5, cy - bridge_span * 0.5],
+                        [cx + tab_w * 0.5, cy + bridge_span * 0.5],
+                    )
+                } else {
+                    (
+                        [cx - bridge_span * 0.5, cy - tab_w * 0.5],
+                        [cx + bridge_span * 0.5, cy + tab_w * 0.5],
+                    )
+                };
+                let Some(outer) = rect_contour(lo, hi) else {
+                    continue;
+                };
+                let mut loops = Vec::with_capacity(1 + chunk.len());
+                loops.push(outer);
+                for h in chunk {
+                    let r = h.diameter_mm * 0.5;
+                    if h.at[0] - r > lo[0] + 1e-4
+                        && h.at[0] + r < hi[0] - 1e-4
+                        && h.at[1] - r > lo[1] + 1e-4
+                        && h.at[1] + r < hi[1] - 1e-4
+                    {
+                        loops.push(Contour::Circle {
+                            center: h.at,
+                            radius: r,
+                        });
+                    }
+                }
+                tabs.push(PlanBody::new(
+                    format!("panel_tab_{idx}"),
+                    BodyKind::Substrate,
+                    Origin::Laminate(Level::Dielectric(0)),
+                    None,
+                    None,
+                    z_slab,
+                    Frame::BOARD,
+                    loops,
+                )?);
+            }
+        }
+    }
+
+    let groove_depth = (thickness / 3.0).max(0.0);
+    let vscores: Vec<PanelVScore> = resolved
+        .vscores
+        .iter()
+        .map(|v| PanelVScore {
+            from: v.from,
+            to: v.to,
+            axis: v.axis,
+            z_top: thickness,
+            z_bottom: 0.0,
+            groove_depth_mm: groove_depth,
+        })
+        .collect();
+
+    let mut fiducials = Vec::with_capacity(resolved.fiducials.len());
+    let mut fiducial_marks = Vec::with_capacity(resolved.fiducials.len());
+    for (idx, fid) in resolved.fiducials.iter().enumerate() {
+        let layer = CopperLayer::from(fid.side);
+        let z = span(project, layer)?;
+        fiducials.push(PlanBody::new(
+            format!("panel_fiducial_{idx}_{}", super::layer_slug(layer)),
+            BodyKind::PadCopper,
+            Origin::Laminate(Level::Dielectric(0)),
+            None,
+            Some(layer),
+            z,
+            Frame::BOARD,
+            vec![Contour::Circle {
+                center: fid.at,
+                radius: fid.pad_dia_mm * 0.5,
+            }],
+        )?);
+        fiducial_marks.push(PanelFiducialMark {
+            at: fid.at,
+            pad_dia_mm: fid.pad_dia_mm,
+            mask_dia_mm: fid.mask_dia_mm,
+            layer,
+        });
+    }
+
+    Ok(PanelPlan {
+        unit_body_count: base_plan.bodies().count(),
+        unit_bounds: (resolved.unit_bounds.min, resolved.unit_bounds.max),
+        panel_bounds: (resolved.panel_bounds.min, resolved.panel_bounds.max),
+        board_thickness_mm: thickness,
+        slots,
+        rails,
+        tabs,
+        vscores,
+        tooling_holes,
+        mouse_bite_holes,
+        fiducials,
+        fiducial_marks,
+    })
+}
+
+fn rect_contour(lo: Point, hi: Point) -> Option<Contour> {
+    polygon(&[lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]])
+}
+
+fn transformed_aabb(
+    place: &crate::scene::Place,
+    min: [f64; 3],
+    max: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for ix in 0..2 {
+        for iy in 0..2 {
+            for iz in 0..2 {
+                let p = place.point(crate::geom::Vec3::new(
+                    if ix == 0 { min[0] } else { max[0] },
+                    if iy == 0 { min[1] } else { max[1] },
+                    if iz == 0 { min[2] } else { max[2] },
+                ));
+                let coords = [p.x, p.y, p.z];
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(coords[axis]);
+                    hi[axis] = hi[axis].max(coords[axis]);
+                }
+            }
+        }
+    }
+    (lo, hi)
+}
+
 #[cfg(test)]
 mod key_tests {
     use super::*;
@@ -1564,5 +1992,219 @@ mod key_tests {
             fill_key(&first, (0.0, 0.035)),
             fill_key(&second, (0.0, 0.035))
         );
+    }
+}
+
+#[cfg(test)]
+mod panel_plan_tests {
+    use super::*;
+    use sparksmith_core::model::panel::{
+        DepanelMethod, MouseBiteSpec, PanelFiducial, PanelLayout, PanelSlot, PanelSpec,
+        PanelToolingHole, PerimeterRails,
+    };
+    use sparksmith_core::units::{Nm, PointNm};
+    use std::sync::Arc;
+
+    fn nm(mm: f64) -> Nm {
+        Nm::from_mm_f64_rounded(mm).expect("valid nm")
+    }
+
+    fn pt(x_mm: f64, y_mm: f64) -> PointNm {
+        PointNm::new(nm(x_mm), nm(y_mm))
+    }
+
+    #[test]
+    fn panel_plan_2x3_alternating_180_instances_all_slots_and_rails_with_zero_copper_rebuild()
+    -> Result<()> {
+        let _context = crate::looks::test_context()?.enter();
+        let mut project = sparksmith_core::Engine::demo()
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .project()
+            .clone();
+        let unit_bounds = project.board().bounds();
+        let unit_w = unit_bounds.size()[0];
+        let unit_h = unit_bounds.size()[1];
+
+        let rail = 5.0;
+        let gap = 2.0;
+        let pitch_x = unit_w + gap;
+        let pitch_y = unit_h + gap;
+        let panel_w = rail + pitch_x + unit_w + rail;
+        let panel_h = rail + 2.0 * pitch_y + unit_h + rail;
+
+        project.production.panel = Some(PanelSpec {
+            layout: PanelLayout::Grid {
+                cols: 2,
+                rows: 3,
+                pitch_x_nm: nm(pitch_x),
+                pitch_y_nm: nm(pitch_y),
+                alternate_rows_180: true,
+                alternate_cols_180: false,
+            },
+            depanel: DepanelMethod::Hybrid,
+            rails: PerimeterRails::uniform(nm(rail)),
+            tooling_holes: vec![
+                PanelToolingHole {
+                    at: pt(2.5, 2.5),
+                    diameter_nm: nm(2.0),
+                },
+                PanelToolingHole {
+                    at: pt(panel_w - 2.5, 2.5),
+                    diameter_nm: nm(2.0),
+                },
+                PanelToolingHole {
+                    at: pt(2.5, panel_h - 2.5),
+                    diameter_nm: nm(2.0),
+                },
+                PanelToolingHole {
+                    at: pt(panel_w - 2.5, panel_h - 2.5),
+                    diameter_nm: nm(2.0),
+                },
+            ],
+            fiducials: vec![
+                PanelFiducial {
+                    at: pt(8.0, 2.5),
+                    pad_diameter_nm: nm(1.0),
+                    mask_diameter_nm: nm(2.0),
+                    side: Layer::Top,
+                },
+                PanelFiducial {
+                    at: pt(panel_w - 8.0, panel_h - 2.5),
+                    pad_diameter_nm: nm(1.0),
+                    mask_diameter_nm: nm(2.0),
+                    side: Layer::Bottom,
+                },
+            ],
+            hybrid_mouse_bite: Some(MouseBiteSpec::default()),
+            hybrid_vscore_horizontal: Some(false),
+            hybrid_vscore_vertical: Some(true),
+            rationale: None,
+        });
+
+        let base_plan = of(&project)?;
+        let panel = panel_plan(&project, &base_plan)?
+            .ok_or_else(|| Error::Verification("expected panel plan".into()))?;
+
+        // 2 × 3 = 6 instanced board slots with alternating 180° odd rows.
+        assert_eq!(panel.slots.len(), 6);
+        assert_eq!(panel.unit_body_count, base_plan.bodies().count());
+        for slot in &panel.slots {
+            let row = slot.row.expect("grid row");
+            let expected_rot = if row % 2 == 1 { 180 } else { 0 };
+            assert_eq!(slot.rotation_deg, expected_rot, "slot {}", slot.label);
+            assert!((slot.frame.angle_deg - f64::from(expected_rot)).abs() < 1e-9);
+
+            // Verify unit corners map into slot.box_mm accurately.
+            let c0 = slot.frame.apply(unit_bounds.min);
+            let c1 = slot.frame.apply(unit_bounds.max);
+            let min_x = c0[0].min(c1[0]);
+            let max_x = c0[0].max(c1[0]);
+            let min_y = c0[1].min(c1[1]);
+            let max_y = c0[1].max(c1[1]);
+            assert!((min_x - slot.box_mm.0[0]).abs() < 1e-6);
+            assert!((max_x - slot.box_mm.1[0]).abs() < 1e-6);
+            assert!((min_y - slot.box_mm.0[1]).abs() < 1e-6);
+            assert!((max_y - slot.box_mm.1[1]).abs() < 1e-6);
+        }
+
+        // 4 perimeter rails with corner tooling holes punched into top/bottom rails.
+        assert_eq!(panel.rails.len(), 4);
+        assert_eq!(panel.tooling_holes.len(), 4);
+        let punched_holes: usize = panel
+            .rails
+            .iter()
+            .map(|r| r.loops.len().saturating_sub(1))
+            .sum();
+        assert_eq!(punched_holes, 4);
+
+        // V-score lines on vertical seams, mouse-bite tabs on horizontal seams, 2 fiducials.
+        assert!(!panel.vscores.is_empty());
+        assert!(!panel.tabs.is_empty());
+        assert!(!panel.mouse_bite_holes.is_empty());
+        assert_eq!(panel.fiducials.len(), 2);
+        assert_eq!(panel.fiducial_marks.len(), 2);
+
+        // Zero copper rebuild proof: mesh the single unit board once, then
+        // instance across all 6 panel slots and verify every copper/substrate
+        // mesh shares the exact same Arc<Mesh> handle.
+        let sources = crate::project::mesh::plan_sources(&base_plan);
+        let (meshed, stats) = crate::project::mesh::bodies(
+            &base_plan,
+            &sources,
+            &mut crate::project::mesh::Memo::default(),
+        )?;
+        assert!(stats.meshed > 0);
+        let unit_geom: Vec<crate::scene::Geometry> =
+            meshed.into_iter().map(|m| m.geometry).collect();
+        let instanced = panel.instance_geometry(&unit_geom);
+        assert_eq!(instanced.len(), 6 * unit_geom.len());
+        for (slot_idx, slot) in panel.slots.iter().enumerate() {
+            let chunk = &instanced[slot_idx * unit_geom.len()..(slot_idx + 1) * unit_geom.len()];
+            for (orig, inst) in unit_geom.iter().zip(chunk) {
+                assert!(
+                    Arc::ptr_eq(&inst.mesh, &orig.mesh),
+                    "slot {} must share unit mesh without rebuilding",
+                    slot.label
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn panel_plan_supports_mixed_rotations_and_returns_none_without_panel() -> Result<()> {
+        let _context = crate::looks::test_context()?.enter();
+        let mut project = sparksmith_core::Engine::demo()
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .project()
+            .clone();
+        let base_plan = of(&project)?;
+        assert!(panel_plan(&project, &base_plan)?.is_none());
+
+        let unit_bounds = project.board().bounds();
+        let step = unit_bounds.size()[0].max(unit_bounds.size()[1]) + 4.0;
+        project.production.panel = Some(PanelSpec {
+            layout: PanelLayout::Mixed {
+                slots: vec![
+                    PanelSlot {
+                        origin: pt(0.0, 0.0),
+                        rotation_deg: 0,
+                        label: Some("A".into()),
+                    },
+                    PanelSlot {
+                        origin: pt(step, 0.0),
+                        rotation_deg: 90,
+                        label: Some("B".into()),
+                    },
+                    PanelSlot {
+                        origin: pt(0.0, step),
+                        rotation_deg: 180,
+                        label: Some("C".into()),
+                    },
+                    PanelSlot {
+                        origin: pt(step, step),
+                        rotation_deg: 270,
+                        label: Some("D".into()),
+                    },
+                ],
+            },
+            depanel: DepanelMethod::VScore,
+            rails: PerimeterRails::default(),
+            tooling_holes: Vec::new(),
+            fiducials: Vec::new(),
+            hybrid_mouse_bite: None,
+            hybrid_vscore_horizontal: None,
+            hybrid_vscore_vertical: None,
+            rationale: None,
+        });
+        let panel = panel_plan(&project, &base_plan)?
+            .ok_or_else(|| Error::Verification("expected mixed panel plan".into()))?;
+        assert_eq!(panel.slots.len(), 4);
+        assert_eq!(
+            panel.slots.iter().map(|s| s.rotation_deg).collect::<Vec<_>>(),
+            vec![0, 90, 180, 270]
+        );
+        assert!(panel.rails.is_empty());
+        Ok(())
     }
 }

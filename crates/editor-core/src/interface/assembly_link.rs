@@ -45,9 +45,9 @@ use crate::ids::{ContentHash, Id, printable};
 use crate::layout::outline::{BoardShapeEvaluator, FixedEdit};
 use crate::library::footprint_source::{Expr, FootprintParam, ParamName, ParamUnit};
 use crate::model::assembly_link::{
-    AssemblyBinding, AssemblyCycle, AssemblyLink, Consumer, FollowedFace, MAX_ASSEMBLY_BINDINGS,
-    MAX_ASSEMBLY_NAME, MAX_ASSEMBLY_PATH, MAX_BUILT_ON, MAX_CONSUMERS, MAX_FOLLOWED_FACES,
-    UnexportedUse, UseKind,
+    AssemblyBinding, AssemblyCycle, AssemblyLink, ClearanceEnvelope, Consumer, FollowedFace,
+    MAX_ASSEMBLY_BINDINGS, MAX_ASSEMBLY_NAME, MAX_ASSEMBLY_PATH, MAX_BUILT_ON, MAX_CONSUMERS,
+    MAX_FOLLOWED_FACES, UnexportedUse, UseKind,
 };
 use crate::model::dimension::{
     BodyName, FaceName, FeatureGeometry, FollowedFaceId, ReferenceStatus,
@@ -113,6 +113,10 @@ pub struct AssemblyRead {
     /// carries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unexported: Vec<UnexportedUse>,
+    /// Sampled 3D vertical clearance envelope above and below the board from
+    /// non-board solid bodies in the linked design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearance: Option<ClearanceEnvelope>,
 }
 
 /// One followed face as the host found it.
@@ -347,6 +351,13 @@ fn check_read(read: &AssemblyRead) -> Result<()> {
     for r in &read.references {
         check_built_on(&r.built_on)?;
     }
+    if let Some(clearance) = &read.clearance
+        && !clearance.is_valid()
+    {
+        return Err(bad(
+            "assembly.read: the clearance envelope grid is out of bounds or malformed",
+        ));
+    }
     Ok(())
 }
 
@@ -504,6 +515,7 @@ pub fn apply(
                 unexported: sorted(read.unexported),
                 cycles: Vec::new(),
                 agreed: Vec::new(),
+                clearance: read.clearance,
                 next_ref: 1,
             }));
             refresh_agreed(project);
@@ -990,6 +1002,7 @@ fn update(
     next.consumers = sorted(read.consumers);
     next.board_sha256 = read.board_sha256;
     next.unexported = sorted(read.unexported);
+    next.clearance = read.clearance;
     let mut reshaped = false;
     for (name, value) in &set {
         reshaped |= set_parameter(project, name, *value)?;
@@ -1684,7 +1697,7 @@ pub fn diff(
         before.assembly_link.as_deref(),
         after.assembly_link.as_deref(),
     ) {
-        changed = a.file_sha256 != expect_hash;
+        changed = a.file_sha256 != expect_hash || a.clearance != b.clearance;
         for r in &a.references {
             let Some(s) = b.references.iter().find(|s| s.id == r.id) else {
                 continue;
@@ -1817,6 +1830,7 @@ pub fn check_link(link: &AssemblyLink) -> Result<()> {
         consumers: link.consumers.clone(),
         board_sha256: link.board_sha256,
         unexported: link.unexported.clone(),
+        clearance: link.clearance.clone(),
     };
     check_read(&read)?;
     if link.cycles.len() > MAX_BUILT_ON

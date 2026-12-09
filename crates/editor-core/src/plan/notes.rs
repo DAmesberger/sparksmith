@@ -247,11 +247,50 @@ pub fn evaluate_notes(project: &Project) -> PlanNotesReport {
         }
     }
 
-    // 9: Height notes for each rough position (sorted by instance id).
+    // 9: Height notes for each rough position (sorted by instance id), plus
+    // placed components and floorplan area member height caps when a linked
+    // design clearance envelope is available.
     let mut roughs: Vec<&RoughPosition> = fp.rough_positions.iter().collect();
     roughs.sort_by_key(|r| r.instance);
     for rough in roughs {
         notes.push(eval_height(project, rough));
+    }
+    if let Some(clearance) = project
+        .assembly_link
+        .as_deref()
+        .and_then(|link| link.clearance.as_ref())
+    {
+        let mut placements: Vec<&Placement> = project.placements.iter().collect();
+        placements.sort_by_key(|p| p.instance);
+        for placement in placements {
+            if rough_by_instance.contains_key(&placement.instance) {
+                continue;
+            }
+            if let Some(note) = eval_placement_height(project, placement, clearance) {
+                notes.push(note);
+            }
+        }
+        for layer_map in &layer_maps {
+            let Some(side) = layer_map.layer.side() else {
+                continue;
+            };
+            let mut areas: Vec<&PlanArea> = layer_map.areas.iter().collect();
+            areas.sort_by_key(|a| a.id);
+            for area in areas {
+                if let Some(note) = eval_area_height(
+                    project,
+                    &board,
+                    layer_map,
+                    area,
+                    side,
+                    &placements_by_instance,
+                    &rough_by_instance,
+                    clearance,
+                ) {
+                    notes.push(note);
+                }
+            }
+        }
     }
 
     PlanNotesReport::from_notes(notes)
@@ -3034,7 +3073,119 @@ fn resolve_named_point(
 // 9. Height
 // ---------------------------------------------------------------------------
 
-fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
+/// Resolve a component instance's package envelope `[width_x, depth_y, height_z]`
+/// in millimetres when the package defines a positive finite height.
+fn instance_envelope_mm(project: &Project, instance: Id) -> Option<[f64; 3]> {
+    let env = project
+        .instance(instance)
+        .and_then(|inst| instances::resolve(&project.library, inst).ok())
+        .and_then(|res| res.physical)
+        .map(|phys| phys.package.definition.envelope())?;
+    (env[2].is_finite() && env[2] > 0.0).then_some(env)
+}
+
+/// Axis-aligned bounding rectangle in integer nanometres for a package envelope
+/// centered at `center_mm` and rotated by `rotation_deg`.
+fn rotated_footprint_rect_nm(
+    center_mm: Point,
+    fallback_center: crate::units::PointNm,
+    rotation_deg: f64,
+    envelope_mm: [f64; 3],
+) -> (crate::units::PointNm, crate::units::PointNm) {
+    let w = if envelope_mm[0].is_finite() && envelope_mm[0] > 0.0 {
+        envelope_mm[0]
+    } else {
+        0.0
+    };
+    let d = if envelope_mm[1].is_finite() && envelope_mm[1] > 0.0 {
+        envelope_mm[1]
+    } else {
+        0.0
+    };
+    let (c, s) = crate::geometry::cos_sin(rotation_deg);
+    let hx = 0.5 * (w * c.abs() + d * s.abs());
+    let hy = 0.5 * (w * s.abs() + d * c.abs());
+    let min_nm = crate::units::PointNm::from_mm_f64_rounded([center_mm[0] - hx, center_mm[1] - hy])
+        .unwrap_or(fallback_center);
+    let max_nm = crate::units::PointNm::from_mm_f64_rounded([center_mm[0] + hx, center_mm[1] + hy])
+        .unwrap_or(fallback_center);
+    (min_nm, max_nm)
+}
+
+fn height_note_from_clearance(
+    id: String,
+    element_id: Option<Id>,
+    layer: Option<CopperLayer>,
+    title: String,
+    subject: &str,
+    height_mm: f64,
+    avail_nm: Option<crate::units::Nm>,
+) -> PlanNote {
+    match avail_nm {
+        Some(avail) => {
+            let avail_mm = avail.to_mm_f64();
+            let margin_mm = avail_mm - height_mm;
+            let fits = avail_mm + EPS_MM >= height_mm;
+            let status = if fits {
+                NoteStatus::Fits
+            } else {
+                NoteStatus::Short
+            };
+            let reason = if fits {
+                format!(
+                    "{subject} ({}) fits within {} linked design clearance ({} margin)",
+                    fmt_mm(height_mm),
+                    fmt_mm(avail_mm),
+                    fmt_signed_mm(margin_mm),
+                )
+            } else {
+                format!(
+                    "{subject} ({}) exceeds {} linked design clearance by {}",
+                    fmt_mm(height_mm),
+                    fmt_mm(avail_mm),
+                    fmt_mm(height_mm - avail_mm),
+                )
+            };
+            PlanNote {
+                id,
+                kind: NoteKind::Height,
+                status,
+                element_id,
+                layer,
+                title,
+                need: Some(fmt_mm(height_mm)),
+                have: Some(fmt_mm(avail_mm)),
+                margin: Some(fmt_signed_mm(margin_mm)),
+                need_value: Some(height_mm),
+                have_value: Some(avail_mm),
+                unit: Some("mm".into()),
+                reason,
+            }
+        }
+        None => PlanNote {
+            id,
+            kind: NoteKind::Height,
+            status: NoteStatus::Fits,
+            element_id,
+            layer,
+            title,
+            need: Some(fmt_mm(height_mm)),
+            have: Some("unobstructed".into()),
+            margin: None,
+            need_value: Some(height_mm),
+            have_value: None,
+            unit: Some("mm".into()),
+            reason: format!(
+                "{subject} ({}) sits in an unobstructed region of the linked design",
+                fmt_mm(height_mm),
+            ),
+        },
+    }
+}
+
+/// Evaluate vertical clearance for one rough-positioned component against the
+/// linked design's [`ClearanceEnvelope`](crate::model::assembly_link::ClearanceEnvelope).
+pub fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
     let id = format!("height:{}", rough.instance);
     let designator = project.instance(rough.instance).map_or_else(
         || format!("part {}", rough.instance),
@@ -3043,30 +3194,62 @@ fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
     let title = format!("{designator} — height");
     let layer = Some(CopperLayer::from(rough.side));
 
-    let height_mm = project
-        .instance(rough.instance)
-        .and_then(|inst| instances::resolve(&project.library, inst).ok())
-        .and_then(|res| res.physical)
-        .map(|phys| phys.package.definition.envelope()[2])
-        .filter(|h| h.is_finite() && *h > 0.0);
+    let envelope = instance_envelope_mm(project, rough.instance);
+    let clearance = project
+        .assembly_link
+        .as_deref()
+        .and_then(|link| link.clearance.as_ref());
 
-    match height_mm {
-        Some(h) => PlanNote {
+    match (envelope, clearance) {
+        (Some(env), Some(clearance)) => {
+            let (min_nm, max_nm) = rotated_footprint_rect_nm(
+                rough.position.to_mm_f64(),
+                rough.position,
+                rough.rotation.to_degrees_f64(),
+                env,
+            );
+            let avail = clearance.min_clearance_in_rect_nm(rough.side, min_nm, max_nm);
+            height_note_from_clearance(
+                id,
+                Some(rough.instance),
+                layer,
+                title,
+                &designator,
+                env[2],
+                avail,
+            )
+        }
+        (Some(env), None) => PlanNote {
             id,
             kind: NoteKind::Height,
             status: NoteStatus::NotEstimated,
             element_id: Some(rough.instance),
             layer,
             title,
-            need: Some(fmt_mm(h)),
+            need: Some(fmt_mm(env[2])),
             have: None,
             margin: None,
-            need_value: Some(h),
+            need_value: Some(env[2]),
             have_value: None,
             unit: Some("mm".into()),
             reason: "no linked design clearance room available".into(),
         },
-        None => PlanNote {
+        (None, Some(_)) => PlanNote {
+            id,
+            kind: NoteKind::Height,
+            status: NoteStatus::NotEstimated,
+            element_id: Some(rough.instance),
+            layer,
+            title,
+            need: None,
+            have: None,
+            margin: None,
+            need_value: None,
+            have_value: None,
+            unit: None,
+            reason: "part has no package height".into(),
+        },
+        (None, None) => PlanNote {
             id,
             kind: NoteKind::Height,
             status: NoteStatus::NotEstimated,
@@ -3081,6 +3264,187 @@ fn eval_height(project: &Project, rough: &RoughPosition) -> PlanNote {
             unit: None,
             reason: "part has no package height; no linked design clearance room available".into(),
         },
+    }
+}
+
+/// Evaluate vertical clearance for a placed component against `clearance`,
+/// emitting a [`NoteStatus::Short`] note when the component exceeds available
+/// height and clearing (`None`) once it fits or moves outside the constrained zone.
+fn eval_placement_height(
+    project: &Project,
+    placement: &Placement,
+    clearance: &crate::model::assembly_link::ClearanceEnvelope,
+) -> Option<PlanNote> {
+    let env = instance_envelope_mm(project, placement.instance)?;
+    let fallback = crate::units::PointNm::from_mm_f64_rounded(placement.position)
+        .unwrap_or(crate::units::PointNm::ORIGIN);
+    let (min_nm, max_nm) =
+        rotated_footprint_rect_nm(placement.position, fallback, placement.rotation_deg, env);
+    let avail = clearance.min_clearance_in_rect_nm(placement.layer, min_nm, max_nm)?;
+    let avail_mm = avail.to_mm_f64();
+    if avail_mm + EPS_MM >= env[2] {
+        return None;
+    }
+    let designator = project.instance(placement.instance).map_or_else(
+        || format!("part {}", placement.instance),
+        |i| i.designator.clone(),
+    );
+    Some(height_note_from_clearance(
+        format!("height:{}", placement.instance),
+        Some(placement.instance),
+        Some(CopperLayer::from(placement.layer)),
+        format!("{designator} — height"),
+        &designator,
+        env[2],
+        Some(avail),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_area_height(
+    project: &Project,
+    board: &SolvedBoard,
+    layer_map: &LayerMap,
+    area: &PlanArea,
+    side: crate::model::Layer,
+    placements: &BTreeMap<Id, &Placement>,
+    roughs: &BTreeMap<Id, &RoughPosition>,
+    clearance: &crate::model::assembly_link::ClearanceEnvelope,
+) -> Option<PlanNote> {
+    if area.members.parts.is_empty() {
+        return None;
+    }
+    let ring = loop_polygon_on_board(board, layer_map, &area.boundary)?;
+    let first = *ring.first()?;
+    let (mut min_x, mut max_x) = (first.x_nm, first.x_nm);
+    let (mut min_y, mut max_y) = (first.y_nm, first.y_nm);
+    for pt in &ring {
+        min_x = min_x.min(pt.x_nm);
+        max_x = max_x.max(pt.x_nm);
+        min_y = min_y.min(pt.y_nm);
+        max_y = max_y.max(pt.y_nm);
+    }
+    let avail = clearance.min_clearance_in_rect_nm(
+        side,
+        crate::units::PointNm::new(min_x, min_y),
+        crate::units::PointNm::new(max_x, max_y),
+    )?;
+    let avail_mm = avail.to_mm_f64();
+
+    let mut tallest: Option<(String, f64)> = None;
+    for &part_id in &area.members.parts {
+        if placements.contains_key(&part_id) || roughs.contains_key(&part_id) {
+            continue;
+        }
+        let Some(env) = instance_envelope_mm(project, part_id) else {
+            continue;
+        };
+        if env[2] > avail_mm + EPS_MM && tallest.as_ref().is_none_or(|(_, h)| env[2] > *h) {
+            let des = project
+                .instance(part_id)
+                .map_or_else(|| format!("part {part_id}"), |i| i.designator.clone());
+            tallest = Some((des, env[2]));
+        }
+    }
+    let (des, height_mm) = tallest?;
+    Some(height_note_from_clearance(
+        format!("height:area:{}", area.id),
+        Some(area.id),
+        Some(layer_map.layer),
+        format!("{} — height cap", area.name),
+        &format!("{} in {}", des, area.name),
+        height_mm,
+        Some(avail),
+    ))
+}
+
+#[cfg(test)]
+mod eval_height_tests {
+    use super::*;
+    use crate::ids::ContentHash;
+    use crate::model::Layer;
+    use crate::model::assembly_link::{AssemblyLink, ClearanceEnvelope, ClearanceGrid};
+    use crate::units::{Angle, Nm, PointNm};
+
+    fn nm(mm: i64) -> Nm {
+        Nm::new(mm * 1_000_000).expect("valid nm")
+    }
+
+    fn half_board_clearance(ceiling_mm: i64) -> ClearanceEnvelope {
+        // 20 cols × 15 rows @ 2 mm step = 40 × 30 mm board.
+        // Left half (x ∈ [0, 20], cols 0..10) has ceiling_mm; right half unobstructed.
+        let mut top_nm = vec![None; 20 * 15];
+        for row in 0..15 {
+            for col in 0..10 {
+                top_nm[row * 20 + col] = Some(nm(ceiling_mm));
+            }
+        }
+        ClearanceEnvelope {
+            source_sha256: Some(ContentHash([3; 32])),
+            grid: ClearanceGrid {
+                origin: PointNm::ORIGIN,
+                step_nm: nm(2),
+                cols: 20,
+                rows: 15,
+                top_nm,
+                bottom_nm: vec![None; 20 * 15],
+            },
+        }
+    }
+
+    #[test]
+    fn eval_height_flags_short_under_low_ceiling_and_clears_outside() {
+        let mut proj = crate::Engine::demo().expect("demo engine").project().clone();
+        let inst_id = proj
+            .instances
+            .iter()
+            .find(|i| instance_envelope_mm(&proj, i.id).is_some())
+            .map(|i| i.id)
+            .expect("demo has part with envelope");
+        let part_h = instance_envelope_mm(&proj, inst_id).expect("part height")[2];
+        // Ceiling strictly below part height (0.5 mm -> 500_000 nm).
+        let mut env = half_board_clearance(1);
+        for slot in &mut env.grid.top_nm {
+            if slot.is_some() {
+                *slot = Some(Nm::from_mm_f64_rounded((part_h * 0.5).max(0.1)).expect("nm"));
+            }
+        }
+        proj.assembly_link = Some(Box::new(AssemblyLink {
+            assembly_hint: "assembly.solidcraft".into(),
+            design_hint: "board.solidcraft".into(),
+            component: "Board".into(),
+            file_sha256: ContentHash([3; 32]),
+            board_revision: None,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            board_sha256: None,
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: Some(env),
+            next_ref: 1,
+        }));
+
+        let under = RoughPosition {
+            instance: inst_id,
+            position: PointNm::new(nm(8), nm(10)),
+            rotation: Angle::ZERO,
+            side: Layer::Top,
+        };
+        let note_under = eval_height(&proj, &under);
+        assert_eq!(note_under.kind, NoteKind::Height);
+        assert_eq!(note_under.status, NoteStatus::Short);
+        assert!(note_under.reason.contains("exceeds"));
+
+        let outside = RoughPosition {
+            position: PointNm::new(nm(32), nm(10)),
+            ..under
+        };
+        let note_outside = eval_height(&proj, &outside);
+        assert_eq!(note_outside.kind, NoteKind::Height);
+        assert_eq!(note_outside.status, NoteStatus::Fits);
+        assert!(note_outside.reason.contains("unobstructed"));
     }
 }
 

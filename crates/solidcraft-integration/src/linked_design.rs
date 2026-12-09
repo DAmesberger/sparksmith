@@ -19,8 +19,11 @@ use solidcraft_engine::sketch::LinkSource;
 use sparksmith_core::geometry::Transform3;
 use sparksmith_core::ids::ContentHash;
 use sparksmith_core::interface::{AssemblyEffect, EffectKind, Sidecar};
-use sparksmith_core::model::assembly_link::UseKind;
+use sparksmith_core::model::assembly_link::{
+    ClearanceEnvelope, ClearanceGrid, MAX_CLEARANCE_CELLS, MAX_CLEARANCE_DIM, UseKind,
+};
 use sparksmith_core::model::dimension::{BodyName, FaceName, ModelFaceRef};
+use sparksmith_core::units::{Nm, PointNm};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -306,6 +309,12 @@ impl LinkedDesign {
 
 /// How far (mm) a face's centroid may move and still count as unmoved.
 const MOVED_MM: f64 = 1e-6;
+/// Default uniform cell pitch (mm) for board-frame clearance sampling.
+pub const DEFAULT_CLEARANCE_STEP_MM: f64 = 2.0;
+/// Minimum allowed clearance grid pitch (mm).
+const MIN_CLEARANCE_STEP_MM: f64 = 0.25;
+/// Geometric tolerance (mm) for clearance height classification.
+const CLEARANCE_EPS_MM: f64 = 1e-4;
 
 /// The component of a linked design that links the board's published design,
 /// and the board's frame in it.
@@ -1176,6 +1185,390 @@ impl LinkedDesign {
         }
         Ok((effects, warnings))
     }
+
+    /// Sample non-board solid bodies from this linked design into a board-frame
+    /// [`ClearanceEnvelope`] on a deterministic grid covering `[board_min, board_max]`.
+    ///
+    /// Clearances are measured upward from `top_z_mm` (`+Z`) and downward from
+    /// `bottom_z_mm` (`-Z`, stored as non-negative distances). Any non-board
+    /// solid penetrating the seating plane produces `0` clearance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_clearance(
+        &self,
+        link: &BoardLink,
+        board_min: [f64; 2],
+        board_max: [f64; 2],
+        top_z_mm: f64,
+        bottom_z_mm: f64,
+        source_sha256: Option<ContentHash>,
+        step_mm: Option<f64>,
+    ) -> Result<ClearanceEnvelope> {
+        let lo = [
+            board_min[0].min(board_max[0]),
+            board_min[1].min(board_max[1]),
+        ];
+        let hi = [
+            board_min[0].max(board_max[0]),
+            board_min[1].max(board_max[1]),
+        ];
+        let width = hi[0] - lo[0];
+        let height = hi[1] - lo[1];
+        if !width.is_finite()
+            || !height.is_finite()
+            || !top_z_mm.is_finite()
+            || !bottom_z_mm.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+        {
+            return Err(Error::Invalid(
+                "clearance sampling requires a finite, non-empty board rectangle".into(),
+            ));
+        }
+
+        let (step_mm, cols, rows) =
+            choose_clearance_grid(width, height, step_mm.unwrap_or(DEFAULT_CLEARANCE_STEP_MM));
+        let origin = PointNm::from_mm_f64_rounded(lo)
+            .map_err(|e| Error::Invalid(format!("clearance origin out of range: {e}")))?;
+        let step_nm = Nm::from_mm_f64_rounded(step_mm)
+            .map_err(|e| Error::Invalid(format!("clearance step out of range: {e}")))?;
+        let ox = origin.x_nm.to_mm_f64();
+        let oy = origin.y_nm.to_mm_f64();
+        let step = step_nm.to_mm_f64();
+        let cols_us = usize::try_from(cols)
+            .map_err(|_| Error::Invalid("clearance grid columns overflow".into()))?;
+        let rows_us = usize::try_from(rows)
+            .map_err(|_| Error::Invalid("clearance grid rows overflow".into()))?;
+        let count = cols_us
+            .checked_mul(rows_us)
+            .filter(|&n| n <= MAX_CLEARANCE_CELLS)
+            .ok_or_else(|| Error::Invalid("clearance grid exceeds cell limit".into()))?;
+
+        let mut top_mm: Vec<Option<f64>> = vec![None; count];
+        let mut bottom_mm: Vec<Option<f64>> = vec![None; count];
+
+        let state = self.native.world_state()?;
+        let grid_x_end = ox + cols as f64 * step;
+        let grid_y_end = oy + rows as f64 * step;
+
+        for body in &state.bodies {
+            if body.component == link.component {
+                continue;
+            }
+            let mesh = body.mesh();
+            if mesh.triangles.is_empty() {
+                continue;
+            }
+            let mut up_parity = vec![0u32; count];
+            let mut down_parity = vec![0u32; count];
+
+            for tri in &mesh.triangles {
+                let Some([p0, p1, p2]) = mesh.tri(tri) else {
+                    continue;
+                };
+                let a = link.to_board.apply([p0.x, p0.y, p0.z]);
+                let b = link.to_board.apply([p1.x, p1.y, p1.z]);
+                let c = link.to_board.apply([p2.x, p2.y, p2.z]);
+
+                let tx0 = a[0].min(b[0]).min(c[0]);
+                let tx1 = a[0].max(b[0]).max(c[0]);
+                let ty0 = a[1].min(b[1]).min(c[1]);
+                let ty1 = a[1].max(b[1]).max(c[1]);
+                if tx1 < ox || tx0 > grid_x_end || ty1 < oy || ty0 > grid_y_end {
+                    continue;
+                }
+
+                let c0 = (((tx0 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1)
+                    as usize;
+                let c1 = (((tx1 - ox) / step).floor() as isize).clamp(0, cols_us as isize - 1)
+                    as usize;
+                let r0 = (((ty0 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1)
+                    as usize;
+                let r1 = (((ty1 - oy) / step).floor() as isize).clamp(0, rows_us as isize - 1)
+                    as usize;
+
+                let inset = step * 0.1;
+                for row in r0..=r1 {
+                    let y0 = oy + row as f64 * step;
+                    let y1 = y0 + step;
+                    let cy = y0 + 0.5 * step;
+                    let py_parity = cy + 2.91e-5 * step;
+                    for col in c0..=c1 {
+                        let idx = row * cols_us + col;
+                        let x0 = ox + col as f64 * step;
+                        let x1 = x0 + step;
+                        let cx = x0 + 0.5 * step;
+                        let px_parity = cx + 1.37e-5 * step;
+
+                        if let Some(z) = triangle_z_at_xy(a, b, c, px_parity, py_parity) {
+                            if z > top_z_mm + CLEARANCE_EPS_MM {
+                                up_parity[idx] = up_parity[idx].saturating_add(1);
+                            }
+                            if z < bottom_z_mm - CLEARANCE_EPS_MM {
+                                down_parity[idx] = down_parity[idx].saturating_add(1);
+                            }
+                        }
+
+                        let sample_pts = [
+                            [cx, cy],
+                            [x0 + inset, y0 + inset],
+                            [x1 - inset, y0 + inset],
+                            [x1 - inset, y1 - inset],
+                            [x0 + inset, y1 - inset],
+                        ];
+                        for [px, py] in sample_pts {
+                            if let Some(z) = triangle_z_at_xy(a, b, c, px, py) {
+                                record_z_hit(
+                                    z,
+                                    top_z_mm,
+                                    bottom_z_mm,
+                                    &mut top_mm[idx],
+                                    &mut bottom_mm[idx],
+                                );
+                            }
+                        }
+
+                        // Catch small ribs/bosses whose vertices sit strictly
+                        // inside the cell interior.
+                        for v in [a, b, c] {
+                            if v[0] > x0 + CLEARANCE_EPS_MM
+                                && v[0] < x1 - CLEARANCE_EPS_MM
+                                && v[1] > y0 + CLEARANCE_EPS_MM
+                                && v[1] < y1 - CLEARANCE_EPS_MM
+                            {
+                                record_z_hit(
+                                    v[2],
+                                    top_z_mm,
+                                    bottom_z_mm,
+                                    &mut top_mm[idx],
+                                    &mut bottom_mm[idx],
+                                );
+                            }
+                        }
+
+                        // Catch narrow diagonal ribs whose edges cross the inset
+                        // cell box without hitting the 5 sample points.
+                        let ibox = [x0 + inset, y0 + inset, x1 - inset, y1 - inset];
+                        for (u, v) in [(a, b), (b, c), (c, a)] {
+                            if let Some((t0, t1)) = clip_segment_xy(u, v, ibox) {
+                                let z0 = u[2] + (v[2] - u[2]) * t0;
+                                let z1 = u[2] + (v[2] - u[2]) * t1;
+                                record_z_hit(
+                                    z0,
+                                    top_z_mm,
+                                    bottom_z_mm,
+                                    &mut top_mm[idx],
+                                    &mut bottom_mm[idx],
+                                );
+                                record_z_hit(
+                                    z1,
+                                    top_z_mm,
+                                    bottom_z_mm,
+                                    &mut top_mm[idx],
+                                    &mut bottom_mm[idx],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            for idx in 0..count {
+                if up_parity[idx] % 2 == 1 {
+                    top_mm[idx] = Some(0.0);
+                }
+                if down_parity[idx] % 2 == 1 {
+                    bottom_mm[idx] = Some(0.0);
+                }
+            }
+        }
+
+        let to_nm_vec = |vals: Vec<Option<f64>>| -> Result<Vec<Option<Nm>>> {
+            vals.into_iter()
+                .map(|opt| match opt {
+                    Some(v) => Nm::from_mm_f64_rounded(v.max(0.0))
+                        .map(Some)
+                        .map_err(|e| Error::Invalid(format!("clearance value out of range: {e}"))),
+                    None => Ok(None),
+                })
+                .collect()
+        };
+
+        Ok(ClearanceEnvelope {
+            source_sha256,
+            grid: ClearanceGrid {
+                origin,
+                step_nm,
+                cols,
+                rows,
+                top_nm: to_nm_vec(top_mm)?,
+                bottom_nm: to_nm_vec(bottom_mm)?,
+            },
+        })
+    }
+
+    /// Refresh the board's [`ClearanceEnvelope`] when missing, stale relative
+    /// to `current_sha256`, or no longer covering `[board_min, board_max]`.
+    /// Returns the refreshed envelope and whether it changed from `existing`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_clearance(
+        &self,
+        link: &BoardLink,
+        board_min: [f64; 2],
+        board_max: [f64; 2],
+        top_z_mm: f64,
+        bottom_z_mm: f64,
+        current_sha256: ContentHash,
+        existing: Option<&ClearanceEnvelope>,
+    ) -> Result<(ClearanceEnvelope, bool)> {
+        if let Some(prev) = existing
+            && prev.is_valid()
+            && !prev.is_stale(current_sha256)
+            && grid_covers_board(&prev.grid, board_min, board_max)
+        {
+            return Ok((prev.clone(), false));
+        }
+        let sampled = self.sample_clearance(
+            link,
+            board_min,
+            board_max,
+            top_z_mm,
+            bottom_z_mm,
+            Some(current_sha256),
+            None,
+        )?;
+        let changed = existing != Some(&sampled);
+        Ok((sampled, changed))
+    }
+}
+
+/// Choose a deterministic step and grid dimensions `(step_mm, cols, rows)`
+/// staying within [`MAX_CLEARANCE_DIM`] and [`MAX_CLEARANCE_CELLS`].
+fn choose_clearance_grid(width: f64, height: f64, requested_step_mm: f64) -> (f64, u32, u32) {
+    let mut step = if requested_step_mm.is_finite() {
+        requested_step_mm.max(MIN_CLEARANCE_STEP_MM)
+    } else {
+        DEFAULT_CLEARANCE_STEP_MM
+    };
+    let min_dim_step = (width.max(height)) / f64::from(MAX_CLEARANCE_DIM);
+    let min_cell_step = ((width * height) / MAX_CLEARANCE_CELLS as f64).sqrt();
+    if step < min_dim_step || step < min_cell_step {
+        step = (min_dim_step.max(min_cell_step) * 2.0).ceil() / 2.0;
+    }
+    loop {
+        let cols = ((width / step).ceil().max(1.0) as u32).min(MAX_CLEARANCE_DIM);
+        let rows = ((height / step).ceil().max(1.0) as u32).min(MAX_CLEARANCE_DIM);
+        let covers_x = f64::from(cols) * step + CLEARANCE_EPS_MM >= width;
+        let covers_y = f64::from(rows) * step + CLEARANCE_EPS_MM >= height;
+        let cells_ok = (cols as usize).saturating_mul(rows as usize) <= MAX_CLEARANCE_CELLS;
+        if covers_x && covers_y && cells_ok {
+            return (step, cols, rows);
+        }
+        step = ((step * 1.25) * 2.0).ceil() / 2.0;
+    }
+}
+
+fn grid_covers_board(grid: &ClearanceGrid, board_min: [f64; 2], board_max: [f64; 2]) -> bool {
+    let lo = [
+        board_min[0].min(board_max[0]),
+        board_min[1].min(board_max[1]),
+    ];
+    let hi = [
+        board_min[0].max(board_max[0]),
+        board_min[1].max(board_max[1]),
+    ];
+    let ox = grid.origin.x_nm.to_mm_f64();
+    let oy = grid.origin.y_nm.to_mm_f64();
+    let step = grid.step_nm.to_mm_f64();
+    let gx1 = ox + f64::from(grid.cols) * step;
+    let gy1 = oy + f64::from(grid.rows) * step;
+    ox <= lo[0] + CLEARANCE_EPS_MM
+        && oy <= lo[1] + CLEARANCE_EPS_MM
+        && gx1 >= hi[0] - CLEARANCE_EPS_MM
+        && gy1 >= hi[1] - CLEARANCE_EPS_MM
+}
+
+/// Evaluate exact `z` on triangle `(a, b, c)` at `(px, py)` when the triangle
+/// has non-degenerate XY area and `(px, py)` falls inside or on its boundary.
+fn triangle_z_at_xy(a: [f64; 3], b: [f64; 3], c: [f64; 3], px: f64, py: f64) -> Option<f64> {
+    let v0x = b[0] - a[0];
+    let v0y = b[1] - a[1];
+    let v1x = c[0] - a[0];
+    let v1y = c[1] - a[1];
+    let denom = v0x * v1y - v1x * v0y;
+    if denom.abs() <= 1e-12 {
+        return None;
+    }
+    let rx = px - a[0];
+    let ry = py - a[1];
+    let inv = 1.0 / denom;
+    let v = (rx * v1y - v1x * ry) * inv;
+    let w = (v0x * ry - rx * v0y) * inv;
+    let u = 1.0 - v - w;
+    let tol = -1e-9;
+    if u >= tol && v >= tol && w >= tol {
+        Some(u * a[2] + v * b[2] + w * c[2])
+    } else {
+        None
+    }
+}
+
+/// Liang-Barsky clip of 2D segment `(u.xy, v.xy)` against `[x0, y0, x1, y1]`.
+fn clip_segment_xy(u: [f64; 3], v: [f64; 3], rect: [f64; 4]) -> Option<(f64, f64)> {
+    let dx = v[0] - u[0];
+    let dy = v[1] - u[1];
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, u[0] - rect[0]),
+        (dx, rect[2] - u[0]),
+        (-dy, u[1] - rect[1]),
+        (dy, rect[3] - u[1]),
+    ];
+    for (p, q) in checks {
+        if p.abs() <= 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+fn record_z_hit(
+    z: f64,
+    top_z_mm: f64,
+    bottom_z_mm: f64,
+    top_clear: &mut Option<f64>,
+    bottom_clear: &mut Option<f64>,
+) {
+    if !z.is_finite() {
+        return;
+    }
+    if z >= top_z_mm - CLEARANCE_EPS_MM {
+        let d = (z - top_z_mm).max(0.0);
+        *top_clear = Some(top_clear.map_or(d, |prev| prev.min(d)));
+    }
+    if z <= bottom_z_mm + CLEARANCE_EPS_MM {
+        let d = (bottom_z_mm - z).max(0.0);
+        *bottom_clear = Some(bottom_clear.map_or(d, |prev| prev.min(d)));
+    }
 }
 
 /// The body a sketch link names.
@@ -1236,5 +1629,187 @@ mod tests {
         let previous = vec![note(17)];
         let failures = new_feature_errors(previous, vec![note(17), note(23), note(23), note(31)]);
         assert_eq!(failures, [note(23), note(31)]);
+    }
+
+    #[test]
+    fn linked_design_low_ceiling_clearance_triggers_and_clears_eval_height() -> Result<()> {
+        use sparksmith_core::model::assembly_link::{AssemblyLink, BoardSide};
+        use sparksmith_core::model::floorplan::RoughPosition;
+        use sparksmith_core::plan::notes::{NoteKind, NoteStatus, eval_height};
+        use sparksmith_core::units::{Angle, Nm, PointNm};
+        use sparksmith_core::{CopperLayer, Engine, Layer};
+
+        let mut project = Engine::demo()
+            .map_err(|e| Error::Invalid(e.to_string()))?
+            .project()
+            .clone();
+        let board_bounds = project.board().bounds();
+        let top_z = project
+            .stackup
+            .copper_span(CopperLayer::Top)
+            .map(|(_, hi)| hi)
+            .unwrap_or_else(|| project.stackup.laminate_mm());
+        let bottom_z = project
+            .stackup
+            .copper_span(CopperLayer::Bottom)
+            .map(|(lo, _)| lo)
+            .unwrap_or(0.0);
+
+        // Pick a demo instance with a known package height.
+        let (inst_id, part_h) = project
+            .instances
+            .iter()
+            .find_map(|inst| {
+                let res = sparksmith_core::instances::resolve(&project.library, inst).ok()?;
+                let h = res.physical?.package.definition.envelope()[2];
+                (h.is_finite() && h > 0.0).then_some((inst.id, h))
+            })
+            .ok_or_else(|| Error::Verification("demo has an instance with height".into()))?;
+
+        // Create a linked design containing a low-ceiling solid above the left
+        // half of the board, positioned strictly lower than `part_h` above `top_z`.
+        let mut design = LinkedDesign::new("ShroudClearanceTest")?;
+        let mid_x = 0.5 * (board_bounds.min[0] + board_bounds.max[0]);
+        let ceiling_clearance = (part_h * 0.5).max(0.15);
+        let ceiling_z = top_z + ceiling_clearance;
+        design.solid_box(
+            "LowCeiling",
+            [board_bounds.min[0], board_bounds.min[1], ceiling_z],
+            [
+                mid_x - board_bounds.min[0],
+                board_bounds.max[1] - board_bounds.min[1],
+                2.0,
+            ],
+        )?;
+
+        // Board sits in world frame at identity in a distinct component id so
+        // `LowCeiling` (component 0) is treated as a non-board solid.
+        let board_link = BoardLink {
+            component: 999,
+            name: "Board".into(),
+            feature: 999,
+            to_board: Transform3::IDENTITY,
+            bodies: Vec::new(),
+            file_sha256: None,
+        };
+
+        let hash_v1 = ContentHash([11; 32]);
+        let (envelope_v1, changed_v1) = design.refresh_clearance(
+            &board_link,
+            board_bounds.min,
+            board_bounds.max,
+            top_z,
+            bottom_z,
+            hash_v1,
+            None,
+        )?;
+        assert!(changed_v1);
+        assert!(envelope_v1.is_valid());
+        assert!(!envelope_v1.is_stale(hash_v1));
+
+        // Same hash -> refresh reports unchanged without rebuilding.
+        let (_, changed_same) = design.refresh_clearance(
+            &board_link,
+            board_bounds.min,
+            board_bounds.max,
+            top_z,
+            bottom_z,
+            hash_v1,
+            Some(&envelope_v1),
+        )?;
+        assert!(!changed_same);
+
+        // Verify left half sees the low ceiling and right half is unobstructed.
+        let left_x = board_bounds.min[0] + 0.25 * (board_bounds.max[0] - board_bounds.min[0]);
+        let right_x = board_bounds.min[0] + 0.75 * (board_bounds.max[0] - board_bounds.min[0]);
+        let mid_y = 0.5 * (board_bounds.min[1] + board_bounds.max[1]);
+        let left_pt = PointNm::from_mm_f64_rounded([left_x, mid_y])
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let right_pt = PointNm::from_mm_f64_rounded([right_x, mid_y])
+            .map_err(|e| Error::Invalid(e.to_string()))?;
+        let left_avail = envelope_v1
+            .min_clearance_in_rect_nm(BoardSide::Top, left_pt, left_pt)
+            .ok_or_else(|| Error::Verification("left half should report low ceiling".into()))?;
+        assert!(
+            (left_avail.to_mm_f64() - ceiling_clearance).abs() < 0.02,
+            "expected ~{ceiling_clearance} mm clearance, got {} mm",
+            left_avail.to_mm_f64()
+        );
+        assert_eq!(
+            envelope_v1.min_clearance_in_rect_nm(BoardSide::Top, right_pt, right_pt),
+            None
+        );
+
+        // Attach the sampled clearance envelope to the project's assembly link.
+        project.assembly_link = Some(Box::new(AssemblyLink {
+            assembly_hint: "shroud.solidcraft".into(),
+            design_hint: "board.solidcraft".into(),
+            component: "Board".into(),
+            file_sha256: hash_v1,
+            board_revision: None,
+            references: Vec::new(),
+            bindings: Vec::new(),
+            consumers: Vec::new(),
+            board_sha256: None,
+            unexported: Vec::new(),
+            cycles: Vec::new(),
+            agreed: Vec::new(),
+            clearance: Some(envelope_v1.clone()),
+            next_ref: 1,
+        }));
+
+        // Tall part under the low ceiling -> eval_height emits Short violation.
+        let rough_under = RoughPosition {
+            instance: inst_id,
+            position: left_pt,
+            rotation: Angle::ZERO,
+            side: Layer::Top,
+        };
+        let note_under = eval_height(&project, &rough_under);
+        assert_eq!(note_under.kind, NoteKind::Height);
+        assert_eq!(note_under.status, NoteStatus::Short);
+        assert!(note_under.reason.contains("exceeds"));
+
+        // Move the part to the unobstructed right half -> violation clears immediately.
+        let rough_clear = RoughPosition {
+            position: right_pt,
+            ..rough_under
+        };
+        let note_clear = eval_height(&project, &rough_clear);
+        assert_eq!(note_clear.kind, NoteKind::Height);
+        assert_eq!(note_clear.status, NoteStatus::Fits);
+
+        // Add a bottom obstacle and change content hash -> stale detection refreshes clearance.
+        design.solid_box(
+            "BottomTray",
+            [board_bounds.min[0], board_bounds.min[1], bottom_z - 5.0],
+            [
+                board_bounds.max[0] - board_bounds.min[0],
+                board_bounds.max[1] - board_bounds.min[1],
+                2.0,
+            ],
+        )?;
+        let hash_v2 = ContentHash([22; 32]);
+        assert!(envelope_v1.is_stale(hash_v2));
+        let (envelope_v2, changed_v2) = design.refresh_clearance(
+            &board_link,
+            board_bounds.min,
+            board_bounds.max,
+            top_z,
+            bottom_z,
+            hash_v2,
+            Some(&envelope_v1),
+        )?;
+        assert!(changed_v2);
+        let bottom_avail = envelope_v2
+            .min_clearance_in_rect_nm(BoardSide::Bottom, right_pt, right_pt)
+            .ok_or_else(|| Error::Verification("bottom tray clearance missing".into()))?;
+        assert!(
+            (bottom_avail.to_mm_f64() - 3.0).abs() < 0.02,
+            "expected ~3.0 mm bottom clearance, got {} mm",
+            bottom_avail.to_mm_f64()
+        );
+        let _ = Nm::ZERO;
+        Ok(())
     }
 }
